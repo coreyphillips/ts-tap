@@ -60,7 +60,10 @@ export interface VerifierContext {
 	): Promise<void>;
 	/** Checks that a group key (33 bytes) belongs to a known, verified group. */
 	groupVerifier(groupKey: Buffer): Promise<void>;
-	/** Chain tip source, used only for the activation check of unconfirmed proofs. */
+	/**
+	 * Chain access, for the activation check of unconfirmed proofs and for
+	 * the VM in {@link verifyProof}, which needs it as Go's does.
+	 */
 	chainLookup?: ChainLookup;
 	/**
 	 * Height from which the activation rules apply. Unset turns them off; see
@@ -584,8 +587,8 @@ const verifyGroupKeyReveal = (p: Proof): void => {
  * Verifies everything about a proof that does not need the previous asset
  * state: steps 0 to 7 of the proof verification in the BIP, as Go's
  * VerifyProofIntegrity. Step 8, the state transition and challenge witness
- * checks, needs the VM and is not run here. Returns the tap commitment the
- * inclusion proof derives.
+ * checks, is not run here; {@link verifyProof} runs all of it. Returns the
+ * tap commitment the inclusion proof derives.
  */
 export const verifyProofIntegrity = async (
 	p: Proof,
@@ -656,7 +659,8 @@ export const verifyProofIntegrity = async (
  * Verifies the integrity of every proof in a file: the hash chain, each
  * proof's integrity checks, and that each proof spends the outpoint of the
  * one before it (Go's step 1b). Like {@link verifyProofIntegrity}, this does
- * not run the state transition checks. Returns the decoded proofs.
+ * not run the state transition checks; {@link verifyFile} does. Returns the
+ * decoded proofs.
  */
 export const verifyFileIntegrity = async (
 	f: File,

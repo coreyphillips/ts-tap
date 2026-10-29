@@ -4,10 +4,9 @@ A TypeScript implementation of the [Taproot Assets Protocol](https://github.com/
 (TAP), modelled on [rust-tap](https://github.com/coreyphillips/rust-tap) and
 built to be consumed by [beignet](https://github.com/coreyphillips/beignet).
 
-> **Not ready for mainnet.** This is phase 2 of a multi-phase port. It has
-> codecs, commitments and proof integrity checks, but no VM: it cannot mint,
-> send or validate asset state transitions. Do not use it to hold or move real
-> assets.
+> **Not ready for mainnet.** This is phase 3 of a multi-phase port. It can
+> verify proofs and asset state transitions, but it cannot mint or send. Do
+> not use it to hold or move real assets.
 
 ## Scope
 
@@ -31,10 +30,20 @@ Phase 2 adds commitments and proofs:
 - `proof`: the anchor transaction, block header and transaction merkle proof,
   meta reveals, proofs and proof files. `verifyProofIntegrity` and
   `verifyFileIntegrity` run tapd's proof checks up to, but not including, the
-  state transition and challenge witness checks, which need the VM.
+  state transition and challenge witness checks.
 
-The VM, vPSBTs, proof creation, on-chain flows, the universe and asset
-channels are later phases.
+Phase 3 adds the VM and vPSBTs:
+
+- `tapscript`: the virtual transaction and its BIP 341 sighash, and a
+  taproot witness verifier: key path, and script path with a BIP 342
+  interpreter under btcd's standard verify flags.
+- `vm`: tapd's Taproot Asset VM, with split, witness and lock time checks.
+- `proof`: `verifyProof` and `verifyFile` add step 8, the state transition
+  and challenge witness checks, to the integrity checks.
+- `tappsbt`: the vPSBT model and its BIP 174 codec, byte-exact with tapd.
+
+Proof creation, packet construction and signing, on-chain flows, the universe
+and asset channels are later phases.
 
 ## Status
 
@@ -45,8 +54,10 @@ channels are later phases.
 | asset      | Done         | `asset_tlv_encoding_*.json`, `asset.hex`, burn key |
 | address    | Done         | `address_tlv_encoding_*.json`                      |
 | commitment | Done         | unit tests, through the proof vectors              |
-| proof      | No VM checks | `proof_tlv_encoding_*.json`, `*.hex` proofs/blocks |
-| vm, vPSBT  | Not started  | `vm/testdata/`, `tappsbt/testdata/`                |
+| proof      | Verify only  | `proof_tlv_encoding_*.json`, `*.hex` proofs/blocks |
+| tapscript  | Verify only  | VM vectors, interpreter unit tests                 |
+| vm         | Done         | `vm_validation_generated*.json`                    |
+| tappsbt    | Codec only   | `psbt_encoding_*.json`, `packet.hex`               |
 | on-chain   | Not started  |                                                    |
 | universe   | Not started  |                                                    |
 | channels   | Not started  |                                                    |

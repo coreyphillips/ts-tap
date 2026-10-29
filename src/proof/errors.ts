@@ -110,7 +110,13 @@ export const ProofErrorCode = {
 	/** The group key reveal does not derive the asset's group key. */
 	GroupKeyRevealMismatch: 'ERR_PROOF_GROUP_KEY_REVEAL_MISMATCH',
 	/** A proof's previous outpoint is not the outpoint of the proof before it. */
-	PrevOutMismatch: 'ERR_PROOF_PREV_OUT_MISMATCH'
+	PrevOutMismatch: 'ERR_PROOF_PREV_OUT_MISMATCH',
+	/** The challenge witness does not prove ownership of the asset. */
+	InvalidChallengeWitness: 'ERR_PROOF_INVALID_CHALLENGE_WITNESS',
+	/** A proof file's first proof is not a genesis proof. */
+	FileNotFromGenesis: 'ERR_PROOF_FILE_NOT_FROM_GENESIS',
+	/** A proof in a file carries a challenge witness. */
+	FileHasChallengeWitness: 'ERR_PROOF_FILE_HAS_CHALLENGE_WITNESS'
 } as const;
 
 export type ProofErrorCode =

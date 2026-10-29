@@ -20,10 +20,17 @@ Original locations:
   `proof_tlv_encoding_error_cases.json`, `proof.hex`, `proof-file.hex`,
   `ownership-proof.hex`, `proof-invalid-json-meta-reveal.hex`,
   `12-tx-block.hex`, `70-tx-block.hex`, `odd-block.hex`: `proof/testdata/`
+- `vm_validation_generated.json`, `vm_validation_generated_error_cases.json`:
+  `vm/testdata/`
+- `psbt_encoding_generated.json`, `psbt_encoding_error_cases.json`,
+  `packet.hex`: `tappsbt/testdata/` (that directory's `odd-block.hex` is the
+  same file as the copy above, so it is not vendored twice)
 
 The ten phase 1 files, and the first six proof files listed above, are
 byte-identical to the copies rust-tap vendored from commit `d82c7b41`. The
-proof testdata is also unchanged between the pinned commit and `v0.8.8`.
+proof testdata is also unchanged between the pinned commit and `v0.8.8`, and
+so are the VM and vPSBT files. The two `psbt_encoding_*.json` files are
+byte-identical to rust-tap's copies.
 
 Do NOT edit these files. They are the acceptance gate for wire-format
 compatibility: bytes produced by this library must be identical to the
