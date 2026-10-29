@@ -1,6 +1,7 @@
 import { TapError } from '../errors';
 import { ByteWriter, sha256 } from '../encoding';
 import type { LeafNode, Tree } from '../mssmt';
+import type { Proof } from '../mssmt/proof';
 import { CompactedTree, MemoryTreeStore, checkedAdd } from '../mssmt';
 import { parseCompressedPubKey } from '../crypto/keys';
 import { NUMS_KEY } from '../asset/burn';
@@ -209,4 +210,21 @@ export const newSplitCommitment = (
 	}
 
 	return { prevAssets, rootAsset, splitAssets, tree };
+};
+
+/**
+ * The proof of the root locator's leaf in the split tree, which every proof
+ * of the split carries. `rootOutputIndex` is the root locator's output.
+ */
+export const rootLocatorProof = (
+	split: SplitCommitment,
+	rootOutputIndex: number
+): Proof => {
+	const key = splitLocatorHash(
+		splitLocatorFromAsset(split.rootAsset, rootOutputIndex)
+	);
+	const proof = split.splitAssets.get(key.toString('hex'))?.asset
+		.prevWitnesses[0]?.splitCommitment?.proof;
+	if (!proof) throw new TapError(CommitmentErrorCode.InvalidSplitLocator);
+	return proof;
 };

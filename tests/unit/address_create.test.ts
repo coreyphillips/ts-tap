@@ -3,6 +3,7 @@ import { TapError, isTapError } from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
 import { parseRequestUri } from '../../src/encoding';
 import { AssetType, type Genesis } from '../../src/asset/types';
+import { ZERO_PREV_ID } from '../../src/asset/predicates';
 import {
 	AddressErrorCode,
 	AddressVersion,
@@ -158,6 +159,17 @@ describe('address creation', () => {
 		}
 	});
 
+	it('gives each asset its own zero prev ID', () => {
+		const a = newAddress(params());
+		const prevId = addressAsset(a, genesis).prevWitnesses[0].prevId;
+		prevId?.outPoint.hash.fill(0xff);
+		prevId?.id.fill(0xff);
+		const fresh = addressAsset(a, genesis).prevWitnesses[0].prevId;
+		expect(fresh?.outPoint.hash).to.deep.equal(Buffer.alloc(32));
+		expect(fresh?.id).to.deep.equal(Buffer.alloc(32));
+		expect(ZERO_PREV_ID.outPoint.hash).to.deep.equal(Buffer.alloc(32));
+	});
+
 	it('has no fixed output for a V2 address or a foreign genesis', () => {
 		const v2 = newAddress(
 			params({
@@ -182,6 +194,12 @@ describe('request URI parsing (Go url.ParseRequestURI)', () => {
 		'universerpc://localhost:10029',
 		'hashmail://mailbox.terminal.lightning.today:443',
 		'authmailbox+universerpc://[::1]:10029',
+		'http://[fe80::1%25en0]:80',
+		'http://[fe80::1%25%65n0]',
+		'http://[::ffff:192.0.2.1]',
+		'http://[2001:db8:0:0:0:0:2:1]',
+		'http://[1:2:3:4:5:6:192.0.2.1]',
+		'http://[::]',
 		'https://user:pw@universe.example.com/path%20x?q=1',
 		'/absolute/path',
 		'mailto:someone',
@@ -196,6 +214,20 @@ describe('request URI parsing (Go url.ParseRequestURI)', () => {
 		'http://ho st:1',
 		'http://host#frag:1',
 		'http://[::1:10029',
+		'http://[not-ipv6]',
+		'http://[192.0.2.1]',
+		'http://[1:2:3:4:5:6:7:8:9]',
+		'http://[1::2::3]',
+		'http://[12345::1]',
+		'http://[1:2:3:4:5:6:7]',
+		'http://[::1.2.3]',
+		'http://[::01.2.3.4]',
+		'http://[fe80::1%25]',
+		'http://[fe80::1%25en%0a]',
+		'http://[fe80::1%25en/0]',
+		'http://[fe80::1%en0]',
+		'http://::1/',
+		'http://localhost:80:80/',
 		'http://host/%zz',
 		'http://us er@host',
 		'http://host\n'

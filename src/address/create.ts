@@ -6,7 +6,8 @@ import {
 	AssetType,
 	ScriptVersionV0,
 	type Asset,
-	type Genesis
+	type Genesis,
+	type PrevId
 } from '../asset/types';
 import { ZERO_PREV_ID } from '../asset/predicates';
 import {
@@ -152,6 +153,17 @@ export const addressCommitmentVersion = (
 ): number | undefined =>
 	version === AddressVersion.V0 ? undefined : TapCommitmentVersion.V2;
 
+// A fresh zero prev ID. ZERO_PREV_ID is shared and frozen only at its top
+// level, so a spread would still hand out its outpoint and buffers.
+const zeroPrevId = (): PrevId => ({
+	outPoint: {
+		hash: Buffer.from(ZERO_PREV_ID.outPoint.hash),
+		index: ZERO_PREV_ID.outPoint.index
+	},
+	id: Buffer.from(ZERO_PREV_ID.id),
+	scriptKey: Buffer.from(ZERO_PREV_ID.scriptKey)
+});
+
 /**
  * The asset a send to `addr` commits in the receiver's output. A send to an
  * address always splits (a full-value send leaves a tombstone), and the split
@@ -171,7 +183,7 @@ export const addressAsset = (addr: TapAddress, genesis: Genesis): Asset => {
 		amount: addr.amount,
 		lockTime: 0n,
 		relativeLockTime: 0n,
-		prevWitnesses: [{ prevId: { ...ZERO_PREV_ID }, txWitness: [] }],
+		prevWitnesses: [{ prevId: zeroPrevId(), txWitness: [] }],
 		scriptVersion: ScriptVersionV0,
 		// Go's asset.NewScriptKey keeps only the x coordinate, so the sender
 		// commits the even form of the address's key.

@@ -1,10 +1,20 @@
 import { TapError } from '../errors';
 import { parseCompressedPubKey } from '../crypto/keys';
 import type { Asset, OutPoint } from '../asset/types';
-import { assetCommitmentKey, tapCommitmentKey } from '../asset/commitment';
+import {
+	assetCommitmentKey,
+	assetLeaf,
+	tapCommitmentKey
+} from '../asset/commitment';
 import { genesisId } from '../asset/genesis';
-import { hasSplitCommitmentWitness, isAltLeaf } from '../asset/predicates';
+import {
+	hasSplitCommitmentWitness,
+	isAltLeaf,
+	isTransferRoot
+} from '../asset/predicates';
+import { collectSpenders, collectSTXO } from '../asset/spender';
 import type { GroupKeyReveal } from '../asset/group-key';
+import type { CommitmentProof } from '../commitment/proof';
 import type { TapCommitment } from '../commitment/tap-commitment';
 import {
 	TapscriptPreimageType,
@@ -15,6 +25,7 @@ import { ProofErrorCode } from './errors';
 import type { File } from './file';
 import { newTxMerkleProof, type TxMerkleProof } from './merkle';
 import type { MetaReveal } from './meta';
+import type { Proof as MssmtProof } from '../mssmt/proof';
 import { TransitionVersion, type Proof } from './proof';
 import {
 	tapscriptProofDeriveTaprootKey,
@@ -153,7 +164,9 @@ export const createInclusionProof = (
 /**
  * Exclusion proofs of `asset` for every P2TR output of `tx` but `skip`: a
  * commitment exclusion proof where the output holds assets, a tapscript
- * proof where it holds none.
+ * proof where it holds none. Outputs holding assets come first, as tapd
+ * orders them, because tapd's verifier looks only at the first exclusion
+ * proof to decide whether a V1 proof carries STXO exclusion proofs.
  */
 export const createExclusionProofs = (
 	asset: Asset,
@@ -163,7 +176,10 @@ export const createExclusionProofs = (
 ): TaprootProof[] => {
 	const byIndex = describedOutputs(tx, outputs);
 	const proofs: TaprootProof[] = [];
-	for (const [idx, o] of [...byIndex].sort((a, b) => a[0] - b[0])) {
+	const ordered = [...byIndex].sort(
+		(a, b) => Number(!a[1].commitment) - Number(!b[1].commitment) || a[0] - b[0]
+	);
+	for (const [idx, o] of ordered) {
 		if (idx === skip) continue;
 		if (!o.commitment) {
 			proofs.push({
@@ -211,7 +227,20 @@ interface BaseParams {
 	anchorTx: MsgTx;
 	/** Every P2TR output of `anchorTx`. */
 	outputs: AnchorOutput[];
+	/**
+	 * Transition version of the proof. V1 by default, as tapd. A V0 transfer
+	 * proof carries no STXO or spender proofs, as tapd's WithNoSTXOProofs.
+	 */
+	version?: number;
 }
+
+const proofVersion = (p: BaseParams): number => {
+	const v = p.version ?? TransitionVersion.V1;
+	if (v !== TransitionVersion.V0 && v !== TransitionVersion.V1) {
+		throw new TapError(ProofErrorCode.UnknownVersion, `version ${v}`);
+	}
+	return v;
+};
 
 const baseProof = (
 	p: BaseParams,
@@ -222,7 +251,7 @@ const baseProof = (
 	const byIndex = describedOutputs(p.anchorTx, p.outputs);
 	const o = requireOutput(byIndex, outputIndex);
 	return {
-		version: TransitionVersion.V0,
+		version: proofVersion(p),
 		prevOut,
 		blockHeader: p.block.header,
 		blockHeight: p.block.height,
@@ -297,30 +326,180 @@ export interface TransitionProofParams extends BaseParams {
 	prevOut: OutPoint;
 	/** For a split, the output holding the split root asset. */
 	rootOutputIndex?: number;
+	/**
+	 * For a split, the proof of the root locator's leaf in the split
+	 * commitment tree, from {@link rootLocatorProof}. Both the root and every
+	 * split asset carry it.
+	 */
+	rootLocatorProof?: MssmtProof;
 	/** Proof files of the other inputs the transition spends. */
 	additionalInputs?: File[];
 }
 
+const keyHex = (a: Asset): string => a.scriptKey.toString('hex');
+
+/**
+ * The inclusion proof of the STXO leaf of every input `root` spends, from the
+ * output that commits to `root`. Go's stxoInclusionProofs.
+ */
+const stxoInclusionProofs = (
+	root: Asset,
+	o: AnchorOutput
+): Map<string, CommitmentProof> => {
+	const stxos = collectSTXO(root);
+	if (stxos.length === 0 || !o.commitment) {
+		throw new TapError(ProofErrorCode.StxoLeafNotCommitted);
+	}
+	const proofs = new Map<string, CommitmentProof>();
+	for (const leaf of stxos) {
+		const { asset, proof } = o.commitment.proof(
+			tapCommitmentKey(leaf),
+			assetCommitmentKey(leaf)
+		);
+		if (!asset) {
+			throw new TapError(
+				ProofErrorCode.StxoLeafNotCommitted,
+				`output ${o.outputIndex} lacks the STXO leaf ${keyHex(leaf)}`
+			);
+		}
+		proofs.set(keyHex(leaf), proof);
+	}
+	return proofs;
+};
+
+/**
+ * The inclusion proof of the spender leaf of every input `root` spends. An
+ * output commits to the spender leaves of all inputs or of none, so this is
+ * empty when there are none. Go's spenderInclusionProofs.
+ */
+const spenderInclusionProofs = (
+	root: Asset,
+	o: AnchorOutput
+): Map<string, CommitmentProof> => {
+	const spenders = collectSpenders(root);
+	const proofs = new Map<string, CommitmentProof>();
+	if (!o.commitment) return proofs;
+	for (const leaf of spenders) {
+		const { asset, proof } = o.commitment.proof(
+			tapCommitmentKey(leaf),
+			assetCommitmentKey(leaf)
+		);
+		if (!asset) continue;
+		if (!assetLeaf(asset).nodeHash().equals(assetLeaf(leaf).nodeHash())) {
+			throw new TapError(
+				ProofErrorCode.SpenderLeafMismatch,
+				`spender leaf ${keyHex(leaf)} names another asset`
+			);
+		}
+		proofs.set(keyHex(leaf), proof);
+	}
+	if (proofs.size > 0 && proofs.size !== spenders.length) {
+		throw new TapError(
+			ProofErrorCode.SpenderLeafMismatch,
+			`output ${o.outputIndex} has ${proofs.size} of ${spenders.length} spender leaves`
+		);
+	}
+	return proofs;
+};
+
+/**
+ * The exclusion proof of the STXO leaf of every input `root` spends, from an
+ * output other than the root's. Go's stxoExclusionProofs.
+ */
+const stxoExclusionProofs = (
+	root: Asset,
+	commitment: TapCommitment,
+	outputIndex: number
+): Map<string, CommitmentProof> => {
+	const proofs = new Map<string, CommitmentProof>();
+	for (const leaf of collectSTXO(root)) {
+		const { asset, proof } = commitment.proof(
+			tapCommitmentKey(leaf),
+			assetCommitmentKey(leaf)
+		);
+		if (asset) {
+			throw invalidAnchor(
+				`output ${outputIndex} also commits to the STXO leaf ${keyHex(leaf)}`
+			);
+		}
+		proofs.set(keyHex(leaf), proof);
+	}
+	return proofs;
+};
+
+/**
+ * Adds the V1 proofs to a transfer proof. The root's output proves the STXO
+ * and spender leaves of every input the root spends, and every other output
+ * holding assets proves their absence. For a split asset the root's output is
+ * proven by the split root proof, and the split asset's own output carries
+ * the exclusions on its inclusion proof.
+ */
+const addStxoProofs = (
+	proof: Proof,
+	byIndex: Map<number, AnchorOutput>,
+	root: Asset,
+	rootIndex: number
+): void => {
+	const rootOutput = requireOutput(byIndex, rootIndex);
+	// createInclusionProof always sets a commitment proof.
+	// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+	const target = (proof.splitRootProof ?? proof.inclusionProof)
+		.commitmentProof!;
+	target.stxoProofs = stxoInclusionProofs(root, rootOutput);
+	target.spenderProofs = spenderInclusionProofs(root, rootOutput);
+
+	const excluded = proof.splitRootProof
+		? [proof.inclusionProof, ...proof.exclusionProofs]
+		: proof.exclusionProofs;
+	for (const e of excluded) {
+		if (e.outputIndex === rootIndex || !e.commitmentProof) continue;
+		const c = requireOutput(byIndex, e.outputIndex).commitment;
+		if (!c) continue;
+		e.commitmentProof.stxoProofs = stxoExclusionProofs(root, c, e.outputIndex);
+	}
+};
+
 /**
  * The proof of one asset output of a transfer, as Go's
  * CreateTransitionProof. A split asset also gets a proof of its root in the
- * root's output. The output commitments must hold split assets without their
- * split commitment witnesses, as tapsend commits them.
+ * root's output, and every split carries the root locator proof. The output
+ * commitments must hold split assets without their split commitment
+ * witnesses, as tapsend commits them.
+ *
+ * A V1 proof, the default, also carries the STXO proofs, so the root's output
+ * must commit to the STXO alt leaf of every input the root spends (see
+ * collectSTXO), and may commit to their spender leaves (see collectSpenders).
  */
 export const createTransitionProof = (p: TransitionProofParams): Proof => {
 	const proof = baseProof(p, p.prevOut, p.newAsset, p.outputIndex);
 	proof.additionalInputs = p.additionalInputs ?? [];
-	if (hasSplitCommitmentWitness(p.newAsset)) {
+	const byIndex = describedOutputs(p.anchorTx, p.outputs);
+
+	let root = p.newAsset;
+	let rootIndex = p.outputIndex;
+	const isSplitWitness = hasSplitCommitmentWitness(p.newAsset);
+	if (isSplitWitness) {
 		if (p.rootOutputIndex === undefined) {
 			throw new TapError(ProofErrorCode.MissingSplitRootProof);
 		}
 		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-		const root = p.newAsset.prevWitnesses[0].splitCommitment!.rootAsset;
-		const rootOutput = requireOutput(
-			describedOutputs(p.anchorTx, p.outputs),
-			p.rootOutputIndex
+		root = p.newAsset.prevWitnesses[0].splitCommitment!.rootAsset;
+		rootIndex = p.rootOutputIndex;
+		proof.splitRootProof = createInclusionProof(
+			root,
+			requireOutput(byIndex, rootIndex)
 		);
-		proof.splitRootProof = createInclusionProof(root, rootOutput);
+	}
+
+	if (isSplitWitness || p.newAsset.splitCommitmentRoot !== undefined) {
+		if (!p.rootLocatorProof) {
+			throw new TapError(ProofErrorCode.MissingRootLocatorProof);
+		}
+		proof.rootLocatorProof = p.rootLocatorProof;
+	}
+
+	if (proof.version === TransitionVersion.V1 && isTransferRoot(root)) {
+		addStxoProofs(proof, byIndex, root, rootIndex);
 	}
 	return proof;
 };

@@ -124,7 +124,11 @@ export const ProofErrorCode = {
 	/** Proof creation found no asset to prove in the anchor output's commitment. */
 	AssetNotCommitted: 'ERR_PROOF_ASSET_NOT_COMMITTED',
 	/** An output without assets has a sibling a tapscript proof cannot describe. */
-	UnsupportedTapscriptSibling: 'ERR_PROOF_UNSUPPORTED_TAPSCRIPT_SIBLING'
+	UnsupportedTapscriptSibling: 'ERR_PROOF_UNSUPPORTED_TAPSCRIPT_SIBLING',
+	/** A V1 transfer proof needs an STXO leaf the root's output does not commit to. */
+	StxoLeafNotCommitted: 'ERR_PROOF_STXO_LEAF_NOT_COMMITTED',
+	/** The root's output commits to spender leaves for only some inputs, or for another asset. */
+	SpenderLeafMismatch: 'ERR_PROOF_SPENDER_LEAF_MISMATCH'
 } as const;
 
 export type ProofErrorCode =

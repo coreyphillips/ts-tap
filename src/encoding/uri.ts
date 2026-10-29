@@ -44,19 +44,27 @@ const validOptionalPort = (port: string): boolean =>
 // Characters Go's shouldEscape lets through unescaped in a host name.
 const HOST_OK = /^[a-zA-Z0-9\-_.~!$&'()*+,;=:[\]<>"]$/;
 
+type EscapeMode = 'path' | 'host' | 'zone';
+
 // Go's unescape: every '%' starts a two digit hex escape. Hosts also reject
 // ASCII characters that would need escaping, and escapes below %80 other
-// than %25.
-const validEscapes = (s: string, host: boolean): boolean => {
+// than %25. A zone may escape any byte it could write directly, and a
+// space, but nothing else.
+const validEscapes = (s: string, mode: EscapeMode): boolean => {
 	for (let i = 0; i < s.length; i++) {
 		const c = s[i];
 		if (c === '%') {
 			if (!isHex(s[i + 1]) || !isHex(s[i + 2])) return false;
-			if (host && parseInt(s[i + 1], 16) < 8 && s.slice(i, i + 3) !== '%25') {
+			const esc = s.slice(i, i + 3);
+			if (mode === 'host' && parseInt(s[i + 1], 16) < 8 && esc !== '%25') {
 				return false;
 			}
+			if (mode === 'zone' && esc !== '%25') {
+				const v = String.fromCharCode(parseInt(esc.slice(1), 16));
+				if (v !== ' ' && !HOST_OK.test(v)) return false;
+			}
 			i += 2;
-		} else if (host && c.charCodeAt(0) < 0x80 && !HOST_OK.test(c)) {
+		} else if (mode !== 'path' && c.charCodeAt(0) < 0x80 && !HOST_OK.test(c)) {
 			return false;
 		}
 	}
@@ -64,19 +72,68 @@ const validEscapes = (s: string, host: boolean): boolean => {
 };
 
 const validUserinfo = (s: string): boolean =>
-	/^[a-zA-Z0-9\-._:~!$&'()*+,;=%@]*$/.test(s) && validEscapes(s, false);
+	/^[a-zA-Z0-9\-._:~!$&'()*+,;=%@]*$/.test(s) && validEscapes(s, 'path');
+
+// netip.ParseAddr's IPv4 form: four decimal octets without leading zeros.
+const validIPv4 = (s: string): boolean => {
+	const octets = s.split('.');
+	return (
+		octets.length === 4 &&
+		octets.every((o) => /^(0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255)
+	);
+};
+
+// netip.ParseAddr's IPv6 form without a zone: eight groups of up to four hex
+// digits, at most one '::' standing for one or more zero groups, and an
+// optional IPv4 address as the last two groups.
+const validIPv6 = (s: string): boolean => {
+	const halves = s.split('::');
+	if (halves.length > 2) return false;
+	let groups = 0;
+	for (let h = 0; h < halves.length; h++) {
+		if (halves[h] === '') continue;
+		const fields = halves[h].split(':');
+		for (let f = 0; f < fields.length; f++) {
+			const last = h === halves.length - 1 && f === fields.length - 1;
+			if (last && fields[f].includes('.')) {
+				if (!validIPv4(fields[f])) return false;
+				groups += 2;
+			} else if (/^[0-9a-fA-F]{1,4}$/.test(fields[f])) {
+				groups += 1;
+			} else {
+				return false;
+			}
+		}
+	}
+	return halves.length === 2 ? groups < 8 : groups === 8;
+};
+
+// Go's parseHost for an IP literal: an IPv6 address, then optionally "%25"
+// and a non-empty zone (RFC 6874). An IPv4 address is not an IP literal,
+// though an IPv4-mapped IPv6 address is.
+const validIpLiteral = (literal: string): boolean => {
+	const zone = literal.indexOf('%25');
+	const addr = zone < 0 ? literal : literal.slice(0, zone);
+	if (!validIPv6(addr)) return false;
+	if (zone < 0) return true;
+	const z = literal.slice(zone);
+	return z.length > 3 && validEscapes(z, 'zone');
+};
 
 const validHost = (host: string): boolean => {
 	if (host.startsWith('[')) {
 		const i = host.lastIndexOf(']');
 		if (i < 0) return false;
 		if (!validOptionalPort(host.slice(i + 1))) return false;
-		// The zone of an IPv6 literal is escaped like a path.
-		return validEscapes(host.slice(0, i + 1).replace(/%25.*$/, ''), true);
+		return validIpLiteral(host.slice(1, i));
 	}
 	const i = host.lastIndexOf(':');
-	if (i !== -1 && !validOptionalPort(host.slice(i))) return false;
-	return validEscapes(host, true);
+	if (i !== -1) {
+		// Go 1.26 and later reject a second colon outside an IP literal.
+		if (host.indexOf(':') !== i) return false;
+		if (!validOptionalPort(host.slice(i))) return false;
+	}
+	return validEscapes(host, 'host');
 };
 
 const hostPort = (host: string): string => {
@@ -125,6 +182,6 @@ export const parseRequestUri = (s: string): RequestUri | undefined => {
 		host = at >= 0 ? authority.slice(at + 1) : authority;
 		if (!validHost(host)) return undefined;
 	}
-	if (!validEscapes(rest, false)) return undefined;
+	if (!validEscapes(rest, 'path')) return undefined;
 	return { scheme, host, port: hostPort(host) };
 };
