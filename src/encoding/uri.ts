@@ -120,7 +120,7 @@ const validIpLiteral = (literal: string): boolean => {
 	return z.length > 3 && validEscapes(z, 'zone');
 };
 
-const validHost = (host: string): boolean => {
+const validHost = (scheme: string, host: string): boolean => {
 	if (host.startsWith('[')) {
 		const i = host.lastIndexOf(']');
 		if (i < 0) return false;
@@ -129,8 +129,10 @@ const validHost = (host: string): boolean => {
 	}
 	const i = host.lastIndexOf(':');
 	if (i !== -1) {
-		// Go 1.26 and later reject a second colon outside an IP literal.
-		if (host.indexOf(':') !== i) return false;
+		// Go 1.26 and later reject a second colon outside an IP literal, but
+		// only for http and https.
+		const strict = scheme === 'http' || scheme === 'https';
+		if (strict && host.indexOf(':') !== i) return false;
 		if (!validOptionalPort(host.slice(i))) return false;
 	}
 	return validEscapes(host, 'host');
@@ -180,7 +182,7 @@ export const parseRequestUri = (s: string): RequestUri | undefined => {
 		const at = authority.lastIndexOf('@');
 		if (at >= 0 && !validUserinfo(authority.slice(0, at))) return undefined;
 		host = at >= 0 ? authority.slice(at + 1) : authority;
-		if (!validHost(host)) return undefined;
+		if (!validHost(scheme, host)) return undefined;
 	}
 	if (!validEscapes(rest, 'path')) return undefined;
 	return { scheme, host, port: hostPort(host) };

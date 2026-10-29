@@ -194,6 +194,8 @@ describe('request URI parsing (Go url.ParseRequestURI)', () => {
 		'universerpc://localhost:10029',
 		'hashmail://mailbox.terminal.lightning.today:443',
 		'authmailbox+universerpc://[::1]:10029',
+		'universerpc://::1:10029',
+		'hashmail://::1:443',
 		'http://[fe80::1%25en0]:80',
 		'http://[fe80::1%25%65n0]',
 		'http://[::ffff:192.0.2.1]',
