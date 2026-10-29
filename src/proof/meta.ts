@@ -4,6 +4,7 @@ import {
 	ByteWriter,
 	decodeTlvStream,
 	encodeTlvStreamSorted,
+	parseRequestUri,
 	partitionTlv,
 	readU32Exact,
 	readU8Exact,
@@ -82,18 +83,13 @@ const decodeUrls = (b: Buffer): string[] | undefined => {
 		const s = r
 			.readVarBytes(MAX_CANONICAL_UNIVERSE_URL_LENGTH)
 			.toString('utf8');
-		if (!isRequestUri(s))
-			throw invalidMeta(`invalid canonical universe URL: ${s}`);
+		// Go parses each URL with url.ParseRequestURI.
+		if (!parseRequestUri(s)) {
+			throw new TapError(ProofErrorCode.InvalidCanonicalUniverseUrl, s);
+		}
 		urls.push(s);
 	}
 	return urls;
-};
-
-// Go parses each URL with url.ParseRequestURI, which needs an absolute URI or
-// an absolute path.
-const isRequestUri = (s: string): boolean => {
-	if (s.startsWith('/')) return true;
-	return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s);
 };
 
 export const encodeMetaReveal = (m: MetaReveal): Buffer => {

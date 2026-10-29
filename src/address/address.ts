@@ -7,6 +7,7 @@ import {
 	decodeTlvStream,
 	encodeTlvStreamSorted,
 	expectLength,
+	parseRequestUri,
 	partitionTlv,
 	readU8Exact,
 	u8
@@ -134,17 +135,11 @@ export const encodeAddressRecords = (a: TapAddress): Buffer => {
 };
 
 /**
- * Go parses the courier address with url.ParseRequestURI, which accepts an
- * absolute URI or an absolute path. This checks the same shape without
- * depending on a URL implementation, and keeps the string verbatim.
+ * Go parses the courier address with url.ParseRequestURI on decode. This
+ * applies the same checks and keeps the string verbatim.
  */
 export const checkProofCourierAddr = (s: string): string => {
-	// Go's url package rejects ASCII control characters anywhere in the URL.
-	const hasCtl = [...s].some((ch) => {
-		const c = ch.charCodeAt(0);
-		return c < 0x20 || c === 0x7f;
-	});
-	if (hasCtl || !/^([a-zA-Z][a-zA-Z0-9+.-]*:|\/)/.test(s)) {
+	if (!parseRequestUri(s)) {
 		throw new TapError(AddressErrorCode.InvalidProofCourierAddr, s);
 	}
 	return s;

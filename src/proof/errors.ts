@@ -116,7 +116,15 @@ export const ProofErrorCode = {
 	/** A proof file's first proof is not a genesis proof. */
 	FileNotFromGenesis: 'ERR_PROOF_FILE_NOT_FROM_GENESIS',
 	/** A proof in a file carries a challenge witness. */
-	FileHasChallengeWitness: 'ERR_PROOF_FILE_HAS_CHALLENGE_WITNESS'
+	FileHasChallengeWitness: 'ERR_PROOF_FILE_HAS_CHALLENGE_WITNESS',
+	/** A canonical universe URL in a meta reveal does not parse as Go's url.ParseRequestURI. */
+	InvalidCanonicalUniverseUrl: 'ERR_PROOF_INVALID_CANONICAL_UNIVERSE_URL',
+	/** Proof creation was given an anchor output that does not match the transaction. */
+	InvalidAnchorOutput: 'ERR_PROOF_INVALID_ANCHOR_OUTPUT',
+	/** Proof creation found no asset to prove in the anchor output's commitment. */
+	AssetNotCommitted: 'ERR_PROOF_ASSET_NOT_COMMITTED',
+	/** An output without assets has a sibling a tapscript proof cannot describe. */
+	UnsupportedTapscriptSibling: 'ERR_PROOF_UNSUPPORTED_TAPSCRIPT_SIBLING'
 } as const;
 
 export type ProofErrorCode =

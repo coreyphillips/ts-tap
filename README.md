@@ -19,7 +19,8 @@ Phase 1 covers the layers everything else builds on:
 - `asset`: genesis and asset ID, prev ID, script and group keys, witnesses,
   split commitments, the asset TLV codec (V0 and V1) and burn key derivation.
 - `commitment`: the tapscript sibling preimage, which addresses need.
-- `address`: the TAP address model and its bech32m codec (V0, V1 and V2).
+- `address`: the TAP address model, its bech32m codec (V0, V1 and V2), address
+  creation with Go's checks, and the anchor output a V0 or V1 address expects.
 
 Phase 2 adds commitments and proofs:
 
@@ -52,9 +53,9 @@ and asset channels are later phases.
 | encoding   | Done         | BOLT 1 BigSize vectors, unit tests                 |
 | mssmt      | Done         | `mssmt_tree_*.json`, run on both trees             |
 | asset      | Done         | `asset_tlv_encoding_*.json`, `asset.hex`, burn key |
-| address    | Done         | `address_tlv_encoding_*.json`                      |
+| address    | Done         | `address_tlv_encoding_*.json`, creation unit tests |
 | commitment | Done         | unit tests, through the proof vectors              |
-| proof      | Verify only  | `proof_tlv_encoding_*.json`, `*.hex` proofs/blocks |
+| proof      | Verify, create | `proof_tlv_encoding_*.json`, `*.hex`, creation tests |
 | tapscript  | Verify only  | VM vectors, interpreter unit tests                 |
 | vm         | Done         | `vm_validation_generated*.json`                    |
 | tappsbt    | Codec only   | `psbt_encoding_*.json`, `packet.hex`               |
