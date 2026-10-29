@@ -110,18 +110,36 @@ const fail = (code: string, msg?: string): never => {
 const p2tr = (outputKey: Buffer): Buffer =>
 	computeTaprootScript(outputKey.subarray(1));
 
+/** Lock key of the pending batch; batch IDs are hex and cannot clash. */
+const PENDING = 'pending';
+
 /**
  * Mints assets, tapd's ChainPlanter and BatchCaretaker in one. Seedlings are
  * queued into a pending batch; finalizing it funds, signs and broadcasts the
  * genesis transaction, and confirmation turns it into verified proof files.
  * The batch is stored after every stage, and a new Minter over the same
- * stores picks it up where it stopped.
+ * stores picks it up where it stopped. Calls on one Minter are serialized
+ * per batch, so only one Minter may run over a set of stores at a time.
  */
 export class Minter {
 	private readonly cfg: MinterConfig;
+	private readonly locks = new Map<string, Promise<unknown>>();
 
 	constructor(cfg: MinterConfig) {
 		this.cfg = cfg;
+	}
+
+	// Runs `fn` after every earlier call on `key` has settled. Each call reads
+	// the batch and writes it back, so overlapping ones would fund it twice.
+	private async locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
+		const run = (this.locks.get(key) ?? Promise.resolve()).then(fn);
+		const tail = run.catch(() => undefined);
+		this.locks.set(key, tail);
+		try {
+			return await run;
+		} finally {
+			if (this.locks.get(key) === tail) this.locks.delete(key);
+		}
 	}
 
 	private get stores(): MintStores {
@@ -145,7 +163,11 @@ export class Minter {
 	}
 
 	/** Validates a seedling and adds it to the pending batch, starting one if needed. */
-	async queue(s: Seedling): Promise<{ batchId: string }> {
+	queue(s: Seedling): Promise<{ batchId: string }> {
+		return this.locked(PENDING, () => this.addSeedling(s));
+	}
+
+	private async addSeedling(s: Seedling): Promise<{ batchId: string }> {
 		validateSeedling(s);
 		const decimalDisplay = seedlingDecDisplay(s.meta);
 		let batch = await this.pendingBatch();
@@ -207,22 +229,24 @@ export class Minter {
 	 * transaction.
 	 */
 	async finalize(opts: { feeRate: number }): Promise<MintResult> {
+		const id = await this.locked(PENDING, () => this.freeze(opts.feeRate));
+		return this.result(await this.advance(id, BatchState.Broadcast));
+	}
+
+	private async freeze(feeRate: number): Promise<string> {
 		const batch = await this.pendingBatch();
 		if (!batch || batch.seedlings.length === 0) {
 			return fail(TapgardenErrorCode.EmptyBatch);
 		}
 		batch.state = BatchState.Frozen;
-		batch.feeRate = opts.feeRate;
+		batch.feeRate = feeRate;
 		await this.save(batch);
-		await this.advance(batch, BatchState.Broadcast);
-		return this.result(batch);
+		return batch.id;
 	}
 
 	/** Waits for the genesis transaction to confirm, then builds and stores the proofs. */
 	async waitForConfirmation(batchId: string): Promise<MintResult> {
-		const batch = await this.getBatch(batchId);
-		await this.advance(batch, BatchState.Finalized);
-		return this.result(batch);
+		return this.result(await this.advance(batchId, BatchState.Finalized));
 	}
 
 	/**
@@ -235,8 +259,7 @@ export class Minter {
 			if (b.state < BatchState.Frozen || b.state >= BatchState.Finalized) {
 				continue;
 			}
-			await this.advance(b, BatchState.Finalized);
-			out.push(this.result(b));
+			out.push(this.result(await this.advance(b.id, BatchState.Finalized)));
 		}
 		return out;
 	}
@@ -298,7 +321,17 @@ export class Minter {
 		};
 	}
 
-	private async advance(b: MintBatch, target: BatchState): Promise<void> {
+	// The batch is read under its lock, so a caller that waited carries on
+	// from what the one before it stored.
+	private advance(id: string, target: BatchState): Promise<MintBatch> {
+		return this.locked(id, async () => {
+			const b = await this.getBatch(id);
+			await this.advanceTo(b, target);
+			return b;
+		});
+	}
+
+	private async advanceTo(b: MintBatch, target: BatchState): Promise<void> {
 		if (b.state > BatchState.Finalized) {
 			fail(TapgardenErrorCode.InvalidBatchState, `batch cancelled`);
 		}
@@ -509,10 +542,15 @@ export class Minter {
 	// is stored, and storing is idempotent, so a restart here repeats it.
 	private async finalizeProofs(b: MintBatch): Promise<void> {
 		const g = this.genesisOf(b);
-		const stored = b.block;
-		if (!stored) {
+		if (!b.block) {
 			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not confirmed');
 		}
+		// The stored block may have been reorged out since. The signed tx is
+		// the same, so wait for the block that holds it now.
+		await this.cfg.chain
+			.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
+			.catch(() => this.confirm(b));
+		const stored = b.block;
 		const anchorTx = this.signedTx(b);
 		const assets = g.assets.map((a) => decodeAsset(unhex(a)));
 		const metaReveals = new Map<string, MetaReveal>();

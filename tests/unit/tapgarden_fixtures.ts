@@ -183,9 +183,16 @@ export class FakeChain implements ChainBridge {
 	private readonly heights = new Map<string, number>();
 	private readonly headers = new Map<string, number>();
 	private readonly wallet: FakeWallet;
+	private reorgs = 0;
 
 	constructor(wallet: FakeWallet) {
 		this.wallet = wallet;
+	}
+
+	/** Drops every block; each transaction confirms again under a new header. */
+	reorg(): void {
+		this.reorgs++;
+		this.headers.clear();
 	}
 
 	async currentHeight(): Promise<number> {
@@ -219,7 +226,7 @@ export class FakeChain implements ChainBridge {
 			merkleRoot: d(Buffer.concat([txid(filler), txid(tx)])),
 			timestamp: 1_700_000_000,
 			bits: 0x207fffff,
-			nonce: 0
+			nonce: this.reorgs
 		};
 		this.headers.set(blockHash(header).toString('hex'), height);
 		return { header, height, transactions: [filler, tx], txIndex: 1 };

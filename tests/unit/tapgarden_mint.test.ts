@@ -183,6 +183,11 @@ describe('tapgarden seedling validation', () => {
 			{ ...normal, meta: { ...collectible.meta!, decimalDisplay: 13 } },
 			ProofErrorCode.InvalidMetaReveal
 		],
+		...[1.5, -1, NaN].map((d): [string, Seedling, string] => [
+			`decimal display record ${d}`,
+			{ ...normal, meta: { ...collectible.meta!, decimalDisplay: d } },
+			ProofErrorCode.InvalidMetaReveal
+		]),
 		[
 			'JSON decimal display over 12',
 			{ ...normal, meta: jsonMeta({ decimal_display: 13 }) },
@@ -513,4 +518,59 @@ describe('tapgarden mint flow', () => {
 			await verifyAll(env, TransitionVersion.V1);
 		});
 	}
+
+	it('serializes overlapping calls on one batch', async () => {
+		const env = newEnv();
+		const { minter } = env;
+		await Promise.all(seedlings.map((s) => minter.queue(s)));
+		const pending = await env.stores.batches.listBatches();
+		expect(pending).to.have.length(1);
+		expect(pending[0].seedlings).to.have.length(2);
+
+		const first = minter.finalize({ feeRate: 1 });
+		await expectCodeAsync(
+			minter.finalize({ feeRate: 1 }),
+			TapgardenErrorCode.EmptyBatch
+		);
+		await first;
+		await Promise.all([
+			minter.waitForConfirmation(pending[0].id),
+			minter.resume()
+		]);
+		expect(env.wallet.funds).to.equal(1);
+		expect(env.wallet.broadcastTxids().size).to.equal(1);
+		expect(await minter.listAssets()).to.have.length(2);
+		await verifyAll(env, TransitionVersion.V1);
+	});
+
+	it('resumes a confirmed batch whose block was reorged out', async () => {
+		const env = newEnv();
+		const stopping = new Minter({
+			...env.config,
+			stores: {
+				...env.stores,
+				// Write 7 stores the Confirmed batch.
+				batches: new StoppingStore(env.stores.batches, 7)
+			}
+		});
+		try {
+			for (const s of seedlings) await stopping.queue(s);
+			const res = await stopping.finalize({ feeRate: 1 });
+			await stopping.waitForConfirmation(res.batchId);
+			expect.fail('the store should have stopped the run');
+		} catch (e) {
+			if (!(e instanceof StopError)) throw e;
+		}
+		const [stopped] = await env.stores.batches.listBatches();
+		expect(stopped.state).to.equal(BatchState.Confirmed);
+
+		env.chain.reorg();
+		await new Minter(env.config).resume();
+		const [b] = await env.stores.batches.listBatches();
+		expect(b.state).to.equal(BatchState.Finalized);
+		expect(b.block!.header).to.not.equal(stopped.block!.header);
+		expect(env.wallet.funds).to.equal(1);
+		expect(env.wallet.broadcastTxids().size).to.equal(1);
+		await verifyAll(env, TransitionVersion.V1);
+	});
 });
