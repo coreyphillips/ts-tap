@@ -3,3 +3,8 @@ export * from './types';
 export * from './genesis';
 export * from './codec';
 export * from './burn';
+export * from './commitment';
+export * from './predicates';
+export * from './alt-leaf';
+export * from './spender';
+export * from './group-key';

@@ -20,7 +20,8 @@ export const TAPROOT_ASSETS_MARKER = sha256(
 	Buffer.from(TAPROOT_ASSETS_MARKER_TAG, 'utf8')
 );
 
-const V2_COMMITMENT_TAG = sha256(
+/** sha256("taproot-assets:194243"), the tag that opens a V2 commitment leaf. */
+export const V2_COMMITMENT_TAG = sha256(
 	Buffer.from(`${TAPROOT_ASSETS_MARKER_TAG}:194243`, 'utf8')
 );
 
