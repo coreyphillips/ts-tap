@@ -489,15 +489,15 @@ const executeTapscript = (
 					break;
 				case Op.OP_2DUP:
 					need(2, op);
-					stack.push(peek(1), peek(1));
+					stack.push(peek(1), peek(0));
 					break;
 				case Op.OP_3DUP:
 					need(3, op);
-					stack.push(peek(2), peek(2), peek(2));
+					stack.push(peek(2), peek(1), peek(0));
 					break;
 				case Op.OP_2OVER:
 					need(4, op);
-					stack.push(peek(3), peek(3));
+					stack.push(peek(3), peek(2));
 					break;
 				case Op.OP_2ROT: {
 					need(6, op);

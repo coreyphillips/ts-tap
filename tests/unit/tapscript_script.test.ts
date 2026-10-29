@@ -262,6 +262,31 @@ describe('tapscript interpreter', () => {
 		});
 	});
 
+	describe('stack duplication', () => {
+		for (const [op, input, expected] of [
+			['OP_2DUP', [1, 2], [1, 2, 1, 2]],
+			['OP_3DUP', [1, 2, 3], [1, 2, 3, 1, 2, 3]],
+			['OP_2OVER', [1, 2, 3, 4], [1, 2, 3, 4, 1, 2]]
+		] as const) {
+			it(`${op} duplicates distinct items in order`, () => {
+				const checks = [...expected]
+					.reverse()
+					.flatMap((n) => [num(n), Op.OP_EQUALVERIFY]);
+				leafSpend(script(Op[op], ...checks, Op.OP_1)).run(input.map(num));
+			});
+		}
+
+		it('rejects equality of distinct items copied by OP_2DUP', () => {
+			expectCode(
+				() =>
+					leafSpend(
+						script(Op.OP_2DUP, Op.OP_EQUALVERIFY, Op.OP_2DROP, Op.OP_1)
+					).run([num(1), num(2)]),
+				ScriptErrorCode.EqualVerify
+			);
+		});
+	});
+
 	describe('MINIMALIF', () => {
 		const leaf = script(Op.OP_IF, Op.OP_1, Op.OP_ELSE, Op.OP_1, Op.OP_ENDIF);
 		it('accepts empty and 0x01 arguments', () => {

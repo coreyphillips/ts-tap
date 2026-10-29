@@ -76,7 +76,7 @@ export const genChallengeNums = (challengeBytes?: Buffer): Buffer => {
 	const tweak = Buffer.from(c.toString(16).padStart(64, '0'), 'hex');
 	const res = ecc.pointAddScalar(NUMS_KEY, tweak, true);
 	if (!res) throw new TapError(ProofErrorCode.InvalidChallengeWitness);
-	return Buffer.from(res);
+	return Buffer.concat([Buffer.from([0x02]), res.subarray(1)]);
 };
 
 /**

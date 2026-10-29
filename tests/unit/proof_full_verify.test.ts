@@ -8,7 +8,11 @@ import {
 	verifyProofIntegrity,
 	type VerifierContext
 } from '../../src/proof/verifier';
-import { verifyFile, verifyProof } from '../../src/proof/verify';
+import {
+	createOwnershipProofAsset,
+	verifyFile,
+	verifyProof
+} from '../../src/proof/verify';
 import { Engine, VmErrorCode } from '../../src/vm';
 import { newInputSet } from '../../src/tapscript';
 import { assetId } from '../../src/asset/commitment';
@@ -79,6 +83,16 @@ describe('full proof verification (step 8)', () => {
 			skipChainVerification: p.blockHeight === 0
 		});
 		expect(snap.asset).to.equal(p.asset);
+	});
+
+	it('normalizes an odd challenge key in the ownership asset', () => {
+		const p = decodeProof(hexFile('ownership-proof.hex'));
+		const challenge = Buffer.alloc(32);
+		challenge[31] = 1;
+		const { asset } = createOwnershipProofAsset(p.asset, challenge);
+		expect(asset.scriptKey.toString('hex')).to.equal(
+			'02916fd48212bfcd35c1858e527d783c6b1861a1f870d29f554e0b3f945b27098c'
+		);
 	});
 
 	it('a tampered challenge witness fails', async () => {
