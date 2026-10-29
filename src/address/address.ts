@@ -138,7 +138,7 @@ export const encodeAddressRecords = (a: TapAddress): Buffer => {
  * absolute URI or an absolute path. This checks the same shape without
  * depending on a URL implementation, and keeps the string verbatim.
  */
-const checkProofCourierAddr = (s: string): string => {
+export const checkProofCourierAddr = (s: string): string => {
 	// Go's url package rejects ASCII control characters anywhere in the URL.
 	const hasCtl = [...s].some((ch) => {
 		const c = ch.charCodeAt(0);

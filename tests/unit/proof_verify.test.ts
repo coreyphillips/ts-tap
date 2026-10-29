@@ -525,7 +525,13 @@ describe('proof integrity verification', function () {
 			const p = regtestProof(CONFIRMED_SPLIT);
 			const opts = { skipChainVerification: true };
 			const tip = (h: number): VerifierContext =>
-				at(100, { chainLookup: { currentHeight: async () => h } });
+				at(100, {
+					chainLookup: {
+						currentHeight: async () => h,
+						txBlockHeight: async () => 0,
+						meanBlockTimestamp: async () => 0
+					}
+				});
 			await verifyProofIntegrity(p, tip(98), opts);
 			await expectCode(
 				verifyProofIntegrity(p, tip(99), opts),

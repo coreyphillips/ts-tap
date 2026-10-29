@@ -133,6 +133,8 @@ const VECTOR_SHA256: Record<string, string> = {
 		'94bf6940d488080f205e31b3db60da354cfb087fe6da36e2ebe0b698e8d52fb3',
 	'ownership-proof.hex':
 		'39664956c056140b53ddbf6a9641b757165b5885c6f9b00dc7fb82860e1ac4e2',
+	'packet.hex':
+		'5d7baa9d924277bf49278b6968282417191f908399cf114da176aa7f483621cd',
 	'proof-file.hex':
 		'01ca22b9e251e0bd1909a32b960fc711af0664a8e6871862b110cd16840e2568',
 	'proof-invalid-json-meta-reveal.hex':
@@ -144,7 +146,15 @@ const VECTOR_SHA256: Record<string, string> = {
 	'proof_tlv_encoding_generated.json':
 		'909080248b1f7312da9cc0805b0b60d58ae36a0e5618150717741883f1a2f58c',
 	'proof_tlv_encoding_regtest.json':
-		'5bbc3bfe6066b0ab1f7ee74ca216f0e9cb17f26203e4f37636a1a3e85bb8369a'
+		'5bbc3bfe6066b0ab1f7ee74ca216f0e9cb17f26203e4f37636a1a3e85bb8369a',
+	'psbt_encoding_error_cases.json':
+		'8fc99295ddab72c15b1010ec25c0676d7a8d0fb280491bd22e68b5b17c5004f4',
+	'psbt_encoding_generated.json':
+		'e1f4804e4772f97cf2e2c52c9cf9260e9e79b3090dfad9d92a34172296da517a',
+	'vm_validation_generated.json':
+		'505cbcd2271557febebca06dacac6fcfe41a9df71e72014b3c4ac166ef4936af',
+	'vm_validation_generated_error_cases.json':
+		'24856990e4f59d9b2e90ff5811d097907a2371d311f237599cd7b3af8cceb11d'
 };
 
 describe('vendored vectors', () => {

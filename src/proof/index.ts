@@ -7,3 +7,4 @@ export * from './proof';
 export * from './file';
 export * from './activation';
 export * from './verifier';
+export * from './verify';
