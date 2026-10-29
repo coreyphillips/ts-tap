@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { TapError, isTapError } from '../../src/errors';
 import { KeyErrorCode, ecc } from '../../src/crypto/keys';
 import { sha256 } from '../../src/encoding';
+import { newAltLeaf } from '../../src/asset/alt-leaf';
 import { assetId } from '../../src/asset/commitment';
 import { ZERO_PREV_ID } from '../../src/asset/predicates';
 import {
@@ -200,7 +201,13 @@ const mint = (): Mint => {
 const transfer = (
 	m: Mint,
 	sign: (sighash: Buffer) => Buffer,
-	opts: { version?: number; stxoLeaves?: boolean; spenderLeaves?: boolean } = {}
+	opts: {
+		version?: number;
+		stxoLeaves?: boolean;
+		spenderLeaves?: boolean;
+		/** Commits a leaf with a witness at the STXO leaf's key instead. */
+		wrongStxoLeaf?: boolean;
+	} = {}
 ): Proof => {
 	const prev = m.proofs.find(
 		(p) => p.asset.genesis.type === AssetType.Normal
@@ -226,7 +233,16 @@ const transfer = (
 	const commitment = TapCommitment.fromAssets(TapCommitmentVersion.V2, [
 		newAsset
 	]);
-	if (opts.stxoLeaves ?? true) commitment.mergeAltLeaves(collectSTXO(newAsset));
+	if (opts.wrongStxoLeaf) {
+		const [stxo] = collectSTXO(newAsset);
+		commitment.mergeAltLeaves([
+			newAltLeaf(stxo.scriptKey, stxo.scriptVersion, [
+				{ txWitness: [Buffer.from([0x01])] }
+			])
+		]);
+	} else if (opts.stxoLeaves ?? true) {
+		commitment.mergeAltLeaves(collectSTXO(newAsset));
+	}
 	if (opts.spenderLeaves) commitment.mergeAltLeaves(collectSpenders(newAsset));
 	const outputs: AnchorOutput[] = [
 		{ outputIndex: 0, internalKey: pub(priv(4)) },
@@ -498,6 +514,14 @@ describe('V1 transition proofs', () => {
 		expectCode(
 			() => transfer(m, schnorr(mintKey), { stxoLeaves: false }),
 			ProofErrorCode.StxoLeafNotCommitted
+		);
+	});
+
+	it('a V1 transfer whose output commits another leaf at the STXO key fails with a stable code', () => {
+		const m = mint();
+		expectCode(
+			() => transfer(m, schnorr(mintKey), { wrongStxoLeaf: true }),
+			ProofErrorCode.StxoLeafMismatch
 		);
 	});
 

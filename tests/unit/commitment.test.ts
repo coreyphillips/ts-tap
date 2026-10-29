@@ -197,6 +197,25 @@ describe('AssetCommitment', () => {
 		expect(leaf.nodeSum()).to.equal(1000n);
 	});
 
+	it('copies its assets, so changing a copied asset leaves the original alone', () => {
+		const a = makeAsset(g, 'k1');
+		a.prevWitnesses = [{ txWitness: [Buffer.from([1])] }];
+		const c = AssetCommitment.fromAssets([a]);
+		const root = c.root();
+		const hash = Buffer.from(a.genesis.firstPrevOut.hash);
+		const copy = c.copy();
+		expect(copy.root()).to.deep.equal(root);
+		const [copied] = copy.assets();
+		expect(copied).to.deep.equal(a);
+		copied.amount = 1n;
+		copied.prevWitnesses[0].txWitness[0][0] = 2;
+		copied.genesis.firstPrevOut.hash[0] ^= 1;
+		expect(a.amount).to.equal(1000n);
+		expect(a.prevWitnesses[0].txWitness[0][0]).to.equal(1);
+		expect(a.genesis.firstPrevOut.hash).to.deep.equal(hash);
+		expect(c.root()).to.deep.equal(root);
+	});
+
 	it('fails on a uint64 sum overflow', () => {
 		const max = (1n << 64n) - 1n;
 		const a = makeAsset(g, 'k1', { amount: max });

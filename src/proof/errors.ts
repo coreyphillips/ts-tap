@@ -127,6 +127,8 @@ export const ProofErrorCode = {
 	UnsupportedTapscriptSibling: 'ERR_PROOF_UNSUPPORTED_TAPSCRIPT_SIBLING',
 	/** A V1 transfer proof needs an STXO leaf the root's output does not commit to. */
 	StxoLeafNotCommitted: 'ERR_PROOF_STXO_LEAF_NOT_COMMITTED',
+	/** The root's output commits to another leaf at an STXO leaf's key. */
+	StxoLeafMismatch: 'ERR_PROOF_STXO_LEAF_MISMATCH',
 	/** The root's output commits to spender leaves for only some inputs, or for another asset. */
 	SpenderLeafMismatch: 'ERR_PROOF_SPENDER_LEAF_MISMATCH'
 } as const;

@@ -9,6 +9,7 @@ import {
 	isSameGroup,
 	tapCommitmentKey
 } from '../asset/commitment';
+import { copyAsset } from '../asset/copy';
 import type { Asset } from '../asset/types';
 import { CommitmentErrorCode } from './errors';
 
@@ -206,12 +207,15 @@ export class AssetCommitment {
 		return this.assetMap?.get(keyHex(assetKey));
 	}
 
-	/** A copy with its own tree. */
+	/**
+	 * A copy with its own tree and its own copies of the assets, so changing
+	 * an asset of one does not change the other.
+	 */
 	copy(): AssetCommitment {
 		if (!this.assetMap || this.assetMap.size === 0) {
 			return AssetCommitment.fromRoot(this.version, this.tapKey, this.treeRoot);
 		}
-		return AssetCommitment.fromAssets(this.assets());
+		return AssetCommitment.fromAssets(this.assets().map(copyAsset));
 	}
 
 	/** Upserts every asset of `other` into this commitment. */
