@@ -7,6 +7,7 @@ import {
 	expectLength,
 	readU16Exact,
 	readU8Exact,
+	u8,
 	type TlvRecord
 } from '../encoding';
 import { parseCompressedPubKey } from '../crypto';
@@ -84,7 +85,12 @@ export const encodeGenesis = (g: Genesis): Buffer => {
 
 export const readGenesis = (r: ByteReader): Genesis => {
 	const firstPrevOut = readOutPoint(r);
-	const tag = readInlineVarBytes(r, MAX_ASSET_NAME_LENGTH).toString('utf8');
+	const rawTag = readInlineVarBytes(r, MAX_ASSET_NAME_LENGTH);
+	const tag = rawTag.toString('utf8');
+	// Malformed UTF-8 would come back re-encoded and change the asset ID.
+	if (!Buffer.from(tag, 'utf8').equals(rawTag)) {
+		throw new TapError(AssetErrorCode.InvalidRecord, 'tag is not valid UTF-8');
+	}
 	const metaHash = r.readBytes(32);
 	const outputIndex = r.readU32();
 	const type = r.readU8();
@@ -238,9 +244,9 @@ const readBigSizeExact = (b: Buffer): bigint =>
 /** The records an asset encodes to, unknown odd types included, unsorted. */
 const assetRecords = (a: Asset, encodeType: EncodeType): TlvRecord[] => {
 	const records: TlvRecord[] = [
-		{ type: AssetLeafType.Version, value: Buffer.from([a.version]) },
+		{ type: AssetLeafType.Version, value: u8(a.version) },
 		{ type: AssetLeafType.Genesis, value: encodeGenesis(a.genesis) },
-		{ type: AssetLeafType.Type, value: Buffer.from([a.genesis.type]) },
+		{ type: AssetLeafType.Type, value: u8(a.genesis.type) },
 		{ type: AssetLeafType.Amount, value: bigSize(a.amount) }
 	];
 	if (a.lockTime > 0n) {

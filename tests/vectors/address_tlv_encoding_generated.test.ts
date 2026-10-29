@@ -99,6 +99,15 @@ describe('address_tlv_encoding_generated.json', () => {
 			.with.property('code', 'ERR_ADDRESS_MISMATCHED_HRP');
 	});
 
+	it('rejects a version that is not a byte', () => {
+		for (const version of [256, 1.5, NaN]) {
+			const a = { ...decodeAddress(cases[0].expected), version };
+			expect(() => encodeAddress(a))
+				.to.throw()
+				.with.property('code', 'ERR_INTEGER_OVERFLOW');
+		}
+	});
+
 	it('rejects a corrupted checksum', () => {
 		const s = cases[0].expected;
 		const last = s[s.length - 1] === 'q' ? 'p' : 'q';

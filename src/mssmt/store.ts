@@ -1,7 +1,7 @@
 import { TapError } from '../errors';
 import { MssmtErrorCode } from './errors';
 import type { CompactedLeafNode, LeafNode, Node } from './node';
-import { BranchNode, EMPTY_TREE } from './node';
+import { BranchNode, EMPTY_TREE, MAX_TREE_LEVELS } from './node';
 
 /**
  * Storage behind a tree. Nodes are addressed by hash. A store is free to drop
@@ -84,8 +84,10 @@ export class MemoryTreeStore implements TreeStore {
 		const empty = EMPTY_TREE[height];
 		if (hash.equals(empty.nodeHash())) return empty;
 		const k = hash.toString('latin1');
+		// A 64-byte leaf can hash the same as a branch, so a branch never
+		// stands in for a node at leaf height.
 		const n =
-			this.branches.get(k)?.node ??
+			(height < MAX_TREE_LEVELS ? this.branches.get(k)?.node : undefined) ??
 			this.compactedLeaves.get(k)?.node ??
 			this.leaves.get(k)?.node;
 		if (!n) {

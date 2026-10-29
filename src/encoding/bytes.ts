@@ -124,6 +124,13 @@ export class ByteWriter {
 	private readonly parts: Buffer[] = [];
 
 	writeU8(v: number): this {
+		// writeUInt8 would store 1.5 as 1 and NaN as 0.
+		if (!Number.isInteger(v) || v < 0 || v > 0xff) {
+			throw new TapError(
+				EncodingErrorCode.IntegerOverflow,
+				`${v} is not a uint8`
+			);
+		}
 		const b = Buffer.alloc(1);
 		b.writeUInt8(v);
 		this.parts.push(b);

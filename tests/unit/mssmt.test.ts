@@ -94,6 +94,51 @@ describe('mssmt', () => {
 		expect([cs.numBranches, cs.numCompactedLeaves]).to.deep.equal([0, 0]);
 	});
 
+	it('tells apart identical compacted leaves at different keys', () => {
+		// Below bit 0 the two keys agree, so their compacted leaves hash the
+		// same and the store shares one node between them.
+		const k1 = Buffer.alloc(32);
+		const k2 = Buffer.alloc(32);
+		k2[0] = 1;
+		const k3 = Buffer.alloc(32);
+		k3[0] = 0x81;
+		const same = new LeafNode(Buffer.from('dup'), 7n);
+		const repl = new LeafNode(Buffer.from('replacement'), 9n);
+		for (const [key, leaf, sum] of [
+			[k2, EMPTY_LEAF_NODE, 7n],
+			[k2, repl, 16n],
+			[k3, repl, 23n]
+		] as const) {
+			const full = new FullTree().insert(k1, same).insert(k2, same);
+			const compact = new CompactedTree().insert(k1, same).insert(k2, same);
+			full.insert(key, leaf);
+			compact.insert(key, leaf);
+			expect(compact.root().nodeSum()).to.equal(sum);
+			expect(compact.root().nodeHash().equals(full.root().nodeHash())).to.equal(
+				true
+			);
+			expect(
+				verifyMerkleProof(key, leaf, compact.merkleProof(key), compact.root())
+			).to.equal(true);
+		}
+	});
+
+	it('finds a leaf that hashes the same as a branch', () => {
+		const leaf = new LeafNode(Buffer.from('a'), 5n);
+		// The bottom branch above `leaf`, rebuilt as a 64-byte leaf.
+		const twin = new LeafNode(
+			Buffer.concat([leaf.nodeHash(), EMPTY_LEAF_NODE.nodeHash()]),
+			5n
+		);
+		const tree = new FullTree().insert(Buffer.alloc(32, 1), leaf);
+		const root = tree.root().nodeHash();
+		const key = Buffer.alloc(32, 2);
+		tree.insert(key, twin);
+		expect(tree.get(key).value.equals(twin.value)).to.equal(true);
+		tree.delete(key);
+		expect(tree.root().nodeHash().equals(root)).to.equal(true);
+	});
+
 	it('round-trips compressed proofs', () => {
 		const rand = prng(2);
 		const tree = new CompactedTree();

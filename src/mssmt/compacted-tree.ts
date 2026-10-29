@@ -23,6 +23,19 @@ const stepOrder = (
 ): [Node, Node] =>
 	bitIndex(height, key) === 0 ? [left, right] : [right, left];
 
+/** `suffix` with its first `bits` key bits taken from `prefix`. */
+const withPrefix = (prefix: Buffer, suffix: Buffer, bits: number): Buffer => {
+	const k = Buffer.from(suffix);
+	const whole = bits >> 3;
+	prefix.copy(k, 0, 0, whole);
+	const rem = bits & 7;
+	if (rem) {
+		const mask = (1 << rem) - 1;
+		k[whole] = (prefix[whole] & mask) | (suffix[whole] & ~mask);
+	}
+	return k;
+};
+
 /**
  * A tree that stores a subtree holding a single leaf as one compacted leaf
  * instead of a path of branches. Roots and proofs match `FullTree` exactly.
@@ -116,13 +129,17 @@ export class CompactedTree implements Tree {
 
 		let newNode: Node;
 		if (next instanceof CompactedLeafNode) {
-			if (!key.equals(next.key) && leaf.isEmpty()) {
+			// The store shares compacted leaves by hash, which commits only to
+			// the key bits from nextHeight down, so next.key can belong to
+			// another position. The bits above come from the path walked here.
+			const nextKey = withPrefix(key, next.key, nextHeight);
+			if (!key.equals(nextKey) && leaf.isEmpty()) {
 				// Deleting a key that is not here.
 				newNode = next;
 			} else {
 				const h = next.nodeHash();
 				muts.push((s) => s.deleteCompactedLeaf(h));
-				if (key.equals(next.key)) {
+				if (key.equals(nextKey)) {
 					if (leaf.isEmpty()) {
 						newNode = EMPTY_TREE[nextHeight];
 					} else {
@@ -131,14 +148,7 @@ export class CompactedTree implements Tree {
 						newNode = nl;
 					}
 				} else {
-					newNode = this.merge(
-						nextHeight,
-						key,
-						leaf,
-						next.key,
-						next.leaf,
-						muts
-					);
+					newNode = this.merge(nextHeight, key, leaf, nextKey, next.leaf, muts);
 				}
 			}
 		} else if (next === EMPTY_TREE[nextHeight]) {

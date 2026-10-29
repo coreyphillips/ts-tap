@@ -8,7 +8,8 @@ import {
 	encodeTlvStreamSorted,
 	expectLength,
 	partitionTlv,
-	readU8Exact
+	readU8Exact,
+	u8
 } from '../encoding';
 import type { TlvRecord } from '../encoding';
 import { parseCompressedPubKey } from '../crypto/keys';
@@ -90,8 +91,8 @@ const keyRecord = (type: bigint, key: Buffer): TlvRecord => ({
 /** The TLV stream Go's Tap.Encode writes. */
 export const encodeAddressRecords = (a: TapAddress): Buffer => {
 	const records: TlvRecord[] = [
-		{ type: AddressTlvType.Version, value: Buffer.from([a.version]) },
-		{ type: AddressTlvType.AssetVersion, value: Buffer.from([a.assetVersion]) }
+		{ type: AddressTlvType.Version, value: u8(a.version) },
+		{ type: AddressTlvType.AssetVersion, value: u8(a.assetVersion) }
 	];
 	// An all-zero asset ID is the decode default, so it is left out.
 	if (!expectLength(a.assetId, 32, 'asset ID').equals(ZERO_ID)) {

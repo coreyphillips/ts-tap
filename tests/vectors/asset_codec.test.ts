@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 import {
+	AssetErrorCode,
 	decodeAsset,
 	encodeAsset,
 	encodeAssetNoWitness,
@@ -47,6 +48,24 @@ describe('asset codec', () => {
 		expect(
 			codeOf(() => decodeAsset(minimal.subarray(0, minimal.length - 1)))
 		).to.equal(EncodingErrorCode.Truncated);
+	});
+
+	it('rejects a tag that is not valid UTF-8', () => {
+		const a = decodeAsset(minimal);
+		a.genesis.tag = 'tag-to-corrupt';
+		const b = encodeAsset(a);
+		b[b.indexOf('tag-to-corrupt')] = 0xff;
+		expect(codeOf(() => decodeAsset(b))).to.equal(AssetErrorCode.InvalidRecord);
+	});
+
+	it('rejects a version that is not a byte', () => {
+		for (const v of [256, 1.5, NaN]) {
+			const a = decodeAsset(minimal);
+			a.version = v;
+			expect(codeOf(() => encodeAsset(a))).to.equal(
+				EncodingErrorCode.IntegerOverflow
+			);
+		}
 	});
 
 	it('leaves witness stacks out of the no-witness encoding only', () => {
