@@ -24,7 +24,23 @@ export const AddressErrorCode = {
 	/** A group key had the wrong length. */
 	InvalidGroupKeyLength: 'ERR_ADDRESS_INVALID_GROUP_KEY_LENGTH',
 	/** An asset ID was not 32 bytes. */
-	InvalidAssetIdLength: 'ERR_ADDRESS_INVALID_ASSET_ID_LENGTH'
+	InvalidAssetIdLength: 'ERR_ADDRESS_INVALID_ASSET_ID_LENGTH',
+	/** A collectible address must ask for exactly one unit. */
+	InvalidAmountCollectible: 'ERR_ADDRESS_INVALID_AMOUNT_COLLECTIBLE',
+	/** A V0 or V1 address for a normal asset must ask for a non-zero amount. */
+	InvalidAmountNormal: 'ERR_ADDRESS_INVALID_AMOUNT_NORMAL',
+	/** The amount does not fit in a uint64. */
+	InvalidAmount: 'ERR_ADDRESS_INVALID_AMOUNT',
+	/** The genesis asset type is neither normal nor collectible. */
+	UnsupportedAssetType: 'ERR_ADDRESS_UNSUPPORTED_ASSET_TYPE',
+	/** The proof courier scheme is not one tapd knows. */
+	UnknownProofCourierProtocol: 'ERR_ADDRESS_UNKNOWN_PROOF_COURIER_PROTOCOL',
+	/** The proof courier address has no port. */
+	MissingProofCourierPort: 'ERR_ADDRESS_MISSING_PROOF_COURIER_PORT',
+	/** The genesis given does not hash to the address's asset ID. */
+	GenesisMismatch: 'ERR_ADDRESS_GENESIS_MISMATCH',
+	/** V2 addresses derive a fresh output per send, so have no fixed output. */
+	NoFixedOutput: 'ERR_ADDRESS_NO_FIXED_OUTPUT'
 } as const;
 
 export type AddressErrorCode =

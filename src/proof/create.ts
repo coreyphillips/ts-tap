@@ -1,0 +1,326 @@
+import { TapError } from '../errors';
+import { parseCompressedPubKey } from '../crypto/keys';
+import type { Asset, OutPoint } from '../asset/types';
+import { assetCommitmentKey, tapCommitmentKey } from '../asset/commitment';
+import { genesisId } from '../asset/genesis';
+import { hasSplitCommitmentWitness, isAltLeaf } from '../asset/predicates';
+import type { GroupKeyReveal } from '../asset/group-key';
+import type { TapCommitment } from '../commitment/tap-commitment';
+import {
+	TapscriptPreimageType,
+	tapscriptPreimageTapHash,
+	type TapscriptPreimage
+} from '../commitment/tapscript';
+import { ProofErrorCode } from './errors';
+import type { File } from './file';
+import { newTxMerkleProof, type TxMerkleProof } from './merkle';
+import type { MetaReveal } from './meta';
+import { TransitionVersion, type Proof } from './proof';
+import {
+	tapscriptProofDeriveTaprootKey,
+	taprootOutputKey,
+	type TaprootProof,
+	type TapscriptProof
+} from './taproot';
+import type { BlockHeader, MsgTx } from './tx';
+
+/**
+ * One P2TR output of an anchor transaction as its creator knows it. An output
+ * with a commitment holds assets; one without is a BIP 86 output, or commits
+ * to a single tapscript leaf when it has a sibling.
+ */
+export interface AnchorOutput {
+	outputIndex: number;
+	/** 33-byte compressed internal key. */
+	internalKey: Buffer;
+	commitment?: TapCommitment;
+	tapscriptSibling?: TapscriptPreimage;
+}
+
+/** Where the anchor transaction was confirmed. */
+export interface AnchorBlock {
+	header: BlockHeader;
+	height: number;
+	/** The transaction's merkle branch, e.g. from Electrum's get_merkle. */
+	txMerkleProof?: TxMerkleProof;
+	/** Every transaction of the block, to build the branch from. */
+	transactions?: MsgTx[];
+	/** Index of the anchor transaction in `transactions`. */
+	txIndex?: number;
+}
+
+const invalidAnchor = (msg: string): TapError =>
+	new TapError(ProofErrorCode.InvalidAnchorOutput, msg);
+
+const isP2TR = (pkScript: Buffer): boolean =>
+	pkScript.length === 34 && pkScript[0] === 0x51 && pkScript[1] === 0x20;
+
+const tapscriptProofFor = (o: AnchorOutput): TapscriptProof => {
+	const s = o.tapscriptSibling;
+	if (!s) return { bip86: true, unknownOddTypes: [] };
+	// A lone branch would need its two children, which a preimage does not
+	// carry, so only a single leaf can be proven here.
+	if (s.type !== TapscriptPreimageType.Leaf) {
+		throw new TapError(ProofErrorCode.UnsupportedTapscriptSibling);
+	}
+	return { tapPreimage1: s, bip86: false, unknownOddTypes: [] };
+};
+
+/** The output key (0x02 || x) the described output pays to. */
+export const anchorOutputKey = (o: AnchorOutput): Buffer => {
+	parseCompressedPubKey(o.internalKey, 'internal key');
+	if (!o.commitment) {
+		return tapscriptProofDeriveTaprootKey(tapscriptProofFor(o), o.internalKey);
+	}
+	const sibling = o.tapscriptSibling
+		? tapscriptPreimageTapHash(o.tapscriptSibling)
+		: undefined;
+	return taprootOutputKey(o.internalKey, o.commitment.tapscriptRoot(sibling));
+};
+
+/**
+ * Checks that `outputs` describes every P2TR output of `tx` and nothing else,
+ * each with the key it actually pays to. A proof built from a wrong
+ * description would fail verification much later, far from the cause.
+ */
+const describedOutputs = (
+	tx: MsgTx,
+	outputs: readonly AnchorOutput[]
+): Map<number, AnchorOutput> => {
+	const byIndex = new Map<number, AnchorOutput>();
+	for (const o of outputs) {
+		const out = tx.txOut[o.outputIndex];
+		if (!out || !isP2TR(out.pkScript)) {
+			throw invalidAnchor(`output ${o.outputIndex} is not a P2TR output`);
+		}
+		if (byIndex.has(o.outputIndex)) {
+			throw invalidAnchor(`output ${o.outputIndex} described twice`);
+		}
+		if (!anchorOutputKey(o).subarray(1).equals(out.pkScript.subarray(2))) {
+			throw invalidAnchor(`output ${o.outputIndex} pays to another key`);
+		}
+		byIndex.set(o.outputIndex, o);
+	}
+	tx.txOut.forEach((out, i) => {
+		if (isP2TR(out.pkScript) && !byIndex.has(i)) {
+			throw invalidAnchor(`P2TR output ${i} is not described`);
+		}
+	});
+	return byIndex;
+};
+
+const anchorMerkleProof = (b: AnchorBlock): TxMerkleProof => {
+	if (b.txMerkleProof) return b.txMerkleProof;
+	if (!b.transactions || b.txIndex === undefined) {
+		throw new TapError(
+			ProofErrorCode.InvalidMerkleProof,
+			'anchor block has neither a merkle proof nor its transactions'
+		);
+	}
+	return newTxMerkleProof(b.transactions, b.txIndex);
+};
+
+/** The inclusion proof of `asset` in the output that commits to it. */
+export const createInclusionProof = (
+	asset: Asset,
+	o: AnchorOutput
+): TaprootProof => {
+	if (!o.commitment) {
+		throw new TapError(
+			ProofErrorCode.AssetNotCommitted,
+			'output has no assets'
+		);
+	}
+	const { asset: found, proof } = o.commitment.proof(
+		tapCommitmentKey(asset),
+		assetCommitmentKey(asset)
+	);
+	if (!found) throw new TapError(ProofErrorCode.AssetNotCommitted);
+	return {
+		outputIndex: o.outputIndex,
+		internalKey: o.internalKey,
+		commitmentProof: {
+			proof,
+			tapSiblingPreimage: o.tapscriptSibling,
+			stxoProofs: new Map(),
+			spenderProofs: new Map(),
+			unknownOddTypes: []
+		},
+		unknownOddTypes: []
+	};
+};
+
+/**
+ * Exclusion proofs of `asset` for every P2TR output of `tx` but `skip`: a
+ * commitment exclusion proof where the output holds assets, a tapscript
+ * proof where it holds none.
+ */
+export const createExclusionProofs = (
+	asset: Asset,
+	tx: MsgTx,
+	outputs: readonly AnchorOutput[],
+	skip: number
+): TaprootProof[] => {
+	const byIndex = describedOutputs(tx, outputs);
+	const proofs: TaprootProof[] = [];
+	for (const [idx, o] of [...byIndex].sort((a, b) => a[0] - b[0])) {
+		if (idx === skip) continue;
+		if (!o.commitment) {
+			proofs.push({
+				outputIndex: idx,
+				internalKey: o.internalKey,
+				tapscriptProof: tapscriptProofFor(o),
+				unknownOddTypes: []
+			});
+			continue;
+		}
+		const { asset: found, proof } = o.commitment.proof(
+			tapCommitmentKey(asset),
+			assetCommitmentKey(asset)
+		);
+		if (found) {
+			throw invalidAnchor(`asset is also committed in output ${idx}`);
+		}
+		proofs.push({
+			outputIndex: idx,
+			internalKey: o.internalKey,
+			commitmentProof: {
+				proof,
+				tapSiblingPreimage: o.tapscriptSibling,
+				stxoProofs: new Map(),
+				spenderProofs: new Map(),
+				unknownOddTypes: []
+			},
+			unknownOddTypes: []
+		});
+	}
+	return proofs;
+};
+
+const requireOutput = (
+	byIndex: Map<number, AnchorOutput>,
+	idx: number
+): AnchorOutput => {
+	const o = byIndex.get(idx);
+	if (!o) throw invalidAnchor(`output ${idx} is not described`);
+	return o;
+};
+
+interface BaseParams {
+	block: AnchorBlock;
+	anchorTx: MsgTx;
+	/** Every P2TR output of `anchorTx`. */
+	outputs: AnchorOutput[];
+}
+
+const baseProof = (
+	p: BaseParams,
+	prevOut: OutPoint,
+	asset: Asset,
+	outputIndex: number
+): Proof => {
+	const byIndex = describedOutputs(p.anchorTx, p.outputs);
+	const o = requireOutput(byIndex, outputIndex);
+	return {
+		version: TransitionVersion.V0,
+		prevOut,
+		blockHeader: p.block.header,
+		blockHeight: p.block.height,
+		anchorTx: p.anchorTx,
+		txMerkleProof: anchorMerkleProof(p.block),
+		asset,
+		inclusionProof: createInclusionProof(asset, o),
+		exclusionProofs: createExclusionProofs(
+			asset,
+			p.anchorTx,
+			p.outputs,
+			outputIndex
+		),
+		additionalInputs: [],
+		altLeaves: o.commitment?.fetchAltLeaves() ?? [],
+		unknownOddTypes: []
+	};
+};
+
+export interface MintProofParams extends BaseParams {
+	/** The output holding the minted assets. */
+	outputIndex: number;
+	/** Meta reveals, keyed by the hex asset ID they belong to. */
+	metaReveals?: Map<string, MetaReveal>;
+	/**
+	 * Group key reveals, keyed by hex asset ID. Only a group anchor needs one;
+	 * a reissuance is proven against the known group instead.
+	 */
+	groupKeyReveals?: Map<string, GroupKeyReveal>;
+}
+
+/**
+ * The minting proof of every asset in the genesis output, as Go's
+ * NewMintingBlobs. The genesis point is the anchor transaction's first input.
+ * Each proof reveals the asset's genesis, and its meta and group key when
+ * given.
+ */
+export const createMintingProofs = (p: MintProofParams): Proof[] => {
+	const first = p.anchorTx.txIn[0];
+	if (!first) throw invalidAnchor('genesis transaction has no inputs');
+	const o = requireOutput(
+		describedOutputs(p.anchorTx, p.outputs),
+		p.outputIndex
+	);
+	if (!o.commitment) {
+		throw new TapError(
+			ProofErrorCode.AssetNotCommitted,
+			'output has no assets'
+		);
+	}
+	const assets = o.commitment.committedAssets().filter((a) => !isAltLeaf(a));
+	if (assets.length === 0) throw new TapError(ProofErrorCode.AssetNotCommitted);
+
+	return assets.map((asset) => {
+		const proof = baseProof(p, first.prevOut, asset, p.outputIndex);
+		const id = genesisId(asset.genesis).toString('hex');
+		proof.genesisReveal = asset.genesis;
+		const meta = p.metaReveals?.get(id);
+		if (meta) proof.metaReveal = meta;
+		const reveal = p.groupKeyReveals?.get(id);
+		if (reveal) proof.groupKeyReveal = reveal;
+		return proof;
+	});
+};
+
+export interface TransitionProofParams extends BaseParams {
+	/** The asset as it now exists, split commitment witness included. */
+	newAsset: Asset;
+	/** The output holding `newAsset`. */
+	outputIndex: number;
+	/** The outpoint the previous proof of this asset ends at. */
+	prevOut: OutPoint;
+	/** For a split, the output holding the split root asset. */
+	rootOutputIndex?: number;
+	/** Proof files of the other inputs the transition spends. */
+	additionalInputs?: File[];
+}
+
+/**
+ * The proof of one asset output of a transfer, as Go's
+ * CreateTransitionProof. A split asset also gets a proof of its root in the
+ * root's output. The output commitments must hold split assets without their
+ * split commitment witnesses, as tapsend commits them.
+ */
+export const createTransitionProof = (p: TransitionProofParams): Proof => {
+	const proof = baseProof(p, p.prevOut, p.newAsset, p.outputIndex);
+	proof.additionalInputs = p.additionalInputs ?? [];
+	if (hasSplitCommitmentWitness(p.newAsset)) {
+		if (p.rootOutputIndex === undefined) {
+			throw new TapError(ProofErrorCode.MissingSplitRootProof);
+		}
+		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+		const root = p.newAsset.prevWitnesses[0].splitCommitment!.rootAsset;
+		const rootOutput = requireOutput(
+			describedOutputs(p.anchorTx, p.outputs),
+			p.rootOutputIndex
+		);
+		proof.splitRootProof = createInclusionProof(root, rootOutput);
+	}
+	return proof;
+};
