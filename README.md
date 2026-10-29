@@ -4,64 +4,100 @@ A TypeScript implementation of the [Taproot Assets Protocol](https://github.com/
 (TAP), modelled on [rust-tap](https://github.com/coreyphillips/rust-tap) and
 built to be consumed by [beignet](https://github.com/coreyphillips/beignet).
 
-> **Not ready for mainnet.** This is phase 3 of a multi-phase port. It can
-> verify proofs and asset state transitions, but it cannot mint or send. Do
-> not use it to hold or move real assets.
+> **Not ready for mainnet.** ts-tap verifies Taproot Assets proofs. It can
+> also build the proofs for a mint or a transfer, but only once the asset
+> transactions have been built and signed elsewhere. It cannot build, sign or
+> fund those transactions, and it has no wallet flows, couriers or beignet
+> adapter. So it cannot mint, send, receive or burn on its own. Do not use it
+> to hold or move real assets.
 
-## Scope
+## Status
 
-Phase 1 covers the layers everything else builds on:
+What `main` can and cannot do. The remaining work is tracked in
+[#13](https://github.com/coreyphillips/ts-tap/issues/13), and every change for
+it updates this section.
 
-- `encoding`: BigSize, TLV streams and var bytes.
+| Layer             | Status            | Ground truth                                         |
+| ----------------- | ----------------- | ---------------------------------------------------- |
+| encoding          | Done              | BOLT 1 BigSize vectors, unit tests                   |
+| mssmt             | Done, in memory   | `mssmt_tree_*.json`, run on both trees               |
+| asset             | Done              | `asset_tlv_encoding_*.json`, `asset.hex`, burn key   |
+| address           | Done              | `address_tlv_encoding_*.json`, creation unit tests   |
+| commitment        | Done              | unit tests, through the proof vectors                |
+| proof             | Verify and create | `proof_tlv_encoding_*.json`, `*.hex`, creation tests |
+| tapscript         | Done              | VM vectors, interpreter unit tests                   |
+| vm                | Done              | `vm_validation_generated*.json`                      |
+| tappsbt           | Codec only        | `psbt_encoding_*.json`, `packet.hex`                 |
+| tapsend           | Not started       |                                                      |
+| stores            | Not started       |                                                      |
+| flows             | Not started       |                                                      |
+| couriers          | Not started       |                                                      |
+| beignet adapter   | Not started       |                                                      |
+| regtest, examples | Not started       |                                                      |
+
+### Done
+
+- `encoding`: BigSize, TLV streams and var bytes, and a URI parser that
+  follows Go's `url.ParseRequestURI` for courier addresses and canonical
+  universe URLs.
 - `mssmt`: the Merkle-Sum Sparse Merkle Tree, as a full tree and a compacted
   tree over a pluggable store, with inclusion and exclusion proofs in
   compressed form.
 - `asset`: genesis and asset ID, prev ID, script and group keys, witnesses,
-  split commitments, the asset TLV codec (V0 and V1) and burn key derivation.
-- `commitment`: the tapscript sibling preimage, which addresses need.
+  split commitments, the asset TLV codec (V0 and V1), commitment keys and
+  leaves, alt leaves, STXO and spender leaves, group key reveals (V0 and V1),
+  validation predicates, deep copies (`copyAsset`) and burn key derivation
+  (`deriveBurnKey`).
+- `commitment`: the tapscript sibling preimage, asset and tap commitments (V0,
+  V1 and V2), commitment proofs and split commitments.
 - `address`: the TAP address model, its bech32m codec (V0, V1 and V2), address
   creation with Go's checks, and the anchor output a V0 or V1 address expects.
-
-Phase 2 adds commitments and proofs:
-
-- `asset`: commitment keys and leaves, alt leaves, STXO and spender leaves,
-  group key reveals (V0 and V1) and validation predicates.
-- `commitment`: asset and tap commitments (V0, V1 and V2), commitment proofs
-  and split commitments.
 - `proof`: the anchor transaction, block header and transaction merkle proof,
-  meta reveals, proofs and proof files. `verifyProofIntegrity` and
-  `verifyFileIntegrity` run tapd's proof checks up to, but not including, the
-  state transition and challenge witness checks.
+  meta reveals, proofs and proof files.
+  - `verifyProofIntegrity` and `verifyFileIntegrity` run tapd's proof checks
+    up to the state transition.
+  - `verifyProof` and `verifyFile` add step 8, the state transition and
+    challenge witness checks.
+  - `createMintingProofs` and `createTransitionProof` build minting and
+    transfer proofs from anchor transactions built elsewhere. Proofs are V1 by
+    default, with STXO, spender, exclusion and root locator proofs.
+- `tapscript`: the virtual transaction, its BIP 341 sighash for key and script
+  spends, and a taproot witness verifier: key path, and script path with a
+  BIP 342 interpreter under btcd's standard verify flags.
+- `vm`: tapd's Taproot Asset VM (`Engine`), with split, witness and lock time
+  checks.
+- `tappsbt`: the vPSBT model and its BIP 174 codec, byte-exact with tapd. It
+  keeps btcd's standard PSBT input fields (`VInput.psbtFields`).
 
-Phase 3 adds the VM and vPSBTs:
+### Not done
 
-- `tapscript`: the virtual transaction and its BIP 341 sighash, and a
-  taproot witness verifier: key path, and script path with a BIP 342
-  interpreter under btcd's standard verify flags.
-- `vm`: tapd's Taproot Asset VM, with split, witness and lock time checks.
-- `proof`: `verifyProof` and `verifyFile` add step 8, the state transition
-  and challenge witness checks, to the integrity checks.
-- `tappsbt`: the vPSBT model and its BIP 174 codec, byte-exact with tapd.
-
-Proof creation, packet construction and signing, on-chain flows, the universe
-and asset channels are later phases.
-
-## Status
-
-| Layer      | Status       | Ground truth                                       |
-| ---------- | ------------ | -------------------------------------------------- |
-| encoding   | Done         | BOLT 1 BigSize vectors, unit tests                 |
-| mssmt      | Done         | `mssmt_tree_*.json`, run on both trees             |
-| asset      | Done         | `asset_tlv_encoding_*.json`, `asset.hex`, burn key |
-| address    | Done         | `address_tlv_encoding_*.json`, creation unit tests |
-| commitment | Done         | unit tests, through the proof vectors              |
-| proof      | Verify, create | `proof_tlv_encoding_*.json`, `*.hex`, creation tests |
-| tapscript  | Verify only  | VM vectors, interpreter unit tests                 |
-| vm         | Done         | `vm_validation_generated*.json`                    |
-| tappsbt    | Codec only   | `psbt_encoding_*.json`, `packet.hex`               |
-| on-chain   | Not started  |                                                    |
-| universe   | Not started  |                                                    |
-| channels   | Not started  |                                                    |
+- Packets and signing: there are no vPacket constructors (Go's
+  `FromAddresses`, `FromProofs`, `ForInteractiveSend`, `AddOutput` and
+  `OwnershipProofPacket`), no `tapsend` and no signer interface. Nothing
+  prepares output assets, signs a virtual transaction, builds output
+  commitments or the anchor transaction, allocates outputs or carries passive
+  assets.
+- Proofs: `CreateProofSuffix` is not ported. A V1 proof needs the STXO alt
+  leaves merged into the output commitment by hand. Group witnesses are not
+  built, and there are no tests for grouped mints, reissuance or passive
+  assets.
+- VM: `Engine.execute()` runs only inside proof verification. Go's
+  `vm.ValidateWitnesses` is not ported.
+- Burns: only the burn key is derived. Nothing builds a burn.
+- Stores: `TreeStore` and the MS-SMT trees are synchronous, with only an
+  in-memory store. There are no asset, proof, batch, mailbox, pending-anchor
+  or send-parcel stores.
+- Flows: there is no mint, send, receive or burn flow, and no proof file
+  import or export.
+- Couriers: there is no `universerpc` or `authmailbox+universerpc` courier and
+  no ECIES for the V2 send fragment. Addresses naming any courier, `hashmail`
+  included, decode and validate, but nothing delivers or fetches proofs.
+- URI parsing: the `parseRequestUri` cases have not been run against Go's
+  `url.ParseRequestURI`, so agreement with Go is unconfirmed.
+- beignet: there is no adapter, regtest stack, runnable example or
+  walkthrough. beignet cannot yet sign a key-path spend whose output key
+  commits to a tapscript root, which every asset anchor spend needs.
+- Out of scope: asset channels, RFQ, and running a universe server.
 
 ## Test vectors
 
