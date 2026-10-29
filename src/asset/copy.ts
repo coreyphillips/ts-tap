@@ -1,4 +1,5 @@
 import type { TlvRecord } from '../encoding';
+import { ComputedNode, Proof } from '../mssmt';
 import type {
 	Asset,
 	Genesis,
@@ -25,9 +26,13 @@ export const copyPrevId = (p: PrevId): PrevId => ({
 	scriptKey: Buffer.from(p.scriptKey)
 });
 
-// MS-SMT proofs are immutable, so the split commitment proof is shared.
+// nodeHash() hands out the node's own buffer, so the proof is copied too.
 const copySplitCommitment = (sc: SplitCommitment): SplitCommitment => ({
-	proof: sc.proof,
+	proof: new Proof(
+		sc.proof.nodes.map(
+			(n) => new ComputedNode(Buffer.from(n.nodeHash()), n.nodeSum())
+		)
+	),
 	rootAsset: copyAsset(sc.rootAsset)
 });
 
