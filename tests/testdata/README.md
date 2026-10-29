@@ -16,9 +16,14 @@ Original locations:
   `asset_burn_key_generated.json`, `asset.hex`: `asset/testdata/`
 - `address_tlv_encoding_generated.json`,
   `address_tlv_encoding_error_cases.json`: `address/testdata/`
+- `proof_tlv_encoding_generated.json`, `proof_tlv_encoding_regtest.json`,
+  `proof_tlv_encoding_error_cases.json`, `proof.hex`, `proof-file.hex`,
+  `ownership-proof.hex`, `proof-invalid-json-meta-reveal.hex`,
+  `12-tx-block.hex`, `70-tx-block.hex`, `odd-block.hex`: `proof/testdata/`
 
-These ten files are byte-identical to the copies rust-tap vendored from
-commit `d82c7b41`.
+The ten phase 1 files, and the first six proof files listed above, are
+byte-identical to the copies rust-tap vendored from commit `d82c7b41`. The
+proof testdata is also unchanged between the pinned commit and `v0.8.8`.
 
 Do NOT edit these files. They are the acceptance gate for wire-format
 compatibility: bytes produced by this library must be identical to the

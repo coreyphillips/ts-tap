@@ -4,9 +4,10 @@ A TypeScript implementation of the [Taproot Assets Protocol](https://github.com/
 (TAP), modelled on [rust-tap](https://github.com/coreyphillips/rust-tap) and
 built to be consumed by [beignet](https://github.com/coreyphillips/beignet).
 
-> **Not ready for mainnet.** This is phase 1 of a multi-phase port. It has
-> codecs and data structures only: it cannot mint, send, verify proofs or
-> validate asset transfers. Do not use it to hold or move real assets.
+> **Not ready for mainnet.** This is phase 2 of a multi-phase port. It has
+> codecs, commitments and proof integrity checks, but no VM: it cannot mint,
+> send or validate asset state transitions. Do not use it to hold or move real
+> assets.
 
 ## Scope
 
@@ -18,26 +19,37 @@ Phase 1 covers the layers everything else builds on:
   compressed form.
 - `asset`: genesis and asset ID, prev ID, script and group keys, witnesses,
   split commitments, the asset TLV codec (V0 and V1) and burn key derivation.
-- `commitment`: the tapscript sibling preimage only, which addresses need.
+- `commitment`: the tapscript sibling preimage, which addresses need.
 - `address`: the TAP address model and its bech32m codec (V0, V1 and V2).
 
-Commitments, proofs, the VM, vPSBTs, on-chain flows, the universe and asset
+Phase 2 adds commitments and proofs:
+
+- `asset`: commitment keys and leaves, alt leaves, STXO and spender leaves,
+  group key reveals (V0 and V1) and validation predicates.
+- `commitment`: asset and tap commitments (V0, V1 and V2), commitment proofs
+  and split commitments.
+- `proof`: the anchor transaction, block header and transaction merkle proof,
+  meta reveals, proofs and proof files. `verifyProofIntegrity` and
+  `verifyFileIntegrity` run tapd's proof checks up to, but not including, the
+  state transition and challenge witness checks, which need the VM.
+
+The VM, vPSBTs, proof creation, on-chain flows, the universe and asset
 channels are later phases.
 
 ## Status
 
-| Layer      | Status          | Ground truth                                       |
-| ---------- | --------------- | -------------------------------------------------- |
-| encoding   | Done            | BOLT 1 BigSize vectors, unit tests                 |
-| mssmt      | Done            | `mssmt_tree_*.json`, run on both trees             |
-| asset      | Done            | `asset_tlv_encoding_*.json`, `asset.hex`, burn key |
-| address    | Done            | `address_tlv_encoding_*.json`                      |
-| commitment | Sibling only    | covered through the address vectors                |
-| proof      | Not started     | `proof/testdata/` (phase 2)                        |
-| vm, vPSBT  | Not started     | `vm/testdata/`, `tappsbt/testdata/`                |
-| on-chain   | Not started     |                                                    |
-| universe   | Not started     |                                                    |
-| channels   | Not started     |                                                    |
+| Layer      | Status       | Ground truth                                       |
+| ---------- | ------------ | -------------------------------------------------- |
+| encoding   | Done         | BOLT 1 BigSize vectors, unit tests                 |
+| mssmt      | Done         | `mssmt_tree_*.json`, run on both trees             |
+| asset      | Done         | `asset_tlv_encoding_*.json`, `asset.hex`, burn key |
+| address    | Done         | `address_tlv_encoding_*.json`                      |
+| commitment | Done         | unit tests, through the proof vectors              |
+| proof      | No VM checks | `proof_tlv_encoding_*.json`, `*.hex` proofs/blocks |
+| vm, vPSBT  | Not started  | `vm/testdata/`, `tappsbt/testdata/`                |
+| on-chain   | Not started  |                                                    |
+| universe   | Not started  |                                                    |
+| channels   | Not started  |                                                    |
 
 ## Test vectors
 
