@@ -1,0 +1,630 @@
+import { TapError } from '../errors';
+import { assetId as idOf } from '../asset/commitment';
+import { decodeAsset, encodeAsset } from '../asset/codec';
+import { formatOutPoint, parseOutPoint } from '../asset/genesis';
+import {
+	decodeGroupKeyReveal,
+	encodeGroupKeyReveal,
+	type GroupKeyReveal
+} from '../asset/group-key';
+import type { Asset, OutPoint } from '../asset/types';
+import {
+	TapCommitment,
+	TapCommitmentVersion
+} from '../commitment/tap-commitment';
+import { networkActivationHeight } from '../proof/activation';
+import {
+	anchorOutputKey,
+	createMintingProofs,
+	type AnchorOutput
+} from '../proof/create';
+import { decodeFile, encodeFile, FileVersion, newFile } from '../proof/file';
+import {
+	decodeTxMerkleProof,
+	encodeTxMerkleProof,
+	newTxMerkleProof
+} from '../proof/merkle';
+import {
+	decodeMetaReveal,
+	encodeMetaReveal,
+	type MetaReveal
+} from '../proof/meta';
+import {
+	decodeBlockHeader,
+	decodeTx,
+	encodeBlockHeader,
+	encodeTx,
+	txid,
+	type MsgTx
+} from '../proof/tx';
+import type { VerifierContext } from '../proof/verifier';
+import { verifyFile } from '../proof/verify';
+import { computeTaprootScript } from '../tapscript/tx';
+import { TapgardenErrorCode } from './errors';
+import {
+	DUMMY_ANCHOR_VALUE,
+	keyFromRecord,
+	keyRecord,
+	signGroupWitness,
+	sproutAsset
+} from './genesis';
+import {
+	BatchState,
+	TAPROOT_ASSETS_KEY_FAMILY,
+	type AssetSigner,
+	type ChainBridge,
+	type KeyRing,
+	type MintBatch,
+	type MintStores,
+	type OwnedAssetRecord,
+	type WalletAnchor
+} from './interface';
+import {
+	GroupKeyVersion,
+	seedlingDecDisplay,
+	validateSeedling
+} from './seedling';
+import type { Seedling } from './seedling';
+
+export interface MinterConfig {
+	keyRing: KeyRing;
+	signer: AssetSigner;
+	wallet: WalletAnchor;
+	chain: ChainBridge;
+	stores: MintStores;
+	/** Network name, for its activation height. */
+	network?: string;
+	/** Overrides the network's activation height. */
+	activationHeight?: number;
+	/** Transition version of the minting proofs. V1 by default. */
+	proofVersion?: number;
+	/** V2 by default, as tapd's new mints. */
+	tapCommitmentVersion?: number;
+	/** {@link DUMMY_ANCHOR_VALUE} by default. */
+	anchorValue?: bigint;
+}
+
+export interface MintResult {
+	batchId: string;
+	state: BatchState;
+	/** In seedling order. */
+	assetIds: Buffer[];
+	anchorOutPoint: OutPoint;
+}
+
+export interface AssetBalance {
+	assetId: string;
+	name: string;
+	type: number;
+	groupKey?: string;
+	balance: bigint;
+}
+
+const hex = (b: Buffer): string => b.toString('hex');
+const unhex = (s: string): Buffer => Buffer.from(s, 'hex');
+
+const fail = (code: string, msg?: string): never => {
+	throw new TapError(code, msg);
+};
+
+const p2tr = (outputKey: Buffer): Buffer =>
+	computeTaprootScript(outputKey.subarray(1));
+
+/** Lock key of the pending batch; batch IDs are hex and cannot clash. */
+const PENDING = 'pending';
+
+/**
+ * Mints assets, tapd's ChainPlanter and BatchCaretaker in one. Seedlings are
+ * queued into a pending batch; finalizing it funds, signs and broadcasts the
+ * genesis transaction, and confirmation turns it into verified proof files.
+ * The batch is stored after every stage, and a new Minter over the same
+ * stores picks it up where it stopped. Calls on one Minter are serialized
+ * per batch, so only one Minter may run over a set of stores at a time.
+ */
+export class Minter {
+	private readonly cfg: MinterConfig;
+	private readonly locks = new Map<string, Promise<unknown>>();
+
+	constructor(cfg: MinterConfig) {
+		this.cfg = cfg;
+	}
+
+	// Runs `fn` after every earlier call on `key` has settled. Each call reads
+	// the batch and writes it back, so overlapping ones would fund it twice.
+	private async locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
+		const run = (this.locks.get(key) ?? Promise.resolve()).then(fn);
+		const tail = run.catch(() => undefined);
+		this.locks.set(key, tail);
+		try {
+			return await run;
+		} finally {
+			if (this.locks.get(key) === tail) this.locks.delete(key);
+		}
+	}
+
+	private get stores(): MintStores {
+		return this.cfg.stores;
+	}
+
+	private async save(b: MintBatch): Promise<void> {
+		await this.stores.batches.putBatch(b);
+	}
+
+	/** The batch still accepting seedlings, if any. */
+	async pendingBatch(): Promise<MintBatch | undefined> {
+		const all = await this.stores.batches.listBatches();
+		return all.find((b) => b.state === BatchState.Pending);
+	}
+
+	async getBatch(id: string): Promise<MintBatch> {
+		const b = await this.stores.batches.getBatch(id);
+		if (!b) return fail(TapgardenErrorCode.BatchNotFound, id);
+		return b;
+	}
+
+	/** Validates a seedling and adds it to the pending batch, starting one if needed. */
+	queue(s: Seedling): Promise<{ batchId: string }> {
+		return this.locked(PENDING, () => this.addSeedling(s));
+	}
+
+	private async addSeedling(s: Seedling): Promise<{ batchId: string }> {
+		validateSeedling(s);
+		const decimalDisplay = seedlingDecDisplay(s.meta);
+		let batch = await this.pendingBatch();
+		if (batch?.seedlings.some((x) => x.name === s.name)) {
+			fail(TapgardenErrorCode.DuplicateSeedling, s.name);
+		}
+		if (s.groupKey) {
+			const g = await this.stores.assets.getGroup(hex(s.groupKey));
+			if (!g) return fail(TapgardenErrorCode.UnknownGroup, hex(s.groupKey));
+			if (g.anchorType !== s.type) {
+				fail(
+					TapgardenErrorCode.GroupTypeMismatch,
+					`group is type ${g.anchorType}`
+				);
+			}
+			if (g.decimalDisplay !== decimalDisplay) {
+				fail(
+					TapgardenErrorCode.DecDisplayMismatch,
+					`group has decimal display ${g.decimalDisplay}`
+				);
+			}
+		}
+		const ring = this.cfg.keyRing;
+		if (!batch) {
+			const k = await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
+			batch = {
+				id: hex(k.pubKey),
+				state: BatchState.Pending,
+				batchKey: keyRecord(k),
+				seedlings: []
+			};
+		}
+		const scriptKey = await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
+		const groupKey = s.newGroup
+			? await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY)
+			: undefined;
+		batch.seedlings.push({
+			name: s.name,
+			type: s.type,
+			amount: s.amount.toString(),
+			assetVersion: s.assetVersion ?? 0,
+			...(s.meta ? { meta: hex(encodeMetaReveal(s.meta)) } : {}),
+			decimalDisplay,
+			...(groupKey
+				? {
+						groupInternalKey: keyRecord(groupKey),
+						groupKeyVersion: s.groupKeyVersion ?? GroupKeyVersion.V0
+				  }
+				: {}),
+			...(s.groupKey ? { groupKey: hex(s.groupKey) } : {}),
+			scriptKey: keyRecord(scriptKey)
+		});
+		await this.save(batch);
+		return { batchId: batch.id };
+	}
+
+	/**
+	 * Freezes the pending batch, then funds, signs and broadcasts its genesis
+	 * transaction.
+	 */
+	async finalize(opts: { feeRate: number }): Promise<MintResult> {
+		const id = await this.locked(PENDING, () => this.freeze(opts.feeRate));
+		return this.result(await this.advance(id, BatchState.Broadcast));
+	}
+
+	private async freeze(feeRate: number): Promise<string> {
+		const batch = await this.pendingBatch();
+		if (!batch || batch.seedlings.length === 0) {
+			return fail(TapgardenErrorCode.EmptyBatch);
+		}
+		batch.state = BatchState.Frozen;
+		batch.feeRate = feeRate;
+		await this.save(batch);
+		return batch.id;
+	}
+
+	/** Waits for the genesis transaction to confirm, then builds and stores the proofs. */
+	async waitForConfirmation(batchId: string): Promise<MintResult> {
+		return this.result(await this.advance(batchId, BatchState.Finalized));
+	}
+
+	/**
+	 * Carries every frozen batch that is not finalized to the end. A batch
+	 * stored after broadcast is never funded again.
+	 */
+	async resume(): Promise<MintResult[]> {
+		const out: MintResult[] = [];
+		for (const b of await this.stores.batches.listBatches()) {
+			if (b.state < BatchState.Frozen || b.state >= BatchState.Finalized) {
+				continue;
+			}
+			out.push(this.result(await this.advance(b.id, BatchState.Finalized)));
+		}
+		return out;
+	}
+
+	async listAssets(): Promise<OwnedAssetRecord[]> {
+		return this.stores.assets.listAssets();
+	}
+
+	/** The balance of every asset ID held. */
+	async listBalances(): Promise<AssetBalance[]> {
+		const by = new Map<string, AssetBalance>();
+		for (const a of await this.listAssets()) {
+			const cur = by.get(a.assetId);
+			if (cur) {
+				cur.balance += BigInt(a.amount);
+				continue;
+			}
+			by.set(a.assetId, {
+				assetId: a.assetId,
+				name: a.name,
+				type: a.type,
+				...(a.groupKey ? { groupKey: a.groupKey } : {}),
+				balance: BigInt(a.amount)
+			});
+		}
+		return [...by.values()];
+	}
+
+	/** The encoded proof file of an asset held at `scriptKey`. */
+	async exportProof(assetId: Buffer, scriptKey: Buffer): Promise<Buffer> {
+		const f = await this.stores.proofs.getProofFile(
+			hex(assetId),
+			hex(scriptKey)
+		);
+		if (!f) {
+			return fail(
+				TapgardenErrorCode.ProofNotFound,
+				`${hex(assetId)}:${hex(scriptKey)}`
+			);
+		}
+		return f;
+	}
+
+	/** What {@link verifyFile} needs, backed by the chain bridge and the asset store. */
+	verifierContext(): VerifierContext {
+		const { chain, stores, network } = this.cfg;
+		const activationHeight =
+			this.cfg.activationHeight ??
+			(network ? networkActivationHeight(network) : undefined);
+		return {
+			headerVerifier: (h, height) => chain.verifyHeader(h, height),
+			groupVerifier: async (groupKey): Promise<void> => {
+				if (!(await stores.assets.getGroup(hex(groupKey)))) {
+					throw new TapError(TapgardenErrorCode.UnknownGroup, hex(groupKey));
+				}
+			},
+			chainLookup: chain,
+			...(activationHeight !== undefined ? { activationHeight } : {})
+		};
+	}
+
+	// The batch is read under its lock, so a caller that waited carries on
+	// from what the one before it stored.
+	private advance(id: string, target: BatchState): Promise<MintBatch> {
+		return this.locked(id, async () => {
+			const b = await this.getBatch(id);
+			await this.advanceTo(b, target);
+			return b;
+		});
+	}
+
+	private async advanceTo(b: MintBatch, target: BatchState): Promise<void> {
+		if (b.state > BatchState.Finalized) {
+			fail(TapgardenErrorCode.InvalidBatchState, `batch cancelled`);
+		}
+		while (b.state < target) {
+			switch (b.state) {
+				case BatchState.Frozen:
+					await this.commit(b);
+					break;
+				case BatchState.Committed:
+					await this.broadcast(b);
+					break;
+				case BatchState.Broadcast:
+					await this.confirm(b);
+					break;
+				case BatchState.Confirmed:
+					await this.finalizeProofs(b);
+					break;
+				default:
+					fail(TapgardenErrorCode.InvalidBatchState, `state ${b.state}`);
+			}
+		}
+	}
+
+	private async sprouts(
+		b: MintBatch,
+		genesisPoint: OutPoint,
+		anchorOutputIndex: number
+	): Promise<ReturnType<typeof sproutAsset>[]> {
+		const out = [];
+		for (const s of b.seedlings) {
+			const group = s.groupKey
+				? await this.stores.assets.getGroup(s.groupKey)
+				: undefined;
+			if (s.groupKey && !group)
+				fail(TapgardenErrorCode.UnknownGroup, s.groupKey);
+			out.push(
+				sproutAsset({
+					name: s.name,
+					type: s.type,
+					amount: BigInt(s.amount),
+					assetVersion: s.assetVersion,
+					...(s.meta ? { meta: decodeMetaReveal(unhex(s.meta)) } : {}),
+					decimalDisplay: s.decimalDisplay,
+					genesisPoint,
+					anchorOutputIndex,
+					scriptKey: unhex(s.scriptKey.pubKey),
+					...(s.groupInternalKey
+						? {
+								newGroup: {
+									key: keyFromRecord(s.groupInternalKey),
+									version: s.groupKeyVersion ?? GroupKeyVersion.V0
+								}
+						  }
+						: {}),
+					...(group ? { group } : {})
+				})
+			);
+		}
+		return out;
+	}
+
+	// Frozen -> Committed: fund, build the assets, sign and check every group
+	// witness, then point the anchor output at the commitment. Nothing here is
+	// signed by the wallet, so a failure leaves the batch frozen.
+	private async commit(b: MintBatch): Promise<void> {
+		const { wallet, signer, chain } = this.cfg;
+		const funded = await wallet.fundGenesis({
+			anchorValue: this.cfg.anchorValue ?? DUMMY_ANCHOR_VALUE,
+			feeRate: b.feeRate ?? 1
+		});
+		const sprouts = await this.sprouts(
+			b,
+			funded.genesisPoint,
+			funded.anchorOutputIndex
+		);
+		const assets: Asset[] = [];
+		for (const s of sprouts) {
+			assets.push(
+				s.signing
+					? await signGroupWitness(s.asset, s.signing, signer, chain)
+					: s.asset
+			);
+		}
+		const version = this.cfg.tapCommitmentVersion ?? TapCommitmentVersion.V2;
+		const anchor: AnchorOutput = {
+			outputIndex: funded.anchorOutputIndex,
+			internalKey: unhex(b.batchKey.pubKey),
+			commitment: TapCommitment.fromAssets(version, assets)
+		};
+		const psbt = await wallet.setAnchorScript(
+			funded.psbt,
+			funded.anchorOutputIndex,
+			p2tr(anchorOutputKey(anchor))
+		);
+		b.genesis = {
+			psbt,
+			genesisPoint: formatOutPoint(funded.genesisPoint),
+			anchorOutputIndex: funded.anchorOutputIndex,
+			p2trOutputs: funded.p2trOutputs.map((o) => ({
+				outputIndex: o.outputIndex,
+				internalKey: hex(o.internalKey)
+			})),
+			tapCommitmentVersion: version,
+			assets: assets.map((a) => hex(encodeAsset(a))),
+			groupKeyReveals: sprouts.flatMap((s) =>
+				s.reveal
+					? [
+							{
+								assetId: hex(idOf(s.asset)),
+								reveal: hex(encodeGroupKeyReveal(s.reveal))
+							}
+					  ]
+					: []
+			),
+			newGroups: sprouts.flatMap((s) => (s.newGroup ? [s.newGroup] : []))
+		};
+		b.state = BatchState.Committed;
+		await this.save(b);
+	}
+
+	private genesisOf(b: MintBatch): NonNullable<MintBatch['genesis']> {
+		if (!b.genesis) {
+			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not committed');
+		}
+		return b.genesis;
+	}
+
+	/** Every P2TR output of the genesis transaction, the anchor first. */
+	private anchorOutputs(b: MintBatch): AnchorOutput[] {
+		const g = this.genesisOf(b);
+		const assets = g.assets.map((a) => decodeAsset(unhex(a)));
+		return [
+			{
+				outputIndex: g.anchorOutputIndex,
+				internalKey: unhex(b.batchKey.pubKey),
+				commitment: TapCommitment.fromAssets(g.tapCommitmentVersion, assets)
+			},
+			...g.p2trOutputs.map((o) => ({
+				outputIndex: o.outputIndex,
+				internalKey: unhex(o.internalKey)
+			}))
+		];
+	}
+
+	private checkGenesisTx(b: MintBatch, tx: MsgTx): void {
+		const g = this.genesisOf(b);
+		const point = parseOutPoint(g.genesisPoint);
+		const first = tx.txIn[0]?.prevOut;
+		if (
+			!first ||
+			first.index !== point.index ||
+			!first.hash.equals(point.hash)
+		) {
+			fail(TapgardenErrorCode.InvalidGenesisTx, 'first input moved');
+		}
+		const want = p2tr(anchorOutputKey(this.anchorOutputs(b)[0]));
+		const out = tx.txOut[g.anchorOutputIndex];
+		if (!out || !out.pkScript.equals(want)) {
+			fail(TapgardenErrorCode.InvalidGenesisTx, 'anchor output changed');
+		}
+	}
+
+	// Committed -> Broadcast. The signed transaction is stored before it is
+	// first broadcast, so a restart broadcasts the same one again.
+	private async broadcast(b: MintBatch): Promise<void> {
+		const g = this.genesisOf(b);
+		if (!g.signedTx) {
+			const tx = await this.cfg.wallet.signGenesis(g.psbt);
+			this.checkGenesisTx(b, tx);
+			g.signedTx = hex(encodeTx(tx));
+			await this.save(b);
+		}
+		await this.cfg.wallet.broadcast(decodeTx(unhex(g.signedTx)));
+		b.state = BatchState.Broadcast;
+		await this.save(b);
+	}
+
+	private signedTx(b: MintBatch): MsgTx {
+		const g = this.genesisOf(b);
+		if (!g.signedTx) {
+			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not signed');
+		}
+		return decodeTx(unhex(g.signedTx));
+	}
+
+	private async confirm(b: MintBatch): Promise<void> {
+		const block = await this.cfg.chain.waitForConfirmation(this.signedTx(b));
+		let proof = block.txMerkleProof;
+		if (!proof) {
+			if (!block.transactions || block.txIndex === undefined) {
+				return fail(
+					TapgardenErrorCode.InvalidGenesisTx,
+					'confirmation has no merkle proof'
+				);
+			}
+			proof = newTxMerkleProof(block.transactions, block.txIndex);
+		}
+		b.block = {
+			header: hex(encodeBlockHeader(block.header)),
+			height: block.height,
+			merkleProof: hex(encodeTxMerkleProof(proof))
+		};
+		b.state = BatchState.Confirmed;
+		await this.save(b);
+	}
+
+	// Confirmed -> Finalized. Every proof file is verified before anything
+	// is stored, and storing is idempotent, so a restart here repeats it.
+	private async finalizeProofs(b: MintBatch): Promise<void> {
+		const g = this.genesisOf(b);
+		if (!b.block) {
+			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not confirmed');
+		}
+		// The stored block may have been reorged out since. The signed tx is
+		// the same, so wait for the block that holds it now.
+		await this.cfg.chain
+			.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
+			.catch(() => this.confirm(b));
+		const stored = b.block;
+		const anchorTx = this.signedTx(b);
+		const assets = g.assets.map((a) => decodeAsset(unhex(a)));
+		const metaReveals = new Map<string, MetaReveal>();
+		b.seedlings.forEach((s, i) => {
+			if (s.meta) {
+				metaReveals.set(hex(idOf(assets[i])), decodeMetaReveal(unhex(s.meta)));
+			}
+		});
+		const groupKeyReveals = new Map<string, GroupKeyReveal>(
+			g.groupKeyReveals.map((r) => [
+				r.assetId,
+				decodeGroupKeyReveal(unhex(r.reveal))
+			])
+		);
+		const proofs = createMintingProofs({
+			block: {
+				header: decodeBlockHeader(unhex(stored.header)),
+				height: stored.height,
+				txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+			},
+			anchorTx,
+			outputs: this.anchorOutputs(b),
+			outputIndex: g.anchorOutputIndex,
+			metaReveals,
+			groupKeyReveals,
+			...(this.cfg.proofVersion !== undefined
+				? { version: this.cfg.proofVersion }
+				: {})
+		});
+
+		const ctx = this.verifierContext();
+		const files: Buffer[] = [];
+		for (const p of proofs) {
+			const f = encodeFile(newFile(FileVersion.V0, [p]));
+			await verifyFile(decodeFile(f), ctx);
+			files.push(f);
+		}
+
+		const anchorOutPoint = formatOutPoint({
+			hash: txid(anchorTx),
+			index: g.anchorOutputIndex
+		});
+		for (const grp of g.newGroups) await this.stores.assets.putGroup(grp);
+		for (let i = 0; i < proofs.length; i++) {
+			const a = proofs[i].asset;
+			const id = hex(idOf(a));
+			await this.stores.proofs.putProofFile(id, hex(a.scriptKey), files[i]);
+			await this.stores.assets.putAsset({
+				assetId: id,
+				scriptKey: hex(a.scriptKey),
+				name: a.genesis.tag,
+				type: a.genesis.type,
+				amount: a.amount.toString(),
+				...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {}),
+				anchorOutPoint,
+				batchId: b.id,
+				asset: hex(encodeAsset(a))
+			});
+		}
+		b.state = BatchState.Finalized;
+		await this.save(b);
+	}
+
+	private result(b: MintBatch): MintResult {
+		const g = this.genesisOf(b);
+		const tx = g.signedTx ? decodeTx(unhex(g.signedTx)) : undefined;
+		return {
+			batchId: b.id,
+			state: b.state,
+			assetIds: g.assets.map((a) => idOf(decodeAsset(unhex(a)))),
+			anchorOutPoint: {
+				hash: tx ? txid(tx) : Buffer.alloc(32),
+				index: g.anchorOutputIndex
+			}
+		};
+	}
+}

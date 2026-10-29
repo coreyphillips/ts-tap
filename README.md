@@ -4,12 +4,10 @@ A TypeScript implementation of the [Taproot Assets Protocol](https://github.com/
 (TAP), modelled on [rust-tap](https://github.com/coreyphillips/rust-tap) and
 built to be consumed by [beignet](https://github.com/coreyphillips/beignet).
 
-> **Not ready for mainnet.** ts-tap verifies Taproot Assets proofs. It can
-> also build the proofs for a mint or a transfer, but only once the asset
-> transactions have been built and signed elsewhere. It cannot build, sign or
-> fund those transactions, and it has no wallet flows, couriers or beignet
-> adapter. So it cannot mint, send, receive or burn on its own. Do not use it
-> to hold or move real assets.
+> **Not ready for mainnet.** ts-tap verifies Taproot Assets proofs and can
+> run a mint against wallet, signer and chain interfaces the host supplies.
+> It cannot send, receive or burn, and it has no couriers or beignet adapter
+> yet. Do not use it to hold or move real assets.
 
 ## Status
 
@@ -29,8 +27,9 @@ it updates this section.
 | vm                | Done              | `vm_validation_generated*.json`                      |
 | tappsbt           | Codec only        | `psbt_encoding_*.json`, `packet.hex`                 |
 | tapsend           | Not started       |                                                      |
-| stores            | Not started       |                                                      |
-| flows             | Not started       |                                                      |
+| tapgarden (mint)  | Done, in memory   | `tapgarden_mint.test.ts`, fake wallet and chain      |
+| stores            | Mint only         | in-memory batch, asset and proof stores              |
+| flows             | Mint only         | resumable `Minter`, stop and resume at every stage   |
 | couriers          | Not started       |                                                      |
 | beignet adapter   | Not started       |                                                      |
 | regtest, examples | Not started       |                                                      |
@@ -68,6 +67,16 @@ it updates this section.
   checks.
 - `tappsbt`: the vPSBT model and its BIP 174 codec, byte-exact with tapd. It
   keeps btcd's standard PSBT input fields (`VInput.psbtFields`).
+- `tapgarden`: minting, as tapd's planter and caretaker.
+  - Seedlings (normal or collectible, meta, decimal display, a new group or a
+    reissuance) are validated as tapd validates them.
+  - `Minter` queues seedlings, funds and broadcasts the genesis transaction,
+    signs and VM-checks group witnesses (V0 and V1 reveals), then builds,
+    verifies and stores a proof file per asset. It stores the batch after
+    every `BatchState` stage and resumes from the stores.
+  - The `KeyRing`, `AssetSigner`, `WalletAnchor` and `ChainBridge` interfaces
+    keep private keys and coins with the host. Batch, asset and proof stores
+    ship in memory.
 
 ### Not done
 
@@ -78,24 +87,24 @@ it updates this section.
   commitments or the anchor transaction, allocates outputs or carries passive
   assets.
 - Proofs: `CreateProofSuffix` is not ported. A V1 proof needs the STXO alt
-  leaves merged into the output commitment by hand. Group witnesses are not
-  built, and there are no tests for grouped mints, reissuance or passive
-  assets.
+  leaves merged into the output commitment by hand. There are no tests for
+  passive assets.
 - VM: `Engine.execute()` runs only inside proof verification. Go's
   `vm.ValidateWitnesses` is not ported.
 - Burns: only the burn key is derived. Nothing builds a burn.
 - Stores: `TreeStore` and the MS-SMT trees are synchronous, with only an
-  in-memory store. There are no asset, proof, batch, mailbox, pending-anchor
-  or send-parcel stores.
-- Flows: there is no mint, send, receive or burn flow, and no proof file
-  import or export.
+  in-memory store. The mint rebuilds its commitment trees from stored assets.
+  There are no mailbox, pending-anchor or send-parcel stores.
+- Flows: there is no send, receive or burn flow, and no proof file import.
+  Mints are not published to a universe.
 - Couriers: there is no `universerpc` or `authmailbox+universerpc` courier and
   no ECIES for the V2 send fragment. Addresses naming any courier, `hashmail`
   included, decode and validate, but nothing delivers or fetches proofs.
 - URI parsing: the `parseRequestUri` cases have not been run against Go's
   `url.ParseRequestURI`, so agreement with Go is unconfirmed.
 - beignet: there is no adapter, regtest stack, runnable example or
-  walkthrough. beignet cannot yet sign a key-path spend whose output key
+  walkthrough, so no mint has run against beignet or been checked by tapd
+  ([#15](https://github.com/coreyphillips/ts-tap/issues/15)). beignet cannot yet sign a key-path spend whose output key
   commits to a tapscript root, which every asset anchor spend needs.
 - Out of scope: asset channels, RFQ, and running a universe server.
 

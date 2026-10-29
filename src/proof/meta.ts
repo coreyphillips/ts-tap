@@ -179,8 +179,14 @@ export const validateMetaReveal = (m: MetaReveal): void => {
 	if (m.data.length > META_DATA_MAX_SIZE_BYTES)
 		throw invalidMeta('meta data too large');
 	if (m.type < 0 || m.type > 0xff) throw invalidMeta(`meta type ${m.type}`);
-	if (m.decimalDisplay !== undefined && m.decimalDisplay > MAX_DEC_DISPLAY) {
-		throw invalidMeta(`decimal display too large: ${m.decimalDisplay}`);
+	// Go's field is a uint32; a fraction, NaN or negative would be mangled by
+	// the u32 encoding instead of rejected.
+	const dd = m.decimalDisplay;
+	if (dd !== undefined && !(Number.isInteger(dd) && dd >= 0)) {
+		throw invalidMeta(`decimal display ${dd}`);
+	}
+	if (dd !== undefined && dd > MAX_DEC_DISPLAY) {
+		throw invalidMeta(`decimal display too large: ${dd}`);
 	}
 	if (m.canonicalUniverses !== undefined) {
 		const urls = m.canonicalUniverses;
