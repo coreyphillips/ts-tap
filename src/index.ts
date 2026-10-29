@@ -10,3 +10,5 @@ export * as tapscript from './tapscript';
 export * as vm from './vm';
 export * as tappsbt from './tappsbt';
 export * as tapgarden from './tapgarden';
+export * as keychain from './keychain';
+export * as tapsend from './tapsend';

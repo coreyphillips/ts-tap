@@ -24,7 +24,13 @@ export const TappsbtErrorCode = {
 	/** An output amount is above the int64 maximum. */
 	AmountTooLarge: 'ERR_TAPPSBT_AMOUNT_TOO_LARGE',
 	/** A BIP 32 derivation is malformed or not a Taproot Assets path. */
-	InvalidDerivation: 'ERR_TAPPSBT_INVALID_DERIVATION'
+	InvalidDerivation: 'ERR_TAPPSBT_INVALID_DERIVATION',
+	/** A packet was asked for with no addresses to send to. */
+	NoAddresses: 'ERR_TAPPSBT_NO_ADDRESSES',
+	/** The addresses of one packet are of different versions. */
+	MixedAddressVersions: 'ERR_TAPPSBT_MIXED_ADDRESS_VERSIONS',
+	/** A proof's anchor transaction lacks the output its inclusion proof names. */
+	MissingAnchorOutput: 'ERR_TAPPSBT_MISSING_ANCHOR_OUTPUT'
 } as const;
 
 export type TappsbtErrorCode =

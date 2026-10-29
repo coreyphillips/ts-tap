@@ -75,6 +75,9 @@ export class TestKeys implements KeyRing, AssetSigner {
 		if (req.singleTweak) {
 			d = Buffer.from(ecc.privateAdd(d, modN(req.singleTweak)) as Uint8Array);
 		}
+		if (req.leafScript) {
+			return Buffer.from(ecc.signSchnorr(req.sigHash, d, Buffer.alloc(32)));
+		}
 		const p = Buffer.from(ecc.pointFromScalar(d, true) as Uint8Array);
 		if (p[0] === 0x03) d = Buffer.from(ecc.privateNegate(d));
 		const x = p.subarray(1);

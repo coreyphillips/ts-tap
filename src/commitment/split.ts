@@ -101,11 +101,16 @@ const spendTemplate = (a: Asset): Asset => ({
  * and becomes the root asset, which commits to the split tree and spends
  * every input. Each split asset carries a proof of its leaf in that tree.
  * Amounts must add up exactly; a zero-amount root must use the NUMS key.
+ *
+ * Every leaf commits to `rootLockTimes`, because the VM rebuilds each split
+ * leaf with the root asset's lock times. Go commits zero here, so it cannot
+ * split a spend whose root is time-locked.
  */
 export const newSplitCommitment = (
 	inputs: readonly SplitCommitmentInput[],
 	rootLocator: SplitLocator,
-	externalLocators: readonly SplitLocator[]
+	externalLocators: readonly SplitLocator[],
+	rootLockTimes?: { lockTime: bigint; relativeLockTime: bigint }
 ): SplitCommitment => {
 	if (inputs.length === 0) {
 		throw new TapError(CommitmentErrorCode.InvalidSplitAmount, 'no inputs');
@@ -147,6 +152,7 @@ export const newSplitCommitment = (
 		const scriptKey = parseCompressedPubKey(l.scriptKey, 'split script key');
 		const split: Asset = {
 			...spendTemplate(inputs[0].asset),
+			...rootLockTimes,
 			amount: l.amount,
 			version: l.assetVersion ?? 0,
 			scriptKey: Buffer.concat([Buffer.from([0x02]), scriptKey.subarray(1)]),

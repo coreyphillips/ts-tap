@@ -31,46 +31,13 @@ export type BatchState = (typeof BatchState)[keyof typeof BatchState];
 /** tapd's TaprootAssetsKeyFamily: every key a mint derives is in it. */
 export const TAPROOT_ASSETS_KEY_FAMILY = 212;
 
-/** Where a key sits under its key family, so it can be derived again. */
-export interface KeyLocator {
-	family: number;
-	index: number;
-}
-
-export interface KeyDescriptor {
-	/** 33-byte compressed public key. */
-	pubKey: Buffer;
-	locator: KeyLocator;
-}
-
-/** Derives keys. The private keys stay with the implementation. */
-export interface KeyRing {
-	/** The next unused key of `family`. */
-	deriveNextKey(family: number): Promise<KeyDescriptor>;
-}
-
-export interface SignVirtualTxRequest {
-	/** The untweaked key to sign with. */
-	key: KeyDescriptor;
-	/** 32-byte BIP 341 signature hash. */
-	sigHash: Buffer;
-	/**
-	 * Added to the private key before the BIP 341 tweak, Go's SingleTweak. A
-	 * V0 group key uses the group anchor's asset ID.
-	 */
-	singleTweak?: Buffer;
-	/**
-	 * Script root of the BIP 341 tweak. Without one the key gets the BIP 86
-	 * tweak. The signing key is always BIP 341 tweaked.
-	 */
-	tapscriptRoot?: Buffer;
-}
-
-/** Makes Schnorr signatures for virtual transactions. */
-export interface AssetSigner {
-	/** A 64-byte BIP 340 signature with SIGHASH_DEFAULT. */
-	signVirtualTx(req: SignVirtualTxRequest): Promise<Buffer>;
-}
+export type {
+	AssetSigner,
+	KeyDescriptor,
+	KeyLocator,
+	KeyRing,
+	SignVirtualTxRequest
+} from '../keychain';
 
 export interface FundGenesisRequest {
 	/** Value of the P2TR output that will anchor the assets. */
