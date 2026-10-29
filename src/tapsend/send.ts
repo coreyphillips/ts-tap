@@ -221,7 +221,8 @@ export const prepareOutputAssets = (vPkt: VPacket): void => {
 	const split = newSplitCommitment(
 		splitInputs,
 		splitLocator(root, id),
-		outputs.filter((o) => !isSplitRoot(o)).map((o) => splitLocator(o, id))
+		outputs.filter((o) => !isSplitRoot(o)).map((o) => splitLocator(o, id)),
+		{ lockTime: root.lockTime, relativeLockTime: root.relativeLockTime }
 	);
 	for (const vOut of outputs) {
 		// The split tree holds the even form of each key, as Go's NewScriptKey.
@@ -870,7 +871,8 @@ export const validateAnchorOutputs = (
 			const entry = byAnchor.get(i) ?? {
 				version,
 				internalKey: out.internalKey,
-				sibling: vOut.anchorOutputTapscriptSibling,
+				// The template's sibling, since that is what proofs are built from.
+				sibling: out.tapscriptSibling,
 				assets: [],
 				altLeaves: []
 			};

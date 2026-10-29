@@ -353,6 +353,36 @@ describe('tapsend transfers', function () {
 		await verifyAppended(env, m, proofs[0], 1);
 	});
 
+	it('a partial send with change whose root is time-locked', async () => {
+		const env = newEnv();
+		const m = await mint(env);
+		const pkt = packetFrom(env, m, VPacketVersion.V1);
+		addOutput(
+			pkt,
+			600n,
+			{ pubKey: recipientKey(env) },
+			0,
+			freshKey(env.keys),
+			0
+		);
+		pkt.outputs[0].type = VOutputType.SplitRoot;
+		addOutput(
+			pkt,
+			400n,
+			{ pubKey: recipientKey(env) },
+			1,
+			freshKey(env.keys),
+			0
+		);
+		for (const vOut of pkt.outputs) vOut.lockTime = 100n;
+		prepareOutputAssets(pkt);
+		const { proofs } = await send(env, pkt, { spenderLeaves: true });
+		for (const p of proofs) {
+			expect(p.asset.lockTime).to.equal(100n);
+			await verifyAppended(env, m, p, 1);
+		}
+	});
+
 	it('a bad witness is rejected by the VM before anything is committed', async () => {
 		const env = newEnv();
 		const m = await mint(env);
@@ -497,6 +527,13 @@ describe('tapsend transfers', function () {
 			);
 			updateTaprootOutputKeys(tpl, pkt, commitments);
 			validateAnchorOutputs(tpl, [pkt]);
+			const sibling = tpl.outputs[0].tapscriptSibling;
+			tpl.outputs[0].tapscriptSibling = preimageFromLeaf(Buffer.from([0x51]));
+			expectCode(
+				() => validateAnchorOutputs(tpl, [pkt]),
+				TapsendErrorCode.InvalidAnchorOutputScript
+			);
+			tpl.outputs[0].tapscriptSibling = sibling;
 			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			pkt.outputs[0].asset!.amount = 1_001n;
 			expectCode(
