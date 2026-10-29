@@ -9,3 +9,4 @@ export * as proof from './proof';
 export * as tapscript from './tapscript';
 export * as vm from './vm';
 export * as tappsbt from './tappsbt';
+export * as tapgarden from './tapgarden';

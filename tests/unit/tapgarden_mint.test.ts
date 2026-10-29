@@ -1,0 +1,516 @@
+import { expect } from 'chai';
+import fs from 'fs';
+import path from 'path';
+import { TapError, isTapError } from '../../src/errors';
+import { AssetErrorCode } from '../../src/asset/errors';
+import { AssetType } from '../../src/asset/types';
+import { ProofErrorCode } from '../../src/proof/errors';
+import { decodeFile, fileLastProof } from '../../src/proof/file';
+import { MetaType, type MetaReveal } from '../../src/proof/meta';
+import { TransitionVersion } from '../../src/proof/proof';
+import type { VerifierContext } from '../../src/proof/verifier';
+import { verifyFile } from '../../src/proof/verify';
+import { VmErrorCode } from '../../src/vm/errors';
+import {
+	BatchState,
+	Minter,
+	TapgardenErrorCode,
+	validateSeedling,
+	type MintBatch,
+	type MintBatchStore,
+	type MintResult,
+	type Seedling
+} from '../../src/tapgarden';
+import { newEnv, type Env } from './tapgarden_fixtures';
+
+const expectCode = (fn: () => unknown, code: string): void => {
+	try {
+		fn();
+	} catch (e) {
+		expect(isTapError(e), String(e)).to.equal(true);
+		expect((e as TapError).code).to.equal(code);
+		return;
+	}
+	expect.fail(`expected ${code}`);
+};
+
+const expectCodeAsync = async (
+	pr: Promise<unknown>,
+	code: string
+): Promise<void> => {
+	try {
+		await pr;
+	} catch (e) {
+		expect(isTapError(e), String(e)).to.equal(true);
+		expect((e as TapError).code).to.equal(code);
+		return;
+	}
+	expect.fail(`expected ${code}`);
+};
+
+const jsonMeta = (o: unknown): MetaReveal => ({
+	type: MetaType.Json,
+	data: Buffer.from(JSON.stringify(o)),
+	universeCommitments: false,
+	unknownOddTypes: []
+});
+
+const normal: Seedling = {
+	name: 'beignet-bucks',
+	type: AssetType.Normal,
+	amount: 1_000_000n,
+	meta: jsonMeta({ description: 'test', decimal_display: 2 })
+};
+const collectible: Seedling = {
+	name: 'beignet-art',
+	type: AssetType.Collectible,
+	amount: 1n,
+	meta: {
+		type: MetaType.Opaque,
+		data: Buffer.from('a picture'),
+		universeCommitments: false,
+		unknownOddTypes: []
+	}
+};
+
+const mint = async (env: Env, seedlings: Seedling[]): Promise<MintResult> => {
+	for (const s of seedlings) await env.minter.queue(s);
+	const res = await env.minter.finalize({ feeRate: 2 });
+	expect(res.state).to.equal(BatchState.Broadcast);
+	return env.minter.waitForConfirmation(res.batchId);
+};
+
+// A verifier that knows only the groups the minter stored.
+const ctxOf = (env: Env, activationHeight?: number): VerifierContext => ({
+	headerVerifier: (h, height) => env.chain.verifyHeader(h, height),
+	groupVerifier: async (gk) => {
+		if (!(await env.stores.assets.getGroup(gk.toString('hex')))) {
+			throw new Error('unknown group');
+		}
+	},
+	chainLookup: env.chain,
+	...(activationHeight !== undefined ? { activationHeight } : {})
+});
+
+/** Exports every minted file and verifies it outside the minter. */
+const verifyAll = async (
+	env: Env,
+	version: number,
+	activationHeight?: number
+): Promise<void> => {
+	const owned = await env.minter.listAssets();
+	expect(owned).to.not.be.empty;
+	for (const a of owned) {
+		const raw = await env.minter.exportProof(
+			Buffer.from(a.assetId, 'hex'),
+			Buffer.from(a.scriptKey, 'hex')
+		);
+		const f = decodeFile(raw);
+		expect(fileLastProof(f).version).to.equal(version);
+		const snap = await verifyFile(f, ctxOf(env, activationHeight));
+		expect(snap.asset.amount.toString()).to.equal(a.amount);
+	}
+};
+
+const modes = [
+	{ name: 'V0 without activation', version: TransitionVersion.V0 },
+	{
+		name: 'V1 with activation',
+		version: TransitionVersion.V1,
+		activationHeight: 1
+	}
+];
+
+describe('tapgarden seedling validation', () => {
+	const cases: [string, Seedling, string][] = [
+		['empty name', { ...normal, name: '' }, AssetErrorCode.InvalidAssetName],
+		['blank name', { ...normal, name: '   ' }, AssetErrorCode.InvalidAssetName],
+		[
+			'name over 64 bytes',
+			{ ...normal, name: 'x'.repeat(65) },
+			AssetErrorCode.InvalidAssetName
+		],
+		[
+			'unprintable name',
+			{ ...normal, name: 'a\u0007b' },
+			AssetErrorCode.InvalidAssetName
+		],
+		[
+			'unknown type',
+			{ ...normal, type: 2 },
+			TapgardenErrorCode.InvalidAssetType
+		],
+		[
+			'zero amount',
+			{ ...normal, amount: 0n },
+			TapgardenErrorCode.InvalidAmount
+		],
+		[
+			'amount over 64 bits',
+			{ ...normal, amount: 1n << 64n },
+			TapgardenErrorCode.InvalidAmount
+		],
+		[
+			'collectible amount 2',
+			{ ...collectible, amount: 2n },
+			TapgardenErrorCode.InvalidCollectibleAmount
+		],
+		[
+			'unknown asset version',
+			{ ...normal, assetVersion: 2 },
+			TapgardenErrorCode.InvalidAssetVersion
+		],
+		[
+			'unknown group key version',
+			{ ...normal, newGroup: true, groupKeyVersion: 2 },
+			TapgardenErrorCode.InvalidGroupKeyVersion
+		],
+		[
+			'new group and reissuance',
+			{ ...normal, newGroup: true, groupKey: Buffer.alloc(33, 2) },
+			TapgardenErrorCode.GroupConflict
+		],
+		[
+			'oversized meta',
+			{
+				...normal,
+				meta: { ...collectible.meta!, data: Buffer.alloc(1024 * 1024 + 1) }
+			},
+			ProofErrorCode.InvalidMetaReveal
+		],
+		[
+			'decimal display record over 12',
+			{ ...normal, meta: { ...collectible.meta!, decimalDisplay: 13 } },
+			ProofErrorCode.InvalidMetaReveal
+		],
+		[
+			'JSON decimal display over 12',
+			{ ...normal, meta: jsonMeta({ decimal_display: 13 }) },
+			ProofErrorCode.InvalidDecDisplay
+		],
+		[
+			'JSON decimal display not a number',
+			{ ...normal, meta: jsonMeta({ decimal_display: '2' }) },
+			ProofErrorCode.InvalidDecDisplay
+		],
+		[
+			'invalid JSON meta',
+			{ ...normal, meta: { ...jsonMeta({}), data: Buffer.from('{') } },
+			ProofErrorCode.InvalidJson
+		]
+	];
+	for (const [name, s, code] of cases) {
+		it(`rejects ${name} with ${code}`, () => {
+			expectCode(() => validateSeedling(s), code);
+		});
+	}
+
+	it('accepts a normal asset and a collectible', () => {
+		validateSeedling(normal);
+		validateSeedling(collectible);
+	});
+
+	it('rejects a second seedling of the same name in a batch', async () => {
+		const env = newEnv();
+		await env.minter.queue(normal);
+		await expectCodeAsync(
+			env.minter.queue({ ...normal, amount: 5n }),
+			TapgardenErrorCode.DuplicateSeedling
+		);
+	});
+
+	it('rejects a reissuance into an unknown group', async () => {
+		const env = newEnv();
+		await expectCodeAsync(
+			env.minter.queue({
+				...normal,
+				groupKey: Buffer.from(
+					'0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+					'hex'
+				)
+			}),
+			TapgardenErrorCode.UnknownGroup
+		);
+	});
+
+	it('finalizing without seedlings fails', async () => {
+		await expectCodeAsync(
+			newEnv().minter.finalize({ feeRate: 1 }),
+			TapgardenErrorCode.EmptyBatch
+		);
+	});
+});
+
+describe('tapgarden minting', () => {
+	for (const mode of modes) {
+		const opts = {
+			proofVersion: mode.version,
+			...(mode.activationHeight
+				? { activationHeight: mode.activationHeight }
+				: {})
+		};
+
+		it(`mints a normal asset (${mode.name})`, async () => {
+			const env = newEnv(opts);
+			const res = await mint(env, [normal]);
+			expect(res.state).to.equal(BatchState.Finalized);
+			expect(res.anchorOutPoint.index).to.equal(0);
+			const [bal] = await env.minter.listBalances();
+			expect(bal.balance).to.equal(1_000_000n);
+			expect(bal.name).to.equal('beignet-bucks');
+			await verifyAll(env, mode.version, mode.activationHeight);
+			const file = decodeFile(
+				await env.minter.exportProof(
+					res.assetIds[0],
+					Buffer.from((await env.minter.listAssets())[0].scriptKey, 'hex')
+				)
+			);
+			expect(fileLastProof(file).metaReveal?.data).to.deep.equal(
+				normal.meta!.data
+			);
+		});
+
+		it(`mints a collectible (${mode.name})`, async () => {
+			const env = newEnv(opts);
+			await mint(env, [collectible]);
+			const [a] = await env.minter.listAssets();
+			expect(a.type).to.equal(AssetType.Collectible);
+			expect(a.amount).to.equal('1');
+			await verifyAll(env, mode.version, mode.activationHeight);
+		});
+
+		it(`mints a batch of several assets in one output (${mode.name})`, async () => {
+			const env = newEnv(opts);
+			const res = await mint(env, [
+				normal,
+				collectible,
+				{ name: 'plain', type: AssetType.Normal, amount: 7n }
+			]);
+			expect(res.assetIds).to.have.length(3);
+			expect(env.wallet.funds).to.equal(1);
+			const owned = await env.minter.listAssets();
+			expect(new Set(owned.map((a) => a.anchorOutPoint)).size).to.equal(1);
+			await verifyAll(env, mode.version, mode.activationHeight);
+		});
+
+		for (const groupKeyVersion of [0, 1]) {
+			it(`mints a new V${groupKeyVersion} group, then reissues into it (${mode.name})`, async () => {
+				const env = newEnv(opts);
+				const anchor = await mint(env, [
+					{ ...normal, newGroup: true, groupKeyVersion }
+				]);
+				const [first] = await env.minter.listAssets();
+				expect(first.groupKey).to.be.a('string');
+				const anchorFile = decodeFile(
+					await env.minter.exportProof(
+						anchor.assetIds[0],
+						Buffer.from(first.scriptKey, 'hex')
+					)
+				);
+				expect(fileLastProof(anchorFile).groupKeyReveal?.version).to.equal(
+					groupKeyVersion
+				);
+				await verifyAll(env, mode.version, mode.activationHeight);
+
+				const re = await mint(env, [
+					{
+						...normal,
+						name: 'beignet-bucks-2',
+						amount: 5n,
+						groupKey: Buffer.from(first.groupKey!, 'hex')
+					}
+				]);
+				expect(env.wallet.funds).to.equal(2);
+				const second = (await env.minter.listAssets()).find(
+					(a) => a.assetId === re.assetIds[0].toString('hex')
+				)!;
+				expect(second.groupKey).to.equal(first.groupKey);
+				const reFile = decodeFile(
+					await env.minter.exportProof(
+						re.assetIds[0],
+						Buffer.from(second.scriptKey, 'hex')
+					)
+				);
+				// A reissuance is proven against the known group, not a reveal.
+				expect(fileLastProof(reFile).groupKeyReveal).to.equal(undefined);
+				await verifyAll(env, mode.version, mode.activationHeight);
+			});
+		}
+	}
+
+	it('a reissuance must match the group anchor type and decimal display', async () => {
+		const env = newEnv();
+		await mint(env, [{ ...normal, newGroup: true }]);
+		const groupKey = Buffer.from(
+			(await env.minter.listAssets())[0].groupKey!,
+			'hex'
+		);
+		await expectCodeAsync(
+			env.minter.queue({ ...collectible, groupKey }),
+			TapgardenErrorCode.GroupTypeMismatch
+		);
+		await expectCodeAsync(
+			env.minter.queue({
+				...normal,
+				name: 'other',
+				meta: jsonMeta({ decimal_display: 3 }),
+				groupKey
+			}),
+			TapgardenErrorCode.DecDisplayMismatch
+		);
+	});
+
+	it('a group witness the VM rejects stops the mint before the genesis tx is signed', async () => {
+		const env = newEnv();
+		// Flips a bit of every signature the wallet makes.
+		const minter = new Minter({
+			...env.config,
+			signer: {
+				signVirtualTx: async (req) => {
+					const sig = await env.keys.signVirtualTx(req);
+					sig[0] ^= 1;
+					return sig;
+				}
+			}
+		});
+		await minter.queue({ ...normal, newGroup: true });
+		await expectCodeAsync(
+			minter.finalize({ feeRate: 1 }),
+			VmErrorCode.InvalidTransferWitness
+		);
+		expect(env.wallet.funds).to.equal(1);
+		expect(env.wallet.signs).to.equal(0);
+		expect(env.wallet.broadcasts).to.have.length(0);
+		const [b] = await env.stores.batches.listBatches();
+		expect(b.state).to.equal(BatchState.Frozen);
+		expect(b.genesis).to.equal(undefined);
+	});
+
+	it('no ts-tap source signs or handles a private key', () => {
+		const SRC = path.join(__dirname, '..', '..', 'src');
+		const files: string[] = [];
+		const walk = (dir: string): void => {
+			for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+				const p = path.join(dir, e.name);
+				if (e.isDirectory()) walk(p);
+				else if (p.endsWith('.ts')) files.push(p);
+			}
+		};
+		walk(SRC);
+		const forbidden =
+			/\b(signSchnorr|signECDSA|privateAdd|privateNegate|privateSub)\b|\.sign\(/;
+		for (const f of files) {
+			expect(forbidden.test(fs.readFileSync(f, 'utf8')), f).to.equal(false);
+		}
+	});
+});
+
+class StopError extends Error {}
+
+/** Stops the process, as far as the minter can tell, right after the nth write. */
+class StoppingStore implements MintBatchStore {
+	private writes = 0;
+	private readonly inner: MintBatchStore;
+	private readonly stopAfter: number;
+
+	constructor(inner: MintBatchStore, stopAfter: number) {
+		this.inner = inner;
+		this.stopAfter = stopAfter;
+	}
+
+	async putBatch(b: MintBatch): Promise<void> {
+		await this.inner.putBatch(b);
+		if (++this.writes === this.stopAfter) throw new StopError('stopped');
+	}
+
+	getBatch(id: string): Promise<MintBatch | undefined> {
+		return this.inner.getBatch(id);
+	}
+
+	listBatches(): Promise<MintBatch[]> {
+		return this.inner.listBatches();
+	}
+}
+
+describe('tapgarden mint flow', () => {
+	const seedlings: Seedling[] = [{ ...normal, newGroup: true }, collectible];
+
+	// Writes of a clean run: two queues, then Frozen, Committed, the signed
+	// tx, Broadcast, Confirmed and Finalized.
+	const WRITES = 8;
+	const states: number[] = [];
+
+	it('writes the batch after every stage', async () => {
+		const env = newEnv();
+		const inner = env.stores.batches;
+		const minter = new Minter({
+			...env.config,
+			stores: {
+				...env.stores,
+				batches: {
+					putBatch: async (b) => {
+						states.push(b.state);
+						await inner.putBatch(b);
+					},
+					getBatch: (id) => inner.getBatch(id),
+					listBatches: () => inner.listBatches()
+				}
+			}
+		});
+		for (const s of seedlings) await minter.queue(s);
+		const res = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(res.batchId);
+		expect(states).to.deep.equal([
+			BatchState.Pending,
+			BatchState.Pending,
+			BatchState.Frozen,
+			BatchState.Committed,
+			BatchState.Committed,
+			BatchState.Broadcast,
+			BatchState.Confirmed,
+			BatchState.Finalized
+		]);
+		expect(states).to.have.length(WRITES);
+	});
+
+	for (let stopAfter = 1; stopAfter <= WRITES; stopAfter++) {
+		it(`stops after write ${stopAfter} and resumes from the stores`, async () => {
+			const env = newEnv();
+			const stopping = new Minter({
+				...env.config,
+				stores: {
+					...env.stores,
+					batches: new StoppingStore(env.stores.batches, stopAfter)
+				}
+			});
+			try {
+				for (const s of seedlings) await stopping.queue(s);
+				const res = await stopping.finalize({ feeRate: 1 });
+				await stopping.waitForConfirmation(res.batchId);
+				expect.fail('the store should have stopped the run');
+			} catch (e) {
+				if (!(e instanceof StopError)) throw e;
+			}
+			const [stopped] = await env.stores.batches.listBatches();
+			const committed = stopped.state >= BatchState.Committed;
+
+			// A new minter over the same stores, wallet and chain.
+			const minter = new Minter(env.config);
+			await minter.resume();
+			let [b] = await env.stores.batches.listBatches();
+			if (b.state === BatchState.Pending) {
+				if (b.seedlings.length < seedlings.length) {
+					await minter.queue(seedlings[1]);
+				}
+				await minter.finalize({ feeRate: 1 });
+				await minter.waitForConfirmation(b.id);
+				[b] = await env.stores.batches.listBatches();
+			}
+			expect(b.state).to.equal(BatchState.Finalized);
+			if (committed) expect(env.wallet.funds).to.equal(1);
+			expect(env.wallet.broadcastTxids().size).to.equal(1);
+			expect(await minter.listAssets()).to.have.length(2);
+			await verifyAll(env, TransitionVersion.V1);
+		});
+	}
+});

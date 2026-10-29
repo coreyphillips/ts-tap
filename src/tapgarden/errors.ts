@@ -1,0 +1,37 @@
+export const TapgardenErrorCode = {
+	/** A seedling's asset type is neither normal nor collectible. */
+	InvalidAssetType: 'ERR_TAPGARDEN_INVALID_ASSET_TYPE',
+	/** A seedling's amount is zero or does not fit in 64 bits. */
+	InvalidAmount: 'ERR_TAPGARDEN_INVALID_AMOUNT',
+	/** A collectible seedling has an amount other than 1. */
+	InvalidCollectibleAmount: 'ERR_TAPGARDEN_INVALID_COLLECTIBLE_AMOUNT',
+	/** A seedling's asset version is not V0 or V1. */
+	InvalidAssetVersion: 'ERR_TAPGARDEN_INVALID_ASSET_VERSION',
+	/** A seedling's group key version is not V0 or V1. */
+	InvalidGroupKeyVersion: 'ERR_TAPGARDEN_INVALID_GROUP_KEY_VERSION',
+	/** A seedling asks for a new group and names an existing one. */
+	GroupConflict: 'ERR_TAPGARDEN_GROUP_CONFLICT',
+	/** The batch already holds a seedling of the same name. */
+	DuplicateSeedling: 'ERR_TAPGARDEN_DUPLICATE_SEEDLING',
+	/** A reissuance names a group this minter does not hold. */
+	UnknownGroup: 'ERR_TAPGARDEN_UNKNOWN_GROUP',
+	/** A reissuance's asset type differs from the group anchor's. */
+	GroupTypeMismatch: 'ERR_TAPGARDEN_GROUP_TYPE_MISMATCH',
+	/** A reissuance's decimal display differs from the group anchor's. */
+	DecDisplayMismatch: 'ERR_TAPGARDEN_DEC_DISPLAY_MISMATCH',
+	/** There is no pending batch to finalize. */
+	EmptyBatch: 'ERR_TAPGARDEN_EMPTY_BATCH',
+	/** No batch has the given ID. */
+	BatchNotFound: 'ERR_TAPGARDEN_BATCH_NOT_FOUND',
+	/** The batch is in a state the operation cannot start from. */
+	InvalidBatchState: 'ERR_TAPGARDEN_INVALID_BATCH_STATE',
+	/** The wallet returned a genesis transaction that does not match the batch. */
+	InvalidGenesisTx: 'ERR_TAPGARDEN_INVALID_GENESIS_TX',
+	/** The signer returned something other than a 64-byte signature. */
+	InvalidSignature: 'ERR_TAPGARDEN_INVALID_SIGNATURE',
+	/** No proof file is stored for the asset ID and script key. */
+	ProofNotFound: 'ERR_TAPGARDEN_PROOF_NOT_FOUND'
+} as const;
+
+export type TapgardenErrorCode =
+	(typeof TapgardenErrorCode)[keyof typeof TapgardenErrorCode];

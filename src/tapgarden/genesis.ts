@@ -1,0 +1,206 @@
+import { TapError } from '../errors';
+import { taggedHash } from '../encoding';
+import { parseCompressedPubKey, toXOnly, tweakPubKey } from '../crypto/keys';
+import { genesisId } from '../asset/genesis';
+import {
+	groupPubKeyFromReveal,
+	newGroupKeyRevealV1,
+	NonSpendLeafVersion,
+	type GroupKeyReveal
+} from '../asset/group-key';
+import { ScriptVersionV0, type Asset, type OutPoint } from '../asset/types';
+import { metaHash, type MetaReveal } from '../proof/meta';
+import type { ChainLookup } from '../proof/activation';
+import { SigHashType, taprootSigHash } from '../tapscript/sighash';
+import {
+	inputGenesisAssetPrevOut,
+	virtualTx,
+	virtualTxWithInput
+} from '../tapscript/tx';
+import { Engine } from '../vm/vm';
+import { TapgardenErrorCode } from './errors';
+import type {
+	AssetGroupRecord,
+	AssetSigner,
+	KeyDescriptor,
+	KeyRecord
+} from './interface';
+import { GroupKeyVersion } from './seedling';
+
+/**
+ * Value of the anchor output, tapd's tapsend.DummyAmtSats. tapd funds its
+ * genesis transactions with the same amount.
+ */
+export const DUMMY_ANCHOR_VALUE = 1_000n;
+
+export const keyRecord = (k: KeyDescriptor): KeyRecord => ({
+	pubKey: k.pubKey.toString('hex'),
+	family: k.locator.family,
+	index: k.locator.index
+});
+
+export const keyFromRecord = (r: KeyRecord): KeyDescriptor => ({
+	pubKey: Buffer.from(r.pubKey, 'hex'),
+	locator: { family: r.family, index: r.index }
+});
+
+/** The BIP 86 script key of a raw key, tapd's NewScriptKeyBip86. */
+export const bip86ScriptKey = (rawKey: Buffer): Buffer => {
+	const x = toXOnly(parseCompressedPubKey(rawKey, 'script key'));
+	return tweakPubKey(x, taggedHash('TapTweak', x));
+};
+
+/** How the group witness of an asset is signed. */
+export interface GroupSigning {
+	key: KeyDescriptor;
+	singleTweak?: Buffer;
+	tapscriptRoot?: Buffer;
+}
+
+/** The signing parameters every asset of a group shares. */
+export const groupSigning = (g: AssetGroupRecord): GroupSigning => ({
+	key: keyFromRecord(g.rawKey),
+	...(g.version === GroupKeyVersion.V0
+		? { singleTweak: Buffer.from(g.anchorAssetId, 'hex') }
+		: {}),
+	...(g.tapscriptRoot
+		? { tapscriptRoot: Buffer.from(g.tapscriptRoot, 'hex') }
+		: {})
+});
+
+export interface SproutParams {
+	name: string;
+	type: number;
+	amount: bigint;
+	assetVersion: number;
+	meta?: MetaReveal;
+	decimalDisplay: number;
+	genesisPoint: OutPoint;
+	anchorOutputIndex: number;
+	/** Raw key the BIP 86 script key is derived from. */
+	scriptKey: Buffer;
+	/** Starts a new group from this key. */
+	newGroup?: { key: KeyDescriptor; version: number };
+	/** Reissues into this group. */
+	group?: AssetGroupRecord;
+}
+
+/** A genesis asset before its group witness is signed. */
+export interface Sprout {
+	asset: Asset;
+	signing?: GroupSigning;
+	/** Set for a group anchor. */
+	reveal?: GroupKeyReveal;
+	/** Set for a group anchor: the group it starts. */
+	newGroup?: AssetGroupRecord;
+}
+
+const newGroupReveal = (
+	key: KeyDescriptor,
+	version: number,
+	assetId: Buffer
+): GroupKeyReveal =>
+	version === GroupKeyVersion.V0
+		? { version: 0, rawKey: key.pubKey, tapscriptRoot: Buffer.alloc(0) }
+		: newGroupKeyRevealV1(NonSpendLeafVersion.Pedersen, key.pubKey, assetId);
+
+/**
+ * The genesis asset of a seedling: its genesis at the batch's genesis point
+ * and anchor output, a BIP 86 script key, the zero prev ID witness and, for
+ * a grouped asset, the group key.
+ */
+export const sproutAsset = (p: SproutParams): Sprout => {
+	const genesis = {
+		firstPrevOut: p.genesisPoint,
+		tag: p.name,
+		metaHash: p.meta ? metaHash(p.meta) : Buffer.alloc(32),
+		outputIndex: p.anchorOutputIndex,
+		type: p.type
+	};
+	const id = genesisId(genesis);
+	let group = p.group;
+	let reveal: GroupKeyReveal | undefined;
+	if (p.newGroup) {
+		reveal = newGroupReveal(p.newGroup.key, p.newGroup.version, id);
+		group = {
+			groupKey: groupPubKeyFromReveal(reveal, id).toString('hex'),
+			version: p.newGroup.version,
+			rawKey: keyRecord(p.newGroup.key),
+			anchorAssetId: id.toString('hex'),
+			tapscriptRoot:
+				reveal.version === 0 ? '' : reveal.tapscriptRoot.toString('hex'),
+			anchorType: p.type,
+			decimalDisplay: p.decimalDisplay
+		};
+	}
+	const asset: Asset = {
+		version: p.assetVersion,
+		genesis,
+		amount: p.amount,
+		lockTime: 0n,
+		relativeLockTime: 0n,
+		prevWitnesses: [
+			{
+				prevId: {
+					outPoint: { hash: Buffer.alloc(32), index: 0 },
+					id: Buffer.alloc(32),
+					scriptKey: Buffer.alloc(33)
+				},
+				txWitness: []
+			}
+		],
+		scriptVersion: ScriptVersionV0,
+		scriptKey: bip86ScriptKey(p.scriptKey),
+		...(group
+			? { groupKey: { groupPubKey: Buffer.from(group.groupKey, 'hex') } }
+			: {}),
+		unknownOddTypes: []
+	};
+	return {
+		asset,
+		...(group ? { signing: groupSigning(group) } : {}),
+		...(reveal ? { reveal, newGroup: group } : {})
+	};
+};
+
+/**
+ * The sighash a group witness signs: input 0 of the genesis virtual
+ * transaction, spending an output that pays to the group key.
+ */
+export const groupWitnessSigHash = (a: Asset): Buffer => {
+	const { tx } = virtualTx(a, new Map());
+	return taprootSigHash(
+		virtualTxWithInput(tx, a.lockTime, a.relativeLockTime, 0, []),
+		[inputGenesisAssetPrevOut(a)],
+		0,
+		SigHashType.Default
+	);
+};
+
+/**
+ * Signs the group witness of a genesis asset through `signer`, then runs the
+ * VM on the result. A witness the VM rejects never leaves this function.
+ */
+export const signGroupWitness = async (
+	a: Asset,
+	signing: GroupSigning,
+	signer: AssetSigner,
+	chainLookup: ChainLookup
+): Promise<Asset> => {
+	const sig = await signer.signVirtualTx({
+		...signing,
+		sigHash: groupWitnessSigHash(a)
+	});
+	if (!Buffer.isBuffer(sig) || sig.length !== 64) {
+		throw new TapError(
+			TapgardenErrorCode.InvalidSignature,
+			'expected a 64-byte schnorr signature'
+		);
+	}
+	const signed: Asset = {
+		...a,
+		prevWitnesses: [{ ...a.prevWitnesses[0], txWitness: [Buffer.from(sig)] }]
+	};
+	await new Engine(signed, [], new Map(), { chainLookup }).execute();
+	return signed;
+};
