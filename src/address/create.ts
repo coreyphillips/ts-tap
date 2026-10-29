@@ -173,7 +173,9 @@ export const addressAsset = (addr: TapAddress, genesis: Genesis): Asset => {
 		relativeLockTime: 0n,
 		prevWitnesses: [{ prevId: { ...ZERO_PREV_ID }, txWitness: [] }],
 		scriptVersion: ScriptVersionV0,
-		scriptKey: addr.scriptKey,
+		// Go's asset.NewScriptKey keeps only the x coordinate, so the sender
+		// commits the even form of the address's key.
+		scriptKey: Buffer.concat([Buffer.from([0x02]), addr.scriptKey.subarray(1)]),
 		groupKey: addr.groupKey ? { groupPubKey: addr.groupKey } : undefined,
 		unknownOddTypes: []
 	};

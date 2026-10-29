@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { TapError, isTapError } from '../../src/errors';
-import { ecc } from '../../src/crypto/keys';
+import { KeyErrorCode, ecc } from '../../src/crypto/keys';
 import { sha256 } from '../../src/encoding';
 import { assetId } from '../../src/asset/commitment';
 import { ZERO_PREV_ID } from '../../src/asset/predicates';
@@ -310,6 +310,27 @@ describe('proof creation', () => {
 				}),
 			ProofErrorCode.InvalidAnchorOutput
 		);
+	});
+
+	it('rejects a malformed anchor internal key with a stable code', () => {
+		const m = mint();
+		const cases: [Buffer, string][] = [
+			[Buffer.alloc(33), KeyErrorCode.InvalidKey],
+			[Buffer.alloc(32, 1), KeyErrorCode.InvalidKeyLength],
+			[Buffer.alloc(0), KeyErrorCode.InvalidKeyLength]
+		];
+		for (const [internalKey, code] of cases) {
+			expectCode(
+				() =>
+					createMintingProofs({
+						block: blockWith(m.tx, 101),
+						anchorTx: m.tx,
+						outputs: [m.outputs[0], { ...m.outputs[1], internalKey }],
+						outputIndex: 0
+					}),
+				code
+			);
+		}
 	});
 
 	it('a block header for another merkle root fails verification', async () => {

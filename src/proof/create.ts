@@ -1,4 +1,5 @@
 import { TapError } from '../errors';
+import { parseCompressedPubKey } from '../crypto/keys';
 import type { Asset, OutPoint } from '../asset/types';
 import { assetCommitmentKey, tapCommitmentKey } from '../asset/commitment';
 import { genesisId } from '../asset/genesis';
@@ -67,6 +68,7 @@ const tapscriptProofFor = (o: AnchorOutput): TapscriptProof => {
 
 /** The output key (0x02 || x) the described output pays to. */
 export const anchorOutputKey = (o: AnchorOutput): Buffer => {
+	parseCompressedPubKey(o.internalKey, 'internal key');
 	if (!o.commitment) {
 		return tapscriptProofDeriveTaprootKey(tapscriptProofFor(o), o.internalKey);
 	}

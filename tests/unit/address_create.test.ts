@@ -14,7 +14,7 @@ import {
 	type NewAddressParams
 } from '../../src/address';
 import { anchorOutputKey } from '../../src/proof/create';
-import { addressTapCommitment } from '../../src/address/create';
+import { addressAsset, addressTapCommitment } from '../../src/address/create';
 import { ProofErrorCode } from '../../src/proof/errors';
 import { decodeMetaReveal, encodeMetaReveal } from '../../src/proof/meta';
 
@@ -139,6 +139,23 @@ describe('address creation', () => {
 		// A different receiver key moves the output.
 		const b = newAddress(params({ scriptKey: pub(4) }));
 		expect(addressTaprootOutputKey(b, genesis)).to.not.deep.equal(key);
+	});
+
+	it('commits the even form of an odd-parity script key', () => {
+		const x = pub(1).subarray(1);
+		const even = Buffer.concat([Buffer.from([0x02]), x]);
+		const odd = Buffer.concat([Buffer.from([0x03]), x]);
+		for (const version of [AddressVersion.V0, AddressVersion.V1]) {
+			const a = newAddress(params({ version, scriptKey: odd }));
+			expect(a.scriptKey).to.deep.equal(odd);
+			expect(addressAsset(a, genesis).scriptKey).to.deep.equal(even);
+			expect(addressTaprootOutputKey(a, genesis)).to.deep.equal(
+				addressTaprootOutputKey(
+					newAddress(params({ version, scriptKey: even })),
+					genesis
+				)
+			);
+		}
 	});
 
 	it('has no fixed output for a V2 address or a foreign genesis', () => {
