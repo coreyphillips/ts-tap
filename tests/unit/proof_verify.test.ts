@@ -105,6 +105,18 @@ describe('proof integrity verification', function () {
 			expect(proofs).to.have.length(f.proofs.length);
 		});
 
+		it('verifyFileIntegrity rejects an empty or unknown version file', async () => {
+			const f = decodeFile(hexFile('proof-file.hex'));
+			await expectCode(
+				verifyFileIntegrity({ ...f, proofs: [] }, realMerkle),
+				ProofErrorCode.FileEmpty
+			);
+			await expectCode(
+				verifyFileIntegrity({ ...f, version: 1 }, realMerkle),
+				ProofErrorCode.UnknownFileVersion
+			);
+		});
+
 		for (const c of regtest()) {
 			it(`regtest: ${c.comment}`, async () => {
 				const p = decodeProof(hex(c.expected));
@@ -128,6 +140,16 @@ describe('proof integrity verification', function () {
 		it('a changed asset amount fails the inclusion proof', async () => {
 			const p = regtestProof(ROOT);
 			p.asset.amount += 1n;
+			await expectCode(
+				verifyProofIntegrity(p, acceptAll, chainOpts(p)),
+				ProofErrorCode.InvalidInclusionProof
+			);
+		});
+
+		it('a split commitment added to a signed witness fails inclusion', async () => {
+			const p = regtestProof(ROOT);
+			p.asset.prevWitnesses[0].splitCommitment =
+				regtestProof(SPLIT).asset.prevWitnesses[0].splitCommitment;
 			await expectCode(
 				verifyProofIntegrity(p, acceptAll, chainOpts(p)),
 				ProofErrorCode.InvalidInclusionProof

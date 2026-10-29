@@ -201,6 +201,9 @@ export const readTx = (r: ByteReader): MsgTx => {
 				i.witness.push(readVarBytes(r, MAX_WITNESS_ITEM_SIZE, 'witness item'));
 			}
 		}
+		if (txIn.every((i) => i.witness.length === 0)) {
+			throw invalidTx('witness flag set but tx has no witnesses');
+		}
 	}
 	const lockTime = r.readU32LE();
 	return { version, txIn, txOut, lockTime };

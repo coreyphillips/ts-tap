@@ -37,7 +37,8 @@ import {
 	newSplitCommitment,
 	splitCommitmentLeaf,
 	splitLocatorFromAsset,
-	splitLocatorHash
+	splitLocatorHash,
+	type SplitCommitment
 } from '../../src/commitment/split';
 import {
 	EMPTY_GENESIS_ID,
@@ -671,6 +672,28 @@ describe('split commitments', () => {
 					]
 				),
 			CommitmentErrorCode.ZeroSplitAmount
+		);
+	});
+
+	it('builds the same split for either parity of a locator key', () => {
+		const g = genesis('split');
+		const id = genesisId(g);
+		const split = (prefix: number): SplitCommitment => {
+			const recv = Buffer.from(pubKey('recv'));
+			recv[0] = prefix;
+			return newSplitCommitment(
+				[
+					{
+						asset: makeAsset(g, 'in', { amount: 100n }),
+						outPoint: { hash: Buffer.alloc(32), index: 0 }
+					}
+				],
+				{ outputIndex: 0, assetId: id, scriptKey: pubKey('c'), amount: 60n },
+				[{ outputIndex: 1, assetId: id, scriptKey: recv, amount: 40n }]
+			);
+		};
+		expect(split(0x03).rootAsset.splitCommitmentRoot).to.deep.equal(
+			split(0x02).rootAsset.splitCommitmentRoot
 		);
 	});
 });

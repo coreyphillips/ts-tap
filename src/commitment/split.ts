@@ -2,6 +2,7 @@ import { TapError } from '../errors';
 import { ByteWriter, sha256 } from '../encoding';
 import type { LeafNode, Tree } from '../mssmt';
 import { CompactedTree, MemoryTreeStore, checkedAdd } from '../mssmt';
+import { parseCompressedPubKey } from '../crypto/keys';
 import { NUMS_KEY } from '../asset/burn';
 import { assetId, assetLeaf } from '../asset/commitment';
 import type { Asset, OutPoint, PrevId } from '../asset/types';
@@ -140,11 +141,14 @@ export const newSplitCommitment = (
 		if (idx !== rootIdx && l.amount === 0n) {
 			throw new TapError(CommitmentErrorCode.ZeroSplitAmount);
 		}
+		// Go's NewScriptKey drops the parity, so the split asset always
+		// carries the even form of the locator's key.
+		const scriptKey = parseCompressedPubKey(l.scriptKey, 'split script key');
 		const split: Asset = {
 			...spendTemplate(inputs[0].asset),
 			amount: l.amount,
 			version: l.assetVersion ?? 0,
-			scriptKey: Buffer.from(l.scriptKey),
+			scriptKey: Buffer.concat([Buffer.from([0x02]), scriptKey.subarray(1)]),
 			prevWitnesses: [{ prevId: ZERO_PREV_ID, txWitness: [] }]
 		};
 		const key = splitLocatorHash(l);

@@ -15,6 +15,7 @@ import {
 } from '../encoding';
 import { parseCompressedPubKey, toXOnly, tweakPubKey } from '../crypto/keys';
 import type { Asset } from '../asset/types';
+import { hasSplitCommitmentWitness } from '../asset/predicates';
 import {
 	decodeTapscriptPreimage,
 	encodeTapscriptPreimage,
@@ -411,14 +412,10 @@ export const taprootProofDeriveByAssetInclusion = (
 		throw invalidCommitmentProof();
 	}
 	let a = asset;
-	if (
-		a.prevWitnesses.length > 0 &&
-		a.prevWitnesses[0].splitCommitment !== undefined
-	) {
-		const [first, ...rest] = a.prevWitnesses;
+	if (hasSplitCommitmentWitness(a)) {
 		a = {
 			...a,
-			prevWitnesses: [{ ...first, splitCommitment: undefined }, ...rest]
+			prevWitnesses: [{ ...a.prevWitnesses[0], splitCommitment: undefined }]
 		};
 	}
 	const c = deriveByAssetInclusion(p.commitmentProof.proof, a);

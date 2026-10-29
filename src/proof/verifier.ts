@@ -34,7 +34,7 @@ import {
 	proofOutPoint,
 	type Proof
 } from './proof';
-import { checkFileHashChain, type File } from './file';
+import { checkFileHashChain, validateFile, type File } from './file';
 import {
 	taprootProofDeriveByAssetExclusion,
 	taprootProofDeriveByAssetInclusion,
@@ -663,6 +663,7 @@ export const verifyFileIntegrity = async (
 	ctx: VerifierContext,
 	opts: FileIntegrityOptions = {}
 ): Promise<Proof[]> => {
+	validateFile(f);
 	checkFileHashChain(f);
 	const proofs: Proof[] = [];
 	let prev: Proof | undefined;
