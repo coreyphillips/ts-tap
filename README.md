@@ -25,8 +25,8 @@ it updates this section.
 | proof             | Verify and create | `proof_tlv_encoding_*.json`, `*.hex`, creation tests |
 | tapscript         | Done              | VM vectors, interpreter unit tests                   |
 | vm                | Done              | `vm_validation_generated*.json`                      |
-| tappsbt           | Codec only        | `psbt_encoding_*.json`, `packet.hex`                 |
-| tapsend           | Not started       |                                                      |
+| tappsbt           | Done              | `psbt_encoding_*.json`, `packet.hex`, constructors   |
+| tapsend           | Partial           | `tapsend.test.ts`, fake wallet and chain             |
 | tapgarden (mint)  | Done, in memory   | `tapgarden_mint.test.ts`, fake wallet and chain      |
 | stores            | Mint only         | in-memory batch, asset and proof stores              |
 | flows             | Mint only         | resumable `Minter`, stop and resume at every stage   |
@@ -64,9 +64,19 @@ it updates this section.
   spends, and a taproot witness verifier: key path, and script path with a
   BIP 342 interpreter under btcd's standard verify flags.
 - `vm`: tapd's Taproot Asset VM (`Engine`), with split, witness and lock time
-  checks.
+  checks, and `validateWitnesses` for a transfer being signed.
 - `tappsbt`: the vPSBT model and its BIP 174 codec, byte-exact with tapd. It
-  keeps btcd's standard PSBT input fields (`VInput.psbtFields`).
+  keeps btcd's standard PSBT input fields (`VInput.psbtFields`). The
+  constructors `fromAddresses`, `fromProofs`, `forInteractiveSend`,
+  `addOutput` and `ownershipProofPacket` build packets.
+- `tapsend`: builds a transfer in memory. `prepareOutputAssets` (full-value
+  sends, splits with change or a tombstone), `signVirtualTransaction` through
+  the injected `AssetSigner` (BIP 86 key spend, key spend with a merkle root,
+  script spend) with a VM check, `createOutputCommitments` (STXO alt leaves by
+  default, `noSTXOProofs`, `spenderLeaves`), the anchor template
+  (`prepareAnchoringTemplate`, `updateTaprootOutputKeys`), the `Assert*` and
+  `Validate*` checks, `createProofSuffix`, `validateSplitRootLocators` and
+  `prepareBurnPacket`. The key interfaces live in `keychain`.
 - `tapgarden`: minting, as tapd's planter and caretaker.
   - Seedlings (normal or collectible, meta, decimal display, a new group or a
     reissuance) are validated as tapd validates them.
@@ -80,18 +90,9 @@ it updates this section.
 
 ### Not done
 
-- Packets and signing: there are no vPacket constructors (Go's
-  `FromAddresses`, `FromProofs`, `ForInteractiveSend`, `AddOutput` and
-  `OwnershipProofPacket`), no `tapsend` and no signer interface. Nothing
-  prepares output assets, signs a virtual transaction, builds output
-  commitments or the anchor transaction, allocates outputs or carries passive
-  assets.
-- Proofs: `CreateProofSuffix` is not ported. A V1 proof needs the STXO alt
-  leaves merged into the output commitment by hand. There are no tests for
-  passive assets.
-- VM: `Engine.execute()` runs only inside proof verification. Go's
-  `vm.ValidateWitnesses` is not ported.
-- Burns: only the burn key is derived. Nothing builds a burn.
+- tapsend: allocations (`DistributeCoins` and the funding of a packet from
+  chosen inputs) and passive assets (`CreatePassiveAssets`) are not ported.
+  Merged inputs and sends to two addresses in one anchor have no tests yet.
 - Stores: `TreeStore` and the MS-SMT trees are synchronous, with only an
   in-memory store. The mint rebuilds its commitment trees from stored assets.
   There are no mailbox, pending-anchor or send-parcel stores.

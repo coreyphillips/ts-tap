@@ -227,6 +227,32 @@ export class Engine {
 		await this.validateStateTransition();
 	}
 
+	/**
+	 * Go's ValidateWitnesses: checks every split and every input witness of a
+	 * transfer that may not be complete yet, without the amount or time lock
+	 * checks of {@link execute}.
+	 */
+	validateWitnesses(): void {
+		const a = this.newAsset;
+		for (const s of this.splitAssets) this.validateSplit(s);
+		if (a.prevWitnesses.length === 0) throw noInputs('prev witness zero');
+		if (
+			a.genesis.type === AssetType.Collectible &&
+			a.prevWitnesses.length > 1
+		) {
+			throw transferWitness('collectible has more than one prev input');
+		}
+		const { tx } = virtualTx(a, this.prevAssets);
+		a.prevWitnesses.forEach((witness, idx) => {
+			const prevAsset = lookupPrev(
+				this.prevAssets,
+				witness,
+				`witness_idx=${idx}`
+			);
+			this.validateWitnessV0(tx, idx, witness, prevAsset);
+		});
+	}
+
 	private validateSplit(splitAsset: SplitAsset): void {
 		const a = this.newAsset;
 		if (a.genesis.type !== splitAsset.asset.genesis.type) {
@@ -337,3 +363,10 @@ export class Engine {
 		}
 	}
 }
+
+/** Go's vm.ValidateWitnesses. Throws a VmError for the first bad witness. */
+export const validateWitnesses = (
+	newAsset: Asset,
+	splitAssets: readonly SplitAsset[],
+	prevAssets: InputSet
+): void => new Engine(newAsset, splitAssets, prevAssets).validateWitnesses();
