@@ -113,6 +113,18 @@ export interface Anchor {
  * A virtual input. The first five fields are the standard PSBT input fields
  * Go's VInput carries in its embedded psbt.PInput.
  */
+/**
+ * A standard BIP 174 input field a virtual input carries without using it,
+ * such as a witness UTXO or a leaf script. Go keeps these in its embedded
+ * psbt.PInput and re-encodes them.
+ */
+export interface PsbtInputField {
+	type: number;
+	/** Key bytes after the type byte; empty for a keyless field. */
+	keyData: Buffer;
+	value: Buffer;
+}
+
 export interface VInput {
 	sighashType: number;
 	bip32Derivation: Bip32Derivation[];
@@ -123,6 +135,8 @@ export interface VInput {
 	anchor: Anchor;
 	asset?: Asset;
 	proof?: Proof;
+	/** Standard fields the fields above do not model, in no particular order. */
+	psbtFields?: PsbtInputField[];
 }
 
 export interface VOutput {

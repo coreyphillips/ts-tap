@@ -338,9 +338,14 @@ export interface TransitionProofParams extends BaseParams {
 
 const keyHex = (a: Asset): string => a.scriptKey.toString('hex');
 
+const sameLeaf = (a: Asset, b: Asset): boolean =>
+	assetLeaf(a).nodeHash().equals(assetLeaf(b).nodeHash());
+
 /**
  * The inclusion proof of the STXO leaf of every input `root` spends, from the
- * output that commits to `root`. Go's stxoInclusionProofs.
+ * output that commits to `root`. Go's stxoInclusionProofs. A different leaf
+ * at the same key would make a proof the verifier rejects, so it is caught
+ * here.
  */
 const stxoInclusionProofs = (
 	root: Asset,
@@ -360,6 +365,12 @@ const stxoInclusionProofs = (
 			throw new TapError(
 				ProofErrorCode.StxoLeafNotCommitted,
 				`output ${o.outputIndex} lacks the STXO leaf ${keyHex(leaf)}`
+			);
+		}
+		if (!sameLeaf(asset, leaf)) {
+			throw new TapError(
+				ProofErrorCode.StxoLeafMismatch,
+				`output ${o.outputIndex} commits to another leaf at ${keyHex(leaf)}`
 			);
 		}
 		proofs.set(keyHex(leaf), proof);
@@ -385,7 +396,7 @@ const spenderInclusionProofs = (
 			assetCommitmentKey(leaf)
 		);
 		if (!asset) continue;
-		if (!assetLeaf(asset).nodeHash().equals(assetLeaf(leaf).nodeHash())) {
+		if (!sameLeaf(asset, leaf)) {
 			throw new TapError(
 				ProofErrorCode.SpenderLeafMismatch,
 				`spender leaf ${keyHex(leaf)} names another asset`

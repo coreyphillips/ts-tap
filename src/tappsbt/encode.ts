@@ -23,8 +23,18 @@ export const PSBT_MAGIC = Buffer.from([0x70, 0x73, 0x62, 0x74, 0xff]);
 
 // Standard BIP 174 key types the virtual packet uses.
 export const PsbtInputType = {
+	NonWitnessUtxo: 0x00,
+	WitnessUtxo: 0x01,
+	PartialSig: 0x02,
 	SighashType: 0x03,
+	RedeemScript: 0x04,
+	WitnessScript: 0x05,
 	Bip32Derivation: 0x06,
+	FinalScriptSig: 0x07,
+	FinalScriptWitness: 0x08,
+	TaprootKeySpendSig: 0x13,
+	TaprootScriptSpendSig: 0x14,
+	TaprootLeafScript: 0x15,
 	TaprootBip32Derivation: 0x16,
 	TaprootInternalKey: 0x17,
 	TaprootMerkleRoot: 0x18
@@ -186,26 +196,50 @@ const unsignedTx = (p: VPacket): Buffer => {
 	return Buffer.concat(parts);
 };
 
+// The carried fields of one type. btcd sorts its keyed input fields by
+// their key data.
+const carried = (i: VInput, type: number): Kv[] =>
+	(i.psbtFields ?? [])
+		.filter((f) => f.type === type)
+		.sort(byKey((f) => f.keyData))
+		.map((f) => kv(f.type, f.value, f.keyData));
+
+// btcd's PInput.serialize order. A finalized input writes none of the fields
+// that only matter for signing.
 const inputFields = (i: VInput): Kv[] => {
 	const T = PsbtKeyTypeInput;
+	const S = PsbtInputType;
 	const a = i.anchor;
-	const fields: Kv[] = [];
-	if (i.sighashType !== 0) {
-		fields.push(kv(PsbtInputType.SighashType, u32le(i.sighashType)));
+	const fields: Kv[] = [
+		...carried(i, S.NonWitnessUtxo),
+		...carried(i, S.WitnessUtxo)
+	];
+	const final = [
+		...carried(i, S.FinalScriptSig),
+		...carried(i, S.FinalScriptWitness)
+	];
+	if (final.length === 0) {
+		fields.push(...carried(i, S.PartialSig));
+		if (i.sighashType !== 0) {
+			fields.push(kv(S.SighashType, u32le(i.sighashType)));
+		}
+		fields.push(
+			...carried(i, S.RedeemScript),
+			...carried(i, S.WitnessScript),
+			...bip32Fields(S.Bip32Derivation, i.bip32Derivation),
+			...carried(i, S.TaprootKeySpendSig),
+			...carried(i, S.TaprootScriptSpendSig),
+			...carried(i, S.TaprootLeafScript),
+			...trBip32Fields(S.TaprootBip32Derivation, i.taprootBip32Derivation)
+		);
+		if (i.taprootInternalKey.length > 0) {
+			fields.push(kv(S.TaprootInternalKey, i.taprootInternalKey));
+		}
+		if (i.taprootMerkleRoot.length > 0) {
+			fields.push(kv(S.TaprootMerkleRoot, i.taprootMerkleRoot));
+		}
 	}
-	fields.push(...bip32Fields(PsbtInputType.Bip32Derivation, i.bip32Derivation));
-	fields.push(
-		...trBip32Fields(
-			PsbtInputType.TaprootBip32Derivation,
-			i.taprootBip32Derivation
-		)
-	);
-	if (i.taprootInternalKey.length > 0) {
-		fields.push(kv(PsbtInputType.TaprootInternalKey, i.taprootInternalKey));
-	}
-	if (i.taprootMerkleRoot.length > 0) {
-		fields.push(kv(PsbtInputType.TaprootMerkleRoot, i.taprootMerkleRoot));
-	}
+	fields.push(...final);
 
 	fields.push(
 		kv(T.TapPrevId, encodePrevId(i.prevId)),

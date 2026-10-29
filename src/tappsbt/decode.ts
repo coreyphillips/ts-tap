@@ -3,7 +3,7 @@ import { decodeAltLeaves } from '../asset/alt-leaf';
 import { decodeAsset, decodePrevId } from '../asset/codec';
 import type { PrevId } from '../asset/types';
 import { decodeTapscriptPreimage } from '../commitment/tapscript';
-import { parseCompressedPubKey, parseXOnlyPubKey } from '../crypto/keys';
+import { ecc, parseCompressedPubKey, parseXOnlyPubKey } from '../crypto/keys';
 import { TapError } from '../errors';
 import { decodeProof } from '../proof/proof';
 import { PSBT_MAGIC, PsbtInputType, PsbtOutputType } from './encode';
@@ -17,6 +17,7 @@ import {
 	VPacketVersion,
 	type Anchor,
 	type Bip32Derivation,
+	type PsbtInputField,
 	type TaprootBip32Derivation,
 	type TweakedScriptKey,
 	type VInput,
@@ -54,14 +55,27 @@ class Reader {
 		return this.bytes(4).readUInt32LE(0);
 	}
 
+	// btcd's wire.ReadVarInt, which rejects a size that fits a shorter form.
 	compactSize(): number {
 		const first = this.bytes(1)[0];
 		if (first < 0xfd) return first;
-		if (first === 0xfd) return this.bytes(2).readUInt16LE(0);
-		if (first === 0xfe) return this.bytes(4).readUInt32LE(0);
-		const v = this.bytes(8).readBigUInt64LE(0);
-		if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw invalid('size too large');
-		return Number(v);
+		let v: number;
+		let min: number;
+		if (first === 0xfd) {
+			v = this.bytes(2).readUInt16LE(0);
+			min = 0xfd;
+		} else if (first === 0xfe) {
+			v = this.bytes(4).readUInt32LE(0);
+			min = 0x10000;
+		} else {
+			const big = this.bytes(8).readBigUInt64LE(0);
+			if (big > BigInt(Number.MAX_SAFE_INTEGER))
+				throw invalid('size too large');
+			v = Number(big);
+			min = 0x100000000;
+		}
+		if (v < min) throw invalid('non-canonical compact size');
+		return v;
 	}
 }
 
@@ -215,12 +229,93 @@ const ZERO_PREV_ID = (): PrevId => ({
 	scriptKey: Buffer.alloc(33)
 });
 
-// Standard input fields btcd parses into psbt.PInput but which a virtual
-// packet never carries. Go would keep and re-encode them.
-const UNSUPPORTED_INPUT_TYPES = new Set([
-	0x00, 0x01, 0x02, 0x04, 0x05, 0x07, 0x08, 0x13, 0x14, 0x15
-]);
 const UNSUPPORTED_OUTPUT_TYPES = new Set([0x00, 0x01, 0x06]);
+
+const SECP256K1_P = BigInt(
+	'0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f'
+);
+const SECP256K1_N = BigInt(
+	'0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141'
+);
+
+// schnorr.ParseSignature, with btcd's optional sighash byte.
+const checkSchnorrSig = (v: Buffer, what: string): void => {
+	if (v.length !== 64 && v.length !== 65) {
+		throw badKeyData(`${what}: invalid signature length`);
+	}
+	const r = BigInt(`0x${v.subarray(0, 32).toString('hex')}`);
+	const s = BigInt(`0x${v.subarray(32, 64).toString('hex')}`);
+	if (r >= SECP256K1_P || s >= SECP256K1_N) {
+		throw badKeyData(`${what}: invalid signature`);
+	}
+};
+
+// txscript.ParseControlBlock's size and internal key checks.
+const checkControlBlock = (cb: Buffer): void => {
+	if (cb.length < 33 || cb.length > 33 + 32 * 128 || (cb.length - 33) % 32) {
+		throw badKeyData('taproot leaf script: invalid control block');
+	}
+	parseXOnlyPubKey(cb.subarray(1, 33), 'control block internal key');
+};
+
+const requireKeyData = (p: Pair, what: string, len?: number): Buffer => {
+	if (!p.keyData || (len !== undefined && p.keyData.length !== len)) {
+		throw badKeyData(`${what}: invalid key length`);
+	}
+	return p.keyData;
+};
+
+/**
+ * Checks a standard input field the virtual input only carries, as btcd's
+ * PInput.deserialize does, and returns it. Unlike btcd, the transaction in a
+ * non-witness UTXO and the DER encoding of a partial signature are not
+ * parsed.
+ */
+const carriedField = (p: Pair): PsbtInputField | undefined => {
+	const S = PsbtInputType;
+	switch (p.type) {
+		case S.NonWitnessUtxo:
+		case S.RedeemScript:
+		case S.WitnessScript:
+		case S.FinalScriptSig:
+		case S.FinalScriptWitness:
+			requireNoKeyData(p, `input key type ${p.type}`);
+			break;
+		case S.WitnessUtxo: {
+			requireNoKeyData(p, 'witness utxo');
+			const r = new Reader(p.value);
+			r.bytes(8);
+			r.bytes(r.compactSize());
+			break;
+		}
+		case S.PartialSig: {
+			const key = requireKeyData(p, 'partial sig');
+			if (!ecc.isPoint(key)) throw badKeyData('partial sig: invalid key');
+			break;
+		}
+		case S.TaprootKeySpendSig:
+			requireNoKeyData(p, 'taproot key spend sig');
+			checkSchnorrSig(p.value, 'taproot key spend sig');
+			break;
+		case S.TaprootScriptSpendSig: {
+			const key = requireKeyData(p, 'taproot script spend sig', 64);
+			parseXOnlyPubKey(key.subarray(0, 32), 'taproot script spend sig');
+			checkSchnorrSig(p.value, 'taproot script spend sig');
+			break;
+		}
+		case S.TaprootLeafScript:
+			checkControlBlock(requireKeyData(p, 'taproot leaf script'));
+			if (p.value.length < 1) throw badKeyData('taproot leaf script: empty');
+			break;
+		default:
+			return undefined;
+	}
+	return {
+		type: p.type,
+		keyData: Buffer.from(p.keyData ?? Buffer.alloc(0)),
+		value: Buffer.from(p.value)
+	};
+};
 
 const decodeInput = (pairs: Pair[]): VInput => {
 	checkNoDuplicates(pairs);
@@ -234,6 +329,7 @@ const decodeInput = (pairs: Pair[]): VInput => {
 		anchor: emptyAnchor()
 	};
 	const unknowns: Pair[] = [];
+	const psbtFields: PsbtInputField[] = [];
 	for (const p of pairs) {
 		switch (p.type) {
 			case PsbtInputType.SighashType:
@@ -260,16 +356,14 @@ const decodeInput = (pairs: Pair[]): VInput => {
 				requireNoKeyData(p, 'taproot merkle root');
 				vIn.taprootMerkleRoot = Buffer.from(p.value);
 				break;
-			default:
-				if (UNSUPPORTED_INPUT_TYPES.has(p.type)) {
-					throw new TapError(
-						TappsbtErrorCode.UnsupportedField,
-						`input key type ${p.type}`
-					);
-				}
-				unknowns.push(p);
+			default: {
+				const f = carriedField(p);
+				if (f) psbtFields.push(f);
+				else unknowns.push(p);
+			}
 		}
 	}
+	if (psbtFields.length > 0) vIn.psbtFields = psbtFields;
 
 	const T = PsbtKeyTypeInput;
 	const a = vIn.anchor;
