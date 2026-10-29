@@ -4,6 +4,15 @@ import { KeyErrorCode, ecc } from '../../src/crypto/keys';
 import { sha256 } from '../../src/encoding';
 import { assetId } from '../../src/asset/commitment';
 import { ZERO_PREV_ID } from '../../src/asset/predicates';
+import {
+	collectSpenders,
+	collectSTXO,
+	makeSpentAsset
+} from '../../src/asset/spender';
+import {
+	newSplitCommitment,
+	rootLocatorProof
+} from '../../src/commitment/split';
 import { AssetType, type Asset, type Genesis } from '../../src/asset/types';
 import {
 	TapCommitment,
@@ -24,7 +33,12 @@ import {
 	newFile
 } from '../../src/proof/file';
 import { metaHash, type MetaReveal } from '../../src/proof/meta';
-import { decodeProof, encodeProof, type Proof } from '../../src/proof/proof';
+import {
+	TransitionVersion,
+	decodeProof,
+	encodeProof,
+	type Proof
+} from '../../src/proof/proof';
 import { txid, type BlockHeader, type MsgTx } from '../../src/proof/tx';
 import type { VerifierContext } from '../../src/proof/verifier';
 import { verifyFile, verifyProof } from '../../src/proof/verify';
@@ -183,7 +197,11 @@ const mint = (): Mint => {
 
 // A full-value transfer of the normal asset to a new script key, signed with
 // the minting key, next to a BIP 86 change output.
-const transfer = (m: Mint, sign: (sighash: Buffer) => Buffer): Proof => {
+const transfer = (
+	m: Mint,
+	sign: (sighash: Buffer) => Buffer,
+	opts: { version?: number; stxoLeaves?: boolean; spenderLeaves?: boolean } = {}
+): Proof => {
 	const prev = m.proofs.find(
 		(p) => p.asset.genesis.type === AssetType.Normal
 	) as Proof;
@@ -205,13 +223,14 @@ const transfer = (m: Mint, sign: (sighash: Buffer) => Buffer): Proof => {
 		prevWitnesses: [{ prevId, txWitness: [sign(sighash)] }]
 	};
 
+	const commitment = TapCommitment.fromAssets(TapCommitmentVersion.V2, [
+		newAsset
+	]);
+	if (opts.stxoLeaves ?? true) commitment.mergeAltLeaves(collectSTXO(newAsset));
+	if (opts.spenderLeaves) commitment.mergeAltLeaves(collectSpenders(newAsset));
 	const outputs: AnchorOutput[] = [
 		{ outputIndex: 0, internalKey: pub(priv(4)) },
-		{
-			outputIndex: 1,
-			internalKey: pub(priv(6)),
-			commitment: TapCommitment.fromAssets(TapCommitmentVersion.V2, [newAsset])
-		}
+		{ outputIndex: 1, internalKey: pub(priv(6)), commitment }
 	];
 	const tx: MsgTx = {
 		version: 2,
@@ -228,7 +247,8 @@ const transfer = (m: Mint, sign: (sighash: Buffer) => Buffer): Proof => {
 		outputs,
 		newAsset,
 		outputIndex: 1,
-		prevOut: prevId.outPoint
+		prevOut: prevId.outPoint,
+		version: opts.version
 	});
 };
 
@@ -342,6 +362,264 @@ describe('proof creation', () => {
 		await expectCodeAsync(
 			verifyProof(p, undefined, ctx),
 			ProofErrorCode.InvalidTxMerkleProof
+		);
+	});
+});
+
+// Applies tapd's activation rules to every proof.
+const activeCtx: VerifierContext = { ...ctx, activationHeight: 1 };
+
+interface Split {
+	tx: MsgTx;
+	outputs: AnchorOutput[];
+	root: Asset;
+	recipient: Asset;
+	locator: ReturnType<typeof rootLocatorProof>;
+}
+
+// Sends 300 of the minted 1000 to output 1 and keeps 700 as change in output
+// 0, next to a BIP 86 output 2. The change output commits to the STXO leaves
+// and, optionally, the spender leaves of the root.
+const split = (m: Mint, spenderLeaves: boolean): Split => {
+	const prev = m.proofs.find(
+		(p) => p.asset.genesis.type === AssetType.Normal
+	) as Proof;
+	const outPoint = { hash: txid(m.tx), index: 0 };
+	const sc = newSplitCommitment(
+		[{ asset: prev.asset, outPoint }],
+		{
+			outputIndex: 0,
+			assetId: assetId(prev.asset),
+			scriptKey: pub(priv(7)),
+			amount: 700n
+		},
+		[
+			{
+				outputIndex: 1,
+				assetId: assetId(prev.asset),
+				scriptKey: pub(priv(8)),
+				amount: 300n
+			}
+		]
+	);
+	const prevId = sc.rootAsset.prevWitnesses[0].prevId as NonNullable<
+		Asset['prevWitnesses'][number]['prevId']
+	>;
+	const inputs = newInputSet([{ prevId, asset: prev.asset }]);
+	const { tx: vtx } = virtualTx(sc.rootAsset, inputs);
+	const sighash = inputKeySpendSigHash(vtx, prev.asset, sc.rootAsset, 0, 0);
+	const root: Asset = {
+		...sc.rootAsset,
+		prevWitnesses: [{ prevId, txWitness: [schnorr(mintKey)(sighash)] }]
+	};
+	const splitAsset = [...sc.splitAssets.values()].find(
+		(s) => s.outputIndex === 1
+	)?.asset as Asset;
+	const recipient: Asset = {
+		...splitAsset,
+		prevWitnesses: [
+			{
+				...splitAsset.prevWitnesses[0],
+				splitCommitment: {
+					proof: splitAsset.prevWitnesses[0].splitCommitment!.proof,
+					rootAsset: root
+				}
+			}
+		]
+	};
+
+	const change = TapCommitment.fromAssets(TapCommitmentVersion.V2, [root]);
+	change.mergeAltLeaves(collectSTXO(root));
+	if (spenderLeaves) change.mergeAltLeaves(collectSpenders(root));
+	const outputs: AnchorOutput[] = [
+		{ outputIndex: 0, internalKey: pub(priv(10)), commitment: change },
+		{
+			outputIndex: 1,
+			internalKey: pub(priv(11)),
+			commitment: TapCommitment.fromAssets(TapCommitmentVersion.V2, [
+				{
+					...recipient,
+					prevWitnesses: [{ prevId: { ...ZERO_PREV_ID }, txWitness: [] }]
+				}
+			])
+		},
+		{ outputIndex: 2, internalKey: pub(priv(12)) }
+	];
+	const tx: MsgTx = {
+		version: 2,
+		txIn: [txIn(txid(m.tx), 0), txIn(txid(m.tx), 1)],
+		txOut: outputs.map((o) => ({
+			value: 1000n,
+			pkScript: p2tr(anchorOutputKey(o))
+		})),
+		lockTime: 0
+	};
+	return { tx, outputs, root, recipient, locator: rootLocatorProof(sc, 0) };
+};
+
+const normalProof = (m: Mint): Proof =>
+	m.proofs.find((p) => p.asset.genesis.type === AssetType.Normal) as Proof;
+
+describe('V1 transition proofs', () => {
+	it('a full-value transfer is V1 by default and passes the activation rules', async () => {
+		const m = mint();
+		const p = transfer(m, schnorr(mintKey), { spenderLeaves: true });
+		expect(p.version).to.equal(TransitionVersion.V1);
+		expect(p.inclusionProof.commitmentProof?.spenderProofs.size).to.equal(1);
+		const stxos = p.inclusionProof.commitmentProof?.stxoProofs;
+		expect([...(stxos?.keys() ?? [])]).to.deep.equal(
+			collectSTXO(p.asset).map((a) => a.scriptKey.toString('hex'))
+		);
+		const f = newFile(0, [normalProof(m)]);
+		appendProof(f, p);
+		const snap = await verifyFile(decodeFile(encodeFile(f)), activeCtx);
+		expect(snap.asset.scriptKey).to.deep.equal(pub(priv(5)));
+	});
+
+	it('a V0 transfer verifies without activation but not with it', async () => {
+		const m = mint();
+		const p = transfer(m, schnorr(mintKey), {
+			version: TransitionVersion.V0,
+			stxoLeaves: false
+		});
+		expect(p.version).to.equal(TransitionVersion.V0);
+		expect(p.inclusionProof.commitmentProof?.stxoProofs.size).to.equal(0);
+		const f = newFile(0, [normalProof(m)]);
+		appendProof(f, p);
+		await verifyFile(decodeFile(encodeFile(f)), ctx);
+		await expectCodeAsync(
+			verifyFile(decodeFile(encodeFile(f)), activeCtx),
+			ProofErrorCode.TransitionV1Required
+		);
+	});
+
+	it('a V1 transfer whose output lacks the STXO leaves fails with a stable code', () => {
+		const m = mint();
+		expectCode(
+			() => transfer(m, schnorr(mintKey), { stxoLeaves: false }),
+			ProofErrorCode.StxoLeafNotCommitted
+		);
+	});
+
+	for (const spenderLeaves of [false, true]) {
+		it(`a split with change verifies under activation (spender leaves: ${spenderLeaves})`, async () => {
+			const m = mint();
+			const s = split(m, spenderLeaves);
+			const base = {
+				block: blockWith(s.tx, 102),
+				anchorTx: s.tx,
+				outputs: s.outputs,
+				prevOut: { hash: txid(m.tx), index: 0 },
+				rootLocatorProof: s.locator
+			};
+			const changeProof = createTransitionProof({
+				...base,
+				newAsset: s.root,
+				outputIndex: 0
+			});
+			const sendProof = createTransitionProof({
+				...base,
+				newAsset: s.recipient,
+				outputIndex: 1,
+				rootOutputIndex: 0
+			});
+
+			// Outputs holding assets come before the BIP 86 output.
+			expect(
+				changeProof.exclusionProofs.map((e) => e.outputIndex)
+			).to.deep.equal([1, 2]);
+			const leaves = spenderLeaves ? 1 : 0;
+			expect(
+				changeProof.inclusionProof.commitmentProof?.spenderProofs.size
+			).to.equal(leaves);
+			expect(
+				sendProof.splitRootProof?.commitmentProof?.stxoProofs.size
+			).to.equal(1);
+			expect(
+				sendProof.splitRootProof?.commitmentProof?.spenderProofs.size
+			).to.equal(leaves);
+			expect(
+				sendProof.inclusionProof.commitmentProof?.stxoProofs.size
+			).to.equal(1);
+
+			const verifyCtx = spenderLeaves ? activeCtx : ctx;
+			for (const [p, amount] of [
+				[changeProof, 700n],
+				[sendProof, 300n]
+			] as const) {
+				const f = newFile(0, [normalProof(m)]);
+				appendProof(f, p);
+				const snap = await verifyFile(decodeFile(encodeFile(f)), verifyCtx);
+				expect(snap.asset.amount).to.equal(amount);
+			}
+		});
+	}
+
+	it('a split without spender leaves fails the activation rules', async () => {
+		const m = mint();
+		const s = split(m, false);
+		const p = createTransitionProof({
+			block: blockWith(s.tx, 102),
+			anchorTx: s.tx,
+			outputs: s.outputs,
+			prevOut: { hash: txid(m.tx), index: 0 },
+			rootLocatorProof: s.locator,
+			newAsset: s.root,
+			outputIndex: 0
+		});
+		const f = newFile(0, [normalProof(m)]);
+		appendProof(f, p);
+		await expectCodeAsync(
+			verifyFile(decodeFile(encodeFile(f)), activeCtx),
+			ProofErrorCode.MissingSpenderProofs
+		);
+	});
+
+	it('a split needs the root locator proof', () => {
+		const m = mint();
+		const s = split(m, true);
+		expectCode(
+			() =>
+				createTransitionProof({
+					block: blockWith(s.tx, 102),
+					anchorTx: s.tx,
+					outputs: s.outputs,
+					prevOut: { hash: txid(m.tx), index: 0 },
+					newAsset: s.recipient,
+					outputIndex: 1,
+					rootOutputIndex: 0
+				}),
+			ProofErrorCode.MissingRootLocatorProof
+		);
+	});
+
+	it('an STXO leaf committed outside the root output is rejected', () => {
+		const m = mint();
+		const s = split(m, true);
+		const recipientOut = s.outputs[1].commitment as TapCommitment;
+		recipientOut.mergeAltLeaves([makeSpentAsset(s.root.prevWitnesses[0])]);
+		const outputs = s.outputs.map((o) =>
+			o.outputIndex === 1 ? { ...o, commitment: recipientOut } : o
+		);
+		const tx: MsgTx = {
+			...s.tx,
+			txOut: outputs.map((o) => ({
+				value: 1000n,
+				pkScript: p2tr(anchorOutputKey(o))
+			}))
+		};
+		expectCode(
+			() =>
+				createTransitionProof({
+					block: blockWith(tx, 102),
+					anchorTx: tx,
+					outputs,
+					prevOut: { hash: txid(m.tx), index: 0 },
+					rootLocatorProof: s.locator,
+					newAsset: s.root,
+					outputIndex: 0
+				}),
+			ProofErrorCode.InvalidAnchorOutput
 		);
 	});
 });
