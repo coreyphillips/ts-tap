@@ -890,45 +890,62 @@ export const validateAnchorOutputs = (
 };
 
 /**
- * The anchor inputs of a template checked against the commitments they
- * spend, Go's ValidateAnchorInputs: each anchor input the packets spend is
- * in the template, pays to its internal key tweaked by the input commitment
- * and sibling, and has a matching merkle root. Other inputs, such as BTC
- * fee inputs, are not checked.
+ * The anchor inputs of a template checked against the packets, Go's
+ * ValidateAnchorInputs: each anchor outpoint the packets spend is an input of
+ * the template's transaction, and pays to its internal key tweaked by the
+ * commitment rebuilt from the packets' input assets, the outpoint's
+ * `prunedAssets` and its alt leaves. An asset in the spent anchor that is in
+ * neither changes that commitment, so a transfer cannot drop it unnoticed.
+ * Other inputs, such as BTC fee inputs, are not checked.
  */
 export const validateAnchorInputs = (
 	tpl: AnchorTemplate,
 	packets: VPacket[],
-	inputCommitments: Map<string, TapCommitment>
+	prunedAssets: Map<string, Asset[]> = new Map()
 ): void => {
-	const spent = new Set(
-		packets.flatMap((p) => p.inputs.map((i) => outPointKey(i.prevId.outPoint)))
-	);
-	for (const k of spent) {
-		const anchor = tpl.inputs.find((i) => outPointKey(i.prevOut) === k)?.anchor;
-		if (!anchor) return fail(TapsendErrorCode.InvalidAnchorInputInfo, k);
-		const c = inputCommitments.get(k);
-		if (!c) return fail(TapsendErrorCode.MissingTapCommitment, k);
+	const assets = new Map<string, Asset[]>();
+	const altLeaves = new Map<string, Asset[]>();
+	for (const vPkt of packets) {
+		for (const vIn of vPkt.inputs) {
+			const k = outPointKey(vIn.prevId.outPoint);
+			assets.set(k, [...(assets.get(k) ?? []), inputAsset(vIn)]);
+			if (vIn.proof && !altLeaves.has(k)) {
+				altLeaves.set(k, vIn.proof.altLeaves);
+			}
+		}
+	}
+	for (const [k, spent] of assets) {
+		const idx = tpl.tx.txIn.findIndex((i) => outPointKey(i.prevOut) === k);
+		const anchor = tpl.inputs[idx]?.anchor;
+		if (idx < 0 || !anchor) {
+			return fail(TapsendErrorCode.InvalidAnchorInputInfo, k);
+		}
 		if (!anchor.internalKey) {
 			return fail(TapsendErrorCode.MissingInternalKey, k);
 		}
-		let siblingHash: Buffer | undefined;
+		let sibling: TapscriptPreimage | undefined;
 		if (anchor.tapscriptSibling.length > 0) {
 			try {
-				siblingHash = tapscriptPreimageTapHash(
-					decodeTapscriptPreimage(anchor.tapscriptSibling)
-				);
+				sibling = decodeTapscriptPreimage(anchor.tapscriptSibling);
+				// Hashing is what checks the preimage type.
+				tapscriptPreimageTapHash(sibling);
 			} catch (e) {
 				fail(TapsendErrorCode.InvalidAnchorInputInfo, `${k}: ${String(e)}`);
 			}
 		}
-		const merkleRoot = c.tapscriptRoot(siblingHash);
-		const script = computeTaprootScript(
-			taprootOutputKey(anchor.internalKey, merkleRoot).subarray(1)
-		);
+		const c = TapCommitment.fromAssets(TapCommitmentVersion.V2, [
+			...spent,
+			...(prunedAssets.get(k) ?? [])
+		]);
+		c.mergeAltLeaves(altLeaves.get(k) ?? []);
+		let s = anchorOutputScript(anchor.internalKey, sibling, c);
+		// The spent anchor may predate V2 commitments.
+		if (!s.pkScript.equals(anchor.pkScript)) {
+			s = anchorOutputScript(anchor.internalKey, sibling, c.downgrade());
+		}
 		if (
-			!script.equals(anchor.pkScript) ||
-			!anchor.merkleRoot.equals(merkleRoot)
+			!s.pkScript.equals(anchor.pkScript) ||
+			!anchor.merkleRoot.equals(s.merkleRoot)
 		) {
 			fail(TapsendErrorCode.InvalidAnchorInputScript, k);
 		}

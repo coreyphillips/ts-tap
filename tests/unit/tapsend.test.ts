@@ -5,7 +5,6 @@ import { NUMS_KEY } from '../../src/asset/burn';
 import { ecc } from '../../src/crypto/keys';
 import { isBurn } from '../../src/asset/predicates';
 import { AssetType } from '../../src/asset/types';
-import { deriveByAssetInclusion } from '../../src/commitment/proof';
 import {
 	encodeTapscriptPreimage,
 	preimageFromLeaf
@@ -165,6 +164,7 @@ const send = async (
 	const tpl = prepareAnchoringTemplate([pkt]);
 	updateTaprootOutputKeys(tpl, pkt, commitments);
 	validateAnchorOutputs(tpl, [pkt]);
+	validateAnchorInputs(tpl, [pkt]);
 	const tx = {
 		...tpl.tx,
 		txIn: tpl.tx.txIn.map((i) => ({ ...i, witness: [Buffer.alloc(64, 1)] }))
@@ -506,20 +506,9 @@ describe('tapsend transfers', function () {
 		});
 
 		it('ValidateAnchorInputs', async () => {
-			const { m, pkt } = await prepared();
+			const { pkt } = await prepared();
 			const tpl = prepareAnchoringTemplate([pkt]);
-			const k = anchorOutPointKey(pkt.inputs[0].prevId.outPoint);
-			const inputs = new Map([
-				[
-					k,
-					deriveByAssetInclusion(
-						// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-						m.proof.inclusionProof.commitmentProof!.proof,
-						m.proof.asset
-					)
-				]
-			]);
-			validateAnchorInputs(tpl, [pkt], inputs);
+			validateAnchorInputs(tpl, [pkt]);
 
 			// A BTC fee input carries no asset commitment and is not checked.
 			const feeIn = { hash: Buffer.alloc(32, 7), index: 0 };
@@ -533,10 +522,19 @@ describe('tapsend transfers', function () {
 				prevOut: feeIn,
 				anchor: { ...pkt.inputs[0].anchor, internalKey: undefined }
 			});
-			validateAnchorInputs(tpl, [pkt], inputs);
+			validateAnchorInputs(tpl, [pkt]);
 
 			expectCode(
-				() => validateAnchorInputs({ ...tpl, inputs: [] }, [pkt], inputs),
+				() => validateAnchorInputs({ ...tpl, inputs: [] }, [pkt]),
+				TapsendErrorCode.InvalidAnchorInputInfo
+			);
+			// Input metadata without a transaction input that spends it.
+			expectCode(
+				() =>
+					validateAnchorInputs(
+						{ ...tpl, tx: { ...tpl.tx, txIn: tpl.tx.txIn.slice(1) } },
+						[pkt]
+					),
 				TapsendErrorCode.InvalidAnchorInputInfo
 			);
 
@@ -546,7 +544,7 @@ describe('tapsend transfers', function () {
 				tapscriptSibling: Buffer.from([0x05, 0x01])
 			};
 			expectCode(
-				() => validateAnchorInputs(tpl, [pkt], inputs),
+				() => validateAnchorInputs(tpl, [pkt]),
 				TapsendErrorCode.InvalidAnchorInputInfo
 			);
 
@@ -558,9 +556,62 @@ describe('tapsend transfers', function () {
 				)
 			};
 			expectCode(
-				() => validateAnchorInputs(tpl, [pkt], inputs),
+				() => validateAnchorInputs(tpl, [pkt]),
 				TapsendErrorCode.InvalidAnchorInputScript
 			);
+		});
+
+		it('ValidateAnchorInputs rejects a spend that leaves out an asset in the anchor', async () => {
+			const env = newEnv();
+			await env.minter.queue({
+				name: 'active',
+				type: AssetType.Normal,
+				amount: 1_000n
+			});
+			await env.minter.queue({
+				name: 'passive',
+				type: AssetType.Normal,
+				amount: 777n
+			});
+			const res = await env.minter.finalize({ feeRate: 1 });
+			await env.minter.waitForConfirmation(res.batchId);
+			const proofs = await Promise.all(
+				(await env.minter.listAssets()).map(async (a) =>
+					fileLastProof(
+						decodeFile(
+							await env.minter.exportProof(
+								Buffer.from(a.assetId, 'hex'),
+								Buffer.from(a.scriptKey, 'hex')
+							)
+						)
+					)
+				)
+			);
+			const active = proofs.find((p) => p.asset.amount === 1_000n);
+			const passive = proofs.find((p) => p.asset.amount === 777n);
+			if (!active || !passive) throw new Error('mint missing an asset');
+
+			const pkt = packetFrom(
+				env,
+				{ file: { version: 0, proofs: [] }, proof: active },
+				VPacketVersion.V1
+			);
+			addOutput(
+				pkt,
+				1_000n,
+				{ pubKey: recipientKey(env) },
+				0,
+				freshKey(env.keys),
+				0
+			);
+			prepareOutputAssets(pkt);
+			const tpl = prepareAnchoringTemplate([pkt]);
+			expectCode(
+				() => validateAnchorInputs(tpl, [pkt]),
+				TapsendErrorCode.InvalidAnchorInputScript
+			);
+			const k = anchorOutPointKey(pkt.inputs[0].prevId.outPoint);
+			validateAnchorInputs(tpl, [pkt], new Map([[k, [passive.asset]]]));
 		});
 
 		it('PrepareOutputAssets', async () => {
