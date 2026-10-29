@@ -5,6 +5,11 @@ import { NUMS_KEY } from '../../src/asset/burn';
 import { ecc } from '../../src/crypto/keys';
 import { isBurn } from '../../src/asset/predicates';
 import { AssetType } from '../../src/asset/types';
+import { deriveByAssetInclusion } from '../../src/commitment/proof';
+import {
+	encodeTapscriptPreimage,
+	preimageFromLeaf
+} from '../../src/commitment/tapscript';
 import {
 	appendProof,
 	decodeFile,
@@ -29,6 +34,7 @@ import {
 } from '../../src/tappsbt';
 import {
 	TapsendErrorCode,
+	anchorOutPointKey,
 	assertInputAnchorsEqual,
 	assertInputsUnique,
 	assertOutputAltLeavesValid,
@@ -41,6 +47,7 @@ import {
 	prepareOutputAssets,
 	signVirtualTransaction,
 	updateTaprootOutputKeys,
+	validateAnchorInputs,
 	validateAnchorOutputs,
 	validateCommitmentKeysUnique,
 	validateSplitRootLocators,
@@ -157,7 +164,7 @@ const send = async (
 	validateSplitRootLocators([pkt]);
 	const tpl = prepareAnchoringTemplate([pkt]);
 	updateTaprootOutputKeys(tpl, pkt, commitments);
-	validateAnchorOutputs(tpl, [pkt], commitments);
+	validateAnchorOutputs(tpl, [pkt]);
 	const tx = {
 		...tpl.tx,
 		txIn: tpl.tx.txIn.map((i) => ({ ...i, witness: [Buffer.alloc(64, 1)] }))
@@ -378,7 +385,11 @@ describe('tapsend transfers', function () {
 	});
 
 	describe('checks reject with stable codes', () => {
-		const prepared = async (): Promise<{ env: Env; pkt: VPacket }> => {
+		const prepared = async (): Promise<{
+			env: Env;
+			m: Minted;
+			pkt: VPacket;
+		}> => {
 			const env = newEnv();
 			const m = await mint(env);
 			const pkt = packetFrom(env, m, VPacketVersion.V1);
@@ -391,7 +402,7 @@ describe('tapsend transfers', function () {
 				0
 			);
 			prepareOutputAssets(pkt);
-			return { env, pkt };
+			return { env, m, pkt };
 		};
 		const clone = (p: VPacket): VPacket => decodePacket(encodePacket(p));
 
@@ -472,12 +483,83 @@ describe('tapsend transfers', function () {
 		});
 
 		it('ValidateAnchorOutputs', async () => {
-			const { pkt } = await prepared();
-			const commitments = createOutputCommitments([pkt]);
+			const { env, pkt } = await prepared();
 			const tpl = prepareAnchoringTemplate([pkt]);
 			expectCode(
-				() => validateAnchorOutputs(tpl, [pkt], commitments),
+				() => validateAnchorOutputs(tpl, [pkt]),
+				TapsendErrorCode.AssetNotSigned
+			);
+			await signVirtualTransaction(pkt, env.keys);
+			const commitments = createOutputCommitments([pkt]);
+			expectCode(
+				() => validateAnchorOutputs(tpl, [pkt]),
 				TapsendErrorCode.InvalidAnchorOutputScript
+			);
+			updateTaprootOutputKeys(tpl, pkt, commitments);
+			validateAnchorOutputs(tpl, [pkt]);
+			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+			pkt.outputs[0].asset!.amount = 1_001n;
+			expectCode(
+				() => validateAnchorOutputs(tpl, [pkt]),
+				TapsendErrorCode.InvalidAnchorOutputScript
+			);
+		});
+
+		it('ValidateAnchorInputs', async () => {
+			const { m, pkt } = await prepared();
+			const tpl = prepareAnchoringTemplate([pkt]);
+			const k = anchorOutPointKey(pkt.inputs[0].prevId.outPoint);
+			const inputs = new Map([
+				[
+					k,
+					deriveByAssetInclusion(
+						// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+						m.proof.inclusionProof.commitmentProof!.proof,
+						m.proof.asset
+					)
+				]
+			]);
+			validateAnchorInputs(tpl, [pkt], inputs);
+
+			// A BTC fee input carries no asset commitment and is not checked.
+			const feeIn = { hash: Buffer.alloc(32, 7), index: 0 };
+			tpl.tx.txIn.push({
+				prevOut: feeIn,
+				signatureScript: Buffer.alloc(0),
+				witness: [],
+				sequence: 0
+			});
+			tpl.inputs.push({
+				prevOut: feeIn,
+				anchor: { ...pkt.inputs[0].anchor, internalKey: undefined }
+			});
+			validateAnchorInputs(tpl, [pkt], inputs);
+
+			expectCode(
+				() => validateAnchorInputs({ ...tpl, inputs: [] }, [pkt], inputs),
+				TapsendErrorCode.InvalidAnchorInputInfo
+			);
+
+			const anchor = tpl.inputs[0].anchor;
+			tpl.inputs[0].anchor = {
+				...anchor,
+				tapscriptSibling: Buffer.from([0x05, 0x01])
+			};
+			expectCode(
+				() => validateAnchorInputs(tpl, [pkt], inputs),
+				TapsendErrorCode.InvalidAnchorInputInfo
+			);
+
+			// A valid sibling the anchor script does not commit to.
+			tpl.inputs[0].anchor = {
+				...anchor,
+				tapscriptSibling: encodeTapscriptPreimage(
+					preimageFromLeaf(Buffer.from([0x51]))
+				)
+			};
+			expectCode(
+				() => validateAnchorInputs(tpl, [pkt], inputs),
+				TapsendErrorCode.InvalidAnchorInputScript
 			);
 		});
 

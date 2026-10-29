@@ -35,7 +35,10 @@ export const TapsendErrorCode = {
 	InvalidSignature: 'ERR_TAPSEND_INVALID_SIGNATURE',
 	/** Two packets spend the same input. */
 	DuplicateInput: 'ERR_TAPSEND_DUPLICATE_INPUT',
-	/** Inputs at one outpoint describe their anchor differently. */
+	/**
+	 * Inputs at one outpoint describe their anchor differently, or an input's
+	 * anchor is missing from the anchor transaction or has a bad sibling.
+	 */
 	InvalidAnchorInputInfo: 'ERR_TAPSEND_INVALID_ANCHOR_INPUT_INFO',
 	/** Outputs at one anchor index describe the anchor differently. */
 	InvalidAnchorOutputInfo: 'ERR_TAPSEND_INVALID_ANCHOR_OUTPUT_INFO',
@@ -53,6 +56,8 @@ export const TapsendErrorCode = {
 	MissingTapCommitment: 'ERR_TAPSEND_MISSING_TAP_COMMITMENT',
 	/** An anchor output has no internal key. */
 	MissingInternalKey: 'ERR_TAPSEND_MISSING_INTERNAL_KEY',
+	/** A V0 output asset has no transfer witness at anchoring time. */
+	AssetNotSigned: 'ERR_TAPSEND_ASSET_NOT_SIGNED',
 	/** An anchor output pays to a key other than its commitment's. */
 	InvalidAnchorOutputScript: 'ERR_TAPSEND_INVALID_ANCHOR_OUTPUT_SCRIPT',
 	/** An anchor input pays to a key other than its commitment's. */

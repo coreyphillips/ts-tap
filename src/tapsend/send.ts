@@ -8,9 +8,18 @@ import {
 	tapCommitmentKey
 } from '../asset/commitment';
 import { copyAsset } from '../asset/copy';
-import { isBurn, isUnSpendable } from '../asset/predicates';
+import {
+	hasSplitCommitmentWitness,
+	isBurn,
+	isUnSpendable
+} from '../asset/predicates';
 import { collectSpenders, collectSTXO } from '../asset/spender';
-import { AssetType, type Asset, type OutPoint } from '../asset/types';
+import {
+	AssetType,
+	AssetVersion,
+	type Asset,
+	type OutPoint
+} from '../asset/types';
 import {
 	newSplitCommitment,
 	splitLocatorHash,
@@ -24,6 +33,7 @@ import {
 	trimSplitWitnesses
 } from '../commitment/tap-commitment';
 import {
+	decodeTapscriptPreimage,
 	tapscriptPreimageTapHash,
 	type TapscriptPreimage
 } from '../commitment/tapscript';
@@ -814,19 +824,29 @@ export const validateVPacketVersions = (packets: VPacket[]): void => {
 /**
  * The anchor outputs of a template checked against the packets, Go's
  * ValidateAnchorOutputs: every anchor output a packet uses exists, has the
- * packets' internal key and pays to the key of its commitment.
+ * packets' internal key, and pays to the commitment rebuilt from the
+ * packets' output assets and alt leaves. A V0 output asset must be signed.
  */
 export const validateAnchorOutputs = (
 	tpl: AnchorTemplate,
-	packets: VPacket[],
-	commitments: OutputCommitments
+	packets: VPacket[]
 ): void => {
+	const byAnchor = new Map<
+		number,
+		{
+			version?: number;
+			internalKey: Buffer;
+			sibling?: TapscriptPreimage;
+			assets: Asset[];
+			altLeaves: Asset[];
+		}
+	>();
 	for (const vPkt of packets) {
-		for (const vOut of vPkt.outputs) {
+		const version = commitmentVersion(vPkt.version);
+		for (const [idx, vOut] of vPkt.outputs.entries()) {
 			const i = vOut.anchorOutputIndex;
-			const txOut = tpl.tx.txOut[i];
 			const out = tpl.outputs[i];
-			if (!txOut || !out) {
+			if (!tpl.tx.txOut[i] || !out) {
 				return fail(TapsendErrorCode.InvalidOutputIndexes, `output ${i}`);
 			}
 			if (
@@ -838,43 +858,71 @@ export const validateAnchorOutputs = (
 			) {
 				return fail(TapsendErrorCode.MissingInternalKey, `output ${i}`);
 			}
-			const c = commitments.get(i);
-			if (!c) return fail(TapsendErrorCode.MissingTapCommitment, `output ${i}`);
-			const s = anchorOutputScript(
-				out.internalKey,
-				vOut.anchorOutputTapscriptSibling,
-				c
-			);
-			if (!s.pkScript.equals(txOut.pkScript)) {
-				fail(TapsendErrorCode.InvalidAnchorOutputScript, `output ${i}`);
+			const a = outputAsset(vOut, idx);
+			if (a.version !== AssetVersion.V1) {
+				const w = hasSplitCommitmentWitness(a)
+					? a.prevWitnesses[0].splitCommitment?.rootAsset.prevWitnesses
+					: a.prevWitnesses;
+				if (!w?.[0]?.txWitness.length) {
+					fail(TapsendErrorCode.AssetNotSigned, `output ${idx}`);
+				}
 			}
+			const entry = byAnchor.get(i) ?? {
+				version,
+				internalKey: out.internalKey,
+				sibling: vOut.anchorOutputTapscriptSibling,
+				assets: [],
+				altLeaves: []
+			};
+			entry.assets.push(a);
+			entry.altLeaves.push(...vOut.altLeaves);
+			byAnchor.set(i, entry);
+		}
+	}
+	for (const [i, e] of byAnchor) {
+		const c = TapCommitment.fromAssets(e.version, e.assets);
+		c.mergeAltLeaves(e.altLeaves);
+		const s = anchorOutputScript(e.internalKey, e.sibling, c);
+		if (!s.pkScript.equals(tpl.tx.txOut[i].pkScript)) {
+			fail(TapsendErrorCode.InvalidAnchorOutputScript, `output ${i}`);
 		}
 	}
 };
 
 /**
  * The anchor inputs of a template checked against the commitments they
- * spend, Go's ValidateAnchorInputs: each input's anchor script pays to its
- * internal key tweaked by the input commitment and sibling, and its merkle
- * root matches.
+ * spend, Go's ValidateAnchorInputs: each anchor input the packets spend is
+ * in the template, pays to its internal key tweaked by the input commitment
+ * and sibling, and has a matching merkle root. Other inputs, such as BTC
+ * fee inputs, are not checked.
  */
 export const validateAnchorInputs = (
 	tpl: AnchorTemplate,
+	packets: VPacket[],
 	inputCommitments: Map<string, TapCommitment>
 ): void => {
-	for (const { prevOut, anchor } of tpl.inputs) {
-		const k = outPointKey(prevOut);
+	const spent = new Set(
+		packets.flatMap((p) => p.inputs.map((i) => outPointKey(i.prevId.outPoint)))
+	);
+	for (const k of spent) {
+		const anchor = tpl.inputs.find((i) => outPointKey(i.prevOut) === k)?.anchor;
+		if (!anchor) return fail(TapsendErrorCode.InvalidAnchorInputInfo, k);
 		const c = inputCommitments.get(k);
 		if (!c) return fail(TapsendErrorCode.MissingTapCommitment, k);
 		if (!anchor.internalKey) {
 			return fail(TapsendErrorCode.MissingInternalKey, k);
 		}
-		// A sibling's hash cannot be read back from its encoding here, so
-		// with one the anchor's own merkle root is checked against the script.
-		const merkleRoot =
-			anchor.tapscriptSibling.length > 0
-				? anchor.merkleRoot
-				: c.tapscriptRoot();
+		let siblingHash: Buffer | undefined;
+		if (anchor.tapscriptSibling.length > 0) {
+			try {
+				siblingHash = tapscriptPreimageTapHash(
+					decodeTapscriptPreimage(anchor.tapscriptSibling)
+				);
+			} catch (e) {
+				fail(TapsendErrorCode.InvalidAnchorInputInfo, `${k}: ${String(e)}`);
+			}
+		}
+		const merkleRoot = c.tapscriptRoot(siblingHash);
 		const script = computeTaprootScript(
 			taprootOutputKey(anchor.internalKey, merkleRoot).subarray(1)
 		);
