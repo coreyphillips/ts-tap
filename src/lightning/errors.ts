@@ -1,0 +1,11 @@
+export const LightningErrorCode = {
+	InvalidRecord: 'ERR_LIGHTNING_INVALID_RECORD',
+	InvalidAmount: 'ERR_LIGHTNING_INVALID_AMOUNT',
+	RecordTooLarge: 'ERR_LIGHTNING_RECORD_TOO_LARGE',
+	UnsupportedHost: 'ERR_LIGHTNING_UNSUPPORTED_HOST',
+	TransportClosed: 'ERR_LIGHTNING_TRANSPORT_CLOSED',
+	DuplicateRequest: 'ERR_LIGHTNING_DUPLICATE_REQUEST',
+	TooManyRequests: 'ERR_LIGHTNING_TOO_MANY_REQUESTS',
+	Cancelled: 'ERR_LIGHTNING_CANCELLED',
+	Timeout: 'ERR_LIGHTNING_TIMEOUT'
+} as const;

@@ -14,3 +14,5 @@ export * as keychain from './keychain';
 export * as tapsend from './tapsend';
 export * as tapfreighter from './tapfreighter';
 export * as courier from './courier';
+export * as lightning from './lightning';
+export * as rfq from './rfq';

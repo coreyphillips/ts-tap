@@ -1,9 +1,12 @@
 import { expect } from 'chai';
 import allocationProofVectors from '../fixtures/allocation-tapscript-go.json';
+import channelAllocationVectors from '../fixtures/channel-allocation-go.json';
+import { BranchNode } from '../../src/mssmt';
 import { AssetType, assetId, copyAsset } from '../../src/asset';
 import { newAddress, TapHrp } from '../../src/address';
 import {
 	preimageFromLeaf,
+	TapCommitment,
 	tapBranchHash,
 	tapscriptPreimageTapHash
 } from '../../src/commitment';
@@ -19,11 +22,21 @@ import {
 	taprootProofDeriveByTapscriptProof,
 	verifyFile
 } from '../../src/proof';
-import { fromAddresses, VOutputType, type VPacket } from '../../src/tappsbt';
 import {
+	fromAddresses,
+	setInputAsset,
+	VOutputType,
+	type VPacket
+} from '../../src/tappsbt';
+import {
+	type Allocation,
 	type FundingInput,
 	AllocationErrorCode,
 	AllocationType,
+	allocationAuxLeaf,
+	allocationFinalPkScript,
+	allocationMatchesOutput,
+	allocationTapscriptSibling,
 	allocationsFromTemplate,
 	assignOutputCommitments,
 	createFundedPacketWithInputs,
@@ -31,17 +44,90 @@ import {
 	createProofSuffix,
 	createTapscriptProof,
 	distributeCoins,
+	filterByType,
+	filterByTypeExclude,
 	nonAssetExclusionProofs,
 	prepareAnchoringTemplate,
 	prepareOutputAssets,
 	signVirtualTransaction,
 	staticScriptKeyGen,
-	updateTaprootOutputKeys
+	updateTaprootOutputKeys,
+	validateAllocation
 } from '../../src/tapsend';
 import { newEnv } from './tapgarden_fixtures';
 import { deriveUniqueScriptKey } from '../../src/courier/fragment';
 
 describe('allocation and input funding', () => {
+	it('matches pinned Go channel scripts and auxiliary leaves for every commitment version', () => {
+		const internalKey = Buffer.from(
+			channelAllocationVectors.internalKey,
+			'hex'
+		);
+		for (const vector of channelAllocationVectors.cases) {
+			const nonAssetLeaves = Array.from(
+				{ length: vector.leafCount },
+				(_, i) => ({ script: Buffer.from([0x51, i + 1]) })
+			);
+			const outputCommitment = TapCommitment.fromRoot(
+				vector.version,
+				BranchNode.computed(
+					Buffer.from(channelAllocationVectors.rootHash, 'hex'),
+					BigInt(channelAllocationVectors.rootSum)
+				)
+			);
+			const allocation: Allocation = {
+				type: AllocationType.HtlcIncoming,
+				amount: 100n,
+				outputIndex: 0,
+				internalKey,
+				nonAssetLeaves,
+				outputCommitment,
+				btcAmount: 1000n,
+				sortCltv: 500,
+				htlcIndex: 9007199254740993n
+			};
+			const pkScript = Buffer.from(vector.pkScript, 'hex');
+			expect(allocationFinalPkScript(allocation).toString('hex')).equal(
+				vector.pkScript
+			);
+			expect(allocationAuxLeaf(allocation)).deep.equal({
+				script: Buffer.from(vector.auxLeafScript, 'hex'),
+				leafVersion: vector.auxLeafVersion
+			});
+			expect(
+				allocationMatchesOutput(
+					allocation,
+					pkScript,
+					1000n,
+					500,
+					9007199254740993n
+				)
+			).equal(true);
+			// The full tree and its preimage representation must commit equally.
+			expect(
+				allocationFinalPkScript({
+					...allocation,
+					nonAssetLeaves: [],
+					siblingPreimage: allocationTapscriptSibling(allocation)
+				}).equals(pkScript)
+			).equal(true);
+		}
+		const anchor: Allocation = {
+			type: AllocationType.NoAssets,
+			amount: 0n,
+			outputIndex: 0,
+			sortTaprootKeyBytes: internalKey.subarray(1)
+		};
+		expect(allocationFinalPkScript(anchor).toString('hex')).equal(
+			channelAllocationVectors.noAssetsPkScript
+		);
+		expect(() =>
+			allocationFinalPkScript({
+				...anchor,
+				sortTaprootKeyBytes: Buffer.alloc(32)
+			})
+		).to.throw('ERR_INVALID_KEY');
+	});
 	it('matches pinned Go exclusion proof bytes for zero through twelve leaves', () => {
 		for (const vector of allocationProofVectors.cases) {
 			const leaves = Array.from({ length: vector.count }, (_, i) => ({
@@ -335,5 +421,144 @@ describe('allocation and input funding', () => {
 		});
 		expect(exclusions).to.have.length(1);
 		expect(exclusions[0].tapscriptProof).to.deep.equal(proof);
+	});
+
+	it('distributes, signs and commits incoming, outgoing and second-level HTLC allocations', async () => {
+		const { env, p, input } = await minted(1);
+		const allocations: Allocation[] = [];
+		for (const [index, type] of [
+			AllocationType.HtlcIncoming,
+			AllocationType.HtlcOutgoing,
+			AllocationType.SecondLevelHtlc
+		].entries()) {
+			const scriptKey = await env.keys.deriveNextKey(212);
+			const internalKey = await env.keys.deriveNextKey(212);
+			allocations.push({
+				type,
+				amount: index === 2 ? 40n : 30n,
+				outputIndex: index,
+				assetVersion: 1,
+				internalKey: internalKey.pubKey,
+				genScriptKey: staticScriptKeyGen({
+					pubKey: bip86ScriptKey(scriptKey.pubKey)
+				}),
+				nonAssetLeaves: [{ script: Buffer.from([0x51 + index]) }],
+				btcAmount: 1000n,
+				sortCltv: index < 2 ? 500 : 0,
+				htlcIndex: 9007199254740993n + BigInt(index),
+				sequence: index === 2 ? 144 : 0,
+				lockTime: index === 2 ? 500n : 0n
+			});
+		}
+		const [packet] = distributeCoins([p], allocations, TapHrp.regtest, true, 1);
+		setInputAsset(packet, 0, p.asset, input.scriptKey);
+		expect(packet.outputs.map((o) => o.amount)).deep.equal([30n, 30n, 40n]);
+		expect(packet.outputs.map((o) => o.relativeLockTime)).deep.equal([
+			0n,
+			0n,
+			144n
+		]);
+		expect(packet.outputs.map((o) => o.lockTime)).deep.equal([0n, 0n, 500n]);
+		prepareOutputAssets(packet);
+		await signVirtualTransaction(packet, env.keys);
+		const commitments = createOutputCommitments([packet]);
+		assignOutputCommitments(allocations, commitments);
+		const anchor = prepareAnchoringTemplate([packet]);
+		updateTaprootOutputKeys(anchor, packet, commitments);
+		for (const a of allocations) {
+			const pkScript = allocationFinalPkScript(a);
+			expect(pkScript.equals(anchor.tx.txOut[a.outputIndex].pkScript)).equal(
+				true
+			);
+			expect(allocationAuxLeaf(a)).deep.equal(a.outputCommitment!.tapLeaf());
+			expect(
+				allocationMatchesOutput(a, pkScript, 1000n, a.sortCltv!, a.htlcIndex!)
+			).equal(true);
+			for (const [script, value, cltv, htlc] of [
+				[Buffer.alloc(34), 1000n, a.sortCltv!, a.htlcIndex!],
+				[pkScript, 999n, a.sortCltv!, a.htlcIndex!],
+				[pkScript, 1000n, a.sortCltv! + 1, a.htlcIndex!],
+				[pkScript, 1000n, a.sortCltv!, a.htlcIndex! + 1n]
+			] as [Buffer, bigint, number, bigint][]) {
+				expect(allocationMatchesOutput(a, script, value, cltv, htlc)).equal(
+					false
+				);
+			}
+		}
+		expect(
+			allocations.filter(filterByType(AllocationType.HtlcIncoming))
+		).deep.equal([allocations[0]]);
+		expect(
+			allocations.filter(filterByTypeExclude(AllocationType.SecondLevelHtlc))
+		).deep.equal(allocations.slice(0, 2));
+	});
+
+	it('validates HTLC metadata before script key generation', async () => {
+		const { p } = await minted();
+		let generated = 0;
+		const allocation: Allocation = {
+			type: AllocationType.SecondLevelHtlc,
+			amount: 100n,
+			outputIndex: 0,
+			sequence: 144,
+			genScriptKey: () => {
+				generated++;
+				return { pubKey: p.asset.scriptKey };
+			}
+		};
+		for (const invalid of [
+			{ type: 6 },
+			{ type: 3.5 },
+			{ sequence: -1 },
+			{ sequence: 0x100000000 },
+			{ sequence: NaN },
+			{ relativeLockTime: 143n },
+			{ sortCltv: 0x100000000 },
+			{ htlcIndex: -1n },
+			{ htlcIndex: 1n << 64n },
+			{ btcAmount: -1n },
+			{ btcAmount: 1n << 63n },
+			{ lockTime: 1n << 64n }
+		]) {
+			expect(() =>
+				distributeCoins(
+					[p],
+					[{ ...allocation, ...invalid }],
+					TapHrp.regtest,
+					true,
+					1
+				)
+			).to.throw(AllocationErrorCode.InvalidTemplate);
+		}
+		expect(generated).equal(0);
+		expect(() =>
+			validateAllocation({ ...allocation, relativeLockTime: 144n })
+		).not.to.throw();
+		expect(() =>
+			validateAllocation({ ...allocation, genScriptKey: undefined })
+		).to.throw(AllocationErrorCode.MissingScriptKey);
+		const both = {
+			...allocation,
+			nonAssetLeaves: [{ script: Buffer.from([0x51]) }],
+			siblingPreimage: preimageFromLeaf(Buffer.from([0x52]))
+		};
+		expect(() => validateAllocation(both)).to.throw(
+			AllocationErrorCode.InvalidSibling
+		);
+		expect(() => allocationTapscriptSibling(both)).to.throw(
+			AllocationErrorCode.InvalidSibling
+		);
+		expect(() => allocationFinalPkScript(allocation)).to.throw(
+			AllocationErrorCode.MissingCommitment
+		);
+		expect(() => allocationAuxLeaf(allocation)).to.throw(
+			AllocationErrorCode.MissingCommitment
+		);
+		expect(() =>
+			allocationFinalPkScript({
+				...allocation,
+				outputCommitment: TapCommitment.fromAssets(2, [p.asset])
+			})
+		).to.throw(AllocationErrorCode.InvalidTemplate);
 	});
 });

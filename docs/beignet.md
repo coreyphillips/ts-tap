@@ -206,7 +206,10 @@ compatible with React Native.
 
 ## Scope
 
-The implementation covers the on-chain lifecycle. Channels, RFQ, channel-only
-allocations, operating a universe server, federation synchronization and npm
-publication are separate projects. This code has not had the independent
-security review required for real-value deployment.
+The implementation covers the on-chain lifecycle. Native Lightning work now
+includes RFQ, asset HTLC codecs, channel allocations, and a peer transport
+adapter. Asset channel funding, payment settlement and close recovery remain
+in progress. See [Native Lightning integration](lightning.md) for the companion
+Beignet branch and completion criteria. Operating a universe server, federation
+synchronization and npm publication remain separate work. This code has not had
+the independent security review required for real-value deployment.

@@ -13,9 +13,12 @@ import {
 	tapscriptPreimageTapHash,
 	type TapscriptPreimage
 } from '../commitment/tapscript';
+import { parseCompressedPubKey, parseXOnlyPubKey } from '../crypto/keys';
 import { TapError } from '../errors';
 import type { Proof } from '../proof/proof';
 import type { TaprootProof, TapscriptProof } from '../proof/taproot';
+import { taprootOutputKey } from '../proof/taproot';
+import { computeTaprootScript } from '../tapscript/tx';
 import { fromProofs } from '../tappsbt/create';
 import {
 	VOutputType,
@@ -43,8 +46,15 @@ export const AllocationErrorCode = {
 	AssetSpecifierMismatch: 'ERR_ALLOCATION_ASSET_SPECIFIER_MISMATCH'
 } as const;
 
-/** Ordinary on-chain allocations. Channel and HTLC allocations are excluded. */
-export const AllocationType = { NoAssets: 0, ToLocal: 1, ToRemote: 2 } as const;
+/** Allocation roles used by ordinary transfers and channel commitments. */
+export const AllocationType = {
+	NoAssets: 0,
+	ToLocal: 1,
+	ToRemote: 2,
+	HtlcIncoming: 3,
+	HtlcOutgoing: 4,
+	SecondLevelHtlc: 5
+} as const;
 export type ScriptKeyGen = (id: Buffer) => VOutputScriptKey;
 export const staticScriptKeyGen =
 	(key: VOutputScriptKey): ScriptKeyGen =>
@@ -68,7 +78,18 @@ export interface Allocation {
 	genScriptKey?: ScriptKeyGen;
 	nonAssetLeaves?: TapLeaf[];
 	siblingPreimage?: TapscriptPreimage;
+	/** Bitcoin value in satoshis, independent of the asset amount. */
+	btcAmount?: bigint;
+	/** X-only output key before adding the asset commitment, used for sorting. */
+	sortTaprootKeyBytes?: Buffer;
+	/** HTLC expiry used for sorting, not the virtual output's locktime. */
+	sortCltv?: number;
+	/** Second-level HTLC CSV value, mapped to the virtual relative locktime. */
+	sequence?: number;
+	/** Per-direction Lightning HTLC identifier, represented without precision loss. */
+	htlcIndex?: bigint;
 	lockTime?: bigint;
+	/** Existing onchain API. If sequence is also supplied, the values must agree. */
 	relativeLockTime?: bigint;
 	proofDeliveryAddress?: string;
 	altLeaves?: Asset[];
@@ -89,6 +110,43 @@ const sum = (amounts: readonly bigint[]): bigint => {
 		if (total > 0xffffffffffffffffn) fail(AllocationErrorCode.InvalidAmount);
 	}
 	return total;
+};
+
+const isUint32 = (value: number): boolean =>
+	Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+const isUint64 = (value: bigint): boolean =>
+	typeof value === 'bigint' && value >= 0n && value <= 0xffffffffffffffffn;
+
+/** Validate before deriving keys or constructing a virtual transaction. */
+export const validateAllocation = (a: Allocation): void => {
+	if (a.siblingPreimage && a.nonAssetLeaves?.length)
+		fail(AllocationErrorCode.InvalidSibling);
+	if (a.type !== AllocationType.NoAssets && !a.genScriptKey)
+		fail(AllocationErrorCode.MissingScriptKey);
+	if (
+		!isUint32(a.outputIndex) ||
+		!Number.isInteger(a.type) ||
+		a.type < AllocationType.NoAssets ||
+		a.type > AllocationType.SecondLevelHtlc ||
+		(a.type === AllocationType.NoAssets && a.amount !== 0n)
+	)
+		fail(AllocationErrorCode.InvalidTemplate);
+	if (!isUint64(a.amount)) fail(AllocationErrorCode.InvalidAmount);
+	if (
+		(a.btcAmount !== undefined &&
+			(typeof a.btcAmount !== 'bigint' ||
+				a.btcAmount < 0n ||
+				a.btcAmount > 0x7fffffffffffffffn)) ||
+		(a.sortCltv !== undefined && !isUint32(a.sortCltv)) ||
+		(a.sequence !== undefined && !isUint32(a.sequence)) ||
+		(a.htlcIndex !== undefined && !isUint64(a.htlcIndex)) ||
+		(a.lockTime !== undefined && !isUint64(a.lockTime)) ||
+		(a.relativeLockTime !== undefined && !isUint64(a.relativeLockTime)) ||
+		(a.sequence !== undefined &&
+			a.relativeLockTime !== undefined &&
+			BigInt(a.sequence) !== a.relativeLockTime)
+	)
+		fail(AllocationErrorCode.InvalidTemplate);
 };
 
 interface TreeNode {
@@ -124,6 +182,69 @@ const leafTree = (leaves: readonly TapLeaf[]): TreeNode | undefined => {
 	}
 	return branches[0];
 };
+
+/** Non-asset tapscript tree paired with the allocation's asset commitment. */
+export const allocationTapscriptSibling = (
+	a: Allocation
+): TapscriptPreimage | undefined => {
+	if (a.siblingPreimage && a.nonAssetLeaves?.length)
+		fail(AllocationErrorCode.InvalidSibling);
+	return a.siblingPreimage ?? leafTree(a.nonAssetLeaves ?? [])?.preimage;
+};
+
+/** Final Bitcoin P2TR output script after committing the allocated assets. */
+export const allocationFinalPkScript = (a: Allocation): Buffer => {
+	if (a.type === AllocationType.NoAssets) {
+		return computeTaprootScript(
+			parseXOnlyPubKey(a.sortTaprootKeyBytes ?? Buffer.alloc(0))
+		);
+	}
+	if (!a.outputCommitment) fail(AllocationErrorCode.MissingCommitment);
+	if (!a.internalKey)
+		fail(
+			AllocationErrorCode.InvalidTemplate,
+			'asset output lacks internal key'
+		);
+	const internalKey = parseCompressedPubKey(a.internalKey!);
+	const sibling = allocationTapscriptSibling(a);
+	const root = a.outputCommitment!.tapscriptRoot(
+		sibling ? tapscriptPreimageTapHash(sibling) : undefined
+	);
+	return computeTaprootScript(taprootOutputKey(internalKey, root).subarray(1));
+};
+
+/** Asset leaf consumed by a channel implementation's auxiliary leaf hook. */
+export const allocationAuxLeaf = (a: Allocation): TapLeaf => {
+	if (!a.outputCommitment) fail(AllocationErrorCode.MissingCommitment);
+	return a.outputCommitment!.tapLeaf();
+};
+
+/** Match all identifiers used to locate an allocation after output sorting. */
+export const allocationMatchesOutput = (
+	a: Allocation,
+	pkScript: Buffer,
+	value: bigint,
+	cltv: number,
+	htlcIndex: bigint
+): boolean => {
+	const script = allocationFinalPkScript(a);
+	return (
+		script.equals(pkScript) &&
+		value === (a.btcAmount ?? 0n) &&
+		cltv === (a.sortCltv ?? 0) &&
+		htlcIndex === (a.htlcIndex ?? 0n)
+	);
+};
+
+export const filterByType =
+	(type: number): ((allocation: Allocation) => boolean) =>
+	(allocation) =>
+		allocation.type === type;
+
+export const filterByTypeExclude =
+	(type: number): ((allocation: Allocation) => boolean) =>
+	(allocation) =>
+		allocation.type !== type;
 
 export const createTapscriptProof = (
 	leaves: readonly TapLeaf[]
@@ -168,23 +289,7 @@ export const distributeCoins = (
 		if (!tapCommitmentKey(first).equals(tapCommitmentKey(p.asset)))
 			fail(AllocationErrorCode.InputGroupMismatch);
 	}
-	for (const a of allocations) {
-		if (a.siblingPreimage && a.nonAssetLeaves?.length)
-			fail(AllocationErrorCode.InvalidSibling);
-		if (a.type !== AllocationType.NoAssets && !a.genScriptKey)
-			fail(AllocationErrorCode.MissingScriptKey);
-		if (
-			!Number.isInteger(a.outputIndex) ||
-			a.outputIndex < 0 ||
-			a.outputIndex > 0xffffffff
-		)
-			fail(AllocationErrorCode.InvalidTemplate);
-		if (
-			![0, 1, 2].includes(a.type) ||
-			(a.type === AllocationType.NoAssets && a.amount !== 0n)
-		)
-			fail(AllocationErrorCode.InvalidTemplate);
-	}
+	for (const a of allocations) validateAllocation(a);
 	if (!interactive && !allocations.some((a) => a.splitRoot))
 		fail(AllocationErrorCode.MissingSplitRoot);
 	if (allocations.filter((a) => a.splitRoot).length > 1)
@@ -214,8 +319,7 @@ export const distributeCoins = (
 	for (const a of allocations) {
 		if (a.type === AllocationType.NoAssets) continue;
 		let toFill = a.amount;
-		const sibling =
-			a.siblingPreimage ?? leafTree(a.nonAssetLeaves ?? [])?.preimage;
+		const sibling = allocationTapscriptSibling(a);
 		for (const p of pieces) {
 			if (
 				(p.available === 0n || toFill === 0n) &&
@@ -240,7 +344,7 @@ export const distributeCoins = (
 				anchorOutputTapscriptSibling: sibling,
 				scriptKey: a.genScriptKey!(p.id),
 				lockTime: a.lockTime ?? 0n,
-				relativeLockTime: a.relativeLockTime ?? 0n,
+				relativeLockTime: a.relativeLockTime ?? BigInt(a.sequence ?? 0),
 				proofDeliveryAddress: a.proofDeliveryAddress,
 				altLeaves: a.altLeaves ?? [],
 				address: a.address

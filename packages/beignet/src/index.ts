@@ -8,6 +8,7 @@ export * from './keys';
 export * from './wallet';
 export * from './chain';
 export * from './courier';
+export * from './lightning';
 
 export interface BeignetAdapterOptions extends ChainOptions {
 	/** Reuse these stores and keyIndexes when rebuilding the adapter. */

@@ -26,6 +26,7 @@
     "check:uri": "npm run build && node scripts/check-uri.cjs",
     "tsc:check:beignet": "npm run build && tsc -p packages/beignet/tsconfig.test.json --noEmit",
     "regtest": "bash scripts/regtest.sh",
+    "regtest:lightning-rfq": "bash scripts/lightning-rfq.sh",
     "regtest:stop": "docker compose -f docker/compose.yml down",
     "tsc:check:examples": "npm run build:all && tsc -p examples/tsconfig.json"
   },

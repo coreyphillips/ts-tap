@@ -1,0 +1,119 @@
+[
+	{
+		"amount": "0",
+		"msat": "0",
+		"overflow": false,
+		"rate_coefficient": "42000",
+		"rate_scale": 0,
+		"units_coefficient": "0",
+		"units_scale": 0
+	},
+	{
+		"amount": "1",
+		"msat": "2380952",
+		"overflow": false,
+		"rate_coefficient": "42000",
+		"rate_scale": 0,
+		"units_coefficient": "0",
+		"units_scale": 0
+	},
+	{
+		"amount": "1000",
+		"msat": "2380952380",
+		"overflow": false,
+		"rate_coefficient": "42000",
+		"rate_scale": 0,
+		"units_coefficient": "0",
+		"units_scale": 0
+	},
+	{
+		"amount": "123456789",
+		"msat": "293944735714285",
+		"overflow": false,
+		"rate_coefficient": "4200000",
+		"rate_scale": 2,
+		"units_coefficient": "5185",
+		"units_scale": 2
+	},
+	{
+		"amount": "99999999999",
+		"msat": "238095238092857142",
+		"overflow": false,
+		"rate_coefficient": "42000",
+		"rate_scale": 0,
+		"units_coefficient": "41999",
+		"units_scale": 0
+	},
+	{
+		"amount": "100000000000",
+		"msat": "238095238095238095",
+		"overflow": false,
+		"rate_coefficient": "42000",
+		"rate_scale": 0,
+		"units_coefficient": "42000",
+		"units_scale": 0
+	},
+	{
+		"amount": "9007199254740993",
+		"msat": "9007199254740993",
+		"overflow": false,
+		"rate_coefficient": "100000000000",
+		"rate_scale": 0,
+		"units_coefficient": "9007199254740993",
+		"units_scale": 0
+	},
+	{
+		"amount": "18446744073709551615",
+		"msat": "0",
+		"overflow": true,
+		"rate_coefficient": "1",
+		"rate_scale": 0,
+		"units_coefficient": "184467440",
+		"units_scale": 0
+	},
+	{
+		"amount": "1",
+		"msat": "0",
+		"overflow": true,
+		"rate_coefficient": "1",
+		"rate_scale": 9,
+		"units_coefficient": "0",
+		"units_scale": 9
+	},
+	{
+		"amount": "1000",
+		"msat": "0",
+		"overflow": true,
+		"rate_coefficient": "1",
+		"rate_scale": 11,
+		"units_coefficient": "0",
+		"units_scale": 11
+	},
+	{
+		"amount": "1",
+		"msat": "0",
+		"overflow": true,
+		"rate_coefficient": "1",
+		"rate_scale": 18,
+		"units_coefficient": "0",
+		"units_scale": 18
+	},
+	{
+		"amount": "250000",
+		"msat": "20250000182250001",
+		"overflow": false,
+		"rate_coefficient": "1234567890123456789",
+		"rate_scale": 18,
+		"units_coefficient": "3086419725308",
+		"units_scale": 18
+	},
+	{
+		"amount": "18446744073709551615",
+		"msat": "10000000000000",
+		"overflow": false,
+		"rate_coefficient": "18446744073709551615",
+		"rate_scale": 2,
+		"units_coefficient": "3402823669209384634264811192",
+		"units_scale": 2
+	}
+]

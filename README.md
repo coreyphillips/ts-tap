@@ -70,6 +70,22 @@ refer to merged code; a proposed change is not marked as merged evidence.
 | stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | In-memory implementations; outpoint identity and spent state |
 | couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format tests, ECIES tests and tapd interoperability |
 | Beignet | Keys, signers, funding, Electrum, anchor protection | Actual Wallet tests and live regtest workflows |
+| RFQ | V1 request/accept/reject codecs, fixed-point arithmetic, quote validation and native peer client | Pinned Go wire/math fixtures, bounded requests and replay tests |
+| Lightning prerequisites | Asset HTLC custom records and channel allocations | Pinned Go encodings, virtual signing and VM checks |
+
+### Native Lightning work in progress
+
+The target is asset channels running inside Beignet's Lightning node. This
+branch adds RFQ negotiation, asset HTLC codecs, channel allocations and a
+native Beignet peer transport adapter. A companion Beignet branch adds raw
+peer messages with authenticated identities and exact TAP wire types. The
+live smoke test exchanges an RFQ request and the expected no-oracle rejection
+with tapd through a native Beignet connection.
+
+**Asset channel funding, payments and close recovery are not implemented yet.**
+The complete integration criteria and remaining work are in
+[Native Lightning integration](docs/lightning.md). These protocol building
+blocks do not turn ordinary Bitcoin channels into asset channels.
 
 ### Done
 
@@ -101,8 +117,10 @@ refer to merged code; a proposed change is not marked as merged evidence.
   stores, including atomic reservations and key-index allocation.
 - MS-SMT computation remains synchronous. Trees are reconstructed from stored
   assets and proofs, so there is no hidden database I/O in tree traversal.
-- Asset channels, RFQ, channel-only allocations, operating a universe server,
-  federation synchronization, and npm publication are outside this scope.
+- Native asset channels are in progress. RFQ and channel allocations are
+  available as protocol building blocks; the complete channel lifecycle still
+  requires Beignet integration. Operating a universe server, federation
+  synchronization, and npm publication remain outside this scope.
 
 ## Test vectors
 
