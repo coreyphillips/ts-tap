@@ -60,6 +60,8 @@ export class MemoryAssetStore implements AssetStore {
 			const current = parse<OwnedAssetRecord>(this.assets.get(key));
 			if (
 				!current ||
+				current.spent ||
+				current.watchOnly ||
 				current.asset !== e.asset ||
 				!!current.spent !== !!e.spent ||
 				(current.reservedBy && current.reservedBy !== parcelId)

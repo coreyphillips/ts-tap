@@ -26,6 +26,27 @@ import {
 
 initEccLib(ecc);
 const TAG = 'ts-tap-anchor';
+const FEE_TAG = 'ts-tap-fee:';
+const FUNDING_KEY = Buffer.concat([
+	Buffer.from([0xfc, 6]),
+	Buffer.from('ts-tap'),
+	Buffer.from([0])
+]);
+interface FundingReservation {
+	id: string;
+	coins: string[];
+}
+const fundingTag = (id?: string): string => {
+	if (!id || id.length > 512)
+		throw new TapError(
+			BeignetErrorCode.Funding,
+			'a stable funding reservation id is required'
+		);
+	return FEE_TAG + id;
+};
+const inputPoint = (input: { hash: Buffer; index: number }): string =>
+	`${Buffer.from(input.hash).reverse().toString('hex')}:${input.index}`;
+
 const sat = (n: bigint): number => {
 	if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) {
 		throw new TapError(
@@ -57,105 +78,186 @@ export class BeignetWallet implements AnchorWallet {
 	async fundGenesis(
 		req: tapgarden.FundGenesisRequest
 	): Promise<tapgarden.FundedGenesis> {
-		const key = await this.keys.deriveNextKey(
-			tapgarden.TAPROOT_ASSETS_KEY_FAMILY
-		);
-		const placeholder = payments.p2tr({
-			internalPubkey: key.pubKey.subarray(1),
-			network: this.network
-		});
-		const psbt = await this.fundOutputs(
-			[{ pkScript: placeholder.output!, value: req.anchorValue }],
-			req.feeRate
-		);
-		if (!psbt.txOutputs[0].script.equals(placeholder.output!)) {
-			throw new TapError(
-				BeignetErrorCode.Funding,
-				'wallet reordered anchor output'
+		return this.fundingAttempt(req.reservationId, async () => {
+			const key = await this.keys.deriveNextKey(
+				tapgarden.TAPROOT_ASSETS_KEY_FAMILY
 			);
-		}
-		return {
-			psbt: psbt.toBase64(),
-			genesisPoint: {
-				hash: Buffer.from(psbt.txInputs[0].hash),
-				index: psbt.txInputs[0].index
-			},
-			anchorOutputIndex: 0,
-			p2trOutputs: this.p2trOutputs(psbt, 1)
-		};
+			const placeholder = payments.p2tr({
+				internalPubkey: key.pubKey.subarray(1),
+				network: this.network
+			});
+			const psbt = await this.fundOutputs(
+				[{ pkScript: placeholder.output!, value: req.anchorValue }],
+				req.feeRate,
+				0,
+				0,
+				req.reservationId!
+			);
+			if (!psbt.txOutputs[0].script.equals(placeholder.output!)) {
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'wallet reordered anchor output'
+				);
+			}
+			return {
+				psbt: psbt.toBase64(),
+				genesisPoint: {
+					hash: Buffer.from(psbt.txInputs[0].hash),
+					index: psbt.txInputs[0].index
+				},
+				anchorOutputIndex: 0,
+				p2trOutputs: this.p2trOutputs(psbt, 1)
+			};
+		});
 	}
 	private async fundOutputs(
 		outputs: proof.TxOut[],
 		feeRate: number,
 		anchorValue = 0,
-		extraFee = 0
+		extraFee: number,
+		reservationId: string
 	): Promise<Psbt> {
-		// Beignet rejects fees above half the send amount. Fund a larger
-		// temporary output, then return the excess to wallet change before signing.
-		const total = outputs.reduce((sum, output) => sum + sat(output.value), 0);
-		const padding = Math.max(0, Math.ceil(feeRate * 2000) - total);
-		const funded = unwrap(
-			await this.wallet.buildPsbt({
-				txs: outputs.map((o, i) => ({
-					address: address.fromOutputScript(o.pkScript, this.network),
-					amount: sat(o.value) + (i === 0 ? padding : 0)
-				})),
-				satsPerByte: feeRate,
-				shuffleOutputs: false
-			})
-		);
-		const original = Psbt.fromBase64(funded.psbtBase64, {
-			network: this.network
-		});
-		const psbt = new Psbt({ network: this.network });
-		psbt.setVersion(original.version);
-		psbt.setLocktime(original.locktime);
-		original.txInputs.forEach((input, i) =>
-			psbt.addInput({ ...input, ...original.data.inputs[i] })
-		);
-		const changeIndex =
-			original.txOutputs.length > outputs.length
-				? original.txOutputs.length - 1
-				: -1;
-		let refund = padding + anchorValue - extraFee;
-		original.txOutputs.forEach((o, i) => {
-			if (i < outputs.length && !o.script.equals(outputs[i].pkScript))
-				throw new TapError(
-					BeignetErrorCode.Funding,
-					'wallet reordered fixed outputs'
-				);
-			const value =
-				i < outputs.length
-					? sat(outputs[i].value)
-					: o.value + (i === changeIndex ? refund : 0);
-			if (value < 330)
-				throw new TapError(
-					BeignetErrorCode.Funding,
-					'insufficient wallet change for the anchor fee'
-				);
-			psbt.addOutput({ script: o.script, value, ...original.data.outputs[i] });
-		});
-		if (changeIndex < 0) {
-			refund -= Math.ceil(44 * feeRate);
-			if (refund < 0)
-				throw new TapError(
-					BeignetErrorCode.Funding,
-					'insufficient funds for additional anchor fees'
-				);
-			if (refund >= 546) {
+		return this.wallet.withSendLock(async (locked) => {
+			// Beignet rejects fees above half the send amount. Fund a larger
+			// temporary output, then return the excess to wallet change before signing.
+			const total = outputs.reduce((sum, output) => sum + sat(output.value), 0);
+			const padding = Math.max(0, Math.ceil(feeRate * 2000) - total);
+			const txs = outputs.map((o, i) => ({
+				address: address.fromOutputScript(o.pkScript, this.network),
+				amount: sat(o.value) + (i === 0 ? padding : 0)
+			}));
+			const tag = fundingTag(reservationId);
+			const owned = this.wallet
+				.listFrozenUtxos()
+				.filter((u) => u.freezeTag === tag);
+			let original: Psbt;
+			if (owned.length) {
+				const coins = new Set(owned.map((u) => `${u.tx_hash}:${u.tx_pos}`));
+				const inputs = this.wallet
+					.listUtxos()
+					.filter((u) => coins.has(`${u.tx_hash}:${u.tx_pos}`));
+				if (inputs.length !== coins.size)
+					throw new TapError(
+						BeignetErrorCode.Funding,
+						'reserved fee input is no longer available'
+					);
 				const change = unwrap(await this.wallet.getChangeAddress());
-				const script = address.toOutputScript(change.address, this.network);
-				if (script.length === 34 && script[0] === 0x51) {
-					const root = unwrap(await this.wallet.getBip32Interface());
-					psbt.addOutput({
-						script,
-						value: refund,
-						tapInternalKey: root.derivePath(change.path).publicKey.subarray(1)
-					});
-				} else psbt.addOutput({ script, value: refund });
+				const targets = txs.map((o, index) => ({
+					address: o.address,
+					value: o.amount,
+					index
+				}));
+				const selection = unwrap(
+					this.wallet.transaction.autoCoinSelect({
+						inputs,
+						outputs: targets,
+						changeAddress: change.address,
+						satsPerByte: feeRate,
+						coinSelectPreference: this.wallet.coinSelectPreference
+					})
+				);
+				unwrap(await this.wallet.transaction.resetSendTransaction());
+				original = unwrap(
+					await this.wallet.transaction.createUnsignedPsbt({
+						transactionData: {
+							...this.wallet.transaction.data,
+							inputs: selection.inputs,
+							outputs: targets,
+							fee: selection.fee,
+							satsPerByte: feeRate,
+							changeAddress: change.address
+						},
+						shuffleOutputs: false,
+						spendFrozen: true
+					})
+				);
+			} else {
+				const funded = unwrap(
+					await locked.buildPsbt({
+						txs,
+						satsPerByte: feeRate,
+						shuffleOutputs: false
+					})
+				);
+				original = Psbt.fromBase64(funded.psbtBase64, {
+					network: this.network
+				});
 			}
-		}
-		return psbt;
+			const psbt = new Psbt({ network: this.network });
+			psbt.setVersion(original.version);
+			psbt.setLocktime(original.locktime);
+			original.txInputs.forEach((input, i) =>
+				psbt.addInput({ ...input, ...original.data.inputs[i] })
+			);
+			const changeIndex =
+				original.txOutputs.length > outputs.length
+					? original.txOutputs.length - 1
+					: -1;
+			const refund = padding + anchorValue - extraFee;
+			original.txOutputs.forEach((o, i) => {
+				if (i < outputs.length && !o.script.equals(outputs[i].pkScript))
+					throw new TapError(
+						BeignetErrorCode.Funding,
+						'wallet reordered fixed outputs'
+					);
+				const value =
+					i < outputs.length
+						? sat(outputs[i].value)
+						: o.value + (i === changeIndex ? refund : 0);
+				if (value < 330)
+					throw new TapError(
+						BeignetErrorCode.Funding,
+						'insufficient wallet change for the anchor fee'
+					);
+				psbt.addOutput({
+					script: o.script,
+					value,
+					...original.data.outputs[i]
+				});
+			});
+			if (changeIndex < 0) {
+				if (refund < 0)
+					throw new TapError(
+						BeignetErrorCode.Funding,
+						'insufficient funds for additional anchor fees'
+					);
+				// Charge for a new output only when there is enough refundable value
+				// to create it. An exact-funding transaction needs no extra output fee.
+				const changeValue = refund - Math.ceil(44 * feeRate);
+				if (changeValue >= 546) {
+					const change = unwrap(await this.wallet.getChangeAddress());
+					const script = address.toOutputScript(change.address, this.network);
+					if (script.length === 34 && script[0] === 0x51) {
+						const root = unwrap(await this.wallet.getBip32Interface());
+						psbt.addOutput({
+							script,
+							value: changeValue,
+							tapInternalKey: root.derivePath(change.path).publicKey.subarray(1)
+						});
+					} else psbt.addOutput({ script, value: changeValue });
+				}
+			}
+			const reservation: FundingReservation = {
+				id: reservationId,
+				coins: psbt.txInputs.map(inputPoint)
+			};
+			for (const coin of reservation.coins) {
+				const claim = unwrap(
+					await this.wallet.freezeUtxoIfUnfrozen({ ...outpoint(coin), tag })
+				);
+				if (!claim.created && !this.ownsFeeCoin(coin, tag))
+					throw new TapError(
+						BeignetErrorCode.Funding,
+						'fee input is reserved by another owner'
+					);
+			}
+			psbt.addUnknownKeyValToGlobal({
+				key: FUNDING_KEY,
+				value: Buffer.from(JSON.stringify(reservation))
+			});
+			this.checkFunding(psbt);
+			return psbt;
+		});
 	}
 	private p2trOutputs(
 		psbt: Psbt,
@@ -184,6 +286,8 @@ export class BeignetWallet implements AnchorWallet {
 	): Promise<string> {
 		const old = Psbt.fromBase64(base64, { network: this.network });
 		const rebuilt = new Psbt({ network: this.network });
+		for (const item of old.data.globalMap.unknownKeyVals ?? [])
+			rebuilt.addUnknownKeyValToGlobal(item);
 		rebuilt.setVersion(old.version);
 		rebuilt.setLocktime(old.locktime);
 		old.txInputs.forEach((input, i) =>
@@ -200,93 +304,102 @@ export class BeignetWallet implements AnchorWallet {
 	}
 	async fundTransfer(
 		template: tapsend.AnchorTemplate,
-		feeRate: number
+		feeRate: number,
+		reservationId?: string
 	): Promise<{ psbt: string; template: tapsend.AnchorTemplate }> {
-		if (!Number.isFinite(feeRate) || feeRate <= 0)
-			throw new TapError(BeignetErrorCode.Funding, 'fee rate must be positive');
-		for (const input of template.inputs)
-			await this.protectAnchor(
-				`${Buffer.from(input.prevOut.hash).reverse().toString('hex')}:${
-					input.prevOut.index
-				}`
-			);
-		const anchorValue = template.inputs.reduce(
-			(sum, i) => sum + i.anchor.value,
-			0n
-		);
-		const walletPsbt = await this.fundOutputs(
-			template.tx.txOut,
-			feeRate,
-			sat(anchorValue),
-			Math.ceil(60 * template.inputs.length * feeRate)
-		);
-		const combined = new Psbt({ network: this.network });
-		combined.setVersion(template.tx.version);
-		combined.setLocktime(template.tx.lockTime);
-		const root = unwrap(await this.wallet.getBip32Interface());
-		for (let i = 0; i < template.inputs.length; i++) {
-			const { prevOut, anchor } = template.inputs[i];
-			if (!anchor.internalKey || anchor.bip32Derivation.length !== 1)
+		return this.fundingAttempt(reservationId, async () => {
+			if (!Number.isFinite(feeRate) || feeRate <= 0)
 				throw new TapError(
-					BeignetErrorCode.Key,
-					'anchor has no owned key derivation'
+					BeignetErrorCode.Funding,
+					'fee rate must be positive'
 				);
-			const desc = tappsbt.keyDescFromBip32Derivation(
-				anchor.bip32Derivation[0]
-			);
-			const path = tapKeyPath(
-				this.keys.coinType,
-				desc.family,
-				desc.index,
-				this.keys.account
-			);
-			if (!root.derivePath(path).publicKey.equals(anchor.internalKey))
-				throw new TapError(
-					BeignetErrorCode.Key,
-					'anchor key does not belong to this wallet'
+			for (const input of template.inputs)
+				await this.protectAnchor(
+					`${Buffer.from(input.prevOut.hash).reverse().toString('hex')}:${
+						input.prevOut.index
+					}`
 				);
-			combined.addInput({
-				hash: prevOut.hash,
-				index: prevOut.index,
-				sequence: template.tx.txIn[i].sequence,
-				witnessUtxo: { script: anchor.pkScript, value: sat(anchor.value) },
-				tapInternalKey: anchor.internalKey.subarray(1),
-				tapMerkleRoot: anchor.merkleRoot,
-				tapBip32Derivation: [
-					{
-						pubkey: anchor.internalKey.subarray(1),
-						masterFingerprint: root.fingerprint,
-						path,
-						leafHashes: []
-					}
-				]
-			});
-		}
-		walletPsbt.txInputs.forEach((input, i) =>
-			combined.addInput({ ...input, ...walletPsbt.data.inputs[i] })
-		);
-		walletPsbt.txOutputs.forEach((output, i) =>
-			combined.addOutput({
-				script: output.script,
-				value: output.value,
-				...walletPsbt.data.outputs[i]
-			})
-		);
-		const tx = this.unsigned(combined);
-		const outputs = [...template.outputs];
-		for (let i = outputs.length; i < tx.txOut.length; i++) {
-			const key = combined.data.outputs[i].tapInternalKey;
-			outputs.push({
-				internalKey: key ? Buffer.concat([Buffer.from([2]), key]) : undefined,
-				bip32Derivation: [],
-				trBip32Derivation: []
-			});
-		}
-		this.p2trOutputs(combined, template.outputs.length);
-		return {
-			psbt: combined.toBase64(),
-			template: { ...template, tx, outputs }
-		};
+			const anchorValue = template.inputs.reduce(
+				(sum, i) => sum + i.anchor.value,
+				0n
+			);
+			const walletPsbt = await this.fundOutputs(
+				template.tx.txOut,
+				feeRate,
+				sat(anchorValue),
+				Math.ceil(60 * template.inputs.length * feeRate),
+				reservationId!
+			);
+			const combined = new Psbt({ network: this.network });
+			for (const item of walletPsbt.data.globalMap.unknownKeyVals ?? [])
+				combined.addUnknownKeyValToGlobal(item);
+			combined.setVersion(template.tx.version);
+			combined.setLocktime(template.tx.lockTime);
+			const root = unwrap(await this.wallet.getBip32Interface());
+			for (let i = 0; i < template.inputs.length; i++) {
+				const { prevOut, anchor } = template.inputs[i];
+				if (!anchor.internalKey || anchor.bip32Derivation.length !== 1)
+					throw new TapError(
+						BeignetErrorCode.Key,
+						'anchor has no owned key derivation'
+					);
+				const desc = tappsbt.keyDescFromBip32Derivation(
+					anchor.bip32Derivation[0]
+				);
+				const path = tapKeyPath(
+					this.keys.coinType,
+					desc.family,
+					desc.index,
+					this.keys.account
+				);
+				if (!root.derivePath(path).publicKey.equals(anchor.internalKey))
+					throw new TapError(
+						BeignetErrorCode.Key,
+						'anchor key does not belong to this wallet'
+					);
+				combined.addInput({
+					hash: prevOut.hash,
+					index: prevOut.index,
+					sequence: template.tx.txIn[i].sequence,
+					witnessUtxo: { script: anchor.pkScript, value: sat(anchor.value) },
+					tapInternalKey: anchor.internalKey.subarray(1),
+					tapMerkleRoot: anchor.merkleRoot,
+					tapBip32Derivation: [
+						{
+							pubkey: anchor.internalKey.subarray(1),
+							masterFingerprint: root.fingerprint,
+							path,
+							leafHashes: []
+						}
+					]
+				});
+			}
+			walletPsbt.txInputs.forEach((input, i) =>
+				combined.addInput({ ...input, ...walletPsbt.data.inputs[i] })
+			);
+			walletPsbt.txOutputs.forEach((output, i) =>
+				combined.addOutput({
+					script: output.script,
+					value: output.value,
+					...walletPsbt.data.outputs[i]
+				})
+			);
+			const tx = this.unsigned(combined);
+			const outputs = [...template.outputs];
+			for (let i = outputs.length; i < tx.txOut.length; i++) {
+				const key = combined.data.outputs[i].tapInternalKey;
+				outputs.push({
+					internalKey: key ? Buffer.concat([Buffer.from([2]), key]) : undefined,
+					bip32Derivation: [],
+					trBip32Derivation: []
+				});
+			}
+			this.p2trOutputs(combined, template.outputs.length);
+			return {
+				psbt: combined.toBase64(),
+				template: { ...template, tx, outputs }
+			};
+		});
 	}
 	private unsigned(psbt: Psbt): proof.MsgTx {
 		return {
@@ -309,6 +422,7 @@ export class BeignetWallet implements AnchorWallet {
 	}
 	async signTransfer(base64: string): Promise<proof.MsgTx> {
 		const psbt = Psbt.fromBase64(base64, { network: this.network });
+		this.checkFunding(psbt);
 		const root = unwrap(await this.wallet.getBip32Interface());
 		for (let i = 0; i < psbt.inputCount; i++) {
 			const txInput = psbt.txInputs[i];
@@ -360,6 +474,7 @@ export class BeignetWallet implements AnchorWallet {
 				psbt.signInput(i, root.derivePath(derivation.path));
 			}
 		}
+		this.checkFunding(psbt);
 		psbt.finalizeAllInputs();
 		return proof.decodeTx(psbt.extractTransaction().toBuffer());
 	}
@@ -378,6 +493,68 @@ export class BeignetWallet implements AnchorWallet {
 					.equals(proof.txid(tx))
 			)
 				unwrap(result);
+		}
+		unwrap(
+			await this.wallet.removeSpentUtxos(proof.encodeTx(tx).toString('hex'))
+		);
+		unwrap(await this.wallet.saveWalletData('utxos', this.wallet.listUtxos()));
+	}
+	private ownsFeeCoin(coin: string, tag: string): boolean {
+		const rows = this.wallet
+			.listFrozenUtxos()
+			.filter((u) => `${u.tx_hash}:${u.tx_pos}` === coin);
+		return rows.length > 0 && rows.every((u) => u.freezeTag === tag);
+	}
+	private checkFunding(psbt: Psbt): void {
+		const record = psbt.data.globalMap.unknownKeyVals?.find((v) =>
+			v.key.equals(FUNDING_KEY)
+		);
+		if (!record)
+			throw new TapError(
+				BeignetErrorCode.Funding,
+				'PSBT has no funding reservation'
+			);
+		const reservation = JSON.parse(
+			record.value.toString()
+		) as FundingReservation;
+		const tag = fundingTag(reservation.id);
+		const inputs = new Set(psbt.txInputs.map(inputPoint));
+		if (
+			!Array.isArray(reservation.coins) ||
+			!reservation.coins.length ||
+			reservation.coins.some(
+				(coin) => !inputs.has(coin) || !this.ownsFeeCoin(coin, tag)
+			)
+		)
+			throw new TapError(
+				BeignetErrorCode.Funding,
+				'fee input reservation is no longer owned'
+			);
+	}
+	private async fundingAttempt<T>(
+		id: string | undefined,
+		run: () => Promise<T>
+	): Promise<T> {
+		fundingTag(id);
+		try {
+			return await run();
+		} catch (error) {
+			await this.releaseFunding(id!);
+			throw error;
+		}
+	}
+	async releaseFunding(reservationId: string): Promise<void> {
+		const tag = fundingTag(reservationId);
+		for (const coin of this.wallet
+			.listFrozenUtxos()
+			.filter((u) => u.freezeTag === tag)) {
+			unwrap(
+				await this.wallet.unfreezeUtxoIfTagged({
+					txid: coin.tx_hash,
+					vout: coin.tx_pos,
+					tag
+				})
+			);
 		}
 	}
 	async protectAnchor(anchorOutPoint: string): Promise<void> {

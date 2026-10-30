@@ -411,7 +411,11 @@ export class Minter {
 	// signed by the wallet, so a failure leaves the batch frozen.
 	private async commit(b: MintBatch): Promise<void> {
 		const { wallet, signer, chain } = this.cfg;
+		// Frozen has no authoritative funded PSBT, so a restart can safely
+		// reclaim fee coins left by an interrupted funding attempt.
+		await wallet.releaseFunding?.(`mint:${b.id}`);
 		const funded = await wallet.fundGenesis({
+			reservationId: `mint:${b.id}`,
 			anchorValue: this.cfg.anchorValue ?? DUMMY_ANCHOR_VALUE,
 			feeRate: b.feeRate ?? 1
 		});
@@ -518,6 +522,7 @@ export class Minter {
 			await this.save(b);
 		}
 		await this.cfg.wallet.broadcast(decodeTx(unhex(g.signedTx)));
+		await this.cfg.wallet.releaseFunding?.(`mint:${b.id}`);
 		b.state = BatchState.Broadcast;
 		await this.save(b);
 	}

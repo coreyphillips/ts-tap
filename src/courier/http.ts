@@ -83,7 +83,19 @@ export class CourierHttp {
 				`courier returned HTTP ${response.status}${detail}`
 			);
 		}
-		const result = await response.json();
+		let result: unknown;
+		try {
+			result = await response.json();
+		} catch (error) {
+			// Malformed JSON is a permanent protocol error. A transport failure
+			// while reading the response body can still use the normal backoff.
+			if (error instanceof SyntaxError)
+				throw new TapError(
+					CourierErrorCode.InvalidResponse,
+					'invalid JSON response'
+				);
+			throw error;
+		}
 		if (typeof result !== 'object' || result === null || Array.isArray(result))
 			throw new TapError(
 				CourierErrorCode.InvalidResponse,

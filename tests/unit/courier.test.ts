@@ -25,7 +25,8 @@ import {
 	type MailboxMessage,
 	type MailboxStream,
 	type MailboxTransport,
-	type SendFragment
+	type SendFragment,
+	type RetryOptions
 } from '../../src/courier';
 import { ecc } from '../../src/crypto';
 import { sha256, ByteWriter } from '../../src/encoding';
@@ -40,7 +41,8 @@ import {
 	fileLastProof,
 	newFile,
 	txid,
-	type Proof
+	type Proof,
+	type File
 } from '../../src/proof';
 import { isTapError } from '../../src/errors';
 import {
@@ -49,7 +51,7 @@ import {
 	tapCommitmentKey,
 	assetCommitmentKey
 } from '../../src/asset';
-import { newAddress } from '../../src/address';
+import { newAddress, type TapAddress } from '../../src/address';
 import { TapCommitment } from '../../src/commitment';
 import { readTestdata } from '../helpers';
 
@@ -319,6 +321,25 @@ describe('universe courier', () => {
 		);
 		expect(count).to.equal(1);
 	});
+	it('does not retry malformed JSON in an HTTP success response', async () => {
+		let calls = 0;
+		const http = new CourierHttp('universerpc://h:1', {
+			fetch: async (): Promise<FetchResponse> => {
+				calls++;
+				return {
+					ok: true,
+					status: 200,
+					json: async (): Promise<unknown> => JSON.parse('{')
+				};
+			},
+			retry: { attempts: 3, sleep: async (): Promise<void> => {} }
+		});
+		await assertCode(
+			() => http.retry(() => http.request('/info')),
+			CourierErrorCode.InvalidResponse
+		);
+		expect(calls).to.equal(1);
+	});
 	it('rejects hashmail delivery and receipt with a stable code', () => {
 		expect(
 			() =>
@@ -523,6 +544,90 @@ describe('authenticated mailbox', () => {
 		);
 		expect(stream.closed).to.equal(true);
 	});
+	it('closes a connection that finishes after the receive deadline', async () => {
+		const stream = new FakeStream([]);
+		let connect!: (stream: MailboxStream) => void;
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch
+			}),
+			{
+				connect: (): Promise<MailboxStream> =>
+					new Promise((resolve) => {
+						connect = resolve;
+					})
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		await assertCode(
+			() => mailbox.receive(receiver, { timeoutMs: 5 }),
+			CourierErrorCode.MailboxTimeout
+		);
+		connect(stream);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(stream.closed).to.equal(true);
+		expect(stream.sent).to.have.length(0);
+	});
+	it('keeps receive bounded when socket cleanup never settles', async function () {
+		this.timeout(250);
+		const stream = new FakeStream([
+			{ challenge: { challenge_hash: Buffer.alloc(32, 5).toString('hex') } },
+			{ auth_success: true },
+			{ messages: { messages: [] } }
+		]);
+		stream.close = (): Promise<void> => {
+			stream.closed = true;
+			return new Promise(() => {});
+		};
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch
+			}),
+			{
+				async connect(): Promise<MailboxStream> {
+					return stream;
+				}
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		expect(await mailbox.receive(receiver, { timeoutMs: 25 })).to.deep.equal(
+			[]
+		);
+		expect(stream.closed).to.equal(true);
+	});
+	it('preserves authentication failures when cleanup also fails', async () => {
+		const stream = new FakeStream([{ messages: { messages: [] } }]);
+		stream.close = async (): Promise<void> => {
+			throw new Error('socket closed unexpectedly');
+		};
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch
+			}),
+			{
+				async connect(): Promise<MailboxStream> {
+					return stream;
+				}
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		await assertCode(
+			() => mailbox.receive(receiver),
+			CourierErrorCode.MailboxAuthentication
+		);
+	});
 	it('rejects messages before authentication and closes the stream', async () => {
 		const stream = new FakeStream([{ result: { messages: { messages: [] } } }]);
 		const mailbox = new AuthMailbox(
@@ -578,7 +683,16 @@ describe('V2 send fragment', () => {
 			f.outputs[0].amount
 		);
 	});
-	it('accepts opposite internal-key parity and rejects a different x coordinate', async () => {
+	const receiveFixture = async (
+		provider: EcdhProvider = ecdh,
+		retry: RetryOptions = { attempts: 1 }
+	): Promise<{
+		service: UniverseRpcCourier;
+		server: MockUniverse;
+		destination: TapAddress;
+		payload: Buffer;
+		file: File;
+	}> => {
 		const p = fileProofAt(decodeFile(loadFile()), 0);
 		const id = genesisId(p.asset.genesis);
 		const destination = newAddress({
@@ -628,7 +742,7 @@ describe('V2 send fragment', () => {
 		const service = new UniverseRpcCourier(destination.proofCourierAddr, {
 			fetch: server.fetch,
 			endpoint: 'http://localhost:8089',
-			retry: { attempts: 1 },
+			retry,
 			mailbox: {
 				transport: {
 					async connect(): Promise<MailboxStream> {
@@ -640,7 +754,7 @@ describe('V2 send fragment', () => {
 						return signature(h);
 					}
 				},
-				ecdh,
+				ecdh: provider,
 				aead
 			}
 		});
@@ -648,12 +762,149 @@ describe('V2 send fragment', () => {
 		service.mailbox!.receive = async (): Promise<MailboxMessage[]> => [
 			{ id: 1n, payload, arrivalTimestamp: 1n }
 		];
+		return { service, server, destination, payload, file };
+	};
+	it('accepts opposite internal-key parity and rejects a different x coordinate', async () => {
+		const { service, destination, file } = await receiveFixture();
 		const received = await service.receiveAddress(destination);
 		expect(received.file).to.deep.equal(encodeFile(file));
 		await assertCode(
 			() => service.receiveAddress({ ...destination, internalKey: pub }),
 			CourierErrorCode.InvalidFragment
 		);
+	});
+	it('skips malformed inbox payloads without deleting them or blocking a valid delivery', async () => {
+		const { service, destination, payload, file } = await receiveFixture();
+		const invalidKey = Buffer.from(payload);
+		invalidKey[2] = 0;
+		const invalidTag = Buffer.from(payload);
+		invalidTag[invalidTag.length - 1] ^= 1;
+		const invalidFragment = await sealFragment(
+			receiver,
+			Buffer.from([255]),
+			ecdh,
+			aead
+		);
+		const payloads = [
+			Buffer.alloc(0),
+			invalidKey,
+			invalidTag,
+			invalidFragment,
+			payload
+		];
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> =>
+			payloads.map((data, i) => ({
+				id: BigInt(i + 1),
+				payload: data,
+				arrivalTimestamp: 1n
+			}));
+		const removed: bigint[][] = [];
+		service.mailbox!.remove = async (_r, ids): Promise<bigint> => {
+			removed.push([...ids]);
+			return BigInt(ids.length);
+		};
+		const received = await service.receiveAddress(destination);
+		expect(received.file).to.deep.equal(encodeFile(file));
+		expect(received.mailboxMessageId).to.equal('5');
+		expect(removed).to.deep.equal([]);
+		await service.acknowledgeAddress(destination, [received]);
+		expect(removed).to.deep.equal([[5n]]);
+		payloads.pop();
+		await assertCode(
+			() => service.receiveAddress(destination),
+			CourierErrorCode.ProofNotFound
+		);
+	});
+	it('tries later mailbox fragments before retrying a missing proof', async () => {
+		const delays: number[] = [];
+		const { service, server, destination, payload, file } =
+			await receiveFixture(ecdh, {
+				attempts: 3,
+				sleep: async (ms): Promise<void> => {
+					delays.push(ms);
+				}
+			});
+		const missing = fragmentFromProof(fileLastProof(file), destination);
+		missing.outPoint.hash = Buffer.alloc(32, 0x88);
+		const invalidPayload = await sealFragment(
+			receiver,
+			encodeSendFragment(missing),
+			ecdh,
+			aead
+		);
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> => [
+			{ id: 1n, payload: invalidPayload, arrivalTimestamp: 1n },
+			{ id: 2n, payload, arrivalTimestamp: 1n }
+		];
+		const received = await service.receiveAddress(destination);
+		expect(received.mailboxMessageId).to.equal('2');
+		expect(received.file).to.deep.equal(encodeFile(file));
+		expect(delays).to.have.length(0);
+		const missingRequests = server.calls.filter((call) =>
+			call.url.includes('88'.repeat(32))
+		);
+		expect(missingRequests).to.have.length(1);
+		const loc = {
+			...proofLocator(fileLastProof(file)),
+			anchorOutPoint: formatOutPoint(missing.outPoint)
+		};
+		await assertCode(() => service.receiveProof(loc), CourierErrorCode.Http);
+		expect(delays).to.have.length(2);
+	});
+	it('tries later fragments after a mismatched proof and keeps transient service failures visible', async () => {
+		const { service, server, destination, payload, file } =
+			await receiveFixture(ecdh, {
+				attempts: 2,
+				sleep: async (): Promise<void> => {}
+			});
+		const mismatched = fragmentFromProof(fileLastProof(file), destination);
+		mismatched.outPoint.hash = Buffer.alloc(32, 0x88);
+		const correctPath = [...server.proofs.keys()][0];
+		const wrongPath = correctPath.replace(
+			proofLocator(fileLastProof(file)).anchorOutPoint.split(':')[0],
+			'88'.repeat(32)
+		);
+		server.proofs.set(wrongPath, server.proofs.get(correctPath)!);
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> => [
+			{
+				id: 1n,
+				payload: await sealFragment(
+					receiver,
+					encodeSendFragment(mismatched),
+					ecdh,
+					aead
+				),
+				arrivalTimestamp: 1n
+			},
+			{ id: 2n, payload, arrivalTimestamp: 1n }
+		];
+		expect(
+			(await service.receiveAddress(destination)).mailboxMessageId
+		).to.equal('2');
+		server.proofs.set(wrongPath, '00');
+		expect(
+			(await service.receiveAddress(destination)).mailboxMessageId
+		).to.equal('2');
+		server.failures.push(503, 503);
+		await assertCode(
+			() => service.receiveAddress(destination),
+			CourierErrorCode.Http
+		);
+	});
+	it('preserves host ECDH failures when receiving mailbox fragments', async () => {
+		const failure = new Error('wallet key unavailable');
+		const { service, destination } = await receiveFixture({
+			...ecdh,
+			async ecdh(): Promise<Buffer> {
+				throw failure;
+			}
+		});
+		try {
+			await service.receiveAddress(destination);
+			throw new Error('expected the provider failure');
+		} catch (error) {
+			expect(error).to.equal(failure);
+		}
 	});
 	it('rejects duplicate asset IDs and unsupported derivation methods', () => {
 		const f = make();

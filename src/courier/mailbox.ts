@@ -4,7 +4,11 @@ import { TapError } from '../errors';
 import { encodeBlockHeader, encodeTx, txid, type Proof } from '../proof';
 import { CourierErrorCode } from './errors';
 import { rpcBytes, type CourierHttp, jsonObject } from './http';
-import type { MailboxSigner, MailboxTransport } from './interface';
+import type {
+	MailboxSigner,
+	MailboxStream,
+	MailboxTransport
+} from './interface';
 import { proofCommitment } from './fragment';
 
 const hexBytes = (b: Buffer): string => b.toString('hex');
@@ -156,12 +160,26 @@ export class AuthMailbox {
 					}
 				);
 			});
-		const stream = await bounded(
-			this.transport.connect(url, this.http.headers)
-		);
+		const close = async (stream: MailboxStream): Promise<void> => {
+			try {
+				await bounded(Promise.resolve().then(() => stream.close()));
+			} catch {
+				// Cleanup must not mask the receive result or outlive its deadline.
+			}
+		};
+		let finished = false;
+		let connected: MailboxStream | undefined;
 		let authenticated = false;
 		let challenged = false;
 		try {
+			const stream = await bounded(
+				this.transport.connect(url, this.http.headers).then((value) => {
+					// The transport may finish connecting after our deadline.
+					if (finished) void close(value);
+					return value;
+				})
+			);
+			connected = stream;
 			await bounded(
 				stream.send({
 					init: {
@@ -250,7 +268,8 @@ export class AuthMailbox {
 					);
 			}
 		} finally {
-			await stream.close();
+			finished = true;
+			if (connected) await close(connected);
 		}
 	}
 }

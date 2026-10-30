@@ -9,6 +9,7 @@ import {
 	createMemoryStorage,
 	ok,
 	err,
+	IGetTransactions,
 	TTxDetails
 } from 'beignet';
 import {
@@ -17,6 +18,7 @@ import {
 	address,
 	networks,
 	payments,
+	script as bitcoinScript,
 	crypto as bitcoinCrypto
 } from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
@@ -49,13 +51,15 @@ describe('Beignet adapter with an actual Wallet', function () {
 	let keys: BeignetKeys;
 	let anchor: BeignetWallet;
 	let previous: Map<string, Transaction>;
-	beforeEach(async () => {
+	let storage: ReturnType<typeof createMemoryStorage>;
+	const setupWallet = async (addressType: EAddressType): Promise<void> => {
+		storage = createMemoryStorage();
 		wallet = unwrap(
 			await Wallet.create({
 				mnemonic,
 				network: Network.regtest,
-				addressType: EAddressType.p2wpkh,
-				storage: createMemoryStorage(),
+				addressType,
+				storage,
 				electrumOptions: { net, tls },
 				remainOffline: true
 			})
@@ -70,7 +74,20 @@ describe('Beignet adapter with an actual Wallet', function () {
 			previous.has(id)
 				? ok({ hex: previous.get(id)!.toHex() } as TTxDetails)
 				: err('unknown tx');
-		const src = wallet.data.addressIndex.p2wpkh;
+		wallet.electrum.getTransactions = async ({
+			txHashes
+		}): ReturnType<Wallet['electrum']['getTransactions']> =>
+			ok({
+				error: false,
+				id: 0,
+				method: 'getTransactions',
+				network: Network.regtest,
+				data: txHashes.map(({ tx_hash }) => ({
+					data: { tx_hash },
+					result: { hex: previous.get(tx_hash)!.toHex() }
+				}))
+			} as IGetTransactions);
+		const src = wallet.data.addressIndex[addressType];
 		const tx = new Transaction();
 		tx.addInput(Buffer.alloc(32, 8), 0);
 		tx.addOutput(address.toOutputScript(src.address, networks.regtest), 100000);
@@ -83,7 +100,8 @@ describe('Beignet adapter with an actual Wallet', function () {
 				balance: 100000
 			})
 		);
-	});
+	};
+	beforeEach(() => setupWallet(EAddressType.p2wpkh));
 	afterEach(async () => {
 		await wallet.stop();
 	});
@@ -136,7 +154,11 @@ describe('Beignet adapter with an actual Wallet', function () {
 		expect(ecc.verifySchnorr(hash, key.pubKey.subarray(1), sig)).to.equal(true);
 	});
 	it('funds and signs a mint with wallet inputs', async () => {
-		const funded = await anchor.fundGenesis({ anchorValue: 330n, feeRate: 1 });
+		const funded = await anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: 'test-mint'
+		});
 		const key = await keys.deriveNextKey(212);
 		const script = payments.p2tr({
 			internalPubkey: key.pubKey.subarray(1),
@@ -150,6 +172,28 @@ describe('Beignet adapter with an actual Wallet', function () {
 		const tx = await anchor.signGenesis(psbt);
 		expect(tx.txOut[0].pkScript.equals(script)).to.equal(true);
 		expect(tx.txIn.every((i) => i.witness.length > 0)).to.equal(true);
+	});
+	it('funds a mint when the wallet selects no change and no padding is needed', async () => {
+		const coin = [...previous.values()][0];
+		coin.outs[0].value = 2300;
+		previous.clear();
+		previous.set(coin.getId(), coin);
+		unwrap(
+			await wallet.updateData({
+				utxos: [
+					{ ...wallet.data.utxos[0], tx_hash: coin.getId(), value: 2300 }
+				],
+				balance: 2300
+			})
+		);
+		const funded = await anchor.fundGenesis({
+			anchorValue: 2000n,
+			feeRate: 1,
+			reservationId: 'test-mint'
+		});
+		const signed = await anchor.signGenesis(funded.psbt);
+		expect(signed.txOut).to.have.length(1);
+		expect(signed.txOut[0].value).to.equal(2000n);
 	});
 	it('funds a mint from a P2TR wallet and preserves the change internal key', async () => {
 		await wallet.stop();
@@ -190,7 +234,11 @@ describe('Beignet adapter with an actual Wallet', function () {
 				balance: 100000
 			})
 		);
-		const funded = await anchor.fundGenesis({ anchorValue: 330n, feeRate: 1 });
+		const funded = await anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: 'test-mint'
+		});
 		const decoded = Psbt.fromBase64(funded.psbt, { network: networks.regtest });
 		expect(decoded.data.inputs[0].tapInternalKey).to.have.length(32);
 		expect(funded.p2trOutputs).to.have.length(1);
@@ -231,119 +279,189 @@ describe('Beignet adapter with an actual Wallet', function () {
 			)
 		).to.equal(true);
 	});
-	it('funds a foreign anchor, signs its committed merkle root, and protects it from ordinary sends', async () => {
-		const key = await keys.deriveNextKey(212);
-		const root = Buffer.alloc(32, 22);
-		const outputKey = ecc.xOnlyPointAddTweak(
-			key.pubKey.subarray(1),
-			bitcoinCrypto.taggedHash(
-				'TapTweak',
-				Buffer.concat([key.pubKey.subarray(1), root])
-			)
-		)!;
-		const script = payments.p2tr({
-			pubkey: Buffer.from(outputKey.xOnlyPubkey),
-			network: networks.regtest
-		}).output!;
-		const tx = new Transaction();
-		tx.addInput(Buffer.alloc(32, 9), 0);
-		tx.addOutput(script, 330);
-		previous.set(tx.getId(), tx);
-		const [d, tr] = tappsbt.bip32DerivationFromKeyDesc(
-			{ pubKey: key.pubKey, ...key.locator },
-			1
-		);
-		const tpl: tapsend.AnchorTemplate = {
-			tx: {
-				version: 2,
-				lockTime: 0,
-				txIn: [
+	for (const addressType of [
+		EAddressType.p2wpkh,
+		EAddressType.p2pkh,
+		EAddressType.p2sh,
+		EAddressType.p2tr
+	]) {
+		it(`funds a foreign anchor with ${addressType} fee inputs, signs its root, and protects it from ordinary sends`, async () => {
+			if (addressType !== EAddressType.p2wpkh) {
+				await wallet.stop();
+				await setupWallet(addressType);
+			}
+			const key = await keys.deriveNextKey(212);
+			const root = Buffer.alloc(32, 22);
+			const outputKey = ecc.xOnlyPointAddTweak(
+				key.pubKey.subarray(1),
+				bitcoinCrypto.taggedHash(
+					'TapTweak',
+					Buffer.concat([key.pubKey.subarray(1), root])
+				)
+			)!;
+			const script = payments.p2tr({
+				pubkey: Buffer.from(outputKey.xOnlyPubkey),
+				network: networks.regtest
+			}).output!;
+			const tx = new Transaction();
+			tx.addInput(Buffer.alloc(32, 9), 0);
+			tx.addOutput(script, 330);
+			previous.set(tx.getId(), tx);
+			const [d, tr] = tappsbt.bip32DerivationFromKeyDesc(
+				{ pubKey: key.pubKey, ...key.locator },
+				1
+			);
+			const tpl: tapsend.AnchorTemplate = {
+				tx: {
+					version: 2,
+					lockTime: 0,
+					txIn: [
+						{
+							prevOut: { hash: tx.getHash(), index: 0 },
+							sequence: 0xfffffffd,
+							signatureScript: Buffer.alloc(0),
+							witness: []
+						}
+					],
+					txOut: [{ value: 330n, pkScript: script }]
+				},
+				inputs: [
 					{
 						prevOut: { hash: tx.getHash(), index: 0 },
-						sequence: 0xfffffffd,
-						signatureScript: Buffer.alloc(0),
-						witness: []
+						anchor: {
+							value: 330n,
+							pkScript: script,
+							sigHashType: 0,
+							internalKey: key.pubKey,
+							merkleRoot: root,
+							tapscriptSibling: Buffer.alloc(0),
+							bip32Derivation: [d],
+							trBip32Derivation: [tr]
+						}
 					}
 				],
-				txOut: [{ value: 330n, pkScript: script }]
-			},
-			inputs: [
-				{
-					prevOut: { hash: tx.getHash(), index: 0 },
-					anchor: {
-						value: 330n,
-						pkScript: script,
-						sigHashType: 0,
+				outputs: [
+					{
 						internalKey: key.pubKey,
-						merkleRoot: root,
-						tapscriptSibling: Buffer.alloc(0),
 						bip32Derivation: [d],
 						trBip32Derivation: [tr]
 					}
-				}
-			],
-			outputs: [
-				{
-					internalKey: key.pubKey,
-					bip32Derivation: [d],
-					trBip32Derivation: [tr]
-				}
-			]
-		};
-		const point = `${tx.getId()}:0`;
-		const src = wallet.data.addressIndex.p2wpkh;
-		unwrap(
-			await wallet.updateData({
-				utxos: [
-					...wallet.data.utxos,
-					{
-						...src,
-						address: address.fromOutputScript(script, networks.regtest),
-						tx_hash: tx.getId(),
-						tx_pos: 0,
-						value: 330,
-						height: 1
-					}
-				],
-				balance: wallet.data.balance + 330
-			})
-		);
-		await anchor.protectAnchor(point);
-		expect(wallet.isUtxoFrozen({ txid: tx.getId(), vout: 0 })).to.equal(true);
-		const funded = await anchor.fundTransfer(tpl, 1);
-		const signed = await anchor.signTransfer(funded.psbt);
-		const bitcoinTx = Transaction.fromBuffer(proof.encodeTx(signed));
-		const psbt = Psbt.fromBase64(funded.psbt);
-		const hash = bitcoinTx.hashForWitnessV1(
-			0,
-			psbt.data.inputs.map((i) => i.witnessUtxo!.script),
-			psbt.data.inputs.map((i) => i.witnessUtxo!.value),
-			Transaction.SIGHASH_DEFAULT
-		);
-		expect(
-			ecc.verifySchnorr(
-				hash,
-				outputKey.xOnlyPubkey,
-				bitcoinTx.ins[0].witness[0]
-			)
-		).to.equal(true);
-		expect(signed.txOut[0].pkScript.equals(script)).to.equal(true);
-		expect(signed.txIn[0].prevOut.hash.equals(tx.getHash())).to.equal(true);
-		const ordinary = unwrap(
-			await wallet.buildPsbt({
-				address: await wallet.getAddress(),
-				amount: 1000,
-				satsPerByte: 1
-			})
-		);
-		expect(ordinary.inputs.some((i) => i.tx_hash === tx.getId())).to.equal(
-			false
-		);
-		await anchor.releaseAnchor(point);
-		expect(wallet.isUtxoFrozen({ txid: tx.getId(), vout: 0 })).to.equal(false);
-	});
+				]
+			};
+			const point = `${tx.getId()}:0`;
+			const src = wallet.data.addressIndex[addressType];
+			unwrap(
+				await wallet.updateData({
+					utxos: [
+						...wallet.data.utxos,
+						{
+							...src,
+							address: address.fromOutputScript(script, networks.regtest),
+							tx_hash: tx.getId(),
+							tx_pos: 0,
+							value: 330,
+							height: 1
+						}
+					],
+					balance: wallet.data.balance + 330
+				})
+			);
+			await anchor.protectAnchor(point);
+			expect(wallet.isUtxoFrozen({ txid: tx.getId(), vout: 0 })).to.equal(true);
+			const funded = await anchor.fundTransfer(tpl, 1, 'test-transfer');
+			const signed = await anchor.signTransfer(funded.psbt);
+			const bitcoinTx = Transaction.fromBuffer(proof.encodeTx(signed));
+			const psbt = Psbt.fromBase64(funded.psbt);
+			const prevOutputs = psbt.data.inputs.map(
+				(input, i) =>
+					input.witnessUtxo ??
+					Transaction.fromBuffer(input.nonWitnessUtxo!).outs[
+						psbt.txInputs[i].index
+					]
+			);
+			const hash = bitcoinTx.hashForWitnessV1(
+				0,
+				prevOutputs.map((o) => o.script),
+				prevOutputs.map((o) => o.value),
+				Transaction.SIGHASH_DEFAULT
+			);
+			expect(
+				ecc.verifySchnorr(
+					hash,
+					outputKey.xOnlyPubkey,
+					bitcoinTx.ins[0].witness[0]
+				)
+			).to.equal(true);
+			const feeInput = bitcoinTx.ins[1];
+			if (addressType === EAddressType.p2tr) {
+				const feeHash = bitcoinTx.hashForWitnessV1(
+					1,
+					prevOutputs.map((o) => o.script),
+					prevOutputs.map((o) => o.value),
+					Transaction.SIGHASH_DEFAULT
+				);
+				expect(
+					ecc.verifySchnorr(
+						feeHash,
+						prevOutputs[1].script.subarray(2),
+						feeInput.witness[0]
+					)
+				).to.equal(true);
+			} else {
+				const legacy = addressType === EAddressType.p2pkh;
+				const payment = legacy
+					? payments.p2pkh({ input: feeInput.script })
+					: undefined;
+				const publicKey = payment?.pubkey ?? feeInput.witness[1];
+				const signature = bitcoinScript.signature.decode(
+					payment?.signature ?? feeInput.witness[0]
+				);
+				const feeHash = legacy
+					? bitcoinTx.hashForSignature(
+							1,
+							prevOutputs[1].script,
+							signature.hashType
+					  )
+					: bitcoinTx.hashForWitnessV0(
+							1,
+							payments.p2pkh({ pubkey: publicKey }).output!,
+							prevOutputs[1].value,
+							signature.hashType
+					  );
+				expect(ecc.verify(feeHash, publicKey, signature.signature)).to.equal(
+					true
+				);
+			}
+			expect(
+				proof.txid(signed).equals(proof.txid(funded.template.tx))
+			).to.equal(
+				addressType === EAddressType.p2wpkh || addressType === EAddressType.p2tr
+			);
+			expect(signed.txOut[0].pkScript.equals(script)).to.equal(true);
+			expect(signed.txIn[0].prevOut.hash.equals(tx.getHash())).to.equal(true);
+			await anchor.releaseFunding('test-transfer');
+			const ordinary = unwrap(
+				await wallet.buildPsbt({
+					address: await wallet.getAddress(),
+					amount: 1000,
+					satsPerByte: 1
+				})
+			);
+			expect(ordinary.inputs.some((i) => i.tx_hash === tx.getId())).to.equal(
+				false
+			);
+			await anchor.releaseAnchor(point);
+			expect(wallet.isUtxoFrozen({ txid: tx.getId(), vout: 0 })).to.equal(
+				false
+			);
+		});
+	}
 	it('refuses a signing request with a forged previous output amount', async () => {
-		const funded = await anchor.fundGenesis({ anchorValue: 330n, feeRate: 1 });
+		const funded = await anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: 'test-mint'
+		});
 		const psbt = Psbt.fromBase64(funded.psbt);
 		psbt.data.inputs[0].witnessUtxo!.value++;
 		try {
@@ -352,6 +470,197 @@ describe('Beignet adapter with an actual Wallet', function () {
 		} catch (error) {
 			expect((error as Error).message).to.contain('previous output');
 		}
+	});
+	it('reserves fee inputs before another flow or ordinary wallet send can select them', async () => {
+		const results = await Promise.allSettled(
+			['mint:first', 'send:second'].map((reservationId) =>
+				anchor.fundGenesis({ anchorValue: 330n, feeRate: 1, reservationId })
+			)
+		);
+		expect(results.filter((r) => r.status === 'fulfilled')).to.have.length(1);
+		expect(results.filter((r) => r.status === 'rejected')).to.have.length(1);
+		const held = wallet.listFrozenUtxos();
+		expect(held).to.have.length(1);
+		const ordinary = await wallet.buildPsbt({
+			address: await wallet.getAddress(),
+			amount: 1000,
+			satsPerByte: 1
+		});
+		expect(ordinary.isErr()).to.equal(true);
+		const owner = held[0].freezeTag!.slice('ts-tap-fee:'.length);
+		const replay = await anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: owner
+		});
+		const input = Psbt.fromBase64(replay.psbt).txInputs[0];
+		expect(Buffer.from(input.hash).reverse().toString('hex')).to.equal(
+			held[0].tx_hash
+		);
+		await anchor.signGenesis(replay.psbt);
+		await anchor.releaseFunding('unrelated');
+		expect(wallet.listFrozenUtxos()).to.have.length(1);
+		await anchor.releaseFunding(owner);
+		expect(wallet.listFrozenUtxos()).to.have.length(0);
+	});
+	it('keeps a fee reservation and its PSBT usable across a full wallet restart', async () => {
+		const funded = await anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: 'mint:restart'
+		});
+		const savedStorage = storage;
+		await wallet.stop();
+		wallet = unwrap(
+			await Wallet.create({
+				mnemonic,
+				network: Network.regtest,
+				addressType: EAddressType.p2wpkh,
+				storage: savedStorage,
+				electrumOptions: { net, tls },
+				remainOffline: true
+			})
+		);
+		wallet.fetchTransactionDetails = async (
+			id
+		): ReturnType<Wallet['fetchTransactionDetails']> =>
+			previous.has(id)
+				? ok({ hex: previous.get(id)!.toHex() } as TTxDetails)
+				: err('unknown tx');
+		anchor = new BeignetWallet(
+			wallet,
+			new BeignetKeys(wallet, new MemoryKeyIndexStore())
+		);
+		expect(wallet.listFrozenUtxos()[0].freezeTag).to.equal(
+			'ts-tap-fee:mint:restart'
+		);
+		await anchor.signGenesis(funded.psbt);
+		await anchor.releaseFunding('mint:restart');
+		expect(wallet.listFrozenUtxos()).to.have.length(0);
+	});
+	it('holds the public send lock until fee freezes settle before a queued ordinary send', async () => {
+		let entered!: () => void;
+		let release!: () => void;
+		const started = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		const barrier = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const freeze = wallet.freezeUtxoIfUnfrozen.bind(wallet);
+		wallet.freezeUtxoIfUnfrozen = async (
+			args
+		): ReturnType<Wallet['freezeUtxoIfUnfrozen']> => {
+			const result = await freeze(args);
+			entered();
+			await barrier;
+			return result;
+		};
+		const funding = anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: 'mint:queued'
+		});
+		await started;
+		let broadcasts = 0;
+		wallet.broadcastTransaction = async (): ReturnType<
+			Wallet['broadcastTransaction']
+		> => {
+			broadcasts++;
+			return err('unexpected broadcast');
+		};
+		const ordinary = wallet.send({
+			address: await wallet.getAddress(),
+			amount: 1000,
+			satsPerByte: 1
+		});
+		release();
+		await funding;
+		expect((await ordinary).isErr()).to.equal(true);
+		expect(broadcasts).to.equal(0);
+	});
+	it('cleans up partial fee claims when a freeze write fails', async () => {
+		const first = [...previous.values()][0];
+		first.outs[0].value = 1500;
+		const second = Transaction.fromBuffer(first.toBuffer());
+		second.ins[0].index = 1;
+		previous.clear();
+		previous.set(first.getId(), first);
+		previous.set(second.getId(), second);
+		const src = wallet.data.utxos[0];
+		unwrap(
+			await wallet.updateData({
+				utxos: [first, second].map((tx) => ({
+					...src,
+					tx_hash: tx.getId(),
+					value: 1500
+				})),
+				balance: 3000
+			})
+		);
+		const freeze = wallet.freezeUtxoIfUnfrozen.bind(wallet);
+		let calls = 0;
+		wallet.freezeUtxoIfUnfrozen = async (
+			args
+		): ReturnType<Wallet['freezeUtxoIfUnfrozen']> =>
+			++calls === 2 ? err('freeze write refused') : freeze(args);
+		try {
+			await anchor.fundGenesis({
+				anchorValue: 330n,
+				feeRate: 1,
+				reservationId: 'mint:partial'
+			});
+			throw new Error('accepted');
+		} catch (error) {
+			expect((error as Error).message).to.contain('freeze write refused');
+		}
+		expect(calls).to.equal(2);
+		expect(wallet.listFrozenUtxos()).to.have.length(0);
+	});
+	it('retains uncertain broadcast reservations and removes spent coins before releasing a known broadcast', async () => {
+		const funded = await anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: 'mint:broadcast'
+		});
+		const tx = await anchor.signGenesis(funded.psbt);
+		wallet.broadcastTransaction = async (): ReturnType<
+			Wallet['broadcastTransaction']
+		> => err('broadcast timeout');
+		try {
+			await anchor.broadcast(tx);
+			throw new Error('accepted');
+		} catch (error) {
+			expect((error as Error).message).to.contain('broadcast timeout');
+		}
+		expect(wallet.listFrozenUtxos()).to.have.length(1);
+		expect(wallet.listUtxos()).to.have.length(1);
+		wallet.fetchTransactionDetails = async (): ReturnType<
+			Wallet['fetchTransactionDetails']
+		> => ok({ hex: proof.encodeTx(tx).toString('hex') } as TTxDetails);
+		await anchor.broadcast(tx);
+		expect(wallet.listUtxos()).to.have.length(0);
+		expect(wallet.listFrozenUtxos()).to.have.length(1);
+		await anchor.releaseFunding('mint:broadcast');
+		expect(wallet.listFrozenUtxos()).to.have.length(0);
+	});
+	it('refuses to sign after a user takes over a fee freeze and never releases that user freeze', async () => {
+		const funded = await anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: 'mint:takeover'
+		});
+		const coin = wallet.listUtxos()[0];
+		unwrap(await wallet.freezeUtxo({ txid: coin.tx_hash, vout: coin.tx_pos }));
+		try {
+			await anchor.signGenesis(funded.psbt);
+			throw new Error('accepted');
+		} catch (error) {
+			expect((error as Error).message).to.contain('no longer owned');
+		}
+		await anchor.releaseFunding('mint:takeover');
+		expect(wallet.listFrozenUtxos()).to.have.length(1);
+		expect(wallet.listFrozenUtxos()[0].freezeTag).to.equal(undefined);
 	});
 	it('seals and opens V2 fragments with Beignet ECDH and AEAD, and authenticates its mailbox key', async () => {
 		const key = await keys.deriveNextKey(212);

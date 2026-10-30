@@ -40,6 +40,8 @@ export type {
 } from '../keychain';
 
 export interface FundGenesisRequest {
+	/** Stable batch ID for reserving the wallet fee inputs until broadcast. */
+	reservationId?: string;
 	/** Value of the P2TR output that will anchor the assets. */
 	anchorValue: bigint;
 	/** sat/vB. */
@@ -80,6 +82,8 @@ export interface WalletAnchor {
 	signGenesis(psbt: string): Promise<MsgTx>;
 	/** Broadcasts. Broadcasting the same transaction again must succeed. */
 	broadcast(tx: MsgTx): Promise<void>;
+	/** Idempotently release fee inputs owned by this flow, without releasing asset anchors. */
+	releaseFunding?(reservationId: string): Promise<void>;
 	/** Exclude a confirmed asset anchor from ordinary wallet coin selection. */
 	protectAnchor?(anchorOutPoint: string): Promise<void>;
 }
@@ -195,12 +199,15 @@ export interface MintBatchStore {
 export interface AssetStore {
 	putGroup(g: AssetGroupRecord): Promise<void>;
 	getGroup(groupKey: string): Promise<AssetGroupRecord | undefined>;
-	/** Upsert by full outpoint identity; spent=true must never be cleared by a replay. */
+	/**
+	 * Upsert by full outpoint identity. A replay must never clear spent=true,
+	 * or clear an existing reservedBy while the record remains unspent.
+	 */
 	putAsset(a: OwnedAssetRecord): Promise<void>;
 	listAssets(): Promise<OwnedAssetRecord[]>;
 	/**
 	 * Atomically reserves every expected record for one parcel. Return false
-	 * without writes if any asset changed, was spent, or has another owner.
+	 * without writes if any asset changed, was spent, is watch-only, or has another owner.
 	 * Required by Freighter; mint-only stores may omit it.
 	 */
 	reserveAssets?(

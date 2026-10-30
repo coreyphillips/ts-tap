@@ -124,7 +124,7 @@ const locatorOf = (p: Proof): ProofLocator => ({
 	...(p.asset.groupKey ? { groupKey: hex(p.asset.groupKey.groupPubKey) } : {})
 });
 
-const storeLocks = new WeakMap<object, Promise<unknown>>();
+const storeLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
 
 /**
  * Resumable on-chain sends and receives. Run one active Freighter per set of
@@ -132,14 +132,18 @@ const storeLocks = new WeakMap<object, Promise<unknown>>();
  */
 export class Freighter {
 	constructor(private readonly cfg: FreighterConfig) {}
-	private locked<T>(fn: () => Promise<T>): Promise<T> {
-		const run = (
-			storeLocks.get(this.cfg.stores.parcels) ?? Promise.resolve()
-		).then(fn);
-		storeLocks.set(
-			this.cfg.stores.parcels,
-			run.catch(() => undefined)
-		);
+	private locked<T>(fn: () => Promise<T>, scope = 'wallet'): Promise<T> {
+		let locks = storeLocks.get(this.cfg.stores.parcels);
+		if (!locks) {
+			locks = new Map();
+			storeLocks.set(this.cfg.stores.parcels, locks);
+		}
+		const run = (locks.get(scope) ?? Promise.resolve()).then(fn);
+		const tail = run.catch(() => undefined);
+		locks.set(scope, tail);
+		void tail.then(() => {
+			if (locks!.get(scope) === tail) locks!.delete(scope);
+		});
 		return run;
 	}
 	private get stores(): FreighterConfig['stores'] {
@@ -152,7 +156,7 @@ export class Freighter {
 		return this.stores.parcels.putParcel(p);
 	}
 	private courier(uri: string): FlowCourier {
-		if (uri.startsWith('hashmail:'))
+		if (uri.toLowerCase().startsWith('hashmail:'))
 			return fail(E.UnsupportedCourier, 'hashmail delivery is not supported');
 		return this.cfg.courier?.(uri) ?? fail(E.CourierRequired, uri);
 	}
@@ -352,7 +356,7 @@ export class Freighter {
 						await this.save(p);
 						break;
 					case SendState.VirtualCommitmentSelect:
-						await this.select(p);
+						await this.locked(() => this.select(p));
 						break;
 					case SendState.VirtualSign:
 						await this.signVirtual(p);
@@ -378,6 +382,7 @@ export class Freighter {
 						await this.cfg.wallet.broadcast(
 							decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)))
 						);
+						await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
 						p.state = SendState.WaitTxConf;
 						await this.save(p);
 						break;
@@ -385,7 +390,7 @@ export class Freighter {
 						await this.confirm(p);
 						break;
 					case SendState.StorePostAnchorTxConf:
-						await this.storeProofs(p);
+						await this.locked(() => this.storeProofs(p));
 						break;
 					case SendState.TransferProofs:
 						await this.deliver(p);
@@ -395,7 +400,7 @@ export class Freighter {
 				}
 			}
 			return p;
-		});
+		}, `send:${id}`);
 	}
 	private async proofFile(a: OwnedAssetRecord): Promise<File> {
 		const bytes = await this.stores.proofs.getProofFile(
@@ -592,13 +597,21 @@ export class Freighter {
 				E.InvalidState,
 				'transfer asset store must implement atomic reserveAssets'
 			);
-		if (!(await store.reserveAssets!(p.id, p.inputs ?? [])))
+		if (
+			!(await store.reserveAssets!(
+				p.id,
+				(p.inputs ?? []).filter((a) => !isPrunable(decodeAsset(unhex(a.asset))))
+			))
+		)
 			fail(
 				E.InsufficientBalance,
 				'selected assets changed or were reserved by another send'
 			);
 	}
 	private async signVirtual(p: SendParcel): Promise<void> {
+		// This persisted stage has no authoritative funded PSBT. Reclaim any
+		// fee reservation left by a failed attempt before funding again.
+		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
 		await this.reserve(p);
 		const packets = this.packets(p);
 		for (const pkt of packets)
@@ -621,10 +634,21 @@ export class Freighter {
 			)
 		);
 		validateAnchorOutputs(template, packets);
-		const funded = await this.cfg.wallet.fundTransfer(template, p.feeRate);
+		// Keep an independent snapshot: a wallet may update its template in place.
+		const fixedTx = decodeTx(encodeTx(template.tx));
+		const funded = await this.cfg.wallet.fundTransfer(
+			template,
+			p.feeRate,
+			`send:${p.id}`
+		);
+		if (
+			fixedTx.version !== funded.template.tx.version ||
+			fixedTx.lockTime !== funded.template.tx.lockTime
+		)
+			fail(E.InvalidAnchor, 'funding changed transaction version or lock time');
 		// A funding wallet cannot silently move the asset outputs or inputs.
-		for (let i = 0; i < template.tx.txOut.length; i++) {
-			const before = template.tx.txOut[i],
+		for (let i = 0; i < fixedTx.txOut.length; i++) {
+			const before = fixedTx.txOut[i],
 				after = funded.template.tx.txOut[i];
 			if (
 				!after ||
@@ -633,10 +657,11 @@ export class Freighter {
 			)
 				fail(E.InvalidAnchor, 'funding changed an asset output');
 		}
-		for (let i = 0; i < template.tx.txIn.length; i++)
+		for (let i = 0; i < fixedTx.txIn.length; i++)
 			if (
 				!funded.template.tx.txIn[i] ||
-				formatOutPoint(template.tx.txIn[i].prevOut) !==
+				fixedTx.txIn[i].sequence !== funded.template.tx.txIn[i].sequence ||
+				formatOutPoint(fixedTx.txIn[i].prevOut) !==
 					formatOutPoint(funded.template.tx.txIn[i].prevOut)
 			)
 				fail(E.InvalidAnchor, 'funding changed an asset input');
@@ -661,9 +686,45 @@ export class Freighter {
 			p.template ?? fail(E.InvalidState)
 		);
 		const final = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
-		if (!txid(final).equals(txid(template.tx)))
+		const before = template.tx;
+		const packets = this.packets(p);
+		const anchors = new Set(
+			packets.flatMap((packet) =>
+				packet.inputs.map((input) => formatOutPoint(input.prevId.outPoint))
+			)
+		);
+		if (
+			final.version !== before.version ||
+			final.lockTime !== before.lockTime ||
+			final.txIn.length !== before.txIn.length ||
+			final.txOut.length !== before.txOut.length
+		)
 			fail(E.InvalidAnchor, 'signed transaction changed funded transaction');
-		validateAnchorOutputs({ ...template, tx: final }, this.packets(p));
+		for (let i = 0; i < before.txIn.length; i++) {
+			const original = before.txIn[i],
+				signed = final.txIn[i];
+			const key = formatOutPoint(original.prevOut);
+			if (
+				key !== formatOutPoint(signed.prevOut) ||
+				original.sequence !== signed.sequence ||
+				(original.signatureScript.length > 0 &&
+					!signed.signatureScript.equals(original.signatureScript)) ||
+				(anchors.has(key) && signed.signatureScript.length > 0)
+			)
+				fail(E.InvalidAnchor, 'signed transaction changed funded input');
+		}
+		for (let i = 0; i < before.txOut.length; i++) {
+			const original = before.txOut[i],
+				signed = final.txOut[i];
+			if (
+				original.value !== signed.value ||
+				!original.pkScript.equals(signed.pkScript)
+			)
+				fail(E.InvalidAnchor, 'signed transaction changed funded output');
+		}
+		// Fee inputs can gain a scriptSig during P2PKH or nested-SegWit
+		// finalization. The proof uses the resulting final transaction ID.
+		validateAnchorOutputs({ ...template, tx: final }, packets);
 	}
 	private async confirm(p: SendParcel): Promise<void> {
 		const block = await this.cfg.chain.waitForConfirmation(
@@ -959,7 +1020,7 @@ export class Freighter {
 			r.proofs = undefined;
 			r.state = ReceiveState.Registered;
 			await this.stores.receives.putReceive(r);
-		});
+		}, `receive:${id}`);
 		return this.receive(address);
 	}
 	/** Advances one registered address through chain detection, verification and import. */
@@ -967,8 +1028,8 @@ export class Freighter {
 		address: TapAddress,
 		target: ReceiveState = ReceiveState.Complete
 	): Promise<ReceiveRecord> {
+		const id = encodeAddress(address);
 		return this.locked(async () => {
-			const id = encodeAddress(address);
 			const r =
 				(await this.stores.receives.getReceive(id)) ?? fail(E.AddressNotFound);
 			const courier = this.courier(address.proofCourierAddr);
@@ -1017,8 +1078,12 @@ export class Freighter {
 						courier.receiveGroupProof?.bind(courier)
 					);
 					r.groupProofs = groups.map((f) => hex(encodeFile(f)));
+					const seen = new Set((r.previousLocators ?? []).map(recordKey));
 					let amount = 0n;
 					for (const f of files) {
+						const key = recordKey(f.locator);
+						if (seen.has(key)) fail(E.InvalidProof, 'duplicate receive proof');
+						seen.add(key);
 						const file = decodeFile(unhex(f.file));
 						const proof = fileLastProof(file);
 						const script =
@@ -1050,20 +1115,22 @@ export class Freighter {
 					await this.stores.receives.putReceive(r);
 				} else if (r.state === ReceiveState.Verified) {
 					for (const f of r.proofs!)
-						await this.importChecked(
-							unhex(f.file),
-							{
-								scriptKey: keyFromRecord(r.scriptKey),
-								anchorKey: keyFromRecord(r.anchorKey),
-								...(address.version === AddressVersion.V2
-									? {
-											scriptKeyTweak: uniqueScriptKeyTweak(
-												unhex(f.locator.assetId)
-											)
-									  }
-									: {})
-							},
-							(r.groupProofs ?? []).map(unhex)
+						await this.locked(() =>
+							this.importChecked(
+								unhex(f.file),
+								{
+									scriptKey: keyFromRecord(r.scriptKey),
+									anchorKey: keyFromRecord(r.anchorKey),
+									...(address.version === AddressVersion.V2
+										? {
+												scriptKeyTweak: uniqueScriptKeyTweak(
+													unhex(f.locator.assetId)
+												)
+										  }
+										: {})
+								},
+								(r.groupProofs ?? []).map(unhex)
+							)
 						);
 					if (address.version === AddressVersion.V2) {
 						await courier.acknowledgeAddress?.(
@@ -1077,7 +1144,7 @@ export class Freighter {
 				}
 			}
 			return r;
-		});
+		}, `receive:${id}`);
 	}
 	async listAssets(): Promise<OwnedAssetRecord[]> {
 		return this.stores.assets.listAssets();

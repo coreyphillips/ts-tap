@@ -49,6 +49,10 @@ The examples in [`run.ts`](../examples/run.ts) assert:
 [`interop.cjs`](../examples/interop.cjs) checks interoperability with the
 stack's tapd. All examples import the public packages and are independent
 of the unit-test fixtures. A failed assertion produces a nonzero exit code.
+The seven scenarios use a P2PKH wallet and a wrapped SegWit wallet, so signed
+fee inputs also exercise changes to the transaction ID. The interoperability
+wallet uses native SegWit. Adapter tests additionally cover P2TR fee inputs
+and change.
 
 `npm run regtest:stop` stops only this Compose project and preserves its
 volumes. A later run reuses the chain. Use fresh temporary seeds for examples;
@@ -151,9 +155,11 @@ Records contain JSON-safe strings and numbers, with byte fields encoded as
 hex and asset amounts as decimal strings. Proof files are binary. Store each
 record atomically. Asset and proof identities include the anchor outpoint,
 so multiple receipts at one reusable script key cannot overwrite each other.
+Asset upserts must preserve existing spent state and retain an existing
+reservation while the asset remains unspent, even when a receipt is replayed.
 Implement the asset store's `reserveAssets` as one atomic compare-and-set over
-all expected records. Reject spent assets and reservations owned by another
-parcel. A per-record loop is not an atomic reservation.
+all expected records. Reject spent or watch-only assets and reservations
+owned by another parcel. A per-record loop is not an atomic reservation.
 
 Use one active writer for each wallet's flow stores. A signed anchor is
 stored before broadcast. Retrying after a network failure rebroadcasts the
@@ -161,6 +167,22 @@ same transaction rather than funding another one. Keep failed or timed-out
 parcels and call `resume` after restoring their dependencies. Proof delivery
 occurs after confirmation and can be retried independently of the Bitcoin
 transaction.
+
+The Beignet adapter reserves Bitcoin fee inputs with tagged freezes under
+the wallet's public send lock. Mint and send flows supply a stable operation
+ID, retain reservations across restart and uncertain broadcasts, and release
+their own tags after a successful or already-known broadcast. A retry that
+has not persisted a funded transaction can reclaim its previous reservation.
+Persist Beignet's coin-control state together with the flow stores; an
+in-memory Beignet wallet cannot preserve these reservations across process
+exit. Applications calling `fundGenesis` or `fundTransfer` directly must
+supply a stable `reservationId` and manage `releaseFunding` at the same safe
+boundaries. Ordinary Beignet sends skip reserved fee coins as well as protected
+asset anchors.
+
+Waiting receives and confirmed sends use separate operation locks, so a
+background receive can run while another transfer is funded. Coin selection
+and reservations remain coordinated across operations sharing the stores.
 
 Proof imports are verified before mutation. Importing a valid proof without
 ownership information is watch-only; it must not inflate spendable balances.

@@ -574,3 +574,77 @@ describe('tapgarden mint flow', () => {
 		await verifyAll(env, TransitionVersion.V1);
 	});
 });
+
+describe('tapgarden funding reservations', () => {
+	for (const stop of ['funding', 'saved', 'broadcast', 'release']) {
+		it(`retains or reclaims fee reservations after ${stop} failure`, async () => {
+			const e = newEnv();
+			const held = new Set<string>();
+			let stopped = false;
+			const fund = e.wallet.fundGenesis.bind(e.wallet);
+			e.config.wallet.fundGenesis = async (req): ReturnType<typeof fund> => {
+				expect(req.reservationId).match(/^mint:/);
+				expect(held.has(req.reservationId!)).equal(false);
+				held.add(req.reservationId!);
+				const result = await fund(req);
+				if (stop === 'funding' && !stopped) {
+					stopped = true;
+					throw new Error('funding interrupted');
+				}
+				return result;
+			};
+			e.config.wallet.releaseFunding = async (id): Promise<void> => {
+				if (stop === 'release' && held.has(id) && !stopped) {
+					stopped = true;
+					throw new Error('release interrupted');
+				}
+				held.delete(id);
+			};
+			const sign = e.wallet.signGenesis.bind(e.wallet);
+			e.config.wallet.signGenesis = async (psbt): ReturnType<typeof sign> => {
+				expect(held.size).equal(1);
+				return sign(psbt);
+			};
+			const broadcast = e.wallet.broadcast.bind(e.wallet);
+			e.config.wallet.broadcast = async (tx): Promise<void> => {
+				expect(held.size).equal(1);
+				await broadcast(tx);
+				if (stop === 'broadcast' && !stopped) {
+					stopped = true;
+					throw new Error('unknown broadcast result');
+				}
+			};
+			const inner = e.stores.batches;
+			const batches: MintBatchStore = {
+				getBatch: (id) => inner.getBatch(id),
+				listBatches: () => inner.listBatches(),
+				putBatch: async (b): Promise<void> => {
+					await inner.putBatch(b);
+					if (
+						stop === 'saved' &&
+						b.state === BatchState.Committed &&
+						!stopped
+					) {
+						stopped = true;
+						throw new Error('funded batch saved');
+					}
+				}
+			};
+			const minter = new Minter({
+				...e.config,
+				stores: { ...e.stores, batches }
+			});
+			const { batchId } = await minter.queue(normal);
+			try {
+				await minter.finalize({ feeRate: 1 });
+			} catch {}
+			expect(stopped).equal(true);
+			expect([...held]).deep.equal([`mint:${batchId}`]);
+			await new Minter(e.config).resume();
+			expect(held.size).equal(0);
+			expect(e.wallet.funds).equal(stop === 'funding' ? 2 : 1);
+			expect(e.wallet.signs).equal(1);
+			expect(e.wallet.broadcastTxids().size).equal(1);
+		});
+	}
+});

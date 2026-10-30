@@ -166,6 +166,13 @@ export const openFragment = async (
 	aead: ChaCha20Poly1305
 ): Promise<Buffer> => {
 	const { additionalData } = extractEcies(payload);
-	parseCompressedPubKey(additionalData);
+	try {
+		parseCompressedPubKey(additionalData);
+	} catch {
+		throw new TapError(
+			CourierErrorCode.InvalidCiphertext,
+			'invalid ephemeral public key'
+		);
+	}
 	return decryptEcies(await ecdh.ecdh(receiver, additionalData), payload, aead);
 };

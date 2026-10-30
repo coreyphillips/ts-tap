@@ -6,7 +6,7 @@ import {
 	parseOutPoint
 } from '../asset';
 import { parseCompressedPubKey } from '../crypto';
-import { TapError } from '../errors';
+import { isTapError, TapError } from '../errors';
 import {
 	decodeFile,
 	decodeProof,
@@ -26,7 +26,8 @@ import {
 	deriveUniqueScriptKey,
 	encodeSendFragment,
 	fragmentFromProof,
-	proofCommitment
+	proofCommitment,
+	type SendFragment
 } from './fragment';
 import {
 	rpcBytes,
@@ -80,6 +81,19 @@ const matches = (p: Proof, loc: ProofLocator): boolean => {
 		locatorKey(actual) === locatorKey(loc) &&
 		(!loc.groupKey || actual.groupKey === loc.groupKey.toLowerCase())
 	);
+};
+
+const decodeRemoteProof = (bytes: Buffer): Proof => {
+	try {
+		return decodeProof(bytes);
+	} catch (error) {
+		if (isTapError(error))
+			throw new TapError(
+				CourierErrorCode.InvalidResponse,
+				'invalid remote proof encoding'
+			);
+		throw error;
+	}
 };
 
 const pathFor = (loc: ProofLocator, group = false): string => {
@@ -236,7 +250,10 @@ export class UniverseRpcCourier implements Courier {
 		);
 	}
 
-	private async fetchOne(loc: ProofLocator): Promise<Buffer> {
+	private async fetchOne(
+		loc: ProofLocator,
+		retryMissing: boolean
+	): Promise<Buffer> {
 		locatorKey(loc);
 		return this.http.retry(async () => {
 			if (loc.groupKey) {
@@ -245,7 +262,7 @@ export class UniverseRpcCourier implements Courier {
 					const bytes = rpcBytes(
 						jsonObject(response.asset_leaf ?? response.assetLeaf).proof
 					);
-					if (matches(decodeProof(bytes), loc)) return bytes;
+					if (matches(decodeRemoteProof(bytes), loc)) return bytes;
 				} catch (error) {
 					if (
 						!(error instanceof CourierHttpError) ||
@@ -258,13 +275,13 @@ export class UniverseRpcCourier implements Courier {
 			const bytes = rpcBytes(
 				jsonObject(response.asset_leaf ?? response.assetLeaf).proof
 			);
-			if (!matches(decodeProof(bytes), loc))
+			if (!matches(decodeRemoteProof(bytes), loc))
 				throw new TapError(
 					CourierErrorCode.LocatorMismatch,
 					'universe returned a different proof'
 				);
 			return bytes;
-		}, true);
+		}, retryMissing);
 	}
 
 	/** Fetches the group anchor issuance; the caller must verify it before trusting the group. */
@@ -307,6 +324,13 @@ export class UniverseRpcCourier implements Courier {
 	}
 
 	async receiveProof(locator: ProofLocator): Promise<Buffer> {
+		return this.receiveProofFile(locator, true);
+	}
+
+	private async receiveProofFile(
+		locator: ProofLocator,
+		retryMissing: boolean
+	): Promise<Buffer> {
 		const reversed: Buffer[] = [];
 		const visited = new Set<string>();
 		let loc = locator;
@@ -318,7 +342,7 @@ export class UniverseRpcCourier implements Courier {
 			)
 				throw new TapError(CourierErrorCode.ProvenanceCycle);
 			visited.add(key);
-			const bytes = await this.fetchOne(loc);
+			const bytes = await this.fetchOne(loc, retryMissing);
 			const p = decodeProof(bytes);
 			reversed.push(bytes);
 			if (isGenesisAsset(p.asset)) break;
@@ -359,15 +383,33 @@ export class UniverseRpcCourier implements Courier {
 			throw new TapError(CourierErrorCode.MailboxRequired);
 		const excluded = new Set(excludeLocators.map(locatorKey));
 		const messages = await this.mailbox.receive(address.scriptKey);
+		let candidateError: unknown;
 		for (const message of messages) {
-			const fragment = decodeSendFragment(
-				await openFragment(
+			let plaintext: Buffer;
+			try {
+				plaintext = await openFragment(
 					address.scriptKey,
 					message.payload,
 					config.ecdh,
 					config.aead
+				);
+			} catch (error) {
+				// A malformed public inbox message must not block later deliveries.
+				// Errors from the host key provider still reach the caller.
+				if (
+					isTapError(error, CourierErrorCode.InvalidCiphertext) ||
+					isTapError(error, CourierErrorCode.Decryption)
 				)
-			);
+					continue;
+				throw error;
+			}
+			let fragment: SendFragment;
+			try {
+				fragment = decodeSendFragment(plaintext);
+			} catch (error) {
+				if (isTapError(error)) continue;
+				throw error;
+			}
 			const outputs = fragment.outputs.filter(
 				(output) =>
 					address.assetId.equals(Buffer.alloc(32)) ||
@@ -380,50 +422,67 @@ export class UniverseRpcCourier implements Courier {
 					address.amount
 			)
 				continue;
-			const results: ReceivedProof[] = [];
-			for (const output of outputs) {
-				if (
-					!deriveUniqueScriptKey(address.scriptKey, output.assetId).equals(
-						output.scriptKey
+			try {
+				const results: ReceivedProof[] = [];
+				for (const output of outputs) {
+					if (
+						!deriveUniqueScriptKey(address.scriptKey, output.assetId).equals(
+							output.scriptKey
+						)
 					)
-				)
-					throw new TapError(
+						throw new TapError(
+							CourierErrorCode.InvalidFragment,
+							'fragment script key mismatch'
+						);
+					const loc: ProofLocator = {
+						assetId: output.assetId.toString('hex'),
+						scriptKey: output.scriptKey.toString('hex'),
+						anchorOutPoint: formatOutPoint(fragment.outPoint),
+						groupKey: address.groupKey?.toString('hex')
+					};
+					if (excluded.has(locatorKey(loc))) continue;
+					// A missing candidate must not monopolize the inbox retry budget.
+					const file = await this.receiveProofFile(loc, false);
+					const p = fileLastProof(decodeFile(file));
+					if (
+						p.asset.amount !== output.amount ||
+						p.asset.version !== output.assetVersion ||
+						p.blockHeight !== fragment.blockHeight ||
+						!p.inclusionProof.internalKey
+							.subarray(1)
+							.equals(address.internalKey.subarray(1)) ||
+						!encodeBlockHeader(p.blockHeader).equals(
+							encodeBlockHeader(fragment.blockHeader)
+						) ||
+						!proofCommitment(p).assetRoot.equals(fragment.taprootAssetRoot)
+					)
+						throw new TapError(
+							CourierErrorCode.InvalidFragment,
+							'fragment does not match its proof or address'
+						);
+					results.push({
+						locator: loc,
+						file,
+						mailboxMessageId: String(message.id)
+					});
+				}
+				if (results.length) return results;
+			} catch (error) {
+				const missing =
+					error instanceof CourierHttpError && error.status === 404;
+				const rejected =
+					isTapError(error) &&
+					[
+						CourierErrorCode.LocatorMismatch,
 						CourierErrorCode.InvalidFragment,
-						'fragment script key mismatch'
-					);
-				const loc: ProofLocator = {
-					assetId: output.assetId.toString('hex'),
-					scriptKey: output.scriptKey.toString('hex'),
-					anchorOutPoint: formatOutPoint(fragment.outPoint),
-					groupKey: address.groupKey?.toString('hex')
-				};
-				if (excluded.has(locatorKey(loc))) continue;
-				const file = await this.receiveProof(loc);
-				const p = fileLastProof(decodeFile(file));
-				if (
-					p.asset.amount !== output.amount ||
-					p.asset.version !== output.assetVersion ||
-					p.blockHeight !== fragment.blockHeight ||
-					!p.inclusionProof.internalKey
-						.subarray(1)
-						.equals(address.internalKey.subarray(1)) ||
-					!encodeBlockHeader(p.blockHeader).equals(
-						encodeBlockHeader(fragment.blockHeader)
-					) ||
-					!proofCommitment(p).assetRoot.equals(fragment.taprootAssetRoot)
-				)
-					throw new TapError(
-						CourierErrorCode.InvalidFragment,
-						'fragment does not match its proof or address'
-					);
-				results.push({
-					locator: loc,
-					file,
-					mailboxMessageId: String(message.id)
-				});
+						CourierErrorCode.InvalidResponse,
+						CourierErrorCode.ProvenanceCycle
+					].some((code) => error.code === code);
+				if (!missing && !rejected) throw error;
+				candidateError ??= error;
 			}
-			if (results.length) return results;
 		}
+		if (candidateError) throw candidateError;
 		throw new TapError(
 			CourierErrorCode.ProofNotFound,
 			'no matching mailbox fragment'

@@ -31,12 +31,15 @@ export interface TransferWallet {
 	/** Preserve all existing inputs and fixed outputs, including their order. */
 	fundTransfer(
 		template: AnchorTemplate,
-		feeRate: number
+		feeRate: number,
+		reservationId?: string
 	): Promise<{ psbt: string; template: AnchorTemplate }>;
 	/** Signs both wallet inputs and asset anchor inputs from the funded PSBT. */
 	signTransfer(psbt: string): Promise<MsgTx>;
 	/** Rebroadcasting an identical transaction must succeed. */
 	broadcast(tx: MsgTx): Promise<void>;
+	/** Idempotently release fee inputs owned by this flow, without releasing asset anchors. */
+	releaseFunding?(reservationId: string): Promise<void>;
 	/** Optional wallet coin-selection protection for a confirmed asset anchor. */
 	protectAnchor?(anchorOutPoint: string): Promise<void>;
 	releaseAnchor?(anchorOutPoint: string): Promise<void>;

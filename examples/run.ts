@@ -1,6 +1,6 @@
 import assert from 'assert/strict';
 import { asset, proof, tapgarden, tapfreighter } from 'ts-tap';
-import { generateMnemonic } from 'beignet';
+import { EAddressType, generateMnemonic } from 'beignet';
 import { unwrap } from '@ts-tap/beignet';
 import {
 	bitcoin,
@@ -36,9 +36,11 @@ const confirmSend = async (
 
 export const runExamples = async (): Promise<void> => {
 	const mnemonicA = generateMnemonic();
+	// A uses legacy P2PKH fee inputs; B uses wrapped SegWit. Both finalize a
+	// scriptSig that changes the unsigned transaction ID before broadcasting.
 	const wallets = [
-		await makeWallet('example-A', mnemonicA),
-		await makeWallet('example-B')
+		await makeWallet('example-A', mnemonicA, true, EAddressType.p2pkh),
+		await makeWallet('example-B', undefined, true, EAddressType.p2sh)
 	];
 	let a = connectAdapter(wallets[0]);
 	let b = connectAdapter(wallets[1]);
@@ -195,7 +197,8 @@ export const runExamples = async (): Promise<void> => {
 		const recoveredWallet = await makeWallet(
 			'example-recovered',
 			mnemonicA,
-			false
+			false,
+			EAddressType.p2pkh
 		);
 		wallets.push(recoveredWallet);
 		const recovered = connectAdapter(recoveredWallet, undefined, a.keyIndexes);

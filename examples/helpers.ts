@@ -138,14 +138,15 @@ export const bootstrap = async (): Promise<void> => {
 export const makeWallet = async (
 	name: string,
 	mnemonic = generateMnemonic(),
-	fund = true
+	fund = true,
+	addressType = EAddressType.p2wpkh
 ): Promise<Wallet> => {
 	const wallet = unwrap(
 		await Wallet.create({
 			name: name.replace(/[^a-zA-Z0-9]/g, ''),
 			mnemonic,
 			network: Network.regtest,
-			addressType: EAddressType.p2wpkh,
+			addressType,
 			storage: createMemoryStorage(),
 			electrumOptions: {
 				net,

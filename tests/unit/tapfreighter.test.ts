@@ -775,3 +775,323 @@ describe('tapfreighter flows', () => {
 		});
 	}
 });
+
+describe('tapfreighter final review regressions', () => {
+	it('does not reserve spent or watch-only records even when expected state agrees', async () => {
+		const e = await env();
+		const [owned] = await e.freighter.listAssets();
+		await e.cfg.stores.assets.putAsset({ ...owned, spent: true });
+		expect(
+			await e.cfg.stores.assets.reserveAssets!('parcel', [
+				{ ...owned, spent: true }
+			])
+		).equal(false);
+		const fresh = memoryFreighterStores().assets;
+		await fresh.putAsset({ ...owned, watchOnly: true });
+		expect(
+			await fresh.reserveAssets!('parcel', [{ ...owned, watchOnly: true }])
+		).equal(false);
+	});
+
+	it('can send to itself while its receive is waiting for the output', async () => {
+		const e = await env();
+		const [owned] = await e.freighter.listAssets();
+		const addr = await e.freighter.createAddress({
+			genesis: decodeAsset(Buffer.from(owned.asset, 'hex')).genesis,
+			amount: 400n,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		let release!: () => void;
+		let entered!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const ready = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		const original = e.cfg.chain.waitForOutput.bind(e.cfg.chain);
+		e.cfg.chain.waitForOutput = async (
+			script
+		): ReturnType<TransferChain['waitForOutput']> => {
+			entered();
+			await gate;
+			return original(script);
+		};
+		const receiving = e.freighter.receive(addr);
+		await ready;
+		const sending = e.freighter
+			.send({ addresses: [addr], feeRate: 1 })
+			.then((p) => e.freighter.waitForConfirmation(p.id));
+		const advanced = await Promise.race([
+			sending.then(() => true),
+			new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500))
+		]);
+		release();
+		const results = await Promise.allSettled([sending, receiving]);
+		expect(advanced, 'send blocked behind its own receive').equal(true);
+		expect(results.every((r) => r.status === 'fulfilled')).equal(true);
+		expect((await e.freighter.listBalances())[0].balance).equal(1000n);
+	});
+
+	it('permits fee input scriptSig finalization without changing transaction intent', async () => {
+		const e = await env();
+		const baseFund = e.wallet.fundTransfer.bind(e.wallet);
+		e.wallet.fundTransfer = async (
+			template
+		): ReturnType<TransferWallet['fundTransfer']> => {
+			const funded = await baseFund(template);
+			funded.template.tx.txIn.push({
+				prevOut: { hash: Buffer.alloc(32, 77), index: 0 },
+				signatureScript: Buffer.alloc(0),
+				witness: [],
+				sequence: 0xfffffffd
+			});
+			funded.psbt = encodeTx(funded.template.tx).toString('hex');
+			return funded;
+		};
+		const baseSign = e.wallet.signTransfer.bind(e.wallet);
+		e.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+			const tx = await baseSign(psbt);
+			tx.txIn[tx.txIn.length - 1].signatureScript = Buffer.from([1, 1]);
+			return tx;
+		};
+		const addr = await address(e, 400n);
+		const sent = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(addr);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	for (const [name, mutate] of [
+		[
+			'asset input scriptSig',
+			(tx: MsgTx): void => {
+				tx.txIn[0].signatureScript = Buffer.from([1, 1]);
+			}
+		],
+		[
+			'asset input sequence',
+			(tx: MsgTx): void => {
+				tx.txIn[0].sequence ^= 1;
+			}
+		],
+		[
+			'output amount',
+			(tx: MsgTx): void => {
+				tx.txOut[0].value -= 1n;
+			}
+		]
+	] as const) {
+		it(`rejects signed transaction changes to ${name}`, async () => {
+			const e = await env();
+			const base = e.wallet.signTransfer.bind(e.wallet);
+			e.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+				const tx = await base(psbt);
+				mutate(tx);
+				return tx;
+			};
+			let code = '';
+			try {
+				await e.freighter.send({
+					addresses: [await address(e, 400n)],
+					feeRate: 1
+				});
+			} catch (error) {
+				code = (error as { code: string }).code;
+			}
+			expect(code).equal('tapfreighter.invalid_anchor');
+			expect(e.wallet.broadcasts).length(1);
+		});
+	}
+
+	it('rejects funding that changes an asset output through the supplied object', async () => {
+		const e = await env();
+		const base = e.wallet.fundTransfer.bind(e.wallet);
+		e.wallet.fundTransfer = async (
+			template
+		): ReturnType<TransferWallet['fundTransfer']> => {
+			template.tx.txOut[0].value -= 1n;
+			return base(template);
+		};
+		let code = '';
+		try {
+			await e.freighter.send({
+				addresses: [await address(e, 400n)],
+				feeRate: 1
+			});
+		} catch (error) {
+			code = (error as { code: string }).code;
+		}
+		expect(code).equal('tapfreighter.invalid_anchor');
+		expect(e.wallet.transferSigns).equal(0);
+		expect(e.wallet.broadcasts).length(1);
+	});
+
+	it('does not spend a shared anchor containing a watch-only passive asset', async () => {
+		const e = await env(undefined, true);
+		const passive = (await e.freighter.listAssets()).find(
+			(a) => a.amount === '123'
+		)!;
+		await e.cfg.stores.assets.putAsset({ ...passive, watchOnly: true });
+		let code = '';
+		try {
+			await e.freighter.send({
+				addresses: [await address(e, 400n)],
+				feeRate: 1
+			});
+		} catch (error) {
+			code = (error as { code: string }).code;
+		}
+		expect(code).equal('tapfreighter.insufficient_balance');
+		expect(e.wallet.transferFunds).equal(0);
+		expect(e.wallet.broadcasts).length(1);
+	});
+
+	it('reports unsupported hashmail consistently with an uppercase scheme', async () => {
+		const e = await env();
+		const [owned] = await e.freighter.listAssets();
+		const addr = await e.receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(owned.asset, 'hex')).genesis,
+			amount: 400n,
+			proofCourierAddr: 'HASHMAIL://localhost:10029'
+		});
+		for (const op of [
+			(): Promise<SendParcel> =>
+				e.freighter.send({ addresses: [addr], feeRate: 1 }),
+			(): Promise<ReceiveRecord> => e.receiver.receive(addr)
+		]) {
+			let code = '';
+			try {
+				await op();
+			} catch (error) {
+				code = (error as { code: string }).code;
+			}
+			expect(code).equal('tapfreighter.unsupported_courier');
+		}
+	});
+});
+
+describe('tapfreighter funding reservations', () => {
+	for (const stop of ['funding', 'saved', 'broadcast', 'release']) {
+		it(`retains or reclaims fee reservations after ${stop} failure`, async () => {
+			const e = await env();
+			const held = new Set<string>();
+			let stopped = false;
+			const fund = e.wallet.fundTransfer.bind(e.wallet);
+			e.cfg.wallet.fundTransfer = async (
+				template,
+				_feeRate,
+				id
+			): ReturnType<TransferWallet['fundTransfer']> => {
+				expect(id).match(/^send:/);
+				expect(held.has(id!)).equal(false);
+				held.add(id!);
+				const result = await fund(template);
+				if (stop === 'funding' && !stopped) {
+					stopped = true;
+					throw new Error('funding interrupted');
+				}
+				return result;
+			};
+			e.cfg.wallet.releaseFunding = async (id): Promise<void> => {
+				if (stop === 'release' && held.has(id) && !stopped) {
+					stopped = true;
+					throw new Error('release interrupted');
+				}
+				held.delete(id);
+			};
+			const sign = e.wallet.signTransfer.bind(e.wallet);
+			e.cfg.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+				expect(held.size).equal(1);
+				return sign(psbt);
+			};
+			const broadcast = e.wallet.broadcast.bind(e.wallet);
+			e.cfg.wallet.broadcast = async (tx): Promise<void> => {
+				expect(held.size).equal(1);
+				await broadcast(tx);
+				if (stop === 'broadcast' && !stopped) {
+					stopped = true;
+					throw new Error('unknown broadcast result');
+				}
+			};
+			const inner = e.cfg.stores.parcels;
+			const parcels: SendParcelStore = {
+				getParcel: (id) => inner.getParcel(id),
+				listParcels: () => inner.listParcels(),
+				putParcel: async (p): Promise<void> => {
+					await inner.putParcel(p);
+					if (
+						stop === 'saved' &&
+						p.state === SendState.AnchorSign &&
+						!stopped
+					) {
+						stopped = true;
+						throw new Error('funded parcel saved');
+					}
+				}
+			};
+			const f = new Freighter({
+				...e.cfg,
+				stores: { ...e.cfg.stores, parcels }
+			});
+			const p = await f.queueSend({
+				addresses: [await address(e, 400n)],
+				feeRate: 1
+			});
+			try {
+				await f.advance(p.id, SendState.WaitTxConf);
+			} catch {}
+			expect(stopped).equal(true);
+			expect([...held]).deep.equal([`send:${p.id}`]);
+			await new Freighter(e.cfg).resume();
+			expect(held.size).equal(0);
+			expect(e.wallet.transferFunds).equal(stop === 'funding' ? 2 : 1);
+			expect(e.wallet.transferSigns).equal(1);
+			expect(e.wallet.broadcastTxids().size).equal(2);
+		});
+	}
+
+	it('rejects duplicate receive proofs instead of counting their amount twice', async () => {
+		const e = await env(1);
+		const addr = await address(e, 800n, AddressVersion.V2);
+		const sent = await e.freighter.send({
+			addresses: [{ ...addr, amount: 400n }],
+			feeRate: 1
+		});
+		const p = await e.freighter.waitForConfirmation(sent.id);
+		const file = p.proofs!.find((f) => f.address)!;
+		const courier = e.cfg.courier!(addr.proofCourierAddr);
+		courier.receiveAddressProofs = async (): ReturnType<
+			NonNullable<typeof courier.receiveAddressProofs>
+		> => [file, file].map((f) => ({ ...f, file: Buffer.from(f.file, 'hex') }));
+		let code = '';
+		try {
+			await e.receiver.receive(addr);
+		} catch (error) {
+			code = (error as { code: string }).code;
+		}
+		expect(code).equal('tapfreighter.invalid_proof');
+		expect(await e.receiver.listBalances()).deep.equal([]);
+	});
+
+	it('rejects a reused address receipt that repeats an earlier payment proof', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		const sent = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		const p = await e.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(addr);
+		const file = p.proofs!.find((f) => f.address)!;
+		const courier = e.cfg.courier!(addr.proofCourierAddr);
+		courier.receiveAddressProofs = async (): ReturnType<
+			NonNullable<typeof courier.receiveAddressProofs>
+		> => [{ ...file, file: Buffer.from(file.file, 'hex') }];
+		let code = '';
+		try {
+			await e.receiver.receiveNext(addr);
+		} catch (error) {
+			code = (error as { code: string }).code;
+		}
+		expect(code).equal('tapfreighter.invalid_proof');
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+});
