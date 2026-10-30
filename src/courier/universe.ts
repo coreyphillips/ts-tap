@@ -1,0 +1,548 @@
+import type { TapAddress } from '../address';
+import {
+	formatOutPoint,
+	genesisId,
+	isGenesisAsset,
+	parseOutPoint
+} from '../asset';
+import { parseCompressedPubKey } from '../crypto';
+import { TapError } from '../errors';
+import {
+	decodeFile,
+	decodeProof,
+	encodeBlockHeader,
+	encodeFile,
+	fileLastProof,
+	newFileRaw,
+	txid,
+	validateFile,
+	type File,
+	type Proof
+} from '../proof';
+import { CourierErrorCode } from './errors';
+import { openFragment, sealFragment } from './ecies';
+import {
+	decodeSendFragment,
+	deriveUniqueScriptKey,
+	encodeSendFragment,
+	fragmentFromProof,
+	proofCommitment
+} from './fragment';
+import {
+	rpcBytes,
+	CourierHttp,
+	CourierHttpError,
+	jsonObject,
+	type CourierHttpOptions
+} from './http';
+import type {
+	ChaCha20Poly1305,
+	Courier,
+	EcdhProvider,
+	MailboxSigner,
+	MailboxTransport,
+	ProofLocator,
+	ReceivedProof
+} from './interface';
+import { AuthMailbox } from './mailbox';
+
+export const proofLocator = (p: Proof): ProofLocator => ({
+	assetId: genesisId(p.asset.genesis).toString('hex'),
+	scriptKey: p.asset.scriptKey.toString('hex'),
+	anchorOutPoint: formatOutPoint({
+		hash: txid(p.anchorTx),
+		index: p.inclusionProof.outputIndex
+	}),
+	...(p.asset.groupKey
+		? { groupKey: p.asset.groupKey.groupPubKey.toString('hex') }
+		: {})
+});
+
+export const locatorKey = (loc: ProofLocator): string => {
+	if (
+		!/^[a-fA-F0-9]{64}$/.test(loc.assetId) ||
+		!/^[a-fA-F0-9]{66}$/.test(loc.scriptKey)
+	)
+		throw new TapError(
+			CourierErrorCode.LocatorMismatch,
+			'invalid asset or script key'
+		);
+	parseCompressedPubKey(Buffer.from(loc.scriptKey, 'hex'));
+	if (loc.groupKey) parseCompressedPubKey(Buffer.from(loc.groupKey, 'hex'));
+	return `${loc.assetId.toLowerCase()}:${loc.scriptKey.toLowerCase()}:${formatOutPoint(
+		parseOutPoint(loc.anchorOutPoint)
+	)}`;
+};
+
+const matches = (p: Proof, loc: ProofLocator): boolean => {
+	const actual = proofLocator(p);
+	return (
+		locatorKey(actual) === locatorKey(loc) &&
+		(!loc.groupKey || actual.groupKey === loc.groupKey.toLowerCase())
+	);
+};
+
+const pathFor = (loc: ProofLocator, group = false): string => {
+	const point = parseOutPoint(loc.anchorOutPoint);
+	const [hash] = formatOutPoint(point).split(':');
+	return `/v1/taproot-assets/universe/proofs/${
+		group ? 'group-key/' + loc.groupKey : 'asset-id/' + loc.assetId
+	}/${hash}/${point.index}/${loc.scriptKey}`;
+};
+
+export interface UniverseCourierOptions extends CourierHttpOptions {
+	mailbox?: {
+		transport: MailboxTransport;
+		signer: MailboxSigner;
+		ecdh: EcdhProvider;
+		aead: ChaCha20Poly1305;
+	};
+	/** Bound work on untrusted remote proof chains. Defaults to 420000, tapd's limit. */
+	maxProofs?: number;
+}
+
+/** REST Universe proof courier and optional authenticated V2 mailbox. */
+export class UniverseRpcCourier implements Courier {
+	readonly http: CourierHttp;
+	readonly mailbox?: AuthMailbox;
+	constructor(
+		uri: string,
+		private readonly options: UniverseCourierOptions
+	) {
+		this.http = new CourierHttp(uri, options);
+		if (options.mailbox && this.http.authMailbox)
+			this.mailbox = new AuthMailbox(
+				this.http,
+				options.mailbox.transport,
+				options.mailbox.signer
+			);
+	}
+
+	async info(): Promise<Record<string, unknown>> {
+		return this.http.request('/v1/taproot-assets/universe/info');
+	}
+
+	async deliverProof(
+		locator: ProofLocator,
+		bytes: Buffer,
+		address?: TapAddress
+	): Promise<void> {
+		const file = decodeFile(bytes);
+		validateFile(file);
+		if (!matches(fileLastProof(file), locator))
+			throw new TapError(CourierErrorCode.LocatorMismatch);
+		// Collect the complete DAG before issuing a request. A conflicting locator
+		// must not result in a partially uploaded transfer.
+		const seen = new Map<string, Buffer>();
+		const leaves: { p: Proof; bytes: Buffer; loc: ProofLocator }[] = [];
+		const walk = (f: File, depth: number): void => {
+			if (depth > 256)
+				throw new TapError(
+					CourierErrorCode.ProvenanceCycle,
+					'nested proof depth exceeds 256'
+				);
+			for (const item of f.proofs) {
+				const p = decodeProof(item.proofBytes);
+				for (const child of p.additionalInputs) walk(child, depth + 1);
+				const loc = proofLocator(p);
+				const key = locatorKey(loc);
+				const old = seen.get(key);
+				if (old) {
+					if (!old.equals(item.proofBytes))
+						throw new TapError(
+							CourierErrorCode.LocatorMismatch,
+							'conflicting proofs for one locator'
+						);
+					continue;
+				}
+				seen.set(key, item.proofBytes);
+				leaves.push({ p, bytes: item.proofBytes, loc });
+				if (leaves.length > (this.options.maxProofs ?? 420_000))
+					throw new TapError(
+						CourierErrorCode.ProvenanceCycle,
+						'proof count exceeds limit'
+					);
+			}
+		};
+		walk(file, 0);
+		for (const leaf of leaves) {
+			for (const group of leaf.loc.groupKey ? [false, true] : [false]) {
+				await this.http.retry(async () => {
+					const response = await this.http.request(pathFor(leaf.loc, group), {
+						asset_leaf: { proof: leaf.bytes.toString('hex') }
+					});
+					const returned = decodeProof(
+						rpcBytes(
+							jsonObject(response.asset_leaf ?? response.assetLeaf).proof
+						)
+					);
+					if (!matches(returned, leaf.loc))
+						throw new TapError(
+							CourierErrorCode.LocatorMismatch,
+							'universe acknowledged a different asset proof'
+						);
+				});
+			}
+		}
+		if (address?.version === 2)
+			await this.deliverFragment([{ locator, file: bytes }], address);
+	}
+
+	async deliverProofs(
+		proofs: ReceivedProof[],
+		address: TapAddress
+	): Promise<void> {
+		for (const item of proofs) await this.deliverProof(item.locator, item.file);
+		if (address.version === 2) await this.deliverFragment(proofs, address);
+	}
+
+	private async deliverFragment(
+		proofs: ReceivedProof[],
+		address: TapAddress
+	): Promise<void> {
+		const config = this.options.mailbox;
+		if (!config || !this.mailbox)
+			throw new TapError(CourierErrorCode.MailboxRequired);
+		if (!proofs.length)
+			throw new TapError(
+				CourierErrorCode.InvalidFragment,
+				'missing fragment outputs'
+			);
+		const p = fileLastProof(decodeFile(proofs[0].file));
+		const fragment = fragmentFromProof(p, address);
+		for (const other of proofs.slice(1)) {
+			const leaf = fileLastProof(decodeFile(other.file));
+			const part = fragmentFromProof(leaf, address);
+			if (
+				formatOutPoint(part.outPoint) !== formatOutPoint(fragment.outPoint) ||
+				!part.taprootAssetRoot.equals(fragment.taprootAssetRoot)
+			)
+				throw new TapError(
+					CourierErrorCode.InvalidFragment,
+					'fragment outputs use different anchors'
+				);
+			fragment.outputs.push(...part.outputs);
+		}
+		const sealed = await sealFragment(
+			address.scriptKey,
+			encodeSendFragment(fragment),
+			config.ecdh,
+			config.aead
+		);
+		// tapd returns the existing message ID for the same receiver and outpoint,
+		// including after removal. This makes post-broadcast resume idempotent.
+		await this.http.retry(() =>
+			this.mailbox!.send(address.scriptKey, sealed, p)
+		);
+	}
+
+	private async fetchOne(loc: ProofLocator): Promise<Buffer> {
+		locatorKey(loc);
+		return this.http.retry(async () => {
+			if (loc.groupKey) {
+				try {
+					const response = await this.http.request(pathFor(loc, true));
+					const bytes = rpcBytes(
+						jsonObject(response.asset_leaf ?? response.assetLeaf).proof
+					);
+					if (matches(decodeProof(bytes), loc)) return bytes;
+				} catch (error) {
+					if (
+						!(error instanceof CourierHttpError) ||
+						![404, 500].includes(error.status)
+					)
+						throw error;
+				}
+			}
+			const response = await this.http.request(pathFor(loc));
+			const bytes = rpcBytes(
+				jsonObject(response.asset_leaf ?? response.assetLeaf).proof
+			);
+			if (!matches(decodeProof(bytes), loc))
+				throw new TapError(
+					CourierErrorCode.LocatorMismatch,
+					'universe returned a different proof'
+				);
+			return bytes;
+		}, true);
+	}
+
+	/** Fetches the group anchor issuance; the caller must verify it before trusting the group. */
+	async receiveGroupProof(groupKey: string): Promise<Buffer> {
+		parseCompressedPubKey(Buffer.from(groupKey, 'hex'));
+		for (
+			let offset = 0;
+			offset < (this.options.maxProofs ?? 420_000);
+			offset += 100
+		) {
+			const response = await this.http.retry(
+				() =>
+					this.http.request(
+						`/v1/taproot-assets/universe/leaves/group-key/${groupKey}?id.proof_type=PROOF_TYPE_ISSUANCE&offset=${offset}&limit=100`
+					),
+				true
+			);
+			if (!Array.isArray(response.leaves))
+				throw new TapError(
+					CourierErrorCode.InvalidResponse,
+					'missing group leaves'
+				);
+			for (const item of response.leaves) {
+				const bytes = rpcBytes(jsonObject(item).proof);
+				const p = decodeProof(bytes);
+				if (
+					p.groupKeyReveal &&
+					isGenesisAsset(p.asset) &&
+					p.asset.groupKey?.groupPubKey.toString('hex') ===
+						groupKey.toLowerCase()
+				)
+					return encodeFile(newFileRaw(0, [bytes]));
+			}
+			if (!(response.has_more ?? response.hasMore)) break;
+		}
+		throw new TapError(
+			CourierErrorCode.ProofNotFound,
+			'group anchor issuance not found'
+		);
+	}
+
+	async receiveProof(locator: ProofLocator): Promise<Buffer> {
+		const reversed: Buffer[] = [];
+		const visited = new Set<string>();
+		let loc = locator;
+		for (;;) {
+			const key = locatorKey(loc);
+			if (
+				visited.has(key) ||
+				visited.size >= (this.options.maxProofs ?? 420_000)
+			)
+				throw new TapError(CourierErrorCode.ProvenanceCycle);
+			visited.add(key);
+			const bytes = await this.fetchOne(loc);
+			const p = decodeProof(bytes);
+			reversed.push(bytes);
+			if (isGenesisAsset(p.asset)) break;
+			const root =
+				p.asset.prevWitnesses[0]?.splitCommitment?.rootAsset ?? p.asset;
+			const prev = root.prevWitnesses[0]?.prevId;
+			if (!prev)
+				throw new TapError(
+					CourierErrorCode.InvalidResponse,
+					'transfer has no primary input'
+				);
+			loc = {
+				assetId: prev.id.toString('hex'),
+				scriptKey: prev.scriptKey.toString('hex'),
+				anchorOutPoint: formatOutPoint(prev.outPoint),
+				groupKey: locator.groupKey
+			};
+		}
+		return encodeFile(newFileRaw(0, reversed.reverse()));
+	}
+
+	async receiveAddress(address: TapAddress): Promise<ReceivedProof> {
+		const proofs = await this.receiveAddressProofs(address);
+		if (proofs.length !== 1)
+			throw new TapError(
+				CourierErrorCode.InvalidFragment,
+				'multiple asset tranches require receiveAddressProofs'
+			);
+		return proofs[0];
+	}
+
+	async receiveAddressProofs(
+		address: TapAddress,
+		excludeLocators: readonly ProofLocator[] = []
+	): Promise<ReceivedProof[]> {
+		const config = this.options.mailbox;
+		if (address.version !== 2 || !config || !this.mailbox)
+			throw new TapError(CourierErrorCode.MailboxRequired);
+		const excluded = new Set(excludeLocators.map(locatorKey));
+		const messages = await this.mailbox.receive(address.scriptKey);
+		for (const message of messages) {
+			const fragment = decodeSendFragment(
+				await openFragment(
+					address.scriptKey,
+					message.payload,
+					config.ecdh,
+					config.aead
+				)
+			);
+			const outputs = fragment.outputs.filter(
+				(output) =>
+					address.assetId.equals(Buffer.alloc(32)) ||
+					output.assetId.equals(address.assetId)
+			);
+			if (!outputs.length) continue;
+			if (
+				address.amount !== 0n &&
+				outputs.reduce((sum, output) => sum + output.amount, 0n) !==
+					address.amount
+			)
+				continue;
+			const results: ReceivedProof[] = [];
+			for (const output of outputs) {
+				if (
+					!deriveUniqueScriptKey(address.scriptKey, output.assetId).equals(
+						output.scriptKey
+					)
+				)
+					throw new TapError(
+						CourierErrorCode.InvalidFragment,
+						'fragment script key mismatch'
+					);
+				const loc: ProofLocator = {
+					assetId: output.assetId.toString('hex'),
+					scriptKey: output.scriptKey.toString('hex'),
+					anchorOutPoint: formatOutPoint(fragment.outPoint),
+					groupKey: address.groupKey?.toString('hex')
+				};
+				if (excluded.has(locatorKey(loc))) continue;
+				const file = await this.receiveProof(loc);
+				const p = fileLastProof(decodeFile(file));
+				if (
+					p.asset.amount !== output.amount ||
+					p.asset.version !== output.assetVersion ||
+					p.blockHeight !== fragment.blockHeight ||
+					!p.inclusionProof.internalKey
+						.subarray(1)
+						.equals(address.internalKey.subarray(1)) ||
+					!encodeBlockHeader(p.blockHeader).equals(
+						encodeBlockHeader(fragment.blockHeader)
+					) ||
+					!proofCommitment(p).assetRoot.equals(fragment.taprootAssetRoot)
+				)
+					throw new TapError(
+						CourierErrorCode.InvalidFragment,
+						'fragment does not match its proof or address'
+					);
+				results.push({
+					locator: loc,
+					file,
+					mailboxMessageId: String(message.id)
+				});
+			}
+			if (results.length) return results;
+		}
+		throw new TapError(
+			CourierErrorCode.ProofNotFound,
+			'no matching mailbox fragment'
+		);
+	}
+
+	async acknowledgeAddress(
+		address: TapAddress,
+		proofs: ReceivedProof[]
+	): Promise<void> {
+		if (!this.mailbox) throw new TapError(CourierErrorCode.MailboxRequired);
+		const ids = [
+			...new Set(
+				proofs
+					.map((p) => p.mailboxMessageId)
+					.filter((id): id is string => id !== undefined)
+			)
+		];
+		if (ids.length)
+			await this.mailbox.remove(address.scriptKey, ids.map(BigInt));
+	}
+}
+
+/** An in-process courier for tests and applications that exchange files directly. */
+export class MemoryCourier implements Courier {
+	private readonly files = new Map<string, Buffer>();
+	private readonly addresses = new Map<string, ProofLocator[]>();
+	async deliverProof(
+		locator: ProofLocator,
+		file: Buffer,
+		address?: TapAddress
+	): Promise<void> {
+		if (!matches(fileLastProof(decodeFile(file)), locator))
+			throw new TapError(CourierErrorCode.LocatorMismatch);
+		this.files.set(locatorKey(locator), Buffer.from(file));
+		if (address) {
+			const key = address.scriptKey.toString('hex');
+			const list = this.addresses.get(key) ?? [];
+			if (!list.some((item) => locatorKey(item) === locatorKey(locator)))
+				list.push({ ...locator });
+			this.addresses.set(key, list);
+		}
+	}
+	async deliverProofs(
+		proofs: ReceivedProof[],
+		address: TapAddress
+	): Promise<void> {
+		for (const item of proofs)
+			await this.deliverProof(item.locator, item.file, address);
+	}
+	async receiveGroupProof(groupKey: string): Promise<Buffer> {
+		for (const file of this.files.values()) {
+			for (const item of decodeFile(file).proofs) {
+				const p = decodeProof(item.proofBytes);
+				if (
+					p.groupKeyReveal &&
+					isGenesisAsset(p.asset) &&
+					p.asset.groupKey?.groupPubKey.toString('hex') ===
+						groupKey.toLowerCase()
+				)
+					return encodeFile(newFileRaw(0, [item.proofBytes]));
+			}
+		}
+		throw new TapError(
+			CourierErrorCode.ProofNotFound,
+			'group anchor issuance not found'
+		);
+	}
+
+	async receiveProof(locator: ProofLocator): Promise<Buffer> {
+		const file = this.files.get(locatorKey(locator));
+		if (!file) throw new TapError(CourierErrorCode.ProofNotFound);
+		return Buffer.from(file);
+	}
+	async receiveAddress(address: TapAddress): Promise<ReceivedProof> {
+		const proofs = await this.receiveAddressProofs(address);
+		if (proofs.length !== 1)
+			throw new TapError(
+				CourierErrorCode.InvalidFragment,
+				'multiple asset tranches require receiveAddressProofs'
+			);
+		return proofs[0];
+	}
+	async receiveAddressProofs(
+		address: TapAddress,
+		excludeLocators: readonly ProofLocator[] = []
+	): Promise<ReceivedProof[]> {
+		const excluded = new Set(excludeLocators.map(locatorKey));
+		const list = (
+			this.addresses.get(address.scriptKey.toString('hex')) ?? []
+		).filter((loc) => !excluded.has(locatorKey(loc)));
+		const matchesAddress = list.filter(
+			(loc) =>
+				(address.assetId.equals(Buffer.alloc(32)) ||
+					loc.assetId === address.assetId.toString('hex')) &&
+				(!address.groupKey || loc.groupKey === address.groupKey.toString('hex'))
+		);
+		const first = matchesAddress[0];
+		if (!first) throw new TapError(CourierErrorCode.ProofNotFound);
+		return Promise.all(
+			matchesAddress
+				.filter((loc) => loc.anchorOutPoint === first.anchorOutPoint)
+				.map(async (loc) => ({
+					locator: { ...loc },
+					file: await this.receiveProof(loc)
+				}))
+		);
+	}
+	async acknowledgeAddress(
+		address: TapAddress,
+		proofs: ReceivedProof[]
+	): Promise<void> {
+		const removed = new Set(proofs.map((p) => locatorKey(p.locator)));
+		const key = address.scriptKey.toString('hex');
+		this.addresses.set(
+			key,
+			(this.addresses.get(key) ?? []).filter(
+				(loc) => !removed.has(locatorKey(loc))
+			)
+		);
+	}
+}

@@ -80,6 +80,8 @@ export interface WalletAnchor {
 	signGenesis(psbt: string): Promise<MsgTx>;
 	/** Broadcasts. Broadcasting the same transaction again must succeed. */
 	broadcast(tx: MsgTx): Promise<void>;
+	/** Exclude a confirmed asset anchor from ordinary wallet coin selection. */
+	protectAnchor?(anchorOutPoint: string): Promise<void>;
 }
 
 /** Chain access for the mint and for proof verification. */
@@ -162,7 +164,7 @@ export interface AssetGroupRecord {
 	decimalDisplay: number;
 }
 
-/** A minted asset this wallet holds. */
+/** An asset held at one anchor outpoint, including spent and watch-only records. */
 export interface OwnedAssetRecord {
 	assetId: string;
 	scriptKey: string;
@@ -172,7 +174,14 @@ export interface OwnedAssetRecord {
 	groupKey?: string;
 	/** `txid:index`. */
 	anchorOutPoint: string;
-	batchId: string;
+	batchId?: string;
+	/** Public derivations needed to spend, never signing material. */
+	scriptKeyDescriptor?: KeyRecord;
+	scriptKeyTweak?: string;
+	anchorKeyDescriptor?: KeyRecord;
+	spent?: boolean;
+	reservedBy?: string;
+	watchOnly?: boolean;
 	/** Encoded asset. */
 	asset: string;
 }
@@ -186,13 +195,32 @@ export interface MintBatchStore {
 export interface AssetStore {
 	putGroup(g: AssetGroupRecord): Promise<void>;
 	getGroup(groupKey: string): Promise<AssetGroupRecord | undefined>;
+	/** Upsert by full outpoint identity; spent=true must never be cleared by a replay. */
 	putAsset(a: OwnedAssetRecord): Promise<void>;
 	listAssets(): Promise<OwnedAssetRecord[]>;
+	/**
+	 * Atomically reserves every expected record for one parcel. Return false
+	 * without writes if any asset changed, was spent, or has another owner.
+	 * Required by Freighter; mint-only stores may omit it.
+	 */
+	reserveAssets?(
+		parcelId: string,
+		expected: readonly OwnedAssetRecord[]
+	): Promise<boolean>;
 }
 
 export interface ProofStore {
-	putProofFile(assetId: string, scriptKey: string, file: Buffer): Promise<void>;
-	getProofFile(assetId: string, scriptKey: string): Promise<Buffer | undefined>;
+	putProofFile(
+		assetId: string,
+		scriptKey: string,
+		file: Buffer,
+		anchorOutPoint?: string
+	): Promise<void>;
+	getProofFile(
+		assetId: string,
+		scriptKey: string,
+		anchorOutPoint?: string
+	): Promise<Buffer | undefined>;
 }
 
 export interface MintStores {

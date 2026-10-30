@@ -1,1 +1,3 @@
 tests/testdata/** -text
+# Patch context carries intentional whitespace from the target source.
+docker/*.patch -whitespace

@@ -12,3 +12,5 @@ export * as tappsbt from './tappsbt';
 export * as tapgarden from './tapgarden';
 export * as keychain from './keychain';
 export * as tapsend from './tapsend';
+export * as tapfreighter from './tapfreighter';
+export * as courier from './courier';

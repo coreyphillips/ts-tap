@@ -4,115 +4,105 @@ A TypeScript implementation of the [Taproot Assets Protocol](https://github.com/
 (TAP), modelled on [rust-tap](https://github.com/coreyphillips/rust-tap) and
 built to be consumed by [beignet](https://github.com/coreyphillips/beignet).
 
-> **Not ready for mainnet.** ts-tap verifies Taproot Assets proofs and can
-> run a mint against wallet, signer and chain interfaces the host supplies.
-> It cannot send, receive or burn, and it has no couriers or beignet adapter
-> yet. Do not use it to hold or move real assets.
+> **Not ready for mainnet.** ts-tap implements on-chain minting, sending,
+> receiving, burning, proof import/export and proof delivery. The Beignet
+> adapter and isolated regtest examples exercise these operations with real
+> Bitcoin transactions. This is experimental protocol software; do not use
+> it to hold or move real assets.
+
+## Beignet quickstart
+
+The unpublished library and adapter are consumed together through this
+repository's npm workspace. Node `^22.23.4 || ^24.22.1 || >=26.12.1` and
+Docker Compose are required for the live examples.
+
+```sh
+npm ci
+npm run build:all
+npm run regtest
+```
+
+`regtest` starts an isolated Bitcoin Core, Electrum, lnd and pinned tapd
+stack, creates regtest coins, and runs the seven examples and tapd
+interoperability checks. It fails if an assertion fails. It leaves the stack
+running; `npm run regtest:stop` stops it without deleting its volumes.
+The tapd image includes a small mailbox WebSocket routing fix, documented
+in the walkthrough; protocol rules and the test-vector pin are unchanged.
+
+```ts
+import { asset } from 'ts-tap';
+import { createBeignetAdapter } from '@ts-tap/beignet';
+
+// wallet is a connected, funded Beignet Wallet.
+const tap = createBeignetAdapter(wallet);
+await tap.minter.queue({
+  name: 'Credits',
+  type: asset.AssetType.Normal,
+  amount: 1000n
+});
+const batch = await tap.minter.finalize({ feeRate: 1 });
+// On regtest, mine a block before waiting.
+await tap.minter.waitForConfirmation(batch.batchId);
+console.log(await tap.freighter.listBalances());
+```
+
+For sends and receives, configure a courier as shown in
+[`examples/helpers.ts`](examples/helpers.ts). The complete workflows are in
+[`examples/run.ts`](examples/run.ts), with the integration and persistence
+contract in the [Beignet walkthrough](docs/beignet.md).
 
 ## Status
 
-What `main` can and cannot do. The remaining work is tracked in
-[#13](https://github.com/coreyphillips/ts-tap/issues/13), and every change for
-it updates this section.
+The on-chain scope is tracked in [#13](https://github.com/coreyphillips/ts-tap/issues/13)
+and [#19](https://github.com/coreyphillips/ts-tap/issues/19). Issue checkboxes
+refer to merged code; a proposed change is not marked as merged evidence.
 
-| Layer             | Status            | Ground truth                                         |
-| ----------------- | ----------------- | ---------------------------------------------------- |
-| encoding          | Done              | BOLT 1 BigSize vectors, unit tests                   |
-| mssmt             | Done, in memory   | `mssmt_tree_*.json`, run on both trees               |
-| asset             | Done              | `asset_tlv_encoding_*.json`, `asset.hex`, burn key   |
-| address           | Done              | `address_tlv_encoding_*.json`, creation unit tests   |
-| commitment        | Done              | unit tests, through the proof vectors                |
-| proof             | Verify and create | `proof_tlv_encoding_*.json`, `*.hex`, creation tests |
-| tapscript         | Done              | VM vectors, interpreter unit tests                   |
-| vm                | Done              | `vm_validation_generated*.json`                      |
-| tappsbt           | Done              | `psbt_encoding_*.json`, `packet.hex`, constructors   |
-| tapsend           | Partial           | `tapsend.test.ts`, fake wallet and chain             |
-| tapgarden (mint)  | Done, in memory   | `tapgarden_mint.test.ts`, fake wallet and chain      |
-| stores            | Mint only         | in-memory batch, asset and proof stores              |
-| flows             | Mint only         | resumable `Minter`, stop and resume at every stage   |
-| couriers          | Not started       |                                                      |
-| beignet adapter   | Not started       |                                                      |
-| regtest, examples | Not started       |                                                      |
+| Layer | Implementation | Validation |
+| --- | --- | --- |
+| encoding, asset, address | Codecs, validation, V0/V1/V2 addresses | Pinned Go vectors; URI comparison with Go 1.27.3 |
+| mssmt | Full and compacted trees, synchronous in-memory computation | Pinned tree vectors on both implementations |
+| commitment, proof | Creation, full verification, STXO/spender and exclusion proofs | Pinned vectors and constructed proof files |
+| tapscript, vm | Virtual transactions, BIP 341/342 signing and execution | VM vectors and invalid-witness tests |
+| tappsbt | Packet codecs and constructors | Byte-exact pinned vectors |
+| tapsend | Allocation, funding, change, passive assets, burns, signing, commitments | V0/V1/V2 sends, splits, merges and proof verification |
+| tapgarden | Resumable normal/collectible/group minting and reissuance | Mint stage restarts and Beignet examples |
+| tapfreighter | Resumable send/receive/burn, import/export and balances | Stage restarts, reservation races, proof rejection |
+| stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | In-memory implementations; outpoint identity and spent state |
+| couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format tests, ECIES tests and tapd interoperability |
+| Beignet | Keys, signers, funding, Electrum, anchor protection | Actual Wallet tests and live regtest workflows |
 
 ### Done
 
-- `encoding`: BigSize, TLV streams and var bytes, and a URI parser that
-  follows Go's `url.ParseRequestURI` for courier addresses and canonical
-  universe URLs.
-- `mssmt`: the Merkle-Sum Sparse Merkle Tree, as a full tree and a compacted
-  tree over a pluggable store, with inclusion and exclusion proofs in
-  compressed form.
-- `asset`: genesis and asset ID, prev ID, script and group keys, witnesses,
-  split commitments, the asset TLV codec (V0 and V1), commitment keys and
-  leaves, alt leaves, STXO and spender leaves, group key reveals (V0 and V1),
-  validation predicates, deep copies (`copyAsset`) and burn key derivation
-  (`deriveBurnKey`).
-- `commitment`: the tapscript sibling preimage, asset and tap commitments (V0,
-  V1 and V2), commitment proofs and split commitments.
-- `address`: the TAP address model, its bech32m codec (V0, V1 and V2), address
-  creation with Go's checks, and the anchor output a V0 or V1 address expects.
-- `proof`: the anchor transaction, block header and transaction merkle proof,
-  meta reveals, proofs and proof files.
-  - `verifyProofIntegrity` and `verifyFileIntegrity` run tapd's proof checks
-    up to the state transition.
-  - `verifyProof` and `verifyFile` add step 8, the state transition and
-    challenge witness checks.
-  - `createMintingProofs` and `createTransitionProof` build minting and
-    transfer proofs from anchor transactions built elsewhere. Proofs are V1 by
-    default, with STXO, spender, exclusion and root locator proofs.
-- `tapscript`: the virtual transaction, its BIP 341 sighash for key and script
-  spends, and a taproot witness verifier: key path, and script path with a
-  BIP 342 interpreter under btcd's standard verify flags.
-- `vm`: tapd's Taproot Asset VM (`Engine`), with split, witness and lock time
-  checks, and `validateWitnesses` for a transfer being signed.
-- `tappsbt`: the vPSBT model and its BIP 174 codec, byte-exact with tapd. It
-  keeps btcd's standard PSBT input fields (`VInput.psbtFields`). The
-  constructors `fromAddresses`, `fromProofs`, `forInteractiveSend`,
-  `addOutput` and `ownershipProofPacket` build packets.
-- `tapsend`: builds a transfer in memory. `prepareOutputAssets` (full-value
-  sends, splits with change or a tombstone), `signVirtualTransaction` through
-  the injected `AssetSigner` (BIP 86 key spend, key spend with a merkle root,
-  script spend) with a VM check, `createOutputCommitments` (STXO alt leaves by
-  default, `noSTXOProofs`, `spenderLeaves`), the anchor template
-  (`prepareAnchoringTemplate`, `updateTaprootOutputKeys`), the `Assert*` and
-  `Validate*` checks, `createProofSuffix` and `createProofSuffixCustom` (an
-  injected exclusion proof creator), `validateSplitRootLocators` and
-  `prepareBurnPacket`. `createPassiveAssets` and `createPassivePacket` carry
-  the other assets of a spent anchor to the change anchor or a new one, and
-  prune its tombstones and burns. Tests cover merged inputs, two addresses in
-  one anchor, passive carry-over and every `TapsendErrorCode`. The key
-  interfaces live in `keychain`.
-- `tapgarden`: minting, as tapd's planter and caretaker.
-  - Seedlings (normal or collectible, meta, decimal display, a new group or a
-    reissuance) are validated as tapd validates them.
-  - `Minter` queues seedlings, funds and broadcasts the genesis transaction,
-    signs and VM-checks group witnesses (V0 and V1 reveals), then builds,
-    verifies and stores a proof file per asset. It stores the batch after
-    every `BatchState` stage and resumes from the stores.
-  - The `KeyRing`, `AssetSigner`, `WalletAnchor` and `ChainBridge` interfaces
-    keep private keys and coins with the host. Batch, asset and proof stores
-    ship in memory.
+- Complete on-chain asset lifecycle with public APIs. Signing uses injected
+  interfaces; the core library never receives private keys.
+- Coin selection, uint64 allocation, multiple recipients and group tranches,
+  change, passive carry-over and burns. Signed virtual transactions are
+  checked by the VM before anchoring.
+- Persistent state-machine records with signed transactions stored before
+  broadcast. Resume rebroadcasts the identical transaction. Proof import
+  verifies provenance before recording an asset. Proof locators include
+  asset ID, script key and anchor outpoint.
+- Universe proof publication and retrieval, authenticated mailbox challenge
+  signing, V2 send fragments and XChaCha20-Poly1305 ECIES using an injected
+  AEAD. The adapter supplies Beignet's cryptography.
+- A Beignet workspace adapter that uses its public wallet APIs. Its separate
+  hardened TAP key namespace avoids collisions with Lightning keys. Asset
+  anchors discovered by ordinary wallet scanning are frozen with a tag.
+- Seven runnable Beignet scenarios, an isolated regtest stack and a
+  walkthrough describing storage and recovery requirements.
 
-### Not done
+### Boundaries
 
-- tapsend: allocations (`DistributeCoins`, `AssignOutputCommitments`,
-  `NonAssetExclusionProofs`, `AllocationsFromTemplate`) and the funding of a
-  packet from chosen inputs (`createFundedPacketWithInputs`) are not ported.
-- Stores: `TreeStore` and the MS-SMT trees are synchronous, with only an
-  in-memory store. The mint rebuilds its commitment trees from stored assets.
-  There are no mailbox, pending-anchor or send-parcel stores.
-- Flows: there is no send, receive or burn flow, and no proof file import.
-  Mints are not published to a universe.
-- Couriers: there is no `universerpc` or `authmailbox+universerpc` courier and
-  no ECIES for the V2 send fragment. Addresses naming any courier, `hashmail`
-  included, decode and validate, but nothing delivers or fetches proofs.
-- URI parsing: the `parseRequestUri` cases have not been run against Go's
-  `url.ParseRequestURI`, so agreement with Go is unconfirmed.
-- beignet: there is no adapter, regtest stack, runnable example or
-  walkthrough, so no mint has run against beignet or been checked by tapd
-  ([#15](https://github.com/coreyphillips/ts-tap/issues/15)). beignet cannot yet sign a key-path spend whose output key
-  commits to a tapscript root, which every asset anchor spend needs.
-- Out of scope: asset channels, RFQ, and running a universe server.
+- `hashmail` addresses still decode for protocol compatibility, but attempts
+  to deliver or fetch their proofs fail with a stable error. Configure tapd
+  and new addresses with `universerpc` or `authmailbox+universerpc`.
+- Store interfaces are async. The bundled stores and examples keep state in
+  memory. A host that must survive process termination must implement durable
+  stores, including atomic reservations and key-index allocation.
+- MS-SMT computation remains synchronous. Trees are reconstructed from stored
+  assets and proofs, so there is no hidden database I/O in tree traversal.
+- Asset channels, RFQ, channel-only allocations, operating a universe server,
+  federation synchronization, and npm publication are outside this scope.
 
 ## Test vectors
 
@@ -139,10 +129,15 @@ and an eslint rule enforce both.
 
 ```sh
 npm ci
-npm run build
+npm run build:all
 npm run lint
 npm run tsc:check
+npm run tsc:check:tests
+npm run tsc:check:beignet
+npm run tsc:check:examples
 npm test
+npm run test:beignet
+npm run check:uri
 ```
 
 Node `^22.23.4 || ^24.22.1 || >=26.12.1`.

@@ -1,0 +1,215 @@
+import type { Wallet } from 'beignet';
+import { TapError, asset, encoding, proof, tapfreighter } from 'ts-tap';
+import { BeignetErrorCode, unwrap } from './keys';
+
+export interface ChainOptions {
+	pollIntervalMs?: number;
+	/** Default 10 minutes; a timeout leaves resumable flow state intact. */
+	timeoutMs?: number;
+}
+
+/** Electrum remains the host's chain trust boundary. Headers and merkle paths are checked. */
+export class BeignetChain implements tapfreighter.TransferChain {
+	private readonly pollIntervalMs: number;
+	private readonly timeoutMs: number;
+	constructor(
+		private readonly wallet: Wallet,
+		options: ChainOptions = {}
+	) {
+		this.pollIntervalMs = options.pollIntervalMs ?? 1000;
+		this.timeoutMs = options.timeoutMs ?? 600000;
+	}
+	async currentHeight(): Promise<number> {
+		return unwrap(await this.wallet.electrum.subscribeToHeader()).height;
+	}
+	async isAnchorUnspent(
+		outPoint: asset.OutPoint,
+		pkScript: Buffer
+	): Promise<boolean> {
+		const id = Buffer.from(outPoint.hash).reverse().toString('hex');
+		const scriptHash = Buffer.from(encoding.sha256(pkScript))
+			.reverse()
+			.toString('hex');
+		const result = unwrap(
+			await this.wallet.electrum.listUnspentAddressScriptHashes({
+				addresses: {
+					[scriptHash]: {
+						scriptHash,
+						address: '',
+						publicKey: '',
+						path: '',
+						index: 0
+					}
+				},
+				rejectFailedEntries: true
+			})
+		);
+		if (
+			!result.utxos.some((u) => u.tx_hash === id && u.tx_pos === outPoint.index)
+		)
+			return false;
+		const details = unwrap(await this.wallet.fetchTransactionDetails(id));
+		const tx = proof.decodeTx(Buffer.from(details.hex, 'hex'));
+		if (!proof.txid(tx).equals(outPoint.hash))
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				'unspent anchor transaction mismatch'
+			);
+		return tx.txOut[outPoint.index]?.pkScript.equals(pkScript) ?? false;
+	}
+	async verifyHeader(header: proof.BlockHeader, height: number): Promise<void> {
+		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
+		if (!proof.encodeBlockHeader(header).equals(Buffer.from(actual, 'hex'))) {
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				'header is not at the expected best-chain height'
+			);
+		}
+	}
+	async meanBlockTimestamp(height: number): Promise<number> {
+		const times: number[] = [];
+		for (let i = 0; i < 11 && i <= height; i++) {
+			times.push(
+				proof.decodeBlockHeader(
+					Buffer.from(
+						unwrap(
+							await this.wallet.electrum.getBlockHex({ height: height - i })
+						),
+						'hex'
+					)
+				).timestamp
+			);
+		}
+		times.sort((a, b) => a - b);
+		return times[Math.floor(times.length / 2)];
+	}
+	private async history(
+		pkScript: Buffer
+	): Promise<{ tx_hash: string; height: number }[]> {
+		const scriptHash = Buffer.from(encoding.sha256(pkScript))
+			.reverse()
+			.toString('hex');
+		return unwrap(
+			await this.wallet.electrum.getAddressHistory({
+				scriptHashes: [
+					{ scriptHash, address: '', publicKey: '', path: '', index: 0 }
+				]
+			})
+		);
+	}
+	async txBlockHeight(txid: Buffer): Promise<number> {
+		const id = Buffer.from(txid).reverse().toString('hex');
+		const details = unwrap(await this.wallet.fetchTransactionDetails(id));
+		const tx = proof.decodeTx(Buffer.from(details.hex, 'hex'));
+		for (const output of tx.txOut) {
+			const match = (await this.history(output.pkScript)).find(
+				(h) => h.tx_hash === id && h.height > 0
+			);
+			if (match) return match.height;
+		}
+		throw new TapError(
+			BeignetErrorCode.Chain,
+			`transaction ${id} is unconfirmed`
+		);
+	}
+	private async block(
+		tx: proof.MsgTx,
+		height: number
+	): Promise<proof.AnchorBlock> {
+		const id = Buffer.from(proof.txid(tx)).reverse().toString('hex');
+		const response = await this.wallet.electrum.getTransactionMerkle({
+			tx_hash: id,
+			height
+		});
+		// beignet 0.36.1 advertises the raw result but rn-electrum-client
+		// returns its { error, data } envelope. Accept both public shapes.
+		const wrapped = response as unknown as {
+			error?: boolean;
+			data?: typeof response;
+		};
+		if (wrapped.error)
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				'Electrum merkle request failed'
+			);
+		const branch = wrapped.data ?? response;
+		if (
+			!Array.isArray(branch.merkle) ||
+			!Number.isInteger(branch.pos) ||
+			branch.pos < 0
+		)
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				'invalid Electrum merkle response'
+			);
+		if (branch.block_height !== height)
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				'merkle branch height mismatch'
+			);
+		const header = proof.decodeBlockHeader(
+			Buffer.from(
+				unwrap(await this.wallet.electrum.getBlockHex({ height })),
+				'hex'
+			)
+		);
+		const merkleProof = {
+			nodes: branch.merkle.map((h) => Buffer.from(h, 'hex').reverse()),
+			bits: branch.merkle.map((_, i) => ((branch.pos >>> i) & 1) === 0)
+		};
+		if (!proof.verifyTxMerkleProof(merkleProof, tx, header.merkleRoot))
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				'invalid transaction merkle proof'
+			);
+		return { header, height, txMerkleProof: merkleProof };
+	}
+	private async poll<T>(read: () => Promise<T | undefined>): Promise<T> {
+		const deadline = Date.now() + this.timeoutMs;
+		do {
+			const result = await read();
+			if (result !== undefined) return result;
+			await new Promise<void>((resolve) =>
+				setTimeout(resolve, this.pollIntervalMs)
+			);
+		} while (Date.now() < deadline);
+		throw new TapError(BeignetErrorCode.Timeout, 'confirmation wait timed out');
+	}
+	async waitForConfirmation(tx: proof.MsgTx): Promise<proof.AnchorBlock> {
+		const id = Buffer.from(proof.txid(tx)).reverse().toString('hex');
+		return this.poll(async () => {
+			for (const output of tx.txOut) {
+				const match = (await this.history(output.pkScript)).find(
+					(h) => h.tx_hash === id && h.height > 0
+				);
+				if (match) return this.block(tx, match.height);
+			}
+			return undefined;
+		});
+	}
+	async waitForOutput(pkScript: Buffer): Promise<{
+		tx: proof.MsgTx;
+		outputIndex: number;
+		block: proof.AnchorBlock;
+	}> {
+		return this.poll(async () => {
+			for (const entry of await this.history(pkScript)) {
+				if (entry.height <= 0) continue;
+				const details = unwrap(
+					await this.wallet.fetchTransactionDetails(entry.tx_hash)
+				);
+				const tx = proof.decodeTx(Buffer.from(details.hex, 'hex'));
+				const outputIndex = tx.txOut.findIndex((o) =>
+					o.pkScript.equals(pkScript)
+				);
+				if (outputIndex < 0)
+					throw new TapError(
+						BeignetErrorCode.Chain,
+						'history transaction does not pay script'
+					);
+				return { tx, outputIndex, block: await this.block(tx, entry.height) };
+			}
+			return undefined;
+		});
+	}
+}

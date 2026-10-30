@@ -31,8 +31,27 @@ jobs:
           cache: 'npm'
 
       - run: npm ci
-      - run: npm run build
+      - run: npm run build:all
       - run: npm run lint
       - run: npm run tsc:check
       - run: npm run tsc:check:tests
       - run: npm test
+      - run: npm run tsc:check:beignet
+      - run: npm run tsc:check:examples
+      - run: npm run test:beignet
+
+  regtest:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npm run regtest
+      - if: always()
+        run: docker compose -f docker/compose.yml logs --no-color
+      - if: always()
+        run: npm run regtest:stop

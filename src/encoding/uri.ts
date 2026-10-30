@@ -4,7 +4,7 @@
  */
 export interface RequestUri {
 	scheme: string;
-	/** Host and optional port, as written. Empty for a path or opaque URI. */
+	/** Unescaped host and optional port, as Go returns it. Empty for a path or opaque URI. */
 	host: string;
 	/** The port after the last colon of the host, or empty. */
 	port: string;
@@ -185,5 +185,14 @@ export const parseRequestUri = (s: string): RequestUri | undefined => {
 		if (!validHost(scheme, host)) return undefined;
 	}
 	if (!validEscapes(rest, 'path')) return undefined;
+	const hostBytes = Buffer.from(host, 'utf8');
+	const decoded: number[] = [];
+	for (let i = 0; i < hostBytes.length; i++) {
+		if (hostBytes[i] === 0x25) {
+			decoded.push(parseInt(hostBytes.subarray(i + 1, i + 3).toString(), 16));
+			i += 2;
+		} else decoded.push(hostBytes[i]);
+	}
+	host = Buffer.from(decoded).toString('utf8');
 	return { scheme, host, port: hostPort(host) };
 };

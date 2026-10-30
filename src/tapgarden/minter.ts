@@ -82,6 +82,18 @@ export interface MinterConfig {
 	tapCommitmentVersion?: number;
 	/** {@link DUMMY_ANCHOR_VALUE} by default. */
 	anchorValue?: bigint;
+	/** Optional issuance proof publisher, retried until successful. */
+	proofPublisher?: {
+		deliverProof(
+			locator: {
+				assetId: string;
+				scriptKey: string;
+				anchorOutPoint: string;
+				groupKey?: string;
+			},
+			file: Buffer
+		): Promise<void>;
+	};
 }
 
 export interface MintResult {
@@ -272,6 +284,7 @@ export class Minter {
 	async listBalances(): Promise<AssetBalance[]> {
 		const by = new Map<string, AssetBalance>();
 		for (const a of await this.listAssets()) {
+			if (a.spent || a.watchOnly) continue;
 			const cur = by.get(a.assetId);
 			if (cur) {
 				cur.balance += BigInt(a.amount);
@@ -597,8 +610,20 @@ export class Minter {
 		for (let i = 0; i < proofs.length; i++) {
 			const a = proofs[i].asset;
 			const id = hex(idOf(a));
-			await this.stores.proofs.putProofFile(id, hex(a.scriptKey), files[i]);
+			await this.stores.proofs.putProofFile(
+				id,
+				hex(a.scriptKey),
+				files[i],
+				anchorOutPoint
+			);
+			const existing = (await this.stores.assets.listAssets()).find(
+				(record) =>
+					record.assetId === id &&
+					record.scriptKey === hex(proofs[i].asset.scriptKey) &&
+					record.anchorOutPoint === anchorOutPoint
+			);
 			await this.stores.assets.putAsset({
+				...existing,
 				assetId: id,
 				scriptKey: hex(a.scriptKey),
 				name: a.genesis.tag,
@@ -607,8 +632,25 @@ export class Minter {
 				...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {}),
 				anchorOutPoint,
 				batchId: b.id,
+				scriptKeyDescriptor: b.seedlings[i].scriptKey,
+				anchorKeyDescriptor: b.batchKey,
 				asset: hex(encodeAsset(a))
 			});
+		}
+		await this.cfg.wallet.protectAnchor?.(anchorOutPoint);
+		if (this.cfg.proofPublisher) {
+			for (let i = 0; i < proofs.length; i++) {
+				const a = proofs[i].asset;
+				await this.cfg.proofPublisher.deliverProof(
+					{
+						assetId: hex(idOf(a)),
+						scriptKey: hex(a.scriptKey),
+						anchorOutPoint,
+						...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {})
+					},
+					files[i]
+				);
+			}
 		}
 		b.state = BatchState.Finalized;
 		await this.save(b);

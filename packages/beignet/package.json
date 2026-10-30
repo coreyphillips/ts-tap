@@ -1,0 +1,19 @@
+{
+  "name": "@ts-tap/beignet",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Beignet wallet adapter for ts-tap",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "mocha --exit --timeout 30000 -r ts-node/register 'tests/**/*.test.ts'"
+  },
+  "dependencies": {
+    "ts-tap": "file:../..",
+    "beignet": "0.36.1",
+    "bitcoinjs-lib": "6.1.4",
+    "bip32": "4.0.0",
+    "@bitcoinerlab/secp256k1": "1.0.5"
+  }
+}

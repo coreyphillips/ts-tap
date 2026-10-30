@@ -1,0 +1,21 @@
+--- a/server.go
++++ b/server.go
+@@ -5,6 +5,7 @@
+ 	"fmt"
+ 	"net/http"
+ 	"os"
++	"regexp"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -775,7 +776,9 @@
+ 	// Wrap the default grpc-gateway handler with the WebSocket handler.
+ 	restHandler := lnrpc.NewWebSocketProxy(
+ 		mux, rpcsLog, cfg.WSPingInterval, cfg.WSPongWait,
+-		nil,
++		[]*regexp.Regexp{
++			regexp.MustCompile("^/v1/taproot-assets/mailbox/receive$"),
++		},
+ 	)
+ 
+ 	// Use a WaitGroup so we can be sure the instructions on how to input the

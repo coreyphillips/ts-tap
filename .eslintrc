@@ -134,6 +134,35 @@
         "@typescript-eslint/no-floating-promises": "error",
         "@typescript-eslint/no-misused-promises": "error"
       }
+    },
+    {
+      "files": [
+        "packages/beignet/**/*.ts"
+      ],
+      "parserOptions": {
+        "project": [
+          "./packages/beignet/tsconfig.test.json"
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/beignet/tests/**/*.ts"
+      ],
+      "rules": {
+        "@typescript-eslint/no-unused-expressions": "off",
+        "@typescript-eslint/no-empty-function": "off"
+      }
+    },
+    {
+      "files": [
+        "examples/**/*.ts"
+      ],
+      "parserOptions": {
+        "project": [
+          "./examples/tsconfig.json"
+        ]
+      }
     }
   ]
 }

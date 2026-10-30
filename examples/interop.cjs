@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+/* Live protocol interoperability against the isolated pinned tapd regtest. */
+const assert = require('assert/strict');
+const { asset, address, proof, tapgarden, tapfreighter } = require('ts-tap');
+const { unwrap } = require('@ts-tap/beignet');
+const {
+	makeWallet,
+	connectAdapter,
+	mine,
+	tapd,
+	COURIER_URI,
+	MAILBOX_URI
+} = require('./helpers.ts');
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const bytes = (value) => Buffer.from(value, 'hex');
+const until = async (label, read, timeout = 90000) => {
+	const start = Date.now();
+	let last;
+	while (Date.now() - start < timeout) {
+		try {
+			const value = await read();
+			if (value) return value;
+		} catch (error) {
+			if (
+				error.code &&
+				![
+					'ERR_COURIER_PROOF_NOT_FOUND',
+					'ERR_COURIER_HTTP',
+					'ERR_MAILBOX_TIMEOUT'
+				].includes(error.code)
+			)
+				throw error;
+			if (String(last) !== String(error))
+				console.error(label + ': ' + String(error));
+			last = error;
+		}
+		await delay(500);
+	}
+	throw new Error(`${label} timed out${last ? ': ' + String(last) : ''}`);
+};
+const tapProof = async (rpcAsset) => {
+	const response = await tapd('/v1/taproot-assets/proofs/export', {
+		asset_id: rpcAsset.asset_genesis.asset_id,
+		script_key: rpcAsset.script_key
+	});
+	return bytes(response.raw_proof_file);
+};
+const tapReceived = async (encoded) =>
+	until('tapd receive completion', async () => {
+		const result = await tapd('/v1/taproot-assets/addrs/receives', {
+			filter_addr: encoded
+		});
+		return (result.events ?? []).find(
+			(event) =>
+				event.status === 'ADDR_EVENT_STATUS_COMPLETED' || event.status === 4
+		);
+	});
+
+async function runInterop() {
+	const wallet = await makeWallet('interop-wallet');
+	const adapter = connectAdapter(wallet);
+	try {
+		// Mint through the real Beignet PSBT funding/signing path, then make tapd
+		// validate every byte of the resulting provenance file.
+		await adapter.minter.queue({
+			name: `ts-interop-${Date.now()}`,
+			type: asset.AssetType.Normal,
+			amount: 1000n
+		});
+		const batch = await adapter.minter.finalize({ feeRate: 1 });
+		await mine();
+		assert.equal(
+			(await adapter.minter.waitForConfirmation(batch.batchId)).state,
+			tapgarden.BatchState.Finalized
+		);
+		const minted = (await adapter.minter.listAssets()).find(
+			(a) => a.batchId === batch.batchId
+		);
+		assert.ok(minted);
+		const mintFile = await adapter.freighter.exportProof(
+			Buffer.from(minted.assetId, 'hex'),
+			Buffer.from(minted.scriptKey, 'hex'),
+			minted.anchorOutPoint
+		);
+		assert.equal(
+			(
+				await tapd('/v1/taproot-assets/proofs/verify', {
+					raw_proof_file: mintFile.toString('hex')
+				})
+			).valid,
+			true
+		);
+		console.log('Interop: tapd verified a Beignet/ts-tap mint.');
+
+		// Mint a separate asset in tapd. Export its native proof and run the
+		// TypeScript verifier against Electrum's live headers and merkle branches.
+		const tag = `tapd-interop-${Date.now()}`;
+		await tapd('/v1/taproot-assets/assets', {
+			asset: {
+				asset_version: 'ASSET_VERSION_V0',
+				asset_type: 'NORMAL',
+				name: tag,
+				amount: '1000'
+			}
+		});
+		await tapd('/v1/taproot-assets/assets/mint/finalize', { fee_rate: 500 });
+		await mine(6);
+		const native = await until('tapd mint', async () => {
+			const response = await tapd('/v1/taproot-assets/assets');
+			return (response.assets ?? []).find(
+				(a) => a.asset_genesis.name === tag || a.asset_genesis.tag === tag
+			);
+		});
+		const nativeFile = await tapProof(native);
+		await proof.verifyFile(
+			proof.decodeFile(nativeFile),
+			adapter.freighter.verifierContext()
+		);
+		const nativeGenesis = proof.fileLastProof(proof.decodeFile(nativeFile))
+			.asset.genesis;
+		const nativeId = asset.genesisId(nativeGenesis).toString('hex');
+		console.log('Interop: ts-tap verified a tapd mint.');
+
+		// V1 and V2 in both directions. V2 uses the real authenticated mailbox,
+		// including XChaCha20Poly1305 fragments and the WebSocket handshake.
+		for (const version of [1, 2]) {
+			const uri = version === 2 ? MAILBOX_URI : COURIER_URI;
+			const target = await tapd('/v1/taproot-assets/addrs', {
+				asset_id: Buffer.from(minted.assetId, 'hex').toString('hex'),
+				amt: '100',
+				asset_version: 'ASSET_VERSION_V0',
+				address_version: version === 2 ? 'ADDR_VERSION_V2' : 'ADDR_VERSION_V1',
+				proof_courier_addr: uri
+			});
+			unwrap(await wallet.refreshWallet({}));
+			const outgoing = await adapter.freighter.send({
+				addresses: [address.decodeAddress(target.encoded)],
+				feeRate: 1
+			});
+			await mine(6);
+			const completed = await adapter.freighter.advance(outgoing.id);
+			assert.equal(completed.state, tapfreighter.SendState.Complete);
+			await tapReceived(target.encoded);
+			if (version === 2) {
+				const delivered = completed.proofs.filter(
+					(item) => item.address === target.encoded
+				);
+				await adapter.courier(uri).deliverProofs(
+					delivered.map((item) => ({
+						locator: item.locator,
+						file: Buffer.from(item.file, 'hex')
+					})),
+					address.decodeAddress(target.encoded)
+				);
+				console.log(
+					'Interop: V2 delivery retry after recipient removal remained idempotent.'
+				);
+			}
+			console.log(
+				`Interop: Beignet/ts-tap sent to tapd V${version}, receive completed.`
+			);
+
+			const incoming = await adapter.freighter.createAddress({
+				genesis: nativeGenesis,
+				amount: 100n,
+				version,
+				proofCourierAddr: uri
+			});
+			await tapd('/v1/taproot-assets/send', {
+				tap_addrs: [address.encodeAddress(incoming)],
+				fee_rate: 500
+			});
+			await mine(6);
+			const received = await until(`ts-tap V${version} receive`, () =>
+				adapter.freighter.receive(incoming)
+			);
+			assert.equal(received.state, tapfreighter.ReceiveState.Complete);
+			const balances = await adapter.freighter.listBalances();
+			assert.equal(
+				balances.find((b) => b.assetId === nativeId)?.balance,
+				BigInt(version * 100)
+			);
+			console.log(
+				`Interop: tapd sent to Beignet/ts-tap V${version}, proof verified and imported.`
+			);
+		}
+	} finally {
+		await wallet.stop();
+	}
+}
+
+if (require.main === module)
+	runInterop()
+		.then(() => process.exit(0))
+		.catch((error) => {
+			console.error(error);
+			process.exit(1);
+		});
+module.exports = { runInterop };
