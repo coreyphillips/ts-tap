@@ -9,7 +9,8 @@ import {
 } from '../../src/address';
 import {
 	TapCommitment,
-	TapCommitmentVersion
+	TapCommitmentVersion,
+	trimSplitWitnesses
 } from '../../src/commitment/tap-commitment';
 import { taprootOutputKey } from '../../src/proof/taproot';
 import { tapLeafHash } from '../../src/tapscript/sighash';
@@ -29,7 +30,7 @@ import {
 	type File
 } from '../../src/proof/file';
 import { encodeProof, type Proof } from '../../src/proof/proof';
-import type { AssetSigner } from '../../src/keychain';
+import { toPsbtKeyDescriptor, type AssetSigner } from '../../src/keychain';
 import type { VerifierContext } from '../../src/proof/verifier';
 import { verifyFile } from '../../src/proof/verify';
 import { bip86ScriptKey } from '../../src/tapgarden';
@@ -62,6 +63,7 @@ import {
 	createTaprootSignature,
 	commitmentVersion,
 	defaultExclusionProofs,
+	determinePassiveAssetAnchorOutput,
 	hasSplitCommitment,
 	prepareAnchoringTemplate,
 	prepareBurnPacket,
@@ -1007,6 +1009,75 @@ describe('tapsend transfers', function () {
 		});
 	}
 
+	it('passive assets do not follow a split root anchored to a foreign key', async () => {
+		const env = newEnv();
+		const pkt = packetFrom(env, await mint(env), VPacketVersion.V1);
+		const foreign = await new TestKeys(Buffer.alloc(32, 9)).deriveNextKey(
+			FAMILY
+		);
+		addOutput(
+			pkt,
+			600n,
+			{ pubKey: NUMS_KEY },
+			0,
+			toPsbtKeyDescriptor(foreign),
+			0
+		);
+		pkt.outputs[0].type = VOutputType.SplitRoot;
+		addOutput(pkt, 400n, { pubKey: NUMS_KEY }, 1, freshKey(env.keys), 0);
+		const anchor = await determinePassiveAssetAnchorOutput(env.keys, [pkt]);
+		expect(anchor.anchorOutputIndex).to.equal(2);
+		expect(anchor.template).to.equal(undefined);
+	});
+
+	it('a burn committed next to its change is pruned, not carried', async () => {
+		const env = newEnv();
+		const m = await mint(env);
+		const pkt = packetFrom(env, m, VPacketVersion.V1);
+		const anchorKey = freshKey(env.keys);
+		addOutput(pkt, 600n, { pubKey: recipientKey(env) }, 0, anchorKey, 0);
+		pkt.outputs[0].type = VOutputType.SplitRoot;
+		addOutput(pkt, 400n, { pubKey: recipientKey(env) }, 0, anchorKey, 0);
+		prepareBurnPacket(pkt);
+		const { proofs } = await send(env, pkt, { spenderLeaves: true });
+		const [change, burn] = await Promise.all(
+			proofs.map((p) => verifyAppended(env, m, p, 1))
+		);
+		expect(isBurn(burn.proof.asset)).to.equal(true);
+
+		// The anchor's commitment as createOutputCommitments built it.
+		const committed = trimSplitWitnesses(
+			TapCommitmentVersion.V2,
+			anchorCommitment(change.proof, [change.proof.asset, burn.proof.asset])
+		);
+		const next = packetFrom(env, change, VPacketVersion.V1);
+		addOutput(
+			next,
+			600n,
+			{ pubKey: recipientKey(env) },
+			0,
+			freshKey(env.keys),
+			0
+		);
+		prepareOutputAssets(next);
+		const k = anchorOutPointKey(next.inputs[0].prevId.outPoint);
+		const { packets, prunedAssets } = await createPassiveAssets(
+			env.keys,
+			[next],
+			new Map([[k, committed]]),
+			async (a) => (a.amount === 400n ? { proof: burn.proof } : {})
+		);
+		expect(packets).to.have.length(0);
+		expect(prunedAssets.get(k)).to.have.length(1);
+		const sent = await send(
+			env,
+			next,
+			{ spenderLeaves: true },
+			{ prunedAssets }
+		);
+		await verifyAppended(env, change, sent.proofs[0], 1);
+	});
+
 	describe('signing methods', () => {
 		const leafKeyIndex = 900;
 
@@ -1414,7 +1485,13 @@ describe('tapsend transfers', function () {
 		});
 	});
 
-	after(() => {
+	after(function () {
+		// A filtered run (--grep, .only) skips tests that trigger some codes.
+		const all = (s: Mocha.Suite): Mocha.Test[] => [
+			...s.tests,
+			...s.suites.flatMap(all)
+		];
+		if (all(this.test?.parent as Mocha.Suite).some((t) => !t.state)) return;
 		const missing = Object.values(TapsendErrorCode).filter(
 			(c) => !seenCodes.has(c)
 		);

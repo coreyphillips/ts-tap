@@ -16,6 +16,8 @@ export interface KeyDescriptor {
 export interface KeyRing {
 	/** The next unused key of `family`. */
 	deriveNextKey(family: number): Promise<KeyDescriptor>;
+	/** True if this ring derives `key.pubKey` at `key.locator`. */
+	isLocalKey(key: KeyDescriptor): Promise<boolean>;
 }
 
 export interface SignVirtualTxRequest {

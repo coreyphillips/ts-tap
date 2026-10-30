@@ -9,14 +9,16 @@ import { isAltLeaf } from '../asset/predicates';
 import type { Asset, OutPoint } from '../asset/types';
 import type { TapCommitment } from '../commitment/tap-commitment';
 import type { KeyDescriptor, KeyRing } from '../keychain';
-import { toPsbtKeyDescriptor } from '../keychain';
+import { fromPsbtKeyDescriptor, toPsbtKeyDescriptor } from '../keychain';
 import type { Proof } from '../proof/proof';
 import { TAPROOT_ASSETS_KEY_FAMILY } from '../tapgarden/interface';
 import { setAnchorInternalKey, setInputAsset } from '../tappsbt/create';
 import {
 	hdCoinType,
+	keyDescFromBip32Derivation,
 	VOutputType,
 	type Anchor,
+	type KeyDescriptor as PsbtKeyDescriptor,
 	type TweakedScriptKey,
 	type VOutput,
 	type VPacket
@@ -36,7 +38,10 @@ export interface PassiveAnchorOutput {
 
 /** What the caller knows of a passive asset that its commitment does not. */
 export interface PassiveAssetInfo {
-	/** The last proof of the asset, for its full form and alt leaves. */
+	/**
+	 * The last proof of the asset, for its full form and alt leaves. A burn
+	 * committed as a split asset is only recognized from it.
+	 */
 	proof?: Proof;
 	/** The derivation of the asset's script key, so it can be signed. */
 	scriptKey?: TweakedScriptKey;
@@ -62,10 +67,27 @@ const leafKey = (a: Asset): string =>
 		'hex'
 	)}`;
 
+/** True if `keyRing` can derive the anchor internal key of `o`. */
+const isLocalAnchor = async (
+	keyRing: KeyRing,
+	o: VOutput
+): Promise<boolean> => {
+	const derivs = o.anchorOutputBip32Derivation;
+	if (derivs.length !== 1 || !o.anchorOutputInternalKey) return false;
+	let desc: PsbtKeyDescriptor;
+	try {
+		desc = keyDescFromBip32Derivation(derivs[0]);
+	} catch {
+		return false;
+	}
+	if (!desc.pubKey.equals(o.anchorOutputInternalKey)) return false;
+	return keyRing.isLocalKey(fromPsbtKeyDescriptor(desc));
+};
+
 /**
  * Go's determinePassiveAssetAnchorOutput: the anchor output of the first
- * split root, which the sender owns, or a new output after the highest one
- * the active packets use, with a fresh internal key.
+ * split root whose internal key `keyRing` owns, or a new output after the
+ * highest one the active packets use, with a fresh internal key.
  */
 export const determinePassiveAssetAnchorOutput = async (
 	keyRing: KeyRing,
@@ -76,7 +98,13 @@ export const determinePassiveAssetAnchorOutput = async (
 	for (const vPkt of activePackets) {
 		for (const o of vPkt.outputs) {
 			max = Math.max(max, o.anchorOutputIndex);
-			if (!root && o.type === VOutputType.SplitRoot) root = o;
+			if (
+				!root &&
+				o.type === VOutputType.SplitRoot &&
+				(await isLocalAnchor(keyRing, o))
+			) {
+				root = o;
+			}
 		}
 	}
 	if (root?.anchorOutputInternalKey) {
@@ -187,18 +215,23 @@ export const createPassiveAssets = async (
 		}
 	}
 
-	const passive: { asset: Asset; k: string }[] = [];
+	const passive: { asset: Asset; info: PassiveAssetInfo; k: string }[] = [];
 	const prunedAssets = new Map<string, Asset[]>();
 	for (const [k, c] of inputCommitments) {
 		const keys = spent.get(k);
 		if (!keys) throw new TapError(TapsendErrorCode.MissingPassiveAnchor, k);
+		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+		const { prevOut } = anchors.get(k)!;
 		for (const a of c.committedAssets()) {
 			if (isAltLeaf(a) || keys.has(leafKey(a))) continue;
-			if (isPrunable(a)) {
+			const info = await lookup(a, prevOut);
+			// A committed split asset has lost the split witness isBurn needs.
+			const full = info.proof?.asset ?? a;
+			if (isPrunable(full)) {
 				prunedAssets.set(k, [...(prunedAssets.get(k) ?? []), a]);
 				continue;
 			}
-			passive.push({ asset: a, k });
+			passive.push({ asset: full, info, k });
 		}
 	}
 	if (passive.length === 0) return { packets: [], prunedAssets };
@@ -207,21 +240,17 @@ export const createPassiveAssets = async (
 		keyRing,
 		activePackets
 	);
-	const packets: VPacket[] = [];
-	for (const { asset, k } of passive) {
+	const packets = passive.map(({ asset, info, k }) => {
 		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		const { prevOut, anchor: inputAnchor } = anchors.get(k)!;
-		const info = await lookup(asset, prevOut);
-		packets.push(
-			createPassivePacket(
-				info.proof?.asset ?? asset,
-				activePackets,
-				anchor,
-				prevOut,
-				inputAnchor,
-				info
-			)
+		return createPassivePacket(
+			asset,
+			activePackets,
+			anchor,
+			prevOut,
+			inputAnchor,
+			info
 		);
-	}
+	});
 	return { packets, prunedAssets };
 };

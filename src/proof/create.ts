@@ -28,7 +28,6 @@ import type { MetaReveal } from './meta';
 import type { Proof as MssmtProof } from '../mssmt/proof';
 import { TransitionVersion, type Proof } from './proof';
 import {
-	tapscriptProofDeriveTaprootKey,
 	taprootOutputKey,
 	type TaprootProof,
 	type TapscriptProof
@@ -38,7 +37,8 @@ import type { BlockHeader, MsgTx } from './tx';
 /**
  * One P2TR output of an anchor transaction as its creator knows it. An output
  * with a commitment holds assets; one without is a BIP 86 output, or commits
- * to a single tapscript leaf when it has a sibling.
+ * to its sibling alone. The default exclusion proofs can only describe a
+ * single leaf sibling there.
  */
 export interface AnchorOutput {
 	outputIndex: number;
@@ -80,12 +80,12 @@ const tapscriptProofFor = (o: AnchorOutput): TapscriptProof => {
 /** The output key (0x02 || x) the described output pays to. */
 export const anchorOutputKey = (o: AnchorOutput): Buffer => {
 	parseCompressedPubKey(o.internalKey, 'internal key');
-	if (!o.commitment) {
-		return tapscriptProofDeriveTaprootKey(tapscriptProofFor(o), o.internalKey);
-	}
 	const sibling = o.tapscriptSibling
 		? tapscriptPreimageTapHash(o.tapscriptSibling)
 		: undefined;
+	if (!o.commitment) {
+		return taprootOutputKey(o.internalKey, sibling ?? Buffer.alloc(0));
+	}
 	return taprootOutputKey(o.internalKey, o.commitment.tapscriptRoot(sibling));
 };
 
@@ -246,7 +246,8 @@ const baseProof = (
 	p: BaseParams,
 	prevOut: OutPoint,
 	asset: Asset,
-	outputIndex: number
+	outputIndex: number,
+	exclusionProofs?: TaprootProof[]
 ): Proof => {
 	const byIndex = describedOutputs(p.anchorTx, p.outputs);
 	const o = requireOutput(byIndex, outputIndex);
@@ -259,12 +260,9 @@ const baseProof = (
 		txMerkleProof: anchorMerkleProof(p.block),
 		asset,
 		inclusionProof: createInclusionProof(asset, o),
-		exclusionProofs: createExclusionProofs(
-			asset,
-			p.anchorTx,
-			p.outputs,
-			outputIndex
-		),
+		exclusionProofs:
+			exclusionProofs ??
+			createExclusionProofs(asset, p.anchorTx, p.outputs, outputIndex),
 		additionalInputs: [],
 		altLeaves: o.commitment?.fetchAltLeaves() ?? [],
 		unknownOddTypes: []
@@ -487,9 +485,14 @@ const addStxoProofs = (
  * collectSTXO), and may commit to their spender leaves (see collectSpenders).
  */
 export const createTransitionProof = (p: TransitionProofParams): Proof => {
-	const proof = baseProof(p, p.prevOut, p.newAsset, p.outputIndex);
+	const proof = baseProof(
+		p,
+		p.prevOut,
+		p.newAsset,
+		p.outputIndex,
+		p.exclusionProofs
+	);
 	proof.additionalInputs = p.additionalInputs ?? [];
-	if (p.exclusionProofs) proof.exclusionProofs = p.exclusionProofs;
 	const byIndex = describedOutputs(p.anchorTx, p.outputs);
 
 	let root = p.newAsset;

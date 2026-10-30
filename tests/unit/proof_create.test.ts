@@ -20,6 +20,13 @@ import {
 	TapCommitmentVersion
 } from '../../src/commitment/tap-commitment';
 import {
+	preimageFromBranch,
+	preimageFromLeaf,
+	tapscriptPreimageTapHash,
+	type TapscriptPreimage
+} from '../../src/commitment/tapscript';
+import type { TaprootProof } from '../../src/proof/taproot';
+import {
 	anchorOutputKey,
 	createMintingProofs,
 	createTransitionProof,
@@ -207,6 +214,9 @@ const transfer = (
 		spenderLeaves?: boolean;
 		/** Commits a leaf with a witness at the STXO leaf's key instead. */
 		wrongStxoLeaf?: boolean;
+		/** The tapscript sibling of the BIP 86 output, which it then commits to. */
+		sibling?: TapscriptPreimage;
+		exclusionProofs?: TaprootProof[];
 	} = {}
 ): Proof => {
 	const prev = m.proofs.find(
@@ -245,7 +255,11 @@ const transfer = (
 	}
 	if (opts.spenderLeaves) commitment.mergeAltLeaves(collectSpenders(newAsset));
 	const outputs: AnchorOutput[] = [
-		{ outputIndex: 0, internalKey: pub(priv(4)) },
+		{
+			outputIndex: 0,
+			internalKey: pub(priv(4)),
+			...(opts.sibling ? { tapscriptSibling: opts.sibling } : {})
+		},
 		{ outputIndex: 1, internalKey: pub(priv(6)), commitment }
 	];
 	const tx: MsgTx = {
@@ -264,7 +278,8 @@ const transfer = (
 		newAsset,
 		outputIndex: 1,
 		prevOut: prevId.outPoint,
-		version: opts.version
+		version: opts.version,
+		...(opts.exclusionProofs ? { exclusionProofs: opts.exclusionProofs } : {})
 	});
 };
 
@@ -507,6 +522,41 @@ describe('V1 transition proofs', () => {
 			verifyFile(decodeFile(encodeFile(f)), activeCtx),
 			ProofErrorCode.TransitionV1Required
 		);
+	});
+
+	it('custom exclusion proofs can describe an output the default ones cannot', async () => {
+		const m = mint();
+		const [a, b] = [Buffer.from([0x51]), Buffer.from([0x52])].map((s) =>
+			preimageFromLeaf(s)
+		);
+		const sibling = preimageFromBranch(
+			tapscriptPreimageTapHash(a),
+			tapscriptPreimageTapHash(b)
+		);
+		expectCode(
+			() => transfer(m, schnorr(mintKey), { sibling }),
+			ProofErrorCode.UnsupportedTapscriptSibling
+		);
+		const p = transfer(m, schnorr(mintKey), {
+			sibling,
+			spenderLeaves: true,
+			exclusionProofs: [
+				{
+					outputIndex: 0,
+					internalKey: pub(priv(4)),
+					tapscriptProof: {
+						tapPreimage1: a,
+						tapPreimage2: b,
+						bip86: false,
+						unknownOddTypes: []
+					},
+					unknownOddTypes: []
+				}
+			]
+		});
+		const f = newFile(0, [normalProof(m)]);
+		appendProof(f, p);
+		await verifyFile(decodeFile(encodeFile(f)), activeCtx);
 	});
 
 	it('a V1 transfer whose output lacks the STXO leaves fails with a stable code', () => {
