@@ -15,6 +15,7 @@ export interface BeignetAdapterOptions extends ChainOptions {
 	keyIndexes?: KeyIndexStore;
 	activationHeight?: number;
 	courier?: tapfreighter.FreighterConfig['courier'];
+	groupProofResolver?: tapfreighter.FreighterConfig['groupProofResolver'];
 	proofPublisher?: tapgarden.MinterConfig['proofPublisher'];
 }
 
@@ -72,7 +73,8 @@ export const createBeignetAdapter = (
 		freighter: new tapfreighter.Freighter({
 			...shared,
 			hrp,
-			courier: options.courier
+			courier: options.courier,
+			groupProofResolver: options.groupProofResolver
 		})
 	};
 };
