@@ -438,6 +438,27 @@ class StoppingStore implements MintBatchStore {
 }
 
 describe('tapgarden mint flow', () => {
+	for (const feeRate of [NaN, Infinity, -Infinity, 0, -1]) {
+		it(`rejects fee rate ${feeRate} without freezing or funding the batch`, async () => {
+			const env = newEnv();
+			const { batchId } = await env.minter.queue(normal);
+			const before = await env.minter.getBatch(batchId);
+			await expectCodeAsync(
+				env.minter.finalize({ feeRate }),
+				TapgardenErrorCode.InvalidFeeRate
+			);
+			expect(await env.minter.getBatch(batchId)).deep.equal(before);
+			expect(env.wallet.funds).equal(0);
+			expect(env.wallet.signs).equal(0);
+			expect(env.wallet.broadcasts).to.be.empty;
+			const resumed = new Minter(env.config);
+			const result = await resumed.finalize({ feeRate: 1.5 });
+			expect(result.batchId).equal(batchId);
+			expect(result.state).equal(BatchState.Broadcast);
+			expect((await resumed.getBatch(batchId)).feeRate).equal(1.5);
+		});
+	}
+
 	const seedlings: Seedling[] = [{ ...normal, newGroup: true }, collectible];
 
 	// Writes of a clean run: two queues, then Frozen, Committed, the signed

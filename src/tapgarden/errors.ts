@@ -21,6 +21,8 @@ export const TapgardenErrorCode = {
 	DecDisplayMismatch: 'ERR_TAPGARDEN_DEC_DISPLAY_MISMATCH',
 	/** There is no pending batch to finalize. */
 	EmptyBatch: 'ERR_TAPGARDEN_EMPTY_BATCH',
+	/** A requested fee rate is not a finite positive number. */
+	InvalidFeeRate: 'ERR_TAPGARDEN_INVALID_FEE_RATE',
 	/** No batch has the given ID. */
 	BatchNotFound: 'ERR_TAPGARDEN_BATCH_NOT_FOUND',
 	/** The batch is in a state the operation cannot start from. */

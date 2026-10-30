@@ -246,6 +246,9 @@ export class Minter {
 	}
 
 	private async freeze(feeRate: number): Promise<string> {
+		if (!Number.isFinite(feeRate) || feeRate <= 0) {
+			return fail(TapgardenErrorCode.InvalidFeeRate);
+		}
 		const batch = await this.pendingBatch();
 		if (!batch || batch.seedlings.length === 0) {
 			return fail(TapgardenErrorCode.EmptyBatch);
