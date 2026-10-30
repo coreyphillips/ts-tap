@@ -67,6 +67,13 @@ export class TestKeys implements KeyRing, AssetSigner {
 		};
 	}
 
+	async isLocalKey(key: KeyDescriptor): Promise<boolean> {
+		const d = this.priv(key.locator);
+		return Buffer.from(ecc.pointFromScalar(d, true) as Uint8Array).equals(
+			key.pubKey
+		);
+	}
+
 	async signVirtualTx(req: SignVirtualTxRequest): Promise<Buffer> {
 		let d = this.priv(req.key.locator);
 		const pub = Buffer.from(ecc.pointFromScalar(d, true) as Uint8Array);
