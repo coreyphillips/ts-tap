@@ -334,6 +334,11 @@ export interface TransitionProofParams extends BaseParams {
 	rootLocatorProof?: MssmtProof;
 	/** Proof files of the other inputs the transition spends. */
 	additionalInputs?: File[];
+	/**
+	 * Replaces the exclusion proofs {@link createExclusionProofs} builds for
+	 * every other P2TR output. The V1 STXO exclusions are still added to them.
+	 */
+	exclusionProofs?: TaprootProof[];
 }
 
 const keyHex = (a: Asset): string => a.scriptKey.toString('hex');
@@ -484,6 +489,7 @@ const addStxoProofs = (
 export const createTransitionProof = (p: TransitionProofParams): Proof => {
 	const proof = baseProof(p, p.prevOut, p.newAsset, p.outputIndex);
 	proof.additionalInputs = p.additionalInputs ?? [];
+	if (p.exclusionProofs) proof.exclusionProofs = p.exclusionProofs;
 	const byIndex = describedOutputs(p.anchorTx, p.outputs);
 
 	let root = p.newAsset;

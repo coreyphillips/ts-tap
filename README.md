@@ -75,8 +75,13 @@ it updates this section.
   script spend) with a VM check, `createOutputCommitments` (STXO alt leaves by
   default, `noSTXOProofs`, `spenderLeaves`), the anchor template
   (`prepareAnchoringTemplate`, `updateTaprootOutputKeys`), the `Assert*` and
-  `Validate*` checks, `createProofSuffix`, `validateSplitRootLocators` and
-  `prepareBurnPacket`. The key interfaces live in `keychain`.
+  `Validate*` checks, `createProofSuffix` and `createProofSuffixCustom` (an
+  injected exclusion proof creator), `validateSplitRootLocators` and
+  `prepareBurnPacket`. `createPassiveAssets` and `createPassivePacket` carry
+  the other assets of a spent anchor to the change anchor or a new one, and
+  prune its tombstones and burns. Tests cover merged inputs, two addresses in
+  one anchor, passive carry-over and every `TapsendErrorCode`. The key
+  interfaces live in `keychain`.
 - `tapgarden`: minting, as tapd's planter and caretaker.
   - Seedlings (normal or collectible, meta, decimal display, a new group or a
     reissuance) are validated as tapd validates them.
@@ -90,9 +95,9 @@ it updates this section.
 
 ### Not done
 
-- tapsend: allocations (`DistributeCoins` and the funding of a packet from
-  chosen inputs) and passive assets (`CreatePassiveAssets`) are not ported.
-  Merged inputs and sends to two addresses in one anchor have no tests yet.
+- tapsend: allocations (`DistributeCoins`, `AssignOutputCommitments`,
+  `NonAssetExclusionProofs`, `AllocationsFromTemplate`) and the funding of a
+  packet from chosen inputs (`createFundedPacketWithInputs`) are not ported.
 - Stores: `TreeStore` and the MS-SMT trees are synchronous, with only an
   in-memory store. The mint rebuilds its commitment trees from stored assets.
   There are no mailbox, pending-anchor or send-parcel stores.
