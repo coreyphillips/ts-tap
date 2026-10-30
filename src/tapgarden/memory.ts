@@ -42,7 +42,37 @@ export class MemoryAssetStore implements AssetStore {
 	}
 
 	async putAsset(a: OwnedAssetRecord): Promise<void> {
-		this.assets.set(`${a.assetId}:${a.scriptKey}`, JSON.stringify(a));
+		const key = `${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
+		const existing = parse<OwnedAssetRecord>(this.assets.get(key));
+		const value = { ...a, ...(existing?.spent ? { spent: true } : {}) };
+		if (existing?.reservedBy && !value.spent && !value.reservedBy)
+			value.reservedBy = existing.reservedBy;
+		this.assets.set(key, JSON.stringify(value));
+	}
+
+	async reserveAssets(
+		parcelId: string,
+		expected: readonly OwnedAssetRecord[]
+	): Promise<boolean> {
+		const updates: [string, OwnedAssetRecord][] = [];
+		for (const e of expected) {
+			const key = `${e.assetId}:${e.scriptKey}:${e.anchorOutPoint}`;
+			const current = parse<OwnedAssetRecord>(this.assets.get(key));
+			if (
+				!current ||
+				current.spent ||
+				current.watchOnly ||
+				current.asset !== e.asset ||
+				!!current.spent !== !!e.spent ||
+				(current.reservedBy && current.reservedBy !== parcelId)
+			)
+				return false;
+			updates.push([key, { ...current, reservedBy: parcelId }]);
+		}
+		// No awaits between compare and write: all reservations are atomic.
+		for (const [key, value] of updates)
+			this.assets.set(key, JSON.stringify(value));
+		return true;
 	}
 
 	async listAssets(): Promise<OwnedAssetRecord[]> {
@@ -58,16 +88,27 @@ export class MemoryProofStore implements ProofStore {
 	async putProofFile(
 		assetId: string,
 		scriptKey: string,
-		file: Buffer
+		file: Buffer,
+		anchorOutPoint?: string
 	): Promise<void> {
-		this.files.set(`${assetId}:${scriptKey}`, Buffer.from(file));
+		this.files.set(
+			`${assetId}:${scriptKey}:${anchorOutPoint ?? ''}`,
+			Buffer.from(file)
+		);
 	}
 
 	async getProofFile(
 		assetId: string,
-		scriptKey: string
+		scriptKey: string,
+		anchorOutPoint?: string
 	): Promise<Buffer | undefined> {
-		const f = this.files.get(`${assetId}:${scriptKey}`);
+		const prefix = `${assetId}:${scriptKey}:`;
+		const f =
+			anchorOutPoint === undefined
+				? [...this.files.entries()]
+						.filter(([k]) => k.startsWith(prefix))
+						.pop()?.[1]
+				: this.files.get(`${prefix}${anchorOutPoint}`);
 		return f && Buffer.from(f);
 	}
 }

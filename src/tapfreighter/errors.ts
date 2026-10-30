@@ -1,0 +1,15 @@
+export const TapfreighterErrorCode = {
+	AnchorSpent: 'tapfreighter.anchor_spent',
+	ParcelNotFound: 'tapfreighter.parcel_not_found',
+	InvalidState: 'tapfreighter.invalid_state',
+	InsufficientBalance: 'tapfreighter.insufficient_balance',
+	MissingDerivation: 'tapfreighter.missing_derivation',
+	ProofNotFound: 'tapfreighter.proof_not_found',
+	InvalidProof: 'tapfreighter.invalid_proof',
+	InvalidRequest: 'tapfreighter.invalid_request',
+	InvalidAnchor: 'tapfreighter.invalid_anchor',
+	CourierRequired: 'tapfreighter.courier_required',
+	AddressNotFound: 'tapfreighter.address_not_found',
+	NotOwned: 'tapfreighter.not_owned',
+	UnsupportedCourier: 'tapfreighter.unsupported_courier'
+} as const;

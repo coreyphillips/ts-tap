@@ -1,0 +1,276 @@
+import assert from 'assert/strict';
+import { asset, proof, tapgarden, tapfreighter } from 'ts-tap';
+import { EAddressType, generateMnemonic } from 'beignet';
+import { unwrap } from '@ts-tap/beignet';
+import {
+	bitcoin,
+	bootstrap,
+	COURIER_URI,
+	connectAdapter,
+	configureTapd,
+	makeWallet,
+	mine,
+	tapd
+} from './helpers';
+
+type Adapter = ReturnType<typeof connectAdapter>;
+const balance = async (adapter: Adapter, id: string): Promise<bigint> =>
+	(await adapter.freighter.listBalances()).find((b) => b.assetId === id)
+		?.balance ?? 0n;
+const confirmMint = async (adapter: Adapter): Promise<tapgarden.MintResult> => {
+	const batch = await adapter.minter.finalize({ feeRate: 1 });
+	await mine();
+	const result = await adapter.minter.waitForConfirmation(batch.batchId);
+	assert.equal(result.state, tapgarden.BatchState.Finalized);
+	return result;
+};
+const confirmSend = async (
+	adapter: Adapter,
+	parcel: tapfreighter.SendParcel
+): Promise<tapfreighter.SendParcel> => {
+	await mine();
+	const result = await adapter.freighter.advance(parcel.id);
+	assert.equal(result.state, tapfreighter.SendState.Complete);
+	return result;
+};
+
+export const runExamples = async (): Promise<void> => {
+	const mnemonicA = generateMnemonic();
+	// A uses legacy P2PKH fee inputs; B uses wrapped SegWit. Both finalize a
+	// scriptSig that changes the unsigned transaction ID before broadcasting.
+	const wallets = [
+		await makeWallet('example-A', mnemonicA, true, EAddressType.p2pkh),
+		await makeWallet('example-B', undefined, true, EAddressType.p2sh)
+	];
+	let a = connectAdapter(wallets[0]);
+	let b = connectAdapter(wallets[1]);
+	try {
+		// 1. Normal asset with metadata and decimal display, plus collectible.
+		await b.minter.queue({
+			name: 'Example credits',
+			type: asset.AssetType.Normal,
+			amount: 1000n,
+			meta: {
+				type: proof.MetaType.Json,
+				data: Buffer.from(
+					'{"description":"Regtest credits","decimal_display":2}'
+				),
+				decimalDisplay: 2,
+				universeCommitments: false,
+				unknownOddTypes: []
+			}
+		});
+		await b.minter.queue({
+			name: 'Example collectible',
+			type: asset.AssetType.Collectible,
+			amount: 1n
+		});
+		await confirmMint(b);
+		const minted = await b.minter.listAssets();
+		const coin = minted.find((item) => item.name === 'Example credits')!;
+		const genesis = asset.decodeAsset(Buffer.from(coin.asset, 'hex')).genesis;
+		assert.equal(await balance(b, coin.assetId), 1000n);
+		assert.equal(
+			await balance(
+				b,
+				minted.find((item) => item.type === asset.AssetType.Collectible)!
+					.assetId
+			),
+			1n
+		);
+		const mintFile = await b.freighter.exportProof(
+			Buffer.from(coin.assetId, 'hex'),
+			Buffer.from(coin.scriptKey, 'hex'),
+			coin.anchorOutPoint
+		);
+		assert.equal(
+			(
+				await tapd<{ valid: boolean }>('/v1/taproot-assets/proofs/verify', {
+					raw_proof_file: mintFile.toString('hex')
+				})
+			).valid,
+			true
+		);
+		console.log(
+			'1. Mint and balances passed, including tapd proof verification.'
+		);
+
+		// 2. Start a group and reissue into it.
+		unwrap(await wallets[1].refreshWallet({}));
+		await b.minter.queue({
+			name: 'Grouped credits',
+			type: asset.AssetType.Normal,
+			amount: 500n,
+			newGroup: true
+		});
+		await confirmMint(b);
+		const grouped = (await b.minter.listAssets()).find(
+			(item) => item.name === 'Grouped credits'
+		)!;
+		unwrap(await wallets[1].refreshWallet({}));
+		await b.minter.queue({
+			name: 'Grouped credits reissue',
+			type: asset.AssetType.Normal,
+			amount: 250n,
+			groupKey: Buffer.from(grouped.groupKey!, 'hex')
+		});
+		await confirmMint(b);
+		assert.equal(
+			(await b.minter.listAssets())
+				.filter((item) => item.groupKey === grouped.groupKey)
+				.reduce((sum, item) => sum + BigInt(item.amount), 0n),
+			750n
+		);
+		console.log('2. Group issuance and reissuance passed.');
+
+		// 3. A creates an address, B sends, A fetches and verifies its proof.
+		unwrap(await wallets[1].refreshWallet({}));
+		const receive = await a.freighter.createAddress({
+			genesis,
+			amount: 1000n,
+			version: 1,
+			proofCourierAddr: COURIER_URI
+		});
+		await confirmSend(
+			b,
+			await b.freighter.send({ addresses: [receive], feeRate: 1 })
+		);
+		await a.freighter.receive(receive);
+		assert.equal(await balance(a, coin.assetId), 1000n);
+		assert.equal(await balance(b, coin.assetId), 0n);
+		console.log('3. Address send, receive and proof verification passed.');
+
+		// 4. Partial send with change, then spend that change.
+		for (const amount of [300n, 200n]) {
+			unwrap(await wallets[0].refreshWallet({}));
+			const address = await b.freighter.createAddress({
+				genesis,
+				amount,
+				version: 1,
+				proofCourierAddr: COURIER_URI
+			});
+			await confirmSend(
+				a,
+				await a.freighter.send({ addresses: [address], feeRate: 1 })
+			);
+			await b.freighter.receive(address);
+		}
+		assert.equal(await balance(a, coin.assetId), 500n);
+		assert.equal(await balance(b, coin.assetId), 500n);
+		console.log('4. Partial send and spending its change passed.');
+
+		// 5. A burn removes the amount from the spendable balance.
+		unwrap(await wallets[0].refreshWallet({}));
+		const burned = await confirmSend(
+			a,
+			await a.freighter.burn({
+				assetId: Buffer.from(coin.assetId, 'hex'),
+				amount: 50n,
+				feeRate: 1
+			})
+		);
+		assert.equal(await balance(a, coin.assetId), 450n);
+		for (const item of burned.proofs ?? [])
+			assert.equal(
+				(
+					await tapd<{ valid: boolean }>('/v1/taproot-assets/proofs/verify', {
+						raw_proof_file: item.file
+					})
+				).valid,
+				true
+			);
+		console.log('5. Burn and tapd proof verification passed.');
+
+		// 6. Import a proof into a fresh wallet instance of the same seed.
+		const held = (await a.freighter.listAssets()).find(
+			(item) =>
+				item.assetId === coin.assetId &&
+				!item.spent &&
+				!item.watchOnly &&
+				BigInt(item.amount) > 0n
+		)!;
+		const exported = await a.freighter.exportProof(
+			Buffer.from(held.assetId, 'hex'),
+			Buffer.from(held.scriptKey, 'hex'),
+			held.anchorOutPoint
+		);
+		const recoveredWallet = await makeWallet(
+			'example-recovered',
+			mnemonicA,
+			false,
+			EAddressType.p2pkh
+		);
+		wallets.push(recoveredWallet);
+		const recovered = connectAdapter(recoveredWallet, undefined, a.keyIndexes);
+		const descriptor = (key: tapgarden.KeyRecord): tapgarden.KeyDescriptor => ({
+			pubKey: Buffer.from(key.pubKey, 'hex'),
+			locator: { family: key.family, index: key.index }
+		});
+		await recovered.freighter.importProof(exported, {
+			scriptKey: descriptor(held.scriptKeyDescriptor!),
+			anchorKey: descriptor(held.anchorKeyDescriptor!)
+		});
+		assert.equal(await balance(recovered, coin.assetId), 450n);
+		console.log('6. Proof export and fresh-wallet import passed.');
+
+		// 7. Rebuild adapters after broadcasting, then resume from the same stores.
+		unwrap(await wallets[1].refreshWallet({}));
+		await b.minter.queue({
+			name: 'Restart asset',
+			type: asset.AssetType.Normal,
+			amount: 10n
+		});
+		const pendingMint = await b.minter.finalize({ feeRate: 1 });
+		const beforeMint = (await b.stores.batches.getBatch(pendingMint.batchId))!
+			.genesis!.signedTx;
+		b = connectAdapter(wallets[1], b.stores, b.keyIndexes);
+		await mine();
+		await b.minter.resume();
+		assert.equal(
+			(await b.stores.batches.getBatch(pendingMint.batchId))!.genesis!.signedTx,
+			beforeMint
+		);
+		const restart = (await b.minter.listAssets()).find(
+			(item) => item.name === 'Restart asset'
+		)!;
+		const restartAddress = await a.freighter.createAddress({
+			genesis: asset.decodeAsset(Buffer.from(restart.asset, 'hex')).genesis,
+			amount: 10n,
+			version: 1,
+			proofCourierAddr: COURIER_URI
+		});
+		unwrap(await wallets[1].refreshWallet({}));
+		const pendingSend = await b.freighter.send({
+			addresses: [restartAddress],
+			feeRate: 1
+		});
+		b = connectAdapter(wallets[1], b.stores, b.keyIndexes);
+		await mine();
+		await b.freighter.resume();
+		assert.equal(
+			(await b.freighter.getParcel(pendingSend.id)).signedTx,
+			pendingSend.signedTx
+		);
+		a = connectAdapter(wallets[0], a.stores, a.keyIndexes);
+		await a.freighter.receive(restartAddress);
+		assert.equal(await balance(a, restart.assetId), 10n);
+		console.log('7. Mint and send restart after broadcast passed.');
+		assert.ok((await bitcoin<number>('getblockcount')) > 101);
+	} finally {
+		for (const wallet of wallets) await wallet.stop();
+	}
+};
+
+if (require.main === module) {
+	(process.argv.includes('--bootstrap')
+		? bootstrap()
+		: process.argv.includes('--configure-universe')
+		? configureTapd()
+		: runExamples()
+	)
+		.then(() => process.exit(0))
+		.catch((error) => {
+			console.error(error);
+			process.exit(1);
+		});
+}

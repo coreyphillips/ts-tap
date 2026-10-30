@@ -1,0 +1,1169 @@
+import {
+	deriveUniqueScriptKey,
+	uniqueScriptKeyTweak
+} from '../courier/fragment';
+import { taprootOutputKey } from '../proof/taproot';
+import { TapError } from '../errors';
+import {
+	AddressVersion,
+	addressPkScript,
+	decodeAddress,
+	encodeAddress,
+	newAddress,
+	type TapAddress
+} from '../address';
+import {
+	decodeAsset,
+	decodeGenesis,
+	encodeAsset,
+	encodeGenesis
+} from '../asset/codec';
+import { assetId } from '../asset/commitment';
+import { formatOutPoint, parseOutPoint } from '../asset/genesis';
+import { isBurn, isUnSpendable } from '../asset/predicates';
+import { TapCommitment } from '../commitment/tap-commitment';
+import { fromPsbtKeyDescriptor, toPsbtKeyDescriptor } from '../keychain';
+import { networkActivationHeight } from '../proof/activation';
+import {
+	appendProof,
+	decodeFile,
+	encodeFile,
+	fileLastProof,
+	fileProofAt,
+	newFile,
+	type File
+} from '../proof/file';
+import {
+	decodeTxMerkleProof,
+	encodeTxMerkleProof,
+	newTxMerkleProof
+} from '../proof/merkle';
+import { proofOutPoint, type Proof } from '../proof/proof';
+import {
+	decodeBlockHeader,
+	decodeTx,
+	encodeBlockHeader,
+	encodeTx,
+	txid
+} from '../proof/tx';
+import { verifyFile } from '../proof/verify';
+import type { VerifierContext } from '../proof/verifier';
+import { bip86ScriptKey, keyFromRecord, keyRecord } from '../tapgarden/genesis';
+import {
+	TAPROOT_ASSETS_KEY_FAMILY,
+	type OwnedAssetRecord
+} from '../tapgarden/interface';
+import type { AssetBalance } from '../tapgarden/minter';
+import {
+	decodePacket,
+	encodePacket,
+	forInteractiveSend,
+	fromAddresses,
+	keyDescFromBip32Derivation,
+	type TweakedScriptKey,
+	type VPacket
+} from '../tappsbt';
+import {
+	anchorOutPointKey,
+	createFundedPacketWithInputs,
+	createOutputCommitments,
+	createPassiveAssets,
+	createProofSuffix,
+	isPrunable,
+	prepareAnchoringTemplate,
+	prepareBurnPacket,
+	prepareOutputAssets,
+	signVirtualTransaction,
+	updateTaprootOutputKeys,
+	validateAnchorInputs,
+	validateAnchorOutputs,
+	validateSplitRootLocators,
+	type AnchorTemplate
+} from '../tapsend';
+import { TapfreighterErrorCode as E } from './errors';
+import {
+	ReceiveState,
+	SendState,
+	type BurnRequest,
+	type CreateAddressRequest,
+	type FlowCourier,
+	type FreighterConfig,
+	type Ownership,
+	type ProofLocator,
+	type ReceiveRecord,
+	type SendParcel,
+	type SendRequest
+} from './interface';
+
+const hex = (b: Buffer): string => b.toString('hex');
+const unhex = (s: string): Buffer => Buffer.from(s, 'hex');
+const fail = (code: string, detail?: string): never => {
+	throw new TapError(code, detail);
+};
+const recordKey = (
+	a: Pick<OwnedAssetRecord, 'assetId' | 'scriptKey' | 'anchorOutPoint'>
+): string => `${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
+const serialize = (value: unknown): string =>
+	JSON.stringify(value, (_key, v) => {
+		if (typeof v === 'bigint') return { $bigint: v.toString() };
+		if (v && v.type === 'Buffer' && Array.isArray(v.data))
+			return { $buffer: Buffer.from(v.data).toString('hex') };
+		return v;
+	});
+const deserialize = <T>(value: string): T =>
+	JSON.parse(value, (_key, v) => {
+		if (v && typeof v.$bigint === 'string') return BigInt(v.$bigint);
+		if (v && typeof v.$buffer === 'string')
+			return Buffer.from(v.$buffer, 'hex');
+		return v;
+	}) as T;
+const locatorOf = (p: Proof): ProofLocator => ({
+	assetId: hex(assetId(p.asset)),
+	scriptKey: hex(p.asset.scriptKey),
+	anchorOutPoint: formatOutPoint(proofOutPoint(p)),
+	...(p.asset.groupKey ? { groupKey: hex(p.asset.groupKey.groupPubKey) } : {})
+});
+
+const storeLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+/**
+ * Resumable on-chain sends and receives. Run one active Freighter per set of
+ * stores. Production stores must durably persist a write before resolving.
+ */
+export class Freighter {
+	constructor(private readonly cfg: FreighterConfig) {}
+	private locked<T>(fn: () => Promise<T>, scope = 'wallet'): Promise<T> {
+		let locks = storeLocks.get(this.cfg.stores.parcels);
+		if (!locks) {
+			locks = new Map();
+			storeLocks.set(this.cfg.stores.parcels, locks);
+		}
+		const run = (locks.get(scope) ?? Promise.resolve()).then(fn);
+		const tail = run.catch(() => undefined);
+		locks.set(scope, tail);
+		void tail.then(() => {
+			if (locks!.get(scope) === tail) locks!.delete(scope);
+		});
+		return run;
+	}
+	private get stores(): FreighterConfig['stores'] {
+		return this.cfg.stores;
+	}
+	private get hrp(): string {
+		return this.cfg.hrp ?? 'taprt';
+	}
+	private save(p: SendParcel): Promise<void> {
+		return this.stores.parcels.putParcel(p);
+	}
+	private courier(uri: string): FlowCourier {
+		if (uri.toLowerCase().startsWith('hashmail:'))
+			return fail(E.UnsupportedCourier, 'hashmail delivery is not supported');
+		return this.cfg.courier?.(uri) ?? fail(E.CourierRequired, uri);
+	}
+	verifierContext(): VerifierContext {
+		const activationHeight =
+			this.cfg.activationHeight ??
+			(this.cfg.network
+				? networkActivationHeight(this.cfg.network)
+				: undefined);
+		return {
+			headerVerifier: (h, height) => this.cfg.chain.verifyHeader(h, height),
+			chainLookup: this.cfg.chain,
+			groupVerifier: async (key): Promise<void> => {
+				if (
+					!(await this.stores.assets.getGroup(hex(key))) &&
+					!(await this.stores.assets.listAssets()).some(
+						(a) => a.groupKey === hex(key)
+					)
+				)
+					fail(E.InvalidProof, 'unknown asset group');
+			},
+			...(activationHeight !== undefined ? { activationHeight } : {})
+		};
+	}
+	private async verifyFiles(
+		files: File[],
+		supporting: File[] = [],
+		resolveGroup?: (groupKey: string) => Promise<Buffer>
+	): Promise<File[]> {
+		const base = this.verifierContext();
+		const groups = new Set<string>();
+		const groupFiles: File[] = [];
+		const learn = async (file: File): Promise<void> => {
+			const first = fileProofAt(file, 0);
+			if (!first.groupKeyReveal || !first.asset.groupKey) return;
+			const prefix = newFile(file.version, [first]);
+			await verifyFile(prefix, base);
+			groups.add(hex(first.asset.groupKey.groupPubKey));
+			groupFiles.push(prefix);
+		};
+		for (const file of [...files, ...supporting]) await learn(file);
+		for (const file of files) {
+			const key = fileLastProof(file).asset.groupKey?.groupPubKey;
+			if (!key || groups.has(hex(key))) continue;
+			try {
+				await base.groupVerifier(key);
+				continue;
+			} catch {
+				/* Fetch independently verified group provenance. */
+			}
+			const resolver = resolveGroup ?? this.cfg.groupProofResolver;
+			if (!resolver) fail(E.InvalidProof, 'group anchor proof is required');
+			const groupFile = decodeFile(await resolver!(hex(key)));
+			await learn(groupFile);
+			if (!groups.has(hex(key)))
+				fail(E.InvalidProof, 'group proof does not reveal requested group');
+		}
+		const ctx: VerifierContext = {
+			...base,
+			groupVerifier: async (key): Promise<void> => {
+				if (!groups.has(hex(key))) await base.groupVerifier(key);
+			}
+		};
+		for (const file of files) await verifyFile(file, ctx);
+		return groupFiles;
+	}
+
+	async getParcel(id: string): Promise<SendParcel> {
+		return (
+			(await this.stores.parcels.getParcel(id)) ?? fail(E.ParcelNotFound, id)
+		);
+	}
+	async createAddress(req: CreateAddressRequest): Promise<TapAddress> {
+		const scriptKey = await this.cfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const anchorKey = await this.cfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const address = newAddress({
+			...req,
+			hrp: req.hrp ?? this.hrp,
+			scriptKey:
+				req.version === AddressVersion.V2
+					? scriptKey.pubKey
+					: Buffer.concat([
+							Buffer.from([2]),
+							bip86ScriptKey(scriptKey.pubKey).subarray(1)
+					  ]),
+			internalKey: anchorKey.pubKey
+		});
+		const encoded = encodeAddress(address);
+		await this.stores.receives.putReceive({
+			id: encoded,
+			address: encoded,
+			genesis: hex(encodeGenesis(req.genesis)),
+			scriptKey: keyRecord(scriptKey),
+			anchorKey: keyRecord(anchorKey),
+			state: ReceiveState.Registered
+		});
+		return address;
+	}
+	/** Enqueues a send without signing or broadcasting it. */
+	queueSend(req: SendRequest): Promise<SendParcel> {
+		return this.locked(async () => {
+			if (
+				req.addresses.length === 0 ||
+				!Number.isFinite(req.feeRate) ||
+				req.feeRate <= 0
+			)
+				fail(E.InvalidRequest);
+			if (
+				new Set(req.addresses.map(encodeAddress)).size !== req.addresses.length
+			)
+				fail(E.InvalidRequest, 'duplicate receive address');
+			if (req.amounts && req.amounts.length !== req.addresses.length)
+				fail(E.InvalidRequest, 'one amount per address is required');
+			for (const [index, a] of req.addresses.entries()) {
+				const amount = req.amounts?.[index] ?? a.amount;
+				if (
+					(a.amount !== 0n && amount !== a.amount) ||
+					(a.amount === 0n && a.version !== AddressVersion.V2)
+				)
+					fail(
+						E.InvalidRequest,
+						'amount override requires a variable-amount V2 address'
+					);
+				if (a.hrp !== this.hrp || amount <= 0n || amount > 0xffffffffffffffffn)
+					fail(E.InvalidRequest, 'address network or amount');
+				this.courier(a.proofCourierAddr);
+			}
+			const key = await this.cfg.keyRing.deriveNextKey(
+				TAPROOT_ASSETS_KEY_FAMILY
+			);
+			const p: SendParcel = {
+				id: hex(key.pubKey),
+				state: SendState.StartHandleAddrParcel,
+				addresses: req.addresses.map(encodeAddress),
+				...(req.amounts ? { amounts: req.amounts.map(String) } : {}),
+				feeRate: req.feeRate
+			};
+			await this.save(p);
+			return p;
+		});
+	}
+	/** Sends through broadcast. Call waitForConfirmation to finish proof delivery. */
+	async send(req: SendRequest): Promise<SendParcel> {
+		const p = await this.queueSend(req);
+		return this.advance(p.id, SendState.WaitTxConf);
+	}
+	async queueBurn(req: BurnRequest): Promise<SendParcel> {
+		return this.locked(async () => {
+			if (
+				req.assetId.length !== 32 ||
+				req.amount <= 0n ||
+				!Number.isFinite(req.feeRate) ||
+				req.feeRate <= 0
+			)
+				fail(E.InvalidRequest);
+			const key = await this.cfg.keyRing.deriveNextKey(
+				TAPROOT_ASSETS_KEY_FAMILY
+			);
+			const p: SendParcel = {
+				id: hex(key.pubKey),
+				state: SendState.StartHandleAddrParcel,
+				addresses: [],
+				feeRate: req.feeRate,
+				burn: { assetId: hex(req.assetId), amount: req.amount.toString() }
+			};
+			await this.save(p);
+			return p;
+		});
+	}
+	async burn(req: BurnRequest): Promise<SendParcel> {
+		const p = await this.queueBurn(req);
+		return this.advance(p.id, SendState.WaitTxConf);
+	}
+	waitForConfirmation(id: string): Promise<SendParcel> {
+		return this.advance(id, SendState.Complete);
+	}
+	async resume(): Promise<SendParcel[]> {
+		const out: SendParcel[] = [];
+		for (const p of await this.stores.parcels.listParcels())
+			if (p.state < SendState.Complete) out.push(await this.advance(p.id));
+		return out;
+	}
+	advance(
+		id: string,
+		target: SendState = SendState.Complete
+	): Promise<SendParcel> {
+		return this.locked(async () => {
+			const p = await this.getParcel(id);
+			while (p.state < target) {
+				switch (p.state) {
+					case SendState.StartHandleAddrParcel:
+						p.state = SendState.VirtualCommitmentSelect;
+						await this.save(p);
+						break;
+					case SendState.VirtualCommitmentSelect:
+						await this.locked(() => this.select(p));
+						break;
+					case SendState.VirtualSign:
+						await this.signVirtual(p);
+						break;
+					case SendState.AnchorSign:
+						await this.signAnchor(p);
+						break;
+					case SendState.VerifyPreBroadcast:
+						this.checkAnchor(p);
+						p.state = SendState.StorePreBroadcast;
+						await this.save(p);
+						break;
+					case SendState.StorePreBroadcast:
+						await this.stores.anchors.putAnchor({
+							id: p.id,
+							signedTx: p.signedTx ?? fail(E.InvalidState),
+							confirmed: false
+						});
+						p.state = SendState.Broadcast;
+						await this.save(p);
+						break;
+					case SendState.Broadcast:
+						await this.cfg.wallet.broadcast(
+							decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)))
+						);
+						await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
+						p.state = SendState.WaitTxConf;
+						await this.save(p);
+						break;
+					case SendState.WaitTxConf:
+						await this.confirm(p);
+						break;
+					case SendState.StorePostAnchorTxConf:
+						await this.locked(() => this.storeProofs(p));
+						break;
+					case SendState.TransferProofs:
+						await this.deliver(p);
+						break;
+					default:
+						fail(E.InvalidState, `${p.state}`);
+				}
+			}
+			return p;
+		}, `send:${id}`);
+	}
+	private async proofFile(a: OwnedAssetRecord): Promise<File> {
+		const bytes = await this.stores.proofs.getProofFile(
+			a.assetId,
+			a.scriptKey,
+			a.anchorOutPoint
+		);
+		if (!bytes) return fail(E.ProofNotFound, recordKey(a));
+		const f = decodeFile(bytes);
+		await this.verifyFiles([f]);
+		if (recordKey(locatorOf(fileLastProof(f))) !== recordKey(a))
+			fail(E.InvalidProof, 'proof locator mismatch');
+		return f;
+	}
+	private derivation(a: OwnedAssetRecord): TweakedScriptKey {
+		if (!a.scriptKeyDescriptor) return fail(E.MissingDerivation, recordKey(a));
+		return {
+			rawKey: toPsbtKeyDescriptor(keyFromRecord(a.scriptKeyDescriptor)),
+			tweak: a.scriptKeyTweak ? unhex(a.scriptKeyTweak) : Buffer.alloc(0)
+		};
+	}
+	private async select(p: SendParcel): Promise<void> {
+		const all = await this.stores.assets.listAssets();
+		const reserved = new Set(
+			(await this.stores.parcels.listParcels())
+				.filter((x) => x.id !== p.id && x.state < SendState.Complete)
+				.flatMap((x) => (x.inputs ?? []).map((a) => a.anchorOutPoint))
+		);
+		const eligible = all.filter(
+			(a) =>
+				!reserved.has(a.anchorOutPoint) &&
+				!a.spent &&
+				!a.watchOnly &&
+				(!a.reservedBy || a.reservedBy === p.id) &&
+				!isPrunable(decodeAsset(unhex(a.asset)))
+		);
+		const addrs = p.addresses.map((a) => decodeAddress(a));
+		const needs = new Map<string, bigint>();
+		if (p.burn) needs.set(p.burn.assetId, BigInt(p.burn.amount));
+		for (const [index, a] of addrs.entries()) {
+			const k =
+				a.groupKey && a.assetId.equals(Buffer.alloc(32))
+					? `group:${hex(a.groupKey)}`
+					: hex(a.assetId);
+			needs.set(
+				k,
+				(needs.get(k) ?? 0n) + (p.amounts ? BigInt(p.amounts[index]) : a.amount)
+			);
+		}
+		const selected: OwnedAssetRecord[] = [];
+		for (const [id, need] of needs) {
+			let total = 0n;
+			for (const a of eligible) {
+				if (
+					id.startsWith('group:')
+						? a.groupKey !== id.slice(6)
+						: a.assetId !== id
+				)
+					continue;
+				if (selected.some((s) => recordKey(s) === recordKey(a))) continue;
+				selected.push(a);
+				total += BigInt(a.amount);
+				if (total >= need) break;
+			}
+			if (total < need) fail(E.InsufficientBalance, id);
+		}
+		const chosen = await Promise.all(
+			selected.map(async (a) => ({
+				proof: fileLastProof(await this.proofFile(a)),
+				scriptKey: this.derivation(a),
+				...(a.anchorKeyDescriptor
+					? { anchorKey: keyFromRecord(a.anchorKeyDescriptor) }
+					: {})
+			}))
+		);
+		for (const { proof } of chosen) {
+			const outPoint = proofOutPoint(proof);
+			if (
+				!(await this.cfg.chain.isAnchorUnspent(
+					outPoint,
+					proof.anchorTx.txOut[outPoint.index].pkScript
+				))
+			)
+				fail(E.AnchorSpent, formatOutPoint(outPoint));
+		}
+		let template: VPacket;
+		if (p.burn) {
+			const key = await this.cfg.keyRing.deriveNextKey(
+				TAPROOT_ASSETS_KEY_FAMILY
+			);
+			template = forInteractiveSend(
+				unhex(p.burn.assetId),
+				BigInt(p.burn.amount),
+				{ pubKey: bip86ScriptKey(key.pubKey) },
+				0n,
+				0n,
+				0,
+				toPsbtKeyDescriptor(key),
+				chosen[0].proof.asset.version,
+				this.hrp
+			);
+		} else {
+			template = fromAddresses(addrs, 1);
+			if (p.amounts)
+				for (const out of template.outputs) {
+					if (out.address) {
+						const index = p.addresses.indexOf(encodeAddress(out.address));
+						out.amount = BigInt(p.amounts[index]);
+					}
+				}
+		}
+		const active = await createFundedPacketWithInputs(
+			template,
+			chosen,
+			this.cfg.keyRing
+		);
+		for (const pkt of active) {
+			if (p.burn) prepareBurnPacket(pkt);
+			else prepareOutputAssets(pkt);
+		}
+		const anchorIds = new Set(selected.map((a) => a.anchorOutPoint));
+		const anchored = all.filter((a) => anchorIds.has(a.anchorOutPoint));
+		for (const a of anchored)
+			if (a.reservedBy && a.reservedBy !== p.id)
+				fail(E.InsufficientBalance, 'anchor already reserved');
+		const commitments = new Map<string, TapCommitment>();
+		for (const op of anchorIds) {
+			const at = anchored.filter((a) => a.anchorOutPoint === op);
+			const c = TapCommitment.fromAssets(
+				2,
+				at.map((a) => decodeAsset(unhex(a.asset)))
+			);
+			const proof = chosen.find(
+				(x) => formatOutPoint(proofOutPoint(x.proof)) === op
+			)!.proof;
+			c.mergeAltLeaves(proof.altLeaves);
+			commitments.set(anchorOutPointKey(parseOutPoint(op)), c);
+		}
+		const passive = await createPassiveAssets(
+			this.cfg.keyRing,
+			active,
+			commitments,
+			async (asset, op) => {
+				const a = anchored.find(
+					(r) =>
+						r.anchorOutPoint === formatOutPoint(op) &&
+						r.assetId === hex(assetId(asset)) &&
+						r.scriptKey === hex(asset.scriptKey)
+				);
+				if (!a) return fail(E.ProofNotFound, 'passive asset');
+				const proof = fileLastProof(await this.proofFile(a));
+				return {
+					proof,
+					...(isPrunable(proof.asset) ? {} : { scriptKey: this.derivation(a) })
+				};
+			}
+		);
+		p.packets = [...active, ...passive.packets].map((pkt) =>
+			hex(encodePacket(pkt))
+		);
+		p.inputs = anchored;
+		p.prunedAssets = [...passive.prunedAssets].map(([anchor, assets]) => ({
+			anchor,
+			assets: assets.map((a) => hex(encodeAsset(a)))
+		}));
+		// Persist the complete selection before reserving it. A restart at this
+		// stage reuses the same packets, so it never selects different coins.
+		p.state = SendState.VirtualSign;
+		await this.save(p);
+	}
+	private packets(p: SendParcel): VPacket[] {
+		return (p.packets ?? fail(E.InvalidState)).map((x) =>
+			decodePacket(unhex(x))
+		);
+	}
+	private async reserve(p: SendParcel): Promise<void> {
+		const checked = new Set<string>();
+		for (const packet of this.packets(p))
+			for (const input of packet.inputs) {
+				const key = formatOutPoint(input.prevId.outPoint);
+				if (checked.has(key)) continue;
+				if (
+					!(await this.cfg.chain.isAnchorUnspent(
+						input.prevId.outPoint,
+						input.anchor.pkScript
+					))
+				)
+					fail(E.AnchorSpent, key);
+				checked.add(key);
+			}
+		const store = this.stores.assets;
+		if (!store.reserveAssets)
+			fail(
+				E.InvalidState,
+				'transfer asset store must implement atomic reserveAssets'
+			);
+		if (
+			!(await store.reserveAssets!(
+				p.id,
+				(p.inputs ?? []).filter((a) => !isPrunable(decodeAsset(unhex(a.asset))))
+			))
+		)
+			fail(
+				E.InsufficientBalance,
+				'selected assets changed or were reserved by another send'
+			);
+	}
+	private async signVirtual(p: SendParcel): Promise<void> {
+		// This persisted stage has no authoritative funded PSBT. Reclaim any
+		// fee reservation left by a failed attempt before funding again.
+		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
+		await this.reserve(p);
+		const packets = this.packets(p);
+		for (const pkt of packets)
+			await signVirtualTransaction(pkt, this.cfg.signer);
+		const commitments = createOutputCommitments(packets, {
+			spenderLeaves: true
+		});
+		const template = prepareAnchoringTemplate(packets);
+		for (const pkt of packets)
+			updateTaprootOutputKeys(template, pkt, commitments);
+		validateSplitRootLocators(packets);
+		validateAnchorInputs(
+			template,
+			packets,
+			new Map(
+				(p.prunedAssets ?? []).map((x) => [
+					x.anchor,
+					x.assets.map((a) => decodeAsset(unhex(a)))
+				])
+			)
+		);
+		validateAnchorOutputs(template, packets);
+		// Keep an independent snapshot: a wallet may update its template in place.
+		const fixedTx = decodeTx(encodeTx(template.tx));
+		const funded = await this.cfg.wallet.fundTransfer(
+			template,
+			p.feeRate,
+			`send:${p.id}`
+		);
+		if (
+			fixedTx.version !== funded.template.tx.version ||
+			fixedTx.lockTime !== funded.template.tx.lockTime
+		)
+			fail(E.InvalidAnchor, 'funding changed transaction version or lock time');
+		// A funding wallet cannot silently move the asset outputs or inputs.
+		for (let i = 0; i < fixedTx.txOut.length; i++) {
+			const before = fixedTx.txOut[i],
+				after = funded.template.tx.txOut[i];
+			if (
+				!after ||
+				after.value !== before.value ||
+				!after.pkScript.equals(before.pkScript)
+			)
+				fail(E.InvalidAnchor, 'funding changed an asset output');
+		}
+		for (let i = 0; i < fixedTx.txIn.length; i++)
+			if (
+				!funded.template.tx.txIn[i] ||
+				fixedTx.txIn[i].sequence !== funded.template.tx.txIn[i].sequence ||
+				formatOutPoint(fixedTx.txIn[i].prevOut) !==
+					formatOutPoint(funded.template.tx.txIn[i].prevOut)
+			)
+				fail(E.InvalidAnchor, 'funding changed an asset input');
+		p.packets = packets.map((pkt) => hex(encodePacket(pkt)));
+		p.template = serialize(funded.template);
+		p.psbt = funded.psbt;
+		p.state = SendState.AnchorSign;
+		await this.save(p);
+	}
+	private async signAnchor(p: SendParcel): Promise<void> {
+		if (!p.signedTx)
+			p.signedTx = hex(
+				encodeTx(
+					await this.cfg.wallet.signTransfer(p.psbt ?? fail(E.InvalidState))
+				)
+			);
+		p.state = SendState.VerifyPreBroadcast;
+		await this.save(p);
+	}
+	private checkAnchor(p: SendParcel): void {
+		const template = deserialize<AnchorTemplate>(
+			p.template ?? fail(E.InvalidState)
+		);
+		const final = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
+		const before = template.tx;
+		const packets = this.packets(p);
+		const anchors = new Set(
+			packets.flatMap((packet) =>
+				packet.inputs.map((input) => formatOutPoint(input.prevId.outPoint))
+			)
+		);
+		if (
+			final.version !== before.version ||
+			final.lockTime !== before.lockTime ||
+			final.txIn.length !== before.txIn.length ||
+			final.txOut.length !== before.txOut.length
+		)
+			fail(E.InvalidAnchor, 'signed transaction changed funded transaction');
+		for (let i = 0; i < before.txIn.length; i++) {
+			const original = before.txIn[i],
+				signed = final.txIn[i];
+			const key = formatOutPoint(original.prevOut);
+			if (
+				key !== formatOutPoint(signed.prevOut) ||
+				original.sequence !== signed.sequence ||
+				(original.signatureScript.length > 0 &&
+					!signed.signatureScript.equals(original.signatureScript)) ||
+				(anchors.has(key) && signed.signatureScript.length > 0)
+			)
+				fail(E.InvalidAnchor, 'signed transaction changed funded input');
+		}
+		for (let i = 0; i < before.txOut.length; i++) {
+			const original = before.txOut[i],
+				signed = final.txOut[i];
+			if (
+				original.value !== signed.value ||
+				!original.pkScript.equals(signed.pkScript)
+			)
+				fail(E.InvalidAnchor, 'signed transaction changed funded output');
+		}
+		// Fee inputs can gain a scriptSig during P2PKH or nested-SegWit
+		// finalization. The proof uses the resulting final transaction ID.
+		validateAnchorOutputs({ ...template, tx: final }, packets);
+	}
+	private async confirm(p: SendParcel): Promise<void> {
+		const block = await this.cfg.chain.waitForConfirmation(
+			decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)))
+		);
+		const merkle =
+			block.txMerkleProof ??
+			(block.transactions && block.txIndex !== undefined
+				? newTxMerkleProof(block.transactions, block.txIndex)
+				: fail(E.InvalidAnchor, 'missing transaction merkle proof'));
+		p.block = {
+			header: hex(encodeBlockHeader(block.header)),
+			height: block.height,
+			merkleProof: hex(encodeTxMerkleProof(merkle))
+		};
+		p.state = SendState.StorePostAnchorTxConf;
+		await this.save(p);
+	}
+	private async storeProofs(p: SendParcel): Promise<void> {
+		let stored = p.block ?? fail(E.InvalidState);
+		try {
+			await this.cfg.chain.verifyHeader(
+				decodeBlockHeader(unhex(stored.header)),
+				stored.height
+			);
+		} catch {
+			await this.confirm(p);
+			stored = p.block!;
+		}
+		const packets = this.packets(p);
+		const commitments = createOutputCommitments(packets, {
+			noSTXOProofs: true
+		});
+		const template = deserialize<AnchorTemplate>(
+			p.template ?? fail(E.InvalidState)
+		);
+		const finalTx = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
+		const records: OwnedAssetRecord[] = [];
+		const proofs: NonNullable<SendParcel['proofs']> = [];
+		const receives = await this.stores.receives.listReceives();
+		for (const pkt of packets) {
+			const files: File[] = [];
+			for (const input of pkt.inputs) {
+				const a =
+					p.inputs?.find(
+						(r) =>
+							r.anchorOutPoint === formatOutPoint(input.prevId.outPoint) &&
+							r.assetId === hex(input.prevId.id) &&
+							r.scriptKey === hex(input.prevId.scriptKey)
+					) ?? fail(E.ProofNotFound);
+				files.push(await this.proofFile(a));
+			}
+			for (let outIndex = 0; outIndex < pkt.outputs.length; outIndex++) {
+				const output = pkt.outputs[outIndex];
+				const proof = createProofSuffix({
+					finalTx,
+					template,
+					block: {
+						header: decodeBlockHeader(unhex(stored.header)),
+						height: stored.height,
+						txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+					},
+					vPkt: pkt,
+					outputCommitments: commitments,
+					outIndex,
+					additionalInputs: files.slice(1),
+					allPackets: packets
+				});
+				const file = decodeFile(encodeFile(files[0]));
+				appendProof(file, proof);
+				await verifyFile(file, this.verifierContext());
+				const locator = locatorOf(proof);
+				const address = p.addresses.find((str) => {
+					const addr = decodeAddress(str);
+					return (
+						addr.version === AddressVersion.V2
+							? deriveUniqueScriptKey(addr.scriptKey, assetId(proof.asset))
+							: addr.scriptKey
+					)
+						.subarray(1)
+						.equals(proof.asset.scriptKey.subarray(1));
+				});
+				proofs.push({
+					locator,
+					file: hex(encodeFile(file)),
+					...(address ? { address } : {})
+				});
+				const received = receives.find((r) => {
+					const addr = decodeAddress(r.address);
+					return (
+						addr.version === AddressVersion.V2
+							? deriveUniqueScriptKey(addr.scriptKey, assetId(proof.asset))
+							: addr.scriptKey
+					)
+						.subarray(1)
+						.equals(proof.asset.scriptKey.subarray(1));
+				});
+				const existing = p.inputs?.find(
+					(a) =>
+						a.assetId === locator.assetId && a.scriptKey === locator.scriptKey
+				);
+				const script = output.scriptKey.tweakedScriptKey?.rawKey;
+				const anchor = output.anchorOutputBip32Derivation[0];
+				const scriptKeyDescriptor = script
+					? keyRecord(fromPsbtKeyDescriptor(script))
+					: received?.scriptKey ?? existing?.scriptKeyDescriptor;
+				const anchorKeyDescriptor = anchor
+					? keyRecord(fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor)))
+					: received?.anchorKey;
+				const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
+				records.push({
+					...locator,
+					name: proof.asset.genesis.tag,
+					type: proof.asset.genesis.type,
+					amount: proof.asset.amount.toString(),
+					asset: hex(encodeAsset(proof.asset)),
+					scriptKeyDescriptor,
+					anchorKeyDescriptor,
+					watchOnly: !owned,
+					spent: isBurn(proof.asset) || isUnSpendable(proof.asset),
+					...(output.scriptKey.tweakedScriptKey?.tweak.length
+						? { scriptKeyTweak: hex(output.scriptKey.tweakedScriptKey.tweak) }
+						: existing?.scriptKeyTweak
+						? { scriptKeyTweak: existing.scriptKeyTweak }
+						: received &&
+						  decodeAddress(received.address).version === AddressVersion.V2
+						? {
+								scriptKeyTweak: hex(uniqueScriptKeyTweak(assetId(proof.asset)))
+						  }
+						: {})
+				});
+			}
+		}
+		// Verify every output before changing any balance. Repeating these
+		// idempotent writes after a crash is safe.
+		for (const f of proofs)
+			await this.stores.proofs.putProofFile(
+				f.locator.assetId,
+				f.locator.scriptKey,
+				unhex(f.file),
+				f.locator.anchorOutPoint
+			);
+		for (const a of p.inputs ?? [])
+			await this.stores.assets.putAsset({
+				...a,
+				spent: true,
+				reservedBy: undefined
+			});
+		for (const a of records) {
+			await this.stores.assets.putAsset(a);
+			if (!a.watchOnly && !a.spent)
+				await this.cfg.wallet.protectAnchor?.(a.anchorOutPoint);
+		}
+		for (const op of new Set((p.inputs ?? []).map((a) => a.anchorOutPoint)))
+			await this.cfg.wallet.releaseAnchor?.(op);
+		await this.stores.anchors.putAnchor({
+			id: p.id,
+			signedTx: p.signedTx!,
+			confirmed: true
+		});
+		p.proofs = proofs;
+		p.state = SendState.TransferProofs;
+		await this.save(p);
+	}
+	private async deliver(p: SendParcel): Promise<void> {
+		const groups = new Map<string, NonNullable<SendParcel['proofs']>>();
+		for (const f of p.proofs ?? []) {
+			if (!f.address || f.delivered) continue;
+			const key = `${f.address}:${f.locator.anchorOutPoint}`;
+			groups.set(key, [...(groups.get(key) ?? []), f]);
+		}
+		for (const files of groups.values()) {
+			const address = decodeAddress(files[0].address!);
+			const courier = this.courier(address.proofCourierAddr);
+			if (courier.deliverProofs)
+				await courier.deliverProofs(
+					files.map((f) => ({ locator: f.locator, file: unhex(f.file) })),
+					address
+				);
+			else
+				for (const f of files)
+					await courier.deliverProof(f.locator, unhex(f.file), address);
+			for (const f of files) f.delivered = true;
+			await this.save(p);
+		}
+		p.state = SendState.Complete;
+		await this.save(p);
+	}
+	async exportProof(
+		assetIdBytes: Buffer,
+		scriptKey: Buffer,
+		anchorOutPoint?: string
+	): Promise<Buffer> {
+		return (
+			(await this.stores.proofs.getProofFile(
+				hex(assetIdBytes),
+				hex(scriptKey),
+				anchorOutPoint
+			)) ?? fail(E.ProofNotFound)
+		);
+	}
+	importProof(
+		bytes: Buffer,
+		ownership?: Ownership,
+		groupProofs: readonly Buffer[] = []
+	): Promise<OwnedAssetRecord> {
+		return this.locked(() => this.importChecked(bytes, ownership, groupProofs));
+	}
+	/** Verifies before writing anything. Unknown ownership imports as watch-only. */
+	private async importChecked(
+		bytes: Buffer,
+		ownership?: Ownership,
+		groupProofs: readonly Buffer[] = []
+	): Promise<OwnedAssetRecord> {
+		const file = decodeFile(bytes);
+		await this.verifyFiles([file], groupProofs.map(decodeFile));
+		const p = fileLastProof(file);
+		const locator = locatorOf(p);
+		if (ownership) {
+			if (
+				!(await this.cfg.keyRing.isLocalKey(ownership.scriptKey)) ||
+				!(await this.cfg.keyRing.isLocalKey(ownership.anchorKey)) ||
+				!(
+					ownership.scriptKeyTweak
+						? taprootOutputKey(
+								ownership.scriptKey.pubKey,
+								ownership.scriptKeyTweak
+						  )
+						: bip86ScriptKey(ownership.scriptKey.pubKey)
+				)
+					.subarray(1)
+					.equals(p.asset.scriptKey.subarray(1)) ||
+				!ownership.anchorKey.pubKey
+					.subarray(1)
+					.equals(p.inclusionProof.internalKey.subarray(1))
+			)
+				fail(E.NotOwned);
+		}
+		const outPoint = proofOutPoint(p);
+		const unspent = await this.cfg.chain.isAnchorUnspent(
+			outPoint,
+			p.anchorTx.txOut[outPoint.index].pkScript
+		);
+		const prior = (await this.stores.assets.listAssets()).find(
+			(a) => recordKey(a) === recordKey(locator)
+		);
+		const record: OwnedAssetRecord = {
+			...prior,
+			...locator,
+			name: p.asset.genesis.tag,
+			type: p.asset.genesis.type,
+			amount: p.asset.amount.toString(),
+			asset: hex(encodeAsset(p.asset)),
+			watchOnly: ownership ? false : prior?.watchOnly ?? true,
+			spent:
+				!unspent || prior?.spent || isBurn(p.asset) || isUnSpendable(p.asset),
+			...(ownership
+				? {
+						scriptKeyDescriptor: keyRecord(ownership.scriptKey),
+						anchorKeyDescriptor: keyRecord(ownership.anchorKey),
+						...(ownership.scriptKeyTweak
+							? { scriptKeyTweak: hex(ownership.scriptKeyTweak) }
+							: {})
+				  }
+				: {})
+		};
+		await this.stores.proofs.putProofFile(
+			locator.assetId,
+			locator.scriptKey,
+			bytes,
+			locator.anchorOutPoint
+		);
+		await this.stores.assets.putAsset({ ...prior, ...record });
+		if (ownership && !record.spent)
+			await this.cfg.wallet.protectAnchor?.(record.anchorOutPoint);
+		return record;
+	}
+	/** Starts a new receipt for a reusable V2 address after its previous receipt completed. */
+	async receiveNext(address: TapAddress): Promise<ReceiveRecord> {
+		if (address.version !== AddressVersion.V2)
+			return fail(E.InvalidRequest, 'only V2 addresses can be reused');
+		const id = encodeAddress(address);
+		await this.locked(async () => {
+			const r =
+				(await this.stores.receives.getReceive(id)) ?? fail(E.AddressNotFound);
+			if (r.state !== ReceiveState.Complete) return;
+			r.previousLocators = [
+				...(r.previousLocators ?? []),
+				...(r.proofs ?? []).map((f) => f.locator)
+			];
+			r.locator = undefined;
+			r.file = undefined;
+			r.proofs = undefined;
+			r.state = ReceiveState.Registered;
+			await this.stores.receives.putReceive(r);
+		}, `receive:${id}`);
+		return this.receive(address);
+	}
+	/** Advances one registered address through chain detection, verification and import. */
+	receive(
+		address: TapAddress,
+		target: ReceiveState = ReceiveState.Complete
+	): Promise<ReceiveRecord> {
+		const id = encodeAddress(address);
+		return this.locked(async () => {
+			const r =
+				(await this.stores.receives.getReceive(id)) ?? fail(E.AddressNotFound);
+			const courier = this.courier(address.proofCourierAddr);
+			while (r.state < target) {
+				if (r.state === ReceiveState.Registered) {
+					if (address.version === AddressVersion.V2) {
+						if (!courier.receiveAddress && !courier.receiveAddressProofs)
+							fail(E.CourierRequired, 'V2 mailbox receiver');
+						const results = courier.receiveAddressProofs
+							? await courier.receiveAddressProofs(address, r.previousLocators)
+							: [await courier.receiveAddress!(address)];
+						if (!results.length) fail(E.ProofNotFound);
+						r.proofs = results.map((f) => ({ ...f, file: hex(f.file) }));
+						r.locator = results[0].locator;
+						r.file = hex(results[0].file);
+						await this.stores.mailboxes.putMailbox({
+							id,
+							data: JSON.stringify(r.proofs)
+						});
+					} else {
+						const found = await this.cfg.chain.waitForOutput(
+							addressPkScript(address, decodeGenesis(unhex(r.genesis)))
+						);
+						r.locator = {
+							assetId: hex(address.assetId),
+							scriptKey: hex(address.scriptKey),
+							anchorOutPoint: formatOutPoint({
+								hash: txid(found.tx),
+								index: found.outputIndex
+							}),
+							...(address.groupKey ? { groupKey: hex(address.groupKey) } : {})
+						};
+					}
+					r.state = ReceiveState.Located;
+					await this.stores.receives.putReceive(r);
+				} else if (r.state === ReceiveState.Located) {
+					const files = r.proofs ?? [
+						{
+							locator: r.locator!,
+							file: r.file ?? hex(await courier.receiveProof(r.locator!))
+						}
+					];
+					const groups = await this.verifyFiles(
+						files.map((f) => decodeFile(unhex(f.file))),
+						[],
+						courier.receiveGroupProof?.bind(courier)
+					);
+					r.groupProofs = groups.map((f) => hex(encodeFile(f)));
+					const seen = new Set((r.previousLocators ?? []).map(recordKey));
+					let amount = 0n;
+					for (const f of files) {
+						const key = recordKey(f.locator);
+						if (seen.has(key)) fail(E.InvalidProof, 'duplicate receive proof');
+						seen.add(key);
+						const file = decodeFile(unhex(f.file));
+						const proof = fileLastProof(file);
+						const script =
+							address.version === AddressVersion.V2
+								? deriveUniqueScriptKey(address.scriptKey, assetId(proof.asset))
+								: address.scriptKey;
+						if (
+							recordKey(locatorOf(proof)) !== recordKey(f.locator) ||
+							!proof.asset.scriptKey.subarray(1).equals(script.subarray(1)) ||
+							(!address.assetId.equals(Buffer.alloc(32)) &&
+								!assetId(proof.asset).equals(address.assetId)) ||
+							(address.groupKey &&
+								!proof.asset.groupKey?.groupPubKey.equals(address.groupKey)) ||
+							!proof.inclusionProof.internalKey
+								.subarray(1)
+								.equals(address.internalKey.subarray(1))
+						)
+							fail(E.InvalidProof, 'proof does not match receive address');
+						amount += proof.asset.amount;
+					}
+					if (
+						amount <= 0n ||
+						(address.amount !== 0n && amount !== address.amount)
+					)
+						fail(E.InvalidProof, 'received amount differs from address');
+					r.proofs = files;
+					r.file = files[0].file;
+					r.state = ReceiveState.Verified;
+					await this.stores.receives.putReceive(r);
+				} else if (r.state === ReceiveState.Verified) {
+					for (const f of r.proofs!)
+						await this.locked(() =>
+							this.importChecked(
+								unhex(f.file),
+								{
+									scriptKey: keyFromRecord(r.scriptKey),
+									anchorKey: keyFromRecord(r.anchorKey),
+									...(address.version === AddressVersion.V2
+										? {
+												scriptKeyTweak: uniqueScriptKeyTweak(
+													unhex(f.locator.assetId)
+												)
+										  }
+										: {})
+								},
+								(r.groupProofs ?? []).map(unhex)
+							)
+						);
+					if (address.version === AddressVersion.V2) {
+						await courier.acknowledgeAddress?.(
+							address,
+							r.proofs!.map((f) => ({ ...f, file: unhex(f.file) }))
+						);
+						await this.stores.mailboxes.removeMailbox(id);
+					}
+					r.state = ReceiveState.Complete;
+					await this.stores.receives.putReceive(r);
+				}
+			}
+			return r;
+		}, `receive:${id}`);
+	}
+	async listAssets(): Promise<OwnedAssetRecord[]> {
+		return this.stores.assets.listAssets();
+	}
+	async listBalances(): Promise<AssetBalance[]> {
+		const by = new Map<string, AssetBalance>();
+		for (const a of await this.stores.assets.listAssets()) {
+			if (a.spent || a.watchOnly || isPrunable(decodeAsset(unhex(a.asset))))
+				continue;
+			const b = by.get(a.assetId) ?? {
+				assetId: a.assetId,
+				name: a.name,
+				type: a.type,
+				...(a.groupKey ? { groupKey: a.groupKey } : {}),
+				balance: 0n
+			};
+			b.balance += BigInt(a.amount);
+			by.set(a.assetId, b);
+		}
+		return [...by.values()];
+	}
+}

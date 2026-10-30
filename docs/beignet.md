@@ -1,0 +1,212 @@
+# Using Taproot Assets with Beignet
+
+The adapter lives in the private workspace package `@ts-tap/beignet`. It
+uses Beignet 0.36.1 and the public APIs of `ts-tap`. Private keys remain in
+Beignet's process, behind the adapter's signer. Nothing under the core
+library's `src/` imports Node built-ins.
+
+## Run the examples
+
+Install a supported Node version and Docker with Compose, then run:
+
+```sh
+npm ci
+npm run regtest
+```
+
+The command builds both packages, starts the isolated `ts-tap-regtest`
+Compose project, funds regtest wallets, runs the Go URI comparison, and
+executes the examples and interoperability assertions. The stack builds
+tapd from `0ab6c01c0885b7ffb850efd142b17a1eabe39439`, the exact vector pin.
+It uses Bitcoin Core 31.0, Electrs 0.10.10 and lnd v0.20.0-beta.
+
+The pinned tapd has a WebSocket routing defect: its proxy is not told that
+mailbox receipt is bidirectional, so it closes the request after the initial
+message, before the client can answer the authentication challenge. The
+image applies [`tapd-mailbox-websocket.patch`](../docker/tapd-mailbox-websocket.patch)
+to register that one streaming route. It does not change asset rules,
+cryptography, RPC messages or proof encodings. V2 interop evidence therefore
+uses the pinned protocol with this explicit transport fix. A separately
+hosted tapd needs this fix or an equivalent working bidirectional transport.
+
+Only loopback ports are published: Bitcoin RPC 18443, Electrum 60401,
+tapd REST 18089 and tapd gRPC 10029. The script trusts the test server's
+own TLS certificate through `NODE_EXTRA_CA_CERTS`. No global TLS check is
+disabled. Credentials in the Compose file are only for this local regtest.
+
+The examples in [`run.ts`](../examples/run.ts) assert:
+
+1. A normal mint with JSON metadata and decimal display, a collectible,
+   balances, and tapd verification of the minted proof.
+2. A new asset group and reissuance into that group.
+3. An address created by wallet A, a send from B, and verified receipt by A.
+4. A partial transfer with change, then a second transfer spending that change.
+5. A burn that reduces the spendable balance and produces valid proofs.
+6. Proof export and verified import into a fresh wallet instance.
+7. Rebuilding mint and send adapters after broadcast and completing the same
+   transactions from the saved stores.
+
+[`interop.cjs`](../examples/interop.cjs) checks interoperability with the
+stack's tapd. All examples import the public packages and are independent
+of the unit-test fixtures. A failed assertion produces a nonzero exit code.
+The seven scenarios use a P2PKH wallet and a wrapped SegWit wallet, so signed
+fee inputs also exercise changes to the transaction ID. The interoperability
+wallet uses native SegWit. Adapter tests additionally cover P2TR fee inputs
+and change.
+
+`npm run regtest:stop` stops only this Compose project and preserves its
+volumes. A later run reuses the chain. Use fresh temporary seeds for examples;
+do not put a real wallet seed into the regtest scripts.
+
+## Construct an adapter
+
+```ts
+import { asset, tapfreighter } from 'ts-tap';
+import { createBeignetAdapter, MemoryKeyIndexStore } from '@ts-tap/beignet';
+
+const stores = tapfreighter.memoryFreighterStores();
+const keyIndexes = new MemoryKeyIndexStore();
+const tap = createBeignetAdapter(wallet, { stores, keyIndexes });
+
+await tap.minter.queue({
+	name: 'App credits',
+	type: asset.AssetType.Normal,
+	amount: 1000n
+});
+const pending = await tap.minter.finalize({ feeRate: 1 });
+await tap.minter.waitForConfirmation(pending.batchId);
+```
+
+The `wallet` is a connected, funded Beignet `Wallet`. On regtest, a miner
+must produce a block between broadcasting and waiting for confirmation.
+Amounts are `bigint` in base asset units, not floating-point decimal amounts.
+
+For transfers, configure `courier(uri)` and optionally `proofPublisher`.
+[`connectAdapter`](../examples/helpers.ts) is a complete runnable example:
+it supplies `UniverseRpcCourier`, injected `fetch`, a WebSocket mailbox
+transport and Beignet's cryptography. The courier URI in an address identifies
+tapd's gRPC endpoint; the explicit REST `endpoint` maps that service to its
+HTTP gateway. The local Docker endpoint mapping is only for the example.
+
+```ts
+const recipient = await receiver.freighter.createAddress({
+	genesis,
+	amount: 250n,
+	version: 1,
+	proofCourierAddr: 'universerpc://tapd:10029'
+});
+const parcel = await sender.freighter.send({
+	addresses: [recipient],
+	feeRate: 1
+});
+// After the anchor confirms:
+await sender.freighter.waitForConfirmation(parcel.id);
+await receiver.freighter.receive(recipient);
+```
+
+V0/V1 receipt watches the predicted script. V2 receipt uses the authenticated
+mailbox to discover the anchor and per-asset script key. Use an
+`authmailbox+universerpc` courier and the mailbox configuration in the helper
+for V2. `hashmail` delivery is intentionally unsupported and fails with a
+stable `TapError` code. A decodable address is not evidence that its courier
+can be used.
+
+## Interface mapping
+
+| Core capability                | Beignet implementation                                                                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `KeyRing`, `AssetSigner`       | BIP32 derivation and Schnorr signing through `BeignetKeys`                                           |
+| `WalletAnchor`                 | `buildPsbt`, fixed anchor-script replacement, signing and `broadcastTransaction`                     |
+| `TransferWallet`               | Preserve asset inputs and outputs, add Beignet fee inputs/change, sign the committed Taproot root    |
+| `ChainBridge`, `TransferChain` | Electrum transaction history, unspent anchors, block headers, merkle proofs and confirmation polling |
+| Anchor protection              | Tagged `freezeUtxoIfUnfrozen` and `unfreezeUtxoIfTagged`                                             |
+| Mailbox signer and ECDH        | Host key lookup, raw challenge signatures and ECDH within the adapter                                |
+| ECIES AEAD                     | Beignet ChaCha20-Poly1305 with the core HChaCha20 derivation for XChaCha20                           |
+| Storage                        | Explicit async stores supplied by the host, with in-memory defaults                                  |
+
+The adapter can fund foreign-anchor templates and sign their Taproot tweaks
+using existing public Beignet and bitcoinjs APIs. It therefore does not need
+an upstream Beignet release or patch for these operations. Adapter tests
+exercise real Beignet Wallet instances, including ordinary coin selection
+excluding protected anchors and rejection of forged previous-output values.
+
+## Key paths and recovery
+
+TAP keys use `m/2121017'/coin_type'/account'/family'/0/index`, with family 212 for the
+asset keys. The separate hardened purpose avoids Beignet Lightning's
+`m/1017'` namespace without reserving or changing a Lightning channel index.
+The virtual packet carries the protocol's logical family/index descriptor;
+the adapter maps that descriptor to its own physical derivation path.
+
+Back up the wallet seed, this derivation path, the next key indexes, asset
+records and proofs. A seed alone does not reconstruct off-chain asset provenance. Do not
+restore an old key-index counter over a newer wallet. `reserveNext` must be
+atomic and durable before it returns. Use the same `KeyIndexStore` when
+rebuilding an adapter.
+
+## Persistence and restart
+
+The examples rebuild adapters from the same in-memory stores. This proves
+state-machine restart behavior but does not persist data across an operating
+system process exit. Applications need durable implementations of
+`FreighterStores` and `KeyIndexStore` for that guarantee.
+
+Records contain JSON-safe strings and numbers, with byte fields encoded as
+hex and asset amounts as decimal strings. Proof files are binary. Store each
+record atomically. Asset and proof identities include the anchor outpoint,
+so multiple receipts at one reusable script key cannot overwrite each other.
+Asset upserts must preserve existing spent state and retain an existing
+reservation while the asset remains unspent, even when a receipt is replayed.
+Implement the asset store's `reserveAssets` as one atomic compare-and-set over
+all expected records. Reject spent or watch-only assets and reservations
+owned by another parcel. A per-record loop is not an atomic reservation.
+
+Use one active writer for each wallet's flow stores. A signed anchor is
+stored before broadcast. Retrying after a network failure rebroadcasts the
+same transaction rather than funding another one. Keep failed or timed-out
+parcels and call `resume` after restoring their dependencies. Proof delivery
+occurs after confirmation and can be retried independently of the Bitcoin
+transaction.
+
+The Beignet adapter reserves Bitcoin fee inputs with tagged freezes under
+the wallet's public send lock. Mint and send flows supply a stable operation
+ID, retain reservations across restart and uncertain broadcasts, and release
+their own tags after a successful or already-known broadcast. A retry that
+has not persisted a funded transaction can reclaim its previous reservation.
+Persist Beignet's coin-control state together with the flow stores; an
+in-memory Beignet wallet cannot preserve these reservations across process
+exit. Applications calling `fundGenesis` or `fundTransfer` directly must
+supply a stable `reservationId` and manage `releaseFunding` at the same safe
+boundaries. Ordinary Beignet sends skip reserved fee coins as well as protected
+asset anchors.
+
+Waiting receives and confirmed sends use separate operation locks, so a
+background receive can run while another transfer is funded. Coin selection
+and reservations remain coordinated across operations sharing the stores.
+
+Proof imports are verified before mutation. Importing a valid proof without
+ownership information is watch-only; it must not inflate spendable balances.
+To recover spendable assets, supply the matching script and anchor key
+descriptors. For V2 assets, also restore the record's `scriptKeyTweak` as a
+`Buffer` in the ownership argument. Reissuance into an unknown group requires
+the public group-anchor proof files as `importProof`'s third argument, or a
+configured `groupProofResolver`.
+
+Imports check the final anchor against the chain's current unspent outputs.
+A valid proof for an already-spent anchor is retained as historical evidence
+with `spent: true` and excluded from spendable balances. Sending also checks
+selected anchors before funding. Never clear spent state merely because an
+old proof is imported.
+
+MS-SMT trees remain synchronous because they are deterministic in-memory
+computations rebuilt from stored assets and proofs. Database reads and writes
+belong to the async stores at state-machine boundaries, not to each of the
+256 tree levels. This also keeps proof verification and the pinned codecs
+compatible with React Native.
+
+## Scope
+
+The implementation covers the on-chain lifecycle. Channels, RFQ, channel-only
+allocations, operating a universe server, federation synchronization and npm
+publication are separate projects. This code has not had the independent
+security review required for real-value deployment.

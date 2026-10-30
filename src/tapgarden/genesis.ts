@@ -47,7 +47,11 @@ export const keyFromRecord = (r: KeyRecord): KeyDescriptor => ({
 /** The BIP 86 script key of a raw key, tapd's NewScriptKeyBip86. */
 export const bip86ScriptKey = (rawKey: Buffer): Buffer => {
 	const x = toXOnly(parseCompressedPubKey(rawKey, 'script key'));
-	return tweakPubKey(x, taggedHash('TapTweak', x));
+	// Go round-trips the tweaked point through Schnorr serialization.
+	return Buffer.concat([
+		Buffer.from([0x02]),
+		tweakPubKey(x, taggedHash('TapTweak', x)).subarray(1)
+	]);
 };
 
 /** How the group witness of an asset is signed. */

@@ -1,0 +1,925 @@
+import { expect } from 'chai';
+import { createCipheriv, createDecipheriv } from 'crypto';
+import {
+	AuthMailbox,
+	CourierErrorCode,
+	CourierHttp,
+	MemoryCourier,
+	UniverseRpcCourier,
+	decodeSendFragment,
+	decryptEcies,
+	deriveUniqueScriptKey,
+	encodeSendFragment,
+	fragmentFromProof,
+	encryptEcies,
+	hChaCha20,
+	locatorKey,
+	openFragment,
+	proofLocator,
+	removeMessageChallenge,
+	sealFragment,
+	type ChaCha20Poly1305,
+	type CourierFetch,
+	type EcdhProvider,
+	type FetchResponse,
+	type MailboxMessage,
+	type MailboxStream,
+	type MailboxTransport,
+	type SendFragment,
+	type RetryOptions
+} from '../../src/courier';
+import { ecc } from '../../src/crypto';
+import { sha256, ByteWriter } from '../../src/encoding';
+import {
+	decodeFile,
+	decodeProof,
+	encodeFile,
+	encodeProof,
+	fileProofAt,
+	anchorOutputKey,
+	verifyFile,
+	fileLastProof,
+	newFile,
+	txid,
+	type Proof,
+	type File
+} from '../../src/proof';
+import { isTapError } from '../../src/errors';
+import {
+	formatOutPoint,
+	genesisId,
+	tapCommitmentKey,
+	assetCommitmentKey
+} from '../../src/asset';
+import { newAddress, type TapAddress } from '../../src/address';
+import { TapCommitment } from '../../src/commitment';
+import { readTestdata } from '../helpers';
+
+const aead: ChaCha20Poly1305 = {
+	encrypt(key, nonce, plaintext, aad): Buffer {
+		const cipher = createCipheriv('chacha20-poly1305', key, nonce, {
+			authTagLength: 16
+		});
+		cipher.setAAD(aad, { plaintextLength: plaintext.length });
+		return Buffer.concat([
+			cipher.update(plaintext),
+			cipher.final(),
+			cipher.getAuthTag()
+		]);
+	},
+	decrypt(key, nonce, ciphertext, aad): Buffer {
+		const cipher = createDecipheriv('chacha20-poly1305', key, nonce, {
+			authTagLength: 16
+		});
+		cipher.setAAD(aad, { plaintextLength: ciphertext.length - 16 });
+		cipher.setAuthTag(ciphertext.subarray(-16));
+		return Buffer.concat([
+			cipher.update(ciphertext.subarray(0, -16)),
+			cipher.final()
+		]);
+	}
+};
+const scalar = Buffer.alloc(32, 3);
+const receiver = Buffer.from(ecc.pointFromScalar(scalar, true)!);
+const ephemeral = Buffer.alloc(32, 7);
+const pub = Buffer.from(ecc.pointFromScalar(ephemeral, true)!);
+const ecdh: EcdhProvider = {
+	async ephemeralEcdh(remote) {
+		return {
+			publicKey: pub,
+			sharedSecret: sha256(
+				Buffer.from(ecc.pointMultiply(remote, ephemeral, true)!)
+			)
+		};
+	},
+	async ecdh(_receiver, remote) {
+		return sha256(Buffer.from(ecc.pointMultiply(remote, scalar, true)!));
+	},
+	async randomBytes(length) {
+		return Buffer.alloc(length, 9);
+	}
+};
+const assertCode = async (
+	fn: () => Promise<unknown>,
+	code: string
+): Promise<void> => {
+	try {
+		await fn();
+	} catch (error) {
+		expect(isTapError(error, code), String(error)).to.equal(true);
+		return;
+	}
+	throw new Error(`expected ${code}`);
+};
+const loadFile = (): Buffer =>
+	Buffer.from(readTestdata('proof-file.hex').trim(), 'hex');
+const sampleProof = (): Proof =>
+	decodeProof(Buffer.from(readTestdata('proof.hex').trim(), 'hex'));
+
+class MockUniverse {
+	readonly calls: {
+		url: string;
+		method: string;
+		body?: { asset_leaf: { proof: string } };
+	}[] = [];
+	readonly proofs = new Map<string, string>();
+	failures: number[] = [];
+	readonly fetch: CourierFetch = async (url, init) => {
+		const body = init.body ? JSON.parse(init.body) : undefined;
+		this.calls.push({ url, method: init.method, body });
+		const status = this.failures.shift();
+		if (status) return { ok: false, status, json: async () => ({}) };
+		if (url.endsWith('/info'))
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({ runtime_id: 'test' })
+			};
+		if (body) this.proofs.set(url, body.asset_leaf.proof);
+		const proof = this.proofs.get(url);
+		return {
+			ok: !!proof,
+			status: proof ? 200 : 404,
+			json: async () => ({ asset_leaf: { proof } })
+		};
+	};
+}
+const courier = (server: MockUniverse): UniverseRpcCourier =>
+	new UniverseRpcCourier('universerpc://localhost:10029', {
+		fetch: server.fetch,
+		endpoint: 'http://localhost:8089',
+		retry: { attempts: 1 }
+	});
+
+describe('courier ECIES', () => {
+	it('matches the HChaCha20 draft test vector', () => {
+		expect(
+			hChaCha20(
+				Buffer.from(
+					'000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+					'hex'
+				),
+				Buffer.from('000000090000004a0000000031415927', 'hex')
+			).toString('hex')
+		).to.equal(
+			'82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc'
+		);
+	});
+	it('round trips with ECDH, HKDF and XChaCha20 and authenticates every part', async () => {
+		const message = Buffer.from('receiver needs this fragment');
+		const sealed = await sealFragment(receiver, message, ecdh, aead);
+		expect(sealed.subarray(0, 2).toString('hex')).to.equal('0121');
+		expect(sealed.subarray(2, 35)).to.deep.equal(pub);
+		expect(await openFragment(receiver, sealed, ecdh, aead)).to.deep.equal(
+			message
+		);
+		for (const offset of [4, 36, sealed.length - 1]) {
+			const corrupt = Buffer.from(sealed);
+			corrupt[offset] ^= 1;
+			await assertCode(
+				() =>
+					decryptEcies(
+						sha256(Buffer.from(ecc.pointMultiply(receiver, ephemeral, true)!)),
+						corrupt,
+						aead
+					),
+				CourierErrorCode.Decryption
+			);
+		}
+		await assertCode(
+			() => openFragment(receiver, sealed.subarray(0, 60), ecdh, aead),
+			CourierErrorCode.InvalidCiphertext
+		);
+		await assertCode(
+			() => decryptEcies(Buffer.alloc(32), sealed, aead),
+			CourierErrorCode.Decryption
+		);
+	});
+	it('rejects unsupported versions and oversized associated data', async () => {
+		await assertCode(
+			() => decryptEcies(Buffer.alloc(32), Buffer.alloc(100, 2), aead),
+			CourierErrorCode.InvalidCiphertext
+		);
+		await assertCode(
+			() =>
+				encryptEcies(
+					Buffer.alloc(32),
+					Buffer.alloc(0),
+					Buffer.alloc(256),
+					Buffer.alloc(24),
+					aead
+				),
+			CourierErrorCode.InvalidCiphertext
+		);
+	});
+});
+
+describe('universe courier', () => {
+	it('posts transition proofs with pinned REST keys and reconstructs their provenance', async () => {
+		const server = new MockUniverse();
+		const service = courier(server);
+		const bytes = loadFile();
+		const file = decodeFile(bytes);
+		const loc = proofLocator(fileLastProof(file));
+		await service.deliverProof(loc, bytes);
+		const received = await service.receiveProof(loc);
+		expect(received).to.deep.equal(bytes);
+		const first = server.calls[0];
+		const p = decodeProof(file.proofs[0].proofBytes);
+		const point = formatOutPoint({
+			hash: txid(p.anchorTx),
+			index: p.inclusionProof.outputIndex
+		}).split(':');
+		expect(first.url).to.equal(
+			`http://localhost:8089/v1/taproot-assets/universe/proofs/asset-id/${
+				proofLocator(p).assetId
+			}/${point[0]}/${point[1]}/${p.asset.scriptKey.toString('hex')}`
+		);
+		expect(first.body).to.not.have.property('key');
+		expect(first.body!.asset_leaf.proof).to.equal(
+			file.proofs[0].proofBytes.toString('hex')
+		);
+	});
+	it('uploads nested merged input proofs before the transition', async () => {
+		const server = new MockUniverse();
+		const service = courier(server);
+		const p = sampleProof();
+		const child = decodeFile(loadFile());
+		p.additionalInputs = [child];
+		const bytes = encodeFile(newFile(0, [p]));
+		await service.deliverProof(proofLocator(p), bytes);
+		const childLoc = proofLocator(fileLastProof(child));
+		expect(server.calls[0].url).to.include('/asset-id/');
+		expect(
+			server.calls.some((c) => c.url.includes(childLoc.scriptKey))
+		).to.equal(true);
+	});
+	it('rejects a different locator before upload and mismatched remote leaves', async () => {
+		const server = new MockUniverse();
+		const service = courier(server);
+		const bytes = loadFile();
+		const loc = proofLocator(fileLastProof(decodeFile(bytes)));
+		await assertCode(
+			() => service.deliverProof({ ...loc, assetId: '01'.repeat(32) }, bytes),
+			CourierErrorCode.LocatorMismatch
+		);
+		expect(server.calls).to.have.length(0);
+		await service.deliverProof(loc, bytes);
+		for (const url of server.proofs.keys())
+			server.proofs.set(url, encodeProof(sampleProof()).toString('hex'));
+		await assertCode(
+			() => service.receiveProof(loc),
+			CourierErrorCode.LocatorMismatch
+		);
+	});
+	it('keeps same asset and script key at separate outpoints in memory', async () => {
+		const memory = new MemoryCourier();
+		const p = sampleProof();
+		const bytes = encodeFile(newFile(0, [p]));
+		const first = proofLocator(p);
+		await memory.deliverProof(first, bytes);
+		p.anchorTx.lockTime++;
+		const secondBytes = encodeFile(newFile(0, [p]));
+		const second = proofLocator(p);
+		await memory.deliverProof(second, secondBytes);
+		expect(locatorKey(first)).not.to.equal(locatorKey(second));
+		expect(await memory.receiveProof(first)).to.deep.equal(bytes);
+		expect(await memory.receiveProof(second)).to.deep.equal(secondBytes);
+	});
+	it('uses bounded exponential backoff and does not retry malformed responses', async () => {
+		const server = new MockUniverse();
+		server.failures = [503, 429, 503];
+		const delays: number[] = [];
+		const http = new CourierHttp('universerpc://h:1', {
+			fetch: server.fetch,
+			retry: {
+				attempts: 4,
+				initialDelayMs: 2,
+				maxDelayMs: 3,
+				sleep: async (ms): Promise<void> => {
+					delays.push(ms);
+				}
+			}
+		});
+		await http.retry(() => http.request('/info'));
+		expect(delays).to.deep.equal([2, 3, 3]);
+		let count = 0;
+		const bad = new CourierHttp('universerpc://h:1', {
+			fetch: async (): Promise<FetchResponse> => {
+				count++;
+				return {
+					ok: true,
+					status: 200,
+					json: async (): Promise<unknown> => null
+				};
+			},
+			retry: { attempts: 3, sleep: async (): Promise<void> => {} }
+		});
+		await assertCode(
+			() => bad.retry(() => bad.request('/info')),
+			CourierErrorCode.InvalidResponse
+		);
+		expect(count).to.equal(1);
+	});
+	it('does not retry malformed JSON in an HTTP success response', async () => {
+		let calls = 0;
+		const http = new CourierHttp('universerpc://h:1', {
+			fetch: async (): Promise<FetchResponse> => {
+				calls++;
+				return {
+					ok: true,
+					status: 200,
+					json: async (): Promise<unknown> => JSON.parse('{')
+				};
+			},
+			retry: { attempts: 3, sleep: async (): Promise<void> => {} }
+		});
+		await assertCode(
+			() => http.retry(() => http.request('/info')),
+			CourierErrorCode.InvalidResponse
+		);
+		expect(calls).to.equal(1);
+	});
+	it('rejects hashmail delivery and receipt with a stable code', () => {
+		expect(
+			() =>
+				new UniverseRpcCourier('hashmail://mailbox:443', {
+					fetch: new MockUniverse().fetch
+				})
+		)
+			.to.throw()
+			.that.satisfies((error: unknown) =>
+				isTapError(error, CourierErrorCode.UnsupportedCourier)
+			);
+	});
+});
+
+class FakeStream implements MailboxStream {
+	readonly sent: {
+		init?: { start_block_height_inclusive: number };
+		auth_sig?: { signature: string };
+	}[] = [];
+	closed = false;
+	constructor(private readonly responses: unknown[]) {}
+	async send(message: unknown): Promise<void> {
+		this.sent.push(message as (typeof this.sent)[number]);
+	}
+	async receive(): Promise<unknown> {
+		if (!this.responses.length) throw new Error('unexpected stream read');
+		return this.responses.shift();
+	}
+	async close(): Promise<void> {
+		this.closed = true;
+	}
+}
+const signature = (challenge: Buffer): Buffer =>
+	Buffer.from(ecc.signSchnorr(challenge, scalar, Buffer.alloc(32)));
+
+describe('authenticated mailbox', () => {
+	it('authenticates the WebSocket challenge, preserves uint64 IDs, and signs removals', async () => {
+		const challenge = Buffer.alloc(32, 5);
+		const messages: MailboxMessage[] = [
+			{
+				id: 9007199254740993n,
+				payload: Buffer.from('sealed'),
+				arrivalTimestamp: 100n
+			}
+		];
+		const stream = new FakeStream([
+			{
+				result: { challenge: { challenge_hash: challenge.toString('hex') } }
+			},
+			{ result: { auth_success: true } },
+			{
+				result: {
+					messages: {
+						messages: messages.map((m) => ({
+							message_id: String(m.id),
+							encrypted_payload: m.payload.toString('hex'),
+							arrival_timestamp: String(m.arrivalTimestamp)
+						}))
+					}
+				}
+			}
+		]);
+		const calls: {
+			url: string;
+			headers?: Record<string, string>;
+			body?: unknown;
+		}[] = [];
+		const transport: MailboxTransport = {
+			async connect(url, headers): Promise<MailboxStream> {
+				calls.push({ url, headers });
+				return stream;
+			}
+		};
+		const http = new CourierHttp('authmailbox+universerpc://mailbox:10029', {
+			fetch: async (url, init): Promise<FetchResponse> => {
+				calls.push({ url, body: JSON.parse(init.body!) });
+				return {
+					ok: true,
+					status: 200,
+					json: async (): Promise<unknown> => ({ num_removed: '1' })
+				};
+			}
+		});
+		const mailbox = new AuthMailbox(http, transport, {
+			async signChallenge(_receiver, hash): Promise<Buffer> {
+				return signature(hash);
+			}
+		});
+		expect(await mailbox.receive(receiver)).to.deep.equal(messages);
+		expect(stream.sent[0].init!.start_block_height_inclusive).to.equal(1);
+		expect(stream.sent[1].auth_sig!.signature).to.equal(
+			signature(sha256(challenge)).toString('hex')
+		);
+		expect(calls[0].url).to.equal(
+			'wss://mailbox:10029/v1/taproot-assets/mailbox/receive?method=POST'
+		);
+		expect(stream.closed).to.equal(true);
+		expect(await mailbox.remove(receiver, [messages[0].id])).to.equal(1n);
+		const hash = sha256(
+			new ByteWriter().writeBytes(receiver).writeU64(messages[0].id).toBuffer()
+		);
+		expect(removeMessageChallenge(receiver, [messages[0].id])).to.deep.equal(
+			hash
+		);
+		expect(calls[1].body).to.deep.equal({
+			receiver_id: receiver.toString('hex'),
+			message_ids: ['9007199254740993'],
+			signature: signature(sha256(hash)).toString('hex')
+		});
+	});
+	it('retries a lost send response with the same receiver and outpoint token', async () => {
+		const accepted = new Map<string, { id: string; receiver: string }>();
+		let requests = 0;
+		const http = new CourierHttp('authmailbox+universerpc://h:1', {
+			fetch: async (_url, init): Promise<FetchResponse> => {
+				requests++;
+				const body = JSON.parse(init.body!) as {
+					receiver_id: string;
+					encrypted_payload: string;
+					tx_proof: {
+						claimed_outpoint: { txid: string; output_index: number };
+						raw_tx_data: string;
+						raw_block_header_data: string;
+					};
+				};
+				expect(body.tx_proof.raw_tx_data).to.match(/^[0-9a-f]+$/);
+				expect(body.tx_proof.raw_block_header_data).to.have.length(160);
+				const token = `${body.tx_proof.claimed_outpoint.txid}:${body.tx_proof.claimed_outpoint.output_index}`;
+				const old = accepted.get(token);
+				if (!old) {
+					accepted.set(token, { id: '42', receiver: body.receiver_id });
+					throw new Error('connection lost after server committed the message');
+				}
+				if (old.receiver !== body.receiver_id)
+					return {
+						ok: false,
+						status: 400,
+						json: async (): Promise<unknown> => ({
+							message: 'outpoint already in use'
+						})
+					};
+				return {
+					ok: true,
+					status: 200,
+					json: async (): Promise<unknown> => ({ message_id: old.id })
+				};
+			},
+			retry: { attempts: 2, sleep: async (): Promise<void> => {} }
+		});
+		const mailbox = new AuthMailbox(
+			http,
+			{
+				async connect(): Promise<MailboxStream> {
+					throw new Error('not used');
+				}
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		const p = sampleProof();
+		expect(
+			await http.retry(() =>
+				mailbox.send(receiver, Buffer.from('first ciphertext'), p)
+			)
+		).to.equal(42n);
+		// A new courier invocation may use fresh ECIES randomness. tapd binds
+		// idempotence to receiver+outpoint, not to the ciphertext bytes.
+		expect(
+			await mailbox.send(receiver, Buffer.from('fresh ciphertext'), p)
+		).to.equal(42n);
+		expect(accepted.size).to.equal(1);
+		expect(requests).to.equal(3);
+		await assertCode(
+			() => mailbox.send(pub, Buffer.from('other receiver'), p),
+			CourierErrorCode.Http
+		);
+	});
+	it('bounds a silent mailbox stream and closes it on timeout', async () => {
+		const stream = new FakeStream([]);
+		stream.receive = (): Promise<unknown> => new Promise(() => {});
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch
+			}),
+			{
+				async connect(): Promise<MailboxStream> {
+					return stream;
+				}
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		await assertCode(
+			() => mailbox.receive(receiver, { timeoutMs: 5 }),
+			CourierErrorCode.MailboxTimeout
+		);
+		expect(stream.closed).to.equal(true);
+	});
+	it('closes a connection that finishes after the receive deadline', async () => {
+		const stream = new FakeStream([]);
+		let connect!: (stream: MailboxStream) => void;
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch
+			}),
+			{
+				connect: (): Promise<MailboxStream> =>
+					new Promise((resolve) => {
+						connect = resolve;
+					})
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		await assertCode(
+			() => mailbox.receive(receiver, { timeoutMs: 5 }),
+			CourierErrorCode.MailboxTimeout
+		);
+		connect(stream);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(stream.closed).to.equal(true);
+		expect(stream.sent).to.have.length(0);
+	});
+	it('keeps receive bounded when socket cleanup never settles', async function () {
+		this.timeout(250);
+		const stream = new FakeStream([
+			{ challenge: { challenge_hash: Buffer.alloc(32, 5).toString('hex') } },
+			{ auth_success: true },
+			{ messages: { messages: [] } }
+		]);
+		stream.close = (): Promise<void> => {
+			stream.closed = true;
+			return new Promise(() => {});
+		};
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch
+			}),
+			{
+				async connect(): Promise<MailboxStream> {
+					return stream;
+				}
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		expect(await mailbox.receive(receiver, { timeoutMs: 25 })).to.deep.equal(
+			[]
+		);
+		expect(stream.closed).to.equal(true);
+	});
+	it('preserves authentication failures when cleanup also fails', async () => {
+		const stream = new FakeStream([{ messages: { messages: [] } }]);
+		stream.close = async (): Promise<void> => {
+			throw new Error('socket closed unexpectedly');
+		};
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch
+			}),
+			{
+				async connect(): Promise<MailboxStream> {
+					return stream;
+				}
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		await assertCode(
+			() => mailbox.receive(receiver),
+			CourierErrorCode.MailboxAuthentication
+		);
+	});
+	it('rejects messages before authentication and closes the stream', async () => {
+		const stream = new FakeStream([{ result: { messages: { messages: [] } } }]);
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch
+			}),
+			{
+				async connect(): Promise<MailboxStream> {
+					return stream;
+				}
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		await assertCode(
+			() => mailbox.receive(receiver),
+			CourierErrorCode.MailboxAuthentication
+		);
+		expect(stream.closed).to.equal(true);
+	});
+});
+
+describe('V2 send fragment', () => {
+	const make = (): SendFragment => {
+		const p = sampleProof();
+		return {
+			version: 1,
+			blockHeader: p.blockHeader,
+			blockHeight: p.blockHeight,
+			outPoint: { hash: txid(p.anchorTx), index: p.inclusionProof.outputIndex },
+			outputs: [
+				{
+					assetId: Buffer.alloc(32, 9),
+					assetVersion: 1,
+					amount: 3n,
+					derivationMethod: 0,
+					scriptKey: deriveUniqueScriptKey(receiver, Buffer.alloc(32, 9))
+				}
+			],
+			taprootAssetRoot: Buffer.alloc(32, 2),
+			unknownOddTypes: [{ type: 101n, value: Buffer.from('future') }]
+		};
+	};
+	it('round trips canonical TLV, big amounts and unknown odd fields', () => {
+		const f = make();
+		f.outputs[0].amount = 18446744073709551615n;
+		const bytes = encodeSendFragment(f);
+		expect(encodeSendFragment(decodeSendFragment(bytes))).to.deep.equal(bytes);
+		expect(decodeSendFragment(bytes).outputs[0].amount).to.equal(
+			f.outputs[0].amount
+		);
+	});
+	const receiveFixture = async (
+		provider: EcdhProvider = ecdh,
+		retry: RetryOptions = { attempts: 1 }
+	): Promise<{
+		service: UniverseRpcCourier;
+		server: MockUniverse;
+		destination: TapAddress;
+		payload: Buffer;
+		file: File;
+	}> => {
+		const p = fileProofAt(decodeFile(loadFile()), 0);
+		const id = genesisId(p.asset.genesis);
+		const destination = newAddress({
+			version: 2,
+			hrp: 'taprt',
+			genesis: p.asset.genesis,
+			amount: p.asset.amount,
+			assetVersion: p.asset.version,
+			scriptKey: receiver,
+			internalKey: p.inclusionProof.internalKey,
+			proofCourierAddr: 'authmailbox+universerpc://h:1'
+		});
+		p.asset.scriptKey = deriveUniqueScriptKey(receiver, id);
+		const tree = TapCommitment.fromAssets(2, [p.asset]);
+		p.inclusionProof.commitmentProof!.proof = tree.proof(
+			tapCommitmentKey(p.asset),
+			assetCommitmentKey(p.asset)
+		).proof;
+		p.inclusionProof.commitmentProof!.tapSiblingPreimage = undefined;
+		const internalKey = Buffer.from(destination.internalKey);
+		internalKey[0] ^= 1;
+		p.inclusionProof.internalKey = internalKey;
+		const outputKey = anchorOutputKey({
+			outputIndex: p.inclusionProof.outputIndex,
+			internalKey,
+			commitment: tree
+		});
+		p.anchorTx.txOut[p.inclusionProof.outputIndex].pkScript = Buffer.concat([
+			Buffer.from([0x51, 0x20]),
+			outputKey.subarray(1)
+		]);
+		p.blockHeader.merkleRoot = txid(p.anchorTx);
+		p.txMerkleProof = { nodes: [], bits: [] };
+		const file = newFile(0, [p]);
+		// The parity-flipped anchor proof remains valid under Taproot's x-only rule.
+		await verifyFile(file, {
+			headerVerifier: async (): Promise<void> => {},
+			groupVerifier: async (): Promise<void> => {}
+		});
+		const payload = await sealFragment(
+			receiver,
+			encodeSendFragment(fragmentFromProof(p, destination)),
+			ecdh,
+			aead
+		);
+		const server = new MockUniverse();
+		const service = new UniverseRpcCourier(destination.proofCourierAddr, {
+			fetch: server.fetch,
+			endpoint: 'http://localhost:8089',
+			retry,
+			mailbox: {
+				transport: {
+					async connect(): Promise<MailboxStream> {
+						throw new Error('not used');
+					}
+				},
+				signer: {
+					async signChallenge(_r, h): Promise<Buffer> {
+						return signature(h);
+					}
+				},
+				ecdh: provider,
+				aead
+			}
+		});
+		await service.deliverProof(proofLocator(p), encodeFile(file));
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> => [
+			{ id: 1n, payload, arrivalTimestamp: 1n }
+		];
+		return { service, server, destination, payload, file };
+	};
+	it('accepts opposite internal-key parity and rejects a different x coordinate', async () => {
+		const { service, destination, file } = await receiveFixture();
+		const received = await service.receiveAddress(destination);
+		expect(received.file).to.deep.equal(encodeFile(file));
+		await assertCode(
+			() => service.receiveAddress({ ...destination, internalKey: pub }),
+			CourierErrorCode.InvalidFragment
+		);
+	});
+	it('skips malformed inbox payloads without deleting them or blocking a valid delivery', async () => {
+		const { service, destination, payload, file } = await receiveFixture();
+		const invalidKey = Buffer.from(payload);
+		invalidKey[2] = 0;
+		const invalidTag = Buffer.from(payload);
+		invalidTag[invalidTag.length - 1] ^= 1;
+		const invalidFragment = await sealFragment(
+			receiver,
+			Buffer.from([255]),
+			ecdh,
+			aead
+		);
+		const payloads = [
+			Buffer.alloc(0),
+			invalidKey,
+			invalidTag,
+			invalidFragment,
+			payload
+		];
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> =>
+			payloads.map((data, i) => ({
+				id: BigInt(i + 1),
+				payload: data,
+				arrivalTimestamp: 1n
+			}));
+		const removed: bigint[][] = [];
+		service.mailbox!.remove = async (_r, ids): Promise<bigint> => {
+			removed.push([...ids]);
+			return BigInt(ids.length);
+		};
+		const received = await service.receiveAddress(destination);
+		expect(received.file).to.deep.equal(encodeFile(file));
+		expect(received.mailboxMessageId).to.equal('5');
+		expect(removed).to.deep.equal([]);
+		await service.acknowledgeAddress(destination, [received]);
+		expect(removed).to.deep.equal([[5n]]);
+		payloads.pop();
+		await assertCode(
+			() => service.receiveAddress(destination),
+			CourierErrorCode.ProofNotFound
+		);
+	});
+	it('tries later mailbox fragments before retrying a missing proof', async () => {
+		const delays: number[] = [];
+		const { service, server, destination, payload, file } =
+			await receiveFixture(ecdh, {
+				attempts: 3,
+				sleep: async (ms): Promise<void> => {
+					delays.push(ms);
+				}
+			});
+		const missing = fragmentFromProof(fileLastProof(file), destination);
+		missing.outPoint.hash = Buffer.alloc(32, 0x88);
+		const invalidPayload = await sealFragment(
+			receiver,
+			encodeSendFragment(missing),
+			ecdh,
+			aead
+		);
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> => [
+			{ id: 1n, payload: invalidPayload, arrivalTimestamp: 1n },
+			{ id: 2n, payload, arrivalTimestamp: 1n }
+		];
+		const received = await service.receiveAddress(destination);
+		expect(received.mailboxMessageId).to.equal('2');
+		expect(received.file).to.deep.equal(encodeFile(file));
+		expect(delays).to.have.length(0);
+		const missingRequests = server.calls.filter((call) =>
+			call.url.includes('88'.repeat(32))
+		);
+		expect(missingRequests).to.have.length(1);
+		const loc = {
+			...proofLocator(fileLastProof(file)),
+			anchorOutPoint: formatOutPoint(missing.outPoint)
+		};
+		await assertCode(() => service.receiveProof(loc), CourierErrorCode.Http);
+		expect(delays).to.have.length(2);
+	});
+	it('tries later fragments after a mismatched proof and keeps transient service failures visible', async () => {
+		const { service, server, destination, payload, file } =
+			await receiveFixture(ecdh, {
+				attempts: 2,
+				sleep: async (): Promise<void> => {}
+			});
+		const mismatched = fragmentFromProof(fileLastProof(file), destination);
+		mismatched.outPoint.hash = Buffer.alloc(32, 0x88);
+		const correctPath = [...server.proofs.keys()][0];
+		const wrongPath = correctPath.replace(
+			proofLocator(fileLastProof(file)).anchorOutPoint.split(':')[0],
+			'88'.repeat(32)
+		);
+		server.proofs.set(wrongPath, server.proofs.get(correctPath)!);
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> => [
+			{
+				id: 1n,
+				payload: await sealFragment(
+					receiver,
+					encodeSendFragment(mismatched),
+					ecdh,
+					aead
+				),
+				arrivalTimestamp: 1n
+			},
+			{ id: 2n, payload, arrivalTimestamp: 1n }
+		];
+		expect(
+			(await service.receiveAddress(destination)).mailboxMessageId
+		).to.equal('2');
+		server.proofs.set(wrongPath, '00');
+		expect(
+			(await service.receiveAddress(destination)).mailboxMessageId
+		).to.equal('2');
+		server.failures.push(503, 503);
+		await assertCode(
+			() => service.receiveAddress(destination),
+			CourierErrorCode.Http
+		);
+	});
+	it('preserves host ECDH failures when receiving mailbox fragments', async () => {
+		const failure = new Error('wallet key unavailable');
+		const { service, destination } = await receiveFixture({
+			...ecdh,
+			async ecdh(): Promise<Buffer> {
+				throw failure;
+			}
+		});
+		try {
+			await service.receiveAddress(destination);
+			throw new Error('expected the provider failure');
+		} catch (error) {
+			expect(error).to.equal(failure);
+		}
+	});
+	it('rejects duplicate asset IDs and unsupported derivation methods', () => {
+		const f = make();
+		f.outputs.push(f.outputs[0]);
+		expect(() => encodeSendFragment(f))
+			.to.throw()
+			.that.satisfies((e: unknown) =>
+				isTapError(e, CourierErrorCode.InvalidFragment)
+			);
+		const other = make();
+		other.outputs[0].derivationMethod = 1;
+		expect(() => encodeSendFragment(other))
+			.to.throw()
+			.that.satisfies((e: unknown) =>
+				isTapError(e, CourierErrorCode.InvalidFragment)
+			);
+	});
+});

@@ -1,0 +1,99 @@
+name: ts-tap-regtest
+services:
+  bitcoind:
+    image: btcpayserver/bitcoin:31.0
+    ports: ['127.0.0.1:18443:18443']
+    environment:
+      BITCOIN_NETWORK: regtest
+      BITCOIN_EXTRA_ARGS: |
+        server=1
+        rpcport=18443
+        rpcbind=0.0.0.0:18443
+        rpcallowip=0.0.0.0/0
+        rpcuser=taptest
+        rpcpassword=taptest
+        txindex=1
+        fallbackfee=0.00001
+        zmqpubrawblock=tcp://0.0.0.0:28334
+        zmqpubrawtx=tcp://0.0.0.0:28335
+    volumes: ['bitcoin:/home/bitcoin/.bitcoin']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'bitcoin-cli',
+          '-regtest',
+          '-rpcport=18443',
+          '-rpcuser=taptest',
+          '-rpcpassword=taptest',
+          'getblockchaininfo'
+        ]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+  electrs:
+    user: '0:0'
+    image: getumbrel/electrs:v0.10.10
+    depends_on:
+      bitcoind: { condition: service_healthy }
+    ports: ['127.0.0.1:60401:60401']
+    environment:
+      ELECTRS_DB_DIR: /data/db
+      ELECTRS_NETWORK: regtest
+      ELECTRS_ELECTRUM_RPC_ADDR: 0.0.0.0:60401
+      ELECTRS_DAEMON_RPC_ADDR: bitcoind:18443
+      ELECTRS_DAEMON_P2P_ADDR: bitcoind:18444
+      ELECTRS_LOG_FILTERS: INFO
+    volumes: ['./electrs.toml:/data/electrs.toml:ro', 'electrs:/data/db']
+  lnd:
+    image: lightninglabs/lnd:v0.20.0-beta
+    depends_on:
+      bitcoind: { condition: service_healthy }
+    volumes: ['lnd:/root/.lnd']
+    command:
+      - --noseedbackup
+      - --bitcoin.active
+      - --bitcoin.regtest
+      - --bitcoin.node=bitcoind
+      - --bitcoind.rpchost=bitcoind:18443
+      - --bitcoind.rpcuser=taptest
+      - --bitcoind.rpcpass=taptest
+      - --bitcoind.zmqpubrawblock=tcp://bitcoind:28334
+      - --bitcoind.zmqpubrawtx=tcp://bitcoind:28335
+      - --rpclisten=0.0.0.0:10009
+      - --tlsextradomain=lnd
+    healthcheck:
+      test: ['CMD', 'lncli', '--network=regtest', 'getinfo']
+      interval: 2s
+      timeout: 5s
+      retries: 90
+  tapd:
+    build:
+      context: .
+      dockerfile: tapd.Dockerfile
+    depends_on:
+      lnd: { condition: service_healthy }
+    ports: ['127.0.0.1:18089:8089', '127.0.0.1:10029:10029']
+    volumes: ['lnd:/root/.lnd:ro', 'tapd:/root/.tapd']
+    command:
+      - --network=regtest
+      - --lnd.host=lnd:10009
+      - --lnd.macaroonpath=/root/.lnd/data/chain/bitcoin/regtest/admin.macaroon
+      - --lnd.tlspath=/root/.lnd/tls.cert
+      - --rpclisten=0.0.0.0:10029
+      - --restlisten=0.0.0.0:8089
+      - --restcors=*
+      - --tlsextradomain=tapd
+      - --proofcourieraddr=universerpc://tapd:10029
+      - --universe.public-access=rw
+      - --universe.no-default-federation
+    healthcheck:
+      test: ['CMD', 'tapcli', '--network=regtest', 'getinfo']
+      interval: 3s
+      timeout: 5s
+      retries: 90
+volumes:
+  bitcoin: {}
+  electrs: {}
+  lnd: {}
+  tapd: {}
