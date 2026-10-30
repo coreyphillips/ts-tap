@@ -135,7 +135,8 @@ export const createPassivePacket = (
 	const first = activePackets[0];
 	if (!first)
 		throw new TapError(TapsendErrorCode.NoInputs, 'no active packets');
-	const a = copyAsset(passiveAsset);
+	// A committed split asset has lost the split witness its transfer needs.
+	const a = copyAsset(info.proof?.asset ?? passiveAsset);
 	const vPkt: VPacket = {
 		inputs: [],
 		outputs: [],

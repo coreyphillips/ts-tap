@@ -58,6 +58,7 @@ import {
 	createAnchorTx,
 	createOutputCommitments,
 	createPassiveAssets,
+	createPassivePacket,
 	createProofSuffix,
 	createProofSuffixCustom,
 	createTaprootSignature,
@@ -1076,6 +1077,55 @@ describe('tapsend transfers', function () {
 			{ prunedAssets }
 		);
 		await verifyAppended(env, change, sent.proofs[0], 1);
+	});
+
+	it('a passive packet built from a committed split leaf spends its full proof asset', async () => {
+		const env = newEnv();
+		const m = await mint(env);
+		const pkt = packetFrom(env, m, VPacketVersion.V1);
+		const anchorKey = freshKey(env.keys);
+		addOutput(pkt, 600n, { pubKey: recipientKey(env) }, 0, anchorKey, 0);
+		pkt.outputs[0].type = VOutputType.SplitRoot;
+		addOutput(pkt, 400n, { pubKey: recipientKey(env) }, 0, anchorKey, 0);
+		prepareOutputAssets(pkt);
+		const { proofs } = await send(env, pkt, { spenderLeaves: true });
+		const [change, leaf] = await Promise.all(
+			proofs.map((p) => verifyAppended(env, m, p, 1))
+		);
+		const trimmed = trimSplitWitnesses(
+			TapCommitmentVersion.V2,
+			anchorCommitment(change.proof, [change.proof.asset, leaf.proof.asset])
+		)
+			.committedAssets()
+			.find((a) => a.amount === 400n);
+		if (!trimmed) throw new Error('split leaf not committed');
+
+		const next = packetFrom(env, change, VPacketVersion.V1);
+		addOutput(
+			next,
+			600n,
+			{ pubKey: recipientKey(env) },
+			0,
+			freshKey(env.keys),
+			0
+		);
+		prepareOutputAssets(next);
+		const pass = createPassivePacket(
+			trimmed,
+			[next],
+			await determinePassiveAssetAnchorOutput(env.keys, [next]),
+			next.inputs[0].prevId.outPoint,
+			next.inputs[0].anchor,
+			{ proof: leaf.proof }
+		);
+		deriveInput(env, pass, 0);
+		const { otherProofs } = await send(
+			env,
+			next,
+			{ spenderLeaves: true },
+			{ others: [pass] }
+		);
+		await verifyAppended(env, leaf, otherProofs[0][0], 1);
 	});
 
 	describe('signing methods', () => {
