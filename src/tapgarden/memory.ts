@@ -80,6 +80,30 @@ export class MemoryAssetStore implements AssetStore {
 			(s) => JSON.parse(s) as OwnedAssetRecord
 		);
 	}
+
+	async releaseAssets(
+		parcelId: string,
+		expected: readonly OwnedAssetRecord[]
+	): Promise<boolean> {
+		const updates: [string, OwnedAssetRecord][] = [];
+		for (const record of expected) {
+			const key = `${record.assetId}:${record.scriptKey}:${record.anchorOutPoint}`;
+			const current = parse<OwnedAssetRecord>(this.assets.get(key));
+			if (
+				!current ||
+				current.spent ||
+				current.watchOnly ||
+				current.asset !== record.asset ||
+				!!current.spent !== !!record.spent ||
+				(current.reservedBy && current.reservedBy !== parcelId)
+			)
+				return false;
+			updates.push([key, { ...current, reservedBy: undefined }]);
+		}
+		for (const [key, value] of updates)
+			this.assets.set(key, JSON.stringify(value));
+		return true;
+	}
 }
 
 export class MemoryProofStore implements ProofStore {

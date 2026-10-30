@@ -46,6 +46,8 @@ export interface TransferWallet {
 }
 
 export interface TransferChain extends ChainBridge {
+	/** Fetch exact transaction bytes by display-order ID for confirmed replacement recovery. */
+	getTransaction?(txid: string): Promise<MsgTx>;
 	/** Check current UTXO state, binding the requested outpoint to its script. Network errors reject. */
 	isAnchorUnspent(outPoint: OutPoint, pkScript: Buffer): Promise<boolean>;
 	waitForOutput(

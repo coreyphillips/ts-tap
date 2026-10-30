@@ -75,6 +75,55 @@ export class BeignetWallet implements AnchorWallet {
 	) {
 		this.network = toBitcoinJsNetwork(wallet.network);
 	}
+	/** Reconstruct only wallet-owned BIP86 change exclusions using public keys. */
+	noAssetAllocations(transaction: proof.MsgTx): tapsend.Allocation[] {
+		const known = new Map<string, Buffer>();
+		const wanted = new Set(
+			transaction.txOut.map((output) => output.pkScript.toString('hex'))
+		);
+		const data = this.wallet.data;
+		for (const addresses of [
+			...Object.values(data.addresses),
+			...Object.values(data.changeAddresses)
+		]) {
+			for (const record of Object.values(addresses)) {
+				const recordedScript = address.toOutputScript(
+					record.address,
+					this.network
+				);
+				if (
+					recordedScript.length !== 34 ||
+					recordedScript[0] !== 0x51 ||
+					!wanted.has(recordedScript.toString('hex'))
+				)
+					continue;
+				const publicNode = this.wallet.derivePublicNode(record.path);
+				if (publicNode.isErr()) continue;
+				const internal = Buffer.from(publicNode.value.publicKey),
+					script = payments.p2tr({
+						internalPubkey: internal.subarray(1),
+						network: this.network
+					}).output!;
+				if (recordedScript.equals(script))
+					known.set(script.toString('hex'), internal);
+			}
+		}
+		return transaction.txOut.flatMap((output, outputIndex) => {
+			const internalKey = known.get(output.pkScript.toString('hex'));
+			return internalKey
+				? [
+						{
+							type: tapsend.AllocationType.NoAssets,
+							amount: 0n,
+							outputIndex,
+							internalKey,
+							sortTaprootKeyBytes: Buffer.from(output.pkScript.subarray(2)),
+							btcAmount: output.value
+						}
+				  ]
+				: [];
+		});
+	}
 	async fundGenesis(
 		req: tapgarden.FundGenesisRequest
 	): Promise<tapgarden.FundedGenesis> {

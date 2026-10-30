@@ -1,4 +1,4 @@
-import { lightning, rfq, TapError } from 'ts-tap';
+import { lightning, rfq, tapchannelmsg, TapError } from 'ts-tap';
 
 export interface BeignetRawMessage {
 	peerPubkey: string;
@@ -25,7 +25,7 @@ export interface BeignetRawMessageNode {
  * Beignet 0.36.1 requires the linked integration branch for this capability.
  * Ordinary sendCustomMessage cannot carry these messages without an envelope.
  */
-export class BeignetRfqTransport implements lightning.RfqTransport {
+export class BeignetPeerTransport implements lightning.RfqTransport {
 	private readonly node: BeignetRawMessageNode;
 	private readonly unregister: () => void;
 	private readonly listeners = new Set<
@@ -33,7 +33,10 @@ export class BeignetRfqTransport implements lightning.RfqTransport {
 	>();
 	private closed = false;
 
-	constructor(node: unknown) {
+	constructor(
+		node: unknown,
+		private readonly types: readonly number[]
+	) {
 		const host = node as Partial<BeignetRawMessageNode> | null;
 		if (
 			!host ||
@@ -51,11 +54,7 @@ export class BeignetRfqTransport implements lightning.RfqTransport {
 				'Beignet node does not expose native raw peer messages'
 			);
 		this.node = host as BeignetRawMessageNode;
-		this.unregister = this.node.registerRawCustomMessageTypes([
-			rfq.RFQ_REQUEST_TYPE,
-			rfq.RFQ_ACCEPT_TYPE,
-			rfq.RFQ_REJECT_TYPE
-		]);
+		this.unregister = this.node.registerRawCustomMessageTypes([...types]);
 		try {
 			this.node.on('raw-custom-message', this.receive);
 		} catch (error) {
@@ -65,15 +64,7 @@ export class BeignetRfqTransport implements lightning.RfqTransport {
 	}
 
 	private readonly receive = (message: BeignetRawMessage): void => {
-		if (
-			this.closed ||
-			![
-				rfq.RFQ_REQUEST_TYPE,
-				rfq.RFQ_ACCEPT_TYPE,
-				rfq.RFQ_REJECT_TYPE
-			].includes(message.type)
-		)
-			return;
+		if (this.closed || !this.types.includes(message.type)) return;
 		if (!/^(02|03)[0-9a-f]{64}$/i.test(message.peerPubkey)) return;
 		for (const listener of this.listeners) {
 			try {
@@ -91,16 +82,10 @@ export class BeignetRfqTransport implements lightning.RfqTransport {
 	send(message: lightning.PeerMessage): void {
 		if (this.closed)
 			throw new TapError(lightning.LightningErrorCode.TransportClosed);
-		if (
-			![
-				rfq.RFQ_REQUEST_TYPE,
-				rfq.RFQ_ACCEPT_TYPE,
-				rfq.RFQ_REJECT_TYPE
-			].includes(message.type)
-		)
+		if (!this.types.includes(message.type))
 			throw new TapError(
 				lightning.LightningErrorCode.InvalidRecord,
-				'not an RFQ peer message'
+				'peer message type is not registered by this transport'
 			);
 		this.node.sendRawCustomMessage(
 			message.peer.toString('hex'),
@@ -128,5 +113,20 @@ export class BeignetRfqTransport implements lightning.RfqTransport {
 		} finally {
 			this.unregister();
 		}
+	}
+}
+
+export class BeignetRfqTransport extends BeignetPeerTransport {
+	constructor(node: unknown) {
+		super(node, [
+			rfq.RFQ_REQUEST_TYPE,
+			rfq.RFQ_ACCEPT_TYPE,
+			rfq.RFQ_REJECT_TYPE
+		]);
+	}
+}
+export class BeignetFundingTransport extends BeignetPeerTransport {
+	constructor(node: unknown) {
+		super(node, Object.values(tapchannelmsg.ChannelMessageType));
 	}
 }

@@ -2,15 +2,12 @@
 import assert from 'assert/strict';
 import { randomBytes } from 'crypto';
 import { resolve } from 'path';
+import * as installedNative from 'beignet/lightning';
 import { lightning, rfq } from 'ts-tap';
 import { BeignetRfqTransport } from '@ts-tap/beignet';
 
 const main = async (): Promise<void> => {
 	const nativeRoot = process.env.BEIGNET_NATIVE_ROOT;
-	if (!nativeRoot)
-		throw new Error(
-			'Set BEIGNET_NATIVE_ROOT to a built Beignet checkout with native raw peer messages'
-		);
 	const peerHex = process.env.LND_PUBKEY ?? '';
 	if (!/^(02|03)[0-9a-f]{64}$/i.test(peerHex))
 		throw new Error('LND_PUBKEY must identify the local regtest peer');
@@ -18,12 +15,11 @@ const main = async (): Promise<void> => {
 	const port = Number(process.env.LND_P2P_PORT ?? '19735');
 	if (!Number.isInteger(port) || port < 1 || port > 65535)
 		throw new Error('Invalid LND_P2P_PORT');
-	// Load the optional native integration build without changing the workspace pin.
-	// eslint-disable-next-line @typescript-eslint/no-var-requires
-	const native: typeof import('beignet/lightning') = require(resolve(
-		nativeRoot,
-		'dist/lightning'
-	));
+	let native = installedNative;
+	if (nativeRoot) {
+		// eslint-disable-next-line @typescript-eslint/no-var-requires
+		native = require(resolve(nativeRoot, 'dist/lightning'));
+	}
 	const keys = native.keys.deriveLightningKeysFromSeed(
 		randomBytes(64),
 		native.keys.LnCoinType.REGTEST

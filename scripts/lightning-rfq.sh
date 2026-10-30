@@ -3,8 +3,7 @@ set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
-: "${BEIGNET_NATIVE_ROOT:?Set BEIGNET_NATIVE_ROOT to the built native Beignet integration checkout}"
-if [[ ! -f "$BEIGNET_NATIVE_ROOT/dist/lightning/index.js" ]]; then
+if [[ -n "${BEIGNET_NATIVE_ROOT:-}" && ! -f "${BEIGNET_NATIVE_ROOT:-}/dist/lightning/index.js" ]]; then
 	printf '%s\n' 'Build the native Beignet checkout before running this smoke test.' >&2
 	exit 1
 fi

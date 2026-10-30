@@ -3,12 +3,21 @@ import { tapgarden, tapfreighter } from 'ts-tap';
 import { BeignetKeys, MemoryKeyIndexStore, type KeyIndexStore } from './keys';
 import { BeignetWallet } from './wallet';
 import { BeignetChain, type ChainOptions } from './chain';
+import {
+	NativeAssetLightning,
+	type NativeAssetLightningOptions
+} from './lightning-service';
+import {
+	PersistentKeyIndexStore,
+	persistentFreighterStores
+} from './persistent-stores';
 
 export * from './keys';
 export * from './wallet';
 export * from './chain';
 export * from './courier';
 export * from './lightning';
+export * from './lightning-store';
 
 export interface BeignetAdapterOptions extends ChainOptions {
 	/** Reuse these stores and keyIndexes when rebuilding the adapter. */
@@ -76,6 +85,78 @@ export const createBeignetAdapter = (
 			hrp,
 			courier: options.courier,
 			groupProofResolver: options.groupProofResolver
+		})
+	};
+};
+
+export * from './lightning-channel';
+
+export * from './lightning-recovery';
+
+export * from './lightning-payments';
+
+export * from './persistent-stores';
+export * from './lightning-recovery-service';
+
+export * from './lightning-service';
+
+export * from './lightning-funding-proof';
+
+export interface NativeBeignetAdapterOptions extends BeignetAdapterOptions {
+	lightningStore: NativeAssetLightningOptions['store'];
+	fetchProvenance: NativeAssetLightningOptions['fetchProvenance'];
+	acceptIncoming?: NativeAssetLightningOptions['acceptIncoming'];
+	price?: NativeAssetLightningOptions['price'];
+	noAssetAllocations?: NativeAssetLightningOptions['noAssetAllocations'];
+	now?: NativeAssetLightningOptions['now'];
+	onError?: NativeAssetLightningOptions['onError'];
+}
+
+/** Share durable onchain, key, quote and funding state with the native host. */
+export const createNativeBeignetAdapter = (
+	wallet: Wallet,
+	options: NativeBeignetAdapterOptions
+): BeignetAdapter & { lightning: NativeAssetLightning } => {
+	const adapter = createBeignetAdapter(wallet, {
+		...options,
+		stores: options.stores ?? persistentFreighterStores(options.lightningStore),
+		keyIndexes:
+			options.keyIndexes ?? new PersistentKeyIndexStore(options.lightningStore)
+	});
+	const network =
+		wallet.network === 'bitcoin'
+			? 'mainnet'
+			: wallet.network === 'testnet'
+			? 'testnet3'
+			: wallet.network;
+	const hrp =
+		wallet.network === 'bitcoin'
+			? 'tapbc'
+			: wallet.network === 'regtest'
+			? 'taprt'
+			: 'taptb';
+	return {
+		...adapter,
+		lightning: new NativeAssetLightning({
+			keyRing: adapter.keys,
+			signer: adapter.keys,
+			wallet: adapter.anchor,
+			chain: adapter.chain,
+			stores: adapter.stores,
+			network,
+			hrp,
+			activationHeight: options.activationHeight,
+			courier: options.courier,
+			groupProofResolver: options.groupProofResolver,
+			store: options.lightningStore,
+			fetchProvenance: options.fetchProvenance,
+			acceptIncoming: options.acceptIncoming,
+			price: options.price,
+			noAssetAllocations:
+				options.noAssetAllocations ??
+				(async (transaction) => adapter.anchor.noAssetAllocations(transaction)),
+			now: options.now,
+			onError: options.onError
 		})
 	};
 };

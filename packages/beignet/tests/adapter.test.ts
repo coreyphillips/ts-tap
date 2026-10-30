@@ -105,6 +105,41 @@ describe('Beignet adapter with an actual Wallet', function () {
 	afterEach(async () => {
 		await wallet.stop();
 	});
+	it('recovers BIP86 fee change exclusions from public wallet metadata and rejects unknown outputs', async () => {
+		await wallet.stop();
+		await setupWallet(EAddressType.p2tr);
+		const change = unwrap(await wallet.getChangeAddress());
+		const publicKey = Buffer.from(
+			unwrap(wallet.derivePublicNode(change.path)).publicKey
+		);
+		const unknown = Buffer.from(
+			ecc.pointFromScalar(Buffer.alloc(32, 24), true)!
+		);
+		const tx = new Transaction();
+		tx.addInput(Buffer.alloc(32, 7), 0);
+		tx.addOutput(
+			payments.p2tr({ internalPubkey: unknown.subarray(1) }).output!,
+			500
+		);
+		tx.addOutput(
+			address.toOutputScript(change.address, networks.regtest),
+			1000
+		);
+		wallet.getBip32Interface = async () => err('private root access disabled');
+		const allocations = anchor.noAssetAllocations(
+			proof.decodeTx(tx.toBuffer())
+		);
+		expect(allocations).to.have.length(1);
+		expect(allocations[0].outputIndex).to.equal(1);
+		expect(allocations[0].internalKey).to.deep.equal(publicKey);
+		expect(allocations[0].type).to.equal(tapsend.AllocationType.NoAssets);
+		tx.outs[1].script = payments.p2tr({
+			internalPubkey: unknown.subarray(1)
+		}).output!;
+		expect(
+			anchor.noAssetAllocations(proof.decodeTx(tx.toBuffer()))
+		).to.deep.equal([]);
+	});
 	it('uses a separate hardened namespace and advances persistent counters across adapters', async () => {
 		const indexes = new MemoryKeyIndexStore();
 		const first = new BeignetKeys(wallet, indexes);

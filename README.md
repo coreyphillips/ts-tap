@@ -71,21 +71,19 @@ refer to merged code; a proposed change is not marked as merged evidence.
 | couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format tests, ECIES tests and tapd interoperability |
 | Beignet | Keys, signers, funding, Electrum, anchor protection | Actual Wallet tests and live regtest workflows |
 | RFQ | V1 request/accept/reject codecs, fixed-point arithmetic, quote validation and native peer client | Pinned Go wire/math fixtures, bounded requests and replay tests |
-| Lightning prerequisites | Asset HTLC custom records and channel allocations | Pinned Go encodings, virtual signing and VM checks |
+| Native Lightning | Asset funding, commitment persistence, payment settlement and close recovery | Go encodings, native node and SQLite tests, virtual signatures and verified proof chains |
 
-### Native Lightning work in progress
+### Native asset Lightning
 
-The target is asset channels running inside Beignet's Lightning node. This
-branch adds RFQ negotiation, asset HTLC codecs, channel allocations and a
-native Beignet peer transport adapter. A companion Beignet branch adds raw
-peer messages with authenticated identities and exact TAP wire types. The
-live smoke test exchanges an RFQ request and the expected no-oracle rejection
-with tapd through a native Beignet connection.
+The native integration adds asset funding, durable commitments, RFQ invoices,
+payment settlement and close recovery to Beignet's own Lightning node. The
+companion Beignet branch provides auxiliary commitment and sweep hooks,
+authenticated custom messages and native persistence. `NativeAssetLightning`
+coordinates these hooks with the onchain wallet and durable stores.
 
-**Asset channel funding, payments and close recovery are not implemented yet.**
-The complete integration criteria and remaining work are in
-[Native Lightning integration](docs/lightning.md). These protocol building
-blocks do not turn ordinary Bitcoin channels into asset channels.
+See [Native Lightning integration](docs/lightning.md) for configuration,
+funding and payment APIs, recovery behavior, verification and current bounds.
+The native Beignet integration does not require a separate tapd/lnd backend.
 
 ### Done
 
@@ -112,15 +110,15 @@ blocks do not turn ordinary Bitcoin channels into asset channels.
 - `hashmail` addresses still decode for protocol compatibility, but attempts
   to deliver or fetch their proofs fail with a stable error. Configure tapd
   and new addresses with `universerpc` or `authmailbox+universerpc`.
-- Store interfaces are async. The bundled stores and examples keep state in
-  memory. A host that must survive process termination must implement durable
-  stores, including atomic reservations and key-index allocation.
+- The Beignet integration supplies durable onchain stores, atomic reservations
+  and key-index allocation through its native metadata backend. Use persistent
+  storage for a node that must survive termination; memory stores are for tests.
 - MS-SMT computation remains synchronous. Trees are reconstructed from stored
   assets and proofs, so there is no hidden database I/O in tree traversal.
-- Native asset channels are in progress. RFQ and channel allocations are
-  available as protocol building blocks; the complete channel lifecycle still
-  requires Beignet integration. Operating a universe server, federation
-  synchronization, and npm publication remain outside this scope.
+- Native asset channels require the companion Beignet branch. Blinded payment
+  paths, dual-funded asset opens and standard external watchtower V1 blobs are
+  unsupported. Operating a universe server, federation synchronization and npm
+  publication remain outside this scope.
 
 ## Test vectors
 

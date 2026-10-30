@@ -214,6 +214,15 @@ export interface AssetStore {
 		parcelId: string,
 		expected: readonly OwnedAssetRecord[]
 	): Promise<boolean>;
+	/**
+	 * Atomically clear this parcel's reservations after verifying the same
+	 * unspent records still exist. Another owner's reservation must never be
+	 * released. A repeated release of unchanged, unreserved records succeeds.
+	 */
+	releaseAssets?(
+		parcelId: string,
+		expected: readonly OwnedAssetRecord[]
+	): Promise<boolean>;
 }
 
 export interface ProofStore {

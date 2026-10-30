@@ -28,7 +28,8 @@
     "regtest": "bash scripts/regtest.sh",
     "regtest:lightning-rfq": "bash scripts/lightning-rfq.sh",
     "regtest:stop": "docker compose -f docker/compose.yml down",
-    "tsc:check:examples": "npm run build:all && tsc -p examples/tsconfig.json"
+    "tsc:check:examples": "npm run build:all && tsc -p examples/tsconfig.json",
+    "regtest:lightning": "bash scripts/lightning-native.sh"
   },
   "repository": {
     "type": "git",

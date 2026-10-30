@@ -19,6 +19,21 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		this.pollIntervalMs = options.pollIntervalMs ?? 1000;
 		this.timeoutMs = options.timeoutMs ?? 600000;
 	}
+	async getTransaction(txid: string): Promise<proof.MsgTx> {
+		if (!/^[0-9a-f]{64}$/i.test(txid))
+			throw new TapError(BeignetErrorCode.Chain, 'invalid transaction ID');
+		const details = unwrap(await this.wallet.fetchTransactionDetails(txid));
+		const transaction = proof.decodeTx(Buffer.from(details.hex, 'hex'));
+		if (
+			Buffer.from(proof.txid(transaction)).reverse().toString('hex') !==
+			txid.toLowerCase()
+		)
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				'requested transaction ID differs from returned bytes'
+			);
+		return transaction;
+	}
 	async currentHeight(): Promise<number> {
 		return unwrap(await this.wallet.electrum.subscribeToHeader()).height;
 	}

@@ -1,164 +1,216 @@
 # Native Lightning integration
 
-The target is native Taproot Asset channels in Beignet. Beignet owns the
-Lightning peer connections, Bitcoin channel state, keys and persistence.
-ts-tap supplies asset proofs, virtual transactions, commitments and RFQ.
-An external tapd/lnd process is used as an interoperability peer in tests.
+Asset channels run inside Beignet's native Lightning node. Beignet owns peer
+connections, Bitcoin commitments, channel keys, revocations, persistence and
+chain monitoring. ts-tap supplies asset funding proofs, virtual commitments,
+asset signatures, RFQs and recovery proofs. A separate tapd/lnd backend is not
+required for a native Beignet channel.
 
-This branch begins that integration. It does not yet open asset channels,
-send asset payments or recover assets from a closed Lightning channel.
-These operations must remain unavailable until the complete channel lifecycle
-below is implemented and tested.
+Use the companion [Beignet asset channel branch](https://github.com/coreyphillips/beignet/tree/feature/taproot-assets-lightning).
+The workspace lockfile pins the tested branch commit, and `npm ci` builds
+that dependency from source. The ordinary Beignet release does not expose the
+required auxiliary channel hooks. Protocol codecs and cryptographic fixtures target Taproot Assets
+commit `0ab6c01c0885b7ffb850efd142b17a1eabe39439`.
 
-## Implemented
+## Components
 
-| Component | Behavior | Evidence |
-| --- | --- | --- |
-| `rfq` | V1 request, accept and reject codecs; asset ID/group selectors; bounds; exact amounts; quote IDs/SCID aliases | Unmodified pinned upstream fixtures and malformed-input tests |
-| RFQ math | Asset units/BTC rates and millisatoshi conversions using `bigint`, including upstream truncation | Go comparison fixtures, overflow and scale bounds |
-| `QuoteSession` | Binds a response to an authenticated peer and request ID; checks expiry, direction, rates, fill limits and fill-or-kill policy | Accept/reject and invalid-response tests |
-| `lightning.RfqClient` | Concurrent quote requests, timeouts, cancellation, bounded pending state and replay history | Peer isolation, replay, expiry, shutdown and transport-failure tests |
-| Asset HTLC records | Types 65536, 65538 and 65540; exact uint64 balances, RFQ IDs and candidates | Pinned Go bytes, count/size/overflow checks and extension preservation |
-| Channel allocations | Incoming, outgoing and second-level HTLC roles; CSV/CLTV metadata; auxiliary leaves, P2TR scripts and output matching | Fifteen Go script/tree cases and virtual signing/VM validation |
-| Beignet transport | Raw custom message registration, sending and authenticated reception on the companion branch | Real Noise connections, built-in protocol isolation, overlapping registrations and recovery gates |
+| Component | Responsibility |
+| --- | --- |
+| `NativeAssetLightning` | Coordinates native funding, confirmation, wallet ownership and recovery |
+| `NativeAssetPayments` | Issues and accepts quotes, creates asset invoices, sends payments and forwards exchanges |
+| `NativeAssetChannelProvider` | Builds asset-bearing Bitcoin outputs, signs virtual HTLC transactions and checks peer signatures |
+| `FundingController` | Verifies peer funding proofs and persists negotiation before sending messages |
+| `FundingWallet` | Selects and reserves assets, preserves change and passive assets, funds and signs the Bitcoin anchor |
+| `NativeAssetRecoveryService` | Reconstructs confirmed histories and imports recovered assets after close or a reorganization |
+| `BeignetLightningStore` | Synchronous transactional metadata in Beignet's storage backend |
+| `persistentFreighterStores`, `PersistentKeyIndexStore` | Durable onchain records, atomic reservations and key allocation |
 
-The protocol pin remains
-`0ab6c01c0885b7ffb850efd142b17a1eabe39439`. The companion Beignet branch is
-[`feature/taproot-assets-lightning`](https://github.com/coreyphillips/beignet/tree/feature/taproot-assets-lightning),
-with initial transport commit
-[`53caf0a6`](https://github.com/coreyphillips/beignet/commit/53caf0a6a1b7199eee55415673293d9e09e8147e).
-Its base is `5a384a550e3c94859911cbd31ce0197aaed8f1c0`, Beignet 0.36.1.
-The regular workspace dependency stays at 0.36.1 for the onchain adapter.
+The funding handshake negotiates the native overlay channel type and STXO
+features. Input ownership, full provenance, virtual transitions, output roots
+and aggregate Bitcoin funding keys are verified before signing. The native
+host retains authority to broadcast funding after its commitment persistence
+and replication barriers have passed. Resume uses the retained signed anchor.
 
-## Use the native RFQ transport
+Asset balances use integer units separately from Bitcoin millisatoshis.
+Commitments and HTLC signatures are persisted with Beignet's channel state.
+Quote reservations use the exact peer and HTLC circuit; terminal settlement
+notifications are replayed after a restart. Failed HTLCs return their reserved
+quote capacity.
 
-Build the companion Beignet checkout and instantiate its `LightningNode` using
-the host application's usual keys, networking and storage. Connect the desired
-peer before requesting a quote. The host supplies cryptographically random
-bytes for each new quote ID.
+## Configure a wallet and node
 
-```ts
-import { lightning, rfq } from 'ts-tap';
-import { BeignetRfqTransport } from '@ts-tap/beignet';
+Keep one writer for each wallet and storage namespace. Use a persistent native
+storage backend and include its metadata in backups. The memory implementations
+are intended for tests. Key indexes, onchain assets and proofs, funding state,
+quotes, invoices, native channel snapshots and recovery records all need to
+survive a process restart.
 
-// node is a LightningNode from the companion Beignet branch.
-const transport = new BeignetRfqTransport(node);
-const quotes = new lightning.RfqClient(transport);
-try {
-	const quote = await quotes.requestQuote(peerPublicKey, {
-		version: 1,
-		id: rfq.generateQuoteId(randomBytes),
-		transferType: rfq.TransferType.ReceivePayment,
-		expiry: BigInt(Math.floor(Date.now() / 1000)) + 60n,
-		inAsset: { assetId },
-		outAsset: { assetId: Buffer.alloc(32) },
-		maxInAsset: 100n
-	});
-	// Inspect quote.kind and the validated terms. This does not send a payment.
-} finally {
-	quotes.close();
-	transport.close();
-}
+```typescript
+import { proof } from 'ts-tap';
+import { node as native, wallet as nativeWallet } from 'beignet/lightning';
+import {
+  BeignetLightningStore,
+  createNativeBeignetAdapter
+} from '@ts-tap/beignet';
+
+// wallet, storage and nodeConfiguration belong to the Beignet application.
+// lookupConfirmedProof resolves a full proof file from a trusted local cache
+// or the application's proof courier. Verification is still mandatory.
+const adapter = createNativeBeignetAdapter(wallet, {
+  lightningStore: new BeignetLightningStore(storage),
+  fetchProvenance: async input =>
+    proof.decodeFile(await lookupConfirmedProof(input)),
+  acceptIncoming: async proposal =>
+    trustedPeers.has(proposal.peer.toString('hex')),
+  price: async (peer, request) => quotePolicy(peer, request),
+  onError: error => reportError(error)
+});
+
+const node = new native.LightningNode({
+  ...nodeConfiguration,
+  storage,
+  fundingProvider: new nativeWallet.WalletFundingProvider(wallet),
+  auxiliaryChannels: adapter.lightning.hooks
+});
+adapter.lightning.bind(node);
+await node.listen(listenPort);
+adapter.lightning.watch();
 ```
 
-Unmodified Beignet 0.36.1 fails at construction with
-`ERR_LIGHTNING_UNSUPPORTED_HOST`. Its `sendCustomMessage` API uses Beignet's
-own envelope, so it cannot carry TAP RFQ message types. The companion API
-registers and transports 52884, 52885 and 52886 directly. It does not enable
-or advertise asset channel support.
+The incoming policy runs only after the proposed asset transitions and input
+ownership have been verified. Omit it to refuse incoming funding proposals.
+A price policy is also explicit: the library does not invent exchange rates or
+liquidity commitments. Rates are integer fixed-point asset units per BTC.
+Grouped inputs must have their group anchors available to the verifier.
 
-Each client defaults to 64 pending requests and 4096 remembered peer/ID pairs.
-Completed, cancelled and failed request IDs remain reserved until their
-requested expiry, preventing old responses from pricing a different request.
-When the history is full, new requests fail until entries expire. Both limits
-are configurable and bounded. Use fresh quote IDs after process restarts:
-this in-memory client does not replace a durable quote store. A cancelled
-request may still produce a peer response. Close clients before closing their
-shared transport.
+For a custom wallet or chain backend, construct `NativeAssetLightning` with a
+`FreighterConfig`, `LightningStore` and provenance resolver directly. Install
+its `hooks` before constructing the native node, then call `bind` before peers
+start exchanging messages.
 
-The pinned accept signature is a reserved 64-byte field. Upstream does not
-sign or verify it; authentication comes from the Lightning connection.
-Accepted terms must be persisted and checked against channel liquidity by the
-future channel integration before any HTLC is offered.
+## Fund a channel
 
-The fixed-point codec preserves the full uint8 scale field. Live rates and
-conversion arithmetic currently reject scales above 18 because the pinned
-Go implementation casts powers of ten through int64. Sell requests put their
-minimum payment amount, in millisatoshis, in the wire field `minOutAsset`.
-The API documents this upstream naming quirk. No floating-point amounts are
-used.
+```typescript
+const opened = await adapter.lightning.openChannel({
+  peer: remoteNodePublicKey,
+  assets: [{ assetId, amount: 750n }],
+  fundingSatoshis: 1_000_000n,
+  pushMsat: 250_000_000n,
+  feeRate: 2
+});
+await adapter.lightning.confirmChannel(opened.pendingChannelId);
+```
 
-HTLC metadata belongs in `update_add_htlc` custom records. Final-hop keysend
-onion records are a separate mechanism. The codec bounds records to 65535
-bytes; the eventual Beignet HTLC encoder must also enforce the smaller budget
-left after the message's fixed fields. Sum overflow is rejected. Unknown
-custom records are preserved. The development-only upstream no-op HTLC mode
-is not implemented.
+A channel containing several asset IDs must declare their shared authenticated
+`groupKey`. Unrelated assets cannot share its scalar balance. Passive assets
+carried by the selected onchain inputs remain in onchain change.
 
-## Run the interoperability smoke test
+`pushMsat` transfers Bitcoin carrier liquidity to the counterparty. Asset
+ownership initially belongs to the funder. Provide enough Bitcoin liquidity on
+both sides for reserves, commitment fees and HTLC carriers when payments need
+to flow in both directions.
 
-Start the ordinary stack with `npm run regtest`. In a separate Beignet checkout,
-check out the companion branch, install its dependencies and run `npm run build`.
-Then, from ts-tap:
+Pass a stable `pendingChannelId` when the application needs to retry the same
+open after an interruption. Funding state exposes the exact stage and inputs
+through `fundingWallet.get(id)`. Cancellation is permitted only before a signed
+anchor is durably retained. An exposed signed anchor keeps its reservations
+until its onchain outcome is known.
+
+`resume()` replays durable custom funding messages and registers confirmed
+funding histories for recovery. `watch()` runs this reconciliation periodically.
+Normal native peer reconnect and channel reestablishment remain necessary.
+
+## Receive and pay
+
+```typescript
+const invoice = await adapter.lightning.payments.createInvoice({
+  peer: exchangePeer,
+  asset: { assetId },
+  amount: 25n,
+  description: 'Asset payment'
+});
+
+const payment = await adapter.lightning.payments.payInvoice({
+  invoice: bitcoinOrAssetInvoice,
+  channelId: opened.channelId,
+  asset: { assetId },
+  maxFeeMsat: 10_000n
+});
+```
+
+Asset invoices authorize a specific quoted peer, asset and quote ID. Ordinary
+Bitcoin HTLCs cannot settle them. A direct asset payment reuses the invoice's
+original accepted quote; an exchange payment obtains a quote for the routed
+Bitcoin amount. Native onion processing, payment secrets and multipart
+accounting remain in Beignet. The asset layer validates each shard's value,
+quote capacity and asset identity before admitting it.
+
+Conversion follows upstream integer truncation. Final invoice valuation applies
+bounded rounding tolerance to the remaining invoice value after summing the
+accepted set's actual asset credits. Direct asset invoices preserve their
+requested integer asset amount. Applications should account for integer units
+and price precision when selecting invoice amounts. There is no automatic fallback from a failed asset payment to spending
+ordinary Bitcoin liquidity.
+
+## Close and recover
+
+Use the native node's ordinary cooperative or force-close API. The auxiliary
+provider supplies shutdown keys, asset leaves and recovery data. Native channel
+snapshots retain the signed asset commitments, virtual HTLC signatures and
+contract resolution payloads needed after a restart.
+
+Recovery covers cooperative outputs, delayed balances, direct HTLC claims,
+presigned HTLC second levels, their delayed children, and revoked commitments
+and children. Bitcoin sweeps include the correct asset roots before signing.
+Confirmed outputs are imported only after full proof verification. Orphaned
+owned outputs are quarantined until their confirmation and proof are repaired.
+Each sweep attempt retains its exact transaction and asset payload, so an older
+confirmed fee-bump attempt can be recovered without trusting a later proposal.
+
+The Beignet factory derives exclusion hints for known P2TR Bitcoin change using
+public wallet address metadata and verifies the resulting BIP86 script. Custom
+wallet integrations can supply `noAssetAllocations` for such fee change. Unknown
+P2TR outputs fail proof finalization until their exclusion data is available.
+
+The local native resolver handles asset justice transactions. The standard
+external watchtower V1 blob cannot represent the additional asset leaves;
+attempts to encode those channels in that format are refused. External asset
+watchtower interoperability requires a compatible extended protocol.
+
+Call `adapter.lightning.close()` when tearing down the service, and stop the
+native node through its own lifecycle API. Restore the same storage and key
+material when constructing their replacements.
+
+## Verification and current boundaries
+
+The suites include pinned Go wire vectors, real virtual signatures and proof
+chains, native funding gates, two-way settlement, durable quote replay,
+cooperative close, force close, HTLC and justice sweeps, and reorganization
+recovery. Native payment tests use actual Lightning nodes and SQLite storage.
+The live chain suite mints 5,000 units, opens channels over encrypted peer
+connections, pays in both directions, restarts SQLite-backed nodes, cooperatively
+closes one channel, force closes another and imports verified delayed sweep
+proofs. Its final wallet balances conserve all 5,000 units.
 
 ```sh
-BEIGNET_NATIVE_ROOT=/absolute/path/to/beignet npm run regtest:lightning-rfq
+npm test
+npm run test:beignet
+npm run tsc:check:tests
+npm run tsc:check:beignet
+npm run regtest:lightning
+npm run regtest:lightning-rfq
 ```
 
-The driver starts a temporary loopback TCP relay to the stack's existing lnd
-peer port. A fresh native Beignet node establishes a Noise connection and
-sends a valid RFQ request to tapd. The default stack has no price oracle, so
-the test asserts tapd's exact `PriceOracleUnavailable` rejection and its
-message. It closes the node and removes the relay. It neither changes the
-running stack's configuration nor opens a channel or broadcasts a transaction.
+The RFQ smoke command connects a native Beignet node to the pinned tapd peer;
+without a configured price oracle it verifies the expected rejection. The
+bundled standalone tapd and vanilla LND do not advertise the auxiliary asset
+channel features, so the asset funding preflight refuses that peer. Full asset
+channel interoperability with an integrated tapd/LND peer has not been verified.
+The native Beignet lifecycle does not depend on that external deployment.
 
-This smoke test proves native RFQ transport interoperability. It does not
-prove successful pricing, payment settlement or asset channel interoperability.
-
-## Remaining work and completion criteria
-
-The current Beignet channel implementation constructs Bitcoin-only funding
-roots, commitment outputs and second-level HTLC transactions. Its channel
-state and close/sweep paths need coordinated extensions. Adding custom records
-alone would leave assets unprotected when channels update or close.
-
-1. **Channel wire and funding.** Port `tapchannelmsg` funding messages and
-   bounded proof chunking. Preserve asset HTLC records and auxiliary signatures
-   through Beignet's message codecs. Negotiate the asset channel capabilities,
-   verify funding input provenance/ownership, isolate fee coins and include the
-   asset commitment in the funding Taproot root and MuSig2 signatures.
-2. **Commitment state and signing.** Inject auxiliary leaves for local, remote,
-   HTLC and second-level outputs. Keep BTC millisatoshis and asset amounts
-   separate. Build, sign and VM-check virtual packets for both commitment views,
-   validate peer signatures, and persist proofs, balances, nonces and update
-   records atomically with Beignet's commitment/revocation transitions.
-3. **Payments, invoices and liquidity.** Add durable RFQ storage, quote policies,
-   selection and traffic shaping. Implement native asset invoice creation,
-   payment submission, invoice validation, settlement, failures/timeouts and
-   multipart accounting, with asset ID/group and amount/rate bounds at every
-   boundary. Derive public balances from durable channel state.
-4. **Close and recovery.** Support cooperative and unilateral close, HTLC
-   success/timeout claims, revoked commitments, fee bumping, reorgs and restart.
-   Produce valid asset proof suffixes for every exit path and import recovered
-   outputs into the existing onchain freighter. Backups must include the asset
-   state and provenance needed to recover those outputs.
-5. **End-to-end acceptance.** Open a native Beignet asset channel with tapd,
-   pay and receive in both directions, exercise grouping/reissuance tranches,
-   and verify resulting balances and proofs. Restart at each funding/payment/
-   revocation/close boundary and prove there is no duplicate spend, reuse of a
-   signing nonce or loss of enforceable asset state. Test cooperative close,
-   force close, HTLC claims and breach recovery against the pinned peer.
-
-Feature completeness means all five items pass with native Beignet channels,
-alongside the existing onchain regression suite. The mainnet restriction and
-independent review requirement remain in place.
-
-## Fixture provenance
-
-The generators under `scripts/rfq-check` and `scripts/channel-allocation-check`
-run inside the pinned upstream module using Go 1.27.3. RFQ wire fixtures are
-copied without modification from upstream's `rfqmsg/testdata/compat/v0.8` and
-their SHA-256 hashes are checked in tests. Generated reference outputs live in
-`tests/fixtures/rfq/math-go.json`, `tests/fixtures/lightning-htlc-go.json` and
-`tests/fixtures/channel-allocation-go.json`. Existing onchain vectors are
-unchanged.
+The public payment service currently accepts ordinary BOLT11 routes and direct
+RFQ aliases. Blinded payment paths, asset splices, FFOR asset custody and dual-funded asset
+opens are refused. Outgoing payments explicitly select an asset channel.
+Operating a universe server, federation synchronization and npm publication are
+separate work. The existing independent review requirement for real-value use
+continues to apply.

@@ -1,7 +1,8 @@
 # Using Taproot Assets with Beignet
 
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
-uses Beignet 0.36.1 and the public APIs of `ts-tap`. Private keys remain in
+pins the native asset channel branch of Beignet, based on 0.36.1, and uses
+the public APIs of `ts-tap`. Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core
 library's `src/` imports Node built-ins.
 
@@ -206,10 +207,11 @@ compatible with React Native.
 
 ## Scope
 
-The implementation covers the on-chain lifecycle. Native Lightning work now
-includes RFQ, asset HTLC codecs, channel allocations, and a peer transport
-adapter. Asset channel funding, payment settlement and close recovery remain
-in progress. See [Native Lightning integration](lightning.md) for the companion
-Beignet branch and completion criteria. Operating a universe server, federation
-synchronization and npm publication remain separate work. This code has not had
-the independent security review required for real-value deployment.
+The implementation covers the onchain lifecycle and integrates asset funding,
+commitments, payments and close recovery with Beignet's native Lightning node.
+`createNativeBeignetAdapter` adds durable stores and a coordinated Lightning
+service to the existing wallet adapter. See [Native Lightning integration](lightning.md)
+for the companion branch, configuration, public APIs and verification bounds.
+Operating a universe server, federation synchronization and npm publication
+remain separate work. This code has not had the independent security review
+required for real-value deployment.
