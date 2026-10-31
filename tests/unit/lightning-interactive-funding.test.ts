@@ -6,7 +6,10 @@ import * as tappsbt from '../../src/tappsbt';
 import * as keychain from '../../src/keychain';
 import * as garden from '../../src/tapgarden';
 import * as lightning from '../../src/lightning';
-import { channelFundingSpendWitness } from '../../src/tapchannel/scripts';
+import {
+	channelFundingSpendWitness,
+	createScriptTree
+} from '../../src/tapchannel/scripts';
 import { newEnv, TestKeys } from './tapgarden_fixtures';
 
 async function fixture(reissuance = false) {
@@ -179,70 +182,119 @@ const eventually = async (check: () => boolean): Promise<void> => {
 };
 
 describe('Native interactive asset funding', () => {
-	it('merges real signatures from two owners, preserves both changes, and verifies complete provenance', async () => {
-		const f = await fixture();
-		for (const c of f.contributions)
-			await lightning.verifyInteractiveAssetContribution(f.terms, c, {
-				verification: f.verification,
-				isAnchorUnspent: async () => true
+	for (const leafCount of [undefined, 0, 1, 2])
+		it(`merges real signatures and verifies provenance with ${
+			leafCount === undefined ? 'no' : leafCount
+		} Bitcoin-only leaves`, async () => {
+			const f = await fixture();
+			for (const c of f.contributions)
+				await lightning.verifyInteractiveAssetContribution(f.terms, c, {
+					verification: f.verification,
+					isAnchorUnspent: async () => true
+				});
+			const plan = lightning.prepareInteractiveAssetFunding(
+					f.terms,
+					f.contributions
+				),
+				signatures = await f.sign(plan);
+			const invalid = signatures.map((p) =>
+				p.map((w) => w.map((b) => Buffer.from(b)))
+			);
+			invalid[0][0][0][0] ^= 1;
+			expect(() =>
+				lightning.completeInteractiveAssetFunding(plan, invalid)
+			).to.throw();
+			lightning.completeInteractiveAssetFunding(plan, signatures);
+			expect(plan.initiatorAssetBalance).to.equal(300n);
+			expect(plan.responderAssetBalance).to.equal(200n);
+			expect(plan.outputs.map((o) => o.role)).to.deep.equal([
+				'funding',
+				'asset-change',
+				'asset-change'
+			]);
+			const tx: proof.MsgTx = {
+				version: 2,
+				txIn: plan.inputs.map((i) => ({
+					prevOut: { hash: proof.txid(i.prevTx), index: i.outputIndex },
+					signatureScript: Buffer.alloc(0),
+					witness: [],
+					sequence: 0xfffffffd
+				})),
+				txOut: plan.outputs.map((o) => ({
+					value: o.value,
+					pkScript: o.script
+				})),
+				lockTime: 0
+			};
+			const internal = Buffer.from(
+				'0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0',
+				'hex'
+			);
+			// The prepared placeholder key is intentionally replaced by the final aggregate key.
+			tx.txOut[0].pkScript = Buffer.concat([
+				Buffer.from([0x51, 0x20]),
+				proof.taprootOutputKey(internal, plan.fundingRoot).subarray(1)
+			]);
+			const noAssets: tapsend.Allocation[] = [];
+			if (leafCount !== undefined) {
+				const leaves = [
+					{ leafVersion: 0xc0, script: Buffer.from([0x60, 0xb2, 0x75, 0x51]) },
+					{ leafVersion: 0xc0, script: Buffer.from([0x51]) }
+				].slice(0, leafCount);
+				const bitcoinTree = leaves.length
+					? createScriptTree(f.terms.initiator, leaves)
+					: {
+							internalKey: f.terms.initiator,
+							taprootKey: proof.taprootOutputKey(
+								f.terms.initiator,
+								Buffer.alloc(0)
+							)
+					  };
+				noAssets.push({
+					type: tapsend.AllocationType.NoAssets,
+					amount: 0n,
+					assetVersion: 1,
+					outputIndex: tx.txOut.length,
+					btcAmount: 500n,
+					internalKey: bitcoinTree.internalKey,
+					nonAssetLeaves: leaves,
+					sortTaprootKeyBytes: bitcoinTree.taprootKey.subarray(1)
+				});
+				tx.txOut.push({
+					value: 500n,
+					pkScript: Buffer.concat([
+						Buffer.from([0x51, 0x20]),
+						bitcoinTree.taprootKey.subarray(1)
+					])
+				});
+			}
+			await f.e.wallet.broadcast(tx);
+			const block = await f.e.chain.waitForConfirmation(tx);
+			const anchored = lightning.anchorInteractiveAssetFunding(plan, tx, {
+				fundingInternalKey: internal,
+				block,
+				noAssetAllocations: noAssets
 			});
-		const plan = lightning.prepareInteractiveAssetFunding(
-				f.terms,
-				f.contributions
-			),
-			signatures = await f.sign(plan);
-		const invalid = signatures.map((p) =>
-			p.map((w) => w.map((b) => Buffer.from(b)))
-		);
-		invalid[0][0][0][0] ^= 1;
-		expect(() =>
-			lightning.completeInteractiveAssetFunding(plan, invalid)
-		).to.throw();
-		lightning.completeInteractiveAssetFunding(plan, signatures);
-		expect(plan.initiatorAssetBalance).to.equal(300n);
-		expect(plan.responderAssetBalance).to.equal(200n);
-		expect(plan.outputs.map((o) => o.role)).to.deep.equal([
-			'funding',
-			'asset-change',
-			'asset-change'
-		]);
-		const tx: proof.MsgTx = {
-			version: 2,
-			txIn: plan.inputs.map((i) => ({
-				prevOut: { hash: proof.txid(i.prevTx), index: i.outputIndex },
-				signatureScript: Buffer.alloc(0),
-				witness: [],
-				sequence: 0xfffffffd
-			})),
-			txOut: plan.outputs.map((o) => ({ value: o.value, pkScript: o.script })),
-			lockTime: 0
-		};
-		const internal = Buffer.from(
-			'0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0',
-			'hex'
-		);
-		// The prepared placeholder key is intentionally replaced by the final aggregate key.
-		tx.txOut[0].pkScript = Buffer.concat([
-			Buffer.from([0x51, 0x20]),
-			proof.taprootOutputKey(internal, plan.fundingRoot).subarray(1)
-		]);
-		await f.e.wallet.broadcast(tx);
-		const block = await f.e.chain.waitForConfirmation(tx);
-		const anchored = lightning.anchorInteractiveAssetFunding(plan, tx, {
-			fundingInternalKey: internal,
-			block
+			for (const output of anchored.outputs)
+				await proof.verifyFile(output.provenance, f.verification);
+			expect(anchored.fundingOutputs[0].amount).to.equal(500n);
+			if (leafCount) {
+				expect(() =>
+					lightning.anchorInteractiveAssetFunding(plan, tx, {
+						fundingInternalKey: internal,
+						block,
+						noAssetAllocations: [{ ...noAssets[0], nonAssetLeaves: [] }]
+					})
+				).to.throw('pays to another key');
+			}
+			const changed = proof.decodeTx(proof.encodeTx(tx));
+			changed.txOut[1].value--;
+			expect(() =>
+				lightning.anchorInteractiveAssetFunding(plan, changed, {
+					fundingInternalKey: internal
+				})
+			).to.throw('differs from signed plan');
 		});
-		for (const output of anchored.outputs)
-			await proof.verifyFile(output.provenance, f.verification);
-		expect(anchored.fundingOutputs[0].amount).to.equal(500n);
-		const changed = proof.decodeTx(proof.encodeTx(tx));
-		changed.txOut[1].value--;
-		expect(() =>
-			lightning.anchorInteractiveAssetFunding(plan, changed, {
-				fundingInternalKey: internal
-			})
-		).to.throw('differs from signed plan');
-	});
 
 	it('binds contribution ownership and unspent anchors before resolving an unknown group', async () => {
 		const f = await fixture(true);

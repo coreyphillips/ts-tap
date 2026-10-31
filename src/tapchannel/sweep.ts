@@ -6,6 +6,7 @@ import type { MsgTx } from '../proof/tx';
 import { VPacketVersion, type VPacket } from '../tappsbt';
 import {
 	allocationFinalPkScript,
+	allocationTapscriptSibling,
 	AllocationType,
 	assignOutputCommitments,
 	createOutputCommitments,
@@ -136,7 +137,8 @@ export const finalizeAssetSweep = (
 		template.outputs[allocation.outputIndex] = {
 			internalKey: allocation.internalKey,
 			bip32Derivation: [],
-			trBip32Derivation: []
+			trBip32Derivation: [],
+			tapscriptSibling: allocationTapscriptSibling(allocation)
 		};
 	const allocations = [sweep.allocation, ...noAssetAllocations];
 	return sweep.packets.flatMap((packet) => {

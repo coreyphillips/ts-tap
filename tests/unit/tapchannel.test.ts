@@ -8,6 +8,7 @@ import {
 	fileLastProof
 } from '../../src/proof/file';
 import { proofOutPoint } from '../../src/proof/proof';
+import { taprootOutputKey } from '../../src/proof/taproot';
 import { verifyFile } from '../../src/proof/verify';
 import { keyFromRecord } from '../../src/tapgarden/genesis';
 import { toPsbtKeyDescriptor } from '../../src/keychain';
@@ -164,55 +165,109 @@ const allocation = (
 };
 
 describe('native asset channel commitments', () => {
-	it('sweeps a confirmed asset balance into a wallet without losing provenance', async () => {
-		const { env, file, proof, context } = await fund(true);
-		const local = {
-			...allocation(AllocationType.ToLocal, 700n, 0, 3),
-			splitRoot: true
-		};
-		const remote = allocation(AllocationType.ToRemote, 300n, 1, 4);
-		const bundle = buildCommitment({
-			fundingProofs: [proof],
-			fundingOutpoint: proofOutPoint(proof),
-			allocations: [local, remote],
-			chainParamsHrp: hrp,
-			stxo: true,
-			spender: true
+	for (const bitcoinLeaves of [
+		undefined,
+		[],
+		[trueLeaf],
+		[
+			trueLeaf,
+			{
+				leafVersion: 0xc0,
+				script: Buffer.from([0x60, 0xb2, 0x75, 0x51])
+			}
+		]
+	])
+		it(`sweeps a confirmed asset balance with ${
+			bitcoinLeaves === undefined ? 'no' : bitcoinLeaves.length
+		} Bitcoin-only leaves without losing provenance`, async () => {
+			const { env, file, proof, context } = await fund(true);
+			const local = {
+				...allocation(AllocationType.ToLocal, 700n, 0, 3),
+				splitRoot: true
+			};
+			const remote = allocation(AllocationType.ToRemote, 300n, 1, 4);
+			const bundle = buildCommitment({
+				fundingProofs: [proof],
+				fundingOutpoint: proofOutPoint(proof),
+				allocations: [local, remote],
+				chainParamsHrp: hrp,
+				stxo: true,
+				spender: true
+			});
+			await env.wallet.broadcast(bundle.template.tx);
+			const block = await env.chain.waitForConfirmation(bundle.template.tx);
+			const confirmed = finalizeCommitmentProofs(
+				bundle,
+				bundle.template.tx,
+				block
+			);
+			const input = confirmed.localAssets[0].proof;
+			const sweep = prepareAssetSweep({
+				proofs: [input],
+				chainParamsHrp: hrp,
+				internalKey: pub(10),
+				genScriptKey: () => ({ pubKey: pub(11) }),
+				outputIndex: 0,
+				bitcoinValue: 800n,
+				lockTime: 0n,
+				relativeLockTime: 0n,
+				stxo: true,
+				spender: true
+			});
+			const tree = createScriptTree(pub(3), [trueLeaf]);
+			setPacketWitnesses(sweep.packets[0], [
+				[trueLeaf.script, tree.controlBlocks[0]]
+			]);
+			const committed = commitAssetSweep(sweep);
+			const tx = fakeCommitTx(proofOutPoint(input), [committed.allocation]);
+			const noAssets: Allocation[] = [];
+			if (bitcoinLeaves !== undefined) {
+				const bitcoinTree = bitcoinLeaves.length
+					? createScriptTree(pub(12), bitcoinLeaves)
+					: {
+							internalKey: pub(12),
+							taprootKey: taprootOutputKey(pub(12), Buffer.alloc(0))
+					  };
+				noAssets.push({
+					type: AllocationType.NoAssets,
+					amount: 0n,
+					outputIndex: 1,
+					assetVersion: 1,
+					internalKey: bitcoinTree.internalKey,
+					nonAssetLeaves: bitcoinLeaves,
+					sortTaprootKeyBytes: bitcoinTree.taprootKey.subarray(1),
+					btcAmount: 500n
+				});
+				tx.txOut.push({
+					value: 500n,
+					pkScript: Buffer.concat([
+						Buffer.from([0x51, 0x20]),
+						bitcoinTree.taprootKey.subarray(1)
+					])
+				});
+			}
+			await env.wallet.broadcast(tx);
+			const sweepBlock = await env.chain.waitForConfirmation(tx);
+			const [suffix] = finalizeAssetSweep(
+				committed,
+				tx,
+				sweepBlock,
+				new Map(),
+				noAssets
+			);
+			appendProof(file, input);
+			appendProof(file, suffix);
+			await verifyFile(file, context);
+			expect(suffix.asset.amount).to.equal(700n);
+			expect(suffix.exclusionProofs).to.have.length(noAssets.length);
+			if (bitcoinLeaves?.length) {
+				expect(() =>
+					finalizeAssetSweep(committed, tx, sweepBlock, new Map(), [
+						{ ...noAssets[0], nonAssetLeaves: [] }
+					])
+				).to.throw('pays to another key');
+			}
 		});
-		await env.wallet.broadcast(bundle.template.tx);
-		const block = await env.chain.waitForConfirmation(bundle.template.tx);
-		const confirmed = finalizeCommitmentProofs(
-			bundle,
-			bundle.template.tx,
-			block
-		);
-		const input = confirmed.localAssets[0].proof;
-		const sweep = prepareAssetSweep({
-			proofs: [input],
-			chainParamsHrp: hrp,
-			internalKey: pub(10),
-			genScriptKey: () => ({ pubKey: pub(11) }),
-			outputIndex: 0,
-			bitcoinValue: 800n,
-			lockTime: 0n,
-			relativeLockTime: 0n,
-			stxo: true,
-			spender: true
-		});
-		const tree = createScriptTree(pub(3), [trueLeaf]);
-		setPacketWitnesses(sweep.packets[0], [
-			[trueLeaf.script, tree.controlBlocks[0]]
-		]);
-		const committed = commitAssetSweep(sweep);
-		const tx = fakeCommitTx(proofOutPoint(input), [committed.allocation]);
-		await env.wallet.broadcast(tx);
-		const sweepBlock = await env.chain.waitForConfirmation(tx);
-		const [suffix] = finalizeAssetSweep(committed, tx, sweepBlock);
-		appendProof(file, input);
-		appendProof(file, suffix);
-		await verifyFile(file, context);
-		expect(suffix.asset.amount).to.equal(700n);
-	});
 	it('builds asset-specific OP_TRUE trees and index tweaks without private keys', () => {
 		const a = channelFundingScriptTree();
 		const b = channelFundingScriptTree(Buffer.alloc(32, 1));

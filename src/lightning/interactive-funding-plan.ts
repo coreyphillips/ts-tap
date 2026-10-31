@@ -654,7 +654,8 @@ export function anchorInteractiveAssetFunding(
 		template.outputs[allocation.outputIndex] = {
 			internalKey: Buffer.from(allocation.internalKey!),
 			bip32Derivation: [],
-			trBip32Derivation: []
+			trBip32Derivation: [],
+			tapscriptSibling: tapsend.allocationTapscriptSibling(allocation)
 		};
 		noAssetIndexes.add(allocation.outputIndex);
 	}
