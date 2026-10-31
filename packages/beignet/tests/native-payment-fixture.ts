@@ -18,9 +18,10 @@ type Node = native.node.LightningNode;
 export const setup = async (
 	rate = 100_000_000n,
 	extraConfigure?: (node: Node, index: number) => void,
-	nodeOverrides?: (index: number) => Partial<native.node.INodeConfig>
+	nodeOverrides?: (index: number) => Partial<native.node.INodeConfig>,
+	grouped = false
 ) => {
-	const f = await fixture(true);
+	const f = await fixture(true, grouped);
 	const directory = fs.mkdtempSync(
 		path.join(os.tmpdir(), 'native-payment-tests-')
 	);
@@ -52,6 +53,7 @@ export const setup = async (
 		fundingTaprootMerkleRoot: f.fundingRoot,
 		channelData: encodeNativeAssetFunding({
 			channel: {
+				groupKey: f.fundingProof.asset.groupKey?.groupPubKey,
 				fundedAssets: [{ assetId, amount: 1000n, proof: f.fundingProof }],
 				decimalDisplay: 0
 			},
@@ -153,22 +155,31 @@ export const setup = async (
 			nodes[index] = nodeFor(stores[index], index);
 			configure(nodes[index]);
 		}
-		registerLoopbackFeatures(
-			nodes[0].getChannelManager(),
-			nodes[1].getNodeId(),
-			nodes[1].getLocalFeatures()
+		const links = nodes.flatMap((from) =>
+			nodes
+				.filter(
+					(to) =>
+						from !== to &&
+						from
+							.listChannels()
+							.some(
+								(entry) =>
+									from
+										.getChannelManager()
+										.getPeerForChannel(entry.channelId) === to.getNodeId()
+							)
+				)
+				.map((to) => [from, to] as const)
 		);
-		registerLoopbackFeatures(
-			nodes[1].getChannelManager(),
-			nodes[0].getNodeId(),
-			nodes[0].getLocalFeatures()
-		);
+		for (const [from, to] of links)
+			registerLoopbackFeatures(
+				from.getChannelManager(),
+				to.getNodeId(),
+				to.getLocalFeatures()
+			);
 		const opening: (() => void)[] = [];
 		let reconnecting = true;
-		for (const [from, to] of [
-			[nodes[0], nodes[1]],
-			[nodes[1], nodes[0]]
-		])
+		for (const [from, to] of links)
 			from.on('message:outbound', (peer, type, payload) => {
 				if (peer !== to.getNodeId()) return;
 				const deliver = (): void =>
@@ -178,8 +189,8 @@ export const setup = async (
 			});
 		services[0].bind(nodes[0]);
 		services[1].bind(nodes[1]);
-		nodes[0].getChannelManager().handlePeerReconnected(nodes[1].getNodeId());
-		nodes[1].getChannelManager().handlePeerReconnected(nodes[0].getNodeId());
+		for (const [from, to] of links)
+			from.getChannelManager().handlePeerReconnected(to.getNodeId());
 		reconnecting = false;
 		for (const deliver of opening) deliver();
 	};

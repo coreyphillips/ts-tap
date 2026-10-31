@@ -34,12 +34,16 @@ export interface Fixture {
 	destinations: cmsg.AuxShutdownMsg[];
 	stxo: boolean;
 }
-export const fixture = async (stxo: boolean): Promise<Fixture> => {
+export const fixture = async (
+	stxo: boolean,
+	grouped = false
+): Promise<Fixture> => {
 	const env = newEnv(stxo ? { activationHeight: 1 } : {});
 	await env.minter.queue({
 		name: 'native-lightning-assets',
 		type: asset.AssetType.Normal,
-		amount: 1000n
+		amount: 1000n,
+		...(grouped ? { newGroup: true } : {})
 	});
 	const minted = await env.minter.finalize({ feeRate: 1 });
 	await env.minter.waitForConfirmation(minted.batchId);

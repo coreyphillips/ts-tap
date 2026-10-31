@@ -1,4 +1,4 @@
-/** Native asset exchange into a blinded Bitcoin invoice issued by pinned LND. */
+/** Blinded payments through native exchanges and an unmodified LND peer. */
 import assert from 'assert/strict';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -201,6 +201,59 @@ const main = async (): Promise<void> => {
 		console.log(
 			`Blinded BOLT11 interoperability settled 75000 msat at upstream LND using ${sent.assetAmount} native asset units through the exchange.`
 		);
+		const received = await payer.adapter.lightning.payments.createInvoice({
+			peer: Buffer.from(exchange.node.getNodeId(), 'hex'),
+			asset: { assetId },
+			amount: 25n,
+			useBlindedPaths: true,
+			expirySeconds: 600
+		});
+		const reverseInvoice = native.invoice.decode(received.bolt11);
+		assert.equal(reverseInvoice.routingHints?.length ?? 0, 0);
+		assert.equal(reverseInvoice.paymentSecret, undefined);
+		assert.equal(
+			reverseInvoice.blindedPaths![0].path.introductionNodeId.toString('hex'),
+			exchange.node.getNodeId()
+		);
+		const reverse = await integratedRpc<{
+			status: string;
+			failure_reason?: string;
+		}>('send-payment', {
+			payment_request: received.bolt11,
+			timeout_seconds: 60,
+			fee_limit_msat: '0',
+			no_inflight_updates: true
+		});
+		assert.equal(reverse.status, 'SUCCEEDED', reverse.failure_reason);
+		await until(
+			'upstream payer settled native blinded asset invoice',
+			() =>
+				payer.node.getPayment(received.paymentHash)?.status ===
+					native.node.PaymentStatus.COMPLETED &&
+				[payer, exchange].every(
+					(host) =>
+						host.node.getRawChannel(opened.channelId)!.getFullState().htlcs
+							.size === 0
+				) &&
+				bitcoinChannel.getFullState().htlcs.size === 0
+		);
+		const exchangeAssets = sent.assetAmount - 25n;
+		assert.equal(
+			payer.node.getAuxiliaryChannelInfo(opened.channelId)!.localAssetBalance,
+			1000n - exchangeAssets
+		);
+		assert.equal(
+			exchange.node.getAuxiliaryChannelInfo(opened.channelId)!
+				.localAssetBalance,
+			exchangeAssets
+		);
+		assert.equal(
+			before - bitcoinChannel.getFullState().localBalanceMsat,
+			50000n
+		);
+		console.log(
+			'Unmodified LND paid a blinded native asset invoice through a separate native exchange, receiving all 25 asset units.'
+		);
 		for (const [host, id] of [
 			[payer, opened.channelId],
 			[exchange, bitcoinId]
@@ -234,8 +287,8 @@ const main = async (): Promise<void> => {
 					)
 				);
 				return (
-					(await assetBalance(payer, assetId)) === 1000n - sent.assetAmount &&
-					(await assetBalance(exchange, assetId)) === sent.assetAmount
+					(await assetBalance(payer, assetId)) === 1000n - exchangeAssets &&
+					(await assetBalance(exchange, assetId)) === exchangeAssets
 				);
 			},
 			45000

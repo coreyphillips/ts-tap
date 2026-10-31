@@ -122,9 +122,11 @@ export class NativeAssetPayments {
 						finalHop: context.isFinalHop,
 						now: this.now(),
 						group: (id) =>
-							data?.channel.fundedAssets.find((output) =>
-								output.assetId.equals(id)
-							)?.proof.asset.groupKey?.groupPubKey,
+							data?.channel.groupKey?.subarray(1).equals(id)
+								? data.channel.groupKey
+								: data?.channel.fundedAssets.find((output) =>
+										output.assetId.equals(id)
+								  )?.proof.asset.groupKey?.groupPubKey,
 						acceptedHtlcs: context.acceptedHtlcs.map((shard) => ({
 							circuit: circuit(
 								shard.channelId,
@@ -643,13 +645,39 @@ export class NativeAssetPayments {
 			}
 		};
 	}
-	private receivePaths(
+	private validateReceiveOptions(params: NativeAssetReceiveOptions): void {
+		for (const [value, maximum] of [
+			[params.routingFeeBaseMsat ?? 0, 0xffffffff],
+			[params.routingFeePpm ?? 0, 0xffffffff],
+			[params.routingCltvDelta ?? 40, 0xffff],
+			[params.minFinalCltvExpiry ?? 0, 0xffff]
+		])
+			if (!Number.isSafeInteger(value) || value < 0 || value > maximum)
+				fail('Invalid asset receive routing policy');
+		const aggregateCltv =
+			(params.routingCltvDelta ?? 40) +
+			Math.max(
+				params.minFinalCltvExpiry ?? 0,
+				native.invoice.DEFAULT_MIN_FINAL_CLTV_EXPIRY
+			);
+		if (params.useBlindedPaths && aggregateCltv > 2016)
+			fail('Asset receive timelock exceeds the blinded path lifetime');
+		const count = params.blindedPathCount ?? (params.requireMpp ? 2 : 1);
+		if (
+			!Number.isInteger(count) ||
+			count < 1 ||
+			count > 64 ||
+			(params.requireMpp && count < 2) ||
+			(params.maximumPartAmountMsat !== undefined &&
+				(typeof params.maximumPartAmountMsat !== 'bigint' ||
+					params.maximumPartAmountMsat < 1n))
+		)
+			fail('Invalid blinded asset invoice path count or capacity');
+	}
+	private receivePathCapacity(
 		params: NativeAssetReceiveOptions,
-		scid: Buffer,
-		value: bigint,
-		pathId?: Buffer
-	): native.onion.IBlindedPaymentPath[] {
-		const node = this.requireNode();
+		value: bigint
+	): { count: number; maximum: bigint } {
 		const count = params.blindedPathCount ?? (params.requireMpp ? 2 : 1);
 		const maximum = params.maximumPartAmountMsat ?? value;
 		if (
@@ -661,6 +689,16 @@ export class NativeAssetPayments {
 			(params.requireMpp && (count < 2 || maximum * BigInt(count) < value))
 		)
 			fail('Invalid blinded asset invoice path count or capacity');
+		return { count, maximum };
+	}
+	private receivePaths(
+		params: NativeAssetReceiveOptions,
+		scid: Buffer,
+		value: bigint,
+		pathId?: Buffer
+	): native.onion.IBlindedPaymentPath[] {
+		const node = this.requireNode();
+		const { count, maximum } = this.receivePathCapacity(params, value);
 		return Array.from({ length: count }, () => ({
 			path: native.onion.constructBlindedPath(
 				Buffer.from(this.random(32)),
@@ -715,6 +753,7 @@ export class NativeAssetPayments {
 		milliSatoshi: bigint;
 		expiry: number;
 	}> {
+		this.validateReceiveOptions(params);
 		this.reconcileReservations();
 		this.selectChannel(params.peer, params.asset, params.amount);
 		const lifetime = params.expirySeconds ?? 600;
@@ -765,6 +804,7 @@ export class NativeAssetPayments {
 		if (params.requireMpp)
 			fail('Compulsory distinct-path MPP requires a BOLT 12 offer');
 		const { accepted, milliSatoshi, expiry } = await this.receiveQuote(params);
+		if (params.useBlindedPaths) this.receivePathCapacity(params, milliSatoshi);
 		const scid = Buffer.alloc(8);
 		scid.writeBigUInt64BE(accepted.scid);
 		const invoice = node.createInvoice({
@@ -821,7 +861,11 @@ export class NativeAssetPayments {
 			quote: rfq.AcceptedQuote;
 		}
 	> {
-		const { accepted, milliSatoshi, expiry } = await this.receiveQuote(params);
+		const { accepted, milliSatoshi, expiry } = await this.receiveQuote({
+			...params,
+			useBlindedPaths: true
+		});
+		this.receivePathCapacity(params, milliSatoshi);
 		const node = this.requireNode();
 		if (params.requireMpp && (params.amount < 2n || milliSatoshi < 2n))
 			fail(
@@ -1079,12 +1123,11 @@ export class NativeAssetPayments {
 		const selected = node.getAuxiliaryChannelInfo(params.channelId);
 		if (!selected || !this.matches(selected, params.asset))
 			fail('Selected channel does not carry the payment asset');
-		// Canonical BOLT11 blinded payinfo includes the entire hidden path's
+		// Canonical BOLT11 and BOLT12 payinfo include the entire hidden path's
 		// final-hop delta. Adding the invoice c tag again can exceed the
 		// recipient's authenticated max_cltv_expiry. Legacy tag25 kept its
 		// separate final-hop allowance.
 		const finalCltv =
-			!isBolt12 &&
 			invoice.blindedPaths?.length &&
 			invoice.blindedPaths.every((path) => !path.path.legacyPaymentData)
 				? 0

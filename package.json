@@ -40,7 +40,10 @@
     "regtest:lightning:tapd:asset-blinded": "NATIVE_INTEROP_REPAIR_UPSTREAM=1 NATIVE_INTEROP_ASSET_BLINDED=1 bash scripts/lightning-native-tapd.sh",
     "regtest:lightning:tapd:owner-close": "NATIVE_INTEROP_REPAIR_UPSTREAM=1 NATIVE_INTEROP_MATRIX=1 NATIVE_INTEROP_UPSTREAM_FORCE_CLOSE=1 bash scripts/lightning-native-tapd.sh",
     "regtest:lightning:tapd:matrix": "NATIVE_INTEROP_MATRIX=1 bash scripts/lightning-native-tapd.sh",
-    "regtest:lightning:tapd:repaired": "NATIVE_INTEROP_REPAIR_UPSTREAM=1 NATIVE_INTEROP_MATRIX=1 bash scripts/lightning-native-tapd.sh"
+    "regtest:lightning:tapd:repaired": "NATIVE_INTEROP_REPAIR_UPSTREAM=1 NATIVE_INTEROP_MATRIX=1 bash scripts/lightning-native-tapd.sh",
+    "regtest:lightning:tapd:merchant-blinded": "NATIVE_INTEROP_SIGNED_BLINDED=1 bash scripts/lightning-native-tapd.sh",
+    "regtest:lightning:tapd:rpc-workarounds": "NATIVE_INTEROP_MATRIX=1 NATIVE_INTEROP_RPC_WORKAROUNDS=1 bash scripts/lightning-native-tapd.sh",
+    "regtest:lightning:tapd:commitment-recovery": "NATIVE_INTEROP_MATRIX=1 NATIVE_INTEROP_RPC_WORKAROUNDS=1 NATIVE_INTEROP_IMPORT_COMMITMENT=1 bash scripts/lightning-native-tapd.sh"
   },
   "repository": {
     "type": "git",

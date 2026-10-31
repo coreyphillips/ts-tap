@@ -5,10 +5,12 @@ import (
 	"context"
 	"fmt"
 	"github.com/lightninglabs/taproot-assets/taprpc"
+	"github.com/lightninglabs/taproot-assets/taprpc/assetwalletrpc"
 	tchrpc "github.com/lightninglabs/taproot-assets/taprpc/tapchannelrpc"
 	"github.com/lightninglabs/taproot-assets/taprpc/universerpc"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -48,6 +50,128 @@ func run() error {
 	defer cancel()
 	client := tchrpc.NewTaprootAssetChannelsClient(conn)
 	switch os.Args[1] {
+	case "track-payment":
+		var request routerrpc.TrackPaymentRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		stream, err := routerrpc.NewRouterClient(conn).TrackPaymentV2(ctx, &request)
+		if err != nil {
+			return err
+		}
+		result, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "publish-and-log":
+		var request assetwalletrpc.PublishAndLogRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := assetwalletrpc.NewAssetWalletClient(conn).PublishAndLogTransfer(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "list-transfers":
+		var request taprpc.ListTransfersRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := taprpc.NewTaprootAssetsClient(conn).ListTransfers(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "send-payment":
+		var request routerrpc.SendPaymentRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		stream, err := routerrpc.NewRouterClient(conn).SendPaymentV2(ctx, &request)
+		if err != nil {
+			return err
+		}
+		for {
+			result, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if result.Status == lnrpc.Payment_SUCCEEDED || result.Status == lnrpc.Payment_FAILED {
+				return output(result)
+			}
+		}
+	case "sign-message":
+		var request signrpc.SignMessageReq
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := signrpc.NewSignerClient(conn).SignMessage(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "assets":
+		var request taprpc.ListAssetRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := taprpc.NewTaprootAssetsClient(conn).ListAssets(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "send-asset":
+		var request taprpc.SendAssetRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := taprpc.NewTaprootAssetsClient(conn).SendAsset(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "new-address":
+		var request taprpc.NewAddrRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := taprpc.NewTaprootAssetsClient(conn).NewAddr(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "fund-virtual":
+		var request assetwalletrpc.FundVirtualPsbtRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := assetwalletrpc.NewAssetWalletClient(conn).FundVirtualPsbt(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "sign-virtual":
+		var request assetwalletrpc.SignVirtualPsbtRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := assetwalletrpc.NewAssetWalletClient(conn).SignVirtualPsbt(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "anchor-virtual":
+		var request assetwalletrpc.AnchorVirtualPsbtsRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := assetwalletrpc.NewAssetWalletClient(conn).AnchorVirtualPsbts(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
 	case "close-channel":
 		var request lnrpc.CloseChannelRequest
 		if err := protojson.Unmarshal(data, &request); err != nil {

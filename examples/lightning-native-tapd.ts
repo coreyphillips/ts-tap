@@ -9,6 +9,7 @@ import { promisify } from 'util';
 const execute = promisify(execFile);
 import * as native from 'beignet/lightning';
 import { asset, lightning, proof } from 'ts-tap';
+import { blindAssetInvoiceWithSigner } from '@ts-tap/beignet';
 import { Transaction } from 'bitcoinjs-lib';
 import { bitcoin, makeWallet, mine } from './helpers';
 import { assetBalance, hosts, startHost, until } from './lightning-native';
@@ -56,6 +57,8 @@ export const integratedRpc = <T>(
 
 const main = async (): Promise<void> => {
 	const blinded = process.env.NATIVE_INTEROP_ASSET_BLINDED === '1';
+	const signedBlinded = process.env.NATIVE_INTEROP_SIGNED_BLINDED === '1';
+	assert(!(blinded && signedBlinded), 'Choose one blinded invoice workflow');
 	if (blinded) assert.equal(process.env.NATIVE_INTEROP_REPAIR_UPSTREAM, '1');
 	const remote = Buffer.from(process.env.LND_PUBKEY ?? '', 'hex');
 	assert.equal(
@@ -64,18 +67,13 @@ const main = async (): Promise<void> => {
 		'LND_PUBKEY must identify the local regtest peer'
 	);
 	const directory = mkdtempSync(join(tmpdir(), 'ts-tap-native-interop-'));
-	const validateAcceptedChannel: NonNullable<
-		NonNullable<Parameters<typeof startHost>[4]>['validateAcceptedChannel']
-	> = (channel) => {
-		if (
-			channel.peer.equals(remote) &&
-			process.env.NATIVE_INTEROP_REPAIR_UPSTREAM !== '1' &&
-			channel.localConfig.toSelfDelay !== channel.remoteConfig.toSelfDelay
-		)
-			throw new Error(
-				'Pinned Taproot Assets peer requires symmetric CSV delays before funding'
-			);
-	};
+	const openingCsvPolicy: NonNullable<
+		NonNullable<Parameters<typeof startHost>[4]>['openingCsvPolicy']
+	> = (peer) =>
+		peer === remote.toString('hex') &&
+		process.env.NATIVE_INTEROP_REPAIR_UPSTREAM !== '1'
+			? { mode: 'symmetric' }
+			: undefined;
 	const mnemonic = generateMnemonic();
 	const wallet = await makeWallet('native-interop', mnemonic);
 	let host: Awaited<ReturnType<typeof startHost>> | undefined;
@@ -86,7 +84,7 @@ const main = async (): Promise<void> => {
 			wallet,
 			join(directory, 'node.sqlite'),
 			{
-				validateAcceptedChannel,
+				openingCsvPolicy,
 				allowLegacyHtlcSignatures: (peer) => peer === remote.toString('hex')
 			}
 		);
@@ -208,6 +206,13 @@ const main = async (): Promise<void> => {
 				30000
 			);
 			await host!.adapter.lightning.confirmChannel(opened.pendingChannelId);
+			assert.equal(
+				native.channel.isFixedAssetHtlcChannel(
+					host!.node.getRawChannel(opened.channelId)!.getFullState().channelType
+				),
+				process.env.NATIVE_INTEROP_REPAIR_UPSTREAM === '1',
+				'Channel signature mode must match the selected upstream profile'
+			);
 			console.log(
 				`Native asset channel ${opened.channelId.toString(
 					'hex'
@@ -237,10 +242,31 @@ const main = async (): Promise<void> => {
 					: { private: true })
 			}
 		});
-		if (blinded) {
-			const decoded = native.invoice.decode(
-				invoice.invoice_result.payment_request
-			);
+		const paymentRequest = signedBlinded
+			? await blindAssetInvoiceWithSigner({
+					invoice: invoice.invoice_result.payment_request,
+					maximumCltvExpiry: host.node.getCurrentBlockHeight() + 2016,
+					signMessage: async (message) => {
+						const result = await integratedRpc<{ signature: string }>(
+							'sign-message',
+							{
+								msg: message.toString('base64'),
+								key_loc: { key_family: 6, key_index: 0 },
+								compact_sig: true
+							}
+						);
+						const compact = Buffer.from(result.signature, 'base64');
+						assert.equal(compact.length, 65);
+						assert(compact[0] >= 31 && compact[0] <= 34);
+						return Buffer.concat([
+							compact.subarray(1),
+							Buffer.from([compact[0] - 31])
+						]);
+					}
+			  })
+			: invoice.invoice_result.payment_request;
+		if (blinded || signedBlinded) {
+			const decoded = native.invoice.decode(paymentRequest);
 			assert.equal(decoded.blindedPaths?.length, 1);
 			assert.equal(decoded.routingHints?.length ?? 0, 0);
 			assert.equal(decoded.metadata, undefined);
@@ -287,7 +313,7 @@ const main = async (): Promise<void> => {
 		const payment = await host.adapter.lightning.payments.payInvoice({
 			channelId: opened.channelId,
 			asset: { assetId },
-			invoice: invoice.invoice_result.payment_request,
+			invoice: paymentRequest,
 			maxFeeMsat: 0n
 		});
 		await until(
@@ -307,7 +333,11 @@ const main = async (): Promise<void> => {
 				host!.node.getRawChannel(opened.channelId)!.getFullState().htlcs
 					.size === 0
 		);
-		console.log('Native asset payment settled the tapd invoice.');
+		console.log(
+			signedBlinded
+				? 'Native asset payment settled an externally signed blinded invoice after unmodified tapd/LND restart.'
+				: 'Native asset payment settled the tapd invoice.'
+		);
 		const received = await host.adapter.lightning.payments.createInvoice({
 			peer: remote,
 			asset: { assetId },
@@ -392,7 +422,7 @@ const main = async (): Promise<void> => {
 			wallet,
 			join(directory, 'node.sqlite'),
 			{
-				validateAcceptedChannel,
+				openingCsvPolicy,
 				allowLegacyHtlcSignatures: (peer) => peer === remote.toString('hex')
 			}
 		);

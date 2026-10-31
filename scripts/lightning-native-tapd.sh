@@ -4,17 +4,20 @@ set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 
-# This project has separate ports and volumes from the regular regtest stack.
+# Each default profile keeps its own databases, including immutable channel types.
 compose=(docker compose -f docker/native-interop/compose.yml)
 if [[ "${NATIVE_INTEROP_REPAIR_UPSTREAM:-0}" == "1" ]]; then
+ export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-ts-tap-native-interop-repaired}"
  compose+=(-f docker/native-interop/compose.repaired.yml)
  export NATIVE_INTEROP_CSV_DELAY=4
  echo 'Using explicitly repaired upstream peer with asymmetric CSV delays'
+else
+ export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-ts-tap-native-interop-upstream}"
 fi
-export BITCOIN_RPC_ENDPOINT=http://127.0.0.1:19443
-export ELECTRUM_PORT=61401
+export BITCOIN_RPC_ENDPOINT="http://127.0.0.1:${NATIVE_INTEROP_BITCOIN_PORT:-19443}"
+export ELECTRUM_PORT="${NATIVE_INTEROP_ELECTRUM_PORT:-61401}"
 export LND_P2P_HOST=127.0.0.1
-export LND_P2P_PORT=19735
+export LND_P2P_PORT="${NATIVE_INTEROP_P2P_PORT:-19735}"
 export TS_NODE_PROJECT=examples/tsconfig.json
 npm run build:all
 "${compose[@]}" up -d --wait bitcoind electrs

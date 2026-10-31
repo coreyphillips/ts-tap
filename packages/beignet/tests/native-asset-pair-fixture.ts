@@ -96,6 +96,7 @@ export const pair = (
 	custody = false
 ): Pair => {
 	const channel: cmsg.OpenChannel = {
+		groupKey: f.fundingProof.asset.groupKey?.groupPubKey,
 		fundedAssets: [
 			{
 				assetId: asset.assetId(f.fundingProof.asset),

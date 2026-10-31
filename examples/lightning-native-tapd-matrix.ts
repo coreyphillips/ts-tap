@@ -1,9 +1,11 @@
 /** Grouped funding and upstream-initiated native asset channel interoperability. */
 import assert from 'assert/strict';
 import { randomBytes } from 'crypto';
+import { execFile } from 'child_process';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { promisify } from 'util';
 import { generateMnemonic } from 'beignet';
 import { decodeNativeAssetFunding } from '@ts-tap/beignet';
 import * as native from 'beignet/lightning';
@@ -18,6 +20,9 @@ import {
 	until
 } from './lightning-native';
 import { integratedRpc } from './lightning-native-tapd';
+import { prepareExactUpstreamGroup } from './lightning-native-tapd-preparation';
+import { checkSmallUpstreamPayment } from './lightning-native-tapd-small';
+import { importConfirmedUpstreamCommitment } from './lightning-native-tapd-recovery';
 
 /** The pinned explicit-record path preserves route total as the Bitcoin carrier. */
 async function sendAssetRoute(
@@ -73,12 +78,24 @@ async function main(): Promise<void> {
 	const peer = Buffer.from(process.env.LND_PUBKEY ?? '', 'hex');
 	assert.equal(peer.length, 33);
 	const directory = mkdtempSync(join(tmpdir(), 'ts-tap-native-group-interop-'));
+	console.log('Native grouped interoperability state:', directory);
 	const mnemonic = generateMnemonic();
 	const wallet = await makeWallet('native-group-interop', mnemonic);
 	let host: Awaited<ReturnType<typeof startHost>> | undefined;
 	const repaired = process.env.NATIVE_INTEROP_REPAIR_UPSTREAM === '1';
+	const rpcWorkarounds = process.env.NATIVE_INTEROP_RPC_WORKAROUNDS === '1';
+	const importCommitment = process.env.NATIVE_INTEROP_IMPORT_COMMITMENT === '1';
+	assert(!importCommitment || rpcWorkarounds);
+	assert(
+		!rpcWorkarounds || !repaired,
+		'RPC workarounds must run against the unmodified peer'
+	);
 	const upstreamForceClose =
 		process.env.NATIVE_INTEROP_UPSTREAM_FORCE_CLOSE === '1';
+	assert(
+		!rpcWorkarounds || !upstreamForceClose,
+		'The RPC workaround scenario closes the zero-balance native commitment'
+	);
 	const assertHtlcMode = (channelId: Buffer): void => {
 		const state = host!.node.getRawChannel(channelId)!.getFullState();
 		assert.equal(
@@ -100,16 +117,10 @@ async function main(): Promise<void> {
 					proposal.peer.equals(peer) &&
 					proposal.assets.length <= 3 &&
 					proposal.assets.every((balance) => balance.amount <= 1000n),
-				validateAcceptedChannel: (channel) => {
-					if (
-						channel.peer.equals(peer) &&
-						process.env.NATIVE_INTEROP_REPAIR_UPSTREAM !== '1' &&
-						channel.localConfig.toSelfDelay !== channel.remoteConfig.toSelfDelay
-					)
-						throw new Error(
-							'Pinned upstream peer requires symmetric CSV delays'
-						);
-				},
+				openingCsvPolicy: (key) =>
+					!repaired && key === peer.toString('hex')
+						? { mode: 'symmetric' }
+						: undefined,
 				fetchProvenance: async (transition) => {
 					try {
 						return await provenance(transition);
@@ -289,7 +300,7 @@ async function main(): Promise<void> {
 			invoice_result: { payment_request: string };
 		}>('invoice', {
 			group_key: groupKey!.toString('base64'),
-			asset_amount: '750',
+			asset_amount: rpcWorkarounds ? '755' : '750',
 			peer_pubkey: Buffer.from(host.node.getNodeId(), 'hex').toString('base64'),
 			invoice_request: { memo: 'Three-ID group payment', expiry: '600' }
 		});
@@ -311,6 +322,17 @@ async function main(): Promise<void> {
 				host!.node.getRawChannel(opened.channelId)!.getFullState().htlcs
 					.size === 0
 		);
+		assert.equal(
+			host.node.getAuxiliaryChannelInfo(opened.channelId)!.localAssetBalance,
+			rpcWorkarounds ? 145n : 150n
+		);
+		if (rpcWorkarounds)
+			await checkSmallUpstreamPayment(
+				host,
+				opened.channelId,
+				groupKey!,
+				directory
+			);
 		assert.equal(
 			host.node.getAuxiliaryChannelInfo(opened.channelId)!.localAssetBalance,
 			150n
@@ -337,7 +359,8 @@ async function main(): Promise<void> {
 			'Three asset IDs funded, paid and cooperatively recovered across implementations.'
 		);
 		const openFromUpstream = async (
-			amount = 450n
+			amount = 450n,
+			pushSatoshis = 40000n
 		): Promise<
 			NonNullable<
 				ReturnType<native.node.LightningNode['getAuxiliaryChannelInfo']>
@@ -353,7 +376,7 @@ async function main(): Promise<void> {
 				group_key: groupKey!.toString('base64'),
 				asset_amount: amount.toString(),
 				fee_rate_sat_per_vbyte: 1,
-				push_sat: '40000'
+				push_sat: pushSatoshis.toString()
 			});
 			await until('upstream funding broadcast', async () =>
 				(await bitcoin<string[]>('getrawmempool')).includes(funded.txid)
@@ -488,14 +511,22 @@ async function main(): Promise<void> {
 		console.log(
 			'Upstream-funded grouped payment and close conserved all 900 assets across both wallets.'
 		);
-		const pendingAmount =
-			process.env.NATIVE_INTEROP_REPAIR_UPSTREAM === '1' ? 450n : 525n;
-		const pendingChannel = await openFromUpstream(pendingAmount);
+		const pendingAmount = repaired || rpcWorkarounds ? 450n : 525n;
+		if (rpcWorkarounds)
+			await prepareExactUpstreamGroup(groupKey!, pendingAmount);
+		const pendingChannel = await openFromUpstream(
+			pendingAmount,
+			rpcWorkarounds && !importCommitment ? 0n : 40000n
+		);
+		if (rpcWorkarounds)
+			assert.equal(
+				pendingChannel.localBalanceMsat,
+				importCommitment ? 40000000n : 0n
+			);
 		// The unmodified upstream resolver cannot reconstruct a Bitcoin-only
 		// delayed output during HTLC resolution. The repaired profile tests that
 		// zero-asset side directly; the default profile retains assets on both sides.
-		const seedAmount =
-			process.env.NATIVE_INTEROP_REPAIR_UPSTREAM === '1' ? 0n : 50n;
+		const seedAmount = repaired || rpcWorkarounds ? 0n : 50n;
 		const heldInputs = decodeNativeAssetFunding(pendingChannel.channelData)
 			.channel.fundedAssets;
 		if (seedAmount) {
@@ -613,6 +644,87 @@ async function main(): Promise<void> {
 				)
 			);
 		});
+		if (rpcWorkarounds) {
+			const monitor = host.node.getChannelMonitorState(
+				pendingChannel.channelId
+			)!;
+			assert.equal(
+				monitor.commitmentBroadcast?.commitmentType,
+				native.chain.CommitmentType.OUR_COMMITMENT
+			);
+			assert.equal(
+				monitor.trackedOutputs.some(
+					(output) => output.outputType === native.chain.OutputType.TO_LOCAL
+				),
+				importCommitment,
+				'The commitment-import case must include the zero-asset owner Bitcoin payout'
+			);
+		}
+		if (importCommitment) {
+			await mine(1);
+			await importConfirmedUpstreamCommitment(host, pendingChannel.channelId);
+			await mine(6);
+			const closingFunding = host.node
+				.getRawChannel(pendingChannel.channelId)!
+				.getFullState();
+			const closingPoint = `${Buffer.from(closingFunding.fundingTxid!)
+				.reverse()
+				.toString('hex')}:${closingFunding.fundingOutputIndex}`;
+			await until('upstream active link retired before restart', async () => {
+				const channels = await integratedRpc<{
+					channels?: { channel_point: string }[];
+				}>('channels', {});
+				return !(channels.channels ?? []).some(
+					(channel) => channel.channel_point === closingPoint
+				);
+			});
+			const pendingOutput = host.node
+				.getChannelMonitorState(pendingChannel.channelId)!
+				.trackedOutputs.find(
+					(output) => output.paymentHash?.equals(held.paymentHash)
+				);
+			assert(pendingOutput);
+			assert(
+				await bitcoin('gettxout', [
+					pendingOutput.txid,
+					pendingOutput.outputIndex,
+					true
+				]),
+				'The held HTLC must remain unspent before upstream restart'
+			);
+			await promisify(execFile)('docker', [
+				'compose',
+				'-f',
+				'docker/native-interop/compose.yml',
+				'restart',
+				'integrated'
+			]);
+			await until(
+				'upstream restart after verified commitment import',
+				async () => {
+					try {
+						await promisify(execFile)('docker', [
+							'compose',
+							'-f',
+							'docker/native-interop/compose.yml',
+							'exec',
+							'-T',
+							'integrated',
+							'test',
+							'-f',
+							'/data/ready'
+						]);
+						return true;
+					} catch {
+						return false;
+					}
+				}
+			);
+			await importConfirmedUpstreamCommitment(host, pendingChannel.channelId);
+			console.log(
+				'Upstream restart retained one exact verified commitment while the held HTLC remained unresolved.'
+			);
+		}
 		await mine(180);
 		await until('upstream HTLC timeout proof recovery', async () => {
 			await mine(12);
@@ -623,8 +735,31 @@ async function main(): Promise<void> {
 			);
 		});
 		const outcome = await pending;
-		assert.equal(outcome.error, undefined);
-		assert.equal(outcome.result?.status, 'FAILED');
+		if (importCommitment) {
+			// Restart disconnects the original RPC. Verify its durable attempt.
+			await until('restarted upstream held-payment failure', async () => {
+				const restoredPayment = await integratedRpc<{
+					payment_hash: string;
+					status: string;
+					htlcs?: { status: string }[];
+				}>('track-payment', {
+					payment_hash: held.paymentHash.toString('base64')
+				});
+				assert.equal(
+					restoredPayment.payment_hash,
+					held.paymentHash.toString('hex')
+				);
+				return (
+					restoredPayment.status === 'FAILED' &&
+					(restoredPayment.htlcs ?? []).every(
+						(attempt) => attempt.status === 'FAILED'
+					)
+				);
+			});
+		} else {
+			assert.equal(outcome.error, undefined);
+			assert.equal(outcome.result?.status, 'FAILED');
+		}
 		if (repaired && upstreamForceClose) {
 			const monitor =
 				host.node.getChannelMonitorState(pendingChannel.channelId) ??
@@ -674,9 +809,14 @@ async function main(): Promise<void> {
 			'Outstanding grouped HTLC timed out after force close and all 900 assets were recovered.'
 		);
 	} finally {
-		host?.adapter.lightning.close();
-		host?.node.destroy();
-		await wallet.stop();
+		const activeHosts = hosts.splice(0);
+		for (const current of activeHosts) {
+			current.adapter.lightning.close();
+			current.node.destroy();
+			await current.wallet.stop();
+		}
+		if (!activeHosts.some((current) => current.wallet === wallet))
+			await wallet.stop();
 		if (process.env.KEEP_NATIVE_REGTEST_STATE !== '1')
 			rmSync(directory, { recursive: true, force: true });
 	}

@@ -50,6 +50,8 @@ export interface NativeAssetLightningOptions
 	}) => void | Promise<void>;
 	/** Explicit compatibility policy for new peers using standard upstream HTLC signatures. */
 	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
+	/** Explicit opening policy for peers requiring equal asset CSV delays. */
+	openingCsvPolicy?: native.channel.IAuxiliaryChannelConfig['openingCsvPolicy'];
 	/** Explicit consent to tower custody of a revoked state's asset HTLC children. */
 	allowRevokedChildCustody?: boolean;
 	price?: NativeAssetPaymentsOptions['price'];
@@ -137,6 +139,7 @@ export class NativeAssetLightning {
 		this.hooks = {
 			...this.payments.hooks,
 			allowLegacyHtlcSignatures: options.allowLegacyHtlcSignatures,
+			openingCsvPolicy: options.openingCsvPolicy,
 			allowRevokedChildCustody: options.allowRevokedChildCustody,
 			...(options.watchtowers?.length
 				? {

@@ -104,6 +104,9 @@ export const startHost = async (
 		allowLegacyHtlcSignatures?: Parameters<
 			typeof createNativeBeignetAdapter
 		>[1]['allowLegacyHtlcSignatures'];
+		openingCsvPolicy?: Parameters<
+			typeof createNativeBeignetAdapter
+		>[1]['openingCsvPolicy'];
 		allowRevokedChildCustody?: boolean;
 	} = {}
 ): Promise<Host> => {

@@ -199,6 +199,11 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 		const supported = new Set(
 			data.channel.fundedAssets.map((output) => output.assetId.toString('hex'))
 		);
+		// Upstream RFQ shaping uses the channel's own x-only group key as a
+		// temporary amount identifier. Commitment allocation still selects real
+		// funded assets from their authenticated proofs, never this placeholder.
+		if (data.channel.groupKey)
+			supported.add(data.channel.groupKey.subarray(1).toString('hex'));
 		if (
 			!lightning.sumAssetBalances(htlc.balances) ||
 			htlc.balances.some(

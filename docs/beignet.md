@@ -270,9 +270,29 @@ Native BOLT12 offers are separate from LND's deployed BOLT11 blinded invoices.
 The BOLT11 payer recognizes compulsory feature 262 only with valid signed
 blinded paths. Required feature 262 and optional feature 263 share canonical aggregate CLTV
 handling. The [isolated upstream matrix](../docker/native-interop/README.md)
-verifies a native asset payer paying a blinded upstream Bitcoin invoice through
-a native exchange, and documents the direct asset RPC limits. Native offer
+verifies a native asset payer paying a blinded upstream Bitcoin invoice and an
+unmodified LND payer paying a native blinded asset invoice through a separate
+native exchange. `blindAssetInvoiceWithSigner` also builds a merchant-signed
+blinded asset invoice from the normal private upstream invoice using its existing
+identity signer RPC. The merchant retains the public wrapper; the upstream
+invoice database and settlement authorization remain unchanged. The isolated
+workflow verifies settlement after restart and complete close recovery, and
+documents the remaining direct asset RPC limits. Native offer
 support does not imply BOLT12 interoperability with the pinned upstream peer.
+
+The unmodified RPC-workaround profile also verifies high-level small asset
+payments with automatic carrier shaping and exact owned-anchor preparation for
+partial grouped funding. The group-key amount placeholder is accepted only for
+its authenticated channel group; committed outputs retain real funded asset IDs.
+The profile's receive-only timeout owner has no main Bitcoin output. These
+constraints and the general upstream proof limitations are listed in the
+interoperability guide. When the zero-asset owner also retains Bitcoin,
+`prepareUpstreamCommitmentImport` verifies its exact confirmed commitment and
+complete histories, then returns the existing upstream asset-wallet transfer RPC
+request. Authorized submission avoids the faulty upstream import while preserving
+its ordinary persistent transfer and sweep flow. The live case conserves all 900
+units. Match existing transfers before retrying and wait for final proof recovery;
+the helper prepares a request without submitting it or asserting settlement.
 
 For offline receive, pass `offlineReceive: {}` for a receiving wallet or
 `offlineReceive: { settlePolicy: { enabled: true } }` for a settlement peer.
@@ -352,6 +372,9 @@ npm run regtest:lightning-rfq
 npm run regtest:lightning:tapd
 npm run regtest:lightning:tapd:matrix
 npm run regtest:lightning:tapd:blinded
+npm run regtest:lightning:tapd:merchant-blinded
+npm run regtest:lightning:tapd:rpc-workarounds
+npm run regtest:lightning:tapd:commitment-recovery
 # Optional peer repairs, separate from the unmodified-pin results:
 npm run regtest:lightning:tapd:repaired
 npm run regtest:lightning:tapd:owner-close

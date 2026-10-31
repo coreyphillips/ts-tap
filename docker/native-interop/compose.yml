@@ -1,8 +1,8 @@
-name: ts-tap-native-interop
+name: ts-tap-native-interop-upstream
 services:
   bitcoind:
     image: btcpayserver/bitcoin:31.0
-    ports: ['127.0.0.1:19443:18443']
+    ports: ['127.0.0.1:${NATIVE_INTEROP_BITCOIN_PORT:-19443}:18443']
     environment:
       BITCOIN_NETWORK: regtest
       BITCOIN_EXTRA_ARGS: |
@@ -36,7 +36,7 @@ services:
     image: getumbrel/electrs:v0.10.10
     depends_on:
       bitcoind: { condition: service_healthy }
-    ports: ['127.0.0.1:61401:60401']
+    ports: ['127.0.0.1:${NATIVE_INTEROP_ELECTRUM_PORT:-61401}:60401']
     environment:
       ELECTRS_DB_DIR: /data/db
       ELECTRS_NETWORK: regtest
@@ -51,7 +51,7 @@ services:
       context: .
     depends_on:
       bitcoind: { condition: service_healthy }
-    ports: ['127.0.0.1:19735:9735']
+    ports: ['127.0.0.1:${NATIVE_INTEROP_P2P_PORT:-19735}:9735']
     volumes: ['integrated:/data']
     command:
       - --lnd.lnddir=/data/lnd

@@ -113,10 +113,23 @@ the proof-exclusion limitation described in the interoperability notes;
 output binding on the local broadcaster alone does not remove that peer
 protocol limitation.
 
-For the pinned integrated tapd/LND peer, validate equal local and remote
-`toSelfDelay` values before funding. Its current virtual second-level signer
-uses the wrong delay for asymmetric channel parameters. The interoperability
-examples enforce 144 blocks on each side.
+For the pinned integrated tapd/LND peer, configure an explicit opening policy:
+
+```typescript
+openingCsvPolicy: (peer) =>
+	upstreamPeerKeys.has(peer) ? { mode: 'symmetric' } : undefined;
+```
+
+Its current virtual second-level signer uses the wrong delay for asymmetric
+channel parameters. This policy chooses the local delay before opening and
+rejects mismatched acceptance before funding preparation or signatures. Incoming
+opens can mirror the peer only within the configured protection floor and maximum
+(default 2016 blocks). `minimumDelay` cannot reduce the node's configured delay;
+`preferredDelay` selects the outgoing request. The effective policy persists
+across restart and cannot silently alter an existing channel. This policy does
+not authorize legacy signatures. Ordinary native channels still support unequal
+delays when no compatibility policy is selected. The live upstream examples use
+144 blocks on each side.
 
 The incoming policy runs only after the proposed asset transitions and input
 ownership have been verified. Omit it to refuse incoming funding proposals.
@@ -190,6 +203,12 @@ Bitcoin amount. Native onion processing, payment secrets and multipart
 accounting remain in Beignet. The asset layer validates each shard's value,
 quote capacity and asset identity before admitting it.
 
+For a blinded receive invoice, `peer` is the RFQ exchange and introduction
+node. A Bitcoin payer routes to that exchange, which forwards assets over its
+channel to the recipient. The RFQ alias stays inside the exchange's encrypted
+hop; the invoice does not expose clear route hints. Use a separate exchange
+when the payer does not support introducing its own blinded payment.
+
 Conversion follows upstream integer truncation. Final invoice valuation applies
 bounded rounding tolerance to the remaining invoice value after summing the
 accepted set's actual asset credits. Direct asset invoices preserve their
@@ -202,8 +221,14 @@ invoice path uses the deployed repeated tag-20 encoding and still accepts the
 older tag-25 form. Pinned LND's compulsory BOLT11 feature 262 is accepted only
 when the signed invoice contains valid blinded paths. Required feature 262 and
 optional feature 263 use the complete aggregate CLTV from canonical tag-20
-payinfo, without adding a second final-hop allowance. Payment secrets bind
-blinded path IDs to the exact invoice;
+payinfo, without adding a second final-hop allowance. BOLT12 payinfo uses the
+same aggregate rule in both native and asset payers. The encrypted final-hop
+payload uses the current height baseline, while the actual HTLC includes the
+recipient delay, as specified by [BOLT4](https://github.com/lightning/bolts/blob/master/04-onion-routing.md#requirements).
+Receive routing policies are validated before requesting a quote, and quoted
+path capacity is checked before publishing an invoice or offer. The relay and
+final delays must fit the constructed path's 2016-block bound. Payment secrets
+bind blinded path IDs to the exact invoice;
 required path features, fees, expiry, quotes and asset identities are checked
 before reserving funds. The Bitcoin HTLC carrier is independent of its quoted
 asset value. The default carrier is at least 354 satoshis and exceeds the
@@ -511,6 +536,9 @@ TAP source with its matching LND fork.
 npm run regtest:lightning:tapd
 npm run regtest:lightning:tapd:matrix
 npm run regtest:lightning:tapd:blinded
+npm run regtest:lightning:tapd:merchant-blinded
+npm run regtest:lightning:tapd:rpc-workarounds
+npm run regtest:lightning:tapd:commitment-recovery
 # Optional peer repairs, separate from the unmodified-pin results:
 npm run regtest:lightning:tapd:repaired
 npm run regtest:lightning:tapd:owner-close
@@ -526,8 +554,13 @@ The integrated peer matrix has verified native-funded and upstream-funded
 channels, grouped assets, bidirectional asset payments, both-node restart,
 cooperative close, force close and proof recovery. Native-funded three-ID
 channels preserve their common authenticated group. Small payments below the
-upstream carrier threshold use its explicit `SendToRoute` path because
-precomputed `first_hop_custom_records` bypass the upstream carrier adjustment.
+upstream carrier threshold can use its explicit `SendToRoute` path with an
+invoice's existing quote. For exchange payments, the high-level SendPayment RPC
+can negotiate its own quote and shape the carrier automatically. The live test
+settles five asset units for 5000 millisatoshis through a native exchange. Native
+admission recognizes upstream's own-channel group-key placeholder, checks its
+quote and invoice scope, and still allocates only authenticated funded asset IDs
+in commitments and recovery proofs. Foreign-group placeholders are rejected.
 
 The exact upstream pin has three recorded limitations: asymmetric CSV delays
 produce an invalid virtual HTLC signature, a zero-asset commitment owner can
@@ -539,11 +572,53 @@ group in that case. A separately tested repair profile covers the asymmetric,
 zero-balance and passive-change cases. Native verification remains strict in
 both profiles.
 
+The additional unmodified RPC-workaround matrix self-transfers the selected
+issuances into exact owned anchors before partial grouped funding. Its existing
+wallet transfer journal handles confirmation and proof storage. The live case
+funds 450 units and retains 75 separately, without passive funding packets. Its
+receive-only owner has no Bitcoin or asset main output, so the zero-owner timeout
+does not need the affected Bitcoin-only exclusion. The full profile also covers
+small high-level payments, MPP, refunds and both close paths, conserving all 900
+units. These preparation and funding constraints are explicit, and do not change
+upstream's general proof-construction behavior.
+
+For a zero-asset owner that retains a Bitcoin payout,
+`prepareUpstreamCommitmentImport` builds a standard `PublishAndLogTransfer`
+request for the exact confirmed commitment. It requires durable channel state,
+complete verified funding histories and the confirmed Bitcoin transaction/block.
+It verifies the funding signature, every asset allocation and all exclusion
+proofs, including the Bitcoin-only CSV tree. The request preserves the confirmed
+transaction and sets `skip_anchor_tx_broadcast`; it uses no private signing key
+and claims no synthetic output ownership.
+
+The upstream operator can submit that request through its authenticated existing
+asset-wallet RPC. Check `ListTransfers` for the exact transaction before retries;
+the pure preparation helper does not make submission atomic. A stored transfer is
+an intermediate state, so wait for normal HTLC resolution and complete proof
+recovery. The live commitment-recovery command imports a zero-asset owner's
+commitment with a 40000-sat Bitcoin balance before upstream's own import attempt,
+restarts the integrated daemon while the HTLC remains unresolved, verifies the
+same persisted transfer without duplicate submission, and recovers all 900 units
+through its normal sweeper. This is explicit verified RPC assistance that prevents
+the faulty import path, not a change to the unmodified daemon or proof verification.
+
 The repaired peer also negotiates fixed-output mode 450/451 and preserves it
 through its channel database and static backups. Live matrices cover both
 commitment owners resolving held HTLCs, each conserving all 900 grouped units.
 Its sweeper uses provisioned small P2WPKH fee inputs with explicit fee caps.
 It does not automatically prepare fee denominations.
+
+Unmodified LND can pay a native blinded asset invoice when a separate native
+exchange is the introduction node. The three-node run verifies payment in both
+directions and recovers all 1000 asset units. For an upstream asset merchant,
+`blindAssetInvoiceWithSigner` converts a private ordinary RFQ invoice to encrypted
+paths and calls an authorized identity signer. It preserves the original invoice
+hash, amount, expiry and payment address, and verifies the returned signature.
+The merchant must save the returned payer-facing invoice; the upstream database
+keeps its original private record. The existing SignMessage RPC workflow passes
+settlement after restart and both close paths with all 2000 units recovered.
+Direct upstream self-introduction and one-call blinded asset AddInvoice remain
+outside those unmodified workflows.
 
 The repaired blinded asset lifecycle settles invoices in both directions,
 restores private RFQ hints after an upstream restart, reestablishes both nodes,
@@ -563,14 +638,14 @@ retain their original mode.
 The [source-backed interoperability notes](../docker/native-interop/README.md)
 separate this protocol risk from the verified lifecycle cases and repair profile.
 
-| Capability                                            | Native Beignet                                                                                                        | Pinned integrated peer evidence                                                                                     |
-| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Asset funding, ordinary RFQ payments and close proofs | Implemented                                                                                                           | Live bidirectional and grouped matrix                                                                               |
-| Blinded BOLT11 invoices                               | Native asset invoices, required feature 262 and optional feature 263 and multipart restart tests                      | Unmodified blinded Bitcoin recipient; repaired bidirectional asset invoices, direct source introduction and restart |
-| Signed BOLT12 asset invoices and offers               | Implemented, including compulsory MPP                                                                                 | Not asserted by the upstream peer matrix                                                                            |
-| Dual funding, splices and owned withdrawals           | Native extension 446/447                                                                                              | Not an upstream extension                                                                                           |
-| Offline asset voucher custody                         | Native extension 448/449                                                                                              | Not an upstream extension                                                                                           |
-| External asset watchtower                             | Destination-bound first-level packages; explicit scoped child custody with channel mode 452/453 and version 4 backups | Standard V1 format has no asset recovery                                                                            |
+| Capability                                            | Native Beignet                                                                                                        | Pinned integrated peer evidence                                                                                                       |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Asset funding, ordinary RFQ payments and close proofs | Implemented                                                                                                           | Live bidirectional and grouped matrix                                                                                                 |
+| Blinded BOLT11 invoices                               | Native asset invoices, required feature 262 and optional feature 263 and multipart restart tests                      | Unmodified separate-exchange payments in both directions and merchant-signed asset invoice restart; repaired direct self-introduction |
+| Signed BOLT12 asset invoices and offers               | Implemented, including compulsory MPP                                                                                 | Not asserted by the upstream peer matrix                                                                                              |
+| Dual funding, splices and owned withdrawals           | Native extension 446/447                                                                                              | Not an upstream extension                                                                                                             |
+| Offline asset voucher custody                         | Native extension 448/449                                                                                              | Not an upstream extension                                                                                                             |
+| External asset watchtower                             | Destination-bound first-level packages; explicit scoped child custody with channel mode 452/453 and version 4 backups | Standard V1 format has no asset recovery                                                                                              |
 
 Outgoing payments explicitly select an asset channel. Operating a universe
 server, federation synchronization and npm publication remain separate work.
