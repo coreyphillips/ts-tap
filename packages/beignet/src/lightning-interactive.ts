@@ -394,6 +394,7 @@ export class NativeAssetInteractiveFunding {
 				'Interactive funding network or extension was not negotiated'
 			);
 		if (terms.kind === 'dual') {
+			if (!previous) this.options.node.getAuxiliaryHtlcMode(peer);
 			const features = lightning.negotiateAssetFeatures(
 				this.options.node.getPeerCustomRecords(peer)
 			);
@@ -1029,6 +1030,7 @@ export class NativeAssetInteractiveFunding {
 			}
 		}
 		if (!flow) {
+			this.options.node.getAuxiliaryHtlcMode(hex(request.peer));
 			const features = lightning.negotiateAssetFeatures(
 				this.options.node.getPeerCustomRecords(hex(request.peer))
 			);

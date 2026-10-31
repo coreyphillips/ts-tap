@@ -257,7 +257,7 @@ describe('Native asset offline receive custody', function () {
 		} force close`, async () => {
 			const env = await setup(undefined, configure);
 			try {
-				env.openOrdinary(env.charlie, env.alice, 5);
+				await env.openOrdinary(env.charlie, env.alice, 5);
 				const id = env.channelId.toString('hex');
 				const terms = {
 					...makeTerms(env.assetId, [25n]),
@@ -506,7 +506,7 @@ describe('Native asset offline receive custody', function () {
 	it('settles an ordinary payer while the asset receiver is offline, then drains and credits exact assets after a full restart', async () => {
 		const env = await setup(undefined, configure);
 		try {
-			env.openOrdinary(env.charlie, env.alice, 5);
+			await env.openOrdinary(env.charlie, env.alice, 5);
 			const id = env.channelId.toString('hex');
 			const started = env.bob.startFforEpoch(id, {
 				assetTerms: makeTerms(env.assetId, [25n]),
@@ -594,7 +594,7 @@ describe('Native asset offline receive custody', function () {
 			expect(row.reservations[0].assetAmount).to.equal('25');
 			expect(row.reservations[0].milliSatoshi).to.equal('25000');
 			const invoice = services[1].invoice(env.channelId, 1);
-			env.openOrdinary(env.charlie, env.alice, 5);
+			await env.openOrdinary(env.charlie, env.alice, 5);
 			env.alice.getChannelManager().handlePeerDisconnected(env.bob.getNodeId());
 			env.bob.getChannelManager().handlePeerDisconnected(env.alice.getNodeId());
 			const paid = env.charlie.sendPayment(invoice.bolt11);

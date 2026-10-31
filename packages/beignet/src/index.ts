@@ -108,6 +108,7 @@ export interface NativeBeignetAdapterOptions extends BeignetAdapterOptions {
 	fetchProvenance: NativeAssetLightningOptions['fetchProvenance'];
 	acceptIncoming?: NativeAssetLightningOptions['acceptIncoming'];
 	validateAcceptedChannel?: NativeAssetLightningOptions['validateAcceptedChannel'];
+	allowLegacyHtlcSignatures?: NativeAssetLightningOptions['allowLegacyHtlcSignatures'];
 	price?: NativeAssetLightningOptions['price'];
 	offlineReceive?: NativeAssetLightningOptions['offlineReceive'];
 	interactiveFunding?: NativeAssetLightningOptions['interactiveFunding'];
@@ -158,6 +159,7 @@ export const createNativeBeignetAdapter = (
 			fetchProvenance: options.fetchProvenance,
 			acceptIncoming: options.acceptIncoming,
 			validateAcceptedChannel: options.validateAcceptedChannel,
+			allowLegacyHtlcSignatures: options.allowLegacyHtlcSignatures,
 			price: options.price,
 			offlineReceive: options.offlineReceive,
 			interactiveFunding: options.interactiveFunding,

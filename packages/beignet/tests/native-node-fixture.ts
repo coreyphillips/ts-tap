@@ -1,8 +1,46 @@
 import * as native from 'beignet/lightning';
-import { proof } from 'ts-tap';
 import { hash, keySet, publicKey } from './native-channel-fixture';
+import { feeFixture } from './native-fee-fixture';
 type Node = native.node.LightningNode;
+type Manager = native.channel.ChannelManager;
+const loopbackPeers = new WeakMap<
+	Manager,
+	Map<string, native.features.FeatureFlags>
+>();
+/** Retain the real advertised init features while wire frames use loopback transport. */
+export const registerLoopbackFeatures = (
+	manager: Manager,
+	peer: string,
+	features: native.features.FeatureFlags
+): void => {
+	let peers = loopbackPeers.get(manager);
+	if (!peers) {
+		peers = new Map();
+		loopbackPeers.set(manager, peers);
+		(manager as unknown as { peerManager: unknown }).peerManager = {
+			getPeer: (key: string) => {
+				const advertised = peers!.get(key);
+				return advertised
+					? { getRemoteInit: () => ({ features: advertised }) }
+					: undefined;
+			},
+			sendToPeer: (key: string, type: number, payload: Buffer) =>
+				manager.emit('message:outbound', key, type, payload)
+		};
+	}
+	peers.set(peer, native.features.FeatureFlags.fromBuffer(features.toBuffer()));
+};
 export const connect = (left: Node, right: Node): void => {
+	registerLoopbackFeatures(
+		left.getChannelManager(),
+		right.getNodeId(),
+		right.getLocalFeatures()
+	);
+	registerLoopbackFeatures(
+		right.getChannelManager(),
+		left.getNodeId(),
+		left.getLocalFeatures()
+	);
 	for (const [from, to] of [
 		[left, right],
 		[right, left]
@@ -37,7 +75,7 @@ export const makeNode = (
 	overrides: Partial<native.node.INodeConfig> = {}
 ): Node => {
 	const keys = keySet(seed);
-	const transactions = new Map<string, Buffer>();
+	const bitcoin = feeFixture(seed, storage);
 	return new native.node.LightningNode({
 		nodePrivateKey: hash(`native-node:${seed}`),
 		network: native.invoice.Network.REGTEST,
@@ -63,20 +101,10 @@ export const makeNode = (
 			getScriptHashHistory: async (): Promise<
 				{ txid: string; height: number }[]
 			> => [],
-			getTransaction: async (id): Promise<Buffer> => {
-				const transaction = transactions.get(id);
-				if (!transaction) throw new Error('Unknown fixture transaction');
-				return Buffer.from(transaction);
-			},
-			broadcastTransaction: async (raw): Promise<string> => {
-				const transaction = Buffer.from(raw, 'hex');
-				const id = Buffer.from(proof.txid(proof.decodeTx(transaction)))
-					.reverse()
-					.toString('hex');
-				transactions.set(id, transaction);
-				return id;
-			}
+			getTransaction: bitcoin.getTransaction,
+			broadcastTransaction: bitcoin.broadcast
 		},
+		fundingProvider: bitcoin.fundingProvider,
 		preferTaproot: true,
 		forwardingFeeBaseMsat: 0,
 		forwardingFeePropMillionths: 0,

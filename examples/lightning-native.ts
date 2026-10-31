@@ -23,6 +23,7 @@ interface Host {
 	database: string;
 	storage: native.storage.SqliteStorage;
 	node: native.node.LightningNode;
+	fundingProvider: native.wallet.WalletFundingProvider;
 	adapter: Adapter;
 	destination: Buffer;
 	listeningPort?: number;
@@ -100,6 +101,9 @@ export const startHost = async (
 		validateAcceptedChannel?: Parameters<
 			typeof createNativeBeignetAdapter
 		>[1]['validateAcceptedChannel'];
+		allowLegacyHtlcSignatures?: Parameters<
+			typeof createNativeBeignetAdapter
+		>[1]['allowLegacyHtlcSignatures'];
 	} = {}
 ): Promise<Host> => {
 	const storage = new native.storage.SqliteStorage(database);
@@ -133,12 +137,21 @@ export const startHost = async (
 		await wallet.getAddress(),
 		networks.regtest
 	);
+	const fundingProvider = new native.wallet.WalletFundingProvider(wallet, {
+		fixedOutputFees: {
+			storage,
+			maxFeeSatoshis: 10_000n,
+			maxTotalFeeSatoshis: 1_000_000n,
+			maxPreparationFeeSatoshis: 10_000n,
+			feeCoinCount: 4
+		}
+	});
 	const node = native.node.LightningNode.fromMnemonic(mnemonic, {
 		network: native.invoice.Network.REGTEST,
 		chainHashes: [native.channel.REGTEST_CHAIN_HASH],
 		storage,
 		chainBackend: new native.chain.ElectrumBackend(wallet.electrum),
-		fundingProvider: new native.wallet.WalletFundingProvider(wallet),
+		fundingProvider,
 		enableNetworking: true,
 		preferTaproot: true,
 		nativeTaprootFunding: towerOptions.nativeTaprootFunding,
@@ -168,6 +181,7 @@ export const startHost = async (
 		database,
 		storage,
 		node,
+		fundingProvider,
 		adapter,
 		destination
 	};
@@ -224,6 +238,13 @@ export const open = async (
 				native.channel.ChannelState.NORMAL
 		)
 	);
+	for (const host of [left, right])
+		assert(
+			native.channel.isFixedAssetHtlcChannel(
+				host.node.getRawChannel(opened.channelId)!.getFullState().channelType
+			),
+			'Native asset channel did not negotiate fixed HTLC outputs'
+		);
 	await Promise.all(
 		[left, right].map((host) =>
 			host.adapter.lightning.confirmChannel(opened.pendingChannelId)

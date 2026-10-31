@@ -75,13 +75,43 @@ const adapter = createNativeBeignetAdapter(wallet, {
 const node = new native.LightningNode({
   ...nodeConfiguration,
   storage,
-  fundingProvider: new nativeWallet.WalletFundingProvider(wallet),
+  fundingProvider: new nativeWallet.WalletFundingProvider(wallet, {
+    fixedOutputFees: {
+      storage,
+      maxFeeSatoshis: 10_000n,
+      maxTotalFeeSatoshis: 1_000_000n,
+      maxPreparationFeeSatoshis: 10_000n,
+      feeCoinCount: 4
+    }
+  }),
   auxiliaryChannels: adapter.lightning.hooks
 });
 adapter.lightning.bind(node);
 await node.listen(listenPort);
 adapter.lightning.watch();
 ```
+
+New native asset channels negotiate fixed-output HTLC signatures through
+feature 450/451. Both peer signatures bind every Bitcoin output, including
+after revocation. The mode is part of the immutable channel type and survives
+restart and splicing. Opening requires a durable bounded fee provider. It
+prepares owned P2WPKH fee coins from ordinary Bitcoin funds, records each
+preparation before publication, and appends fee inputs without adding change
+to an HTLC transaction. The configured caps bound fee spending and preparation.
+Persist the provider's storage and wallet reservations together with the node.
+
+Standard upstream peers use the existing peer HTLC signature mode. New
+channels with such peers require an explicit peer-scoped compatibility policy:
+
+```typescript
+allowLegacyHtlcSignatures: peer => upstreamPeerKeys.has(peer)
+```
+
+Mutually supported native fixed-output channels cannot downgrade through this
+policy. Existing channels retain their recorded mode. The upstream mode has
+the proof-exclusion limitation described in the interoperability notes;
+output binding on the local broadcaster alone does not remove that peer
+protocol limitation.
 
 For the pinned integrated tapd/LND peer, validate equal local and remote
 `toSelfDelay` values before funding. Its current virtual second-level signer
@@ -307,19 +337,43 @@ preselected fee variants. Low-value asset outputs also have independently signed
 `ALL|ANYONECANPAY` templates. A tower can append P2WPKH Bitcoin fee inputs
 while the signature binds the complete output set and asset proof payload.
 The transaction has no fee change output: the entire selected fee-coin value
-pays the fee. Keep dedicated small P2WPKH fee coins within the configured cap;
-selection refuses oversized coins before signing. An appended unknown Taproot
+pays the fee. A capable provider prepares bounded P2WPKH fee coins from ordinary
+wallet funds. Dedicated small-coin providers also remain supported; selection
+refuses oversized coins before signing. An appended unknown Taproot
 output invalidates the signature, preventing exclusion-proof loss.
 Enable this explicitly on the server:
 
 ```ts
 feeSponsorship: {
-  fundingProvider: new native.wallet.WalletFundingProvider(towerWallet),
+  fundingProvider: new nativeWallet.WalletFundingProvider(towerWallet, {
+    fixedOutputFees: {
+      storage: towerStorage,
+      maxFeeSatoshis: 2_000n,
+      maxTotalFeeSatoshis: 100_000n,
+      maxPreparationFeeSatoshis: 5_000n
+    }
+  }),
   feeRatePerVbyte: 2,
   maxFeeSatoshis: 2_000n,
   maxTotalFeeSatoshis: 100_000n
 }
 ```
+
+The tower gives each breach output a stable fee action ID across retries and
+restarts, and passes its stricter action cap to a capable provider. A fee-coin
+preparation awaiting confirmation remains pending and schedules another scan
+of the retained breach. The provider separately bounds preparation fees.
+
+Automatic preparation requires canonical `blockHash` lookup and a provider with
+`retireFixedOutputFeeAction`. The tower retains the action before preparing a
+coin. Only a freshly verified source spend, or a conflicting spend of the
+breached commitment's funding input, at `IRREVOCABLE_DEPTH` (100 blocks after confirmation)
+authorizes retirement. A mempool sighting, an unavailable outpoint or a cached
+restart observation does not. The retirement decision commits before releasing
+that action's unused fee tags, and cleanup retries across restart with fresh
+chain checks. The provider's lifetime accounting keeps each action's full
+effective cap plus exact preparation fees charged, including incomplete or
+retired actions; releasing unused coins does not replenish the lifetime budget.
 
 The provider must restore and renew its own fee-input reservations. The server
 persists its signing intent before requesting wallet signatures and retains the
@@ -329,7 +383,8 @@ The per-remedy and lifetime budgets include incomplete reservations. Backups
 that require sponsorship use version 3 updates and acknowledgements. A server
 without this capability refuses them, and a legacy acknowledgement cannot mark
 them protected, including the earlier version 2 sponsorship protocol. Removing
-sponsorship while such backups remain also refuses startup. Ordinary remedies keep their existing signature mode.
+sponsorship while such backups remain also refuses startup. Ordinary remedies
+keep their existing signature mode.
 
 Each remedy template spends only the breached commitment itself. Sponsored
 Bitcoin fee inputs are appended separately. If the peer first spends an HTLC
@@ -356,6 +411,13 @@ Confirmed outputs are imported only after full proof verification. Orphaned
 owned outputs are quarantined until their confirmation and proof are repaired.
 Each sweep attempt retains its exact transaction and asset payload, so an older
 confirmed fee-bump attempt can be recovered without trusting a later proposal.
+
+For fixed-output HTLCs, an observed transaction may replace fee inputs or move
+the original HTLC input. The native monitor authenticates its signatures,
+original outpoint and unchanged output set, then archives the exact transaction
+and asset payload before adapter recovery. Restarts use that archived pair;
+arbitrary unknown replacement transactions do not inherit another attempt's
+proof payload.
 
 The Beignet factory derives exclusion hints for known P2TR Bitcoin change using
 public wallet address metadata and verifies the resulting BIP86 script. Custom

@@ -83,6 +83,7 @@ async function main(): Promise<void> {
 			wallet,
 			join(directory, 'node.sqlite'),
 			{
+				allowLegacyHtlcSignatures: (key) => key === peer.toString('hex'),
 				acceptIncoming: async (proposal) =>
 					proposal.peer.equals(peer) &&
 					proposal.assets.length <= 3 &&

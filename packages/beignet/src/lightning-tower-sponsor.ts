@@ -8,6 +8,8 @@ export interface NativeAssetTowerFeeSponsorship {
 		native.node.IFundingProvider,
 		'selectFeeBumpInputs' | 'releaseInputPledges' | 'pledgeTransactionInputs'
 	> & {
+		supportsFixedOutputFees?(): boolean;
+		retireFixedOutputFeeAction?(feeActionId: string): Promise<void>;
 		restoreFeeBumpInputs?(
 			inputs: readonly {
 				prevTx: Buffer;
@@ -50,6 +52,17 @@ interface Prepared {
 	fee?: string;
 }
 
+interface FeeAction {
+	version: 1;
+	feeActionId: string;
+	parent: string;
+	parentTransaction?: string;
+	index: number;
+	resolution?: { height: number; blockHash: string; transaction: string };
+	retired?: boolean;
+	complete?: boolean;
+}
+
 /** Durable fee sponsorship for a validated, independently signed tower template. */
 export class AssetTowerSponsor {
 	private readonly running = new Map<
@@ -65,6 +78,9 @@ export class AssetTowerSponsor {
 	) {
 		if (
 			typeof options.fundingProvider.selectFeeBumpInputs !== 'function' ||
+			(options.fundingProvider.supportsFixedOutputFees?.() === true &&
+				typeof options.fundingProvider.retireFixedOutputFeeAction !==
+					'function') ||
 			typeof options.fundingProvider.pledgeTransactionInputs !== 'function' ||
 			typeof options.fundingProvider.restoreFeeBumpInputs !== 'function' ||
 			(options.fundingProvider.releaseInputPledges !== undefined &&
@@ -78,6 +94,164 @@ export class AssetTowerSponsor {
 			options.maxTotalFeeSatoshis < options.maxFeeSatoshis
 		)
 			throw new Error('Invalid asset tower fee sponsorship policy');
+		if (
+			store.transaction((tx) => tx.keys(prefix + 'action/').length) &&
+			typeof options.fundingProvider.retireFixedOutputFeeAction !== 'function'
+		)
+			throw new Error('Retained tower fee actions require retirement support');
+	}
+	private actionKey(key: string): string {
+		return this.prefix + 'action/' + key.slice(this.prefix.length);
+	}
+	private matchesActionSpend(
+		action: FeeAction,
+		transaction: bitcoin.Transaction
+	): boolean {
+		const parent = action.parentTransaction
+			? bitcoin.Transaction.fromHex(action.parentTransaction)
+			: undefined;
+		return transaction.ins.some(
+			(input) =>
+				(Buffer.from(input.hash).reverse().toString('hex') === action.parent &&
+					input.index === action.index) ||
+				(!!parent &&
+					transaction.getId() !== action.parent &&
+					parent.ins.some(
+						(source) =>
+							source.hash.equals(input.hash) && source.index === input.index
+					))
+		);
+	}
+	private candidateActions(
+		tx: lightning.LightningStoreTransaction,
+		transaction: bitcoin.Transaction
+	): string[] {
+		const found = new Set<string>();
+		for (const input of transaction.ins) {
+			const point =
+				Buffer.from(input.hash).reverse().toString('hex') + '/' + input.index;
+			const direct = this.prefix + 'action/' + point;
+			if (tx.get(direct)) found.add(direct);
+			for (const key of tx.keys(this.prefix + 'funding/' + point + '/'))
+				found.add(tx.get(key)!);
+		}
+		return [...found];
+	}
+	private readAction(raw: string, key: string): FeeAction {
+		const action = JSON.parse(raw) as FeeAction;
+		if (
+			action.version !== 1 ||
+			!/^asset-tower:[0-9a-f]{64}$/.test(action.feeActionId) ||
+			!/^[0-9a-f]{64}$/.test(action.parent) ||
+			!Number.isSafeInteger(action.index) ||
+			action.index < 0 ||
+			action.index > 0xffffffff ||
+			(action.retired !== undefined && typeof action.retired !== 'boolean') ||
+			(action.complete !== undefined && typeof action.complete !== 'boolean') ||
+			(action.retired && !action.resolution) ||
+			(action.complete && !action.retired)
+		)
+			throw new Error('Corrupt tower fee action');
+		const preparedKey = this.prefix + action.parent + '/' + action.index;
+		if (
+			key !== this.actionKey(preparedKey) ||
+			action.feeActionId !==
+				'asset-tower:' +
+					bitcoin.crypto.sha256(Buffer.from(preparedKey)).toString('hex')
+		)
+			throw new Error('Tower fee action identity changed');
+		if (action.parentTransaction) {
+			const parent = bitcoin.Transaction.fromHex(action.parentTransaction);
+			if (parent.getId() !== action.parent || parent.ins.length !== 1)
+				throw new Error('Corrupt tower action funding source');
+		}
+		if (action.resolution) {
+			const resolution = action.resolution;
+			if (
+				!Number.isSafeInteger(resolution.height) ||
+				resolution.height < 0 ||
+				!/^[0-9a-f]{64}$/i.test(resolution.blockHash) ||
+				!this.matchesActionSpend(
+					action,
+					bitcoin.Transaction.fromHex(resolution.transaction)
+				)
+			)
+				throw new Error('Corrupt tower fee resolution');
+		}
+		return action;
+	}
+	private preparedKeys(tx: lightning.LightningStoreTransaction): string[] {
+		return tx
+			.keys(this.prefix)
+			.filter(
+				(key) =>
+					!key.startsWith(this.prefix + 'action/') &&
+					!key.startsWith(this.prefix + 'funding/')
+			);
+	}
+	hasSourceSpend(transaction: bitcoin.Transaction): boolean {
+		return this.store.transaction((tx) =>
+			this.candidateActions(tx, transaction).some((key) => {
+				const action = this.readAction(tx.get(key)!, key);
+				return !action.complete && this.matchesActionSpend(action, transaction);
+			})
+		);
+	}
+	/** Only the confirmed block scanner supplies candidates, never mempool observations. */
+	noteConfirmedSpend(
+		transaction: bitcoin.Transaction,
+		height: number,
+		blockHash: string
+	): void {
+		this.store.transaction((tx) => {
+			for (const key of this.candidateActions(tx, transaction)) {
+				const action = this.readAction(tx.get(key)!, key);
+				if (action.complete || !this.matchesActionSpend(action, transaction))
+					continue;
+				action.resolution = {
+					height,
+					blockHash,
+					transaction: transaction.toHex()
+				};
+				tx.put(key, JSON.stringify(action));
+			}
+		});
+	}
+	/** Revalidate canonical inclusion and depth before the durable retirement barrier. */
+	async retireFinalized(
+		verify: (
+			resolution: NonNullable<FeeAction['resolution']>
+		) => Promise<boolean>
+	): Promise<void> {
+		const entries = this.store.transaction((tx) =>
+			tx.keys(this.prefix + 'action/')
+		);
+		for (const key of entries) {
+			if (this.closed()) return;
+			const action = this.store.transaction((tx) =>
+				this.readAction(tx.get(key)!, key)
+			);
+			if (
+				action.complete ||
+				!action.resolution ||
+				this.running.has(this.prefix + action.parent + '/' + action.index)
+			)
+				continue;
+			if (!(await verify(action.resolution))) continue;
+			if (this.closed()) return;
+			this.store.transaction((tx) =>
+				tx.put(key, JSON.stringify({ ...action, retired: true }))
+			);
+			await this.options.fundingProvider.retireFixedOutputFeeAction!(
+				action.feeActionId
+			);
+			this.store.transaction((tx) =>
+				tx.put(
+					key,
+					JSON.stringify({ ...action, retired: true, complete: true })
+				)
+			);
+		}
 	}
 	private read(raw: string): Prepared {
 		const record = JSON.parse(raw) as Prepared;
@@ -99,7 +273,14 @@ export class AssetTowerSponsor {
 	}
 	async renew(): Promise<void> {
 		const records = this.store.transaction((tx) =>
-			tx.keys(this.prefix).map((key) => this.read(tx.get(key)!))
+			this.preparedKeys(tx)
+				.filter((key) => {
+					const action = tx.get(this.actionKey(key));
+					return (
+						!action || !this.readAction(action, this.actionKey(key)).retired
+					);
+				})
+				.map((key) => this.read(tx.get(key)!))
 		);
 		const seen = new Set<string>();
 		for (const record of records)
@@ -138,7 +319,12 @@ export class AssetTowerSponsor {
 				const raw = tx.get(key);
 				if (raw) {
 					const value = this.read(raw);
-					if (!value.transaction && !value.intents.length) tx.remove(key);
+					if (
+						!value.transaction &&
+						!value.intents.length &&
+						!tx.get(this.actionKey(key))
+					)
+						tx.remove(key);
 				}
 			});
 		});
@@ -304,7 +490,7 @@ export class AssetTowerSponsor {
 			this.store.transaction((tx) => {
 				const raw = tx.get(key);
 				if (raw) return this.read(raw);
-				const entries = tx.keys(this.prefix);
+				const entries = this.preparedKeys(tx);
 				if (entries.length >= 10000)
 					throw new Error('Asset tower sponsorship journal is full');
 				const charged = entries.reduce(
@@ -335,6 +521,55 @@ export class AssetTowerSponsor {
 			record.auxiliaryData !== sweep.auxiliaryData
 		)
 			throw new Error('Conflicting sponsored tower remedy');
+		const automatic =
+			this.options.fundingProvider.supportsFixedOutputFees?.() === true;
+		const feeActionId =
+			'asset-tower:' + bitcoin.crypto.sha256(Buffer.from(key)).toString('hex');
+		const retired = this.store.transaction((tx) => {
+			const actionKey = this.actionKey(key),
+				raw = tx.get(actionKey);
+			if (raw || automatic) {
+				if (parent.ins.length !== 1)
+					throw new Error('Tower action requires an exact funding source');
+				for (const input of parent.ins)
+					tx.put(
+						this.prefix +
+							'funding/' +
+							Buffer.from(input.hash).reverse().toString('hex') +
+							'/' +
+							input.index +
+							'/' +
+							parent.getId() +
+							'/' +
+							bitcoin.Transaction.fromHex(record.template).ins[0].index,
+						actionKey
+					);
+			}
+			if (raw) {
+				const action = this.readAction(raw, actionKey);
+				if (action.feeActionId !== feeActionId)
+					throw new Error('Tower fee action identity changed');
+				if (!action.parentTransaction)
+					tx.put(
+						actionKey,
+						JSON.stringify({ ...action, parentTransaction: parent.toHex() })
+					);
+				return !!action.retired;
+			}
+			if (automatic)
+				tx.put(
+					actionKey,
+					JSON.stringify({
+						version: 1,
+						feeActionId,
+						parent: parent.getId(),
+						parentTransaction: parent.toHex(),
+						index: bitcoin.Transaction.fromHex(record.template).ins[0].index
+					} satisfies FeeAction)
+				);
+			return false;
+		});
+		if (retired) return undefined;
 		if (record.transaction) {
 			const raw = this.restore(record, sweep);
 			this.store.transaction((tx) => tx.put(key, JSON.stringify(record)));
@@ -350,7 +585,10 @@ export class AssetTowerSponsor {
 			await this.options.fundingProvider.pledgeTransactionInputs!(
 				intent.transaction
 			);
-		const selected = intent
+		const selected: {
+			inputs: native.channel.ISpliceWalletInput[];
+			maxFeeSatoshis?: bigint;
+		} = intent
 			? {
 					inputs: await this.options.fundingProvider.restoreFeeBumpInputs!(
 						intent.inputs.map((input) => ({
@@ -368,7 +606,14 @@ export class AssetTowerSponsor {
 									69)
 						)
 					),
-					Math.ceil(record.feeRate * 250)
+					Math.ceil(record.feeRate * 250),
+					automatic
+						? {
+								fixedOutputs: true,
+								feeActionId,
+								maxFeeSatoshis: BigInt(record.reservedFee)
+						  }
+						: undefined
 			  );
 		if (
 			intent &&
@@ -383,6 +628,25 @@ export class AssetTowerSponsor {
 			throw new Error('Restored tower fee inputs changed');
 		let signed = !!intent;
 		try {
+			if (
+				automatic &&
+				!intent &&
+				(typeof selected.maxFeeSatoshis !== 'bigint' ||
+					selected.maxFeeSatoshis < 1n)
+			)
+				throw new Error('Fixed-output fee provider omitted its action budget');
+			if (selected.maxFeeSatoshis !== undefined) {
+				if (
+					typeof selected.maxFeeSatoshis !== 'bigint' ||
+					selected.maxFeeSatoshis < 1n
+				)
+					throw new Error('Invalid provider fee budget');
+				if (selected.maxFeeSatoshis < BigInt(record.reservedFee))
+					record = {
+						...record,
+						reservedFee: selected.maxFeeSatoshis.toString()
+					};
+			}
 			if (this.closed() || !(await available())) return undefined;
 			const result = this.build(
 				record,

@@ -48,6 +48,8 @@ export interface NativeAssetLightningOptions
 		localConfig: native.channel.IChannelConfig;
 		remoteConfig: native.channel.IChannelConfig;
 	}) => void | Promise<void>;
+	/** Explicit compatibility policy for new peers using standard upstream HTLC signatures. */
+	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
 	price?: NativeAssetPaymentsOptions['price'];
 	/** Known Bitcoin-only fee change keys for exclusion proofs during recovery. */
 	noAssetAllocations?: NativeAssetRecoveryOptions['noAssetAllocations'];
@@ -132,6 +134,7 @@ export class NativeAssetLightning {
 		});
 		this.hooks = {
 			...this.payments.hooks,
+			allowLegacyHtlcSignatures: options.allowLegacyHtlcSignatures,
 			...(options.watchtowers?.length
 				? {
 						onRevokedCommitment: (
@@ -211,6 +214,8 @@ export class NativeAssetLightning {
 			acceptIncoming: this.options.acceptIncoming
 				? async (proposal) => {
 						if (!(await this.options.acceptIncoming!(proposal))) return false;
+						if (!this.findChannel(proposal.pendingChannelId))
+							node.getAuxiliaryHtlcMode(hex(proposal.peer));
 						const features = lightning.negotiateAssetFeatures(
 							node.getPeerCustomRecords(hex(proposal.peer))
 						);
@@ -490,6 +495,7 @@ export class NativeAssetLightning {
 	): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> {
 		const node = this.requireNode();
 		const id = request.pendingChannelId ?? Buffer.from(this.random(32));
+		if (!this.findChannel(id)) node.getAuxiliaryHtlcMode(hex(request.peer));
 		const push = (request.pushMsat ?? 0n).toString();
 		this.options.store.transaction((tx) => {
 			const key = prefix + 'push/' + hex(id);

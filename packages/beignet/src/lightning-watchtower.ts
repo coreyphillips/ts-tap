@@ -398,6 +398,17 @@ export class NativeAssetWatchtowerServer {
 	constructor(private readonly options: NativeAssetWatchtowerServerOptions) {
 		this.chain = checkChain(options.chainHash);
 		this.prefix = serverPrefix + this.chain.toString('hex') + '/';
+		if (
+			(options.feeSponsorship?.fundingProvider.supportsFixedOutputFees?.() ===
+				true ||
+				options.store.transaction(
+					(tx) => tx.keys(this.prefix + 'sponsorship/action/').length
+				) > 0) &&
+			typeof options.chain.blockHash !== 'function'
+		)
+			throw new Error(
+				'Automatic tower fee preparation requires canonical block hashes'
+			);
 		if (options.feeSponsorship)
 			this.sponsor = new AssetTowerSponsor(
 				options.feeSponsorship,
@@ -625,11 +636,50 @@ export class NativeAssetWatchtowerServer {
 						const key = this.prefix + 'retry-generation';
 						store.put(key, (BigInt(store.get(key) ?? '0') + 1n).toString());
 					});
-					this.options.onError?.(error);
+					if (
+						!(
+							error &&
+							typeof error === 'object' &&
+							'code' in error &&
+							error.code === 'FEE_PREPARATION_PENDING'
+						)
+					)
+						this.options.onError?.(error);
 				}
 			}
 		}
 		return sent;
+	}
+	private async retireFinalizedFees(): Promise<void> {
+		if (!this.sponsor || !this.options.chain.blockHash) return;
+		const chain = this.options.chain;
+		await this.sponsor.retireFinalized(async (resolution) => {
+			const tip = await chain.height();
+			if (
+				!Number.isSafeInteger(tip) ||
+				tip - resolution.height < native.chain.IRREVOCABLE_DEPTH
+			)
+				return false;
+			const tipHash = await chain.blockHash!(tip);
+			if (
+				!/^[0-9a-f]{64}$/i.test(tipHash) ||
+				(await chain.blockHash!(resolution.height)) !== resolution.blockHash
+			)
+				return false;
+			const exact = Buffer.from(resolution.transaction, 'hex');
+			if (
+				!(await chain.blockTransactions(resolution.height)).some((raw) =>
+					raw.equals(exact)
+				)
+			)
+				return false;
+			return (
+				!this.closed &&
+				(await chain.blockHash!(resolution.height)) === resolution.blockHash &&
+				(await chain.blockHash!(tip)) === tipHash &&
+				(await chain.height()) >= tip
+			);
+		});
 	}
 	poll(): Promise<void> {
 		if (this.closed) return Promise.resolve();
@@ -664,6 +714,8 @@ export class NativeAssetWatchtowerServer {
 				: undefined;
 			if (tipHash !== undefined && !/^[0-9a-f]{64}$/i.test(tipHash))
 				throw new Error('Invalid asset tower block hash');
+			await this.retireFinalizedFees();
+			if (this.closed) return;
 			if (
 				tipHash &&
 				!retryGeneration &&
@@ -695,13 +747,31 @@ export class NativeAssetWatchtowerServer {
 				if (this.closed) return;
 				for (const transaction of await this.options.chain.blockTransactions(
 					height
-				))
+				)) {
 					await this.observe(transaction, tip - height + 1);
+					if (this.closed) return;
+					if (
+						this.sponsor &&
+						this.options.chain.blockHash &&
+						tip - height >= native.chain.IRREVOCABLE_DEPTH
+					) {
+						const decoded = bitcoin.Transaction.fromBuffer(transaction);
+						if (this.sponsor.hasSourceSpend(decoded)) {
+							const blockHash = await this.options.chain.blockHash(height);
+							if (!/^[0-9a-f]{64}$/i.test(blockHash))
+								throw new Error('Invalid asset tower resolution block hash');
+							if (this.closed) return;
+							this.sponsor.noteConfirmedSpend(decoded, height, blockHash);
+						}
+					}
+				}
 				if (this.closed) return;
 				this.options.store.transaction((tx) =>
 					tx.put(cursorKey, String(height + 1))
 				);
 			}
+			await this.retireFinalizedFees();
+			if (this.closed) return;
 			this.options.store.transaction((tx) => {
 				if (tx.get(retryKey) === retryGeneration) tx.remove(retryKey);
 			});

@@ -1,4 +1,8 @@
 import { expect } from 'chai';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { BeignetLightningStore } from '../src/lightning-store';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as native from 'beignet/lightning';
 import {
@@ -15,7 +19,10 @@ import {
 	tapgarden
 } from 'ts-tap';
 import { NativeAssetRecoveryService } from '../src/lightning-recovery-service';
-import { encodeNativeAssetFunding } from '../src/lightning-channel';
+import {
+	encodeNativeAssetFunding,
+	NativeAssetChannelProvider
+} from '../src/lightning-channel';
 import {
 	prepareNativeAssetSweep,
 	finalizeNativeAssetSweep,
@@ -696,7 +703,376 @@ describe('native Beignet asset recovery bridge', () => {
 	});
 });
 
+function fixedTimeoutFixture() {
+	const f = fixture('local', true);
+	const flags = native.features.FeatureFlags.fromBuffer(f.state.channelType!);
+	flags.setCompulsory(450);
+	f.state.channelType = flags.toBuffer();
+	const base = native.script.buildTaprootSecondLevelOutput(
+		f.revocation,
+		f.delayed,
+		f.csv
+	);
+	const parent = tapchannel.prepareSecondLevelHtlc({
+		assets: f.confirmed.outgoingHtlcAssets.get(7n)!,
+		commitTx: f.built.template.tx,
+		htlcIndex: 7n,
+		tree: tapchannel.createScriptTree(f.revocation, [base.delay]),
+		bitcoinValue: 50000n,
+		sequence: 1,
+		lockTime: f.expiry,
+		chainParamsHrp: 'taprt',
+		stxo: true,
+		spender: true
+	});
+	const source = toNative(
+		tapchannel.fakeCommitTx(
+			proof.proofOutPoint(f.confirmed.outgoingHtlcAssets.get(7n)![0].proof),
+			[parent.allocation]
+		)
+	);
+	source.ins[0].sequence = 1;
+	source.locktime = f.expiry;
+	const htlc = native.script.buildTaprootOfferedHtlcOutput(
+		f.revocation,
+		f.holderHtlc,
+		f.peerHtlc,
+		f.paymentHash,
+		undefined,
+		f.view.outputLeaves.get(0)
+	);
+	const peerSecret = native.keys.derivePrivateKey(
+		priv(14),
+		f.point,
+		f.state.remoteBasepoints!.htlcBasepoint
+	);
+	const localSecret = native.keys.derivePrivateKey(
+		priv(5),
+		f.point,
+		f.state.localBasepoints.htlcBasepoint
+	);
+	const request = tapchannel.virtualSigningRequest(
+		parent.packets[0],
+		0,
+		f.peerHtlc,
+		0,
+		htlc.timeout.script
+	);
+	const peerSig = tapchannel.assetSignature(
+		request,
+		Buffer.from(
+			keys.ecc.signSchnorr(request.sigHash, peerSecret, Buffer.alloc(32))
+		)
+	);
+	f.state.auxiliaryState!.localCommitments.get(0n)!.peerSignatures = new Map([
+		[65537n, tapchannelmsg.encodeHtlcPartialSigs([[peerSig]])]
+	]);
+	const first = prepareNativeAssetSweep(
+		context(
+			f,
+			source,
+			{
+				transactionInputIndex: 0,
+				commitmentOutputIndex: 0,
+				kind: 'htlc_second_level_timeout',
+				publicKey: f.holderHtlc,
+				htlcId: 7n,
+				direction: native.channel.HtlcDirection.OFFERED,
+				leafScript: htlc.timeout.script,
+				leafVersion: 0xc0,
+				controlBlock: htlc.timeout.controlBlock
+			},
+			localSecret
+		),
+		f.options
+	);
+	const digest = source.hashForWitnessV1(
+		0,
+		[toNative(f.built.template.tx).outs[0].script],
+		[50000],
+		0x81,
+		native.script.tapleafHash(htlc.timeout.script)
+	);
+	source.setWitness(
+		0,
+		[peerSecret, localSecret]
+			.map((secret) =>
+				Buffer.concat([
+					Buffer.from(keys.ecc.signSchnorr(digest, secret)),
+					Buffer.from([0x81])
+				])
+			)
+			.concat([htlc.timeout.script, htlc.timeout.controlBlock])
+	);
+	f.state.channelId = Buffer.alloc(32, 74);
+	f.state.auxiliaryState!.channelData = encodeNativeAssetFunding({
+		channel: f.options.funding,
+		destination: f.options.destination,
+		stxo: true,
+		spender: true
+	});
+	f.state.auxiliaryProvider = new NativeAssetChannelProvider('taprt');
+	return { f, source, first, parent };
+}
+
 describe('durable native asset recovery coordinator', () => {
+	for (const reordered of [false, true])
+		it(`restores exact fixed-output HTLC fee replacements${
+			reordered ? ' with reordered inputs' : ''
+		} and verifies their complete recovery proofs`, async () => {
+			const { f, source, first, parent } = fixedTimeoutFixture();
+			const commit = toNative(f.built.template.tx),
+				channelId = f.state.channelId!;
+			const feeSecret = priv(45),
+				feePublic = pub(45),
+				feeScript = bitcoin.payments.p2wpkh({ pubkey: feePublic }).output!;
+			const fund = (label: number, reorder: boolean): bitcoin.Transaction => {
+				const previous = new bitcoin.Transaction();
+				previous.addInput(Buffer.alloc(32, label), 0);
+				previous.addOutput(feeScript, 2000);
+				const tx = source.clone();
+				tx.addInput(previous.getHash(), 0, 0xfffffffd);
+				if (reorder) tx.ins.reverse();
+				const index = reorder ? 0 : 1;
+				const digest = tx.hashForWitnessV0(
+					index,
+					bitcoin.payments.p2pkh({ pubkey: feePublic }).output!,
+					2000,
+					bitcoin.Transaction.SIGHASH_ALL
+				);
+				tx.setWitness(index, [
+					bitcoin.script.signature.encode(
+						Buffer.from(keys.ecc.sign(digest, feeSecret)),
+						bitcoin.Transaction.SIGHASH_ALL
+					),
+					feePublic
+				]);
+				return tx;
+			};
+			const original = fund(46, false),
+				replacement = fund(47, reordered);
+			const tracked: native.chain.ITrackedOutput = {
+				txid: commit.getId(),
+				outputIndex: 0,
+				amount: 50000n,
+				outputType: native.chain.OutputType.OFFERED_HTLC,
+				status: native.chain.OutputStatus.SPEND_BROADCAST,
+				confirmationHeight: 120,
+				cltvExpiry: f.expiry,
+				htlcId: 7n,
+				paymentHash: f.paymentHash,
+				witnessScript: commit.outs[0].script,
+				sweepTxHex: original.toHex(),
+				auxiliaryData: first.customData,
+				auxiliaryHtlcFeeFunded: true,
+				auxiliarySweepAttempts: {
+					[original.getId()]: {
+						transaction: original.toHex(),
+						auxiliaryData: first.customData,
+						auxiliaryHtlcFeeFunded: true
+					}
+				}
+			};
+			const snapshot: native.chain.IChainMonitorState = {
+				monitorState: native.chain.MonitorState.RESOLVING,
+				currentBlockHeight: 599,
+				commitmentBroadcast: {
+					commitmentType: native.chain.CommitmentType.OUR_COMMITMENT,
+					commitmentNumber: 0n,
+					txid: commit.getId(),
+					blockHeight: 120,
+					trackedOutputs: [tracked]
+				},
+				trackedOutputs: [tracked]
+			};
+			const restore = (saved: native.chain.IChainMonitorState) =>
+				native.chain.ChainMonitor.restore(
+					saved,
+					f.state,
+					destinationScript(),
+					1,
+					priv(2),
+					priv(3),
+					bitcoin.networks.regtest,
+					priv(4),
+					priv(5)
+				);
+			const directory = fs.mkdtempSync(
+				path.join(os.tmpdir(), 'asset-replacement-recovery-')
+			);
+			const filename = path.join(directory, 'native.sqlite');
+			let sqlite = new native.storage.SqliteStorage(filename);
+			sqlite.open();
+			try {
+				sqlite.saveChainMonitor('initial', snapshot);
+				const monitor = restore(sqlite.loadChainMonitor('initial')!);
+				monitor.handleOutputSpent(commit.getId(), 0, replacement, 600);
+				const observed = monitor.getFullState();
+				const adopted = observed.trackedOutputs.find(
+					(output) => output.txid === commit.getId()
+				)!.auxiliarySweepAttempts?.[replacement.getId()];
+				expect(
+					adopted,
+					'native monitor must authenticate and archive the exact candidate'
+				).not.to.equal(undefined);
+				expect(adopted!.transaction).to.equal(replacement.toHex());
+				expect(adopted!.auxiliaryData!.equals(first.customData)).to.equal(true);
+				expect(adopted!.auxiliaryHtlcFeeFunded).to.equal(true);
+				sqlite.saveChainMonitor(channelId.toString('hex'), observed);
+				sqlite.close();
+				sqlite = new native.storage.SqliteStorage(filename);
+				sqlite.open();
+				const restored = restore(
+					sqlite.loadChainMonitor(channelId.toString('hex'))!
+				);
+				expect(
+					restored
+						.getTrackedOutputs()
+						.find((output) => output.txid === commit.getId())!
+						.auxiliarySweepAttempts![replacement.getId()].transaction
+				).to.equal(replacement.toHex());
+				let current = restored.getFullState(),
+					lookups = 0;
+				const durable = new BeignetLightningStore(sqlite);
+				const service = new NativeAssetRecoveryService({
+					store: durable,
+					stores: tapfreighter.memoryFreighterStores(),
+					verifier: verifyContext,
+					node: {
+						getRawChannel: () => ({ getFullState: () => f.state }),
+						getChannelMonitorState: () => current
+					},
+					chain: {
+						getTransaction: async () => {
+							lookups++;
+							return toCore(replacement);
+						}
+					}
+				} as unknown as ConstructorParameters<
+					typeof NativeAssetRecoveryService
+				>[0]);
+				await service.registerFunding(channelId, [
+					proof.encodeFile(proof.newFile(0, [f.fund]))
+				]);
+				const observer = service as unknown as {
+					observe(
+						id: Buffer,
+						state: native.channel.IChannelState
+					): Promise<boolean>;
+				};
+				await observer.observe(channelId, f.state);
+				expect(lookups).to.equal(0);
+				const job = durable.transaction((db) =>
+					JSON.parse(
+						db.get(
+							`native-recovery/v1/job/${channelId.toString(
+								'hex'
+							)}/${replacement.getId()}`
+						)!
+					)
+				);
+				expect(job.transaction).to.equal(replacement.toHex());
+				expect(job.customData).to.equal(first.customData.toString('hex'));
+				const prior = f.confirmed.outgoingHtlcAssets.get(7n)![0].proof;
+				const history = proof.newFile(0, [f.fund, prior]);
+				const inputFiles = new Map([
+					[
+						nativeAssetInputKey({
+							outPoint: proof.proofOutPoint(prior),
+							id: asset.assetId(prior.asset),
+							scriptKey: prior.asset.scriptKey
+						}),
+						history
+					]
+				]);
+				const recovered = await finalizeNativeAssetSweep({
+					auxiliaryData: Buffer.from(job.customData, 'hex'),
+					transaction: bitcoin.Transaction.fromHex(job.transaction),
+					block: block(toCore(replacement), 600),
+					inputFiles,
+					verifier: verifyContext
+				});
+				expect(recovered).to.have.length(1);
+				await proof.verifyFile(recovered[0].file, verifyContext);
+				expect(proof.fileLastProof(recovered[0].file).asset.amount).to.equal(
+					1000n
+				);
+				const parentProof = proof.fileLastProof(recovered[0].file);
+				const tree = native.script.buildTaprootSecondLevelOutput(
+					f.revocation,
+					f.delayed,
+					f.csv,
+					undefined,
+					parent.outputCommitments.get(0)!.tapLeaf()
+				);
+				const child = sweepTx(toCore(replacement), f.csv);
+				const final = prepareNativeAssetSweep(
+					context(
+						f,
+						child,
+						{
+							transactionInputIndex: 0,
+							commitmentOutputIndex: 0,
+							kind: 'second_level_delayed',
+							publicKey: f.delayed,
+							htlcId: 7n,
+							direction: native.channel.HtlcDirection.OFFERED,
+							sourceTransaction: replacement,
+							previousAuxiliaryData: first.customData,
+							leafScript: tree.delay.script,
+							controlBlock: tree.delay.controlBlock,
+							leafVersion: 0xc0
+						},
+						f.delayedPriv
+					),
+					f.options
+				);
+				child.outs[0].script = final.outputScripts.get(0)!;
+				const finalFiles = new Map([
+					[
+						nativeAssetInputKey({
+							outPoint: proof.proofOutPoint(parentProof),
+							id: asset.assetId(parentProof.asset),
+							scriptKey: parentProof.asset.scriptKey
+						}),
+						recovered[0].file
+					]
+				]);
+				const finalRecovered = await finalizeNativeAssetSweep({
+					auxiliaryData: final.customData,
+					transaction: child,
+					block: block(toCore(child), 700),
+					inputFiles: finalFiles,
+					verifier: verifyContext
+				});
+				expect(
+					finalRecovered.reduce(
+						(sum, output) =>
+							sum + proof.fileLastProof(output.file).asset.amount,
+						0n
+					)
+				).to.equal(1000n);
+				const invalid = replacement.clone();
+				invalid.outs[0].value--;
+				const refused = restore(sqlite.loadChainMonitor('initial')!);
+				refused.handleOutputSpent(commit.getId(), 0, invalid, 600);
+				current = refused.getFullState();
+				expect(
+					current.trackedOutputs[0].auxiliarySweepAttempts![invalid.getId()]
+				).to.equal(undefined);
+				let failure: unknown;
+				try {
+					await observer.observe(channelId, f.state);
+				} catch (error) {
+					failure = error;
+				}
+				expect(String(failure)).to.include('no retained proof payload');
+				expect(lookups).to.equal(0);
+			} finally {
+				sqlite.close();
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
+		});
 	for (const peerKind of ['success', 'timeout'] as const)
 		it(`supersedes a local claim only for a witnessed counterparty HTLC ${peerKind}`, async () => {
 			const f = fixture('local', false),

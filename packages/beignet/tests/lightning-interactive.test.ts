@@ -476,6 +476,11 @@ describe('Native interactive asset funding', function () {
 				feeRate: 1,
 				timeoutMs: 15000
 			});
+			expect(
+				native.channel.isFixedAssetHtlcChannel(
+					e.nodes[0].getRawChannel(opened.channelId)!.getFullState().channelType
+				)
+			).to.equal(true);
 			await until(
 				() =>
 					e.nodes.every(

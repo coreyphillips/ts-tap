@@ -12,6 +12,8 @@ import {
 import { BeignetLightningStore } from '../src/lightning-store';
 import { FakeWallet, FakeChain, TestKeys } from './channel-fixtures';
 import { hash, keySet, publicKey } from './native-channel-fixture';
+import { feeFixture } from './native-fee-fixture';
+import { registerLoopbackFeatures } from './native-node-fixture';
 
 class FundingWallet extends FakeWallet implements tapfreighter.TransferWallet {
 	signs = 0;
@@ -74,7 +76,8 @@ async function settled(condition: () => boolean): Promise<void> {
 async function pair(
 	acceptIncoming = true,
 	backendOnly = false,
-	validateAcceptedChannel?: NativeAssetLightningOptions['validateAcceptedChannel']
+	validateAcceptedChannel?: NativeAssetLightningOptions['validateAcceptedChannel'],
+	missingFeeProvider?: number
 ) {
 	const backendBroadcasts: string[] = [];
 	const recoveryLookups: proof.MsgTx[] = [];
@@ -145,6 +148,7 @@ async function pair(
 		hrp: 'taprt',
 		fetchProvenance,
 		acceptIncoming: async () => acceptIncoming,
+		...(backendOnly ? { allowLegacyHtlcSignatures: () => true } : {}),
 		validateAcceptedChannel: index === 0 ? validateAcceptedChannel : undefined,
 		noAssetAllocations: async (transaction: proof.MsgTx) => {
 			recoveryLookups.push(transaction);
@@ -154,6 +158,9 @@ async function pair(
 	}));
 	const services = options.map((option) => new NativeAssetLightning(option));
 
+	const feeProviders = nativeStores.map(
+		(store, index) => feeFixture(30 + index, store).fundingProvider
+	);
 	const createNode = (index: number): native.node.LightningNode => {
 		const keys = keySet(index + 1);
 		return new native.node.LightningNode({
@@ -205,24 +212,36 @@ async function pair(
 				  }
 				: undefined,
 
-			fundingProvider: backendOnly
-				? undefined
-				: {
-						buildFundingTransaction: async () => {
-							throw new Error(
-								'Ordinary funding must not construct an asset anchor'
-							);
-						},
-						broadcastTransaction: async (txHex) => {
-							const tx = proof.decodeTx(Buffer.from(txHex, 'hex'));
-							await wallet.broadcast(tx);
-							return Buffer.from(proof.txid(tx)).reverse().toString('hex');
-						}
-				  }
+			fundingProvider:
+				backendOnly || index === missingFeeProvider
+					? undefined
+					: {
+							...feeProviders[index],
+							buildFundingTransaction: async () => {
+								throw new Error(
+									'Ordinary funding must not construct an asset anchor'
+								);
+							},
+							broadcastTransaction: async (txHex) => {
+								const tx = proof.decodeTx(Buffer.from(txHex, 'hex'));
+								await wallet.broadcast(tx);
+								return Buffer.from(proof.txid(tx)).reverse().toString('hex');
+							}
+					  }
 		});
 	};
 	const nodes = [createNode(0), createNode(1)];
 	const wire = (): void => {
+		registerLoopbackFeatures(
+			nodes[0].getChannelManager(),
+			nodes[1].getNodeId(),
+			nodes[1].getLocalFeatures()
+		);
+		registerLoopbackFeatures(
+			nodes[1].getChannelManager(),
+			nodes[0].getNodeId(),
+			nodes[0].getLocalFeatures()
+		);
 		for (const [from, to] of [
 			[nodes[0], nodes[1]],
 			[nodes[1], nodes[0]]
@@ -264,6 +283,10 @@ async function pair(
 				path.join(directory, `${index}.sqlite`)
 			);
 			nativeStores[index].open();
+			feeProviders[index] = feeFixture(
+				30 + index,
+				nativeStores[index]
+			).fundingProvider;
 			books[index] = new BeignetLightningStore(nativeStores[index]);
 			options[index].store = books[index];
 			services[index] = new NativeAssetLightning(options[index]);
@@ -273,6 +296,7 @@ async function pair(
 	};
 	return {
 		backendBroadcasts,
+		feeProviders,
 		recoveryLookups,
 		restart,
 		wallet,
@@ -297,6 +321,55 @@ async function pair(
 }
 
 describe('native asset Lightning facade', () => {
+	for (const missing of [0, 1])
+		it(`refuses ${
+			missing === 0
+				? 'a missing bounded fee provider'
+				: 'an unapproved legacy peer'
+		} before funding selection or signing`, async () => {
+			const p = await pair(true, false, undefined, missing);
+			try {
+				const initialWalletSignatures = p.wallet.signs;
+				let assetReads = 0,
+					feeSelections = 0,
+					virtualSignatures = 0;
+				const list = p.assetStores[0].assets.listAssets.bind(
+					p.assetStores[0].assets
+				);
+				p.assetStores[0].assets.listAssets = async (...args) => {
+					assetReads++;
+					return list(...args);
+				};
+				p.feeProviders[0].selectFeeBumpInputs = async () => {
+					feeSelections++;
+					throw new Error('must not select fees before capability approval');
+				};
+				p.options[0].signer.signVirtualTx = async () => {
+					virtualSignatures++;
+					throw new Error('must not sign before capability approval');
+				};
+				let failure: unknown;
+				try {
+					await p.services[0].openChannel({
+						peer: Buffer.from(p.nodes[1].getNodeId(), 'hex'),
+						assets: [{ assetId: p.assetId, amount: 500n }],
+						fundingSatoshis: 2_000_000n,
+						feeRate: 1
+					});
+				} catch (error) {
+					failure = error;
+				}
+				expect(failure).to.be.instanceOf(Error);
+				expect(String(failure)).to.match(/fixed|provider|legacy|capabilit/i);
+				expect(assetReads).to.equal(0);
+				expect(feeSelections).to.equal(0);
+				expect(virtualSignatures).to.equal(0);
+				expect(p.wallet.signs).to.equal(initialWalletSignatures);
+				expect(p.services[0].funding.list()).to.have.length(0);
+			} finally {
+				p.close();
+			}
+		});
 	it('opens through native wire negotiation, confirms both proof histories and cooperatively recovers owned assets', async () => {
 		const p = await pair();
 		try {
@@ -451,7 +524,7 @@ describe('native asset Lightning facade', () => {
 			p.close();
 		}
 	});
-	it('broadcasts native funding through a chain backend and restores a confirmed force-close asset sweep', async () => {
+	it('broadcasts explicitly approved legacy funding through a chain backend and restores a confirmed force-close asset sweep', async () => {
 		const p = await pair(true, true);
 		try {
 			const pendingChannelId = hash('native-facade-backend-force-close');

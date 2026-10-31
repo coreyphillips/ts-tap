@@ -33,8 +33,8 @@ const main = async (): Promise<void> => {
 	const directory = mkdtempSync(join(tmpdir(), 'native-asset-tower-'));
 	const towerMnemonic = generateMnemonic();
 	const towerWallet = await makeWallet('towerFees', towerMnemonic, false);
-	// Fixed-output sponsorship donates a dedicated bounded coin as its fee.
-	await bitcoin('sendtoaddress', [await towerWallet.getAddress(), 0.00001]);
+	// The provider prepares bounded fee coins from one ordinary Bitcoin coin.
+	await bitcoin('sendtoaddress', [await towerWallet.getAddress(), 0.001]);
 	await mine(1);
 	unwrap(await towerWallet.refreshWallet({}));
 	let pauseSponsoredBroadcast = true;
@@ -54,7 +54,15 @@ const main = async (): Promise<void> => {
 		});
 		const transport = createAssetWatchtowerTransport(node);
 		const durable = new BeignetLightningStore(storage);
-		const provider = new native.wallet.WalletFundingProvider(towerWallet);
+		const provider = new native.wallet.WalletFundingProvider(towerWallet, {
+			fixedOutputFees: {
+				storage,
+				maxFeeSatoshis: 2000n,
+				maxTotalFeeSatoshis: 100_000n,
+				maxPreparationFeeSatoshis: 2000n,
+				feeCoinCount: 4
+			}
+		});
 		const selectFees = provider.selectFeeBumpInputs.bind(provider);
 		provider.selectFeeBumpInputs = (...args) => {
 			sponsorshipSelections++;
@@ -218,28 +226,38 @@ const main = async (): Promise<void> => {
 		);
 		await bitcoin('sendrawtransaction', [breach.toHex()]);
 		await mine();
-		await tower.server.poll();
-		const prepared = tower.store.transaction((store) =>
-			store
-				.keys('asset-tower-server/')
-				.filter((key) => key.includes('/sponsorship/'))
-				.map((key) => JSON.parse(store.get(key)!))
-				.filter((record) => !!record.transaction)
-		);
+		const preparedAttempts = () =>
+			tower.store.transaction((store) =>
+				store
+					.keys('asset-tower-server/')
+					.filter((key) => /\/sponsorship\/[0-9a-f]{64}\/[0-9]+$/.test(key))
+					.map((key) => JSON.parse(store.get(key)!))
+					.filter((record) => !!record.transaction)
+			);
+		for (let attempt = 0; attempt < 4; attempt++) {
+			await tower.server.poll();
+			if (preparedAttempts().length) break;
+			await mine();
+		}
+		const prepared = preparedAttempts();
 		assert.equal(
 			prepared.length,
 			1,
 			'A signed sponsored remedy must be durable before the tower restart'
 		);
 		const sponsoredTxid = Transaction.fromHex(prepared[0].transaction).getId();
-		assert.equal(sponsorshipSelections, 1);
+		assert.ok(
+			sponsorshipSelections >= 2,
+			'A bounded fee coin must be prepared'
+		);
+		const selectionsBeforeRestart = sponsorshipSelections;
 		tower.close();
 		tower = await startTower();
 		pauseSponsoredBroadcast = false;
 		await tower.server.poll();
 		assert.equal(
 			sponsorshipSelections,
-			1,
+			selectionsBeforeRestart,
 			'Restart must reuse the exact signed fee attempt'
 		);
 		const mempool = await bitcoin<string[]>('getrawmempool');
@@ -248,6 +266,17 @@ const main = async (): Promise<void> => {
 			'The external tower must publish the exact sponsored remedy after restart'
 		);
 		await mine(6);
+		await mine(100);
+		await until('irrevocable tower fee reservation retirement', async () => {
+			await tower.server.poll();
+			const actions = tower.store.transaction((store) =>
+				store
+					.keys('asset-tower-server/')
+					.filter((key) => key.includes('/sponsorship/action/'))
+					.map((key) => JSON.parse(store.get(key)!))
+			);
+			return actions.length > 0 && actions.every((action) => action.complete);
+		});
 		alice = await startHost(
 			'tower-alice-restored',
 			seedA,
@@ -266,6 +295,7 @@ const main = async (): Promise<void> => {
 			await alice.adapter.lightning.recovery.recover(opened.channelId);
 			return (await assetBalance(alice, id)) === 1000n;
 		});
+
 		console.log(
 			'Sponsored external tower justice and full proof recovery preserved all 1000 asset units while the asset wallet was offline.'
 		);

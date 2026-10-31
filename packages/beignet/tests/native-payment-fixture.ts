@@ -8,7 +8,12 @@ import { NativeAssetPayments } from '../src/lightning-payments';
 import { BeignetLightningStore } from '../src/lightning-store';
 import { encodeNativeAssetFunding } from '../src/lightning-channel';
 import { fixture, hash } from './native-channel-fixture';
-import { connect, configureScid, makeNode } from './native-node-fixture';
+import {
+	connect,
+	configureScid,
+	makeNode,
+	registerLoopbackFeatures
+} from './native-node-fixture';
 type Node = native.node.LightningNode;
 export const setup = async (
 	rate = 100_000_000n,
@@ -106,20 +111,28 @@ export const setup = async (
 	alice.handleFundingConfirmed(channelId);
 	bob.handleFundingConfirmed(channelId);
 	configureScid(alice, bob, channelId, 1);
-	const openOrdinary = (from: Node, to: Node, index: number): Buffer => {
+	expect(
+		native.channel.isFixedAssetHtlcChannel(
+			alice.getRawChannel(channelId)!.getFullState().channelType
+		)
+	).to.equal(true);
+	const openOrdinary = async (
+		from: Node,
+		to: Node,
+		index: number
+	): Promise<Buffer> => {
 		connect(from, to);
 		const opened = from.openChannel(to.getNodeId(), 1_000_000n);
-		const id = from.createFunding(
-			opened,
-			hash(`ordinary-funding:${index}`),
-			0,
-			Buffer.alloc(64)
-		)!;
-		expect(id).not.to.equal(null);
-		from.handleFundingConfirmed(id);
-		to.handleFundingConfirmed(id);
-		configureScid(from, to, id, index);
-		return id;
+		for (let turn = 0; turn < 1000 && !opened.getChannelId(); turn++)
+			await new Promise<void>((resolve) => setImmediate(resolve));
+		const id = opened.getChannelId();
+		expect(id, 'ordinary fixture auto-funding did not finish').not.to.equal(
+			null
+		);
+		from.handleFundingConfirmed(id!);
+		to.handleFundingConfirmed(id!);
+		configureScid(from, to, id!, index);
+		return id!;
 	};
 	const close = (): void => {
 		services.forEach((service) => service.close());
@@ -140,6 +153,16 @@ export const setup = async (
 			nodes[index] = nodeFor(stores[index], index);
 			configure(nodes[index]);
 		}
+		registerLoopbackFeatures(
+			nodes[0].getChannelManager(),
+			nodes[1].getNodeId(),
+			nodes[1].getLocalFeatures()
+		);
+		registerLoopbackFeatures(
+			nodes[1].getChannelManager(),
+			nodes[0].getNodeId(),
+			nodes[0].getLocalFeatures()
+		);
 		const opening: (() => void)[] = [];
 		let reconnecting = true;
 		for (const [from, to] of [

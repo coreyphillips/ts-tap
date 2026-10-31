@@ -83,7 +83,10 @@ const main = async (): Promise<void> => {
 			mnemonic,
 			wallet,
 			join(directory, 'node.sqlite'),
-			{ validateAcceptedChannel }
+			{
+				validateAcceptedChannel,
+				allowLegacyHtlcSignatures: (peer) => peer === remote.toString('hex')
+			}
 		);
 		hosts.push(host);
 
@@ -327,7 +330,10 @@ const main = async (): Promise<void> => {
 			mnemonic,
 			wallet,
 			join(directory, 'node.sqlite'),
-			{ validateAcceptedChannel }
+			{
+				validateAcceptedChannel,
+				allowLegacyHtlcSignatures: (peer) => peer === remote.toString('hex')
+			}
 		);
 		hosts[0] = host;
 		if (

@@ -22,6 +22,9 @@ import {
 	publicKey
 } from './native-channel-fixture';
 
+import { feeFixture } from './native-fee-fixture';
+import { registerLoopbackFeatures } from './native-node-fixture';
+
 bitcoin.initEccLib(ecc);
 const {
 	ChannelManager,
@@ -69,7 +72,14 @@ const config = (
 	store: DurablePeer
 ): native.channel.IChannelManagerConfig => {
 	const keys = keySet(seed);
+	const localFeatures = native.features.FeatureFlags.empty();
+	localFeatures.setOptional(native.features.Feature.OPTION_TAPROOT);
+	localFeatures.setOptional(native.features.Feature.OPTION_TAPROOT_OVERLAY);
+	localFeatures.setOptional(
+		native.features.Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS
+	);
 	return {
+		localFeatures,
 		localConfig: { ...DEFAULT_CHANNEL_CONFIG },
 		localBasepoints: {
 			fundingPubkey: publicKey(keys[0]),
@@ -142,6 +152,15 @@ const pair = (
 	const bob = new ChannelManager(bobConfig);
 	const aPub = aliceConfig.localBasepoints.fundingPubkey.toString('hex');
 	const bPub = bobConfig.localBasepoints.fundingPubkey.toString('hex');
+	for (const [manager, remote, remoteConfig, seed] of [
+		[alice, bPub, bobConfig, 1],
+		[bob, aPub, aliceConfig, 2]
+	] as const) {
+		const metadata = new native.storage.MemoryStorage();
+		metadata.open();
+		manager.setFundingProvider(feeFixture(seed, metadata).fundingProvider);
+		registerLoopbackFeatures(manager, remote, remoteConfig.localFeatures!);
+	}
 	const errors: string[] = [];
 	const messages: Pair['messages'] = [];
 	alice.on('error', (_id, error) => errors.push(`alice:${error}`));

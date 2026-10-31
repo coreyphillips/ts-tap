@@ -216,6 +216,18 @@ configuration before constructing the node, then call
 `resume()` reconcile durable funding, payments and recovery; `close()` stops the
 adapter services without replacing the native node's own shutdown API.
 
+New native channels negotiate fixed-output HTLC signatures and require the
+native funding provider's durable `fixedOutputFees` configuration. The provider
+prepares bounded P2WPKH fee coins from ordinary Bitcoin funds and retains exact
+preparation transactions and reservations across restart. Configure explicit
+fee caps and keep its storage with the native channel database. The complete
+setup is shown in [Native Lightning integration](lightning.md).
+
+Opening a new channel to an upstream peer using standard peer HTLC signatures
+requires an explicit `allowLegacyHtlcSignatures(peerPubkey)` policy. Existing
+channels preserve their recorded mode; native peers that mutually support
+fixed outputs cannot downgrade through that policy.
+
 The public services are:
 
 | API | Use |
@@ -234,6 +246,11 @@ are separate. The payment service checks the full multipart set's actual
 quoted credits, preserves quote reservations through restart, and handles final
 claim or timeout receipts after force close. `hold` and `paymentHash` invoice
 options use the native hold settlement and cancellation APIs.
+
+Fixed-output HTLC recovery accepts replaced or reordered fee inputs only after
+the native monitor authenticates and durably archives the exact transaction
+and asset payload. The adapter verifies the full history through any later
+CSV sweep; unrelated unknown replacements remain refused.
 
 For interactive funding, pass `interactiveFunding: { accept }` to the factory
 and `nativeTaprootFunding: true` to both nodes. This negotiates native feature
@@ -272,13 +289,25 @@ the encrypted backup committed to the tower store. Packages carry signed
 first-level remedies and asset proof data, never revocation private keys.
 Low-value asset outputs can use independently signed
 `ALL|ANYONECANPAY` templates with an explicit server `feeSponsorship`
-provider, per-remedy fee cap and lifetime budget. Dedicated bounded P2WPKH fee
-coins are appended as inputs; their whole value pays the fee, with no change
-output. Oversized coins are refused before signing. The signature binds every
-output, preventing unknown Taproot outputs from invalidating asset exclusions. Signing
-intents, completed transactions and fee reservations survive restart. A backup
-that needs sponsorship requires a version 3 acknowledgement from a capable
+provider, per-remedy fee cap and lifetime budget. A provider configured with
+`fixedOutputFees` can prepare bounded P2WPKH fee coins automatically. Dedicated
+small-coin providers also remain supported. Fee coins are appended as inputs;
+their whole value pays the fee, with no change output. Oversized coins are
+refused before signing. The signature binds every output, preventing unknown
+Taproot outputs from invalidating asset exclusions. Signing intents, completed
+transactions and fee reservations survive restart. Preparation uses a stable
+breach-output identity and retries after confirmation, without changing the
+signed output set. A backup that needs sponsorship requires a version 3
+acknowledgement from a capable
 tower; legacy acknowledgements, including version 2, do not satisfy it.
+
+Automatic preparation also requires canonical block hashes and action retirement
+support. The tower retires only after fresh evidence that the remedy source,
+or the breached commitment's funding input, was spent at least 100 blocks ago. It saves
+the retirement before releasing only that action's unused fee tags and retries
+cleanup after restart. The native node uses the same finality threshold for its
+HTLC actions. Lifetime accounting keeps the full effective action cap and exact
+preparation fees charged, including incomplete and retired actions.
 
 Every remedy template spends the breached commitment itself. The external
 tower cannot follow an HTLC second-level child once the peer spends that

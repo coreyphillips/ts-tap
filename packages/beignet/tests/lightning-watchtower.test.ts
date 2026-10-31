@@ -1,4 +1,8 @@
 import { expect } from 'chai';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { BeignetLightningStore } from '../src/lightning-store';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as native from 'beignet/lightning';
 import {
@@ -870,11 +874,332 @@ describe('Native asset external watchtower', () => {
 			expect(
 				boundedStore.transaction((store) => store.keys('fee/'))
 			).to.have.length(0);
+			server.close();
+			const automaticStore = new lightning.MemoryLightningStore();
+			const actions: string[] = [],
+				automaticErrors: unknown[] = [],
+				automaticBroadcasts: Buffer[] = [];
+			let preparing = true;
+			const automaticOptions = {
+				...sponsoredOptions,
+				store: automaticStore,
+				onError: (error: unknown) => automaticErrors.push(error),
+				feeSponsorship: {
+					...sponsoredOptions.feeSponsorship,
+					fundingProvider: {
+						...fundingProvider,
+						supportsFixedOutputFees: () => true,
+						retireFixedOutputFeeAction: async (): Promise<void> => undefined,
+						selectFeeBumpInputs: async (
+							_target: bigint,
+							_rate: number,
+							opts?: native.node.IFeeBumpSelectionOpts & {
+								fixedOutputs?: boolean;
+								feeActionId?: string;
+								maxFeeSatoshis?: bigint;
+							}
+						) => {
+							expect(opts?.fixedOutputs).to.equal(true);
+							expect(opts?.maxFeeSatoshis).to.equal(1000n);
+							actions.push(opts!.feeActionId!);
+							if (preparing)
+								throw Object.assign(new Error('preparing fee coin'), {
+									code: 'FEE_PREPARATION_PENDING',
+									transactionId: previous.getId()
+								});
+							return {
+								inputs: [input],
+								changeScript: feeScript,
+								maxFeeSatoshis: 1000n
+							};
+						}
+					}
+				},
+				chain: {
+					...options.chain,
+					isUnspent: async () => true,
+					broadcast: async (raw: Buffer) => {
+						if (bitcoin.Transaction.fromBuffer(raw).ins.length > 1)
+							automaticBroadcasts.push(raw);
+					}
+				}
+			};
+			server = new NativeAssetWatchtowerServer(automaticOptions);
+			const automaticClient = new NativeAssetWatchtowerClient({
+				node: { buildAuxiliaryJusticePackage: build },
+				transport: wire.client,
+				store: new lightning.MemoryLightningStore(),
+				chainHash,
+				towers: [serverPeer]
+			});
+			try {
+				automaticClient.backup(state.channelId!, parent.toBuffer());
+				await automaticClient.flush();
+				await server.poll();
+				expect(automaticBroadcasts).to.have.length(0);
+				expect(automaticErrors).to.deep.equal([]);
+				server.close();
+				server = new NativeAssetWatchtowerServer(automaticOptions);
+				preparing = false;
+				await server.poll();
+				expect(automaticBroadcasts).to.have.length(1);
+				expect(automaticErrors).to.deep.equal([]);
+				expect(actions).to.have.length(2);
+				expect(actions[0]).to.equal(actions[1]);
+				expect(actions[0]).to.match(/^asset-tower:[0-9a-f]{64}$/);
+				expect(automaticClient.getHealth()[0].acknowledged).to.equal(1);
+			} finally {
+				automaticClient.close();
+			}
 		} finally {
 			client.close();
 			server.close();
 		}
 	});
+
+	for (const fundingConflict of [false, true])
+		it(`retires automatic fee actions only after canonical ${
+			fundingConflict ? 'conflicting funding' : 'remedy source'
+		} finality and retries cleanup through SQLite restart`, async () => {
+			const { build, parent, state } = await packageFixture(true);
+			const value = build(),
+				sponsored = value.sweeps.find((sweep) => !!sweep.feeSponsorship)!;
+			const winner = bitcoin.Transaction.fromHex(
+				fundingConflict ? parent.toHex() : sponsored.transaction
+			);
+			if (fundingConflict) winner.outs[0].value--;
+			const directory = fs.mkdtempSync(
+				path.join(os.tmpdir(), 'tower-fee-finality-')
+			);
+			const file = path.join(directory, 'tower.sqlite');
+			let storage = new native.storage.SqliteStorage(file);
+			storage.open();
+			let backend = new BeignetLightningStore(storage);
+			let refuseRetirementWrite = false,
+				refuseCleanup = true,
+				hideWinner = false;
+			const store: lightning.LightningStore = {
+				transaction: (operation) =>
+					backend.transaction((tx) =>
+						operation({
+							...tx,
+							put: (key, raw) => {
+								if (
+									refuseRetirementWrite &&
+									key.includes('/sponsorship/action/') &&
+									JSON.parse(raw).retired
+								)
+									throw new Error('retirement write refused');
+								tx.put(key, raw);
+							}
+						})
+					)
+			};
+			const actions = () =>
+				store.transaction((tx) =>
+					tx
+						.keys('asset-tower-server/')
+						.filter((key) => key.includes('/sponsorship/action/'))
+						.map((key) => JSON.parse(tx.get(key)!))
+				);
+			const charges = () =>
+				store.transaction((tx) =>
+					tx
+						.keys('asset-tower-server/')
+						.map((key) => tx.get(key)!)
+						.filter((raw) => raw.startsWith('{'))
+						.map((raw) => JSON.parse(raw))
+						.filter((record) => record.version === 2 && record.reservedFee)
+						.map((record) => record.reservedFee)
+				);
+			const selected: string[] = [],
+				retired: string[] = [],
+				failures: unknown[] = [];
+			let tip = 2,
+				branch = 0,
+				winnerHeight: number | undefined,
+				unspent = true;
+			const wire = links();
+			const options = {
+				transport: wire.server,
+				store,
+				chainHash,
+				startHeight: 1,
+				acceptClient: (peer: Buffer) => peer.equals(clientPeer),
+				onError: (error: unknown) => failures.push(error),
+				feeSponsorship: {
+					feeRatePerVbyte: 1,
+					maxFeeSatoshis: 1000n,
+					maxTotalFeeSatoshis: 1000n,
+					fundingProvider: {
+						supportsFixedOutputFees: () => true,
+						selectFeeBumpInputs: async (
+							_target: bigint,
+							_rate: number,
+							opts?: native.node.IFeeBumpSelectionOpts
+						): Promise<never> => {
+							selected.push(opts!.feeActionId!);
+							expect(actions()[0].feeActionId).to.equal(opts!.feeActionId);
+							throw Object.assign(new Error('preparation pending'), {
+								code: 'FEE_PREPARATION_PENDING',
+								transactionId: hash('fee-preparation').toString('hex')
+							});
+						},
+						restoreFeeBumpInputs: async (): Promise<
+							native.channel.ISpliceWalletInput[]
+						> => {
+							throw new Error('unused preparation must not sign');
+						},
+						pledgeTransactionInputs: async (): Promise<void> => undefined,
+						retireFixedOutputFeeAction: async (id: string): Promise<void> => {
+							expect(actions()[0].retired).to.equal(true);
+							expect(actions()[0].complete).not.to.equal(true);
+							retired.push(id);
+							if (refuseCleanup) throw new Error('cleanup interrupted');
+						}
+					}
+				},
+				chain: {
+					height: async () => tip,
+					blockHash: async (height: number) =>
+						hash(`retirement:${branch}:${height}`).toString('hex'),
+					blockTransactions: async (height: number) =>
+						height === 1 && !fundingConflict
+							? [parent.toBuffer()]
+							: height === winnerHeight && !hideWinner
+							? [winner.toBuffer()]
+							: [],
+					isUnspent: async () => unspent,
+					broadcast: async (): Promise<void> => undefined
+				}
+			};
+			let server = new NativeAssetWatchtowerServer(options);
+			const client = new NativeAssetWatchtowerClient({
+				node: {
+					buildAuxiliaryJusticePackage: () => ({
+						...value,
+						sweeps: [sponsored]
+					})
+				},
+				transport: wire.client,
+				store: new lightning.MemoryLightningStore(),
+				chainHash,
+				towers: [serverPeer]
+			});
+			try {
+				client.backup(state.channelId!, parent.toBuffer());
+				await client.flush();
+				if (fundingConflict) await server.observe(parent.toBuffer());
+				await server.poll();
+				expect(selected).to.have.length(1);
+				expect(failures).to.deep.equal([]);
+				unspent = false;
+				await server.observe(winner.toBuffer(), 1000);
+				await server.poll();
+				expect(retired).to.have.length(0);
+				winnerHeight = 3;
+				tip = 3;
+				await server.poll();
+				tip = 102;
+				await server.poll();
+				expect(retired).to.have.length(0);
+				branch++;
+				winnerHeight = undefined;
+				tip = 103;
+				await server.poll();
+				server.close();
+				storage.close();
+				storage = new native.storage.SqliteStorage(file);
+				storage.open();
+				backend = new BeignetLightningStore(storage);
+				server = new NativeAssetWatchtowerServer(options);
+				await server.poll();
+				expect(retired).to.have.length(0);
+				winnerHeight = 4;
+				branch++;
+				await server.poll();
+				expect(retired).to.have.length(0);
+				tip = 104;
+				const [savedKey, savedAction] = store.transaction((tx) => {
+					const key = tx
+						.keys('asset-tower-server/')
+						.find((candidate) => candidate.includes('/sponsorship/action/'))!;
+					return [key, tx.get(key)!];
+				});
+				for (const alteredKey of [false, true]) {
+					const movedKey = savedKey + '0';
+					store.transaction((tx) => {
+						if (alteredKey) {
+							tx.remove(savedKey);
+							tx.put(movedKey, savedAction);
+						} else
+							tx.put(
+								savedKey,
+								JSON.stringify({
+									...JSON.parse(savedAction),
+									feeActionId:
+										'asset-tower:' + hash('unrelated-action').toString('hex')
+								})
+							);
+					});
+					let mismatch: unknown;
+					try {
+						await server.poll();
+					} catch (error) {
+						mismatch = error;
+					}
+					expect(String(mismatch)).to.include(
+						'Tower fee action identity changed'
+					);
+					expect(retired).to.have.length(0);
+					store.transaction((tx) => {
+						tx.remove(movedKey);
+						tx.put(savedKey, savedAction);
+					});
+				}
+				refuseRetirementWrite = true;
+				let failed: unknown;
+				try {
+					await server.poll();
+				} catch (error) {
+					failed = error;
+				}
+				expect(String(failed)).to.include('retirement write refused');
+				expect(retired).to.have.length(0);
+				refuseRetirementWrite = false;
+				try {
+					await server.poll();
+				} catch (error) {
+					failed = error;
+				}
+				expect(String(failed)).to.include('cleanup interrupted');
+				expect(retired).to.deep.equal([selected[0]]);
+				expect(actions()[0].complete).not.to.equal(true);
+				server.close();
+				storage.close();
+				storage = new native.storage.SqliteStorage(file);
+				storage.open();
+				backend = new BeignetLightningStore(storage);
+				server = new NativeAssetWatchtowerServer(options);
+				refuseCleanup = false;
+				hideWinner = true;
+				await server.poll();
+				expect(retired).to.have.length(1);
+				hideWinner = false;
+				await server.poll();
+				expect(retired).to.deep.equal([selected[0], selected[0]]);
+				expect(actions()[0].complete).to.equal(true);
+				expect(charges()).to.deep.equal(['1000']);
+				await server.poll();
+				expect(retired).to.have.length(2);
+				expect(selected).to.have.length(1);
+			} finally {
+				client.close();
+				server.close();
+				storage.close();
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
+		});
 
 	it('refuses a builder that changes the authenticated channel or breached parent before storing a backup', async () => {
 		const { build, parent, state } = await packageFixture(),

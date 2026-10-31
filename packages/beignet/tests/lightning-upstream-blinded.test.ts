@@ -31,7 +31,7 @@ describe('upstream BOLT11 blinded invoice features', function () {
 		it(`settles a tight-expiry blinded BTC invoice advertising bit${feature}`, async () => {
 			const env = await setup();
 			try {
-				const outgoing = env.openOrdinary(env.bob, env.charlie, 2);
+				const outgoing = await env.openOrdinary(env.bob, env.charlie, 2);
 				for (const node of [env.alice, env.bob, env.charlie])
 					node.handleNewBlock(500);
 				const scid = env.bob.getRawChannel(outgoing)!.getFullState()
@@ -118,7 +118,7 @@ describe('upstream BOLT11 blinded invoice features', function () {
 		it(`rejects ${invalid} before RFQ or HTLC admission`, async () => {
 			const env = await setup();
 			try {
-				env.openOrdinary(env.bob, env.charlie, 2);
+				await env.openOrdinary(env.bob, env.charlie, 2);
 				const created = env.charlie.createInvoice({
 					amountMsat: 75000n,
 					description: 'Invalid upstream blinded feature',

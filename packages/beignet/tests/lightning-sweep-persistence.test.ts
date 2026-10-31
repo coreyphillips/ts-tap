@@ -50,8 +50,10 @@ describe('Native asset sweep persistence barrier', function () {
 		let released = false;
 		const renewals: string[] = [];
 		const feeProvider = {
+			supportsFixedOutputFees: () => true,
 			selectFeeBumpInputs: async () => ({
 				inputs: [walletInput],
+				maxFeeSatoshis: 20_000n,
 				changeScript
 			}),
 			pledgeTransactionInputs: async (transaction: string) => {

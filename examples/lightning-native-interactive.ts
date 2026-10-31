@@ -166,6 +166,12 @@ const main = async (): Promise<void> => {
 				})
 			);
 			for (const host of [alice, bob]) {
+				assert(
+					native.channel.isFixedAssetHtlcChannel(
+						host.node.getRawChannel(channelId)!.getFullState().channelType
+					),
+					'Interactive funding changed the fixed HTLC output mode'
+				);
 				const result =
 					await host.adapter.lightning.interactive!.confirm(sessionId);
 				for (const output of result.outputs)
@@ -392,7 +398,7 @@ const main = async (): Promise<void> => {
 		);
 		await mine(); // Native Taproot HTLC resolution waits for the CSV-1 boundary.
 
-		let minedFeeParent = false;
+		let minedFeeParents = 0;
 		await until('HTLC success child mempool acceptance', async () => {
 			const monitor = alice.node.getChannelMonitorState(second.channelId)!;
 			const htlc = monitor.trackedOutputs.find(
@@ -413,8 +419,8 @@ const main = async (): Promise<void> => {
 				)
 					return true;
 			}
-			if (!minedFeeParent && pool.length) {
-				minedFeeParent = true;
+			if (minedFeeParents < 4 && pool.length) {
+				minedFeeParents++;
 				await mine();
 			}
 			return false;
@@ -446,6 +452,13 @@ const main = async (): Promise<void> => {
 		});
 		await mine(6);
 		await recovery(second.channelId, 600n, 400n);
+		await until('irrevocable HTLC fee reservation retirement', () =>
+			[alice, bob].every(
+				(host) =>
+					host.fundingProvider.getFixedOutputFeeActionIds(second.channelId)
+						.length === 0
+			)
+		);
 		assert.equal(
 			(await assetBalance(alice, assetId)) + (await assetBalance(bob, assetId)),
 			1000n
@@ -460,7 +473,8 @@ const main = async (): Promise<void> => {
 			host.node.destroy();
 			await host.wallet.stop();
 		}
-		if (completed) rmSync(directory, { recursive: true, force: true });
+		if (completed && process.env.KEEP_NATIVE_REGTEST_STATE !== '1')
+			rmSync(directory, { recursive: true, force: true });
 	}
 };
 if (require.main === module)

@@ -442,7 +442,7 @@ describe('NativeAssetPayments end-to-end', function () {
 	it('rejects excessive blinded fees and unsupported path features before requesting or reserving assets', async () => {
 		const env = await setup();
 		try {
-			env.openOrdinary(env.bob, env.charlie, 2);
+			await env.openOrdinary(env.bob, env.charlie, 2);
 			const created = env.charlie.createInvoice({
 				amountMsat: 75_000n,
 				description: 'Path policy rejection',
@@ -933,7 +933,7 @@ describe('NativeAssetPayments end-to-end', function () {
 		it(`receives a blinded asset ${version} invoice from an ordinary Bitcoin payer`, async () => {
 			const env = await setup();
 			try {
-				env.openOrdinary(env.charlie, env.alice, 3);
+				await env.openOrdinary(env.charlie, env.alice, 3);
 				const params = {
 					peer: Buffer.from(env.alice.getNodeId(), 'hex'),
 					asset: { assetId: env.assetId },
@@ -964,7 +964,7 @@ describe('NativeAssetPayments end-to-end', function () {
 		it(`pays a blinded Bitcoin ${version} invoice with a quoted asset first hop`, async () => {
 			const env = await setup();
 			try {
-				env.openOrdinary(env.bob, env.charlie, 2);
+				await env.openOrdinary(env.bob, env.charlie, 2);
 				const invoice =
 					version === 'BOLT11'
 						? env.charlie.createInvoice({
@@ -1266,7 +1266,7 @@ describe('NativeAssetPayments end-to-end', function () {
 	it('pays a Bitcoin invoice through a real native asset channel and settles both quote reservations', async () => {
 		const env = await setup();
 		try {
-			env.openOrdinary(env.bob, env.charlie, 2);
+			await env.openOrdinary(env.bob, env.charlie, 2);
 			const invoice = env.charlie.createInvoice({
 				amountMsat: 75_000n,
 				description: 'Bitcoin paid with channel assets'
@@ -1317,7 +1317,7 @@ describe('NativeAssetPayments end-to-end', function () {
 	it('receives assets from an ordinary Bitcoin payer through the invoice RFQ alias', async () => {
 		const env = await setup();
 		try {
-			env.openOrdinary(env.charlie, env.alice, 3);
+			await env.openOrdinary(env.charlie, env.alice, 3);
 			const invoice = await env.services[1].createInvoice({
 				peer: Buffer.from(env.alice.getNodeId(), 'hex'),
 				asset: { assetId: env.assetId },
@@ -1502,7 +1502,7 @@ describe('NativeAssetPayments end-to-end', function () {
 	it('rejects a Bitcoin-only payment of an asset invoice before releasing its preimage', async () => {
 		const env = await setup();
 		try {
-			env.openOrdinary(env.charlie, env.bob, 4);
+			await env.openOrdinary(env.charlie, env.bob, 4);
 			const invoice = await env.services[1].createInvoice({
 				peer: Buffer.from(env.alice.getNodeId(), 'hex'),
 				asset: { assetId: env.assetId },
@@ -1544,7 +1544,7 @@ describe('NativeAssetPayments end-to-end', function () {
 	it('refuses asset liquidity shortfalls before reserving or admitting an HTLC', async () => {
 		const env = await setup();
 		try {
-			env.openOrdinary(env.bob, env.charlie, 5);
+			await env.openOrdinary(env.bob, env.charlie, 5);
 			const invoice = env.charlie.createInvoice({
 				amountMsat: 1_000_000n,
 				description: 'More assets than available'
