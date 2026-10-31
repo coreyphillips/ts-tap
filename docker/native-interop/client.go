@@ -48,6 +48,30 @@ func run() error {
 	defer cancel()
 	client := tchrpc.NewTaprootAssetChannelsClient(conn)
 	switch os.Args[1] {
+	case "close-channel":
+		var request lnrpc.CloseChannelRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		stream, err := lnrpc.NewLightningClient(conn).CloseChannel(ctx, &request)
+		if err != nil {
+			return err
+		}
+		result, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "lookup-invoice":
+		var request lnrpc.PaymentHash
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := lnrpc.NewLightningClient(conn).LookupInvoice(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
 	case "send-route":
 		var request routerrpc.SendToRouteRequest
 		if err := protojson.Unmarshal(data, &request); err != nil {

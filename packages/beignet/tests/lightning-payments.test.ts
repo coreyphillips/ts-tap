@@ -9,7 +9,7 @@ import { hash } from './native-channel-fixture';
 import { setup } from './native-payment-fixture';
 
 type Node = native.node.LightningNode;
-const legacyInvoice = (encoded: string): string => {
+const legacyInvoice = (encoded: string, paymentSecret: Buffer): string => {
 	const { prefix, words } = bech32.decode(encoded, 10000);
 	const data = words.slice(0, 7),
 		fields = words.slice(7, -104);
@@ -21,6 +21,10 @@ const legacyInvoice = (encoded: string): string => {
 			data.push(...fields.slice(start, offset));
 	}
 	data.push(
+		...native.invoice.encodeTaggedField(
+			native.invoice.TagType.PAYMENT_SECRET,
+			native.invoice.bufferToWords(paymentSecret)
+		),
 		...native.invoice.encodeTaggedField(
 			native.invoice.TagType.LEGACY_BLINDED_PATHS,
 			native.invoice.bufferToWords(
@@ -910,9 +914,15 @@ describe('NativeAssetPayments end-to-end', function () {
 				const decoded = native.invoice.decode(invoice.bolt11);
 				expect(decoded.routingHints ?? []).to.have.length(0);
 				expect(decoded.blindedPaths).to.have.length(1);
+				expect(decoded.paymentSecret).to.equal(undefined);
+				expect(decoded.blindedPaths![0].payInfo.cltvExpiryDelta).to.equal(
+					40 + decoded.minFinalCltvExpiry!
+				);
 				const paid = await env.services[0].payInvoice({
 					channelId: env.channelId,
-					invoice: legacy ? legacyInvoice(invoice.bolt11) : invoice.bolt11,
+					invoice: legacy
+						? legacyInvoice(invoice.bolt11, invoice.paymentSecret)
+						: invoice.bolt11,
 					asset: { assetId: env.assetId },
 					maxFeeMsat: 0n
 				});

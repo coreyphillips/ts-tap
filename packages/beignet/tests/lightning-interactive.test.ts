@@ -16,7 +16,14 @@ import {
 } from 'beignet';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as native from 'beignet/lightning';
-import { asset, encoding, proof, tapgarden, tapfreighter } from 'ts-tap';
+import {
+	asset,
+	encoding,
+	proof,
+	tapgarden,
+	tapfreighter,
+	keys as assetKeys
+} from 'ts-tap';
 import {
 	BeignetKeys,
 	BeignetWallet,
@@ -27,6 +34,7 @@ import { NativeAssetLightning } from '../src/lightning-service';
 import { BeignetLightningStore } from '../src/lightning-store';
 import { FakeWallet, FakeChain } from './channel-fixtures';
 import { makeNode } from './native-node-fixture';
+import { keySet } from './native-channel-fixture';
 
 class Ledger extends FakeChain implements tapfreighter.TransferChain {
 	readonly transactions = new Map<string, proof.MsgTx>();
@@ -162,7 +170,10 @@ async function until(
 	}
 	throw new Error('Native interactive exchange did not settle');
 }
-async function environment(addressType = EAddressType.p2wpkh) {
+async function environment(
+	addressType = EAddressType.p2wpkh,
+	childCustody = false
+) {
 	const directory = fs.mkdtempSync(
 			path.join(os.tmpdir(), 'native-asset-interactive-')
 		),
@@ -349,6 +360,7 @@ async function environment(addressType = EAddressType.p2wpkh) {
 	const makeService = (index: number) =>
 		new NativeAssetLightning({
 			...configs[index],
+			allowRevokedChildCustody: childCustody,
 			store: books[index],
 			fetchProvenance: async (p) => {
 				const op = proof.proofOutPoint(p),
@@ -465,8 +477,8 @@ async function environment(addressType = EAddressType.p2wpkh) {
 
 describe('Native interactive asset funding', function () {
 	this.timeout(60000);
-	it('restores dual funding, carries a held HTLC through splice, and imports an owned withdrawal', async () => {
-		const e = await environment();
+	const runInteractive = async (childCustody: boolean): Promise<void> => {
+		const e = await environment(EAddressType.p2wpkh, childCustody);
 		try {
 			const opened = await e.services[0].interactive!.open({
 				peer: Buffer.from(e.nodes[1].getNodeId(), 'hex'),
@@ -562,6 +574,46 @@ describe('Native interactive asset funding', function () {
 			const before = Buffer.from(
 				e.nodes[0].getRawChannel(opened.channelId)!.getFullState().fundingTxid!
 			);
+			const capture = () => {
+				const current = e.nodes[0].getRawChannel(opened.channelId)!;
+				const state = native.storage.deserializeChannelState(
+					native.storage.serializeChannelState(current.getFullState())
+				);
+				const detached = new native.channel.Channel(
+					state,
+					current.getSigner() ?? undefined,
+					e.services[0].hooks.provider
+				);
+				const action = detached
+					.forceClose(detached.getSigner()!)
+					.find(
+						(item) =>
+							item.type === native.channel.ChannelActionType.BROADCAST_TX
+					);
+				if (action?.type !== native.channel.ChannelActionType.BROADCAST_TX)
+					throw new Error('Missing scoped epoch commitment');
+				return {
+					state,
+					transaction: bitcoin.Transaction.fromBuffer(action.tx)
+				};
+			};
+			if (childCustody)
+				await until(
+					() =>
+						e.nodes.every(
+							(node) =>
+								node.getRawChannel(opened.channelId)!.getFullState()
+									.remoteHtlcSignatures.length === 1
+						),
+					e.errors
+				);
+			const oldEpoch = childCustody ? capture() : undefined;
+			expect(
+				native.channel.isRevokedChildCustodyChannel(
+					e.nodes[0].getRawChannel(opened.channelId)!.getFullState().channelType
+				)
+			).equal(childCustody);
+
 			const spliced = await e.services[0].interactive!.splice({
 				channelId: opened.channelId,
 				assets: [{ assetId: e.assetId, amount: 100n }],
@@ -609,6 +661,7 @@ describe('Native interactive asset funding', function () {
 				spliceResults[0].fundingOutputs.reduce((sum, o) => sum + o.amount, 0n)
 			).equal(700n);
 			expect(e.errors).deep.equal([]);
+			const newEpoch = childCustody ? capture() : undefined;
 			expect(e.nodes[1].settleHeldHtlc(paymentHash, preimage)).equal(true);
 			await until(
 				() =>
@@ -626,6 +679,117 @@ describe('Native interactive asset funding', function () {
 				e.nodes[1].getRawChannel(opened.channelId)!.getFullState()
 					.auxiliaryState!.localBalance
 			).equal(275n);
+			if (oldEpoch && newEpoch) {
+				const oldPackage = e.nodes[1].buildAuxiliaryJusticePackage(
+					opened.channelId,
+					oldEpoch.transaction.toBuffer(),
+					[1]
+				);
+				const newPackage = e.nodes[1].buildAuxiliaryJusticePackage(
+					opened.channelId,
+					newEpoch.transaction.toBuffer(),
+					[1]
+				);
+				const oldAuthority = oldPackage.childCustody![0],
+					newAuthority = newPackage.childCustody![0];
+				expect(oldAuthority).not.equal(undefined);
+				expect(newAuthority).not.equal(undefined);
+				expect(
+					oldEpoch.transaction.ins[0].hash.equals(
+						newEpoch.transaction.ins[0].hash
+					)
+				).equal(false);
+				expect(oldAuthority.revocationBasepoint).not.equal(
+					newAuthority.revocationBasepoint
+				);
+				expect(oldAuthority.revocationPubkey).not.equal(
+					newAuthority.revocationPubkey
+				);
+				const tracked = native.chain.classifyOutputs(
+					newEpoch.transaction,
+					newEpoch.state,
+					native.chain.CommitmentType.OUR_COMMITMENT,
+					newEpoch.state.localCommitmentNumber
+				);
+				const destination = bitcoin.payments.p2tr({
+					internalPubkey:
+						newEpoch.state.localBasepoints.paymentBasepoint.subarray(1)
+				}).output!;
+				const claim = native.chain
+					.resolveOurCommitmentOutputs(
+						newEpoch.state,
+						tracked,
+						newEpoch.state.localCommitmentNumber,
+						destination,
+						1,
+						new Map(),
+						keySet(70)[3],
+						keySet(70)[4],
+						newEpoch.state.remoteHtlcSignatures
+					)
+					.find(
+						(item) =>
+							item.trackedOutput.outputType ===
+							native.chain.OutputType.OFFERED_HTLC
+					)!;
+				const child = claim.spendTx!;
+				child.setWitness(0, claim.witness!);
+				const scripts = [
+					newEpoch.transaction.outs[newAuthority.sourceOutputIndex].script
+				];
+				expect(
+					native.watchtower.matchAuxiliaryJusticeChild(
+						newEpoch.transaction,
+						newAuthority,
+						child,
+						scripts
+					)
+				).equal(true);
+				expect(
+					native.watchtower.matchAuxiliaryJusticeChild(
+						oldEpoch.transaction,
+						oldAuthority,
+						child,
+						scripts
+					)
+				).equal(false);
+				const childTree = native.script.buildTaprootSecondLevelOutput(
+					Buffer.from(newAuthority.revocationPubkey, 'hex'),
+					Buffer.from(newAuthority.delayedPubkey, 'hex'),
+					newAuthority.toSelfDelay,
+					bitcoin.networks.regtest,
+					{
+						script: Buffer.from(newAuthority.auxiliaryLeaf.script, 'hex'),
+						leafVersion: newAuthority.auxiliaryLeaf.leafVersion
+					}
+				);
+				const recovery = new bitcoin.Transaction();
+				recovery.version = 2;
+				recovery.addInput(child.getHash(), 0);
+				recovery.addOutput(destination, child.outs[0].value - 1);
+				const digest = recovery.hashForWitnessV1(
+					0,
+					[child.outs[0].script],
+					[child.outs[0].value],
+					0
+				);
+				for (const [authority, valid] of [
+					[oldAuthority, false],
+					[newAuthority, true]
+				] as const) {
+					const secret = native.script.tweakTaprootKeyPathPrivkey(
+						Buffer.from(authority.revocationPrivateKey, 'hex'),
+						childTree.merkleRoot
+					);
+					expect(
+						assetKeys.ecc.verifySchnorr(
+							digest,
+							child.outs[0].script.subarray(2),
+							Buffer.from(assetKeys.ecc.signSchnorr(digest, secret))
+						)
+					).equal(valid);
+				}
+			}
 			const withdrawal = await e.services[1].interactive!.createWithdrawal(
 				e.assetId,
 				125n
@@ -690,7 +854,11 @@ describe('Native interactive asset funding', function () {
 		} finally {
 			await e.close();
 		}
-	});
+	};
+	for (const childCustody of [false, true])
+		it(`restores dual funding, carries a held HTLC through splice, and imports an owned withdrawal${
+			childCustody ? ' with scoped child custody' : ''
+		}`, () => runInteractive(childCustody));
 	it('restores a stopped P2TR signer without publishing its stale result or releasing signed reservations', async () => {
 		const e = await environment(EAddressType.p2tr);
 		try {

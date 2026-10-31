@@ -12,6 +12,8 @@ import {
 import { decodeNativeAssetFunding } from './lightning-channel';
 import {
 	finalizeNativeAssetSweep,
+	prepareNativeAssetChildRemedy,
+	normalizeNativeAssetChildPayload,
 	nativeAssetInputKey
 } from './lightning-recovery';
 
@@ -82,8 +84,11 @@ interface RecoveryJob {
 	error?: string;
 	/** One of several pre-signed tower remedies for the same breached outputs. */
 	towerCandidate?: boolean;
+	childCustody?: native.watchtower.IAuxiliaryJusticeChild[];
+	custodyCommitmentNumber?: string;
 	feeTemplate?: {
 		commitmentNumber: string;
+		childSource?: { commitmentTxid: string; authorityId: string };
 		sweep: native.watchtower.IAuxiliaryJusticePackage['sweeps'][number];
 	};
 }
@@ -169,6 +174,23 @@ export class NativeAssetRecoveryService {
 			} satisfies RecoveryJob);
 		};
 		add(p.revokedTransaction, p.commitmentData, 'commitment');
+		if (p.childCustody?.length) {
+			const key = this.jobKey(
+				p.channelId,
+				bitcoin.Transaction.fromHex(p.revokedTransaction).getId()
+			);
+			const job = this.read<RecoveryJob>(key)!;
+			if (
+				job.childCustody &&
+				JSON.stringify(job.childCustody) !== JSON.stringify(p.childCustody)
+			)
+				throw new Error('Retained child custody descriptors changed');
+			this.write(key, {
+				...job,
+				childCustody: p.childCustody,
+				custodyCommitmentNumber: p.commitmentNumber
+			});
+		}
 		for (const sweep of p.sweeps)
 			if (sweep.auxiliaryData)
 				add(
@@ -180,6 +202,178 @@ export class NativeAssetRecoveryService {
 						: undefined
 				);
 	}
+	private async childRemedy(
+		parent: RecoveryJob,
+		authority: native.watchtower.IAuxiliaryJusticeChild,
+		child: bitcoin.Transaction
+	): Promise<
+		native.watchtower.IAuxiliaryJusticePackage['sweeps'][number] | undefined
+	> {
+		if (parent.kind !== 'commitment' || !this.options.chain.getTransaction)
+			throw new Error(
+				'Child custody recovery requires its commitment and fee prevouts'
+			);
+		const commitment = bitcoin.Transaction.fromHex(parent.transaction);
+		if (commitment.getId() !== parent.txid)
+			throw new Error('Child custody commitment identity changed');
+		if (child.weight() > 4_000_000)
+			throw new Error('Child transaction exceeds consensus weight');
+		const previous: proof.MsgTx['txOut'] = [];
+		const cache = new Map<string, Promise<proof.MsgTx>>([
+			[parent.txid, Promise.resolve(proof.decodeTx(commitment.toBuffer()))]
+		]);
+		for (let offset = 0; offset < child.ins.length; offset += 16) {
+			previous.push(
+				...(await Promise.all(
+					child.ins.slice(offset, offset + 16).map(async (input) => {
+						const hash = Buffer.from(input.hash).reverse().toString('hex');
+						let pending = cache.get(hash);
+						if (!pending) {
+							pending = this.options.chain.getTransaction!(hash).then((raw) => {
+								if (txid(raw) !== hash)
+									throw new Error('Child custody fee prevout changed');
+								return raw;
+							});
+							cache.set(hash, pending);
+						}
+						const output = (await pending).txOut[input.index];
+						if (!output) throw new Error('Child custody fee prevout changed');
+						return output;
+					})
+				))
+			);
+		}
+		const scripts = previous.map((output) => output.pkScript),
+			values = previous.map((output) => Number(output.value));
+		if (
+			!native.watchtower.matchAuxiliaryJusticeChild(
+				commitment,
+				authority,
+				child,
+				scripts,
+				values
+			)
+		)
+			return undefined;
+		return native.watchtower.buildAuxiliaryChildRemedy(
+			commitment,
+			authority,
+			child,
+			scripts,
+			prepareNativeAssetChildRemedy,
+			values
+		);
+	}
+	private async discoverCustodyChildren(
+		id: string,
+		hashes: readonly string[]
+	): Promise<boolean> {
+		const parents = this.options.store.transaction((tx) =>
+			tx
+				.keys(`${prefix}job/${id}/`)
+				.map((key) => JSON.parse(tx.get(key)!) as RecoveryJob)
+				.filter((job) => job.kind === 'commitment' && job.childCustody?.length)
+		);
+		if (!parents.length || !this.options.chain.getTransaction) return false;
+		let changed = false;
+		for (const hash of new Set(hashes)) {
+			if (parents.some((parent) => parent.txid === hash)) continue;
+			const raw = await this.options.chain.getTransaction(hash);
+			if (txid(raw) !== hash)
+				throw new Error('Observed child recovery transaction identity changed');
+			const child = bitcoin.Transaction.fromBuffer(proof.encodeTx(raw));
+			for (const parent of parents)
+				for (const authority of parent.childCustody!) {
+					if (
+						!child.ins.some(
+							(input) =>
+								Buffer.from(input.hash).reverse().toString('hex') ===
+									parent.txid && input.index === authority.sourceOutputIndex
+						)
+					)
+						continue;
+					const sweep = await this.childRemedy(parent, authority, child);
+					if (!sweep?.auxiliaryData) continue;
+					const resolution = tapchannelmsg.decodeContractResolution(
+						Buffer.from(sweep.auxiliaryData, 'hex')
+					);
+					const childData = tapchannelmsg
+						.encodeContractResolution({
+							firstLevelSweepPackets: resolution.firstLevelSweepPackets,
+							stxoLeaves: resolution.stxoLeaves,
+							spenderLeaves: resolution.spenderLeaves
+						})
+						.toString('hex');
+					const add = (
+						transaction: string,
+						customData: string,
+						feeTemplate?: RecoveryJob['feeTemplate']
+					): void => {
+						const addedId = bitcoin.Transaction.fromHex(transaction).getId(),
+							key = this.jobKey(id, addedId),
+							previous = this.read<RecoveryJob>(key);
+						if (previous) {
+							if (
+								previous.kind !== 'sweep' ||
+								(!!feeTemplate &&
+									!normalizeNativeAssetChildPayload(
+										Buffer.from(previous.customData, 'hex'),
+										child.getId()
+									).equals(
+										normalizeNativeAssetChildPayload(
+											Buffer.from(customData, 'hex'),
+											child.getId()
+										)
+									))
+							)
+								throw new Error(
+									'Child custody recovery conflicts with retained provenance'
+								);
+							if (feeTemplate && !previous.feeTemplate) {
+								this.write(key, {
+									...previous,
+									towerCandidate: true,
+									feeTemplate: {
+										...feeTemplate,
+										sweep: {
+											...feeTemplate.sweep,
+											auxiliaryData: previous.customData
+										}
+									}
+								});
+								changed = true;
+							}
+							return;
+						}
+						this.write(key, {
+							version: 1,
+							channelId: id,
+							txid: addedId,
+							transaction,
+							kind: 'sweep',
+							customData,
+							status: 'pending',
+							outputs: [],
+							attempts: 0,
+							towerCandidate: true,
+							...(feeTemplate ? { feeTemplate } : {})
+						} satisfies RecoveryJob);
+						changed = true;
+					};
+					add(child.toHex(), childData);
+					add(sweep.transaction, sweep.auxiliaryData, {
+						commitmentNumber: parent.custodyCommitmentNumber!,
+						sweep,
+						childSource: {
+							commitmentTxid: parent.txid,
+							authorityId: authority.id
+						}
+					});
+				}
+		}
+		return changed;
+	}
+
 	private sponsorJobs(id: string): RecoveryJob[] {
 		return this.options.store.transaction((store) =>
 			store
@@ -200,7 +394,11 @@ export class NativeAssetRecoveryService {
 		const transaction = bitcoin.Transaction.fromBuffer(
 			proof.encodeTx(candidate)
 		);
-		if (transaction.ins.length < 2 || transaction.outs.length !== 1)
+		if (
+			transaction.ins.length < 2 ||
+			transaction.outs.length !== 1 ||
+			transaction.weight() > 4_000_000
+		)
 			return undefined;
 		const jobs = this.sponsorJobs(id);
 		for (const job of jobs) {
@@ -241,18 +439,52 @@ export class NativeAssetRecoveryService {
 				continue;
 			const parentId = Buffer.from(original.hash).reverse().toString('hex');
 			const parent = this.read<RecoveryJob>(this.jobKey(id, parentId));
-			if (!parent || parent.kind !== 'commitment')
+			if (!parent || (!record.childSource && parent.kind !== 'commitment'))
 				throw new Error(
 					'Sponsored recovery is missing its authenticated parent'
 				);
-			native.watchtower.validateAuxiliaryJusticePackage({
-				version: 1,
-				channelId: id,
-				revokedTransaction: parent.transaction,
-				commitmentNumber: record.commitmentNumber,
-				commitmentData: parent.customData,
-				sweeps: [record.sweep]
-			});
+			if (record.childSource) {
+				const ancestor = this.read<RecoveryJob>(
+					this.jobKey(id, record.childSource.commitmentTxid)
+				);
+				const authority = ancestor?.childCustody?.find(
+					(entry) => entry.id === record.childSource!.authorityId
+				);
+				if (!ancestor || !authority)
+					throw new Error(
+						'Child recovery omitted its authenticated custody descriptor'
+					);
+				const checked = await this.childRemedy(
+					ancestor,
+					authority,
+					bitcoin.Transaction.fromHex(parent.transaction)
+				);
+				if (
+					!checked?.auxiliaryData ||
+					checked.transaction !== record.sweep.transaction ||
+					!normalizeNativeAssetChildPayload(
+						Buffer.from(checked.auxiliaryData, 'hex'),
+						parentId
+					).equals(
+						normalizeNativeAssetChildPayload(
+							Buffer.from(record.sweep.auxiliaryData, 'hex'),
+							parentId
+						)
+					)
+				)
+					throw new Error(
+						'Child recovery template differs from its authenticated allocation'
+					);
+			} else {
+				native.watchtower.validateAuxiliaryJusticePackage({
+					version: 1,
+					channelId: id,
+					revokedTransaction: parent.transaction,
+					commitmentNumber: record.commitmentNumber,
+					commitmentData: parent.customData,
+					sweeps: [record.sweep]
+				});
+			}
 			if (!this.options.chain.getTransaction)
 				throw new Error('Sponsored recovery requires Bitcoin fee prevouts');
 			const seen = new Set([`${parentId}:${original.index}`]);
@@ -266,14 +498,10 @@ export class NativeAssetRecoveryService {
 				seen.add(outpoint);
 				const previous = await this.options.chain.getTransaction(parentHash);
 				const output = previous.txOut[input.index];
-				if (
-					txid(previous) !== parentHash ||
-					!output ||
-					output.pkScript.length !== 22 ||
-					output.pkScript[0] !== 0 ||
-					output.pkScript[1] !== 20
-				)
-					throw new Error('Sponsored recovery fee input must be P2WPKH');
+				if (txid(previous) !== parentHash || !output)
+					throw new Error(
+						'Sponsored recovery fee prevout differs from its authenticated transaction'
+					);
 			}
 			return Buffer.from(job.customData, 'hex');
 		}
@@ -594,6 +822,14 @@ export class NativeAssetRecoveryService {
 					);
 			}
 		};
+		changed =
+			(await this.discoverCustodyChildren(
+				id,
+				(monitor?.trackedOutputs ?? []).flatMap((output) => [
+					output.txid,
+					...(output.resolutionTxid ? [output.resolutionTxid] : [])
+				])
+			)) || changed;
 		let outputFailure: Error | undefined;
 		for (const output of monitor?.trackedOutputs ?? []) {
 			try {

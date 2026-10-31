@@ -50,6 +50,8 @@ export interface NativeAssetLightningOptions
 	}) => void | Promise<void>;
 	/** Explicit compatibility policy for new peers using standard upstream HTLC signatures. */
 	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
+	/** Explicit consent to tower custody of a revoked state's asset HTLC children. */
+	allowRevokedChildCustody?: boolean;
 	price?: NativeAssetPaymentsOptions['price'];
 	/** Known Bitcoin-only fee change keys for exclusion proofs during recovery. */
 	noAssetAllocations?: NativeAssetRecoveryOptions['noAssetAllocations'];
@@ -135,6 +137,7 @@ export class NativeAssetLightning {
 		this.hooks = {
 			...this.payments.hooks,
 			allowLegacyHtlcSignatures: options.allowLegacyHtlcSignatures,
+			allowRevokedChildCustody: options.allowRevokedChildCustody,
 			...(options.watchtowers?.length
 				? {
 						onRevokedCommitment: (
@@ -307,6 +310,7 @@ export class NativeAssetLightning {
 				chainHash: node.getChainHash(),
 				towers: this.options.watchtowers,
 				feeRates: this.options.watchtowerFeeRates,
+				allowRevokedChildCustody: this.options.allowRevokedChildCustody,
 				onPackage: (value) => this.recovery.registerJusticePackage(value),
 				onError: this.options.onError
 			});

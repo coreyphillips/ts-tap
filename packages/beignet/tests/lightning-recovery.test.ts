@@ -816,6 +816,78 @@ function fixedTimeoutFixture() {
 }
 
 describe('durable native asset recovery coordinator', () => {
+	it('binds every supported virtual sighash to the actual second-level Bitcoin anchor', () => {
+		const { f, source, first, parent } = fixedTimeoutFixture();
+		const signedParent = tapchannelmsg.decodeContractResolution(
+			first.customData
+		).firstLevelSweepPackets[0];
+		tapchannel.setPacketWitnesses(
+			parent.packets[0],
+			signedParent.outputs[0].asset!.prevWitnesses.map(
+				(witness) => witness.txWitness
+			)
+		);
+		const replacement = source.clone();
+		replacement.addInput(Buffer.alloc(32, 91), 3, 0xfffffffd);
+		expect(replacement.getId()).not.to.equal(source.getId());
+		expect(replacement.outs).to.deep.equal(source.outs);
+		const packets = [source, replacement].map((transaction) => {
+			const anchored = tapchannel.finalizeSecondLevelHtlc(
+				parent,
+				toCore(transaction),
+				block(toCore(transaction), 600)
+			);
+			return tapchannel.prepareAssetSweep({
+				proofs: anchored,
+				chainParamsHrp: 'taprt',
+				internalKey: f.options.destination.assetInternalKey,
+				genScriptKey: (id) => ({
+					pubKey: f.options.destination.scriptKeys.get(id.toString('hex'))!
+				}),
+				outputIndex: 0,
+				bitcoinValue: 49000n,
+				lockTime: 0n,
+				relativeLockTime: BigInt(f.csv),
+				stxo: true,
+				spender: true
+			}).packets[0];
+		});
+		const delay = native.script.buildTaprootSecondLevelOutput(
+			f.revocation,
+			f.delayed,
+			f.csv
+		).delay.script;
+		for (const mode of [0, 1, 2, 3, 0x81, 0x82, 0x83]) {
+			const original = tapchannel.virtualSigningRequest(
+				packets[0],
+				0,
+				f.delayed,
+				mode,
+				delay
+			);
+			const changed = tapchannel.virtualSigningRequest(
+				packets[1],
+				0,
+				f.delayed,
+				mode,
+				delay
+			);
+			const signature = Buffer.from(
+				keys.ecc.signSchnorr(original.sigHash, f.delayedPriv, Buffer.alloc(32))
+			);
+			expect(() =>
+				tapchannel.verifyVirtualSignature(original, signature)
+			).not.to.throw();
+			expect(
+				changed.sigHash.equals(original.sigHash),
+				`mode ${mode.toString(16)} must bind the child outpoint`
+			).to.equal(false);
+			expect(() =>
+				tapchannel.verifyVirtualSignature(changed, signature)
+			).to.throw();
+		}
+	});
+
 	for (const reordered of [false, true])
 		it(`restores exact fixed-output HTLC fee replacements${
 			reordered ? ' with reordered inputs' : ''

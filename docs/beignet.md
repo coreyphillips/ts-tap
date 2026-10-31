@@ -230,14 +230,14 @@ fixed outputs cannot downgrade through that policy.
 
 The public services are:
 
-| API | Use |
-| --- | --- |
-| `lightning.openChannel`, `confirmChannel` | Single-funder asset channels, with preserved change and passive assets |
-| `lightning.payments.createInvoice`, `payInvoice` | Ordinary and blinded BOLT11, direct RFQ aliases, Bitcoin exchange routes and multipart asset settlement |
-| `lightning.payments.createOffer` | Durable fixed-quote BOLT12 offers; use native `requestInvoice` and pass the signed BOLT12 invoice to `payInvoice` |
-| `lightning.interactive` | Opt-in native dual funding, splice deposits, owned withdrawals, replacement and restart recovery |
-| `lightning.offline` | Opt-in quote-backed offline voucher custody, invoice exposure, drain and final onchain accounting |
-| `lightning.watchtower` | Encrypted external native backups with explicit acknowledgement health |
+| API                                              | Use                                                                                                               |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `lightning.openChannel`, `confirmChannel`        | Single-funder asset channels, with preserved change and passive assets                                            |
+| `lightning.payments.createInvoice`, `payInvoice` | Ordinary and blinded BOLT11, direct RFQ aliases, Bitcoin exchange routes and multipart asset settlement           |
+| `lightning.payments.createOffer`                 | Durable fixed-quote BOLT12 offers; use native `requestInvoice` and pass the signed BOLT12 invoice to `payInvoice` |
+| `lightning.interactive`                          | Opt-in native dual funding, splice deposits, owned withdrawals, replacement and restart recovery                  |
+| `lightning.offline`                              | Opt-in quote-backed offline voucher custody, invoice exposure, drain and final onchain accounting                 |
+| `lightning.watchtower`                           | Encrypted external native backups with explicit acknowledgement health                                            |
 
 A grouped channel may contain up to three asset IDs only when their proofs
 verify the same group key. Scalar channel balances never combine unrelated
@@ -285,8 +285,8 @@ unused and settled voucher obligations across restart.
 For an external tower, configure authenticated `watchtowers` and run a separate
 `NativeAssetWatchtowerServer` with an explicit synchronous client policy and
 Bitcoin chain access. Its protocol is a native extension. Acknowledgement means
-the encrypted backup committed to the tower store. Packages carry signed
-first-level remedies and asset proof data, never revocation private keys.
+the encrypted backup committed to the tower store. Default packages carry signed
+first-level remedies and asset proof data, with no revocation private keys.
 Low-value asset outputs can use independently signed
 `ALL|ANYONECANPAY` templates with an explicit server `feeSponsorship`
 provider, per-remedy fee cap and lifetime budget. A provider configured with
@@ -309,11 +309,37 @@ cleanup after restart. The native node uses the same finality threshold for its
 HTLC actions. Lifetime accounting keeps the full effective action cap and exact
 preparation fees charged, including incomplete and retired actions.
 
-Every remedy template spends the breached commitment itself. The external
-tower cannot follow an HTLC second-level child once the peer spends that
-output, even a predictable child. Arbitrary peer fee inputs also prevent a
-general pre-signing workaround. Such children need the online native resolver.
-Standard LND watchtower V1 blobs cannot encode asset recovery.
+Default destination-bound packages cover first-level outputs. Offline recovery
+of revoked HTLC children is a separate, explicit custody option:
+`allowRevokedChildCustody: true` on both channel peers, the backup client and
+server. The facade forwards its option to the native hooks and client. Native
+channel type 452/453 requires fixed-output mode 450. The option permits this
+mode when both peers advertise it; inspect the selected channel type before
+relying on child protection. A version 4 acknowledgement
+is required; prior acknowledgements cannot claim child protection.
+
+This delegates both Bitcoin and asset signing authority over one exact revoked
+commitment's asset-bearing children. The tower receives an independent scoped
+scalar after revocation. Its standard helper pays the retained wallet
+destination, but possession of that scalar permits other spends of those
+outputs. It is custodial, while the default first-level mode remains
+destination-bound. The scalar cannot reveal reusable channel keys or authority
+for another commitment, even in collaboration with the peer. Bitcoin-only HTLC
+children are excluded.
+
+The custody server requires a bounded fixed-output fee provider and authenticated
+`chain.getTransaction(txid)` lookups. It validates the original HTLC signatures,
+fixed outputs and fee prevouts, and follows accepted children with reordered or
+replaced fee inputs across restart. Retained remedies replay exact signed bytes;
+valid witness-only variants preserve their allocation and original asset payload.
+Bounded caches prioritize freshly confirmed children. Evicted variants remain
+reconstructible from the authority and chain, while a durable fee-input ledger
+preserves pledges and lifetime charges. One bounded action family covers fee
+variants. Intermediate commitment-to-child
+spends do not release its fees; terminal or conflicting ancestor evidence must
+reach 100 blocks after confirmation. Full proof recovery imports the actual
+observed child and remedy, with reorg verification. Standard LND watchtower V1
+blobs cannot encode either asset recovery mode.
 
 See [Native Lightning integration](lightning.md) for configuration, API examples,
 integer quote rules, finality and the exact coverage of each extension.
@@ -328,8 +354,13 @@ npm run regtest:lightning:tapd:matrix
 npm run regtest:lightning:tapd:blinded
 # Optional peer repairs, separate from the unmodified-pin results:
 npm run regtest:lightning:tapd:repaired
+npm run regtest:lightning:tapd:owner-close
+npm run regtest:lightning:tapd:asset-blinded
 npm run regtest:lightning:watchtower
+npm run regtest:lightning:watchtower:timeout
+npm run regtest:lightning:watchtower:success
 npm run regtest:lightning:interactive
+npm run regtest:lightning:interactive:custody
 ```
 
 The first native lifecycle uses real Bitcoin/Electrum, encrypted peer

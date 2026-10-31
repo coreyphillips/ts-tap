@@ -76,6 +76,17 @@ async function main(): Promise<void> {
 	const mnemonic = generateMnemonic();
 	const wallet = await makeWallet('native-group-interop', mnemonic);
 	let host: Awaited<ReturnType<typeof startHost>> | undefined;
+	const repaired = process.env.NATIVE_INTEROP_REPAIR_UPSTREAM === '1';
+	const upstreamForceClose =
+		process.env.NATIVE_INTEROP_UPSTREAM_FORCE_CLOSE === '1';
+	const assertHtlcMode = (channelId: Buffer): void => {
+		const state = host!.node.getRawChannel(channelId)!.getFullState();
+		assert.equal(
+			native.channel.isFixedAssetHtlcChannel(state.channelType),
+			repaired,
+			'Repaired peers must negotiate450; unmodified peers retain explicit legacy policy'
+		);
+	};
 	try {
 		host = await startHost(
 			'native-group',
@@ -83,7 +94,8 @@ async function main(): Promise<void> {
 			wallet,
 			join(directory, 'node.sqlite'),
 			{
-				allowLegacyHtlcSignatures: (key) => key === peer.toString('hex'),
+				allowLegacyHtlcSignatures: (key) =>
+					!repaired && key === peer.toString('hex'),
 				acceptIncoming: async (proposal) =>
 					proposal.peer.equals(peer) &&
 					proposal.assets.length <= 3 &&
@@ -235,6 +247,7 @@ async function main(): Promise<void> {
 				native.channel.ChannelState.NORMAL
 		);
 		await host.adapter.lightning.confirmChannel(opened.pendingChannelId);
+		assertHtlcMode(opened.channelId);
 		if (process.env.NATIVE_INTEROP_REPAIR_UPSTREAM === '1') {
 			const negotiated = host.node
 				.getRawChannel(opened.channelId)!
@@ -366,6 +379,7 @@ async function main(): Promise<void> {
 			);
 			const info = host!.node.getAuxiliaryChannelInfo(incoming.channelId)!;
 			await host!.adapter.lightning.confirmChannel(info.temporaryChannelId);
+			assertHtlcMode(incoming.channelId);
 			assert.equal(info.remoteAssetBalance, amount);
 			assert.equal(info.localAssetBalance, 0n);
 			console.log(
@@ -570,11 +584,26 @@ async function main(): Promise<void> {
 			host.node.getRawChannel(pendingChannel.channelId)!.getFullState().htlcs
 				.size > 0
 		);
-		const forced = host.node.forceCloseChannel(
-			pendingChannel.channelId,
-			host.destination
-		);
-		assert.equal(forced.ok, true, forced.error);
+		if (upstreamForceClose) {
+			const state = host.node
+				.getRawChannel(pendingChannel.channelId)!
+				.getFullState();
+			await integratedRpc('close-channel', {
+				channel_point: {
+					funding_txid_str: Buffer.from(state.fundingTxid!)
+						.reverse()
+						.toString('hex'),
+					output_index: state.fundingOutputIndex
+				},
+				force: true
+			});
+		} else {
+			const forced = host.node.forceCloseChannel(
+				pendingChannel.channelId,
+				host.destination
+			);
+			assert.equal(forced.ok, true, forced.error);
+		}
 		await until('force close with outstanding asset HTLC', async () => {
 			const state = host!.node.getChannelMonitorState(pendingChannel.channelId);
 			return (
@@ -596,6 +625,42 @@ async function main(): Promise<void> {
 		const outcome = await pending;
 		assert.equal(outcome.error, undefined);
 		assert.equal(outcome.result?.status, 'FAILED');
+		if (repaired && upstreamForceClose) {
+			const monitor =
+				host.node.getChannelMonitorState(pendingChannel.channelId) ??
+				host.storage.loadChainMonitor(pendingChannel.channelId.toString('hex'));
+			assert(monitor?.commitmentBroadcast);
+			const htlc = monitor.trackedOutputs.find(
+				(output) =>
+					output.paymentHash?.equals(held.paymentHash) && output.resolutionTxid
+			);
+			assert(
+				htlc?.resolutionTxid,
+				'The actual upstream HTLC child must be observed'
+			);
+			const parent = Transaction.fromHex(
+				await bitcoin<string>('getrawtransaction', [htlc.resolutionTxid, false])
+			);
+			const source = parent.ins.find(
+				(input) =>
+					Buffer.from(input.hash).reverse().toString('hex') === htlc.txid &&
+					input.index === htlc.outputIndex
+			);
+			assert(source);
+			const signatures = source.witness
+				.slice(0, -2)
+				.filter((item) => item.length === 65);
+			assert.equal(signatures.length, 2);
+			assert(signatures.every((signature) => signature[64] === 0x81));
+			assert.equal(parent.outs.length, 1);
+			assert(
+				parent.ins.length > 1,
+				'Upstream must append a real wallet fee input'
+			);
+			console.log(
+				'Upstream fixed-output HTLC child confirmed with two 0x81 signatures and fee inputs only.'
+			);
+		}
 		await mine(native.chain.IRREVOCABLE_DEPTH + 1);
 		await until('irrevocable pending-HTLC close', () => {
 			const state =

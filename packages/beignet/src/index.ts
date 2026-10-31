@@ -109,6 +109,8 @@ export interface NativeBeignetAdapterOptions extends BeignetAdapterOptions {
 	acceptIncoming?: NativeAssetLightningOptions['acceptIncoming'];
 	validateAcceptedChannel?: NativeAssetLightningOptions['validateAcceptedChannel'];
 	allowLegacyHtlcSignatures?: NativeAssetLightningOptions['allowLegacyHtlcSignatures'];
+	/** Allow a selected tower to hold revoked asset HTLC children in custody. */
+	allowRevokedChildCustody?: boolean;
 	price?: NativeAssetLightningOptions['price'];
 	offlineReceive?: NativeAssetLightningOptions['offlineReceive'];
 	interactiveFunding?: NativeAssetLightningOptions['interactiveFunding'];
@@ -160,6 +162,7 @@ export const createNativeBeignetAdapter = (
 			acceptIncoming: options.acceptIncoming,
 			validateAcceptedChannel: options.validateAcceptedChannel,
 			allowLegacyHtlcSignatures: options.allowLegacyHtlcSignatures,
+			allowRevokedChildCustody: options.allowRevokedChildCustody,
 			price: options.price,
 			offlineReceive: options.offlineReceive,
 			interactiveFunding: options.interactiveFunding,

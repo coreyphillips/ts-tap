@@ -1,9 +1,11 @@
+import { AssetTowerChildren } from './lightning-tower-children';
 import * as bitcoin from 'bitcoinjs-lib';
 import * as native from 'beignet/lightning';
 import { lightning, keys } from 'ts-tap';
 import { BeignetPeerTransport } from './lightning';
 import {
 	AssetTowerSponsor,
+	type NativeAssetTowerChildAncestry,
 	NativeAssetTowerFeeSponsorship
 } from './lightning-tower-sponsor';
 export type { NativeAssetTowerFeeSponsorship } from './lightning-tower-sponsor';
@@ -16,6 +18,28 @@ const headerSize = 89;
 // Version 2 accepted output-malleable 0x83 sponsorship. Only fixed-output
 // templates qualify for sponsorship coverage under version 3.
 const sponsorshipVersion = 3;
+const childCustodyVersion = 4;
+const hasChildCustody = (
+	value: native.watchtower.IAuxiliaryJusticePackage
+): boolean => {
+	const children = (
+		value as native.watchtower.IAuxiliaryJusticePackage & {
+			childCustody?: readonly unknown[];
+		}
+	).childCustody;
+	if (children !== undefined && !Array.isArray(children))
+		throw new Error('Invalid asset child custody descriptors');
+	return !!children?.length;
+};
+const backupVersion = (record: {
+	requiresSponsorship?: boolean;
+	requiresChildCustody?: boolean;
+}): number =>
+	record.requiresChildCustody
+		? childCustodyVersion
+		: record.requiresSponsorship
+		? sponsorshipVersion
+		: 1;
 const chunkSize = 60000;
 const maxBlob = 16 * 1024 * 1024 + 40;
 const clientPrefix = 'asset-tower-client/v1/';
@@ -42,11 +66,13 @@ interface ClientRecord {
 	blob: string;
 	acked: boolean;
 	requiresSponsorship?: boolean;
+	requiresChildCustody?: boolean;
 	sponsorshipMode?: 'all-anyonecanpay';
 }
 interface ServerRecord {
 	version: 1;
 	requiresSponsorship?: boolean;
+	requiresChildCustody?: boolean;
 	sponsorshipMode?: 'all-anyonecanpay';
 	peer: string;
 	id: string;
@@ -58,6 +84,9 @@ function validateServerRecord(value: unknown): ServerRecord {
 	if (
 		!record ||
 		record.version !== 1 ||
+		(record.requiresChildCustody !== undefined &&
+			typeof record.requiresChildCustody !== 'boolean') ||
+		(record.requiresChildCustody && !record.requiresSponsorship) ||
 		(record.requiresSponsorship !== undefined &&
 			typeof record.requiresSponsorship !== 'boolean') ||
 		(record.requiresSponsorship &&
@@ -104,6 +133,7 @@ function validateClientRecord(value: unknown): ClientRecord {
 }
 interface Stream {
 	requiresSponsorship: boolean;
+	requiresChildCustody: boolean;
 	peer: string;
 	id: string;
 	hint: string;
@@ -118,6 +148,8 @@ export interface NativeAssetWatchtowerClientOptions {
 	store: lightning.LightningStore;
 	chainHash: Buffer;
 	towers: readonly Buffer[];
+	/** Explicitly entrust each tower with Bitcoin and asset signing authority for that revoked commitment's asset children. */
+	allowRevokedChildCustody?: boolean;
 	feeRates?: readonly number[];
 	/** Retain the exact signed transactions and proof payloads for wallet recovery. */
 	onPackage?(value: native.watchtower.IAuxiliaryJusticePackage): void;
@@ -142,10 +174,21 @@ export class NativeAssetWatchtowerClient {
 		options.store.transaction((tx) => {
 			for (const key of tx.keys(this.prefix)) {
 				const record = validateClientRecord(JSON.parse(tx.get(key)!));
-				native.watchtower.decryptAuxiliaryJusticePackage(
+				if (
+					record.requiresChildCustody &&
+					options.allowRevokedChildCustody !== true
+				)
+					throw new Error(
+						'Stored scoped child custody requires explicit client authorization'
+					);
+				const value = native.watchtower.decryptAuxiliaryJusticePackage(
 					Buffer.from(record.blob, 'hex'),
 					bitcoin.Transaction.fromHex(record.revokedTransaction)
 				);
+				if (hasChildCustody(value) !== !!record.requiresChildCustody)
+					throw new Error(
+						'Stored child custody capability differs from its encrypted package'
+					);
 			}
 		});
 		this.unsubscribe = options.transport.subscribe((message) => {
@@ -153,7 +196,9 @@ export class NativeAssetWatchtowerClient {
 				this.closed ||
 				message.type !== ASSET_TOWER_ACK ||
 				message.payload.length !== 66 ||
-				![1, sponsorshipVersion].includes(message.payload[0]) ||
+				![1, sponsorshipVersion, childCustodyVersion].includes(
+					message.payload[0]
+				) ||
 				!message.payload.subarray(1, 33).equals(this.chain)
 			)
 				return;
@@ -163,11 +208,7 @@ export class NativeAssetWatchtowerClient {
 			options.store.transaction((tx) => {
 				for (const key of tx.keys(this.prefix + peer + '/')) {
 					const record = validateClientRecord(JSON.parse(tx.get(key)!));
-					if (
-						record.id === id &&
-						message.payload[0] ===
-							(record.requiresSponsorship ? sponsorshipVersion : 1)
-					)
+					if (record.id === id && message.payload[0] === backupVersion(record))
 						tx.put(key, JSON.stringify({ ...record, acked: true }));
 				}
 			});
@@ -212,6 +253,11 @@ export class NativeAssetWatchtowerClient {
 			bitcoin.Transaction.fromHex(value.revokedTransaction).getId() !== hash
 		)
 			throw new Error('Asset tower builder changed the breach identity');
+		const requiresChildCustody = hasChildCustody(value);
+		if (requiresChildCustody && this.options.allowRevokedChildCustody !== true)
+			throw new Error(
+				'Scoped child Bitcoin and asset custody requires explicit client authorization'
+			);
 		const ordinary = new Set(
 			value.sweeps
 				.filter((sweep) => !sweep.feeSponsorship)
@@ -221,13 +267,15 @@ export class NativeAssetWatchtowerClient {
 					)
 				)
 		);
-		const requiresSponsorship = value.sweeps.some(
-			(sweep) =>
-				!!sweep.feeSponsorship &&
-				bitcoin.Transaction.fromHex(sweep.transaction).ins.some(
-					(input) => !ordinary.has(input.index)
-				)
-		);
+		const requiresSponsorship =
+			requiresChildCustody ||
+			value.sweeps.some(
+				(sweep) =>
+					!!sweep.feeSponsorship &&
+					bitcoin.Transaction.fromHex(sweep.transaction).ins.some(
+						(input) => !ordinary.has(input.index)
+					)
+			);
 		// Legacy-capability backups contain only legacy-compatible remedies.
 		// Optional sponsor templates would otherwise require a decoder upgrade
 		// even when ordinary remedies already cover every original output.
@@ -258,6 +306,7 @@ export class NativeAssetWatchtowerClient {
 							blob: blob.toString('hex'),
 							acked: false,
 							requiresSponsorship,
+							requiresChildCustody,
 							sponsorshipMode: requiresSponsorship
 								? 'all-anyonecanpay'
 								: undefined
@@ -267,7 +316,13 @@ export class NativeAssetWatchtowerClient {
 		});
 		void this.flush().catch((error) => this.options.onError?.(error));
 	}
-	getHealth(): { peer: string; pending: number; acknowledged: number }[] {
+	getHealth(): {
+		peer: string;
+		pending: number;
+		acknowledged: number;
+		scopedCustodyPending: number;
+		scopedCustodyAcknowledged: number;
+	}[] {
 		return this.options.store.transaction((tx) =>
 			this.peers.map((peer) => {
 				const records = tx
@@ -276,7 +331,13 @@ export class NativeAssetWatchtowerClient {
 				return {
 					peer,
 					pending: records.filter((r) => !r.acked).length,
-					acknowledged: records.filter((r) => r.acked).length
+					acknowledged: records.filter((r) => r.acked).length,
+					scopedCustodyPending: records.filter(
+						(r) => r.requiresChildCustody && !r.acked
+					).length,
+					scopedCustodyAcknowledged: records.filter(
+						(r) => r.requiresChildCustody && r.acked
+					).length
 				};
 			})
 		);
@@ -321,7 +382,7 @@ export class NativeAssetWatchtowerClient {
 				for (let offset = 0; offset < blob.length; offset += chunkSize) {
 					if (this.closed) return;
 					const header = Buffer.alloc(headerSize);
-					header[0] = record.requiresSponsorship ? sponsorshipVersion : 1;
+					header[0] = backupVersion(record);
 					this.chain.copy(header, 1);
 					Buffer.from(record.id, 'hex').copy(header, 33);
 					Buffer.from(record.hint, 'hex').copy(header, 65);
@@ -366,6 +427,8 @@ export interface NativeAssetWatchtowerChain {
 	/** Enables efficient same-tip polling while still detecting reorganizations. */
 	blockHash?(height: number): Promise<string>;
 	blockTransactions(height: number): Promise<readonly Buffer[]>;
+	/** Required for scoped child custody, including authenticated external fee prevouts. */
+	getTransaction?(txid: string): Promise<Buffer | undefined>;
 	isUnspent(txid: string, index: number): Promise<boolean>;
 	broadcast(transaction: Buffer): Promise<unknown>;
 }
@@ -382,6 +445,8 @@ export interface NativeAssetWatchtowerServerOptions {
 	maxPendingBytes?: number;
 	/** Explicit Bitcoin fee budget for sponsor-ready first-level asset remedies. */
 	feeSponsorship?: NativeAssetTowerFeeSponsorship;
+	/** Accept explicitly delegated custody of one revoked commitment's asset-bearing children. */
+	allowRevokedChildCustody?: boolean;
 	onError?(error: unknown): void;
 }
 
@@ -391,6 +456,7 @@ export class NativeAssetWatchtowerServer {
 	private readonly prefix: string;
 	private readonly streams = new Map<string, Stream>();
 	private readonly sponsor?: AssetTowerSponsor;
+	private readonly children?: AssetTowerChildren;
 	private readonly unsubscribe: () => void;
 	private closed = false;
 	private polling?: Promise<void>;
@@ -416,6 +482,44 @@ export class NativeAssetWatchtowerServer {
 				this.prefix + 'sponsorship/',
 				() => this.closed
 			);
+
+		if (options.allowRevokedChildCustody === true) {
+			if (
+				!this.sponsor ||
+				options.feeSponsorship?.fundingProvider.supportsFixedOutputFees?.() !==
+					true ||
+				typeof options.chain.getTransaction !== 'function'
+			)
+				throw new Error(
+					'Scoped child custody requires bounded sponsorship and authenticated transaction lookups'
+				);
+			this.children = new AssetTowerChildren({
+				store: options.store,
+				prefix: this.prefix + 'children/',
+				chain: {
+					...options.chain,
+					getTransaction: (txid) => options.chain.getTransaction!(txid),
+					isUnspent: (txid, index) => options.chain.isUnspent(txid, index),
+					broadcast: (transaction) => options.chain.broadcast(transaction)
+				},
+				sponsor: this.sponsor,
+				closed: () => this.closed,
+				maxClientBytes: options.maxClientBytes ?? 256 * 1024 * 1024,
+				backups: (parentHash) =>
+					options.store.transaction((tx) => {
+						const hint = native.watchtower
+							.breachHintFromTxid(parentHash)
+							.toString('hex');
+						return tx.keys(`${this.prefix}hint/${hint}/`).flatMap((index) => {
+							const key = tx.get(index)!,
+								record = validateServerRecord(JSON.parse(tx.get(key)!));
+							return record.requiresChildCustody
+								? [{ key, peer: record.peer, blob: record.blob }]
+								: [];
+						});
+					})
+			});
+		}
 		for (const quota of [options.maxClientBytes, options.maxPendingBytes])
 			if (quota !== undefined && (!Number.isSafeInteger(quota) || quota < 1))
 				throw new Error('Invalid asset tower storage quota');
@@ -439,6 +543,11 @@ export class NativeAssetWatchtowerServer {
 				.keys(this.prefix + 'backup/')
 				.map((key) => validateServerRecord(JSON.parse(tx.get(key)!)))
 		);
+		if (
+			retained.some((record) => record.requiresChildCustody) &&
+			options.allowRevokedChildCustody !== true
+		)
+			throw new Error('Stored backups require scoped child custody support');
 		if (!this.sponsor && retained.some((record) => record.requiresSponsorship))
 			throw new Error('Stored asset tower backups require fee sponsorship');
 		this.unsubscribe = options.transport.subscribe((message) => {
@@ -450,13 +559,23 @@ export class NativeAssetWatchtowerServer {
 			}
 		});
 	}
-	private acknowledge(peer: Buffer, id: Buffer, sponsored: boolean): void {
+	private acknowledge(
+		peer: Buffer,
+		id: Buffer,
+		sponsored: boolean,
+		childCustody: boolean
+	): void {
 		void Promise.resolve(
 			this.options.transport.send({
 				peer,
 				type: ASSET_TOWER_ACK,
 				payload: Buffer.concat([
-					Buffer.from([sponsored ? sponsorshipVersion : 1]),
+					Buffer.from([
+						backupVersion({
+							requiresSponsorship: sponsored,
+							requiresChildCustody: childCustody
+						})
+					]),
 					this.chain,
 					id,
 					Buffer.from([0])
@@ -471,11 +590,15 @@ export class NativeAssetWatchtowerServer {
 		if (
 			payload.length <= headerSize ||
 			payload.length > headerSize + chunkSize ||
-			![1, sponsorshipVersion].includes(payload[0]) ||
+			![1, sponsorshipVersion, childCustodyVersion].includes(payload[0]) ||
 			!payload.subarray(1, 33).equals(this.chain)
 		)
 			throw new Error('Invalid asset tower frame');
-		const requiresSponsorship = payload[0] === sponsorshipVersion;
+		const requiresChildCustody = payload[0] === childCustodyVersion;
+		const requiresSponsorship =
+			requiresChildCustody || payload[0] === sponsorshipVersion;
+		if (requiresChildCustody && this.options.allowRevokedChildCustody !== true)
+			throw new Error('Asset tower scoped child custody is unavailable');
 		if (requiresSponsorship && !this.sponsor)
 			throw new Error('Asset tower fee sponsorship is unavailable');
 		const sender = peerHex(peer),
@@ -495,10 +618,16 @@ export class NativeAssetWatchtowerServer {
 				stored.id !== id ||
 				stored.hint !== hint ||
 				stored.blob.length !== size * 2 ||
-				!!stored.requiresSponsorship !== requiresSponsorship
+				!!stored.requiresSponsorship !== requiresSponsorship ||
+				!!stored.requiresChildCustody !== requiresChildCustody
 			)
 				throw new Error('Conflicting asset tower backup');
-			this.acknowledge(peer, Buffer.from(id, 'hex'), requiresSponsorship);
+			this.acknowledge(
+				peer,
+				Buffer.from(id, 'hex'),
+				requiresSponsorship,
+				requiresChildCustody
+			);
 			return;
 		}
 		for (const [streamKey, stream] of this.streams)
@@ -518,6 +647,7 @@ export class NativeAssetWatchtowerServer {
 				throw new Error('Asset tower stream capacity exhausted');
 			stream = {
 				requiresSponsorship,
+				requiresChildCustody,
 				peer: sender,
 				id,
 				hint,
@@ -530,7 +660,8 @@ export class NativeAssetWatchtowerServer {
 		if (
 			stream.hint !== hint ||
 			stream.bytes.length !== size ||
-			stream.requiresSponsorship !== requiresSponsorship
+			stream.requiresSponsorship !== requiresSponsorship ||
+			stream.requiresChildCustody !== requiresChildCustody
 		) {
 			this.streams.delete(key);
 			throw new Error('Asset tower stream changed');
@@ -554,6 +685,7 @@ export class NativeAssetWatchtowerServer {
 		const record: ServerRecord = {
 			version: 1,
 			requiresSponsorship,
+			requiresChildCustody,
 			sponsorshipMode: requiresSponsorship ? 'all-anyonecanpay' : undefined,
 			peer: sender,
 			id,
@@ -579,10 +711,22 @@ export class NativeAssetWatchtowerServer {
 			const generation = BigInt(tx.get(this.prefix + 'generation') ?? '0');
 			tx.put(this.prefix + 'generation', (generation + 1n).toString());
 		});
-		this.acknowledge(peer, Buffer.from(id, 'hex'), requiresSponsorship);
+		this.acknowledge(
+			peer,
+			Buffer.from(id, 'hex'),
+			requiresSponsorship,
+			requiresChildCustody
+		);
 	}
 	/** May also be called by a full node's mempool notification feed. */
 	async observe(transaction: Buffer, confirmations = 0): Promise<string[]> {
+		return this.observeTransaction(transaction, confirmations);
+	}
+	private async observeTransaction(
+		transaction: Buffer,
+		confirmations: number,
+		confirmation?: NativeAssetTowerChildAncestry['confirmation']
+	): Promise<string[]> {
 		if (this.closed) return [];
 		if (!Number.isSafeInteger(confirmations) || confirmations < 0)
 			throw new Error('Invalid breach confirmation depth');
@@ -607,6 +751,10 @@ export class NativeAssetWatchtowerServer {
 			} catch {
 				continue;
 			}
+			if (hasChildCustody(value) !== !!record.requiresChildCustody)
+				throw new Error(
+					'Observed asset package differs from its acknowledged child custody capability'
+				);
 			// Try cheap aggregate remedies first, then independent alternatives and fee bumps.
 			for (const sweep of value.sweeps) {
 				if (this.closed) return sent;
@@ -648,7 +796,29 @@ export class NativeAssetWatchtowerServer {
 				}
 			}
 		}
+		try {
+			sent.push(
+				...((await this.children?.observe(parent, confirmation)) ?? [])
+			);
+		} catch (error) {
+			this.childRetry(error);
+		}
 		return sent;
+	}
+	private childRetry(error: unknown): void {
+		this.options.store.transaction((tx) => {
+			const key = this.prefix + 'retry-generation';
+			tx.put(key, (BigInt(tx.get(key) ?? '0') + 1n).toString());
+		});
+		if (
+			!(
+				error &&
+				typeof error === 'object' &&
+				'code' in error &&
+				error.code === 'FEE_PREPARATION_PENDING'
+			)
+		)
+			this.options.onError?.(error);
 	}
 	private async retireFinalizedFees(): Promise<void> {
 		if (!this.sponsor || !this.options.chain.blockHash) return;
@@ -686,6 +856,11 @@ export class NativeAssetWatchtowerServer {
 		if (this.polling) return this.polling;
 		const run = async (): Promise<void> => {
 			await this.sponsor?.renew();
+			try {
+				await this.children?.replay();
+			} catch (error) {
+				this.childRetry(error);
+			}
 			const tip = await this.options.chain.height();
 			if (this.closed) return;
 			if (!Number.isSafeInteger(tip) || tip < 0)
@@ -745,10 +920,49 @@ export class NativeAssetWatchtowerServer {
 				height++
 			) {
 				if (this.closed) return;
+				const observedHash =
+					this.children && this.options.chain.blockHash
+						? await this.options.chain.blockHash(height)
+						: undefined;
+				if (observedHash && !/^[0-9a-f]{64}$/i.test(observedHash))
+					throw new Error('Invalid asset tower observation block hash');
 				for (const transaction of await this.options.chain.blockTransactions(
 					height
 				)) {
-					await this.observe(transaction, tip - height + 1);
+					const transactionId =
+						bitcoin.Transaction.fromBuffer(transaction).getId();
+					await this.observeTransaction(
+						transaction,
+						tip - height + 1,
+						observedHash
+							? {
+									height,
+									blockHash: observedHash,
+									isCurrent: async (): Promise<boolean> => {
+										const chain = this.options.chain;
+										if (
+											this.closed ||
+											(await chain.height()) < height ||
+											(await chain.blockHash!(height)) !== observedHash
+										)
+											return false;
+										const matches = (
+											await chain.blockTransactions(height)
+										).some(
+											(raw) =>
+												bitcoin.Transaction.fromBuffer(raw).getId() ===
+												transactionId
+										);
+										return (
+											matches &&
+											!this.closed &&
+											(await chain.blockHash!(height)) === observedHash &&
+											!this.closed
+										);
+									}
+							  }
+							: undefined
+					);
 					if (this.closed) return;
 					if (
 						this.sponsor &&

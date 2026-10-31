@@ -104,6 +104,7 @@ export const startHost = async (
 		allowLegacyHtlcSignatures?: Parameters<
 			typeof createNativeBeignetAdapter
 		>[1]['allowLegacyHtlcSignatures'];
+		allowRevokedChildCustody?: boolean;
 	} = {}
 ): Promise<Host> => {
 	const storage = new native.storage.SqliteStorage(database);

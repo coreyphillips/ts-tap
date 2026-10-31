@@ -1,0 +1,968 @@
+--- a/lnrpc/invoicesrpc/addinvoice.go
++++ b/lnrpc/invoicesrpc/addinvoice.go
+@@ -284,6 +284,9 @@
+ 	invoice *AddInvoiceData) (*lntypes.Hash, *invoices.Invoice, error) {
+ 
+ 	blind := invoice.BlindedPathCfg != nil
++	if blind && invoice.Private {
++		return nil, nil, fmt.Errorf("automatic private hints cannot be combined with blinded paths")
++	}
+ 
+ 	if invoice.Amp && blind {
+ 		return nil, nil, fmt.Errorf("AMP invoices with blinded paths " +
+@@ -442,11 +445,7 @@
+ 	}
+ 
+ 	// Include route hints if needed.
+-	if len(invoice.RouteHints) > 0 || invoice.Private {
+-		if blind {
+-			return nil, nil, fmt.Errorf("can't set both hop " +
+-				"hints and add blinded payment paths")
+-		}
++	if !blind && (len(invoice.RouteHints) > 0 || invoice.Private) {
+ 
+ 		// Validate provided hop hints.
+ 		for _, hint := range invoice.RouteHints {
+@@ -497,6 +496,10 @@
+ 	// Otherwise, it will instead be embedded in the encrypted recipient
+ 	// data of blinded paths. In the blinded path case, this will be used
+ 	// for the PathID.
++	if blind && len(invoice.RouteHints) > 0 {
++		invoiceFeatures.Set(privateHintInvoiceFeature)
++	}
++
+ 	var paymentAddr [32]byte
+ 	if _, err := rand.Read(paymentAddr[:]); err != nil {
+ 		return nil, nil, err
+@@ -521,40 +524,56 @@
+ 		finalCLTVDelta += uint32(routing.BlockPadding)
+ 
+ 		//nolint:ll
+-		paths, err := blindedpath.BuildBlindedPaymentPaths(
+-			&blindedpath.BuildBlindedPathCfg{
+-				FindRoutes: cfg.QueryBlindedRoutes,
+-				FetchChannelEdgesByID: func(chanID uint64) (
+-					*models.ChannelEdgeInfo,
+-					*models.ChannelEdgePolicy,
+-					*models.ChannelEdgePolicy, error) {
+-
+-					return cfg.Graph.FetchChannelEdgesByID(
+-						context.TODO(), chanID,
+-					)
+-				},
+-				FetchOurOpenChannels:    cfg.ChanDB.FetchAllOpenChannels,
+-				PathID:                  paymentAddr[:],
+-				ValueMsat:               invoice.Value,
+-				BestHeight:              cfg.BestHeight,
+-				MinFinalCLTVExpiryDelta: finalCLTVDelta,
+-				BlocksUntilExpiry:       blindedPathExpiry,
+-				AddPolicyBuffer: func(
+-					p *blindedpath.BlindedHopPolicy) (
+-					*blindedpath.BlindedHopPolicy, error) {
+-
+-					//nolint:ll
+-					return blindedpath.AddPolicyBuffer(
+-						p, blindCfg.RoutePolicyIncrMultiplier,
+-						blindCfg.RoutePolicyDecrMultiplier,
+-					)
+-				},
+-				MinNumHops:            blindCfg.MinNumPathHops,
+-				DefaultDummyHopPolicy: blindCfg.DefaultDummyHopPolicy,
++		pathConfig := &blindedpath.BuildBlindedPathCfg{
++			FindRoutes: cfg.QueryBlindedRoutes,
++			FetchChannelEdgesByID: func(chanID uint64) (
++				*models.ChannelEdgeInfo,
++				*models.ChannelEdgePolicy,
++				*models.ChannelEdgePolicy, error) {
++
++				return cfg.Graph.FetchChannelEdgesByID(
++					context.TODO(), chanID,
++				)
+ 			},
+-		)
++			FetchOurOpenChannels:    cfg.ChanDB.FetchAllOpenChannels,
++			PathID:                  paymentAddr[:],
++			ValueMsat:               invoice.Value,
++			BestHeight:              cfg.BestHeight,
++			MinFinalCLTVExpiryDelta: finalCLTVDelta,
++			BlocksUntilExpiry:       blindedPathExpiry,
++			AddPolicyBuffer: func(
++				p *blindedpath.BlindedHopPolicy) (
++				*blindedpath.BlindedHopPolicy, error) {
++
++				//nolint:ll
++				return blindedpath.AddPolicyBuffer(
++					p, blindCfg.RoutePolicyIncrMultiplier,
++					blindCfg.RoutePolicyDecrMultiplier,
++				)
++			},
++			MinNumHops:            blindCfg.MinNumPathHops,
++			DefaultDummyHopPolicy: blindCfg.DefaultDummyHopPolicy,
++		}
++		var paths []*zpay32.BlindedPaymentPath
++		if len(invoice.RouteHints) > 0 {
++			paths, err = hintedBlindedPaths(
++				pathConfig, cfg.NodeSigner.PubKey(), invoice.RouteHints,
++			)
++		} else {
++			paths, err = blindedpath.BuildBlindedPaymentPaths(pathConfig)
++		}
+ 		if err != nil {
+ 			return nil, nil, err
++		}
++
++		if len(invoice.RouteHints) > 0 {
++			metadata, err := sealPrivateHints(
++				paymentAddr, paymentHash, invoice.RouteHints,
++			)
++			if err != nil {
++				return nil, nil, err
++			}
++			options = append(options, zpay32.WithPrivateBlindedRouting(metadata))
+ 		}
+ 
+ 		for _, path := range paths {
+--- /dev/null
++++ b/lnrpc/invoicesrpc/blinded_hints.go
+@@ -0,0 +1,214 @@
++package invoicesrpc
++
++import (
++	"bytes"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/binary"
++	"fmt"
++	"io"
++
++	"github.com/btcsuite/btcd/btcec/v2"
++	"github.com/lightningnetwork/lnd/graph/db/models"
++	"github.com/lightningnetwork/lnd/lnwire"
++	"github.com/lightningnetwork/lnd/routing/blindedpath"
++	"github.com/lightningnetwork/lnd/routing/route"
++	"github.com/lightningnetwork/lnd/zpay32"
++)
++
++var privateHintPrefix = []byte("lnd/private-hints\x01")
++
++const (
++	maxPrivateHintBytes = 580
++	// Receiver-local persistence marker; payers may ignore this optional bit.
++	privateHintInvoiceFeature lnwire.FeatureBit = 455
++)
++
++// Private hint metadata preserves the receiver's RFQ policy without publishing
++// its unblinded route. The random payment address is already stored atomically
++// with the invoice and is only revealed inside the final encrypted path payload.
++func privateHintCipher(address [32]byte) (cipher.AEAD, error) {
++	if address == ([32]byte{}) {
++		return nil, fmt.Errorf("private hints require a payment address")
++	}
++	mac := hmac.New(sha256.New, address[:])
++	mac.Write(privateHintPrefix)
++	block, err := aes.NewCipher(mac.Sum(nil))
++	if err != nil {
++		return nil, err
++	}
++	return cipher.NewGCM(block)
++}
++
++func encodePrivateHints(hints [][]zpay32.HopHint) ([]byte, error) {
++	if len(hints) == 0 || len(hints) > maxHopHints {
++		return nil, fmt.Errorf("invalid private hint count")
++	}
++	var out bytes.Buffer
++	out.WriteByte(byte(len(hints)))
++	for _, path := range hints {
++		if len(path) == 0 || len(path) > 20 {
++			return nil, fmt.Errorf("invalid private hint path length")
++		}
++		out.WriteByte(byte(len(path)))
++		for _, hint := range path {
++			if hint.NodeID == nil || hint.ChannelID == 0 {
++				return nil, fmt.Errorf("invalid private hint hop")
++			}
++			out.Write(hint.NodeID.SerializeCompressed())
++			_ = binary.Write(&out, binary.BigEndian, hint.ChannelID)
++			_ = binary.Write(&out, binary.BigEndian, hint.FeeBaseMSat)
++			_ = binary.Write(&out, binary.BigEndian, hint.FeeProportionalMillionths)
++			_ = binary.Write(&out, binary.BigEndian, hint.CLTVExpiryDelta)
++		}
++	}
++	if out.Len() > maxPrivateHintBytes {
++		return nil, fmt.Errorf("private hints exceed metadata limit")
++	}
++	return out.Bytes(), nil
++}
++
++func sealPrivateHints(address, hash [32]byte,
++	hints [][]zpay32.HopHint) ([]byte, error) {
++
++	plain, err := encodePrivateHints(hints)
++	if err != nil {
++		return nil, err
++	}
++	aead, err := privateHintCipher(address)
++	if err != nil {
++		return nil, err
++	}
++	nonce := make([]byte, aead.NonceSize())
++	if _, err := rand.Read(nonce); err != nil {
++		return nil, err
++	}
++	result := append([]byte{}, privateHintPrefix...)
++	result = append(result, nonce...)
++	return aead.Seal(result, nonce, plain, hash[:]), nil
++}
++
++func openPrivateHints(metadata []byte, address, hash [32]byte) (
++	[][]zpay32.HopHint, error) {
++
++	if !bytes.HasPrefix(metadata, privateHintPrefix) {
++		return nil, fmt.Errorf("invalid private hint version")
++	}
++	aead, err := privateHintCipher(address)
++	if err != nil {
++		return nil, err
++	}
++	data := metadata[len(privateHintPrefix):]
++	if len(data) < aead.NonceSize()+aead.Overhead() ||
++		len(data) > aead.NonceSize()+aead.Overhead()+maxPrivateHintBytes {
++		return nil, fmt.Errorf("invalid private hint metadata length")
++	}
++	plain, err := aead.Open(nil, data[:aead.NonceSize()],
++		data[aead.NonceSize():], hash[:])
++	if err != nil {
++		return nil, fmt.Errorf("private hint authentication failed: %w", err)
++	}
++	r := bytes.NewReader(plain)
++	count, err := r.ReadByte()
++	if err != nil || count == 0 || int(count) > maxHopHints {
++		return nil, fmt.Errorf("invalid private hint count")
++	}
++	hints := make([][]zpay32.HopHint, count)
++	for i := range hints {
++		n, err := r.ReadByte()
++		if err != nil || n == 0 || n > 20 {
++			return nil, fmt.Errorf("invalid private hint path length")
++		}
++		hints[i] = make([]zpay32.HopHint, n)
++		for j := range hints[i] {
++			hint := &hints[i][j]
++			var key [33]byte
++			if _, err := io.ReadFull(r, key[:]); err != nil {
++				return nil, err
++			}
++			hint.NodeID, err = btcec.ParsePubKey(key[:])
++			if err != nil {
++				return nil, err
++			}
++			for _, field := range []any{&hint.ChannelID, &hint.FeeBaseMSat,
++				&hint.FeeProportionalMillionths, &hint.CLTVExpiryDelta} {
++				if err := binary.Read(r, binary.BigEndian, field); err != nil {
++					return nil, err
++				}
++			}
++		}
++	}
++	if r.Len() != 0 {
++		return nil, fmt.Errorf("trailing private hint metadata")
++	}
++	if _, err := encodePrivateHints(hints); err != nil {
++		return nil, err
++	}
++	return hints, nil
++}
++
++// Explicit hints can describe RFQ aliases that are not public graph edges.
++// Build each path from its own supplied policies instead of exposing the hints
++// or querying a different edge with the same alias.
++func hintedBlindedPaths(cfg *blindedpath.BuildBlindedPathCfg,
++	receiver *btcec.PublicKey, hints [][]zpay32.HopHint) (
++	[]*zpay32.BlindedPaymentPath, error) {
++
++	if _, err := encodePrivateHints(hints); err != nil {
++		return nil, err
++	}
++	var result []*zpay32.BlindedPaymentPath
++	for _, path := range hints {
++		r := &route.Route{SourcePubKey: route.NewVertex(path[0].NodeID)}
++		policies := make(map[uint64]*models.ChannelEdgePolicy)
++		seenNodes := map[route.Vertex]bool{route.NewVertex(receiver): true}
++		for i, hint := range path {
++			node := route.NewVertex(hint.NodeID)
++			if seenNodes[node] || policies[hint.ChannelID] != nil {
++				return nil, fmt.Errorf("private hint route contains a cycle")
++			}
++			seenNodes[node] = true
++			next := receiver
++			if i+1 < len(path) {
++				next = path[i+1].NodeID
++			}
++			to := route.NewVertex(next)
++			r.Hops = append(r.Hops, &route.Hop{
++				PubKeyBytes: to, ChannelID: hint.ChannelID,
++			})
++			policies[hint.ChannelID] = &models.ChannelEdgePolicy{
++				ToNode: to, TimeLockDelta: hint.CLTVExpiryDelta,
++				FeeBaseMSat:               lnwire.MilliSatoshi(hint.FeeBaseMSat),
++				FeeProportionalMillionths: lnwire.MilliSatoshi(hint.FeeProportionalMillionths),
++				MinHTLC:                   1, MaxHTLC: cfg.ValueMsat,
++			}
++		}
++		local := *cfg
++		local.FindRoutes = func(lnwire.MilliSatoshi) ([]*route.Route, error) {
++			return []*route.Route{r}, nil
++		}
++		local.FetchChannelEdgesByID = func(id uint64) (*models.ChannelEdgeInfo,
++			*models.ChannelEdgePolicy, *models.ChannelEdgePolicy, error) {
++			policy := policies[id]
++			if policy == nil {
++				return nil, nil, nil, fmt.Errorf("unknown private hint edge")
++			}
++			return nil, policy, nil, nil
++		}
++		// The caller supplied an exact, short-lived policy. In particular an
++		// RFQ invoice may require one shard for the full quoted amount.
++		local.AddPolicyBuffer = func(p *blindedpath.BlindedHopPolicy) (
++			*blindedpath.BlindedHopPolicy, error) {
++			return p, nil
++		}
++		paths, err := blindedpath.BuildBlindedPaymentPaths(&local)
++		if err != nil {
++			return nil, err
++		}
++		result = append(result, paths...)
++	}
++	return result, nil
++}
+--- /dev/null
++++ b/lnrpc/invoicesrpc/blinded_hints_test.go
+@@ -0,0 +1,223 @@
++package invoicesrpc
++
++import (
++	"bytes"
++	"testing"
++	"time"
++
++	"github.com/btcsuite/btcd/btcec/v2"
++	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
++	"github.com/btcsuite/btcd/chaincfg/v2"
++	"github.com/btcsuite/btcd/chainhash/v2"
++	sphinx "github.com/lightningnetwork/lightning-onion"
++	"github.com/lightningnetwork/lnd/invoices"
++	"github.com/lightningnetwork/lnd/keychain"
++	"github.com/lightningnetwork/lnd/lnwire"
++	"github.com/lightningnetwork/lnd/record"
++	"github.com/lightningnetwork/lnd/routing"
++	"github.com/lightningnetwork/lnd/routing/blindedpath"
++	"github.com/lightningnetwork/lnd/routing/route"
++	"github.com/lightningnetwork/lnd/zpay32"
++	"github.com/stretchr/testify/require"
++)
++
++func TestNativeInteropPrivateBlindedHints(t *testing.T) {
++	intro, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
++	receiver, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{2}, 32))
++	hints := [][]zpay32.HopHint{{{
++		NodeID: intro.PubKey(), ChannelID: 918273645,
++		FeeBaseMSat: 0, CLTVExpiryDelta: 40,
++	}}}
++	var address, hash [32]byte
++	address[0], hash[0] = 8, 9
++	metadata, err := sealPrivateHints(address, hash, hints)
++	require.NoError(t, err)
++	second, err := sealPrivateHints(address, hash, hints)
++	require.NoError(t, err)
++	require.NotEqual(t, metadata, second)
++	recovered, err := openPrivateHints(metadata, address, hash)
++	require.NoError(t, err)
++	require.Equal(t, hints, recovered)
++	wrong := hash
++	wrong[1] = 1
++	_, err = openPrivateHints(metadata, address, wrong)
++	require.Error(t, err)
++	_, err = openPrivateHints(metadata, wrong, hash)
++	require.Error(t, err)
++	_, err = openPrivateHints(nil, address, hash)
++	require.Error(t, err)
++	corrupt := append([]byte{}, metadata...)
++	corrupt[len(corrupt)-1] ^= 1
++	_, err = openPrivateHints(corrupt, address, hash)
++	require.Error(t, err)
++	_, err = openPrivateHints(metadata[:len(privateHintPrefix)+1], address, hash)
++	require.Error(t, err)
++
++	paths, err := hintedBlindedPaths(&blindedpath.BuildBlindedPathCfg{
++		PathID: address[:], ValueMsat: 75000,
++		BestHeight:              func() (uint32, error) { return 100, nil },
++		MinFinalCLTVExpiryDelta: 18, BlocksUntilExpiry: 144,
++		MinNumHops: 1,
++	}, receiver.PubKey(), hints)
++	require.NoError(t, err)
++	require.Len(t, paths, 1)
++	require.EqualValues(t, 58, paths[0].CltvExpiryDelta)
++	require.EqualValues(t, 75000, paths[0].HTLCMaxMsat)
++	paymentPath := &routing.BlindedPayment{
++		BlindedPath: &sphinx.BlindedPath{
++			IntroductionPoint: paths[0].Hops[0].BlindedNodePub,
++			BlindingPoint:     paths[0].FirstEphemeralBlindingPoint,
++			BlindedHops:       paths[0].Hops,
++		}, CltvExpiryDelta: paths[0].CltvExpiryDelta,
++		HtlcMinimum: paths[0].HTLCMinMsat, HtlcMaximum: paths[0].HTLCMaxMsat,
++	}
++	pathSet, err := routing.NewBlindedPaymentPathSet([]*routing.BlindedPayment{paymentPath})
++	require.NoError(t, err)
++	processor := sphinx.NewRouter(&keychain.PrivKeyECDH{PrivKey: intro}, nil)
++	resolve := func(scid lnwire.ShortChannelID) (*btcec.PublicKey, uint64, error) {
++		require.EqualValues(t, hints[0][0].ChannelID, scid.ToUint64())
++		return receiver.PubKey(), 42, nil
++	}
++	normalized, channel, err := pathSet.PeelDirectSourceIntro(route.NewVertex(intro.PubKey()), processor, 75000, 100, resolve)
++	require.NoError(t, err)
++	require.EqualValues(t, 42, channel)
++	require.Equal(t, receiver.PubKey(), normalized.TargetPubKey())
++	final, err := normalized.IntroNodeOnlyPath()
++	require.NoError(t, err)
++	require.EqualValues(t, 18, final.CltvExpiryDelta)
++	require.Equal(t, paths[0].Hops[1].CipherText, final.BlindedPath.BlindedHops[0].CipherText)
++	receiverProcessor := sphinx.NewRouter(&keychain.PrivKeyECDH{PrivKey: receiver}, nil)
++	plain, err := receiverProcessor.DecryptBlindedHopData(final.BlindedPath.BlindingPoint, final.BlindedPath.BlindedHops[0].CipherText)
++	require.NoError(t, err)
++	finalData, err := record.DecodeBlindedRouteData(bytes.NewReader(plain))
++	require.NoError(t, err)
++	require.Equal(t, address[:], finalData.PathID.UnwrapOr(finalData.PathID.Zero()).Val)
++	_, _, err = pathSet.PeelDirectSourceIntro(route.NewVertex(intro.PubKey()), processor, 75000, 400, resolve)
++	require.Error(t, err)
++	_, _, err = pathSet.PeelDirectSourceIntro(route.NewVertex(intro.PubKey()), receiverProcessor, 75000, 100, resolve)
++	require.Error(t, err)
++
++	features := lnwire.NewFeatureVector(lnwire.NewRawFeatureVector(
++		lnwire.Bolt11BlindedPathsRequired, privateHintInvoiceFeature,
++	), lnwire.Features)
++	request, err := zpay32.NewInvoice(&chaincfg.RegressionNetParams, hash,
++		time.Now(), zpay32.Amount(75000), zpay32.Description("Private asset invoice"),
++		zpay32.Features(features), zpay32.WithPrivateBlindedRouting(metadata),
++		zpay32.WithBlindedPaymentPath(paths[0]))
++	require.NoError(t, err)
++	encoded, err := request.Encode(zpay32.MessageSigner{
++		SignCompact: func(msg []byte) ([]byte, error) {
++			return ecdsa.SignCompact(receiver, chainhash.HashB(msg), true), nil
++		},
++	})
++	require.NoError(t, err)
++	public, err := zpay32.Decode(encoded, &chaincfg.RegressionNetParams)
++	require.NoError(t, err)
++	require.Empty(t, public.RouteHints)
++	require.True(t, public.PaymentAddr.IsNone())
++	require.Nil(t, public.Metadata)
++	stored := &invoices.Invoice{
++		PaymentRequest: []byte(encoded),
++		Terms:          invoices.ContractTerm{PaymentAddr: address, Features: features},
++	}
++	private, err := CreateRPCInvoice(stored, &chaincfg.RegressionNetParams)
++	require.NoError(t, err)
++	require.Equal(t, encoded, private.PaymentRequest)
++	require.Equal(t, hints[0][0].ChannelID, private.RouteHints[0].HopHints[0].ChanId)
++
++	t.Run("marker parity", func(t *testing.T) {
++		for mask := 0; mask < 8; mask++ {
++			signed := *request
++			signed.Features = features.Clone()
++			storedFeatures := features.Clone()
++			if mask&1 == 0 {
++				storedFeatures.Unset(privateHintInvoiceFeature)
++			}
++			if mask&2 == 0 {
++				signed.Features.Unset(privateHintInvoiceFeature)
++			}
++			if mask&4 == 0 {
++				signed.PrivateBlindedRouting = nil
++			}
++			candidate, err := signed.Encode(zpay32.MessageSigner{
++				SignCompact: func(msg []byte) ([]byte, error) {
++					return ecdsa.SignCompact(receiver, chainhash.HashB(msg), true), nil
++				},
++			})
++			require.NoError(t, err)
++			state := &invoices.Invoice{
++				PaymentRequest: []byte(candidate),
++				Terms: invoices.ContractTerm{
++					PaymentAddr: address, Features: storedFeatures,
++				},
++			}
++			restored, err := CreateRPCInvoice(state, &chaincfg.RegressionNetParams)
++			if mask != 0 && mask != 7 {
++				require.ErrorContains(t, err, "inconsistent private blinded invoice markers", "mask %d", mask)
++				continue
++			}
++			require.NoError(t, err, "mask %d", mask)
++			if mask == 7 {
++				require.Len(t, restored.RouteHints, 1)
++			} else {
++				require.Empty(t, restored.RouteHints)
++			}
++		}
++	})
++	t.Run("missing payment request", func(t *testing.T) {
++		state := *stored
++		state.PaymentRequest = nil
++		_, err := CreateRPCInvoice(&state, &chaincfg.RegressionNetParams)
++		require.ErrorContains(t, err, "missing its payment request")
++
++		state.Terms.Features = nil
++		_, err = CreateRPCInvoice(&state, &chaincfg.RegressionNetParams)
++		require.NoError(t, err)
++	})
++	t.Run("missing stored features", func(t *testing.T) {
++		state := *stored
++		state.Terms.Features = nil
++		_, err := CreateRPCInvoice(&state, &chaincfg.RegressionNetParams)
++		require.ErrorContains(t, err, "inconsistent private blinded invoice markers")
++	})
++	t.Run("missing blinded path", func(t *testing.T) {
++		signed := *request
++		signed.BlindedPaymentPaths = nil
++		candidate, err := signed.Encode(zpay32.MessageSigner{
++			SignCompact: func(msg []byte) ([]byte, error) {
++				return ecdsa.SignCompact(receiver, chainhash.HashB(msg), true), nil
++			},
++		})
++		require.NoError(t, err)
++		state := *stored
++		state.PaymentRequest = []byte(candidate)
++		_, err = CreateRPCInvoice(&state, &chaincfg.RegressionNetParams)
++		require.ErrorContains(t, err, "invalid private blinded invoice state")
++	})
++
++	stored.Terms.PaymentAddr[0] ^= 1
++	_, err = CreateRPCInvoice(stored, &chaincfg.RegressionNetParams)
++	require.Error(t, err)
++}
++
++func TestNativeInteropPrivateBlindedHintBounds(t *testing.T) {
++	key, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
++	_, err := encodePrivateHints(nil)
++	require.Error(t, err)
++	_, err = encodePrivateHints([][]zpay32.HopHint{{}})
++	require.Error(t, err)
++	_, err = encodePrivateHints([][]zpay32.HopHint{{{ChannelID: 1}}})
++	require.Error(t, err)
++	_, err = hintedBlindedPaths(&blindedpath.BuildBlindedPathCfg{}, key.PubKey(),
++		[][]zpay32.HopHint{{{NodeID: key.PubKey(), ChannelID: 1}}})
++	require.ErrorContains(t, err, "cycle")
++	large := make([][]zpay32.HopHint, 20)
++	for i := range large {
++		large[i] = make([]zpay32.HopHint, 20)
++		for j := range large[i] {
++			large[i][j] = zpay32.HopHint{NodeID: key.PubKey(), ChannelID: uint64(j + 1)}
++		}
++	}
++	_, err = encodePrivateHints(large)
++	require.ErrorContains(t, err, "limit")
++}
+--- a/lnrpc/invoicesrpc/utils.go
++++ b/lnrpc/invoicesrpc/utils.go
+@@ -21,8 +21,14 @@
+ func decodePayReq(invoice *invoices.Invoice,
+ 	activeNetParams *chaincfg.Params) (*zpay32.Invoice, error) {
+ 
++	privateHints := invoice.Terms.Features != nil &&
++		invoice.Terms.Features.IsSet(privateHintInvoiceFeature)
+ 	paymentRequest := string(invoice.PaymentRequest)
+ 	if paymentRequest == "" {
++		if privateHints {
++			return nil, fmt.Errorf("private blinded invoice is missing its payment request")
++		}
++
+ 		preimage := invoice.Terms.PaymentPreimage
+ 		if preimage == nil {
+ 			return &zpay32.Invoice{}, nil
+@@ -38,6 +44,26 @@
+ 	if err != nil {
+ 		return nil, fmt.Errorf("unable to decode payment "+
+ 			"request: %v", err)
++	}
++	signedPrivateHints := decoded.Features != nil &&
++		decoded.Features.IsSet(privateHintInvoiceFeature)
++	hasPrivateHints := len(decoded.PrivateBlindedRouting) > 0
++	if privateHints != signedPrivateHints || privateHints != hasPrivateHints {
++		return nil, fmt.Errorf("inconsistent private blinded invoice markers")
++	}
++	if privateHints {
++		if !invoice.IsBlinded() || decoded.PaymentHash == nil ||
++			len(decoded.BlindedPaymentPaths) == 0 {
++
++			return nil, fmt.Errorf("invalid private blinded invoice state")
++		}
++		hints, err := openPrivateHints(decoded.PrivateBlindedRouting, invoice.Terms.PaymentAddr, *decoded.PaymentHash)
++		if err != nil {
++			return nil, err
++		}
++		if hints != nil {
++			decoded.RouteHints = hints
++		}
+ 	}
+ 	return decoded, nil
+ }
+--- a/netann/node_signer.go
++++ b/netann/node_signer.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"fmt"
+ 
++	"github.com/btcsuite/btcd/btcec/v2"
+ 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+ 	"github.com/lightningnetwork/lnd/keychain"
+ 	"github.com/lightningnetwork/lnd/lnwallet"
+@@ -55,3 +56,6 @@
+ // A compile time check to ensure that NodeSigner implements the MessageSigner
+ // interface.
+ var _ lnwallet.MessageSigner = (*NodeSigner)(nil)
++
++// PubKey returns the identity used as the recipient of private blinded paths.
++func (n *NodeSigner) PubKey() *btcec.PublicKey { return n.keySigner.PubKey() }
+--- a/zpay32/invoice.go
++++ b/zpay32/invoice.go
+@@ -80,6 +80,9 @@
+ 	// fieldTypeB contains blinded payment path information. This field may
+ 	// be repeated to include multiple blinded payment paths in the invoice.
+ 	fieldTypeB = 20
++
++	// Experimental receiver-local blinded routing context, not payment metadata.
++	fieldTypeL = 31
+ 
+ 	// maxInvoiceLength is the maximum total length an invoice can have.
+ 	// This is chosen to be the maximum number of bytes that can fit into a
+@@ -207,6 +210,10 @@
+ 	// Metadata is additional data that is sent along with the payment to
+ 	// the payee.
+ 	Metadata []byte
++
++	// PrivateBlindedRouting is authenticated opaque receiver-local context.
++	// It is not forwarded in the payment onion.
++	PrivateBlindedRouting []byte
+ }
+ 
+ // Amount is a functional option that allows callers of NewInvoice to set the
+@@ -420,3 +427,8 @@
+ 
+ 	return nil
+ }
++
++// WithPrivateBlindedRouting retains encrypted receiver policy in a blinded invoice.
++func WithPrivateBlindedRouting(data []byte) func(*Invoice) {
++	return func(i *Invoice) { i.PrivateBlindedRouting = data }
++}
+--- a/zpay32/encode.go
++++ b/zpay32/encode.go
+@@ -166,6 +166,16 @@
+ 			bufferBase32, fieldTypeH, *invoice.DescriptionHash,
+ 		)
+ 		if err != nil {
++			return err
++		}
++	}
++
++	if invoice.PrivateBlindedRouting != nil {
++		base32, err := bech32.ConvertBits(invoice.PrivateBlindedRouting, 8, 5, true)
++		if err != nil {
++			return err
++		}
++		if err := writeTaggedField(bufferBase32, fieldTypeL, base32); err != nil {
+ 			return err
+ 		}
+ 	}
+--- a/zpay32/decode.go
++++ b/zpay32/decode.go
+@@ -326,6 +326,12 @@
+ 
+ 			invoice.Description, err = parseDescription(base32Data)
+ 
++		case fieldTypeL:
++			if invoice.PrivateBlindedRouting != nil {
++				return fmt.Errorf("duplicate private blinded routing field")
++			}
++			invoice.PrivateBlindedRouting, err = parseMetadata(base32Data)
++
+ 		case fieldTypeM:
+ 			if invoice.Metadata != nil {
+ 				// We skip the field if we have already seen a
+--- /dev/null
++++ b/routing/blinded_source.go
+@@ -0,0 +1,80 @@
++package routing
++
++import (
++	"bytes"
++	"fmt"
++	"math"
++
++	"github.com/btcsuite/btcd/btcec/v2"
++	sphinx "github.com/lightningnetwork/lightning-onion"
++	"github.com/lightningnetwork/lnd/htlcswitch/hop"
++	"github.com/lightningnetwork/lnd/lnwire"
++	"github.com/lightningnetwork/lnd/record"
++	"github.com/lightningnetwork/lnd/routing/route"
++	"github.com/lightningnetwork/lnd/tlv"
++)
++
++// PeelDirectSourceIntro handles a direct blinded invoice whose introduction
++// node is this payer. Only the authenticated local hop is decrypted. The final
++// payload remains opaque, and the actual outgoing channel is returned so the
++// router cannot substitute another link for the encrypted RFQ alias.
++func (s *BlindedPaymentPathSet) PeelDirectSourceIntro(source route.Vertex,
++	processor *sphinx.Router, amount lnwire.MilliSatoshi, height uint32,
++	resolve func(lnwire.ShortChannelID) (*btcec.PublicKey, uint64, error)) (
++	*BlindedPaymentPathSet, uint64, error) {
++
++	if !s.IsIntroNode(source) || len(s.paths) != 1 || processor == nil {
++		return nil, 0, ErrSelfIntro
++	}
++	path := s.paths[0].deepCopy()
++	hops := path.BlindedPath.BlindedHops
++	// NewBlindedPaymentPathSet appends a synthetic NUMS routing target.
++	if len(hops) != 3 || !hops[2].BlindedNodePub.IsEqual(&BlindedPathNUMSKey) {
++		return nil, 0, fmt.Errorf("local introduction requires a direct blinded path")
++	}
++	plain, err := processor.DecryptBlindedHopData(
++		path.BlindedPath.BlindingPoint, hops[0].CipherText,
++	)
++	if err != nil {
++		return nil, 0, err
++	}
++	data, err := record.DecodeBlindedRouteData(bytes.NewReader(plain))
++	if err != nil {
++		return nil, 0, err
++	}
++	if data.ShortChannelID.IsNone() || data.RelayInfo.IsNone() ||
++		data.NextNodeID.IsSome() || data.PathID.IsSome() || amount <= 0 {
++		return nil, 0, fmt.Errorf("invalid local introduction payload")
++	}
++	relay := data.RelayInfo.UnwrapOr(data.RelayInfo.Zero()).Val
++	if path.CltvExpiryDelta <= relay.CltvExpiryDelta ||
++		uint64(height)+uint64(path.CltvExpiryDelta)+uint64(BlockPadding) > math.MaxUint32 {
++		return nil, 0, fmt.Errorf("invalid local introduction expiry")
++	}
++	if err := hop.ValidateBlindedRouteData(data, amount,
++		height+uint32(path.CltvExpiryDelta)+uint32(BlockPadding)); err != nil {
++		return nil, 0, err
++	}
++	next, channel, err := resolve(data.ShortChannelID.UnwrapOr(data.ShortChannelID.Zero()).Val)
++	if err != nil {
++		return nil, 0, err
++	}
++	if next == nil || route.NewVertex(next) == source || channel == 0 {
++		return nil, 0, fmt.Errorf("invalid local introduction channel")
++	}
++	nextPoint, err := processor.NextEphemeral(path.BlindedPath.BlindingPoint)
++	if err != nil {
++		return nil, 0, err
++	}
++	data.NextBlindingOverride.WhenSome(func(point tlv.RecordT[tlv.TlvType8, *btcec.PublicKey]) {
++		nextPoint = point.Val
++	})
++	path.BlindedPath.IntroductionPoint = next
++	path.BlindedPath.BlindingPoint = nextPoint
++	path.BlindedPath.BlindedHops = hops[1:2]
++	path.BaseFee = 0
++	path.ProportionalFeeRate = 0
++	path.CltvExpiryDelta -= relay.CltvExpiryDelta
++	normalized, err := NewBlindedPaymentPathSet([]*BlindedPayment{path})
++	return normalized, channel, err
++}
+--- a/lnrpc/routerrpc/router_backend.go
++++ b/lnrpc/routerrpc/router_backend.go
+@@ -51,6 +51,9 @@
+ 	// SelfNode is the vertex of the node sending the payment.
+ 	SelfNode route.Vertex
+ 
++	// PeelSourceIntro authenticates a direct blinded hop addressed to this payer.
++	PeelSourceIntro func(*routing.BlindedPaymentPathSet, lnwire.MilliSatoshi) (*routing.BlindedPaymentPathSet, uint64, error)
++
+ 	// FetchChannelCapacity is a closure that we'll use the fetch the total
+ 	// capacity of a channel to populate in responses.
+ 	FetchChannelCapacity func(chanID uint64) (btcutil.Amount, error)
+@@ -297,6 +300,7 @@
+ 	// we can properly manipulate.
+ 
+ 	var sourcePubKey route.Vertex
++	outgoingChannels := in.OutgoingChanIds
+ 	if in.SourcePubKey != "" {
+ 		var err error
+ 		sourcePubKey, err = parsePubKey(in.SourcePubKey)
+@@ -354,6 +358,13 @@
+ 	// on whether it is using a blinded path or not.
+ 	if len(in.BlindedPaymentPaths) > 0 {
+ 		blindedPathSet, err = parseBlindedPaymentPaths(in)
++		if err != nil {
++			return nil, err
++		}
++
++		blindedPathSet, outgoingChannels, err = r.prepareSourceIntro(
++			blindedPathSet, sourcePubKey, amt, outgoingChannels,
++		)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -447,8 +458,8 @@
+ 		BlindedPaymentPathSet: blindedPathSet,
+ 	}
+ 
+-	if len(in.OutgoingChanIds) > 0 {
+-		restrictions.OutgoingChannelIDs = in.OutgoingChanIds
++	if len(outgoingChannels) > 0 {
++		restrictions.OutgoingChannelIDs = outgoingChannels
+ 	}
+ 
+ 	// Pass along a last hop restriction if specified.
+@@ -1139,6 +1150,12 @@
+ 		if len(payReq.BlindedPaymentPaths) > 0 {
+ 			pathSet, err := BuildBlindedPathSet(
+ 				payReq.BlindedPaymentPaths,
++			)
++			if err != nil {
++				return nil, err
++			}
++			pathSet, payIntent.OutgoingChannelIDs, err = r.prepareSourceIntro(
++				pathSet, r.SelfNode, payIntent.Amount, payIntent.OutgoingChannelIDs,
+ 			)
+ 			if err != nil {
+ 				return nil, err
+@@ -1908,3 +1925,29 @@
+ 
+ 	return 0, errors.New("unknown failure reason")
+ }
++
++func (r *RouterBackend) prepareSourceIntro(paths *routing.BlindedPaymentPathSet,
++	source route.Vertex, amount lnwire.MilliSatoshi, outgoing []uint64) (*routing.BlindedPaymentPathSet, []uint64, error) {
++	if paths == nil || !paths.IsIntroNode(source) {
++		return paths, outgoing, nil
++	}
++	if source != r.SelfNode || r.PeelSourceIntro == nil {
++		return nil, nil, routing.ErrSelfIntro
++	}
++	normalized, channel, err := r.PeelSourceIntro(paths, amount)
++	if err != nil {
++		return nil, nil, err
++	}
++	if len(outgoing) > 0 {
++		allowed := false
++		for _, id := range outgoing {
++			if id == channel {
++				allowed = true
++			}
++		}
++		if !allowed {
++			return nil, nil, fmt.Errorf("blinded introduction conflicts with outgoing channel restriction")
++		}
++	}
++	return normalized, []uint64{channel}, nil
++}
+--- /dev/null
++++ b/lnrpc/routerrpc/blinded_source_test.go
+@@ -0,0 +1,47 @@
++package routerrpc
++
++import (
++	"bytes"
++	"testing"
++
++	"github.com/btcsuite/btcd/btcec/v2"
++	sphinx "github.com/lightningnetwork/lightning-onion"
++	"github.com/lightningnetwork/lnd/lnwire"
++	"github.com/lightningnetwork/lnd/routing"
++	"github.com/lightningnetwork/lnd/routing/route"
++	"github.com/stretchr/testify/require"
++)
++
++func TestNativeInteropSourceIntroductionRestriction(t *testing.T) {
++	key, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
++	other, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{2}, 32))
++	pathSet, err := routing.NewBlindedPaymentPathSet([]*routing.BlindedPayment{{
++		BlindedPath: &sphinx.BlindedPath{
++			IntroductionPoint: key.PubKey(), BlindingPoint: other.PubKey(),
++			BlindedHops: []*sphinx.BlindedHopInfo{
++				{BlindedNodePub: key.PubKey()}, {BlindedNodePub: other.PubKey()},
++			},
++		},
++	}})
++	require.NoError(t, err)
++	backend := &RouterBackend{SelfNode: route.NewVertex(key.PubKey())}
++	_, _, err = backend.prepareSourceIntro(pathSet, backend.SelfNode, 75000, nil)
++	require.ErrorIs(t, err, routing.ErrSelfIntro)
++	backend.PeelSourceIntro = func(got *routing.BlindedPaymentPathSet,
++		amount lnwire.MilliSatoshi) (*routing.BlindedPaymentPathSet, uint64, error) {
++		require.Same(t, pathSet, got)
++		require.EqualValues(t, 75000, amount)
++		return pathSet, 42, nil
++	}
++	_, ids, err := backend.prepareSourceIntro(pathSet, backend.SelfNode, 75000, nil)
++	require.NoError(t, err)
++	require.Equal(t, []uint64{42}, ids)
++	_, ids, err = backend.prepareSourceIntro(pathSet, backend.SelfNode, 75000, []uint64{42, 43})
++	require.NoError(t, err)
++	require.Equal(t, []uint64{42}, ids)
++	_, _, err = backend.prepareSourceIntro(pathSet, backend.SelfNode, 75000, []uint64{43})
++	require.ErrorContains(t, err, "restriction")
++	backend.SelfNode = route.NewVertex(other.PubKey())
++	_, _, err = backend.prepareSourceIntro(pathSet, route.NewVertex(key.PubKey()), 75000, nil)
++	require.ErrorIs(t, err, routing.ErrSelfIntro)
++}
+--- a/rpcserver.go
++++ b/rpcserver.go
+@@ -700,7 +700,23 @@
+ 
+ 	routerBackend := &routerrpc.RouterBackend{
+ 		SelfNode: selfNode.PubKeyBytes,
+-		Clock:    clock.NewDefaultClock(),
++		PeelSourceIntro: func(paths *routing.BlindedPaymentPathSet, amount lnwire.MilliSatoshi) (*routing.BlindedPaymentPathSet, uint64, error) {
++			_, height, err := s.cc.ChainIO.GetBestBlock()
++			if err != nil {
++				return nil, 0, err
++			}
++			return paths.PeelDirectSourceIntro(selfNode.PubKeyBytes, s.sphinxOnionMsg, amount, uint32(height),
++				func(id lnwire.ShortChannelID) (*btcec.PublicKey, uint64, error) {
++					link, err := s.htlcSwitch.GetLinkByShortID(id)
++					if err != nil {
++						return nil, 0, err
++					}
++					peer := link.PeerPubKey()
++					pub, err := btcec.ParsePubKey(peer[:])
++					return pub, link.ShortChanID().ToUint64(), err
++				})
++		},
++		Clock: clock.NewDefaultClock(),
+ 		FetchChannelCapacity: func(chanID uint64) (btcutil.Amount,
+ 			error) {
+ 
+@@ -5847,6 +5863,25 @@
+ 		return nil, err
+ 	}
+ 
++	if blind && len(routeHints) > 0 {
++		if len(blindingRestrictions.IncomingChainedChannels) > 0 {
++			return nil, fmt.Errorf("explicit blinded hints cannot be combined with chained channel restrictions")
++		}
++		if len(routeHints) > int(blindingRestrictions.MaxNumPaths) {
++			return nil, fmt.Errorf("explicit blinded hints exceed requested path count")
++		}
++		for _, path := range routeHints {
++			if len(path) < int(blindingRestrictions.MinDistanceFromIntroNode) {
++				return nil, fmt.Errorf("explicit blinded hints have too few real hops")
++			}
++			for _, hint := range path {
++				if blindingRestrictions.NodeOmissionSet.Contains(route.NewVertex(hint.NodeID)) {
++					return nil, fmt.Errorf("explicit blinded hint uses an omitted node")
++				}
++			}
++		}
++	}
++
+ 	var blindedPathCfg *invoicesrpc.BlindedPathConfig
+ 	if blind {
+ 		bpConfig := r.server.cfg.Routing.BlindedPaths

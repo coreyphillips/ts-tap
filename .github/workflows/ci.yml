@@ -63,7 +63,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [standard, watchtower, interactive]
+        scenario:
+          [
+            standard,
+            watchtower,
+            watchtower-timeout,
+            watchtower-success,
+            interactive,
+            interactive-custody
+          ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
@@ -93,6 +101,10 @@ jobs:
             scenario: matrix
           - repair: '0'
             scenario: blinded
+          - repair: '1'
+            scenario: asset-blinded
+          - repair: '1'
+            scenario: owner-close
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020

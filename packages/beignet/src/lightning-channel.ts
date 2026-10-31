@@ -1,4 +1,7 @@
-import { prepareNativeAssetSweep } from './lightning-recovery';
+import {
+	prepareNativeAssetSweep,
+	prepareNativeAssetRevokedChild
+} from './lightning-recovery';
 import * as native from 'beignet/lightning';
 import {
 	asset,
@@ -14,6 +17,9 @@ import {
 type State = native.channel.IChannelState;
 type AuxiliaryProvider = native.channel.IChannelAuxiliaryProvider;
 type Context = native.channel.IAuxiliaryCommitmentContext;
+type ChildCommitmentData = native.channel.IAuxiliaryCommitmentData;
+const scopedChildCustody = (state: Readonly<State>): boolean =>
+	native.channel.isRevokedChildCustodyChannel(state.channelType);
 type Signing = native.channel.IAuxiliarySigningContext;
 type Meta = native.channel.IHtlcOutputWithMeta;
 const { HtlcDirection, ChannelRole } = native.channel;
@@ -314,8 +320,14 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 		const tx = coreTx(transaction);
 		for (const output of outputList(bundle.commitment))
 			output.proof.anchorTx = tx;
+		const secondLevelRevocationKey = scopedChildCustody(state)
+			? context.resolveSecondLevelRevocationKey?.(transaction)
+			: undefined;
+		if (secondLevelRevocationKey)
+			keys.parseCompressedPubKey(secondLevelRevocationKey);
 		const secondLevelLeaves = new Map<string, native.script.ITaprootAuxLeaf>();
 		for (const meta of assetHtlcs) {
+			if (scopedChildCustody(state) && !secondLevelRevocationKey) continue;
 			const second = this.secondLevel(
 				state,
 				side,
@@ -323,7 +335,8 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 				meta,
 				bundle.commitment,
 				tx,
-				data
+				data,
+				secondLevelRevocationKey
 			);
 			const leaf = tapsend.allocationAuxLeaf(second.allocation);
 			secondLevelLeaves.set(htlcKey(meta), leaf);
@@ -339,7 +352,13 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 		return {
 			customData: cmsg.encodeCommitment(bundle.commitment),
 			outputLeaves,
-			secondLevelLeaves
+			secondLevelLeaves,
+			...(secondLevelRevocationKey
+				? {
+						secondLevelRevocationKey,
+						secondLevelCommitmentTxid: transaction.getId()
+				  }
+				: {})
 		};
 	}
 	private secondLevel(
@@ -349,20 +368,24 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 		meta: Meta,
 		commitment: cmsg.Commitment,
 		tx: proof.MsgTx,
-		features: tapchannel.StxoFeatures
+		features: tapchannel.StxoFeatures,
+		secondLevelRevocationKey?: Buffer
 	): tapchannel.PreparedSecondLevel {
 		const delay =
 			side === 'local'
 				? state.remoteConfig.toSelfDelay
 				: state.localConfig.toSelfDelay;
+		if (scopedChildCustody(state) && !secondLevelRevocationKey)
+			throw new Error(
+				'Asset child custody requires its exact scoped revocation key'
+			);
+		const revocation = secondLevelRevocationKey ?? channelKeys.revocationPubkey;
 		const output = native.script.buildTaprootSecondLevelOutput(
-			channelKeys.revocationPubkey,
+			revocation,
 			channelKeys.localDelayedPubkey,
 			delay
 		);
-		const tree = tapchannel.createScriptTree(channelKeys.revocationPubkey, [
-			output.delay
-		]);
+		const tree = tapchannel.createScriptTree(revocation, [output.delay]);
 		const offered =
 			(meta.direction === HtlcDirection.OFFERED) === (side === 'local');
 		return tapchannel.prepareSecondLevelHtlc({
@@ -400,6 +423,15 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 			const meta =
 				built.htlcOutputs[built.result.outputMap.htlcOriginalIndices[position]];
 			if (!assetsForHtlc(commitment, meta).length) return [];
+			const child = built.auxiliary as ChildCommitmentData;
+			if (
+				scopedChildCustody(state) &&
+				(!child.secondLevelRevocationKey ||
+					child.secondLevelCommitmentTxid !== built.result.tx.getId())
+			)
+				throw new Error(
+					'Asset child signing scope differs from its exact commitment'
+				);
 			const prepared = this.secondLevel(
 				state,
 				side,
@@ -407,7 +439,8 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 				meta,
 				commitment,
 				coreTx(built.result.tx),
-				data
+				data,
+				scopedChildCustody(state) ? child.secondLevelRevocationKey : undefined
 			);
 			const offered =
 				(meta.direction === HtlcDirection.OFFERED) === (side === 'local');
@@ -479,6 +512,19 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 			return false;
 		}
 	}
+	prepareRevokedChild(
+		context: native.channel.IAuxiliaryRevokedChildContext
+	): Buffer {
+		const data = funding(context.state);
+		return prepareNativeAssetRevokedChild(context, {
+			chainParamsHrp: this.chainParamsHrp,
+			destination: data.destination,
+			funding: data.channel,
+			stxo: data.stxo,
+			spender: data.spender
+		});
+	}
+
 	prepareSweep(
 		context: native.channel.IAuxiliarySweepContext
 	): native.channel.IAuxiliarySweepResult {

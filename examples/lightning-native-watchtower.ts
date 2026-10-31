@@ -4,9 +4,10 @@ import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { generateMnemonic } from 'beignet';
+import { mnemonicToSeedSync } from 'bip39';
 import * as native from 'beignet/lightning';
 import { Transaction } from 'bitcoinjs-lib';
-import { asset } from 'ts-tap';
+import { asset, encoding } from 'ts-tap';
 import {
 	BeignetLightningStore,
 	NativeAssetWatchtowerServer,
@@ -26,6 +27,13 @@ import {
 } from './lightning-native';
 
 const main = async (): Promise<void> => {
+	const childKind = process.env.NATIVE_TOWER_CHILD_RECOVERY;
+	assert(
+		childKind === undefined ||
+			childKind === 'timeout' ||
+			childKind === 'success'
+	);
+	const childRecovery = childKind !== undefined;
 	assert.equal(
 		(await bitcoin<{ chain: string }>('getblockchaininfo')).chain,
 		'regtest'
@@ -39,6 +47,7 @@ const main = async (): Promise<void> => {
 	unwrap(await towerWallet.refreshWallet({}));
 	let pauseSponsoredBroadcast = true;
 	let breachTxid = '';
+	let childTxid = '';
 	let sponsorshipSelections = 0;
 	let allowed = '';
 	const firstBlock = await bitcoin<number>('getblockcount');
@@ -69,6 +78,7 @@ const main = async (): Promise<void> => {
 			return selectFees(...args);
 		};
 		const server = new NativeAssetWatchtowerServer({
+			allowRevokedChildCustody: childRecovery,
 			transport,
 			store: durable,
 			feeSponsorship: {
@@ -81,6 +91,21 @@ const main = async (): Promise<void> => {
 			acceptClient: (peer) => peer.toString('hex') === allowed,
 			startHeight: firstBlock,
 			chain: {
+				getTransaction: async (txid) => {
+					try {
+						return Buffer.from(
+							await bitcoin<string>('getrawtransaction', [txid]),
+							'hex'
+						);
+					} catch (error) {
+						if (
+							error instanceof Error &&
+							/No such mempool|not found/.test(error.message)
+						)
+							return undefined;
+						throw error;
+					}
+				},
 				height: () => bitcoin<number>('getblockcount'),
 				blockHash: (height) => bitcoin<string>('getblockhash', [height]),
 				blockTransactions: async (height) => {
@@ -98,7 +123,11 @@ const main = async (): Promise<void> => {
 					if (
 						pauseSponsoredBroadcast &&
 						tx.ins.length > 1 &&
-						Buffer.from(tx.ins[0].hash).reverse().toString('hex') === breachTxid
+						tx.ins.some((input) =>
+							[breachTxid, childTxid].includes(
+								Buffer.from(input.hash).reverse().toString('hex')
+							)
+						)
 					)
 						throw new Error('Sponsored publication paused for restart');
 					return bitcoin('sendrawtransaction', [raw.toString('hex')]);
@@ -134,6 +163,7 @@ const main = async (): Promise<void> => {
 		const walletA = await makeWallet('towerAlice', seedA),
 			walletB = await makeWallet('towerBob', seedB);
 		const towerOptions = {
+			allowRevokedChildCustody: childRecovery,
 			watchtowers: [Buffer.from(tower.node.getNodeId(), 'hex')],
 			watchtowerFeeRates: [1, 2, 5]
 		};
@@ -148,7 +178,8 @@ const main = async (): Promise<void> => {
 			'tower-bob',
 			seedB,
 			walletB,
-			join(directory, 'bob.sqlite')
+			join(directory, 'bob.sqlite'),
+			{ allowRevokedChildCustody: childRecovery }
 		);
 		hosts.push(alice, bob);
 		allowed = alice.node.getNodeId();
@@ -168,8 +199,56 @@ const main = async (): Promise<void> => {
 		await alice.adapter.minter.waitForConfirmation(batch.batchId);
 		const [minted] = await alice.adapter.minter.listAssets(),
 			id = Buffer.from(minted.assetId, 'hex');
-		const opened = await open(alice, bob, id, 0n);
+		const opened = await open(alice, bob, id, childRecovery ? 50_000_000n : 0n);
+		assert.equal(
+			native.channel.isRevokedChildCustodyChannel(
+				bob.node.getRawChannel(opened.channelId)!.getFullState().channelType
+			),
+			childRecovery
+		);
 		await pay(alice, bob, opened.channelId, id, 100n);
+		const preimage = Buffer.alloc(32, 37),
+			paymentHash = encoding.sha256(preimage);
+		const receiver = childKind === 'success' ? bob : alice;
+		const sender = childKind === 'success' ? alice : bob;
+		if (childRecovery) {
+			const invoice = await receiver.adapter.lightning.payments.createInvoice({
+				peer: Buffer.from(sender.node.getNodeId(), 'hex'),
+				asset: { assetId: id },
+				amount: 75n,
+				hold: true,
+				paymentHash
+			});
+			await sender.adapter.lightning.payments.payInvoice({
+				channelId: opened.channelId,
+				asset: { assetId: id },
+				invoice: invoice.bolt11,
+				maxFeeMsat: 0n
+			});
+			await until('held custody HTLC committed', () =>
+				[alice, bob].every((host) =>
+					[
+						...host.node
+							.getRawChannel(opened.channelId)!
+							.getFullState()
+							.htlcs.values()
+					].some(
+						(htlc) =>
+							htlc.auxiliaryAmount === 75n &&
+							htlc.state === native.channel.HtlcState.COMMITTED
+					)
+				)
+			);
+			await until('held custody invoice accepted', () =>
+				receiver.node
+					.listHoldInvoices()
+					.some(
+						(heldInvoice) =>
+							heldInvoice.paymentHash === paymentHash.toString('hex') &&
+							heldInvoice.state === 'ACCEPTED'
+					)
+			);
+		}
 		await until('settled commitment before capture', () =>
 			[alice, bob].every((host) => {
 				const current = host.node.getRawChannel(opened.channelId)!;
@@ -184,7 +263,105 @@ const main = async (): Promise<void> => {
 		assert.ok(plan.ok);
 		const breach = Transaction.fromBuffer(plan.commitmentTx);
 		breachTxid = breach.getId();
-		await pay(alice, bob, opened.channelId, id, 25n);
+		let ownerChild: Transaction | undefined;
+		let ownerFeeAction: string | undefined;
+		if (childRecovery) {
+			const state = native.storage.deserializeChannelState(
+				native.storage.serializeChannelState(channel.getFullState())
+			);
+			state.auxiliaryProvider = bob.adapter.lightning.payments.provider;
+			const channelIndex = bob.storage.loadChannelKeyIndex(
+				opened.channelId.toString('hex')
+			);
+			assert.notEqual(channelIndex, null);
+			const keys = native.keys.deriveChannelKeys(
+				native.keys.bip32RootFromSeed(mnemonicToSeedSync(seedB)),
+				1,
+				channelIndex!
+			);
+			assert(
+				keys.channelBasepoints.htlcBasepoint.equals(
+					state.localBasepoints.htlcBasepoint
+				)
+			);
+			const tracked = native.chain.classifyOutputs(
+				breach,
+				state,
+				native.chain.CommitmentType.OUR_COMMITMENT,
+				state.localCommitmentNumber
+			);
+			const resolutions = native.chain.resolveOurCommitmentOutputs(
+				state,
+				tracked,
+				state.localCommitmentNumber,
+				bob.destination,
+				1,
+				new Map([[paymentHash.toString('hex'), preimage]]),
+				keys.delayedPaymentBasepointSecret,
+				keys.htlcBasepointSecret,
+				state.remoteHtlcSignatures
+			);
+			const output = resolutions.find(
+				(item) =>
+					item.trackedOutput.outputType ===
+					(childKind === 'success'
+						? native.chain.OutputType.RECEIVED_HTLC
+						: native.chain.OutputType.OFFERED_HTLC)
+			);
+			assert(output?.spendTx && output.witness);
+			ownerFeeAction = `asset-htlc:${opened.channelId.toString(
+				'hex'
+			)}:${breachTxid}:${output.trackedOutput.outputIndex}`;
+			for (let attempt = 0; attempt < 4; attempt++) {
+				unwrap(await walletB.refreshWallet({}));
+				try {
+					const selected = await bob.fundingProvider.selectFeeBumpInputs(
+						1000n,
+						500,
+						{
+							fixedOutputs: true,
+							feeActionId: ownerFeeAction,
+							maxFeeSatoshis: 3000n
+						}
+					);
+					ownerChild = native.chain.attachFeeInputsToZeroFeeHtlcTx({
+						htlcTx: output.spendTx,
+						htlcWitness: output.witness,
+						walletInputs: selected.inputs,
+						changeScript: selected.changeScript,
+						feeratePerVbyte: 2,
+						fixedOutputs: true,
+						maxFeeSatoshis: selected.maxFeeSatoshis
+					}).tx;
+					ownerChild.ins.push(ownerChild.ins.shift()!);
+					selected.inputs.forEach((input, index) =>
+						ownerChild!.setWitness(
+							index,
+							input.signWitness(ownerChild!, index, input.value)
+						)
+					);
+					break;
+				} catch (error) {
+					if (
+						!(
+							error &&
+							typeof error === 'object' &&
+							'code' in error &&
+							error.code === 'FEE_PREPARATION_PENDING'
+						)
+					)
+						throw error;
+					await mine();
+				}
+			}
+			assert(ownerChild, 'Owner child fees must be prepared');
+			childTxid = ownerChild.getId();
+			assert(
+				childKind === 'success'
+					? receiver.node.settleHeldHtlc(paymentHash, preimage)
+					: receiver.node.cancelHoldInvoice(paymentHash)
+			);
+		} else await pay(alice, bob, opened.channelId, id, 25n);
 		await until('settled commitment before offline protection', () =>
 			[alice, bob].every((host) => {
 				const current = host.node.getRawChannel(opened.channelId)!;
@@ -200,6 +377,21 @@ const main = async (): Promise<void> => {
 				.watchtower!.getHealth()
 				.every((t) => t.pending === 0 && t.acknowledged > 0);
 		});
+		if (childRecovery) {
+			assert(
+				alice.adapter.lightning
+					.watchtower!.getHealth()
+					.some((health) => health.scopedCustodyAcknowledged > 0)
+			);
+			assert.equal(
+				alice.node.buildAuxiliaryJusticePackage(
+					opened.channelId,
+					breach.toBuffer(),
+					[1]
+				).childCustody?.length,
+				1
+			);
+		}
 		assert.ok(
 			alice.adapter.lightning.watchtower!.recover(
 				opened.channelId,
@@ -208,17 +400,22 @@ const main = async (): Promise<void> => {
 			'The exact revoked commitment must have a durable backup'
 		);
 		assert.ok(
-			alice.node
-				.buildAuxiliaryJusticePackage(
-					opened.channelId,
-					breach.toBuffer(),
-					[1, 2, 5]
-				)
-				.sweeps.some((sweep) => !!sweep.feeSponsorship),
+			childRecovery ||
+				alice.node
+					.buildAuxiliaryJusticePackage(
+						opened.channelId,
+						breach.toBuffer(),
+						[1, 2, 5]
+					)
+					.sweeps.some((sweep) => !!sweep.feeSponsorship),
 			'The captured breach must include a low-value sponsor-ready asset remedy'
 		);
 		alice.adapter.lightning.close();
 		alice.node.destroy();
+		if (childRecovery) {
+			bob.adapter.lightning.close();
+			bob.node.destroy();
+		}
 		tower.close();
 		tower = await startTower();
 		console.log(
@@ -226,11 +423,33 @@ const main = async (): Promise<void> => {
 		);
 		await bitcoin('sendrawtransaction', [breach.toHex()]);
 		await mine();
+		if (ownerChild) {
+			const height = await bitcoin<number>('getblockcount');
+			if (ownerChild.locktime >= height)
+				await mine(ownerChild.locktime - height + 1);
+			await bitcoin('sendrawtransaction', [ownerChild.toHex()]);
+			await mine();
+			assert.equal(
+				await bitcoin('gettxout', [
+					breachTxid,
+					ownerChild.ins[ownerChild.ins.length - 1].index,
+					true
+				]),
+				null
+			);
+			console.log(
+				'The revoked owner confirmed its HTLC child with a reordered fee input before the tower scanned the breach.'
+			);
+		}
 		const preparedAttempts = () =>
 			tower.store.transaction((store) =>
 				store
 					.keys('asset-tower-server/')
-					.filter((key) => /\/sponsorship\/[0-9a-f]{64}\/[0-9]+$/.test(key))
+					.filter((key) =>
+						/\/sponsorship\/(?:child\/[0-9a-f]{64}\/)?[0-9a-f]{64}\/[0-9]+$/.test(
+							key
+						)
+					)
 					.map((key) => JSON.parse(store.get(key)!))
 					.filter((record) => !!record.transaction)
 			);
@@ -240,12 +459,24 @@ const main = async (): Promise<void> => {
 			await mine();
 		}
 		const prepared = preparedAttempts();
-		assert.equal(
-			prepared.length,
-			1,
+		assert.ok(
+			prepared.length >= 1,
 			'A signed sponsored remedy must be durable before the tower restart'
 		);
-		const sponsoredTxid = Transaction.fromHex(prepared[0].transaction).getId();
+		const preparedRemedy = prepared.find((record) =>
+			Transaction.fromHex(record.transaction).ins.some(
+				(input) =>
+					Buffer.from(input.hash).reverse().toString('hex') ===
+					(childRecovery ? childTxid : breachTxid)
+			)
+		);
+		assert(
+			preparedRemedy,
+			'The expected asset source must have a durable sponsored remedy'
+		);
+		const sponsoredTxid = Transaction.fromHex(
+			preparedRemedy.transaction
+		).getId();
 		assert.ok(
 			sponsorshipSelections >= 2,
 			'A bounded fee coin must be prepared'
@@ -277,12 +508,30 @@ const main = async (): Promise<void> => {
 			);
 			return actions.length > 0 && actions.every((action) => action.complete);
 		});
+		if (ownerFeeAction) {
+			const ownerJournal = new native.storage.SqliteStorage(bob.database);
+			ownerJournal.open();
+			try {
+				const ownerProvider = new native.wallet.WalletFundingProvider(walletB, {
+					fixedOutputFees: {
+						storage: ownerJournal,
+						maxFeeSatoshis: 10_000n,
+						maxTotalFeeSatoshis: 1_000_000n,
+						maxPreparationFeeSatoshis: 10_000n,
+						feeCoinCount: 4
+					}
+				});
+				await ownerProvider.retireFixedOutputFeeAction(ownerFeeAction);
+			} finally {
+				ownerJournal.close();
+			}
+		}
 		alice = await startHost(
 			'tower-alice-restored',
 			seedA,
 			walletA,
 			join(directory, 'alice.sqlite'),
-			towerOptions
+			{ ...towerOptions, autoReconnect: false }
 		);
 		hosts[0] = alice;
 		assert.ok(

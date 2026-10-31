@@ -36,9 +36,9 @@ import { createBeignetAdapter } from '@ts-tap/beignet';
 // wallet is a connected, funded Beignet Wallet.
 const tap = createBeignetAdapter(wallet);
 await tap.minter.queue({
-  name: 'Credits',
-  type: asset.AssetType.Normal,
-  amount: 1000n
+	name: 'Credits',
+	type: asset.AssetType.Normal,
+	amount: 1000n
 });
 const batch = await tap.minter.finalize({ feeRate: 1 });
 // On regtest, mine a block before waiting.
@@ -57,21 +57,21 @@ The on-chain scope is tracked in [#13](https://github.com/coreyphillips/ts-tap/i
 and [#19](https://github.com/coreyphillips/ts-tap/issues/19). Issue checkboxes
 refer to merged code; a proposed change is not marked as merged evidence.
 
-| Layer | Implementation | Validation |
-| --- | --- | --- |
-| encoding, asset, address | Codecs, validation, V0/V1/V2 addresses | Pinned Go vectors; URI comparison with Go 1.27.3 |
-| mssmt | Full and compacted trees, synchronous in-memory computation | Pinned tree vectors on both implementations |
-| commitment, proof | Creation, full verification, STXO/spender and exclusion proofs | Pinned vectors and constructed proof files |
-| tapscript, vm | Virtual transactions, BIP 341/342 signing and execution | VM vectors and invalid-witness tests |
-| tappsbt | Packet codecs and constructors | Byte-exact pinned vectors |
-| tapsend | Allocation, funding, change, passive assets, burns, signing, commitments | V0/V1/V2 sends, splits, merges and proof verification |
-| tapgarden | Resumable normal/collectible/group minting and reissuance | Mint stage restarts and Beignet examples |
-| tapfreighter | Resumable send/receive/burn, import/export and balances | Stage restarts, reservation races, proof rejection |
-| stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | In-memory implementations; outpoint identity and spent state |
-| couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format tests, ECIES tests and tapd interoperability |
-| Beignet | Keys, signers, funding, Electrum, anchor protection | Actual Wallet tests and live regtest workflows |
-| RFQ | V1 request/accept/reject codecs, fixed-point arithmetic, quote validation and native peer client | Pinned Go wire/math fixtures, bounded requests and replay tests |
-| Native Lightning | Asset funding, commitment persistence, payment settlement and close recovery | Go encodings, native node and SQLite tests, virtual signatures and verified proof chains |
+| Layer                    | Implementation                                                                                   | Validation                                                                               |
+| ------------------------ | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| encoding, asset, address | Codecs, validation, V0/V1/V2 addresses                                                           | Pinned Go vectors; URI comparison with Go 1.27.3                                         |
+| mssmt                    | Full and compacted trees, synchronous in-memory computation                                      | Pinned tree vectors on both implementations                                              |
+| commitment, proof        | Creation, full verification, STXO/spender and exclusion proofs                                   | Pinned vectors and constructed proof files                                               |
+| tapscript, vm            | Virtual transactions, BIP 341/342 signing and execution                                          | VM vectors and invalid-witness tests                                                     |
+| tappsbt                  | Packet codecs and constructors                                                                   | Byte-exact pinned vectors                                                                |
+| tapsend                  | Allocation, funding, change, passive assets, burns, signing, commitments                         | V0/V1/V2 sends, splits, merges and proof verification                                    |
+| tapgarden                | Resumable normal/collectible/group minting and reissuance                                        | Mint stage restarts and Beignet examples                                                 |
+| tapfreighter             | Resumable send/receive/burn, import/export and balances                                          | Stage restarts, reservation races, proof rejection                                       |
+| stores                   | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts                 | In-memory implementations; outpoint identity and spent state                             |
+| couriers                 | Universe REST and authenticated mailbox, V2 encrypted fragments                                  | Wire-format tests, ECIES tests and tapd interoperability                                 |
+| Beignet                  | Keys, signers, funding, Electrum, anchor protection                                              | Actual Wallet tests and live regtest workflows                                           |
+| RFQ                      | V1 request/accept/reject codecs, fixed-point arithmetic, quote validation and native peer client | Pinned Go wire/math fixtures, bounded requests and replay tests                          |
+| Native Lightning         | Asset funding, commitment persistence, payment settlement and close recovery                     | Go encodings, native node and SQLite tests, virtual signatures and verified proof chains |
 
 ### Native asset Lightning
 
@@ -115,10 +115,15 @@ The native Beignet integration does not require a separate tapd/lnd backend.
   storage for a node that must survive termination; memory stores are for tests.
 - MS-SMT computation remains synchronous. Trees are reconstructed from stored
   assets and proofs, so there is no hidden database I/O in tree traversal.
-- Native asset channels require the companion Beignet branch. Blinded payment
-  paths, dual-funded asset opens and standard external watchtower V1 blobs are
-  unsupported. Operating a universe server, federation synchronization and npm
-  publication remain outside this scope.
+- Native asset channels require the pinned companion Beignet branch. They support
+  blinded payments, native interactive funding and splicing, and asset-aware
+  external towers. Offline revoked-child tower recovery requires explicit scoped
+  custody of that state's Bitcoin and assets. Default tower packages remain
+  destination-bound and cover first-level outputs. Standard external watchtower
+  V1 blobs cannot carry asset recovery. See the [Lightning integration](docs/lightning.md)
+  for negotiated modes, custody configuration and upstream compatibility.
+- Operating a universe server, federation synchronization and npm publication
+  remain outside this scope.
 
 ## Test vectors
 

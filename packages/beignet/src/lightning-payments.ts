@@ -41,6 +41,7 @@ export interface NativeAssetReceiveOptions {
 	expirySeconds?: number;
 	/** Explicit RFQ lifetime. Invoice validity is still bounded by expirySeconds. */
 	quoteLifetimeSeconds?: number;
+	/** Final delay advertised by both invoice and path, at least the native receiver minimum. */
 	minFinalCltvExpiry?: number;
 	routingFeeBaseMsat?: number;
 	routingFeePpm?: number;
@@ -693,7 +694,11 @@ export class NativeAssetPayments {
 				feeBaseMsat: params.routingFeeBaseMsat ?? 0,
 				feeProportionalMillionths: params.routingFeePpm ?? 0,
 				cltvExpiryDelta:
-					(params.routingCltvDelta ?? 40) + (params.minFinalCltvExpiry ?? 18),
+					(params.routingCltvDelta ?? 40) +
+					Math.max(
+						params.minFinalCltvExpiry ?? 0,
+						native.invoice.DEFAULT_MIN_FINAL_CLTV_EXPIRY
+					),
 				htlcMinimumMsat: 1n,
 				htlcMaximumMsat: maximum
 			}
@@ -768,7 +773,10 @@ export class NativeAssetPayments {
 			amountMsat: milliSatoshi,
 			description: params.description ?? `Asset payment of ${params.amount}`,
 			expiry,
-			minFinalCltvExpiry: params.minFinalCltvExpiry,
+			minFinalCltvExpiry: Math.max(
+				params.minFinalCltvExpiry ?? 0,
+				native.invoice.DEFAULT_MIN_FINAL_CLTV_EXPIRY
+			),
 			omitAutomaticRoutingHints: true,
 			blindedPaymentPaths: params.useBlindedPaths
 				? (pathId): native.onion.IBlindedPaymentPath[] =>

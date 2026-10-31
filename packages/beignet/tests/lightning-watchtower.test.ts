@@ -682,21 +682,48 @@ describe('Native asset external watchtower', () => {
 				mutation(changed);
 				expect(await select(changed)).to.equal(undefined);
 			}
-			const unprovenFee = bitcoin.Transaction.fromHex(previous.toHex());
-			unprovenFee.outs[0].script = Buffer.from('5120' + '22'.repeat(32), 'hex');
+			const taprootFee = bitcoin.Transaction.fromHex(previous.toHex());
+			taprootFee.outs[0].script = bitcoin.payments.p2tr({
+				internalPubkey: feePublic.subarray(1)
+			}).output!;
 			feeTransactions.set(
-				unprovenFee.getId(),
-				proof.decodeTx(unprovenFee.toBuffer())
+				taprootFee.getId(),
+				proof.decodeTx(taprootFee.toBuffer())
 			);
-			const badFeeInput = bitcoin.Transaction.fromHex(funded.toHex());
-			badFeeInput.ins[1].hash = unprovenFee.getHash();
+			const sponsoredByTaproot = bitcoin.Transaction.fromHex(funded.toHex());
+			sponsoredByTaproot.ins[1].hash = taprootFee.getHash();
+			const feeDigest = sponsoredByTaproot.hashForWitnessV1(
+				1,
+				[parent.outs[template.ins[0].index].script, taprootFee.outs[0].script],
+				[parent.outs[template.ins[0].index].value, taprootFee.outs[0].value],
+				0
+			);
+			const feeSignature = Buffer.from(
+				keys.ecc.signSchnorr(
+					feeDigest,
+					native.script.tweakTaprootKeyPathPrivkey(feeSecret, Buffer.alloc(0))
+				)
+			);
+			sponsoredByTaproot.setWitness(1, [feeSignature]);
+			expect(
+				keys.ecc.verifySchnorr(
+					feeDigest,
+					taprootFee.outs[0].script.subarray(2),
+					feeSignature
+				)
+			).equal(true);
+			expect((await select(sponsoredByTaproot))!.toString('hex')).equal(
+				sponsored.auxiliaryData
+			);
+			const wrongFee = bitcoin.Transaction.fromHex(sponsoredByTaproot.toHex());
+			wrongFee.ins[1].index = 999;
 			let feeError: unknown;
 			try {
-				await select(badFeeInput);
+				await select(wrongFee);
 			} catch (error) {
 				feeError = error;
 			}
-			expect(String(feeError)).to.include('must be P2WPKH');
+			expect(String(feeError)).include('authenticated transaction');
 			const observer = recovery as unknown as {
 				observe(
 					id: Buffer,

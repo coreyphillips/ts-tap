@@ -103,6 +103,8 @@ const main = async (): Promise<void> => {
 		bob.node.destroy();
 		const options = {
 			nativeTaprootFunding: true,
+			allowRevokedChildCustody:
+				process.env.NATIVE_INTERACTIVE_CHILD_CUSTODY === '1',
 			autoReconnect: false,
 			interactiveFunding: {
 				accept: async (
@@ -166,6 +168,13 @@ const main = async (): Promise<void> => {
 				})
 			);
 			for (const host of [alice, bob]) {
+				assert.equal(
+					native.channel.isRevokedChildCustodyChannel(
+						host.node.getRawChannel(channelId)!.getFullState().channelType
+					),
+					options.allowRevokedChildCustody,
+					'Interactive funding changed its child custody mode'
+				);
 				assert(
 					native.channel.isFixedAssetHtlcChannel(
 						host.node.getRawChannel(channelId)!.getFullState().channelType

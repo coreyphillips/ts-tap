@@ -144,7 +144,8 @@ function treeFromBitcoinWitness(
 function commitmentSpendTree(
 	context: Context,
 	input: Input,
-	channel: ChannelKeys
+	channel: ChannelKeys,
+	sourceOutPoint?: asset.OutPoint
 ): SpendTree {
 	const htlc =
 		input.kind.startsWith('htlc_') || input.kind.startsWith('second_level_');
@@ -164,7 +165,16 @@ function commitmentSpendTree(
 		const source =
 			input.sourceTransaction ??
 			fail('second-level parent transaction is missing');
-		const witness = source.ins.find((vin) => vin.witness.length >= 2)?.witness;
+		if (!sourceOutPoint)
+			return fail('second-level commitment outpoint is unavailable');
+		const matches = source.ins.filter(
+			(vin) =>
+				Buffer.from(vin.hash).equals(sourceOutPoint.hash) &&
+				vin.index === sourceOutPoint.index
+		);
+		if (matches.length !== 1)
+			return fail('second-level commitment input is missing or duplicated');
+		const witness = matches[0].witness;
 		if (!witness || witness.length < 2)
 			return fail('second-level Bitcoin witness is unavailable');
 		return treeFromBitcoinWitness(
@@ -199,7 +209,7 @@ function commitmentSpendTree(
 }
 
 function signInput(
-	context: Context,
+	context: Pick<Context, 'sign'>,
 	input: Input,
 	packet: tappsbt.VPacket,
 	index: number,
@@ -235,6 +245,15 @@ function signInput(
 	return tapchannel.signatureWitness(request, signature);
 }
 
+function childRevocationKey(context: Context, channel: ChannelKeys): Buffer {
+	if (!native.channel.isRevokedChildCustodyChannel(context.state.channelType))
+		return channel.revocation;
+	return (
+		context.secondLevelRevocationKey ??
+		fail('scoped child revocation key is unavailable')
+	);
+}
+
 function parentSecondLevel(
 	context: Context,
 	input: Input,
@@ -243,12 +262,13 @@ function parentSecondLevel(
 	options: NativeAssetSweepOptions
 ): tapchannel.PreparedSecondLevel {
 	const source = input.sourceTransaction ?? context.transaction;
+	const revocation = childRevocationKey(context, channel);
 	const base = native.script.buildTaprootSecondLevelOutput(
-		channel.revocation,
+		revocation,
 		channel.delayed,
 		channel.csv
 	);
-	const tree = tapchannel.createScriptTree(channel.revocation, [base.delay]);
+	const tree = tapchannel.createScriptTree(revocation, [base.delay]);
 	const prepared = tapchannel.prepareSecondLevelHtlc({
 		assets: outputs,
 		commitTx: outputs[0].proof.anchorTx,
@@ -327,10 +347,22 @@ function completeSecondLevel(
 		}
 		return prepared;
 	}
-	const tree = commitmentSpendTree(context, input, channel);
+	const tree = commitmentSpendTree(
+		context,
+		input,
+		channel,
+		proof.proofOutPoint(outputs[0].proof)
+	);
 	for (const packet of prepared.packets) {
 		if (input.kind === 'second_level_revocation') {
-			const signature = signInput(context, input, packet, 0, tree, true);
+			const signature = signInput(
+				context,
+				{ ...input, publicKey: channel.revocation },
+				packet,
+				0,
+				tree,
+				true
+			);
 			tapchannel.setPacketWitnesses(packet, [[signature]]);
 			continue;
 		}
@@ -428,13 +460,14 @@ export const prepareNativeAssetSweep = (
 			);
 			for (const sourceProof of sourceProofs)
 				sourceProof.anchorTx = actualSource;
+			const revocation = childRevocationKey(context, channel);
 			const base = native.script.buildTaprootSecondLevelOutput(
-				channel.revocation,
+				revocation,
 				channel.delayed,
 				channel.csv
 			);
 			const tree = tapchannel.tweakHtlcTree(
-				tapchannel.createScriptTree(channel.revocation, [base.delay]),
+				tapchannel.createScriptTree(revocation, [base.delay]),
 				input.htlcId!
 			);
 			for (const sourceProof of sourceProofs)
@@ -539,6 +572,320 @@ export const prepareNativeAssetSweep = (
 		})
 	};
 };
+
+interface ChildCapsule {
+	version: 1;
+	chainParamsHrp: string;
+	htlcId: string;
+	commitmentTxid: string;
+	sourceOutputIndex: number;
+	revocationKey: string;
+	delayedKey: string;
+	csvDelay: number;
+	destination: string;
+	parentPackets: string;
+	stxo: boolean;
+	spender: boolean;
+}
+const capsuleBytes = (value: string, length?: number): Buffer => {
+	if (
+		typeof value !== 'string' ||
+		!/^(?:[0-9a-f]{2})+$/.test(value) ||
+		value.length > 32 * 1024 * 1024
+	)
+		return fail('invalid revoked child capsule bytes');
+	const result = Buffer.from(value, 'hex');
+	if (length !== undefined && result.length !== length)
+		return fail('invalid revoked child capsule field length');
+	return result;
+};
+
+/** Pre-sign only the original commitment-to-child asset transition before delegating child custody. */
+export function prepareNativeAssetRevokedChild(
+	context: native.channel.IAuxiliaryRevokedChildContext,
+	options: NativeAssetSweepOptions
+): Buffer {
+	if (!native.channel.isRevokedChildCustodyChannel(context.state.channelType))
+		return fail('child custody was not negotiated');
+	const view = context.state.auxiliaryState?.remoteCommitments.get(
+		context.commitmentNumber
+	);
+	if (
+		!view ||
+		!view.customData.equals(context.commitmentData) ||
+		view.secondLevelCommitmentTxid !== context.commitmentTransaction.getId() ||
+		!view.secondLevelRevocationKey?.equals(context.secondLevelRevocationKey) ||
+		view.htlcOutputIndexes?.get(`${context.direction}:${context.htlcId}`) !==
+			context.sourceOutputIndex
+	)
+		return fail('child custody does not match the signed revoked commitment');
+	const commitment = tapchannelmsg.decodeCommitment(context.commitmentData);
+	if (
+		!!commitment.stxo !== options.stxo ||
+		!!commitment.spender !== options.spender
+	)
+		return fail('child custody feature flags differ');
+	const input: Input = {
+		kind: 'second_level_revocation',
+		commitmentOutputIndex: context.sourceOutputIndex,
+		transactionInputIndex: 0,
+		publicKey: context.firstLevelRevocationKey,
+		htlcId: context.htlcId,
+		direction: context.direction,
+		paymentHash: context.paymentHash,
+		cltvExpiry: context.cltvExpiry,
+		sourceTransaction: context.childTemplate,
+		leafScript: context.htlcLeafScript,
+		controlBlock: context.htlcControlBlock
+	};
+	const sweep: Context = {
+		state: context.state,
+		side: 'remote',
+		commitmentNumber: context.commitmentNumber,
+		transaction: context.childTemplate,
+		inputs: [input],
+		destinationScript: Buffer.alloc(0),
+		secondLevelRevocationKey: context.secondLevelRevocationKey,
+		sign: context.sign
+	};
+	const channel = channelKeys(sweep, commitment);
+	if (!channel.revocation.equals(context.firstLevelRevocationKey))
+		return fail('original revocation key changed');
+	const outputs = selectedAssets(commitment, input);
+	const known = new Set(
+		options.funding.fundedAssets.map((output) => output.assetId.toString('hex'))
+	);
+	if (
+		!outputs.length ||
+		outputs.some(
+			(output) =>
+				!known.has(output.assetId.toString('hex')) ||
+				nativeTx(output.proof.anchorTx).getId() !==
+					context.commitmentTransaction.getId() ||
+				output.proof.inclusionProof.outputIndex !== context.sourceOutputIndex
+		)
+	)
+		return fail('child custody source assets differ from the commitment');
+	const prepared = completeSecondLevel(sweep, input, outputs, channel, options);
+	for (const packet of prepared.packets)
+		tapchannel.validatePacketWitnesses(packet);
+	const capsule: ChildCapsule = {
+		version: 1,
+		chainParamsHrp: options.chainParamsHrp,
+		htlcId: context.htlcId.toString(),
+		commitmentTxid: context.commitmentTransaction.getId(),
+		sourceOutputIndex: context.sourceOutputIndex,
+		revocationKey: context.secondLevelRevocationKey.toString('hex'),
+		delayedKey: channel.delayed.toString('hex'),
+		csvDelay: channel.csv,
+		destination: tapchannelmsg
+			.encodeAuxShutdownMsg(options.destination)
+			.toString('hex'),
+		parentPackets: tapchannelmsg
+			.encodeContractResolution({
+				firstLevelSweepPackets: prepared.packets,
+				stxoLeaves: options.stxo,
+				spenderLeaves: options.spender
+			})
+			.toString('hex'),
+		stxo: options.stxo,
+		spender: options.spender
+	};
+	return Buffer.from(JSON.stringify(capsule));
+}
+
+/** Compare child proof payloads independently of replaceable Bitcoin witnesses. */
+export function normalizeNativeAssetChildPayload(
+	data: Buffer,
+	childTxid: string
+): Buffer {
+	const resolution = tapchannelmsg.decodeContractResolution(data);
+	for (const packet of [
+		...resolution.firstLevelSweepPackets,
+		...(resolution.secondLevelSweepPackets ?? [])
+	])
+		for (const input of packet.inputs)
+			if (input.proof && nativeTx(input.proof.anchorTx).getId() === childTxid)
+				input.proof.anchorTx = proof.decodeTx(
+					proof.encodeTx(input.proof.anchorTx, false)
+				);
+	return tapchannelmsg.encodeContractResolution(resolution);
+}
+
+/** Sign a destination allocation using only the explicitly delegated child authority. */
+export function prepareNativeAssetChildRemedy(
+	context: native.watchtower.IAuxiliaryChildRemedyContext
+): native.channel.IAuxiliarySweepResult {
+	if (!context.capsule.length || context.capsule.length > 16 * 1024 * 1024)
+		return fail('invalid child capsule size');
+	const capsule = JSON.parse(context.capsule.toString()) as ChildCapsule;
+	if (
+		!capsule ||
+		capsule.version !== 1 ||
+		typeof capsule.chainParamsHrp !== 'string' ||
+		!['tapbc', 'taptb', 'taprt', 'tapsb'].includes(capsule.chainParamsHrp) ||
+		typeof capsule.htlcId !== 'string' ||
+		!/^(?:0|[1-9][0-9]*)$/.test(capsule.htlcId) ||
+		BigInt(capsule.htlcId) > 0xffffffffffffffffn ||
+		!Number.isSafeInteger(capsule.sourceOutputIndex) ||
+		capsule.sourceOutputIndex < 0 ||
+		!Number.isSafeInteger(capsule.csvDelay) ||
+		capsule.csvDelay < 0 ||
+		capsule.csvDelay > 65535 ||
+		typeof capsule.stxo !== 'boolean' ||
+		typeof capsule.spender !== 'boolean' ||
+		(capsule.spender && !capsule.stxo)
+	)
+		return fail('invalid child custody capsule');
+	const revocation = capsuleBytes(capsule.revocationKey, 33),
+		delayed = capsuleBytes(capsule.delayedKey, 33);
+	keys.parseCompressedPubKey(revocation);
+	keys.parseCompressedPubKey(delayed);
+	if (!revocation.equals(context.secondLevelRevocationKey))
+		return fail('child custody key differs from its capsule');
+	const parentHash = Buffer.from(
+		capsuleBytes(capsule.commitmentTxid, 32)
+	).reverse();
+	const child = context.childTransaction,
+		transaction = context.transaction;
+	if (
+		child.outs.length !== 1 ||
+		child.ins.filter(
+			(input) =>
+				input.hash.equals(parentHash) &&
+				input.index === capsule.sourceOutputIndex
+		).length !== 1 ||
+		transaction.ins.length !== 1 ||
+		transaction.ins[0].index !== 0 ||
+		!transaction.ins[0].hash.equals(child.getHash()) ||
+		transaction.outs.length !== 1 ||
+		transaction.outs[0].value !== child.outs[0].value ||
+		transaction.version !== 2 ||
+		transaction.locktime !== 0 ||
+		transaction.ins[0].sequence !== 0xfffffffd
+	)
+		return fail('child remedy differs from its fixed allocation');
+	const resolution = tapchannelmsg.decodeContractResolution(
+		capsuleBytes(capsule.parentPackets)
+	);
+	if (
+		!!resolution.stxoLeaves !== capsule.stxo ||
+		!!resolution.spenderLeaves !== capsule.spender ||
+		resolution.secondLevelSweepPackets?.length
+	)
+		return fail('child capsule resolution flags differ');
+	const originals = resolution.firstLevelSweepPackets;
+	if (!originals.length || originals.length > 3)
+		return fail('invalid child capsule asset count');
+	const outputs = originals.map((packet) => {
+		if (
+			packet.inputs.length !== 1 ||
+			packet.outputs.length !== 1 ||
+			!packet.inputs[0].proof ||
+			!packet.inputs[0].prevId.outPoint.hash.equals(parentHash) ||
+			packet.inputs[0].prevId.outPoint.index !== capsule.sourceOutputIndex ||
+			nativeTx(packet.inputs[0].proof.anchorTx).getId() !==
+				capsule.commitmentTxid
+		)
+			return fail('child capsule parent provenance differs');
+		tapchannel.validatePacketWitnesses(packet);
+		const previous = packet.inputs[0].proof;
+		return {
+			assetId: asset.assetId(previous.asset),
+			amount: previous.asset.amount,
+			proof: previous
+		};
+	});
+	if (
+		new Set(outputs.map((output) => output.assetId.toString('hex'))).size !==
+		outputs.length
+	)
+		return fail('child capsule repeats an asset tranche');
+	const base = native.script.buildTaprootSecondLevelOutput(
+		revocation,
+		delayed,
+		capsule.csvDelay
+	);
+	const parent = tapchannel.prepareSecondLevelHtlc({
+		assets: outputs,
+		commitTx: outputs[0].proof.anchorTx,
+		htlcIndex: BigInt(capsule.htlcId),
+		tree: tapchannel.createScriptTree(revocation, [base.delay]),
+		bitcoinValue: BigInt(child.outs[0].value),
+		sequence: 1,
+		lockTime: child.locktime,
+		chainParamsHrp: capsule.chainParamsHrp,
+		stxo: capsule.stxo,
+		spender: capsule.spender
+	});
+	for (const packet of parent.packets) {
+		const original = originals.find((candidate) =>
+			candidate.inputs[0].prevId.id.equals(packet.inputs[0].prevId.id)
+		);
+		if (!original?.outputs[0].asset)
+			return fail('child parent signature is missing');
+		tapchannel.setPacketWitnesses(
+			packet,
+			original.outputs[0].asset.prevWitnesses.map(
+				(witness) => witness.txWitness
+			)
+		);
+	}
+	const proofs = tapchannel.finalizeSecondLevelHtlc(
+		parent,
+		coreTx(child),
+		blockPlaceholder()
+	);
+	const destination = tapchannelmsg.decodeAuxShutdownMsg(
+		capsuleBytes(capsule.destination)
+	);
+	const prepared = tapchannel.prepareAssetSweep({
+		proofs,
+		chainParamsHrp: capsule.chainParamsHrp,
+		internalKey: destination.assetInternalKey,
+		genScriptKey: (id) => ({
+			pubKey:
+				destination.scriptKeys.get(id.toString('hex')) ??
+				fail('child destination key is missing')
+		}),
+		outputIndex: 0,
+		bitcoinValue: BigInt(transaction.outs[0].value),
+		lockTime: 0n,
+		relativeLockTime: 0n,
+		stxo: capsule.stxo,
+		spender: capsule.spender
+	});
+	const tree = parent.assetTree;
+	for (const packet of prepared.packets) {
+		const witnesses = packet.inputs.map((_input, index) => [
+			signInput(
+				context,
+				{
+					kind: 'second_level_revocation',
+					commitmentOutputIndex: capsule.sourceOutputIndex,
+					transactionInputIndex: 0,
+					publicKey: revocation,
+					htlcId: BigInt(capsule.htlcId)
+				},
+				packet,
+				index,
+				tree,
+				true
+			)
+		]);
+		tapchannel.setPacketWitnesses(packet, witnesses);
+	}
+	const committed = tapchannel.commitAssetSweep(prepared);
+	return {
+		outputScripts: new Map([[0, committed.pkScript]]),
+		customData: tapchannelmsg.encodeContractResolution({
+			firstLevelSweepPackets: parent.packets,
+			secondLevelSweepPackets: committed.packets,
+			stxoLeaves: capsule.stxo,
+			spenderLeaves: capsule.spender
+		})
+	};
+}
 
 export const nativeAssetInputKey = (input: asset.PrevId): string =>
 	`${input.outPoint.hash.toString('hex')}:${

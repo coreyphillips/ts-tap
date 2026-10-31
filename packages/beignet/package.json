@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "ts-tap": "file:../..",
-    "beignet": "git+https://github.com/coreyphillips/beignet.git#351fe94ef63144283c3a5b471ae014407cbad289",
+    "beignet": "git+https://github.com/coreyphillips/beignet.git#a8b14b1506ac465b06f0c42181427d0b099f83ac",
     "bitcoinjs-lib": "6.1.4",
     "bip32": "4.0.0",
     "@bitcoinerlab/secp256k1": "1.0.5"

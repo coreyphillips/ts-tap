@@ -55,6 +55,8 @@ export const integratedRpc = <T>(
 	});
 
 const main = async (): Promise<void> => {
+	const blinded = process.env.NATIVE_INTEROP_ASSET_BLINDED === '1';
+	if (blinded) assert.equal(process.env.NATIVE_INTEROP_REPAIR_UPSTREAM, '1');
 	const remote = Buffer.from(process.env.LND_PUBKEY ?? '', 'hex');
 	assert.equal(
 		remote.length,
@@ -223,9 +225,65 @@ const main = async (): Promise<void> => {
 			invoice_request: {
 				memo: 'Native asset interoperability',
 				expiry: '600',
-				private: true
+				...(blinded
+					? {
+							is_blinded: true,
+							blinded_path_config: {
+								min_num_real_hops: 1,
+								num_hops: 1,
+								max_num_paths: 1
+							}
+					  }
+					: { private: true })
 			}
 		});
+		if (blinded) {
+			const decoded = native.invoice.decode(
+				invoice.invoice_result.payment_request
+			);
+			assert.equal(decoded.blindedPaths?.length, 1);
+			assert.equal(decoded.routingHints?.length ?? 0, 0);
+			assert.equal(decoded.metadata, undefined);
+			await execute('docker', [
+				'compose',
+				'-f',
+				'docker/native-interop/compose.yml',
+				'restart',
+				'integrated'
+			]);
+			await until(
+				'blinded receiver invoice policy restart',
+				async () => {
+					try {
+						const restored = await integratedRpc<{
+							payment_request: string;
+							route_hints?: unknown[];
+						}>('lookup-invoice', {
+							r_hash: decoded.paymentHash.toString('base64')
+						});
+						assert.equal(
+							restored.payment_request,
+							invoice.invoice_result.payment_request
+						);
+						assert.equal(restored.route_hints?.length, 1);
+						return true;
+					} catch {
+						return false;
+					}
+				},
+				60000
+			);
+			await host.node.connectPeer(
+				remote.toString('hex'),
+				process.env.LND_P2P_HOST ?? '127.0.0.1',
+				Number(process.env.LND_P2P_PORT),
+				undefined,
+				{ timeoutMs: 15000 }
+			);
+			await until('blinded channel reestablishment', () =>
+				host!.node.getRawChannel(opened.channelId)!.acceptsNewHtlcs()
+			);
+		}
 		const payment = await host.adapter.lightning.payments.payInvoice({
 			channelId: opened.channelId,
 			asset: { assetId },
@@ -254,6 +312,7 @@ const main = async (): Promise<void> => {
 			peer: remote,
 			asset: { assetId },
 			amount: 500n,
+			useBlindedPaths: blinded,
 			expirySeconds: 600,
 			quoteLifetimeSeconds: 7200
 		});
@@ -296,7 +355,9 @@ const main = async (): Promise<void> => {
 			750n
 		);
 		console.log(
-			'Asset payments in both directions settled across implementations.'
+			blinded
+				? 'Blinded asset invoices settled in both directions, including an upstream payer introducing its own direct path.'
+				: 'Asset payments in both directions settled across implementations.'
 		);
 		host.adapter.lightning.close();
 		host.node.destroy();
