@@ -27,7 +27,19 @@ export const SendState = {
 } as const;
 export type SendState = (typeof SendState)[keyof typeof SendState];
 
+export interface InteractiveBitcoinContribution {
+	inputs: AnchorTemplate['inputs'];
+	contributionSats: bigint;
+	assetOutputs: import('../proof').TxOut[];
+	initiator: boolean;
+	splice: boolean;
+	feeRate: number;
+	reservationId: string;
+}
 export interface TransferWallet {
+	fundInteractiveContribution?(
+		request: InteractiveBitcoinContribution
+	): Promise<{ psbt: string; changeOutputs: import('../proof').TxOut[] }>;
 	/** Preserve all existing inputs and fixed outputs, including their order. */
 	fundTransfer(
 		template: AnchorTemplate,
@@ -36,6 +48,13 @@ export interface TransferWallet {
 	): Promise<{ psbt: string; template: AnchorTemplate }>;
 	/** Signs both wallet inputs and asset anchor inputs from the funded PSBT. */
 	signTransfer(psbt: string): Promise<MsgTx>;
+	/** Sign only these owned inputs of a multi-party Bitcoin transaction. */
+	signTransferInputs?(
+		psbt: string,
+		inputIndices: readonly number[]
+	): Promise<Map<number, Buffer[]>>;
+	/** Record confirmed input consumption without submitting the transaction again. */
+	recordConfirmedTransaction?(tx: MsgTx): Promise<void>;
 	/** Rebroadcasting an identical transaction must succeed. */
 	broadcast(tx: MsgTx): Promise<void>;
 	/** Idempotently release fee inputs owned by this flow, without releasing asset anchors. */
@@ -46,6 +65,8 @@ export interface TransferWallet {
 }
 
 export interface TransferChain extends ChainBridge {
+	/** A single nonblocking lookup, used to select confirmed competing sweep attempts. */
+	findConfirmation?(tx: MsgTx): Promise<AnchorBlock | undefined>;
 	/** Fetch exact transaction bytes by display-order ID for confirmed replacement recovery. */
 	getTransaction?(txid: string): Promise<MsgTx>;
 	/** Check current UTXO state, binding the requested outpoint to its script. Network errors reject. */

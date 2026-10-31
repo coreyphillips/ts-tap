@@ -1,3 +1,5 @@
+import { prepareAssetTransition } from './transition';
+import type { AssetTransition } from './interface';
 import type {
 	AssetGroupRecord,
 	AssetStore,
@@ -32,6 +34,40 @@ export class MemoryMintBatchStore implements MintBatchStore {
 export class MemoryAssetStore implements AssetStore {
 	private readonly groups = new Map<string, string>();
 	private readonly assets = new Map<string, string>();
+
+	/** Apply with no await point so readers cannot see a subset of a shared anchor. */
+	async commitTransition(
+		transition: AssetTransition,
+		proofs: MemoryProofStore
+	): Promise<boolean> {
+		const records = prepareAssetTransition(
+			transition,
+			[...this.assets.values()].map(
+				(raw) => JSON.parse(raw) as OwnedAssetRecord
+			)
+		);
+		if (!records) return false;
+		const encoded = records.map(
+			(record) =>
+				[
+					`${record.assetId}:${record.scriptKey}:${record.anchorOutPoint}`,
+					JSON.stringify(record)
+				] as const
+		);
+		const files = transition.outputs.map((output) => ({
+			...output,
+			file: Buffer.from(output.file)
+		}));
+		for (const [key, value] of encoded) this.assets.set(key, value);
+		for (const { record, file } of files)
+			void proofs.putProofFile(
+				record.assetId,
+				record.scriptKey,
+				file,
+				record.anchorOutPoint
+			);
+		return true;
+	}
 
 	async putGroup(g: AssetGroupRecord): Promise<void> {
 		this.groups.set(g.groupKey, JSON.stringify(g));
@@ -137,8 +173,14 @@ export class MemoryProofStore implements ProofStore {
 	}
 }
 
-export const memoryMintStores = (): MintStores => ({
-	batches: new MemoryMintBatchStore(),
-	assets: new MemoryAssetStore(),
-	proofs: new MemoryProofStore()
-});
+export const memoryMintStores = (): MintStores => {
+	const assets = new MemoryAssetStore(),
+		proofs = new MemoryProofStore();
+	return {
+		batches: new MemoryMintBatchStore(),
+		assets,
+		proofs,
+		commitAssetTransition: (transition) =>
+			assets.commitTransition(transition, proofs)
+	};
+};

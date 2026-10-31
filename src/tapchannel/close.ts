@@ -1,5 +1,6 @@
 import { assetId } from '../asset';
-import { parseCompressedPubKey } from '../crypto/keys';
+import { parseCompressedPubKey, toXOnly, tweakPubKey } from '../crypto/keys';
+import { taggedHash } from '../encoding';
 import { TapError } from '../errors';
 import {
 	decodeProof,
@@ -10,6 +11,7 @@ import {
 import type { AnchorBlock } from '../proof/create';
 import { newTxMerkleProof, verifyTxMerkleProof } from '../proof/merkle';
 import { decodeTx, encodeTx, type MsgTx } from '../proof/tx';
+import { taprootOutputKey } from '../proof/taproot';
 import type {
 	AssetOutput,
 	AuxShutdownMsg,
@@ -27,6 +29,7 @@ import {
 	createOutputCommitments,
 	createProofSuffixCustom,
 	nonAssetExclusionProofs,
+	DUMMY_AMT_SATS,
 	type Allocation,
 	type AnchorTemplate
 } from '../tapsend';
@@ -34,6 +37,7 @@ import {
 	fakeCommitTx,
 	signCommitVirtualPackets,
 	toCommitment,
+	sortAllocations,
 	type BuiltCommitment,
 	type StxoFeatures
 } from './commitment';
@@ -52,6 +56,27 @@ export interface CooperativeCloseRequest extends StxoFeatures {
 	chainParamsHrp: string;
 	/** Bitcoin-only shutdown outputs, with their exact script trees. */
 	noAssetAllocations?: readonly Allocation[];
+}
+
+export interface CooperativeCloseParty {
+	shutdown: AuxShutdownMsg;
+	/** Bitcoin balance after the negotiated close fee, before asset anchors. */
+	bitcoinValue: bigint;
+	dustLimit: bigint;
+}
+export interface CooperativeCloseLayoutRequest
+	extends Omit<
+		CooperativeCloseRequest,
+		'local' | 'remote' | 'noAssetAllocations'
+	> {
+	local: CooperativeCloseParty;
+	remote: CooperativeCloseParty;
+}
+export interface CooperativeCloseLayout extends BuiltCommitment {
+	localAssetOutputIndex?: number;
+	remoteAssetOutputIndex?: number;
+	localBitcoinOutputIndex?: number;
+	remoteBitcoinOutputIndex?: number;
 }
 
 /** Preserve each party's exact asset tranches while spending the funding output. */
@@ -227,6 +252,115 @@ export const buildCooperativeClose = (
 		commitment: toCommitment(allocations, packets, request),
 		stxo: request.stxo,
 		spender: request.spender
+	};
+};
+
+/** Upstream cooperative-close layout: separate asset anchors and Bitcoin payouts. */
+export const buildCooperativeCloseLayout = (
+	request: CooperativeCloseLayoutRequest
+): CooperativeCloseLayout => {
+	const allocations: Allocation[] = [];
+	const party = (
+		output: CooperativeCloseParty,
+		assets: readonly AssetOutput[],
+		type: number
+	): { asset?: Allocation; bitcoin?: Allocation } => {
+		if (
+			output.bitcoinValue < 0n ||
+			output.bitcoinValue > 0x7fffffffffffffffn ||
+			output.dustLimit < 0n
+		)
+			throw new TapError(
+				TapchannelErrorCode.InvalidOutput,
+				'invalid close Bitcoin balance or dust limit'
+			);
+		let asset: Allocation | undefined;
+		if (assets.length) {
+			if (output.bitcoinValue < 330n)
+				throw new TapError(
+					TapchannelErrorCode.InvalidOutput,
+					'asset close balance cannot fund its anchor'
+				);
+			asset = {
+				type,
+				amount: assets.reduce((sum, item) => sum + item.amount, 0n),
+				outputIndex: 0,
+				btcAmount: DUMMY_AMT_SATS,
+				internalKey: output.shutdown.assetInternalKey,
+				assetVersion: 0,
+				genScriptKey: (id) => ({
+					pubKey: output.shutdown.scriptKeys.get(id.toString('hex'))!
+				}),
+				// Upstream uses the compressed key here, while Bitcoin-only rows use x-only keys.
+				sortTaprootKeyBytes: tweakPubKey(
+					toXOnly(output.shutdown.assetInternalKey),
+					taggedHash('TapTweak', toXOnly(output.shutdown.assetInternalKey))
+				)
+			};
+			allocations.push(asset);
+		}
+		const remainder = output.bitcoinValue - (asset?.btcAmount ?? 0n);
+		if (remainder <= output.dustLimit) {
+			if (asset) asset.btcAmount = output.bitcoinValue;
+			return { asset };
+		}
+		const bitcoin: Allocation = {
+			type: AllocationType.NoAssets,
+			amount: 0n,
+			outputIndex: 0,
+			btcAmount: remainder,
+			internalKey: output.shutdown.btcInternalKey,
+			sortTaprootKeyBytes: taprootOutputKey(
+				output.shutdown.btcInternalKey,
+				Buffer.alloc(0)
+			).subarray(1)
+		};
+		allocations.push(bitcoin);
+		return { asset, bitcoin };
+	};
+	const local = party(
+		request.local,
+		request.commitment.localAssets,
+		AllocationType.ToLocal
+	);
+	const remote = party(
+		request.remote,
+		request.commitment.remoteAssets,
+		AllocationType.ToRemote
+	);
+	sortAllocations(allocations);
+	const close = buildCooperativeClose({
+		...request,
+		local: {
+			shutdown: request.local.shutdown,
+			outputIndex: local.asset?.outputIndex ?? 0,
+			bitcoinValue: local.asset?.btcAmount ?? 0n
+		},
+		remote: {
+			shutdown: request.remote.shutdown,
+			outputIndex: remote.asset?.outputIndex ?? 0,
+			bitcoinValue: remote.asset?.btcAmount ?? 0n
+		},
+		noAssetAllocations: allocations.filter(
+			(allocation) => allocation.type === AllocationType.NoAssets
+		)
+	});
+	close.allocations.sort((a, b) => a.outputIndex - b.outputIndex);
+	for (const allocation of close.allocations)
+		allocation.sortTaprootKeyBytes =
+			allocations[allocation.outputIndex].sortTaprootKeyBytes;
+	return {
+		...close,
+		...(local.asset ? { localAssetOutputIndex: local.asset.outputIndex } : {}),
+		...(remote.asset
+			? { remoteAssetOutputIndex: remote.asset.outputIndex }
+			: {}),
+		...(local.bitcoin
+			? { localBitcoinOutputIndex: local.bitcoin.outputIndex }
+			: {}),
+		...(remote.bitcoin
+			? { remoteBitcoinOutputIndex: remote.bitcoin.outputIndex }
+			: {})
 	};
 };
 

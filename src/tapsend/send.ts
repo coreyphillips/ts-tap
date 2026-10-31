@@ -357,15 +357,8 @@ export const createTaprootSignature = async (
 	return [first, ...witnessTail];
 };
 
-/**
- * Go's SignVirtualTransaction: signs every input through `signer`, then
- * checks the signed transition with {@link validateWitnesses}. The packet
- * changes only once every witness is valid; a VM error leaves it unsigned.
- */
-export const signVirtualTransaction = async (
-	vPkt: VPacket,
-	signer: AssetSigner
-): Promise<void> => {
+/** Context shared by independent input owners without modifying a packet. */
+const virtualSigningContext = (vPkt: VPacket) => {
 	const { inputs, outputs } = vPkt;
 	const isSplit = hasSplitCommitment(vPkt);
 	let rootOut = outputs[0];
@@ -384,17 +377,72 @@ export const signVirtualTransaction = async (
 		inputs.map((vIn) => ({ prevId: vIn.prevId, asset: inputAsset(vIn) }))
 	);
 	const { tx } = virtualTx(newAsset, prevAssets);
-	const witnesses: Buffer[][] = [];
-	for (let idx = 0; idx < inputs.length; idx++) {
-		witnesses.push(
-			await createTaprootSignature(inputs[idx], tx, newAsset, idx, signer)
-		);
-	}
+	return {
+		inputs,
+		outputs,
+		isSplit,
+		rootOut,
+		splitAssets,
+		newAsset,
+		prevAssets,
+		tx
+	};
+};
+
+/** Sign only the selected owner's inputs; no witness is installed until completion. */
+export const signVirtualTransactionInputs = async (
+	vPkt: VPacket,
+	signer: AssetSigner,
+	inputIndexes: readonly number[]
+): Promise<{ index: number; witness: Buffer[] }[]> => {
+	const { inputs, tx, newAsset } = virtualSigningContext(vPkt);
+	if (
+		new Set(inputIndexes).size !== inputIndexes.length ||
+		inputIndexes.some(
+			(index) =>
+				!Number.isSafeInteger(index) || index < 0 || index >= inputs.length
+		)
+	)
+		fail(TapsendErrorCode.InvalidSignature, 'invalid virtual input selection');
+	const result: { index: number; witness: Buffer[] }[] = [];
+	for (const index of inputIndexes)
+		result.push({
+			index,
+			witness: await createTaprootSignature(
+				inputs[index],
+				tx,
+				newAsset,
+				index,
+				signer
+			)
+		});
+	return result;
+};
+
+/** Install a complete multi-owner witness set only after the full transition verifies. */
+export const completeVirtualTransaction = (
+	vPkt: VPacket,
+	witnesses: readonly (readonly Buffer[])[]
+): void => {
+	const {
+		inputs,
+		outputs,
+		isSplit,
+		rootOut,
+		splitAssets,
+		newAsset,
+		prevAssets
+	} = virtualSigningContext(vPkt);
+	if (
+		witnesses.length !== inputs.length ||
+		witnesses.some((w) => !w.length || w.some((item) => !Buffer.isBuffer(item)))
+	)
+		fail(TapsendErrorCode.InvalidSignature, 'incomplete virtual witness set');
 	const signed: Asset = {
 		...newAsset,
 		prevWitnesses: newAsset.prevWitnesses.map((w, i) => ({
 			...w,
-			txWitness: witnesses[i] ?? w.txWitness
+			txWitness: witnesses[i].map((item) => Buffer.from(item))
 		}))
 	};
 	validateWitnesses(signed, splitAssets, prevAssets);
@@ -425,6 +473,22 @@ export const signVirtualTransaction = async (
 			o.asset = withRoot(o.asset);
 		}
 	}
+};
+
+/** Sign every input locally, then atomically install the fully verified witnesses. */
+export const signVirtualTransaction = async (
+	vPkt: VPacket,
+	signer: AssetSigner
+): Promise<void> => {
+	const signed = await signVirtualTransactionInputs(
+		vPkt,
+		signer,
+		vPkt.inputs.map((_, index) => index)
+	);
+	completeVirtualTransaction(
+		vPkt,
+		signed.map((item) => item.witness)
+	);
 };
 
 export interface OutputCommitmentOptions {

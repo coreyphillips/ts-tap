@@ -26,6 +26,7 @@ import {
 import {
 	buildCommitment,
 	buildCooperativeClose,
+	buildCooperativeCloseLayout,
 	prepareAssetSweep,
 	commitAssetSweep,
 	finalizeAssetSweep,
@@ -53,6 +54,7 @@ import { newEnv } from './tapgarden_fixtures';
 import { encodeAssetBalances } from '../../src/lightning/htlc';
 import { HtlcRecordType } from '../../src/lightning/htlc';
 import { decodeCommitment, encodeCommitment } from '../../src/tapchannelmsg';
+import closeLayoutVectors from '../fixtures/tapchannel-close-layout.json';
 
 const pub = (n: number): Buffer =>
 	Buffer.from(ecc.pointFromScalar(Buffer.alloc(32, n), true)!);
@@ -382,81 +384,193 @@ describe('native asset channel commitments', () => {
 	});
 
 	for (const stxo of [false, true])
-		it(`settles and cooperatively closes exact balances with STXO ${stxo}`, async () => {
-			const { env, file, proof, context } = await fund(stxo);
-			const bundle = buildCommitment({
-				fundingProofs: [proof],
-				fundingOutpoint: proofOutPoint(proof),
-				allocations: [
-					{
-						...allocation(AllocationType.ToLocal, 250n, 0, 3),
-						splitRoot: true
-					},
-					allocation(AllocationType.ToRemote, 750n, 1, 4)
-				],
-				chainParamsHrp: hrp,
-				stxo,
-				spender: stxo
-			});
-			const shutdown = (key: number) => ({
-				btcInternalKey: pub(key),
-				assetInternalKey: pub(key + 1),
-				scriptKeys: new Map([
-					[
-						bundle.commitment.localAssets[0].assetId.toString('hex'),
-						pub(key + 2)
-					]
-				])
-			});
-			const close = buildCooperativeClose({
-				fundingProofs: [proof],
-				commitment: bundle.commitment,
-				local: { shutdown: shutdown(11), outputIndex: 0, bitcoinValue: 700n },
-				remote: { shutdown: shutdown(14), outputIndex: 1, bitcoinValue: 700n },
-				chainParamsHrp: hrp,
-				stxo,
-				spender: stxo
-			});
-			const persisted = decodeCommitment(encodeCommitment(close.commitment));
-			await env.wallet.broadcast(close.template.tx);
-			const block = await env.chain.waitForConfirmation(close.template.tx);
-			const confirmed = reanchorCommitment(persisted, close.template.tx, block);
-			expect(confirmed.localAssets[0].amount).to.equal(250n);
-			expect(confirmed.remoteAssets[0].amount).to.equal(750n);
-			for (const output of [
-				...confirmed.localAssets,
-				...confirmed.remoteAssets
-			]) {
-				const branch = decodeFile(encodeFile(file));
-				appendProof(branch, output.proof);
-				await verifyFile(branch, context);
-			}
-			expect(() =>
-				reanchorCommitment(persisted, close.template.tx, {
-					...block,
-					header: { ...block.header, merkleRoot: Buffer.alloc(32) }
-				})
-			).to.throw('not included');
-			bundle.commitment.outgoingHtlcAssets.set(
-				1n,
-				bundle.commitment.localAssets
-			);
-			expect(() =>
-				buildCooperativeClose({
+		for (const separate of [false, true])
+			it(`settles and cooperatively closes exact balances with STXO ${stxo}, separate anchors ${separate}`, async () => {
+				const { env, file, proof, context } = await fund(stxo);
+				const bundle = buildCommitment({
 					fundingProofs: [proof],
-					commitment: bundle.commitment,
-					local: { shutdown: shutdown(11), outputIndex: 0, bitcoinValue: 700n },
-					remote: {
-						shutdown: shutdown(14),
-						outputIndex: 1,
-						bitcoinValue: 700n
-					},
+					fundingOutpoint: proofOutPoint(proof),
+					allocations: [
+						{
+							...allocation(AllocationType.ToLocal, 250n, 0, 3),
+							splitRoot: true
+						},
+						allocation(AllocationType.ToRemote, 750n, 1, 4)
+					],
 					chainParamsHrp: hrp,
 					stxo,
 					spender: stxo
-				})
-			).to.throw('pending asset HTLCs');
-		});
+				});
+				const shutdown = (key: number) => ({
+					btcInternalKey: pub(key),
+					assetInternalKey: pub(key + 1),
+					scriptKeys: new Map([
+						[
+							bundle.commitment.localAssets[0].assetId.toString('hex'),
+							pub(key + 2)
+						]
+					])
+				});
+				const close = separate
+					? buildCooperativeCloseLayout({
+							fundingProofs: [proof],
+							commitment: bundle.commitment,
+							local: {
+								shutdown: shutdown(11),
+								bitcoinValue: 1400n,
+								dustLimit: 354n
+							},
+							remote: {
+								shutdown: shutdown(14),
+								bitcoinValue: 1400n,
+								dustLimit: 354n
+							},
+							chainParamsHrp: hrp,
+							stxo,
+							spender: stxo
+					  })
+					: buildCooperativeClose({
+							fundingProofs: [proof],
+							commitment: bundle.commitment,
+							local: {
+								shutdown: shutdown(11),
+								outputIndex: 0,
+								bitcoinValue: 1400n
+							},
+							remote: {
+								shutdown: shutdown(14),
+								outputIndex: 1,
+								bitcoinValue: 1400n
+							},
+							chainParamsHrp: hrp,
+							stxo,
+							spender: stxo
+					  });
+				if (separate) {
+					for (const vector of closeLayoutVectors.cases) {
+						const layout = buildCooperativeCloseLayout({
+							fundingProofs: [proof],
+							commitment: bundle.commitment,
+							local: {
+								shutdown: shutdown(11),
+								bitcoinValue: BigInt(vector.localValue),
+								dustLimit: BigInt(vector.localDust)
+							},
+							remote: {
+								shutdown: shutdown(14),
+								bitcoinValue: 1400n,
+								dustLimit: 354n
+							},
+							chainParamsHrp: hrp,
+							stxo,
+							spender: stxo
+						});
+						expect(
+							layout.allocations.map((closeAllocation) => ({
+								index: closeAllocation.outputIndex,
+								type: closeAllocation.type,
+								bitcoinValue: closeAllocation.btcAmount!.toString(),
+								internalKey: closeAllocation.internalKey!.toString('hex'),
+								sortKey: closeAllocation.sortTaprootKeyBytes!.toString('hex')
+							}))
+						).to.deep.equal(vector.outputs);
+					}
+					expect(
+						close.template.tx.txOut.map((output) => output.value)
+					).to.deep.equal([400n, 400n, 1000n, 1000n]);
+					const reversed = buildCooperativeCloseLayout({
+						fundingProofs: [proof],
+						commitment: {
+							...bundle.commitment,
+							localAssets: bundle.commitment.remoteAssets,
+							remoteAssets: bundle.commitment.localAssets
+						},
+						local: {
+							shutdown: shutdown(14),
+							bitcoinValue: 1400n,
+							dustLimit: 354n
+						},
+						remote: {
+							shutdown: shutdown(11),
+							bitcoinValue: 1400n,
+							dustLimit: 354n
+						},
+						chainParamsHrp: hrp,
+						stxo,
+						spender: stxo
+					});
+					expect(reversed.template.tx).to.deep.equal(close.template.tx);
+					const boundary = buildCooperativeCloseLayout({
+						fundingProofs: [proof],
+						commitment: bundle.commitment,
+						local: {
+							shutdown: shutdown(11),
+							bitcoinValue: 1400n,
+							dustLimit: 400n
+						},
+						remote: {
+							shutdown: shutdown(14),
+							bitcoinValue: 1400n,
+							dustLimit: 354n
+						},
+						chainParamsHrp: hrp,
+						stxo,
+						spender: stxo
+					});
+					expect(
+						boundary.template.tx.txOut.map((output) => output.value)
+					).to.deep.equal([400n, 1000n, 1400n]);
+					expect(boundary.localBitcoinOutputIndex).to.equal(undefined);
+					expect(boundary.localAssetOutputIndex).to.equal(2);
+				}
+				const persisted = decodeCommitment(encodeCommitment(close.commitment));
+				await env.wallet.broadcast(close.template.tx);
+				const block = await env.chain.waitForConfirmation(close.template.tx);
+				const confirmed = reanchorCommitment(
+					persisted,
+					close.template.tx,
+					block
+				);
+				expect(confirmed.localAssets[0].amount).to.equal(250n);
+				expect(confirmed.remoteAssets[0].amount).to.equal(750n);
+				for (const output of [
+					...confirmed.localAssets,
+					...confirmed.remoteAssets
+				]) {
+					const branch = decodeFile(encodeFile(file));
+					appendProof(branch, output.proof);
+					await verifyFile(branch, context);
+				}
+				expect(() =>
+					reanchorCommitment(persisted, close.template.tx, {
+						...block,
+						header: { ...block.header, merkleRoot: Buffer.alloc(32) }
+					})
+				).to.throw('not included');
+				bundle.commitment.outgoingHtlcAssets.set(
+					1n,
+					bundle.commitment.localAssets
+				);
+				expect(() =>
+					buildCooperativeClose({
+						fundingProofs: [proof],
+						commitment: bundle.commitment,
+						local: {
+							shutdown: shutdown(11),
+							outputIndex: 0,
+							bitcoinValue: 700n
+						},
+						remote: {
+							shutdown: shutdown(14),
+							outputIndex: 1,
+							bitcoinValue: 700n
+						},
+						chainParamsHrp: hrp,
+						stxo,
+						spender: stxo
+					})
+				).to.throw('pending asset HTLCs');
+			});
 
 	it('accounts adds, settles and failures once at each commitment height', () => {
 		const entry = (index: bigint, amount: bigint): HtlcDescriptor => ({

@@ -80,6 +80,25 @@ export const persistentFreighterStores = (
 			return true;
 		});
 	return {
+		commitAssetTransition: async (transition) =>
+			store.transaction((tx) => {
+				const current = tx
+					.keys('wallet/asset/')
+					.map((key) => parse<tapgarden.OwnedAssetRecord>(tx.get(key))!);
+				const updates = tapgarden.prepareAssetTransition(transition, current);
+				if (!updates) return false;
+				for (const record of updates)
+					tx.put(assetKey(record), JSON.stringify(record));
+				for (const { record, file } of transition.outputs) {
+					const key = `wallet/proof/${record.assetId}:${record.scriptKey}:${record.anchorOutPoint}`;
+					tx.put(key, file.toString('hex'));
+					tx.put(
+						`wallet/proof-latest/${record.assetId}:${record.scriptKey}`,
+						key
+					);
+				}
+				return true;
+			}),
 		batches: {
 			putBatch: (value) => put('wallet/batch/', value.id, value),
 			getBatch: (id) => get('wallet/batch/', id),

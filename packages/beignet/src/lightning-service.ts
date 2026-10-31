@@ -8,6 +8,14 @@ import {
 	tapgarden
 } from 'ts-tap';
 import { BeignetFundingTransport } from './lightning';
+import {
+	NativeAssetOfflineReceive,
+	type NativeAssetOfflineOptions
+} from './lightning-offline';
+import {
+	NativeAssetInteractiveFunding,
+	type NativeInteractiveFundingOptions
+} from './lightning-interactive';
 import { encodeNativeAssetFunding } from './lightning-channel';
 import {
 	NativeAssetPayments,
@@ -18,6 +26,10 @@ import {
 	NativeAssetRecoveryOptions
 } from './lightning-recovery-service';
 import { confirmNativeAssetFunding } from './lightning-funding-proof';
+import {
+	NativeAssetWatchtowerClient,
+	createAssetWatchtowerTransport
+} from './lightning-watchtower';
 
 export interface NativeAssetLightningOptions
 	extends tapfreighter.FreighterConfig {
@@ -28,12 +40,30 @@ export interface NativeAssetLightningOptions
 	acceptIncoming?: (
 		proposal: lightning.IncomingFundingProposal
 	) => Promise<boolean>;
+	/** Peer policy checked after Bitcoin parameters arrive and before funding signing. */
+	validateAcceptedChannel?: (channel: {
+		peer: Buffer;
+		temporaryChannelId: Buffer;
+		initiator: boolean;
+		localConfig: native.channel.IChannelConfig;
+		remoteConfig: native.channel.IChannelConfig;
+	}) => void | Promise<void>;
 	price?: NativeAssetPaymentsOptions['price'];
 	/** Known Bitcoin-only fee change keys for exclusion proofs during recovery. */
 	noAssetAllocations?: NativeAssetRecoveryOptions['noAssetAllocations'];
 	now?: () => bigint;
 	randomBytes?: (length: number) => Uint8Array;
 	onError?: (error: unknown) => void;
+	/** Authenticated native asset tower peers. Standard LND V1 towers are separate. */
+	watchtowers?: readonly Buffer[];
+	watchtowerFeeRates?: readonly number[];
+	/** Native asset voucher custody. The settlement peer requires an explicit policy. */
+	offlineReceive?: { settlePolicy?: NativeAssetOfflineOptions['settlePolicy'] };
+	/** Enable only with node config.nativeTaprootFunding. Incoming contributions require explicit policy. */
+	interactiveFunding?: {
+		accept?: NativeInteractiveFundingOptions['accept'];
+		finalityDepth?: number;
+	};
 }
 export interface OpenNativeAssetChannel {
 	peer: Buffer;
@@ -80,6 +110,10 @@ export class NativeAssetLightning {
 	funding!: lightning.FundingController;
 	fundingWallet!: lightning.FundingWallet;
 	recovery!: NativeAssetRecoveryService;
+	watchtower?: NativeAssetWatchtowerClient;
+	offline?: NativeAssetOfflineReceive;
+	interactive?: NativeAssetInteractiveFunding;
+	private towerTransport?: ReturnType<typeof createAssetWatchtowerTransport>;
 	private node?: native.node.LightningNode;
 	private closed = false;
 	private transport?: BeignetFundingTransport;
@@ -98,6 +132,28 @@ export class NativeAssetLightning {
 		});
 		this.hooks = {
 			...this.payments.hooks,
+			...(options.watchtowers?.length
+				? {
+						onRevokedCommitment: (
+							id: Buffer,
+							transaction: Buffer,
+							build: (
+								rates?: readonly number[]
+							) => native.watchtower.IAuxiliaryJusticePackage
+						): void => {
+							if (!this.watchtower)
+								throw new Error('Asset watchtower service is not bound');
+							try {
+								this.watchtower.backup(id, transaction, build);
+							} catch (error) {
+								options.onError?.(error);
+								throw error;
+							}
+						}
+				  }
+				: {}),
+			resolveInteractiveFunding: (peer, id, kind) =>
+				this.interactive?.resolve(peer, id, kind),
 			resolveIncoming: (peer, id) => {
 				const state = this.funding
 					?.list()
@@ -125,6 +181,7 @@ export class NativeAssetLightning {
 				);
 			},
 			onAccepted: (channel, peer) => {
+				if (channel.getFullState().interactiveFunding) return;
 				void this.negotiate(channel, peer)
 					.then(() =>
 						this.finishOutgoing(channel.getFullState().temporaryChannelId)
@@ -145,7 +202,11 @@ export class NativeAssetLightning {
 			now: this.now,
 			verification: {
 				context: this.freighter.verifierContext(),
-				fetchProvenance: this.options.fetchProvenance
+				fetchProvenance: this.options.fetchProvenance,
+				resolveGroupProof: this.options.groupProofResolver
+					? async (key): Promise<proof.File> =>
+							proof.decodeFile(await this.options.groupProofResolver!(hex(key)))
+					: undefined
 			},
 			acceptIncoming: this.options.acceptIncoming
 				? async (proposal) => {
@@ -178,28 +239,89 @@ export class NativeAssetLightning {
 			verifier: this.freighter.verifierContext(),
 			noAssetAllocations: this.options.noAssetAllocations,
 			resolveOwnership: async (channelId, assetId, scriptKey, anchorKey) => {
-				const pending = this.options.store.transaction((tx) =>
-					tx.get(prefix + 'channel/' + hex(channelId))
-				);
-				if (!pending) return undefined;
-				const destination = this.destination(Buffer.from(pending, 'hex'));
-				const script = destination.scripts.find(
-					(item) => item.assetId === hex(assetId)
-				);
-				if (
-					!script ||
-					!tapgarden
-						.bip86ScriptKey(Buffer.from(script.key.pubKey, 'hex'))
-						.equals(scriptKey) ||
-					!Buffer.from(destination.anchor.pubKey, 'hex').equals(anchorKey)
-				)
-					return undefined;
-				return {
-					scriptKey: descriptor(script.key),
-					anchorKey: descriptor(destination.anchor)
-				};
+				const ids = this.options.store.transaction((tx) => {
+					const current = tx.get(prefix + 'channel/' + hex(channelId));
+					const history = JSON.parse(
+						tx.get(prefix + 'destinations/' + hex(channelId)) ?? '[]'
+					) as string[];
+					return [...new Set([...(current ? [current] : []), ...history])];
+				});
+				for (const pending of ids) {
+					const destination = this.destination(Buffer.from(pending, 'hex'));
+					const script = destination.scripts.find(
+						(item) => item.assetId === hex(assetId)
+					);
+					if (
+						script &&
+						tapgarden
+							.bip86ScriptKey(Buffer.from(script.key.pubKey, 'hex'))
+							.equals(scriptKey) &&
+						Buffer.from(destination.anchor.pubKey, 'hex').equals(anchorKey)
+					)
+						return {
+							scriptKey: descriptor(script.key),
+							anchorKey: descriptor(destination.anchor)
+						};
+				}
+				return undefined;
 			},
 			onError: (_id, error) => this.options.onError?.(error)
+		});
+
+		if (this.options.interactiveFunding)
+			this.interactive = new NativeAssetInteractiveFunding({
+				...this.options,
+				node,
+				provider: this.payments.provider,
+				walletSelector: this.fundingWallet,
+				recovery: this.recovery,
+				freighter: this.freighter,
+				accept: this.options.interactiveFunding.accept,
+				finalityDepth: this.options.interactiveFunding.finalityDepth,
+				destination: async (id, assets) => {
+					await this.prepareDestination(id, assets);
+					return this.shutdown(id);
+				},
+				registerChannel: (id, channelId) =>
+					this.registerDestination(id, channelId)
+			});
+		if (this.options.offlineReceive)
+			this.offline = new NativeAssetOfflineReceive({
+				node,
+				payments: this.payments,
+				store: this.options.store,
+				settlePolicy: this.options.offlineReceive.settlePolicy,
+				onError: this.options.onError
+			});
+		if (this.options.watchtowers?.length) {
+			this.towerTransport = createAssetWatchtowerTransport(node);
+			this.watchtower = new NativeAssetWatchtowerClient({
+				node,
+				transport: this.towerTransport,
+				store: this.options.store,
+				chainHash: node.getChainHash(),
+				towers: this.options.watchtowers,
+				feeRates: this.options.watchtowerFeeRates,
+				onPackage: (value) => this.recovery.registerJusticePackage(value),
+				onError: this.options.onError
+			});
+			this.watchtower.watch();
+		}
+	}
+
+	private registerDestination(id: Buffer, channelId: Buffer): void {
+		this.options.store.transaction((tx) => {
+			const key = prefix + 'channel/' + hex(channelId),
+				previous = tx.get(key),
+				historyKey = prefix + 'destinations/' + hex(channelId);
+			const history = JSON.parse(tx.get(historyKey) ?? '[]') as string[];
+			tx.put(
+				historyKey,
+				JSON.stringify([
+					...new Set([...history, ...(previous ? [previous] : []), hex(id)])
+				])
+			);
+			tx.put(key, hex(id));
 		});
 	}
 	private requireNode(): native.node.LightningNode {
@@ -310,11 +432,27 @@ export class NativeAssetLightning {
 		channel: native.channel.Channel,
 		peer: string
 	): Promise<void> {
-		const state = channel.getFullState(),
-			id = state.temporaryChannelId,
+		const state = channel.getFullState();
+		if (state.interactiveFunding) return;
+		const id = state.temporaryChannelId,
 			flow = this.funding.get(id);
 		if (!flow.terms.peer.equals(Buffer.from(peer, 'hex')))
 			throw new Error('Native channel funding peer mismatch');
+		try {
+			await this.options.validateAcceptedChannel?.({
+				peer: Buffer.from(peer, 'hex'),
+				temporaryChannelId: Buffer.from(id),
+				initiator: flow.initiator,
+				localConfig: { ...state.localConfig },
+				remoteConfig: { ...state.remoteConfig }
+			});
+		} catch (error) {
+			await this.funding.failNegotiation(
+				id,
+				error instanceof Error ? error.message : String(error)
+			);
+			throw error;
+		}
 		const pubkeys = channel.getFundingPubkeys();
 		if (!pubkeys || !flow.fundingRoot)
 			throw new Error('Native funding keys or asset root missing');
@@ -413,11 +551,10 @@ export class NativeAssetLightning {
 		} catch (error) {
 			// A final rejection releases the unsigned reservation. A timeout or
 			// transport error retains the session for the next resume attempt.
-			const rejected =
-				this.funding
-					.list()
-					.find((flow) => flow.terms.pendingChannelId.equals(id))?.phase ===
-				'rejected';
+			const phase = this.funding
+				.list()
+				.find((flow) => flow.terms.pendingChannelId.equals(id))?.phase;
+			const rejected = phase === 'rejected' || phase === 'failed';
 			if (rejected && !this.fundingWallet.get(id).signedAnchor)
 				await this.fundingWallet.cancel(id);
 			throw error;
@@ -459,6 +596,8 @@ export class NativeAssetLightning {
 	async resume(): Promise<void> {
 		this.requireNode();
 		this.payments.reconcileReservations();
+		this.offline?.reconcile();
+		await this.interactive?.resume();
 		for (const peer of new Set(
 			this.funding.list().map((flow) => hex(flow.terms.peer))
 		)) {
@@ -497,6 +636,15 @@ export class NativeAssetLightning {
 			}
 			const state = channel.getFullState();
 			if (
+				flow.phase === 'active' &&
+				state.fundingTxid &&
+				flow.fundingOutputs.length &&
+				!proof
+					.proofOutPoint(flow.fundingOutputs[0].proof)
+					.hash.equals(state.fundingTxid)
+			)
+				continue;
+			if (
 				flow.initiator &&
 				['negotiated', 'funding-created'].includes(flow.phase) &&
 				!state.fundingTxid
@@ -528,6 +676,20 @@ export class NativeAssetLightning {
 				);
 			}
 		}
+		if (this.watchtower)
+			for (const channel of this.requireNode().listChannels()) {
+				const monitor = this.requireNode().getChannelMonitorState(
+					channel.channelId
+				);
+				if (
+					monitor?.commitmentBroadcast?.commitmentType ===
+					native.chain.CommitmentType.THEIR_REVOKED_COMMITMENT
+				)
+					this.watchtower.recover(
+						channel.channelId,
+						monitor.commitmentBroadcast.txid
+					);
+			}
 		void this.recovery.resume().catch((error) => this.options.onError?.(error));
 	}
 	/** Wait for confirmed funding and register complete provenance for close recovery. */
@@ -569,6 +731,11 @@ export class NativeAssetLightning {
 			chain: this.options.chain,
 			verification: {
 				context: this.freighter.verifierContext(),
+				groupProofs: this.funding.groupProvenance(id),
+				resolveGroupProof: this.options.groupProofResolver
+					? async (key): Promise<proof.File> =>
+							proof.decodeFile(await this.options.groupProofResolver!(hex(key)))
+					: undefined,
 				fetchProvenance: async (input) => {
 					const history = histories.get(lightning.fundingInputKey(input));
 					if (!history)
@@ -601,7 +768,11 @@ export class NativeAssetLightning {
 		this.closed = true;
 		if (this.timer) clearInterval(this.timer);
 		this.timer = undefined;
+		this.offline?.close();
+		this.interactive?.close();
 		this.recovery?.stop();
+		this.watchtower?.close();
+		this.towerTransport?.close();
 		this.funding?.stop();
 		this.transport?.close();
 		this.payments.close();

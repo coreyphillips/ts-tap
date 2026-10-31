@@ -1,0 +1,95 @@
+name: ts-tap-native-interop
+services:
+  bitcoind:
+    image: btcpayserver/bitcoin:31.0
+    ports: ['127.0.0.1:19443:18443']
+    environment:
+      BITCOIN_NETWORK: regtest
+      BITCOIN_EXTRA_ARGS: |
+        server=1
+        rpcport=18443
+        rpcbind=0.0.0.0:18443
+        rpcallowip=0.0.0.0/0
+        rpcuser=taptest
+        rpcpassword=taptest
+        txindex=1
+        fallbackfee=0.00001
+        zmqpubrawblock=tcp://0.0.0.0:28334
+        zmqpubrawtx=tcp://0.0.0.0:28335
+    volumes: ['bitcoin:/home/bitcoin/.bitcoin']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'bitcoin-cli',
+          '-regtest',
+          '-rpcport=18443',
+          '-rpcuser=taptest',
+          '-rpcpassword=taptest',
+          'getblockchaininfo'
+        ]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+  electrs:
+    user: '0:0'
+    image: getumbrel/electrs:v0.10.10
+    depends_on:
+      bitcoind: { condition: service_healthy }
+    ports: ['127.0.0.1:61401:60401']
+    environment:
+      ELECTRS_DB_DIR: /data/db
+      ELECTRS_NETWORK: regtest
+      ELECTRS_ELECTRUM_RPC_ADDR: 0.0.0.0:60401
+      ELECTRS_DAEMON_RPC_ADDR: bitcoind:18443
+      ELECTRS_DAEMON_P2P_ADDR: bitcoind:18444
+      ELECTRS_LOG_FILTERS: INFO
+    volumes: ['./electrs.toml:/data/electrs.toml:ro', 'electrs:/data/db']
+  integrated:
+    image: ts-tap-native-interop:upstream
+    build:
+      context: .
+    depends_on:
+      bitcoind: { condition: service_healthy }
+    ports: ['127.0.0.1:19735:9735']
+    volumes: ['integrated:/data']
+    command:
+      - --lnd.lnddir=/data/lnd
+      - --lnd.noseedbackup
+      - --lnd.no-macaroons
+      - --lnd.norest
+      - --lnd.protocol.option-scid-alias
+      - --lnd.protocol.zero-conf
+      - --lnd.protocol.simple-taproot-chans
+      - --lnd.protocol.simple-taproot-overlay-chans
+      - --lnd.protocol.custom-message=17
+      - --lnd.debuglevel=debug
+      - --lnd.bitcoin.active
+      - --lnd.bitcoin.regtest
+      - --lnd.bitcoin.node=bitcoind
+      - --lnd.bitcoin.defaultremotedelay=${NATIVE_INTEROP_CSV_DELAY:-144}
+      - --lnd.bitcoind.rpchost=bitcoind:18443
+      - --lnd.bitcoind.rpcuser=taptest
+      - --lnd.bitcoind.rpcpass=taptest
+      - --lnd.bitcoind.zmqpubrawblock=tcp://bitcoind:28334
+      - --lnd.bitcoind.zmqpubrawtx=tcp://bitcoind:28335
+      - --lnd.rpclisten=127.0.0.1:10009
+      - --lnd.listen=0.0.0.0:9735
+      - --lnd.tlsextradomain=integrated
+      - --taproot-assets.tapddir=/data/tapd
+      - --taproot-assets.network=regtest
+      - --taproot-assets.universe.no-default-federation
+      - --taproot-assets.universe.public-access=rw
+      - --taproot-assets.proofcourieraddr=universerpc://127.0.0.1:10009
+      - --taproot-assets.experimental.rfq.priceoracleaddress=use_mock_price_oracle_service_promise_to_not_use_on_mainnet
+      - --taproot-assets.experimental.rfq.mockoracleassetsperbtc=100000000
+      - --ready-file=/data/ready
+    healthcheck:
+      test: ['CMD', 'test', '-f', '/data/ready']
+      interval: 2s
+      timeout: 5s
+      retries: 90
+volumes:
+  bitcoin: {}
+  electrs: {}
+  integrated: {}

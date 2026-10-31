@@ -63,6 +63,7 @@ interface StoredInput {
 	digest: string;
 	proof: string;
 	provenance: string;
+	groupProofs?: string[];
 }
 interface StoredStream {
 	digest: string;
@@ -393,6 +394,21 @@ export class FundingController {
 			!Array.isArray(record.outbox)
 		)
 			return fail(E.Storage, 'invalid stored funding schema');
+		if (
+			record.inputs.some(
+				(input) =>
+					input.groupProofs !== undefined &&
+					(!Array.isArray(input.groupProofs) ||
+						input.groupProofs.length > MAX_INPUTS ||
+						input.groupProofs.some(
+							(value) =>
+								typeof value !== 'string' ||
+								value.length > MAX_PROOF_BYTES * 2 ||
+								!/^(?:[0-9a-f]{2})+$/.test(value)
+						))
+			)
+		)
+			fail(E.Storage, 'invalid stored group provenance');
 		serializeTerms(deserializeTerms(record.terms));
 		return record;
 	}
@@ -499,6 +515,15 @@ export class FundingController {
 			])
 		);
 	}
+	/** Supporting group anchors retained with inputs, reverified before use. */
+	groupProvenance(id: Buffer): File[] {
+		return this.storedGroupProvenance(this.load(id));
+	}
+	private storedGroupProvenance(record: StoredFunding): File[] {
+		return [
+			...new Set(record.inputs.flatMap((input) => input.groupProofs ?? []))
+		].map((value) => decodeFile(unhex(value)));
+	}
 	list(): FundingSnapshot[] {
 		return this.options.store.transaction((tx) =>
 			tx.keys(PREFIX).map((key) => snapshot(this.parse(tx.get(key)!)))
@@ -524,21 +549,30 @@ export class FundingController {
 		return {
 			digest: hex(sha256(bytes)),
 			proof: hex(bytes),
-			provenance: hex(encodeFile(input.provenance))
+			provenance: hex(encodeFile(input.provenance)),
+			...(input.groupProofs.length
+				? {
+						groupProofs: input.groupProofs.map((file) => hex(encodeFile(file)))
+				  }
+				: {})
 		};
 	}
-	private verifiedInputs(
+	private async verifiedInputs(
 		record: StoredFunding
 	): Promise<VerifiedFundingInput[]> {
-		return Promise.all(
+		const supporting = this.storedGroupProvenance(record);
+		const verified = await Promise.all(
 			record.inputs.map((input) =>
 				verifyFundingInput(
 					decodeProof(unhex(input.proof)),
 					this.options.verification,
-					decodeFile(unhex(input.provenance))
+					decodeFile(unhex(input.provenance)),
+					supporting
 				)
 			)
 		);
+		record.inputs = verified.map((input) => this.storedInput(input));
+		return verified;
 	}
 	async prepareOutgoing(
 		terms: FundingTerms,
@@ -571,7 +605,12 @@ export class FundingController {
 			const verified: VerifiedFundingInput[] = [];
 			for (const input of copies)
 				verified.push(
-					await verifyFundingInput(input, this.options.verification)
+					await verifyFundingInput(
+						input,
+						this.options.verification,
+						undefined,
+						verified.flatMap((prior) => prior.groupProofs)
+					)
 				);
 			const commitment = await verifyFundingOutputs(
 				terms,
@@ -802,7 +841,9 @@ export class FundingController {
 					fail(E.Conflict, 'same funding input supplied with different proof');
 				const verified = await verifyFundingInput(
 					proof,
-					this.options.verification
+					this.options.verification,
+					undefined,
+					this.storedGroupProvenance(record)
 				);
 				record.inputs.push(this.storedInput(verified));
 				record.streams = record.streams.filter((value) => value !== stream);
@@ -1174,6 +1215,27 @@ export class FundingController {
 			fundedAssets: decodeAssetOutputList(unhex(record.fundingOutputs)),
 			decimalDisplay: record.terms.decimalDisplay,
 			groupKey: record.terms.groupKey ? unhex(record.terms.groupKey) : undefined
+		});
+	}
+	/** Permanently stop an accepted proposal before funding negotiation or signing. */
+	async failNegotiation(id: Buffer, reason: string): Promise<void> {
+		await this.exclusive(() => {
+			const record = this.load(id);
+			if (record.phase === 'failed') return;
+			if (
+				record.phase !== 'accepted' ||
+				record.signedAnchor ||
+				record.commitmentState
+			)
+				fail(
+					E.InvalidState,
+					'cannot reject funding after negotiation or signing'
+				);
+			record.phase = 'failed';
+			record.error = reason;
+			record.streams = [];
+			record.outbox = [];
+			this.save(record);
 		});
 	}
 	async reject(id: Buffer, reason: string): Promise<void> {

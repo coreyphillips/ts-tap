@@ -18,6 +18,7 @@ export interface ConfirmedNativeAssetFunding {
 	block: proof.AnchorBlock;
 	fundingOutputs: tapchannelmsg.AssetOutput[];
 	files: Buffer[];
+	groupProofs: Buffer[];
 }
 
 /** Assemble trusted full histories for an initiator or responder funding anchor. */
@@ -82,6 +83,10 @@ export async function reconstructNativeAssetFundingProofs(
 	const byKey = new Map(
 		inputs.map((input) => [lightning.fundingInputKey(input.proof), input])
 	);
+	const groups = await lightning.verifyFundingGroups(
+		options.verification,
+		inputs.flatMap((input) => input.groupProofs)
+	);
 	const files: Buffer[] = [];
 	for (const output of fundingOutputs) {
 		const referenced = lightning
@@ -111,7 +116,7 @@ export async function reconstructNativeAssetFundingProofs(
 			.map((input) => proof.decodeFile(proof.encodeFile(input.provenance)));
 		const file = proof.decodeFile(proof.encodeFile(first.provenance));
 		proof.appendProof(file, suffix);
-		const verified = await proof.verifyFile(file, options.verification.context);
+		const verified = await proof.verifyFile(file, groups.context);
 		if (
 			!asset.assetId(verified.asset).equals(output.assetId) ||
 			verified.asset.amount !== output.amount
@@ -121,7 +126,12 @@ export async function reconstructNativeAssetFundingProofs(
 			);
 		files.push(proof.encodeFile(file));
 	}
-	return { block: { ...block, txMerkleProof: merkle }, fundingOutputs, files };
+	return {
+		block: { ...block, txMerkleProof: merkle },
+		fundingOutputs,
+		files,
+		groupProofs: groups.groupProofs.map(proof.encodeFile)
+	};
 }
 
 export interface ConfirmNativeAssetFundingOptions
@@ -145,7 +155,8 @@ export async function confirmNativeAssetFunding(
 		options.pendingChannelId,
 		result.fundingOutputs
 	);
-	for (const file of result.files) await options.freighter.importProof(file);
+	for (const file of result.files)
+		await options.freighter.importProof(file, undefined, result.groupProofs);
 	await options.recovery.registerFunding(options.channelId, result.files);
 	return result;
 }

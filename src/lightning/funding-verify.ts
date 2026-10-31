@@ -16,6 +16,12 @@ import { TapCommitment, trimSplitWitnesses } from '../commitment';
 import {
 	verifyFile,
 	verifyProof,
+	verifyChallengeWitness,
+	newFile,
+	decodeFile,
+	encodeFile,
+	fileProofAt,
+	type VerifierContext,
 	proofOutPoint,
 	decodeProof,
 	encodeProof,
@@ -67,6 +73,8 @@ export interface VerifiedFundingInput {
 	proof: Proof;
 	provenance: File;
 	snapshot: AssetSnapshot;
+	/** Verified group anchor prefixes retained for restart and suffix validation. */
+	groupProofs: File[];
 }
 
 /** Sign tapd's unchallenged ownership spend without changing the stored proof. */
@@ -93,24 +101,112 @@ export const signFundingOwnershipProof = async (
 	return result;
 };
 
+/** Revalidate retained group authority against the current chain before use. */
+export const verifyFundingGroups = async (
+	verification: Pick<
+		FundingVerification,
+		'context' | 'resolveGroupProof' | 'groupProofs'
+	>,
+	supporting: readonly File[] = [],
+	required: readonly Buffer[] = []
+): Promise<{ context: VerifierContext; groupProofs: File[] }> => {
+	const groups = new Map<string, File>();
+	const verify = async (file: File, expected: Buffer): Promise<void> => {
+		const copy = decodeFile(encodeFile(file));
+		const first = fileProofAt(copy, 0);
+		if (
+			!first.groupKeyReveal ||
+			!first.asset.groupKey?.groupPubKey.equals(expected)
+		)
+			fail('supporting group history does not reveal the requested group');
+		await verifyFile(copy, verification.context);
+		groups.set(expected.toString('hex'), newFile(copy.version, [first]));
+	};
+	for (const file of [...(verification.groupProofs ?? []), ...supporting]) {
+		const key = fileProofAt(file, 0).asset.groupKey?.groupPubKey;
+		if (!key) fail('supporting group history has no group key');
+		if (groups.has(key!.toString('hex'))) continue;
+		try {
+			await verify(file, key!);
+		} catch (error) {
+			// A retained anchor can move after a reorg. A replacement must prove
+			// exactly the same group identity, without a cached-group bypass.
+			if (!verification.resolveGroupProof) throw error;
+			await verify(
+				await verification.resolveGroupProof(Buffer.from(key!)),
+				key!
+			);
+		}
+	}
+	for (const key of required) {
+		if (groups.has(key.toString('hex'))) continue;
+		try {
+			await verification.context.groupVerifier(key);
+		} catch (error) {
+			if (!verification.resolveGroupProof) throw error;
+			await verify(await verification.resolveGroupProof(Buffer.from(key)), key);
+		}
+	}
+	return {
+		context: {
+			...verification.context,
+			groupVerifier: async (key): Promise<void> => {
+				if (!groups.has(key.toString('hex')))
+					await verification.context.groupVerifier(key);
+			}
+		},
+		groupProofs: [...groups.values()]
+	};
+};
+
 /** Ownership, chain inclusion and full history are independent requirements. */
 export const verifyFundingInput = async (
 	proof: Proof,
 	verification: FundingVerification,
-	provenance?: File
+	provenance?: File,
+	supporting: readonly File[] = []
 ): Promise<VerifiedFundingInput> => {
 	if (!proof.challengeWitness?.length)
 		fail('funding input has no ownership witness');
-	const snapshot = await verifyProof(proof, undefined, verification.context);
-	const history = provenance ?? (await verification.fetchProvenance(proof));
-	const ancestor = await verifyFile(history, verification.context);
+	// Reject a bad ownership signature before fetching or verifying histories.
+	await verifyChallengeWitness(proof, verification.context);
+	const history = decodeFile(
+		encodeFile(provenance ?? (await verification.fetchProvenance(proof)))
+	);
+	const first = fileProofAt(history, 0);
+	const key = proof.asset.groupKey?.groupPubKey;
+	const scoped = await verifyFundingGroups(
+		verification,
+		supporting,
+		key && !first.groupKeyReveal ? [key] : []
+	);
+	const ancestor = await verifyFile(history, scoped.context);
+	let context = scoped.context;
+	if (first.groupKeyReveal && first.asset.groupKey) {
+		// Only expose this genesis after the entire history passes, including VM.
+		const group = Buffer.from(first.asset.groupKey.groupPubKey);
+		scoped.groupProofs.push(newFile(history.version, [first]));
+		const inherited = context;
+		context = {
+			...inherited,
+			groupVerifier: async (candidate): Promise<void> => {
+				if (!candidate.equals(group)) await inherited.groupVerifier(candidate);
+			}
+		};
+	}
+	const snapshot = await verifyProof(proof, undefined, context);
 	if (
 		ancestor.outPoint.index !== snapshot.outPoint.index ||
 		!ancestor.outPoint.hash.equals(snapshot.outPoint.hash) ||
 		!encodeAsset(ancestor.asset).equals(encodeAsset(snapshot.asset))
 	)
 		fail('funding provenance does not end at the owned input');
-	return { proof, provenance: history, snapshot };
+	return {
+		proof,
+		provenance: history,
+		snapshot,
+		groupProofs: scoped.groupProofs
+	};
 };
 
 export const fundingCommitment = (
@@ -255,6 +351,10 @@ export const verifyFundingSuffixes = async (
 	}
 	if (seenInputs.size !== available.size)
 		fail('funding suffixes do not consume the verified input set');
+	const scoped = await verifyFundingGroups(
+		verification,
+		inputs.flatMap((input) => input.groupProofs)
+	);
 	for (const output of fundingOutputs) {
 		const proof = output.proof;
 		const referenced = fundingInputKeys(proof.asset).map(
@@ -270,15 +370,10 @@ export const verifyFundingSuffixes = async (
 		local.additionalInputs = referenced
 			.filter((input) => input !== first)
 			.map((input) => input.provenance);
-		const snapshot = await verifyProof(
-			local,
-			first!.snapshot,
-			verification.context,
-			{
-				skipChainVerification: !confirmed,
-				skipTimeLockValidation: !confirmed
-			}
-		);
+		const snapshot = await verifyProof(local, first!.snapshot, scoped.context, {
+			skipChainVerification: !confirmed,
+			skipTimeLockValidation: !confirmed
+		});
 		if (!snapshot.scriptRoot.tapscriptRoot().equals(root))
 			fail('funding proof commits to a different asset root');
 	}

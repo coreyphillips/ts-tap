@@ -101,12 +101,18 @@ export * from './lightning-recovery-service';
 export * from './lightning-service';
 
 export * from './lightning-funding-proof';
+export * from './lightning-watchtower';
 
 export interface NativeBeignetAdapterOptions extends BeignetAdapterOptions {
 	lightningStore: NativeAssetLightningOptions['store'];
 	fetchProvenance: NativeAssetLightningOptions['fetchProvenance'];
 	acceptIncoming?: NativeAssetLightningOptions['acceptIncoming'];
+	validateAcceptedChannel?: NativeAssetLightningOptions['validateAcceptedChannel'];
 	price?: NativeAssetLightningOptions['price'];
+	offlineReceive?: NativeAssetLightningOptions['offlineReceive'];
+	interactiveFunding?: NativeAssetLightningOptions['interactiveFunding'];
+	watchtowers?: NativeAssetLightningOptions['watchtowers'];
+	watchtowerFeeRates?: NativeAssetLightningOptions['watchtowerFeeRates'];
 	noAssetAllocations?: NativeAssetLightningOptions['noAssetAllocations'];
 	now?: NativeAssetLightningOptions['now'];
 	onError?: NativeAssetLightningOptions['onError'];
@@ -151,7 +157,12 @@ export const createNativeBeignetAdapter = (
 			store: options.lightningStore,
 			fetchProvenance: options.fetchProvenance,
 			acceptIncoming: options.acceptIncoming,
+			validateAcceptedChannel: options.validateAcceptedChannel,
 			price: options.price,
+			offlineReceive: options.offlineReceive,
+			interactiveFunding: options.interactiveFunding,
+			watchtowers: options.watchtowers,
+			watchtowerFeeRates: options.watchtowerFeeRates,
 			noAssetAllocations:
 				options.noAssetAllocations ??
 				(async (transaction) => adapter.anchor.noAssetAllocations(transaction)),
@@ -160,3 +171,6 @@ export const createNativeBeignetAdapter = (
 		})
 	};
 };
+
+export * from './lightning-interactive';
+export * from './lightning-offline';

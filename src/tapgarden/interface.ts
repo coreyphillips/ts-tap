@@ -239,7 +239,14 @@ export interface ProofStore {
 	): Promise<Buffer | undefined>;
 }
 
+export interface AssetTransition {
+	reservationId: string;
+	inputs: readonly OwnedAssetRecord[];
+	outputs: readonly { record: OwnedAssetRecord; file: Buffer }[];
+}
 export interface MintStores {
+	/** Compare reservations, mark inputs spent and publish every output/proof atomically. */
+	commitAssetTransition?(transition: AssetTransition): Promise<boolean>;
 	batches: MintBatchStore;
 	assets: AssetStore;
 	proofs: ProofStore;

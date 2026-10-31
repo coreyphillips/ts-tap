@@ -1,0 +1,10 @@
+--- a/lnwallet/channel.go
++++ b/lnwallet/channel.go
+@@ -7502,6 +7502,7 @@
+ 			SignDesc:            signDesc,
+ 			KeyRing:             keyRing,
+ 			CsvDelay:            htlcCsvDelay,
++			CommitCsvDelay:      csvDelay,
+ 			CltvDelay:           fn.Some(htlc.RefundTimeout),
+ 			CommitFee:           chanState.RemoteCommitment.CommitFee,
+ 			HtlcID:              fn.Some(htlc.HtlcIndex),

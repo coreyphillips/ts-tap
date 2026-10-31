@@ -12,3 +12,7 @@ export * from './invoices';
 export * from './funding';
 
 export * from './funding-wallet';
+
+export * from './interactive-funding-types';
+export * from './interactive-funding-plan';
+export * from './interactive-funding';

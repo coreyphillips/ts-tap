@@ -52,7 +52,7 @@ export const until = async (
 			.join('; ')}`
 	);
 };
-const freePort = (): Promise<number> =>
+export const freePort = (): Promise<number> =>
 	new Promise((resolve, reject) => {
 		const server = net.createServer();
 		server.once('error', reject);
@@ -67,7 +67,7 @@ const point = (p: proof.Proof): string => {
 		outpoint.index
 	}`;
 };
-const provenance = async (p: proof.Proof): Promise<proof.File> => {
+export const provenance = async (p: proof.Proof): Promise<proof.File> => {
 	for (const host of hosts) {
 		const bytes = await host.adapter.stores.proofs.getProofFile(
 			asset.assetId(p.asset).toString('hex'),
@@ -82,17 +82,38 @@ export const startHost = async (
 	name: string,
 	mnemonic: string,
 	wallet: Wallet,
-	database: string
+	database: string,
+	towerOptions: {
+		nativeTaprootFunding?: boolean;
+		autoReconnect?: boolean;
+		interactiveFunding?: Parameters<
+			typeof createNativeBeignetAdapter
+		>[1]['interactiveFunding'];
+		watchtowers?: readonly Buffer[];
+		watchtowerFeeRates?: readonly number[];
+		acceptIncoming?: Parameters<
+			typeof createNativeBeignetAdapter
+		>[1]['acceptIncoming'];
+		fetchProvenance?: Parameters<
+			typeof createNativeBeignetAdapter
+		>[1]['fetchProvenance'];
+		validateAcceptedChannel?: Parameters<
+			typeof createNativeBeignetAdapter
+		>[1]['validateAcceptedChannel'];
+	} = {}
 ): Promise<Host> => {
 	const storage = new native.storage.SqliteStorage(database);
 	storage.open();
 	const adapter = createNativeBeignetAdapter(wallet, {
+		...towerOptions,
 		lightningStore: new BeignetLightningStore(storage),
-		fetchProvenance: provenance,
-		acceptIncoming: async (proposal) =>
-			hosts.some(
-				(host) => host.node.getNodeId() === proposal.peer.toString('hex')
-			) && proposal.assets.every((balance) => balance.amount <= 1000n),
+		fetchProvenance: towerOptions.fetchProvenance ?? provenance,
+		acceptIncoming:
+			towerOptions.acceptIncoming ??
+			(async (proposal) =>
+				hosts.some(
+					(host) => host.node.getNodeId() === proposal.peer.toString('hex')
+				) && proposal.assets.every((balance) => balance.amount <= 1000n)),
 		price: (_peer, request) => ({
 			assetRate: { coefficient: 100_000_000n, scale: 0 },
 			expiry: request.expiry
@@ -120,6 +141,8 @@ export const startHost = async (
 		fundingProvider: new native.wallet.WalletFundingProvider(wallet),
 		enableNetworking: true,
 		preferTaproot: true,
+		nativeTaprootFunding: towerOptions.nativeTaprootFunding,
+		autoReconnect: towerOptions.autoReconnect,
 		auxiliaryChannels: adapter.lightning.hooks,
 		sweepDestinationScript: destination,
 		forwardingFeeBaseMsat: 0,
@@ -149,7 +172,7 @@ export const startHost = async (
 		destination
 	};
 };
-const connect = async (left: Host, right: Host): Promise<void> => {
+export const connect = async (left: Host, right: Host): Promise<void> => {
 	const port = right.listeningPort ?? (await freePort());
 	if (right.listeningPort === undefined) {
 		await right.node.listen(port, '127.0.0.1');
@@ -173,17 +196,18 @@ export const assetBalance = async (host: Host, id: Buffer): Promise<bigint> =>
 	)?.balance ?? 0n;
 const mempoolHas = async (txid: string): Promise<boolean> =>
 	(await bitcoin<string[]>('getrawmempool')).includes(txid);
-const open = async (
+export const open = async (
 	left: Host,
 	right: Host,
-	assetId: Buffer
+	assetId: Buffer,
+	pushMsat = 500_000_000n
 ): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> => {
 	unwrap(await left.wallet.refreshWallet({}));
 	const opened = await left.adapter.lightning.openChannel({
 		peer: Buffer.from(right.node.getNodeId(), 'hex'),
 		assets: [{ assetId, amount: 1000n }],
 		fundingSatoshis: 2_000_000n,
-		pushMsat: 500_000_000n,
+		pushMsat,
 		feeRate: 1
 	});
 	const fundingTxid = Buffer.from(
@@ -207,7 +231,7 @@ const open = async (
 	);
 	return opened;
 };
-const pay = async (
+export const pay = async (
 	from: Host,
 	to: Host,
 	channelId: Buffer,

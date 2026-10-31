@@ -38,6 +38,8 @@ export interface AssetInvoice {
 	amount: bigint;
 	milliSatoshi: bigint;
 	expiresAt: bigint;
+	/** Minimum accepted parts before the invoice may complete, for compulsory MPP. */
+	minimumParts?: number;
 	quotes: readonly AssetInvoiceQuote[];
 }
 const prefix = 'lightning/invoice/';
@@ -58,6 +60,18 @@ const serialize = (invoice: AssetInvoice): string => {
 		invoice.quotes.length > 50
 	)
 		throw new TapError(E.InvalidInvoice, 'invalid asset invoice terms');
+	if (
+		invoice.minimumParts !== undefined &&
+		(!Number.isInteger(invoice.minimumParts) ||
+			invoice.minimumParts < 2 ||
+			invoice.minimumParts > 64 ||
+			invoice.amount < BigInt(invoice.minimumParts) ||
+			invoice.milliSatoshi < BigInt(invoice.minimumParts))
+	)
+		throw new TapError(
+			E.InvalidInvoice,
+			'invalid compulsory asset invoice part count'
+		);
 	if (invoice.asset.assetId?.length !== 32 && !invoice.asset.groupKey)
 		throw new TapError(E.InvalidInvoice, 'invalid invoice asset');
 	if (invoice.asset.groupKey) parseCompressedPubKey(invoice.asset.groupKey);
@@ -76,6 +90,9 @@ const serialize = (invoice: AssetInvoice): string => {
 		amount: invoice.amount.toString(),
 		milliSatoshi: invoice.milliSatoshi.toString(),
 		expiresAt: invoice.expiresAt.toString(),
+		...(invoice.minimumParts === undefined
+			? {}
+			: { minimumParts: invoice.minimumParts }),
 		quotes: invoice.quotes.map((quote) => ({
 			peer: quote.peer.toString('hex'),
 			id: quote.id.toString('hex'),
@@ -103,6 +120,7 @@ const parse = (raw: string): AssetInvoice => {
 			amount: BigInt(data.amount),
 			milliSatoshi: BigInt(data.milliSatoshi),
 			expiresAt: BigInt(data.expiresAt),
+			minimumParts: data.minimumParts,
 			quotes: data.quotes.map(
 				(quote: {
 					peer: string;
@@ -298,6 +316,15 @@ export const valueIncomingAssetPayment = (
 		const total = previous + credit;
 		checkAmount(total);
 		if (
+			count < BigInt(invoice.minimumParts ?? 1) &&
+			total >= invoice.milliSatoshi
+		)
+			fail(
+				E.InvalidInvoice,
+				'compulsory asset invoice requires more accepted parts'
+			);
+		if (
+			count >= BigInt(invoice.minimumParts ?? 1) &&
 			total < invoice.milliSatoshi &&
 			invoice.milliSatoshi - total <= tolerance
 		)

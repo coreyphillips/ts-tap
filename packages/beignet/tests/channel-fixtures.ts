@@ -206,6 +206,11 @@ export class FakeChain implements ChainBridge {
 	async currentHeight(): Promise<number> {
 		return this.tip;
 	}
+	mineEmptyBlocks(count: number): void {
+		if (!Number.isSafeInteger(count) || count < 0)
+			throw new Error('Invalid empty block count');
+		this.tip += count;
+	}
 
 	async txBlockHeight(id: Buffer): Promise<number> {
 		const h = this.heights.get(id.toString('hex'));

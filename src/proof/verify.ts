@@ -169,7 +169,8 @@ const verifyAssetStateTransition = async (
 	return splitAsset !== undefined;
 };
 
-const verifyChallengeWitness = async (
+/** Verify ownership only. This does not establish provenance or chain inclusion. */
+export const verifyChallengeWitness = async (
 	p: Proof,
 	ctx: VerifierContext,
 	challengeBytes?: Buffer
@@ -271,18 +272,35 @@ export const verifyFile = async (
 		}
 	});
 
+	// A fully verified group genesis authorizes later transfers in this file.
+	// Keep this knowledge local, including when a later proof fails verification.
+	const verifiedGroups = new Set<string>();
+	const scoped: VerifierContext = {
+		...ctx,
+		groupVerifier: async (key) => {
+			if (!verifiedGroups.has(key.toString('hex')))
+				await ctx.groupVerifier(key);
+		}
+	};
 	let prev: AssetSnapshot | undefined;
 	for (let i = 0; i < proofs.length; i++) {
 		const p = proofs[i];
 		const last = i === proofs.length - 1;
 		const usesTimeLock = assetUsesTimeLock(p.asset);
-		prev = await verifyProof(p, prev, ctx, {
+		prev = await verifyProof(p, prev, scoped, {
 			skipChainVerification: last && opts.skipChainVerificationForFinalProof,
 			skipTimeLockValidation:
 				usesTimeLock &&
 				((opts.skipTimeLockValidationForAllProofs ?? false) ||
 					(last && (opts.skipTimeLockValidationForFinalProof ?? false)))
 		});
+		if (
+			p.groupKeyReveal &&
+			p.asset.groupKey &&
+			isGenesisAsset(p.asset) &&
+			!(last && opts.skipChainVerificationForFinalProof)
+		)
+			verifiedGroups.add(p.asset.groupKey.groupPubKey.toString('hex'));
 	}
 	// validateFile rejects an empty file, so the loop ran at least once.
 	// eslint-disable-next-line @typescript-eslint/no-non-null-assertion

@@ -5,6 +5,10 @@ import { computeTaprootScript } from '../../src/tapscript';
 import {
 	decodeFile,
 	verifyFile,
+	encodeFile,
+	fileLastProof,
+	fileProofAt,
+	newFile,
 	proofOutPoint,
 	encodeTx,
 	decodeTx,
@@ -17,6 +21,7 @@ import {
 import {
 	Minter,
 	MemoryAssetStore,
+	keyFromRecord,
 	type OwnedAssetRecord
 } from '../../src/tapgarden';
 import {
@@ -29,8 +34,13 @@ import {
 import type { AnchorTemplate } from '../../src/tapsend';
 import {
 	FundingController,
+	verifyFundingInput,
+	signFundingOwnershipProof,
+	type FundingVerification,
+	type FundingControllerOptions,
 	type IncomingFundingAcceptance
 } from '../../src/lightning/funding';
+import { toPsbtKeyDescriptor } from '../../src/keychain';
 import { ChannelMessageType as M } from '../../src/tapchannelmsg';
 import {
 	FundingWallet,
@@ -130,6 +140,8 @@ interface Setup {
 	wallet: Wallet;
 	controller: FundingController;
 	receiver: FundingController;
+	receiverVerification: FundingVerification;
+	restartReceiver(): void;
 	request: FundingWalletRequest;
 	inputs: OwnedAssetRecord[];
 	fault: { type?: number; afterDelivery?: boolean };
@@ -139,7 +151,11 @@ interface Setup {
 		channelData: Buffer;
 	};
 }
-const setup = async (stxo = true, grouped = false): Promise<Setup> => {
+const setup = async (
+	stxo = true,
+	grouped = false,
+	freshGroups = false
+): Promise<Setup> => {
 	const wallet = new Wallet();
 	const chain = new Chain(wallet);
 	const keys = new TestKeys();
@@ -198,10 +214,35 @@ const setup = async (stxo = true, grouped = false): Promise<Setup> => {
 		fetchProvenance
 	};
 	const fault: Setup['fault'] = {};
-	const receiver = new FundingController({
+	const receiverVerification: FundingVerification = {
+		...verification,
+		context: {
+			...verification.context,
+			...(freshGroups
+				? {
+						groupVerifier: async (): Promise<void> => {
+							throw new Error('unknown group');
+						}
+				  }
+				: {})
+		},
+		resolveGroupProof: grouped
+			? async (key): Promise<File> => {
+					if (!key.equals(groupKey!)) throw new Error('wrong requested group');
+					return decodeFile(
+						(await stores.proofs.getProofFile(
+							primary.assetId,
+							primary.scriptKey,
+							primary.anchorOutPoint
+						))!
+					);
+			  }
+			: undefined
+	};
+	const receiverOptions: FundingControllerOptions = {
 		store: new MemoryLightningStore(),
 		now: (): bigint => now,
-		verification,
+		verification: receiverVerification,
 		acceptIncoming: async (): Promise<IncomingFundingAcceptance> => ({
 			stxo,
 			spender: stxo
@@ -211,7 +252,8 @@ const setup = async (stxo = true, grouped = false): Promise<Setup> => {
 			send: async (message): Promise<void> =>
 				controller.receive({ ...message, peer: bob })
 		}
-	});
+	};
+	let receiver = new FundingController(receiverOptions);
 	const controller = new FundingController({
 		store: stateStore,
 		now: (): bigint => now,
@@ -234,7 +276,13 @@ const setup = async (stxo = true, grouped = false): Promise<Setup> => {
 		cfg,
 		wallet,
 		controller,
-		receiver,
+		get receiver(): FundingController {
+			return receiver;
+		},
+		receiverVerification,
+		restartReceiver: (): void => {
+			receiver = new FundingController(receiverOptions);
+		},
 		inputs,
 		fault,
 		request: {
@@ -321,7 +369,7 @@ describe('native funding wallet', () => {
 		expect(env.wallet.transferFunds).to.equal(1);
 	});
 	it('funds grouped reissuances and unifies all change in a wallet-owned output', async () => {
-		const env = await setup(true, true);
+		const env = await setup(true, true, true);
 		const passive = env.inputs.find(
 			(input) => input.name === 'funding-passive'
 		)!;
@@ -383,6 +431,218 @@ describe('native funding wallet', () => {
 			);
 			await verifyFile(file, new Freighter(env.cfg).verifierContext());
 		}
+	});
+
+	it('retains verified group authority for reissuance funding and suffixes across restart', async () => {
+		const env = await setup(true, true, true);
+		const reissued = env.inputs.find(
+			(input) => input.name === 'funding-passive'
+		)!;
+		env.request.terms.groupKey = Buffer.from(reissued.groupKey!, 'hex');
+		env.request.terms.assets = [
+			{ assetId: Buffer.from(reissued.assetId, 'hex'), amount: 100n }
+		];
+		const resolve = env.receiverVerification.resolveGroupProof!;
+		let resolutions = 0;
+		env.receiverVerification.resolveGroupProof = async (key): Promise<File> => {
+			resolutions++;
+			return resolve(key);
+		};
+		const funding = new FundingWallet(env.cfg);
+		await funding.prepare(env.request);
+		expect(resolutions).to.equal(1);
+		expect(env.receiver.groupProvenance(pid)).to.have.length(1);
+		env.receiverVerification.resolveGroupProof = async (): Promise<File> => {
+			throw new Error('anchor refetch forbidden');
+		};
+		env.restartReceiver();
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const signed = await funding.fund(pid);
+		const evidence = {
+			anchorTxId: txid(signed.signedAnchor!),
+			commitmentState: Buffer.from('confirmed group commitment')
+		};
+		await env.controller.markPeerCommitted(pid, evidence);
+		await env.receiver.markPeerCommitted(pid, evidence);
+		await env.controller.broadcast(pid, (tx) => env.wallet.broadcast(tx));
+		const confirmed = await funding.confirm(pid);
+		await env.receiver.confirm(pid, confirmed.fundingOutputs);
+		expect(env.receiver.get(pid).phase).to.equal('active');
+		expect(resolutions).to.equal(1);
+		await reject(
+			env.receiverVerification.context.groupVerifier(
+				env.request.terms.groupKey!
+			),
+			'unknown group'
+		);
+	});
+
+	it('verifies a fresh group transfer and rejects invalid ownership before fetching history', async () => {
+		const env = await setup(true, true, true);
+		const funding = new FundingWallet(env.cfg);
+		env.request.terms.groupKey = Buffer.from(env.inputs[0].groupKey!, 'hex');
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const signed = await funding.fund(pid);
+		const evidence = {
+			anchorTxId: txid(signed.signedAnchor!),
+			commitmentState: Buffer.from('asset transfer commitment')
+		};
+		await env.controller.markPeerCommitted(pid, evidence);
+		await env.controller.broadcast(pid, (tx) => env.wallet.broadcast(tx));
+		await funding.confirm(pid);
+		const record = (await env.cfg.stores.assets.listAssets()).find(
+			(input) => !input.spent && input.amount === '250'
+		)!;
+		const history = decodeFile(
+			(await env.cfg.stores.proofs.getProofFile(
+				record.assetId,
+				record.scriptKey,
+				record.anchorOutPoint
+			))!
+		);
+		expect(history.proofs.length).to.be.greaterThan(1);
+		const owned = await signFundingOwnershipProof(fileLastProof(history), {
+			chainParamsHrp: 'taprt',
+			signer: env.cfg.signer,
+			scriptKeyDerivation: {
+				rawKey: toPsbtKeyDescriptor(keyFromRecord(record.scriptKeyDescriptor!)),
+				tweak: record.scriptKeyTweak
+					? Buffer.from(record.scriptKeyTweak, 'hex')
+					: Buffer.alloc(0)
+			}
+		});
+		let fetched = 0;
+		const verification: FundingVerification = {
+			...env.receiverVerification,
+			resolveGroupProof: async () => {
+				throw new Error('self-contained history should suffice');
+			},
+			fetchProvenance: async () => {
+				fetched++;
+				return history;
+			}
+		};
+		const verified = await verifyFundingInput(owned, verification);
+		expect(verified.snapshot.asset.amount).to.equal(250n);
+		expect(verified.groupProofs).to.have.length(1);
+		expect(fetched).to.equal(1);
+		const bad = {
+			...owned,
+			challengeWitness: owned.challengeWitness!.map((item) => Buffer.from(item))
+		};
+		bad.challengeWitness[0][0] ^= 1;
+		await reject(verifyFundingInput(bad, verification), 'CHALLENGE_WITNESS');
+		expect(fetched).to.equal(1);
+		const brokenFirst = fileProofAt(history, 0);
+		brokenFirst.asset.prevWitnesses[0].txWitness[0][0] ^= 1;
+		const invalid = newFile(history.version, [
+			brokenFirst,
+			...history.proofs
+				.slice(1)
+				.map((_, index) => fileProofAt(history, index + 1))
+		]);
+		await reject(verifyFundingInput(owned, verification, invalid), '');
+		await reject(
+			verification.context.groupVerifier(owned.asset.groupKey!.groupPubKey),
+			'unknown group'
+		);
+	});
+
+	it('rejects substituted group anchors and refreshes an orphaned retained prefix without trusting cached group knowledge', async () => {
+		const env = await setup(true, true, true);
+		const reissued = env.inputs.find(
+			(input) => input.name === 'funding-passive'
+		)!;
+		const history = decodeFile(
+			(await env.cfg.stores.proofs.getProofFile(
+				reissued.assetId,
+				reissued.scriptKey,
+				reissued.anchorOutPoint
+			))!
+		);
+		const owned = await signFundingOwnershipProof(fileLastProof(history), {
+			chainParamsHrp: 'taprt',
+			signer: env.cfg.signer,
+			scriptKeyDerivation: {
+				rawKey: toPsbtKeyDescriptor(
+					keyFromRecord(reissued.scriptKeyDescriptor!)
+				),
+				tweak: Buffer.alloc(0)
+			}
+		});
+		const verification: FundingVerification = {
+			...env.receiverVerification,
+			fetchProvenance: async () => history
+		};
+		const verified = await verifyFundingInput(owned, verification);
+		const other = await setup(true, true, true);
+		const wrong = await other.receiverVerification.resolveGroupProof!(
+			Buffer.from(other.inputs[0].groupKey!, 'hex')
+		);
+		// Identical deterministic wallets mint the same group. Change its declared
+		// identity to ensure the resolver cannot substitute an unrelated key.
+		const wrongFirst = fileProofAt(wrong, 0);
+		wrongFirst.asset.groupKey!.groupPubKey = pub(15);
+		await reject(
+			verifyFundingInput(owned, {
+				...verification,
+				resolveGroupProof: async () => newFile(wrong.version, [wrongFirst])
+			}),
+			'requested group'
+		);
+		const anchor = fileProofAt(verified.groupProofs[0], 0);
+		const refreshed = {
+			...anchor,
+			blockHeader: {
+				...anchor.blockHeader,
+				nonce: anchor.blockHeader.nonce + 1
+			}
+		};
+		let resolutions = 0;
+		const reorg: FundingVerification = {
+			...verification,
+			groupProofs: verified.groupProofs,
+			context: {
+				...verification.context,
+				groupVerifier: async () => undefined,
+				headerVerifier: async (header, height) => {
+					if (height === anchor.blockHeight) {
+						if (header.nonce !== refreshed.blockHeader.nonce)
+							throw new Error('orphaned group anchor');
+						return;
+					}
+					await verification.context.headerVerifier(header, height);
+				}
+			},
+			resolveGroupProof: async () => {
+				resolutions++;
+				return newFile(verified.groupProofs[0].version, [refreshed]);
+			}
+		};
+		await reject(
+			verifyFundingInput(owned, { ...reorg, resolveGroupProof: undefined }),
+			'orphaned group anchor'
+		);
+		const result = await verifyFundingInput(owned, reorg);
+		expect(resolutions).to.equal(1);
+		expect(fileProofAt(result.groupProofs[0], 0).blockHeader.nonce).to.equal(
+			refreshed.blockHeader.nonce
+		);
+		expect(encodeFile(result.groupProofs[0])).not.to.deep.equal(
+			encodeFile(verified.groupProofs[0])
+		);
+		const badAnchor = { ...refreshed, groupKeyReveal: undefined };
+		await reject(
+			verifyFundingInput(owned, {
+				...reorg,
+				resolveGroupProof: async () =>
+					newFile(verified.groupProofs[0].version, [badAnchor])
+			}),
+			'requested group'
+		);
 	});
 	it('rejects unrelated asset IDs and forged group terms before reserving or signing', async () => {
 		const env = await setup();

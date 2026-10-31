@@ -29,7 +29,13 @@
     "regtest:lightning-rfq": "bash scripts/lightning-rfq.sh",
     "regtest:stop": "docker compose -f docker/compose.yml down",
     "tsc:check:examples": "npm run build:all && tsc -p examples/tsconfig.json",
-    "regtest:lightning": "bash scripts/lightning-native.sh"
+    "regtest:lightning": "bash scripts/lightning-native.sh",
+    "regtest:lightning:watchtower": "bash scripts/lightning-native.sh watchtower",
+    "regtest:lightning:interactive": "bash scripts/lightning-native.sh interactive",
+    "regtest:lightning:tapd": "bash scripts/lightning-native-tapd.sh",
+    "regtest:lightning:tapd:blinded": "NATIVE_INTEROP_BLINDED=1 bash scripts/lightning-native-tapd.sh",
+    "regtest:lightning:tapd:matrix": "NATIVE_INTEROP_MATRIX=1 bash scripts/lightning-native-tapd.sh",
+    "regtest:lightning:tapd:repaired": "NATIVE_INTEROP_REPAIR_UPSTREAM=1 NATIVE_INTEROP_MATRIX=1 bash scripts/lightning-native-tapd.sh"
   },
   "repository": {
     "type": "git",

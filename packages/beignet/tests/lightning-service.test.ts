@@ -5,7 +5,10 @@ import * as path from 'path';
 import * as native from 'beignet/lightning';
 import * as bitcoin from 'bitcoinjs-lib';
 import { asset, proof, tapfreighter, tapgarden, tapsend } from 'ts-tap';
-import { NativeAssetLightning } from '../src/lightning-service';
+import {
+	NativeAssetLightning,
+	type NativeAssetLightningOptions
+} from '../src/lightning-service';
 import { BeignetLightningStore } from '../src/lightning-store';
 import { FakeWallet, FakeChain, TestKeys } from './channel-fixtures';
 import { hash, keySet, publicKey } from './native-channel-fixture';
@@ -68,7 +71,11 @@ async function settled(condition: () => boolean): Promise<void> {
 	}
 	throw new Error('Native peer flow did not settle');
 }
-async function pair(acceptIncoming = true, backendOnly = false) {
+async function pair(
+	acceptIncoming = true,
+	backendOnly = false,
+	validateAcceptedChannel?: NativeAssetLightningOptions['validateAcceptedChannel']
+) {
 	const backendBroadcasts: string[] = [];
 	const recoveryLookups: proof.MsgTx[] = [];
 	const wallet = new FundingWallet(),
@@ -138,6 +145,7 @@ async function pair(acceptIncoming = true, backendOnly = false) {
 		hrp: 'taprt',
 		fetchProvenance,
 		acceptIncoming: async () => acceptIncoming,
+		validateAcceptedChannel: index === 0 ? validateAcceptedChannel : undefined,
 		noAssetAllocations: async (transaction: proof.MsgTx) => {
 			recoveryLookups.push(transaction);
 			return [];
@@ -593,6 +601,46 @@ describe('native asset Lightning facade', () => {
 			expect(owned).to.have.length(1);
 			expect(owned[0].amount).to.equal('1000');
 			expect(owned[0].reservedBy).to.equal(undefined);
+		} finally {
+			p.close();
+		}
+	});
+	it('rejects negotiated peer policy immediately before signing and releases unsigned assets', async () => {
+		const p = await pair(true, false, () => {
+			throw new Error('Peer CSV policy mismatch');
+		});
+		try {
+			const pendingChannelId = hash('native-facade-policy-rejected');
+			const initialSigns = p.wallet.signs;
+			let failure: unknown;
+			try {
+				await p.services[0].openChannel({
+					peer: Buffer.from(p.nodes[1].getNodeId(), 'hex'),
+					assets: [{ assetId: p.assetId, amount: 750n }],
+					fundingSatoshis: 100000n,
+					feeRate: 1,
+					pendingChannelId,
+					timeoutMs: 5000
+				});
+			} catch (error) {
+				failure = error;
+			}
+			expect(failure).to.be.instanceOf(Error);
+			expect((failure as Error).message).to.include('Peer CSV policy mismatch');
+			expect(p.services[0].funding.get(pendingChannelId).phase).to.equal(
+				'failed'
+			);
+			expect(p.services[0].fundingWallet.get(pendingChannelId).stage).to.equal(
+				'cancelled'
+			);
+			expect(p.wallet.signs).to.equal(initialSigns);
+			await p.services[0].resume();
+			expect(p.wallet.signs).to.equal(initialSigns);
+			expect(
+				(await p.assetStores[0].assets.listAssets()).find(
+					(record) => !record.spent && !record.watchOnly
+				)?.reservedBy
+			).to.equal(undefined);
 		} finally {
 			p.close();
 		}

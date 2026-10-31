@@ -450,6 +450,60 @@ export class BeignetWallet implements AnchorWallet {
 			};
 		});
 	}
+
+	async fundInteractiveContribution(
+		request: tapfreighter.InteractiveBitcoinContribution
+	): Promise<{ psbt: string; changeOutputs: proof.TxOut[] }> {
+		const change = unwrap(await this.wallet.getChangeAddress());
+		const script = address.toOutputScript(change.address, this.network);
+		const expense =
+			request.contributionSats +
+			request.assetOutputs.reduce((sum, out) => sum + out.value, 0n);
+		const extraFee = BigInt(
+			Math.ceil(
+				request.feeRate *
+					(43 * request.assetOutputs.length +
+						(request.initiator && request.splice ? 70 : 0) +
+						12)
+			)
+		);
+		const padded = expense + extraFee > 546n ? expense + extraFee : 546n;
+		const tx: proof.MsgTx = {
+			version: 2,
+			lockTime: 0,
+			txIn: request.inputs.map((input) => ({
+				prevOut: input.prevOut,
+				signatureScript: Buffer.alloc(0),
+				sequence: 0xfffffffd,
+				witness: []
+			})),
+			txOut: [{ pkScript: script, value: padded }]
+		};
+		const template: tapsend.AnchorTemplate = {
+			tx,
+			inputs: request.inputs,
+			outputs: [{ bip32Derivation: [], trBip32Derivation: [] }]
+		};
+		const funded = await this.fundTransfer(
+			template,
+			request.feeRate,
+			request.reservationId
+		);
+		const psbt = Psbt.fromBase64(funded.psbt, { network: this.network });
+		const outputs = psbt.txOutputs.slice(1).map((output) => ({
+			pkScript: Buffer.from(output.script),
+			value: BigInt(output.value)
+		}));
+		const refund = padded - expense - extraFee;
+		if (refund > 0n) {
+			if (outputs.length) outputs[0].value += refund;
+			else outputs.push({ pkScript: script, value: refund });
+		}
+		return {
+			psbt: funded.psbt,
+			changeOutputs: outputs.filter((output) => output.value >= 546n)
+		};
+	}
 	private unsigned(psbt: Psbt): proof.MsgTx {
 		return {
 			version: psbt.version,
@@ -470,8 +524,31 @@ export class BeignetWallet implements AnchorWallet {
 		return this.signTransfer(psbt);
 	}
 	async signTransfer(base64: string): Promise<proof.MsgTx> {
+		const original = Psbt.fromBase64(base64, { network: this.network });
+		const signed = await this.signSelectedInputs(
+			base64,
+			Array.from({ length: original.inputCount }, (_, index) => index)
+		);
+		return proof.decodeTx(signed.extractTransaction().toBuffer());
+	}
+	private async signSelectedInputs(
+		base64: string,
+		inputIndices: readonly number[]
+	): Promise<Psbt> {
 		const psbt = Psbt.fromBase64(base64, { network: this.network });
 		this.checkFunding(psbt);
+		const selected = new Set(inputIndices);
+		if (
+			selected.size !== inputIndices.length ||
+			inputIndices.some(
+				(index) =>
+					!Number.isInteger(index) || index < 0 || index >= psbt.inputCount
+			)
+		)
+			throw new TapError(
+				BeignetErrorCode.Funding,
+				'Invalid interactive signing input indexes'
+			);
 		const root = unwrap(await this.wallet.getBip32Interface());
 		for (let i = 0; i < psbt.inputCount; i++) {
 			const txInput = psbt.txInputs[i];
@@ -493,6 +570,7 @@ export class BeignetWallet implements AnchorWallet {
 					BeignetErrorCode.Funding,
 					'PSBT previous output does not match chain'
 				);
+			if (!selected.has(i)) continue;
 			if (input.tapInternalKey) {
 				const derivation = input.tapBip32Derivation?.find((d) =>
 					root.derivePath(d.path).publicKey.subarray(1).equals(d.pubkey)
@@ -524,8 +602,51 @@ export class BeignetWallet implements AnchorWallet {
 			}
 		}
 		this.checkFunding(psbt);
-		psbt.finalizeAllInputs();
-		return proof.decodeTx(psbt.extractTransaction().toBuffer());
+		for (const index of inputIndices) psbt.finalizeInput(index);
+		return psbt;
+	}
+	async signTransferInputs(
+		base64: string,
+		inputIndices: readonly number[]
+	): Promise<Map<number, Buffer[]>> {
+		const psbt = await this.signSelectedInputs(base64, inputIndices);
+		const witnesses = new Map<number, Buffer[]>();
+		for (const index of inputIndices) {
+			if (psbt.data.inputs[index].finalScriptSig?.length)
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'Interactive funding requires witness-only Bitcoin inputs'
+				);
+			const raw = psbt.data.inputs[index].finalScriptWitness;
+			if (!raw || (raw[0] !== 1 && raw[0] !== 2))
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'Unexpected interactive Bitcoin witness'
+				);
+			const stack: Buffer[] = [];
+			let offset = 1;
+			for (let i = 0; i < raw[0]; i++) {
+				const length = raw[offset++];
+				if (
+					length === undefined ||
+					length >= 253 ||
+					offset + length > raw.length
+				)
+					throw new TapError(
+						BeignetErrorCode.Funding,
+						'Malformed interactive Bitcoin witness'
+					);
+				stack.push(Buffer.from(raw.subarray(offset, offset + length)));
+				offset += length;
+			}
+			if (offset !== raw.length)
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'Trailing interactive Bitcoin witness bytes'
+				);
+			witnesses.set(index, stack);
+		}
+		return witnesses;
 	}
 	async broadcast(tx: proof.MsgTx): Promise<void> {
 		const result = await this.wallet.broadcastTransaction(
@@ -543,6 +664,15 @@ export class BeignetWallet implements AnchorWallet {
 			)
 				unwrap(result);
 		}
+		await this.recordSpentInputs(tx);
+	}
+	async recordConfirmedTransaction(tx: proof.MsgTx): Promise<void> {
+		await this.recordSpentInputs(tx);
+		// Native funding is broadcast outside this adapter. Discover its
+		// Bitcoin change before later HTLC children need wallet fee inputs.
+		if (!this.wallet.remainOffline) unwrap(await this.wallet.refreshWallet({}));
+	}
+	private async recordSpentInputs(tx: proof.MsgTx): Promise<void> {
 		unwrap(
 			await this.wallet.removeSpentUtxos(proof.encodeTx(tx).toString('hex'))
 		);

@@ -33,7 +33,7 @@ export const bitcoin = async <T = unknown>(
 	wallet = 'mining'
 ): Promise<T> => {
 	const result = await fetch(
-		`http://127.0.0.1:18443${
+		`${process.env.BITCOIN_RPC_ENDPOINT ?? 'http://127.0.0.1:18443'}${
 			wallet ? `/wallet/${encodeURIComponent(wallet)}` : ''
 		}`,
 		{
@@ -95,7 +95,7 @@ export const tapd = async <T = Record<string, unknown>>(
 	return value;
 };
 
-export const bootstrap = async (): Promise<void> => {
+export const bootstrapChain = async (): Promise<void> => {
 	const loaded = await bitcoin<string[]>('listwallets', [], '');
 	if (!loaded.includes('mining')) {
 		const wallets = await bitcoin<{ wallets: { name: string }[] }>(
@@ -113,6 +113,10 @@ export const bootstrap = async (): Promise<void> => {
 	}
 	const height = await bitcoin<number>('getblockcount');
 	if (height < 101) await mine(101 - height);
+};
+
+export const bootstrap = async (): Promise<void> => {
+	await bootstrapChain();
 	const lnd = JSON.parse(
 		execFileSync(
 			'docker',
@@ -152,7 +156,12 @@ export const makeWallet = async (
 				net,
 				tls,
 				servers: [
-					{ host: '127.0.0.1', tcp: 60401, ssl: 0, protocol: EProtocol.tcp }
+					{
+						host: '127.0.0.1',
+						tcp: Number(process.env.ELECTRUM_PORT ?? 60401),
+						ssl: 0,
+						protocol: EProtocol.tcp
+					}
 				]
 			},
 			gapLimitOptions: {

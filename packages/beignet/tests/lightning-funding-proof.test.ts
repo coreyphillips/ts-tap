@@ -6,6 +6,7 @@ import {
 	proof,
 	tapchannel,
 	tapgarden,
+	tapfreighter,
 	tapsend,
 	tappsbt
 } from 'ts-tap';
@@ -21,16 +22,48 @@ const keyDerivation = (
 	tweak: Buffer.alloc(0)
 });
 
-async function fundingFixture(merged: boolean) {
+async function fundingFixture(
+	merged: boolean,
+	grouped: boolean | 'reissuance' = false
+) {
 	const env = newEnv({ activationHeight: 1 });
+	let groupKey: Buffer | undefined;
+	const groupProofs: proof.File[] = [];
+	if (grouped === 'reissuance') {
+		await env.minter.queue({
+			name: 'group-anchor',
+			type: asset.AssetType.Normal,
+			amount: 1n,
+			newGroup: true
+		});
+		const batch = await env.minter.finalize({ feeRate: 1 });
+		await env.minter.waitForConfirmation(batch.batchId);
+		const [anchor] = await env.minter.listAssets();
+		groupKey = Buffer.from(anchor.groupKey!, 'hex');
+		groupProofs.push(
+			proof.decodeFile(
+				await env.minter.exportProof(
+					Buffer.from(anchor.assetId, 'hex'),
+					Buffer.from(anchor.scriptKey, 'hex')
+				)
+			)
+		);
+	}
 	await env.minter.queue({
 		name: 'funding-history',
 		type: asset.AssetType.Normal,
-		amount: 1000n
+		amount: 1000n,
+		...(grouped === 'reissuance'
+			? { groupKey }
+			: grouped
+			? { newGroup: true }
+			: {})
 	});
 	const minted = await env.minter.finalize({ feeRate: 1 });
 	await env.minter.waitForConfirmation(minted.batchId);
-	const [owned] = await env.minter.listAssets();
+	const owned = (await env.minter.listAssets()).find(
+		(record) => record.name === 'funding-history'
+	)!;
 	const history = proof.decodeFile(
 		await env.minter.exportProof(
 			Buffer.from(owned.assetId, 'hex'),
@@ -170,6 +203,7 @@ async function fundingFixture(merged: boolean) {
 		commitmentState: Buffer.from('durable-native-commitment')
 	};
 	const verification: lightning.FundingVerification = {
+		groupProofs,
 		context: {
 			headerVerifier: (header, height) =>
 				env.chain.verifyHeader(header, height),
@@ -227,6 +261,76 @@ describe('confirmed native funding proof reconstruction', () => {
 				proof.encodeProof(f.snapshot.fundingOutputs[0].proof)
 			).to.deep.equal(original);
 		});
+
+	for (const reissuance of [false, true])
+		for (const merged of [false, true])
+			it(`reconstructs a fresh group ${
+				reissuance ? 'reissuance' : 'genesis'
+			} with ${
+				merged ? 'merged' : 'one'
+			} input and retains verified group provenance`, async () => {
+				const f = await fundingFixture(
+					merged,
+					reissuance ? 'reissuance' : true
+				);
+				f.verification.context.groupVerifier = async (): Promise<void> => {
+					throw new Error('unknown group');
+				};
+				const result = await reconstructNativeAssetFundingProofs(f.snapshot, {
+					chain: f.env.chain,
+					verification: f.verification
+				});
+				expect(result.groupProofs).to.have.length(1);
+				const unavailable = async (): Promise<never> => {
+					throw new Error('import must not spend');
+				};
+				const receiver = new tapfreighter.Freighter({
+					keyRing: f.env.keys,
+					signer: f.env.keys,
+					stores: tapfreighter.memoryFreighterStores(),
+					activationHeight: 1,
+					wallet: {
+						fundTransfer: unavailable,
+						signTransfer: unavailable,
+						broadcast: unavailable
+					},
+					chain: {
+						waitForConfirmation: (tx): Promise<proof.AnchorBlock> =>
+							f.env.chain.waitForConfirmation(tx),
+						verifyHeader: (header, height): Promise<void> =>
+							f.env.chain.verifyHeader(header, height),
+						currentHeight: (): Promise<number> => f.env.chain.currentHeight(),
+						txBlockHeight: (id): Promise<number> =>
+							f.env.chain.txBlockHeight(id),
+						meanBlockTimestamp: (): Promise<number> =>
+							f.env.chain.meanBlockTimestamp(),
+						isAnchorUnspent: async (): Promise<boolean> => true,
+						waitForOutput: unavailable
+					}
+				});
+				for (const file of result.files)
+					await receiver.importProof(file, undefined, result.groupProofs);
+				await receiver
+					.verifierContext()
+					.groupVerifier(f.snapshot.inputProofs[0].asset.groupKey!.groupPubKey);
+				const context = await lightning.verifyFundingGroups(
+					f.verification,
+					result.groupProofs.map(proof.decodeFile)
+				);
+				for (const file of result.files) {
+					const verified = await proof.verifyFile(
+						proof.decodeFile(file),
+						context.context
+					);
+					expect(verified.asset.amount).to.equal(1000n);
+				}
+				await rejects(
+					f.verification.context.groupVerifier(
+						f.snapshot.inputProofs[0].asset.groupKey!.groupPubKey
+					),
+					'unknown group'
+				);
+			});
 	it('rejects wrong source histories, foreign confirmations and injected additional inputs', async () => {
 		const f = await fundingFixture(true),
 			options = { chain: f.env.chain, verification: f.verification };

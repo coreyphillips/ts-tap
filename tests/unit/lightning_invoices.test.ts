@@ -32,7 +32,7 @@ const accepted = (rate = 100_000_000_000n): rfq.AcceptedQuote => {
 	) as rfq.AcceptedQuote;
 };
 describe('native asset invoice settlement policy', () => {
-	const setup = (rate = 100_000_000_000n) => {
+	const setup = (rate = 100_000_000_000n, minimumParts?: number) => {
 		const store = new lightning.MemoryLightningStore(),
 			quotes = new lightning.QuoteBook(store, { now: () => 100n }),
 			invoices = new lightning.AssetInvoiceBook(store);
@@ -48,6 +48,7 @@ describe('native asset invoice settlement policy', () => {
 			amount: 10n,
 			milliSatoshi: value,
 			expiresAt: 200n,
+			minimumParts,
 			quotes: [{ peer, id, rate: quote.assetRate }]
 		});
 		const context: lightning.IncomingAssetValue = {
@@ -134,6 +135,41 @@ describe('native asset invoice settlement policy', () => {
 				invoices
 			)
 		).to.equal(context.declaredMilliSatoshi);
+	});
+	it('preserves compulsory part counts and never tops up the first shard into a complete invoice', () => {
+		const { quotes, invoices, context } = setup(100_000_000_000n, 2);
+		expect(invoices.get(hash)!.minimumParts).to.equal(2);
+		expect(() =>
+			lightning.valueIncomingAssetPayment(context, quotes, invoices)
+		).to.throw('requires more accepted parts');
+		expect(quotes.get(peer, id)!.reservations).to.have.length(0);
+		const first = lightning.valueIncomingAssetPayment(
+			{
+				...context,
+				customRecords: lightning.htlcToCustomRecords({
+					rfqId: id,
+					balances: [{ assetId, amount: 9n }]
+				})
+			},
+			quotes,
+			invoices
+		);
+		expect(first).to.equal(9n);
+		const second = lightning.valueIncomingAssetPayment(
+			{
+				...context,
+				circuit: 'channel:RECEIVED:1',
+				acceptedHtlcs: [{ circuit: context.circuit, milliSatoshi: first }],
+				customRecords: lightning.htlcToCustomRecords({
+					rfqId: id,
+					balances: [{ assetId, amount: 1n }]
+				})
+			},
+			quotes,
+			invoices
+		);
+		expect(first + second).to.equal(10n);
+		expect(() => setup(100_000_000_000n, 1)).to.throw('part count');
 	});
 	it('accumulates actual credits and applies the bounded tolerance once near the full target', () => {
 		const { quotes, invoices, context } = setup(3n);

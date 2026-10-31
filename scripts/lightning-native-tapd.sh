@@ -4,29 +4,34 @@ set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 
-# The regular regtest stack stays running unchanged. This relay exposes its
-# existing encrypted Lightning peer port on one temporary loopback-only port.
-compose=(docker compose -f docker/compose.yml)
-export LND_PUBKEY
-LND_PUBKEY="$("${compose[@]}" exec -T lnd lncli --network=regtest getinfo | node -e 'let data="";process.stdin.on("data",chunk=>data+=chunk);process.stdin.on("end",()=>process.stdout.write(JSON.parse(data).identity_pubkey));')"
-relay_name="ts-tap-native-interop-relay-$$"
-interop_cert_dir=$(mktemp -d)
-cleanup() {
-	docker rm -f "$relay_name" >/dev/null 2>&1 || true
-	rm -rf "$interop_cert_dir"
-}
-trap cleanup EXIT INT TERM
-"${compose[@]}" cp tapd:/root/.tapd/tls.cert "$interop_cert_dir/tapd.cert"
-docker run --rm -d --name "$relay_name" --label ts-tap.native-interop=true \
-	--network ts-tap-regtest_default --publish 127.0.0.1::19735 \
-	node:22-alpine node -e 'const net=require("net");net.createServer(client=>{const remote=net.connect(9735,"lnd");client.on("error",()=>remote.destroy());remote.on("error",()=>client.destroy());client.pipe(remote).pipe(client);}).listen(19735,"0.0.0.0",()=>console.log("ready"));' >/dev/null
-for attempt in {1..30}; do
-	if [[ "$(docker logs "$relay_name" 2>&1)" == *ready* ]]; then break; fi
-	if [[ "$attempt" == 30 ]]; then printf '%s\n' 'Native interoperability relay failed to start' >&2; exit 1; fi
-	sleep 0.1
-done
-binding="$(docker port "$relay_name" 19735/tcp)"
+# This project has separate ports and volumes from the regular regtest stack.
+compose=(docker compose -f docker/native-interop/compose.yml)
+if [[ "${NATIVE_INTEROP_REPAIR_UPSTREAM:-0}" == "1" ]]; then
+ compose+=(-f docker/native-interop/compose.repaired.yml)
+ export NATIVE_INTEROP_CSV_DELAY=4
+ echo 'Using explicitly repaired upstream peer with asymmetric CSV delays'
+fi
+export BITCOIN_RPC_ENDPOINT=http://127.0.0.1:19443
+export ELECTRUM_PORT=61401
 export LND_P2P_HOST=127.0.0.1
-export LND_P2P_PORT="${binding##*:}"
+export LND_P2P_PORT=19735
+export TS_NODE_PROJECT=examples/tsconfig.json
 npm run build:all
-NODE_EXTRA_CA_CERTS="$interop_cert_dir/tapd.cert" TS_NODE_PROJECT=examples/tsconfig.json node -r ts-node/register examples/lightning-native-tapd.ts
+"${compose[@]}" up -d --wait bitcoind electrs
+node -r ts-node/register -e 'require("./examples/helpers").bootstrapChain().then(()=>console.log("Isolated chain initialized"))'
+"${compose[@]}" up -d --build --wait integrated
+for proof_type in issuance transfer; do
+	"${compose[@]}" exec -T integrated tapcli --network=regtest --rpcserver=127.0.0.1:10009 --tlscertpath=/data/lnd/tls.cert --no-macaroons universe federation config global --proof_type="$proof_type" --allow_insert=true --allow_export=true >/dev/null
+done
+export LND_PUBKEY
+LND_PUBKEY="$("${compose[@]}" exec -T integrated lncli --lnddir=/data/lnd --network=regtest --no-macaroons getinfo | node -e 'let data="";process.stdin.on("data",chunk=>data+=chunk);process.stdin.on("end",()=>process.stdout.write(JSON.parse(data).identity_pubkey));')"
+export LND_FUNDING_ADDRESS
+LND_FUNDING_ADDRESS="$("${compose[@]}" exec -T integrated lncli --lnddir=/data/lnd --network=regtest --no-macaroons newaddress p2wkh | node -e 'let data="";process.stdin.on("data",chunk=>data+=chunk);process.stdin.on("end",()=>process.stdout.write(JSON.parse(data).address));')"
+node -r ts-node/register -e 'const h=require("./examples/helpers");h.bitcoin("sendtoaddress",[process.env.LND_FUNDING_ADDRESS,1]).then(()=>h.mine(6))'
+if [[ "${NATIVE_INTEROP_BLINDED:-0}" == "1" ]]; then
+ node -r ts-node/register examples/lightning-native-tapd-blinded.ts
+elif [[ "${NATIVE_INTEROP_MATRIX:-0}" == "1" ]]; then
+ node -r ts-node/register examples/lightning-native-tapd-matrix.ts
+else
+ node -r ts-node/register examples/lightning-native-tapd.ts
+fi

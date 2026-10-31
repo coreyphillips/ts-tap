@@ -128,9 +128,51 @@ const p2trKey = (internalKey: Buffer): Buffer => {
 
 /** Actual Taproot Asset commitments inside Beignet's native Bitcoin channels. */
 export class NativeAssetChannelProvider implements AuxiliaryProvider {
+	buildFunding?: native.channel.AuxiliaryFundingBuilder;
 	constructor(readonly chainParamsHrp: string) {
 		if (!['tapbc', 'taptb', 'taprt'].includes(chainParamsHrp))
 			throw new Error('Unsupported asset channel network');
+	}
+	validateFforAssetTerms(
+		state: Readonly<State>,
+		terms: native.ffor.IFforAssetTerms
+	): void {
+		native.ffor.encodeFforAssetTerms(terms);
+		const outputs = funding(state).channel.fundedAssets;
+		if (
+			!outputs.length ||
+			!outputs.every((output) =>
+				terms.assetId
+					? output.assetId.equals(terms.assetId)
+					: output.proof.asset.groupKey?.groupPubKey.equals(terms.groupKey!) ===
+					  true
+			)
+		)
+			throw new Error('FFOR asset identity differs from the funded channel');
+		const supported = new Set(
+			outputs.map((output) => output.assetId.toString('hex'))
+		);
+		terms.customRecords.forEach((bytes, index) => {
+			const records = native.ffor.decodeFforAssetRecords(bytes);
+			if (
+				records.size !== 1 ||
+				!records.has(cmsg.ChannelRecordType.HtlcAmounts)
+			)
+				throw new Error(
+					'FFOR vouchers require exact asset amount records without an RFQ payment identifier'
+				);
+			const htlc = lightning.htlcFromCustomRecords(records);
+			if (
+				lightning.sumAssetBalances(htlc.balances) !== terms.amounts[index] ||
+				htlc.balances.some(
+					(balance) =>
+						!balance.amount || !supported.has(balance.assetId.toString('hex'))
+				)
+			)
+				throw new Error(
+					'FFOR voucher records differ from the signed asset units'
+				);
+		});
 	}
 	getHtlcAmount(state: State, entry: native.channel.IHtlcEntry): bigint {
 		this.validateHtlc(state, entry);
@@ -481,6 +523,13 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 			return false;
 		}
 	}
+	extraCloseOutputScriptLengths(state: Readonly<State>): readonly number[] {
+		const auxiliary = state.auxiliaryState;
+		if (!auxiliary) throw new Error('Missing asset close state');
+		return [auxiliary.localBalance, auxiliary.remoteBalance]
+			.filter((amount) => amount > 0n)
+			.map(() => 34);
+	}
 	buildClose(
 		context: native.channel.IAuxiliaryCloseContext
 	): native.channel.IAuxiliaryCloseResult {
@@ -501,55 +550,36 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 		const remote = cmsg.decodeAuxShutdownMsg(
 			recordsToBytes(auxiliary.remoteShutdownRecords)
 		);
-		const noAssetAllocations: tapsend.Allocation[] = [];
-		for (const [index, destination, assets] of [
-			[context.localOutputIndex, local, commitment.localAssets],
-			[context.remoteOutputIndex, remote, commitment.remoteAssets]
-		] as const) {
-			if (index === undefined) {
-				if (assets.length) throw new Error('Asset close output was trimmed');
-				continue;
-			}
-			if (!assets.length)
-				noAssetAllocations.push({
-					type: tapsend.AllocationType.NoAssets,
-					amount: 0n,
-					outputIndex: index,
-					internalKey: destination.btcInternalKey,
-					sortTaprootKeyBytes: Buffer.from(
-						context.transaction.outs[index].script.subarray(2)
-					),
-					btcAmount: BigInt(context.transaction.outs[index].value),
-					genScriptKey: () => ({
-						pubKey: proof.taprootOutputKey(
-							destination.btcInternalKey,
-							Buffer.alloc(0)
-						)
-					})
-				});
-		}
-		const close = tapchannel.buildCooperativeClose({
+
+		const close = tapchannel.buildCooperativeCloseLayout({
 			fundingProofs: data.channel.fundedAssets.map((output) => output.proof),
 			commitment,
 			local: {
 				shutdown: local,
-				outputIndex: context.localOutputIndex ?? 0,
-				bitcoinValue: BigInt(
-					context.transaction.outs[context.localOutputIndex ?? 0]?.value ?? 0
-				)
+				bitcoinValue: context.localAmount,
+				dustLimit: context.localDustLimit
 			},
 			remote: {
 				shutdown: remote,
-				outputIndex: context.remoteOutputIndex ?? 0,
-				bitcoinValue: BigInt(
-					context.transaction.outs[context.remoteOutputIndex ?? 0]?.value ?? 0
-				)
+				bitcoinValue: context.remoteAmount,
+				dustLimit: context.remoteDustLimit
 			},
-			noAssetAllocations,
 			chainParamsHrp: this.chainParamsHrp,
 			stxo: data.stxo,
 			spender: data.spender
 		});
+		const outputs = close.template.tx.txOut.map((output, index) => ({
+			value: output.value,
+			script: Buffer.from(output.pkScript),
+			side: (index === close.localAssetOutputIndex ||
+			index === close.localBitcoinOutputIndex
+				? 'local'
+				: 'remote') as 'local' | 'remote',
+			asset:
+				index === close.localAssetOutputIndex ||
+				index === close.remoteAssetOutputIndex
+		}));
+
 		const outputScripts = new Map(
 			close.allocations.map((allocation) => [
 				allocation.outputIndex,
@@ -557,12 +587,21 @@ export class NativeAssetChannelProvider implements AuxiliaryProvider {
 			])
 		);
 		const tx = context.transaction.clone();
-		for (const [index, script] of outputScripts) tx.outs[index].script = script;
+		tx.outs.splice(
+			0,
+			tx.outs.length,
+			...outputs.map((output) => ({
+				value: Number(output.value),
+				script: Buffer.from(output.script)
+			}))
+		);
 		for (const output of outputList(close.commitment))
 			output.proof.anchorTx = coreTx(tx);
-		return {
+		const result = {
 			outputScripts,
+			outputs,
 			customData: cmsg.encodeCommitment(close.commitment)
 		};
+		return result;
 	}
 }

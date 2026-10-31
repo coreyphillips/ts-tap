@@ -697,6 +697,144 @@ describe('native Beignet asset recovery bridge', () => {
 });
 
 describe('durable native asset recovery coordinator', () => {
+	for (const peerKind of ['success', 'timeout'] as const)
+		it(`supersedes a local claim only for a witnessed counterparty HTLC ${peerKind}`, async () => {
+			const f = fixture('local', false),
+				channelId = Buffer.alloc(32, 83),
+				preimage = Buffer.alloc(32, 84),
+				paymentHash = bitcoin.crypto.sha256(preimage);
+			const buildTree =
+				peerKind === 'success'
+					? native.script.buildTaprootOfferedHtlcOutput
+					: (revocation: Buffer, holder: Buffer, peer: Buffer, hash: Buffer) =>
+							native.script.buildTaprootReceivedHtlcOutput(
+								revocation,
+								holder,
+								peer,
+								hash,
+								500
+							);
+			const tree = buildTree(pub(2), pub(3), pub(4), paymentHash);
+			const spendLeaf = peerKind === 'success' ? tree.success : tree.timeout;
+			const parent = new bitcoin.Transaction();
+			parent.addInput(Buffer.alloc(32, 85), 0);
+			parent.addOutput(tree.output, 355);
+			const success = new bitcoin.Transaction();
+			success.version = 2;
+			success.locktime = peerKind === 'timeout' ? 500 : 0;
+			success.addInput(parent.getHash(), 0, 1);
+			success.addOutput(
+				bitcoin.payments.p2wpkh({ pubkey: pub(25) }).output!,
+				330
+			);
+			const hash = success.hashForWitnessV1(
+				0,
+				[tree.output],
+				[355],
+				0,
+				native.script.tapleafHash(spendLeaf.script, spendLeaf.leafVersion)
+			);
+			success.setWitness(0, [
+				Buffer.from(keys.ecc.signSchnorr(hash, priv(4))),
+				...(peerKind === 'success' ? [preimage] : []),
+				spendLeaf.script,
+				spendLeaf.controlBlock
+			]);
+			const loser = success.clone();
+			loser.outs[0].value = 329;
+			const output: native.chain.ITrackedOutput = {
+				txid: parent.getId(),
+				outputIndex: 0,
+				amount: 355n,
+				outputType:
+					peerKind === 'success'
+						? native.chain.OutputType.OFFERED_HTLC
+						: native.chain.OutputType.RECEIVED_HTLC,
+				status: native.chain.OutputStatus.SPEND_CONFIRMED,
+				confirmationHeight: 700,
+				paymentHash,
+				witnessScript: tree.output,
+				sweepTxHex: loser.toHex(),
+				auxiliaryData: Buffer.from('local timeout payload'),
+				auxiliarySweepAttempts: {
+					[loser.getId()]: {
+						transaction: loser.toHex(),
+						auxiliaryData: Buffer.from('local timeout payload')
+					}
+				},
+				resolutionTxid: success.getId(),
+				resolutionTxHex: success.toHex(),
+				receivedHtlcSpend: {
+					txid: success.getId(),
+					...(peerKind === 'success'
+						? { preimage: preimage.toString('hex') }
+						: {})
+				}
+			};
+			const store = new lightning.MemoryLightningStore(),
+				stores = tapfreighter.memoryFreighterStores();
+			const options = {
+				node: { getChannelMonitorState: () => ({ trackedOutputs: [output] }) },
+				store,
+				stores
+			} as unknown as ConstructorParameters<
+				typeof NativeAssetRecoveryService
+			>[0];
+			const service = new NativeAssetRecoveryService(options) as unknown as {
+				observe(id: Buffer, state: typeof f.state): Promise<boolean>;
+			};
+			const jobKey = `native-recovery/v1/job/${channelId.toString(
+				'hex'
+			)}/${loser.getId()}`;
+			const save = () =>
+				store.transaction((tx) =>
+					tx.put(
+						jobKey,
+						JSON.stringify({
+							version: 1,
+							channelId: channelId.toString('hex'),
+							txid: loser.getId(),
+							transaction: loser.toHex(),
+							kind: 'sweep',
+							customData: '',
+							status: 'pending',
+							outputs: [],
+							attempts: 0
+						})
+					)
+				);
+			save();
+			expect(await service.observe(channelId, f.state)).equal(true);
+			const saved = store.transaction((tx) => JSON.parse(tx.get(jobKey)!));
+			expect(saved.status).equal('superseded');
+			expect(saved.replacement).equal(success.getId());
+			save();
+			output.receivedHtlcSpend!.txid = 'ff'.repeat(32);
+			let failure = '';
+			try {
+				await service.observe(channelId, f.state);
+			} catch (error) {
+				failure = (error as Error).message;
+			}
+			expect(failure).contains('no retained proof payload');
+			expect(
+				store.transaction((tx) => JSON.parse(tx.get(jobKey)!).status)
+			).equal('pending');
+			output.receivedHtlcSpend!.txid = success.getId();
+			output.receivedHtlcSpend!.preimage = '00'.repeat(32);
+			failure = '';
+			try {
+				await service.observe(channelId, f.state);
+			} catch (error) {
+				failure = (error as Error).message;
+			}
+			expect(failure).contains(
+				peerKind === 'success'
+					? 'preimage evidence differs'
+					: 'no retained proof payload'
+			);
+		});
+
 	for (const archived of [false, true])
 		it(`resumes a failed close sweep with ${
 			archived ? 'per-attempt' : 'legacy'

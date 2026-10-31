@@ -33,7 +33,8 @@ export const configureScid = (
 export const makeNode = (
 	seed: number,
 	storage: native.storage.SqliteStorage,
-	auxiliaryChannels?: native.channel.IAuxiliaryChannelConfig
+	auxiliaryChannels?: native.channel.IAuxiliaryChannelConfig,
+	overrides: Partial<native.node.INodeConfig> = {}
 ): Node => {
 	const keys = keySet(seed);
 	const transactions = new Map<string, Buffer>();
@@ -80,6 +81,7 @@ export const makeNode = (
 		forwardingFeeBaseMsat: 0,
 		forwardingFeePropMillionths: 0,
 		forwardingCltvDelta: 40,
-		auxiliaryChannels
+		auxiliaryChannels,
+		...overrides
 	});
 };

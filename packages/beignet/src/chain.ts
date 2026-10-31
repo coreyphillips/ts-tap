@@ -190,17 +190,20 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		} while (Date.now() < deadline);
 		throw new TapError(BeignetErrorCode.Timeout, 'confirmation wait timed out');
 	}
-	async waitForConfirmation(tx: proof.MsgTx): Promise<proof.AnchorBlock> {
+	async findConfirmation(
+		tx: proof.MsgTx
+	): Promise<proof.AnchorBlock | undefined> {
 		const id = Buffer.from(proof.txid(tx)).reverse().toString('hex');
-		return this.poll(async () => {
-			for (const output of tx.txOut) {
-				const match = (await this.history(output.pkScript)).find(
-					(h) => h.tx_hash === id && h.height > 0
-				);
-				if (match) return this.block(tx, match.height);
-			}
-			return undefined;
-		});
+		for (const output of tx.txOut) {
+			const match = (await this.history(output.pkScript)).find(
+				(h) => h.tx_hash === id && h.height > 0
+			);
+			if (match) return this.block(tx, match.height);
+		}
+		return undefined;
+	}
+	async waitForConfirmation(tx: proof.MsgTx): Promise<proof.AnchorBlock> {
+		return this.poll(() => this.findConfirmation(tx));
 	}
 	async waitForOutput(pkScript: Buffer): Promise<{
 		tx: proof.MsgTx;

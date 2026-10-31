@@ -374,6 +374,118 @@ export class FundingWallet {
 			return this.get(id);
 		});
 	}
+
+	/** Read and verify complete anchor provenance for an interactive contribution. Reservation is performed by its coordinator. */
+	async selectInteractiveContribution(request: {
+		sessionId: Buffer;
+		owner: 'initiator' | 'responder';
+		assets: readonly import('./htlc').AssetBalance[];
+		groupKey?: Buffer;
+		withdrawals?: import('./interactive-funding-types').InteractiveAssetContribution['withdrawals'];
+	}): Promise<
+		import('./interactive-funding-types').InteractiveAssetContribution
+	> {
+		expectLength(request.sessionId, 32, 'interactive session ID');
+		if (
+			request.assets.length > 3 ||
+			new Set(request.assets.map((a) => hex(a.assetId))).size !==
+				request.assets.length ||
+			request.assets.some(
+				(a) => a.assetId.length !== 32 || a.amount <= 0n || a.amount > U64_MAX
+			)
+		)
+			fail(E.AssetMismatch, 'invalid interactive funding assets');
+		const owner = `interactive:${hex(request.sessionId)}`;
+		const all = await this.cfg.stores.assets.listAssets();
+		const anchors = new Set<string>();
+		for (const wanted of request.assets) {
+			let total = 0n;
+			for (const record of all) {
+				if (
+					record.assetId !== hex(wanted.assetId) ||
+					record.spent ||
+					record.watchOnly ||
+					(record.reservedBy && record.reservedBy !== owner) ||
+					isPrunable(decodeAsset(unhex(record.asset)))
+				)
+					continue;
+				anchors.add(record.anchorOutPoint);
+				total += BigInt(record.amount);
+				if (total >= wanted.amount) break;
+			}
+			if (total < wanted.amount)
+				fail(
+					E.AssetMismatch,
+					'insufficient spendable assets for interactive funding'
+				);
+		}
+		const inputs: import('./interactive-funding-types').InteractiveAssetContribution['inputs'][number][] =
+			[];
+		const pruned: NonNullable<
+			import('./interactive-funding-types').InteractiveAssetContribution['pruned']
+		>[number][] = [];
+		for (const record of all.filter((a) => anchors.has(a.anchorOutPoint))) {
+			const provenance = await this.file(record);
+			const last = fileLastProof(provenance);
+			if (isPrunable(last.asset)) {
+				pruned.push({ proof: last, provenance });
+				continue;
+			}
+			if (
+				record.spent ||
+				record.watchOnly ||
+				(record.reservedBy && record.reservedBy !== owner)
+			)
+				fail(
+					E.Conflict,
+					'interactive funding anchor is not exclusively spendable'
+				);
+			if (
+				request.groupKey &&
+				request.assets.some((a) => hex(a.assetId) === record.assetId) &&
+				!last.asset.groupKey?.groupPubKey.equals(request.groupKey)
+			)
+				fail(
+					E.AssetMismatch,
+					'interactive funding asset belongs to another group'
+				);
+			if (
+				!(await this.cfg.chain.isAnchorUnspent(
+					proofOutPoint(last),
+					last.anchorTx.txOut[last.inclusionProof.outputIndex].pkScript
+				))
+			)
+				fail(E.InvalidState, 'interactive funding anchor is spent');
+			if (!record.anchorKeyDescriptor)
+				fail(
+					E.InvalidState,
+					'interactive funding anchor derivation is missing'
+				);
+			inputs.push({
+				input: {
+					proof: last,
+					scriptKey: this.derivation(record),
+					anchorKey: keyFromRecord(record.anchorKeyDescriptor!)
+				},
+				provenance,
+				record
+			});
+		}
+		const script = await this.cfg.keyRing.deriveNextKey(212);
+		const anchor = await this.cfg.keyRing.deriveNextKey(212);
+		return {
+			owner: request.owner,
+			inputs,
+			pruned,
+			assets: request.assets,
+			changeScriptKey: {
+				rawKey: toPsbtKeyDescriptor(script),
+				tweak: Buffer.alloc(0)
+			},
+			changeAnchorKey: anchor,
+			withdrawals: request.withdrawals
+		};
+	}
 	private async select(flow: Flow): Promise<void> {
 		const { terms } = decode<FundingWalletRequest>(flow.request);
 		const owner = `funding:${flow.id}`;

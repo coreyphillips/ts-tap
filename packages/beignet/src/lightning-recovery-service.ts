@@ -16,6 +16,17 @@ import {
 } from './lightning-recovery';
 
 type ChannelSnapshot = ReturnType<native.channel.Channel['getFullState']>;
+function auxiliaryViews(
+	state: ChannelSnapshot
+): native.channel.IChannelAuxiliaryState[] {
+	return [
+		state.auxiliaryState,
+		...[...(state.fundingEpochs?.values() ?? [])].map((x) => x.auxiliaryState),
+		state.spliceInFlight?.auxiliaryState,
+		...(state.v2PreviousAttempts ?? []).map((x) => x.auxiliaryState)
+	].filter((value): value is native.channel.IChannelAuxiliaryState => !!value);
+}
+
 export interface NativeAssetRecoveryNode {
 	getRawChannel(
 		channelId: Buffer
@@ -69,6 +80,12 @@ interface RecoveryJob {
 	outputs: string[];
 	attempts: number;
 	error?: string;
+	/** One of several pre-signed tower remedies for the same breached outputs. */
+	towerCandidate?: boolean;
+	feeTemplate?: {
+		commitmentNumber: string;
+		sweep: native.watchtower.IAuxiliaryJusticePackage['sweeps'][number];
+	};
 }
 const prefix = 'native-recovery/v1/';
 const pointString = (point: asset.OutPoint): string =>
@@ -104,6 +121,164 @@ export class NativeAssetRecoveryService {
 		Set<(error: Error) => void>
 	>();
 	constructor(private readonly options: NativeAssetRecoveryOptions) {}
+	/** Retain a tower's exact signed remedies for the normal verified import path. */
+	registerJusticePackage(
+		value: native.watchtower.IAuxiliaryJusticePackage
+	): void {
+		const p = native.watchtower.validateAuxiliaryJusticePackage(value);
+		if (!this.read<RecoveryChannel>(this.channelKey(p.channelId)))
+			throw new Error(
+				'Register asset funding provenance before external justice recovery'
+			);
+		const add = (
+			transaction: string,
+			customData: string,
+			kind: RecoveryJob['kind'],
+			feeTemplate?: RecoveryJob['feeTemplate']
+		): void => {
+			const hash = bitcoin.Transaction.fromHex(transaction).getId();
+			const key = this.jobKey(p.channelId, hash),
+				previous = this.read<RecoveryJob>(key);
+			if (previous) {
+				if (previous.kind !== kind || previous.customData !== customData)
+					throw new Error(
+						'External justice recovery conflicts with persisted evidence'
+					);
+				if (feeTemplate) {
+					if (
+						previous.feeTemplate &&
+						JSON.stringify(previous.feeTemplate) !== JSON.stringify(feeTemplate)
+					)
+						throw new Error('External fee sponsorship template changed');
+					this.write(key, { ...previous, towerCandidate: true, feeTemplate });
+				}
+				return;
+			}
+			this.write(key, {
+				version: 1,
+				channelId: p.channelId,
+				txid: hash,
+				transaction,
+				kind,
+				customData,
+				status: 'pending',
+				outputs: [],
+				attempts: 0,
+				...(kind === 'sweep' ? { towerCandidate: true } : {}),
+				...(feeTemplate ? { feeTemplate } : {})
+			} satisfies RecoveryJob);
+		};
+		add(p.revokedTransaction, p.commitmentData, 'commitment');
+		for (const sweep of p.sweeps)
+			if (sweep.auxiliaryData)
+				add(
+					sweep.transaction,
+					sweep.auxiliaryData,
+					'sweep',
+					sweep.feeSponsorship
+						? { commitmentNumber: p.commitmentNumber, sweep }
+						: undefined
+				);
+	}
+	private sponsorJobs(id: string): RecoveryJob[] {
+		return this.options.store.transaction((store) =>
+			store
+				.keys(`${prefix}job/${id}/`)
+				.map((key) => JSON.parse(store.get(key)!) as RecoveryJob)
+				.filter(
+					(job) =>
+						job.towerCandidate === true &&
+						!!job.feeTemplate?.sweep.feeSponsorship
+				)
+		);
+	}
+	/** Match only an authenticated fixed-output 0x81 template, never a generic RBF replacement. */
+	private async sponsoredPayload(
+		id: string,
+		candidate: proof.MsgTx
+	): Promise<Buffer | undefined> {
+		const transaction = bitcoin.Transaction.fromBuffer(
+			proof.encodeTx(candidate)
+		);
+		if (transaction.ins.length < 2 || transaction.outs.length !== 1)
+			return undefined;
+		const jobs = this.sponsorJobs(id);
+		for (const job of jobs) {
+			const record = job.feeTemplate;
+			if (
+				!job.towerCandidate ||
+				!record?.sweep.feeSponsorship ||
+				record.sweep.auxiliaryData !== job.customData
+			)
+				continue;
+			const template = bitcoin.Transaction.fromHex(record.sweep.transaction);
+			if (
+				template.ins.length !== 1 ||
+				template.outs.length !== 1 ||
+				transaction.version !== template.version ||
+				transaction.locktime !== template.locktime
+			)
+				continue;
+			const original = template.ins[0];
+			const assetIndex = transaction.ins.findIndex(
+				(input) =>
+					input.hash.equals(original.hash) && input.index === original.index
+			);
+			if (assetIndex < 0) continue;
+			const actual = transaction.ins[assetIndex];
+			if (
+				!actual.hash.equals(original.hash) ||
+				actual.index !== original.index ||
+				actual.sequence !== original.sequence ||
+				!actual.script.equals(original.script) ||
+				actual.witness.length !== original.witness.length ||
+				actual.witness.some(
+					(item, index) => !item.equals(original.witness[index])
+				) ||
+				transaction.outs[0].value !== template.outs[0].value ||
+				!transaction.outs[0].script.equals(template.outs[0].script)
+			)
+				continue;
+			const parentId = Buffer.from(original.hash).reverse().toString('hex');
+			const parent = this.read<RecoveryJob>(this.jobKey(id, parentId));
+			if (!parent || parent.kind !== 'commitment')
+				throw new Error(
+					'Sponsored recovery is missing its authenticated parent'
+				);
+			native.watchtower.validateAuxiliaryJusticePackage({
+				version: 1,
+				channelId: id,
+				revokedTransaction: parent.transaction,
+				commitmentNumber: record.commitmentNumber,
+				commitmentData: parent.customData,
+				sweeps: [record.sweep]
+			});
+			if (!this.options.chain.getTransaction)
+				throw new Error('Sponsored recovery requires Bitcoin fee prevouts');
+			const seen = new Set([`${parentId}:${original.index}`]);
+			for (const input of transaction.ins.filter(
+				(_input, index) => index !== assetIndex
+			)) {
+				const parentHash = Buffer.from(input.hash).reverse().toString('hex'),
+					outpoint = `${parentHash}:${input.index}`;
+				if (seen.has(outpoint))
+					throw new Error('Duplicate sponsored recovery input');
+				seen.add(outpoint);
+				const previous = await this.options.chain.getTransaction(parentHash);
+				const output = previous.txOut[input.index];
+				if (
+					txid(previous) !== parentHash ||
+					!output ||
+					output.pkScript.length !== 22 ||
+					output.pkScript[0] !== 0 ||
+					output.pkScript[1] !== 20
+				)
+					throw new Error('Sponsored recovery fee input must be P2WPKH');
+			}
+			return Buffer.from(job.customData, 'hex');
+		}
+		return undefined;
+	}
 	private channelKey(id: string): string {
 		return `${prefix}channel/${id}`;
 	}
@@ -141,6 +316,22 @@ export class NativeAssetRecoveryService {
 		return this.options.node.getRawChannel(id)?.getFullState();
 	}
 
+	/** Complete verified funding histories retained across every splice epoch. */
+	fundingHistories(channelId: Buffer): proof.File[] {
+		const id = channelId.toString('hex'),
+			registration = this.read<RecoveryChannel>(this.channelKey(id));
+		if (
+			!registration ||
+			registration.version !== 1 ||
+			registration.channelId !== id
+		)
+			throw new Error('Asset funding recovery registration is missing');
+		return registration.fundingKeys.map((key) => {
+			const file = this.loadFile(id, key);
+			if (!file) throw new Error('Asset funding history is missing');
+			return file;
+		});
+	}
 	async registerFunding(
 		channelId: Buffer,
 		files: readonly Buffer[]
@@ -150,15 +341,23 @@ export class NativeAssetRecoveryService {
 		const state = this.state(channelId);
 		if (!state?.auxiliaryState)
 			throw new Error('Native asset channel is unavailable');
-		const funding = decodeNativeAssetFunding(
-			state.auxiliaryState.channelData
-		).channel;
-		if (!funding.fundedAssets.length)
-			throw new Error('Confirmed asset funding outputs are not available');
-		const decoded = files.map(proof.decodeFile);
-		const byKey = new Map(
-			decoded.map((file) => [fileKey(proof.fileLastProof(file)), file])
-		);
+		const decoded = files.map(proof.decodeFile),
+			byKey = new Map(
+				decoded.map((file) => [fileKey(proof.fileLastProof(file)), file])
+			);
+		const funding = auxiliaryViews(state)
+			.map((aux) => decodeNativeAssetFunding(aux.channelData).channel)
+			.find(
+				(candidate) =>
+					candidate.fundedAssets.length > 0 &&
+					candidate.fundedAssets.every((output) =>
+						byKey.has(fileKey(output.proof))
+					)
+			);
+		if (!funding)
+			throw new Error(
+				'Funding histories do not match a retained native funding epoch'
+			);
 		const keys: string[] = [];
 		for (const output of funding.fundedAssets) {
 			const key = fileKey(output.proof),
@@ -174,7 +373,13 @@ export class NativeAssetRecoveryService {
 		this.write(this.channelKey(id), {
 			version: 1,
 			channelId: id,
-			fundingKeys: keys
+			fundingKeys: [
+				...new Set([
+					...(this.read<RecoveryChannel>(this.channelKey(id))?.fundingKeys ??
+						[]),
+					...keys
+				])
+			]
 		} as RecoveryChannel);
 	}
 
@@ -224,8 +429,8 @@ export class NativeAssetRecoveryService {
 		state: ChannelSnapshot
 	): Promise<boolean> {
 		let changed = false;
-		const id = channelId.toString('hex'),
-			aux = state.auxiliaryState!;
+		const id = channelId.toString('hex');
+		let aux = state.auxiliaryState!;
 		const add = (
 			kind: RecoveryJob['kind'],
 			transaction: proof.MsgTx,
@@ -261,6 +466,41 @@ export class NativeAssetRecoveryService {
 		const monitor = this.options.node.getChannelMonitorState(channelId),
 			broadcast = monitor?.commitmentBroadcast;
 		if (broadcast) {
+			const views = auxiliaryViews(state);
+			if (broadcast.spentOutpoint) {
+				const spent = broadcast.spentOutpoint;
+				const matching = views.find((value) => {
+					const output = decodeNativeAssetFunding(value.channelData).channel
+						.fundedAssets[0];
+					if (!output) return false;
+					const point = proof.proofOutPoint(output.proof);
+					return (
+						point.index === spent.outputIndex &&
+						Buffer.from(point.hash).reverse().toString('hex') === spent.txid
+					);
+				});
+				if (!matching)
+					throw new Error(
+						'Observed close spends an unknown asset funding epoch'
+					);
+				aux = matching;
+			} else {
+				const local =
+					broadcast.commitmentType ===
+					native.chain.CommitmentType.OUR_COMMITMENT;
+				const matching = views.find((value) => {
+					if (value.closeTransactions?.has(broadcast.txid)) return true;
+					const data = (
+						local ? value.localCommitments : value.remoteCommitments
+					).get(broadcast.commitmentNumber);
+					if (!data) return false;
+					const first = outputs(
+						tapchannelmsg.decodeCommitment(data.customData)
+					)[0];
+					return !!first && txid(first.proof.anchorTx) === broadcast.txid;
+				});
+				if (matching) aux = matching;
+			}
 			if (
 				broadcast.commitmentType ===
 				native.chain.CommitmentType.COOPERATIVE_CLOSE
@@ -316,9 +556,100 @@ export class NativeAssetRecoveryService {
 				);
 			add('commitment', transaction, data);
 		}
+		const supersede = async (
+			output: native.chain.ITrackedOutput,
+			selectedId: string
+		): Promise<void> => {
+			const keys = this.options.store.transaction((tx) =>
+				tx.keys(`${prefix}job/${id}/`)
+			);
+			for (const key of keys) {
+				const previous = this.read<RecoveryJob>(key);
+				if (
+					!previous ||
+					previous.kind !== 'sweep' ||
+					previous.txid === selectedId ||
+					previous.status === 'superseded' ||
+					previous.channelId !== id
+				)
+					continue;
+				const old = proof.decodeTx(Buffer.from(previous.transaction, 'hex'));
+				if (
+					!old.txIn.some(
+						(input) =>
+							input.prevOut.index === output.outputIndex &&
+							Buffer.from(input.prevOut.hash).reverse().toString('hex') ===
+								output.txid
+					)
+				)
+					continue;
+				await this.quarantine(previous);
+				previous.status = 'superseded';
+				previous.replacement = selectedId;
+				this.write(key, previous);
+				changed = true;
+				for (const reject of this.confirmations.get(previous.txid) ?? [])
+					reject(
+						new Error('Asset sweep was superseded by a confirmed transaction')
+					);
+			}
+		};
 		let outputFailure: Error | undefined;
 		for (const output of monitor?.trackedOutputs ?? []) {
 			try {
+				const evidence = output.receivedHtlcSpend;
+				const confirmed =
+					output.status === native.chain.OutputStatus.SPEND_CONFIRMED ||
+					output.status === native.chain.OutputStatus.IRREVOCABLY_RESOLVED;
+				const peerClaim =
+					confirmed &&
+					output.resolutionTxid &&
+					evidence?.txid === output.resolutionTxid &&
+					((output.outputType === native.chain.OutputType.OFFERED_HTLC &&
+						!!evidence.preimage) ||
+						(output.outputType === native.chain.OutputType.RECEIVED_HTLC &&
+							!evidence.preimage));
+				if (peerClaim) {
+					if (
+						!output.resolutionTxHex ||
+						!output.witnessScript ||
+						!output.paymentHash
+					)
+						throw new Error(
+							'Confirmed counterparty HTLC claim has incomplete witness evidence'
+						);
+					const transaction = bitcoin.Transaction.fromHex(
+						output.resolutionTxHex
+					);
+					if (transaction.getId() !== output.resolutionTxid)
+						throw new Error(
+							'Counterparty HTLC claim transaction identity differs'
+						);
+					const input = transaction.ins.find(
+						(candidate) =>
+							Buffer.from(candidate.hash).reverse().toString('hex') ===
+								output.txid && candidate.index === output.outputIndex
+					);
+					if (!input)
+						throw new Error('Counterparty HTLC claim spends another output');
+					const witness = input.witness.map((item) => Buffer.from(item));
+					if (witness.length && witness[witness.length - 1][0] === 0x50)
+						witness.pop();
+					if (witness.length < 2)
+						throw new Error('Counterparty HTLC claim has no script witness');
+					bitcoin.payments.p2tr({ output: output.witnessScript, witness });
+					const preimage = witness
+						.slice(0, -2)
+						.find(
+							(item) =>
+								item.length === 32 &&
+								bitcoin.crypto.sha256(item).equals(output.paymentHash!)
+						);
+					if (preimage?.toString('hex') !== evidence!.preimage)
+						throw new Error('Counterparty HTLC preimage evidence differs');
+					await supersede(output, output.resolutionTxid!);
+					continue;
+				}
 				const confirmedAttempt = output.resolutionTxid
 					? output.auxiliarySweepAttempts?.[output.resolutionTxid]
 					: undefined;
@@ -329,7 +660,10 @@ export class NativeAssetRecoveryService {
 				let transaction = proof.decodeTx(Buffer.from(raw, 'hex'));
 				const selectedId = output.resolutionTxid ?? txid(transaction);
 				const attempt = output.auxiliarySweepAttempts?.[selectedId];
+				let towerArchive = false;
 				if (attempt) {
+					if (!attempt.auxiliaryData)
+						throw new Error('Asset sweep attempt is missing its proof payload');
 					transaction = proof.decodeTx(Buffer.from(attempt.transaction, 'hex'));
 					auxiliaryData = attempt.auxiliaryData;
 					if (txid(transaction) !== selectedId)
@@ -340,7 +674,21 @@ export class NativeAssetRecoveryService {
 					output.resolutionTxid &&
 					output.resolutionTxid !== txid(transaction)
 				) {
-					if (output.auxiliarySweepAttempts)
+					if (
+						output.auxiliarySweepAttempts &&
+						!this.read<RecoveryJob>(this.jobKey(id, selectedId)) &&
+						!this.sponsorJobs(id).some((job) => {
+							const template = bitcoin.Transaction.fromHex(
+								job.feeTemplate!.sweep.transaction
+							);
+							return (
+								template.ins.length === 1 &&
+								template.ins[0].index === output.outputIndex &&
+								Buffer.from(template.ins[0].hash).reverse().toString('hex') ===
+									output.txid
+							);
+						})
+					)
 						throw new Error(
 							'Confirmed asset sweep attempt has no retained proof payload'
 						);
@@ -355,6 +703,30 @@ export class NativeAssetRecoveryService {
 						throw new Error(
 							'Confirmed resolution transaction ID differs from returned bytes'
 						);
+					if (output.auxiliarySweepAttempts) {
+						const archived = this.read<RecoveryJob>(
+							this.jobKey(id, selectedId)
+						);
+						if (
+							archived?.version === 1 &&
+							archived.channelId === id &&
+							archived.txid === selectedId &&
+							archived.kind === 'sweep' &&
+							archived.transaction ===
+								proof.encodeTx(transaction).toString('hex')
+						) {
+							auxiliaryData = Buffer.from(archived.customData, 'hex');
+							towerArchive = archived.towerCandidate === true;
+						} else {
+							const sponsored = await this.sponsoredPayload(id, transaction);
+							if (!sponsored)
+								throw new Error(
+									'Confirmed asset sweep attempt has no retained proof payload'
+								);
+							auxiliaryData = sponsored;
+							towerArchive = true;
+						}
+					}
 				}
 				if (
 					!transaction.txIn.some(
@@ -368,6 +740,14 @@ export class NativeAssetRecoveryService {
 						'Selected sweep does not spend the tracked asset output'
 					);
 				add('sweep', transaction, auxiliaryData);
+				if (towerArchive) {
+					const key = this.jobKey(id, selectedId),
+						job = this.read<RecoveryJob>(key)!;
+					if (!job.towerCandidate) {
+						this.write(key, { ...job, towerCandidate: true });
+						changed = true;
+					}
+				}
 				if (
 					output.resolutionTxid &&
 					[
@@ -375,43 +755,7 @@ export class NativeAssetRecoveryService {
 						native.chain.OutputStatus.IRREVOCABLY_RESOLVED
 					].includes(output.status)
 				) {
-					const keys = this.options.store.transaction((tx) =>
-						tx.keys(`${prefix}job/${id}/`)
-					);
-					for (const key of keys) {
-						const previous = this.read<RecoveryJob>(key);
-						if (
-							!previous ||
-							previous.kind !== 'sweep' ||
-							previous.txid === selectedId ||
-							previous.status === 'superseded' ||
-							previous.channelId !== id
-						)
-							continue;
-						const old = proof.decodeTx(
-							Buffer.from(previous.transaction, 'hex')
-						);
-						if (
-							!old.txIn.some(
-								(input) =>
-									input.prevOut.index === output.outputIndex &&
-									Buffer.from(input.prevOut.hash).reverse().toString('hex') ===
-										output.txid
-							)
-						)
-							continue;
-						await this.quarantine(previous);
-						previous.status = 'superseded';
-						previous.replacement = selectedId;
-						this.write(key, previous);
-						changed = true;
-						for (const reject of this.confirmations.get(previous.txid) ?? [])
-							reject(
-								new Error(
-									'Asset sweep was superseded by a confirmed transaction'
-								)
-							);
-					}
+					await supersede(output, selectedId);
 				}
 			} catch (error) {
 				outputFailure ??= errorOf(error);
@@ -459,6 +803,10 @@ export class NativeAssetRecoveryService {
 		return { ...block, txMerkleProof: merkle };
 	}
 
+	/** Refresh only chain inclusion evidence while preserving every asset transition. */
+	refreshProofHistory(file: proof.File): Promise<proof.File> {
+		return this.refreshHistory(file);
+	}
 	private async refreshHistory(file: proof.File): Promise<proof.File> {
 		const refreshed: proof.Proof[] = [];
 		for (let i = 0; i < file.proofs.length; i++) {
@@ -734,8 +1082,13 @@ export class NativeAssetRecoveryService {
 					.fundedAssets.length
 			) {
 				try {
-					registration = await this.ensureFunding(channelId, state);
 					await this.observe(channelId, state);
+					// An opening transaction has no confirmed provenance yet.
+					// Persist observed close work first, and require funding
+					// histories only once there is actually a recovery job.
+					if (!registration && !this.storedJobs(id, report).length)
+						return report;
+					registration = await this.ensureFunding(channelId, state);
 				} catch (error) {
 					const failure = errorOf(error);
 					report.errors.push({ message: failure.message });
@@ -754,12 +1107,84 @@ export class NativeAssetRecoveryService {
 			)
 				throw new Error('Invalid durable recovery registration');
 			const allJobs = this.storedJobs(id, report);
+			const confirmedTowers = new Set<string>();
+			const competingInputs = new Map<string, string>();
+			if (this.options.chain.findConfirmation) {
+				for (const job of allJobs.filter((j) => j.towerCandidate)) {
+					const transaction = proof.decodeTx(
+						Buffer.from(job.transaction, 'hex')
+					);
+					const evidence =
+						await this.options.chain.findConfirmation(transaction);
+					if (!evidence) continue;
+					await this.options.chain.verifyHeader(
+						evidence.header,
+						evidence.height
+					);
+					const merkle =
+						evidence.txMerkleProof ??
+						(evidence.transactions && evidence.txIndex !== undefined
+							? proof.newTxMerkleProof(evidence.transactions, evidence.txIndex)
+							: undefined);
+					if (
+						!merkle ||
+						!proof.verifyTxMerkleProof(
+							merkle,
+							transaction,
+							evidence.header.merkleRoot
+						)
+					)
+						throw new Error('Invalid tower remedy confirmation');
+					confirmedTowers.add(job.txid);
+					if (job.status === 'superseded') {
+						job.status = 'pending';
+						delete job.replacement;
+						this.write(this.jobKey(id, job.txid), job);
+					}
+					for (const input of transaction.txIn)
+						competingInputs.set(pointString(input.prevOut), job.txid);
+				}
+				for (const job of allJobs.filter(
+					(j) => j.towerCandidate && !confirmedTowers.has(j.txid)
+				)) {
+					const transaction = proof.decodeTx(
+						Buffer.from(job.transaction, 'hex')
+					);
+					const replacement = transaction.txIn
+						.map((i) => competingInputs.get(pointString(i.prevOut)))
+						.find(Boolean);
+					if (replacement) {
+						job.status = 'superseded';
+						job.replacement = replacement;
+					} else if (job.status === 'superseded') {
+						job.status = 'pending';
+						delete job.replacement;
+					}
+					this.write(this.jobKey(id, job.txid), job);
+				}
+			}
 			report.superseded.push(
 				...allJobs
 					.filter((job) => job.status === 'superseded')
 					.map((job) => job.txid)
 			);
-			const jobs = allJobs.filter((job) => job.status !== 'superseded');
+			const jobs = allJobs.filter(
+				(job) =>
+					job.status !== 'superseded' &&
+					(!job.towerCandidate ||
+						!this.options.chain.findConfirmation ||
+						confirmedTowers.has(job.txid))
+			);
+			report.pending.push(
+				...allJobs
+					.filter(
+						(job) =>
+							job.towerCandidate &&
+							job.status === 'pending' &&
+							!jobs.includes(job)
+					)
+					.map((job) => job.txid)
+			);
 			const byId = new Map(jobs.map((job) => [job.txid, job]));
 			const processing = new Map<string, Promise<void>>();
 			const run = (job: RecoveryJob): Promise<void> => {

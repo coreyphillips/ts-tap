@@ -35,6 +35,10 @@ export interface FundingVerification {
 	context: VerifierContext;
 	/** The complete confirmed history of this input, without a challenge witness. */
 	fetchProvenance(proof: Proof): Promise<File>;
+	/** Resolve a confirmed group anchor history for a reissuance that omits it. */
+	resolveGroupProof?(groupKey: Buffer): Promise<File>;
+	/** Retained supporting histories, reverified before they authorize any group. */
+	groupProofs?: readonly File[];
 }
 
 export interface FundingNegotiation {

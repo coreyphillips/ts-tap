@@ -349,6 +349,20 @@ describe('native Beignet Taproot Asset channel lifecycle', () => {
 					'hex'
 				);
 			const transaction = bitcoin.Transaction.fromBuffer(raw);
+			expect(transaction.outs).to.have.length(4);
+			expect(
+				transaction.outs.filter((output) => output.value === 1000)
+			).to.have.length(2);
+			for (const destination of f.destinations) {
+				const script = bitcoin.payments.p2tr({
+					internalPubkey: destination.btcInternalKey.subarray(1)
+				}).output!;
+				expect(
+					transaction.outs.some(
+						(output) => output.script.equals(script) && output.value > 1000
+					)
+				).to.equal(true);
+			}
 			verifySpend(transaction, p.aliceChannel);
 			const customData = p.aliceChannel
 				.getFullState()

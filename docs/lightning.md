@@ -21,6 +21,9 @@ commit `0ab6c01c0885b7ffb850efd142b17a1eabe39439`.
 | `NativeAssetChannelProvider` | Builds asset-bearing Bitcoin outputs, signs virtual HTLC transactions and checks peer signatures |
 | `FundingController` | Verifies peer funding proofs and persists negotiation before sending messages |
 | `FundingWallet` | Selects and reserves assets, preserves change and passive assets, funds and signs the Bitcoin anchor |
+| `NativeAssetInteractiveFunding` | Negotiates native dual funding, splices, withdrawals and retained replacement attempts |
+| `NativeAssetOfflineReceive` | Reserves quoted asset custody for signed offline voucher epochs |
+| `NativeAssetWatchtowerClient`, `NativeAssetWatchtowerServer` | Persist encrypted native remedies and broadcast signed breach sweeps while the wallet is offline |
 | `NativeAssetRecoveryService` | Reconstructs confirmed histories and imports recovered assets after close or a reorganization |
 | `BeignetLightningStore` | Synchronous transactional metadata in Beignet's storage backend |
 | `persistentFreighterStores`, `PersistentKeyIndexStore` | Durable onchain records, atomic reservations and key allocation |
@@ -35,7 +38,9 @@ Asset balances use integer units separately from Bitcoin millisatoshis.
 Commitments and HTLC signatures are persisted with Beignet's channel state.
 Quote reservations use the exact peer and HTLC circuit; terminal settlement
 notifications are replayed after a restart. Failed HTLCs return their reserved
-quote capacity.
+quote capacity. Exact confirmed chain receipts also retire reservations after
+a force close. A closing channel keeps its held invoices pending until their
+actual claim or timeout becomes irrevocable.
 
 ## Configure a wallet and node
 
@@ -63,6 +68,7 @@ const adapter = createNativeBeignetAdapter(wallet, {
   acceptIncoming: async proposal =>
     trustedPeers.has(proposal.peer.toString('hex')),
   price: async (peer, request) => quotePolicy(peer, request),
+  validateAcceptedChannel: negotiated => validatePeerParameters(negotiated),
   onError: error => reportError(error)
 });
 
@@ -76,6 +82,11 @@ adapter.lightning.bind(node);
 await node.listen(listenPort);
 adapter.lightning.watch();
 ```
+
+For the pinned integrated tapd/LND peer, validate equal local and remote
+`toSelfDelay` values before funding. Its current virtual second-level signer
+uses the wrong delay for asymmetric channel parameters. The interoperability
+examples enforce 144 blocks on each side.
 
 The incoming policy runs only after the proposed asset transitions and input
 ownership have been verified. Omit it to refuse incoming funding proposals.
@@ -102,8 +113,11 @@ await adapter.lightning.confirmChannel(opened.pendingChannelId);
 ```
 
 A channel containing several asset IDs must declare their shared authenticated
-`groupKey`. Unrelated assets cannot share its scalar balance. Passive assets
-carried by the selected onchain inputs remain in onchain change.
+`groupKey`. Unrelated assets cannot share its scalar balance. A
+self-contained verified group-anchor history establishes a fresh group. A
+reissuance history without that anchor needs `groupProofResolver`; the
+controller retains verified anchors and checks them again after restart.
+Passive assets carried by the selected onchain inputs remain in onchain change.
 
 `pushMsat` transfers Bitcoin carrier liquidity to the counterparty. Asset
 ownership initially belongs to the funder. Provide enough Bitcoin liquidity on
@@ -127,7 +141,8 @@ const invoice = await adapter.lightning.payments.createInvoice({
   peer: exchangePeer,
   asset: { assetId },
   amount: 25n,
-  description: 'Asset payment'
+  description: 'Asset payment',
+  useBlindedPaths: true
 });
 
 const payment = await adapter.lightning.payments.payInvoice({
@@ -152,12 +167,187 @@ requested integer asset amount. Applications should account for integer units
 and price precision when selecting invoice amounts. There is no automatic fallback from a failed asset payment to spending
 ordinary Bitcoin liquidity.
 
+BOLT11 supports ordinary route hints and BOLT 4 blinded paths. The native
+invoice path uses the deployed repeated tag-20 encoding and still accepts the
+older tag-25 form. Pinned LND's compulsory BOLT11 feature 262 is accepted only
+when the signed invoice contains valid blinded paths. Required feature 262 and
+optional feature 263 use the complete aggregate CLTV from canonical tag-20
+payinfo, without adding a second final-hop allowance. Payment secrets bind
+blinded path IDs to the exact invoice;
+required path features, fees, expiry, quotes and asset identities are checked
+before reserving funds. The Bitcoin HTLC carrier is independent of its quoted
+asset value. The default carrier is at least 354 satoshis and exceeds the
+channel's dust threshold.
+
+`createOffer` issues a BOLT12 offer backed by a durable asset quote. Its invoice
+policy persists each issued invoice's asset authorization before exposing the
+signed invoice. The payer obtains an invoice through the native node's
+`requestInvoice` API, encodes that signed invoice with
+`offer.encodeBolt12Invoice`, and passes it to `payments.payInvoice`. This path
+checks the BOLT12 signature, chain and blinded paths. An offer shares its fixed
+quote budget across issued invoices; it is not an unlimited price commitment.
+Restore the asset service before accepting offer requests after restart.
+Native BOLT12 offer and invoice support is separate from LND's deployed BOLT11
+blinded-path encoding; the upstream peer matrix does not claim BOLT12 support.
+
+For compulsory BOLT12 MPP, create the offer with `requireMpp: true` and,
+optionally, `blindedPathCount` and `maximumPartAmountMsat`. At least two
+separately blinded paths are required by the
+[BOLT12 invoice rules](https://github.com/lightning/bolts/blob/master/12-offer-encoding.md#invoices).
+Pay its shards through `payInvoice`
+with an explicit `partAmountMsat` for each call and the same signed invoice.
+The service chooses distinct advertised paths, checks that the remaining
+value can fit the remaining usable paths, and journals each path with its
+native HTLC before sending. Failed paths are excluded while the payment is
+being completed. Both the path assignments and asset quote reservations
+survive restart. A compulsory asset invoice also preserves its minimum part
+count, so rounding tolerance cannot settle its first shard by itself. Tests
+cover a failed and refunded shard followed by completion on a third path. Optional MPP also remains available; an invoice
+that does not advertise MPP cannot be split.
+
+Use `quoteLifetimeSeconds` when the peer's quote lifetime differs from the
+invoice's `expirySeconds`. The pinned peer's mock oracle returns a one-hour
+quote, so the live example requests a longer quote lifetime while retaining a
+shorter invoice validity. Quotes extending beyond the requested authorization
+remain rejected.
+
+For a hold invoice, pass `hold: true` and optionally a known `paymentHash` to
+`createInvoice`. Use the native node's `settleHeldHtlc` or `cancelHoldInvoice`
+when its application condition resolves. Force close transfers responsibility
+to the chain monitor; it does not release the quote or report settlement.
+A generated hold preimage remains private through restart and close until
+`settleHeldHtlc` durably authorizes disclosure. That authorization survives
+restart when settlement must finish on chain. For an accepted hold on a
+closed channel, `settleHeldHtlc` can return `false` because no offchain fulfill
+was sent, while the onchain claim is authorized. Cancellation then refuses.
+Final chain receipts record the actual received value, including partial
+multipart outcomes, before retiring the hold.
+
+## Native dual funding and splices
+
+Configure `interactiveFunding: { accept }` on the adapter and
+`nativeTaprootFunding: true` on both native nodes. This extension requires
+feature pair 446/447. It is separate from the pinned tapd funding protocol.
+The incoming policy receives the peer's verified core request and returns its
+local assets, Bitcoin contribution, fee rate and optional withdrawals, or
+`false`.
+
+Use `adapter.lightning.interactive.open` for an asset deposit from each side,
+or `.splice` to change an existing channel's funding. Each request specifies
+the complete resulting `fundingSatoshis`; `bitcoinContribution` is the local
+contribution for an open and a signed local delta for a splice. The
+`createWithdrawal(assetId, amount, bitcoinValue)` helper derives owned script
+and anchor descriptors so confirmed withdrawals remain spendable.
+
+Participants sign only their owned virtual inputs. Shared funding collateral,
+locked HTLC units, each participant's change and withdrawals remain conserved.
+Readiness is withheld until native preparation completes, and source state is
+rechecked after asynchronous work. Signed Bitcoin attempts remain reserved
+through cancellation requests, replacement transactions and restart. Unsigned
+cancellation is durable and retransmitted if its peer message was lost.
+`confirm(sessionId)` verifies and imports the winning funding transaction and
+local outputs; `resume()` also drives the facade's retained operations. The
+default finality depth is the native irrevocability depth, currently 100 blocks.
+
+## Offline asset receive custody
+
+Enable `offlineReceive: {}` for a receiving wallet and an explicit
+`offlineReceive: { settlePolicy: { enabled: true } }` for its settlement peer.
+Both nodes must advertise native FFOR receive and concurrent receive;
+`ffor: { concurrent: { enabled: true } }` enables the concurrent native profile. Asset custody
+additionally negotiates feature pair 448/449. It uses the existing concurrent
+version-2 voucher protocol, with signed asset terms in TLV 19.
+
+```typescript
+const custody = adapter.lightning.offline!;
+const epoch = await custody.start({
+  channelId,
+  amounts: [25n, 25n],
+  settlementDeadline: currentHeight + 200,
+  voucherExpiry: currentHeight + 1400,
+  carrierMsat: 10_000_000n
+});
+// Wait for this epoch's native ffor:state event to report ACTIVE.
+const voucher = custody.invoice(channelId, 1);
+```
+
+Voucher amounts are integer asset units. Their signed quote determines the
+invoice's millisatoshi value; `carrierMsat` supplies separate Bitcoin
+collateral and can provide a larger unilateral sweep budget. A custodian must
+have both the quoted asset units and the required Bitcoin liquidity. Quote
+budgets are reserved durably on both peers before custody is signed. Ordinary
+Bitcoin payers can settle the voucher while the receiving wallet is offline.
+
+Signed custody archives retain the exact asset identity, per-slot amount,
+custom records and quote terms through restart. Reconnect and the native
+`closeFforEpoch` drain receipts into the channel balances. An unused version-2
+voucher retains its claim until the protocol or a final onchain timeout
+resolves it. The tests verify both claim paths, local second-level CSV sweeps
+and unused-voucher refunds using full mint-to-recovery asset histories.
+
+## Asset watchtowers
+
+Set `watchtowers` to authenticated native tower public keys to enable the
+facade's backup client. Run `NativeAssetWatchtowerServer` on a separate node
+with a durable `LightningStore`, an explicit synchronous `acceptClient` policy,
+and a Bitcoin chain backend. These custom messages use authenticated BOLT 8
+connections and a separate asset protocol, not the standard LND V1 tower blob.
+
+The client stores encrypted remedies before completing the native revocation
+handoff. A tower acknowledges only after its store commits. Check
+`watchtower.getHealth()` before relying on remote coverage; a pending backup
+is not an acknowledged backup. Servers replay their scan cursor after restart,
+rescan historical blocks for new backups or reorganizations, and can receive
+mempool transactions through `observe`. The wallet retains the matching signed
+asset payloads for full proof recovery after a tower broadcast.
+
+Packages contain signed transactions and asset proofs, with no revocation
+private keys. They include aggregate and independent first-level remedies and
+preselected fee variants. Low-value asset outputs also have independently signed
+`ALL|ANYONECANPAY` templates. A tower can append P2WPKH Bitcoin fee inputs
+while the signature binds the complete output set and asset proof payload.
+The transaction has no fee change output: the entire selected fee-coin value
+pays the fee. Keep dedicated small P2WPKH fee coins within the configured cap;
+selection refuses oversized coins before signing. An appended unknown Taproot
+output invalidates the signature, preventing exclusion-proof loss.
+Enable this explicitly on the server:
+
+```ts
+feeSponsorship: {
+  fundingProvider: new native.wallet.WalletFundingProvider(towerWallet),
+  feeRatePerVbyte: 2,
+  maxFeeSatoshis: 2_000n,
+  maxTotalFeeSatoshis: 100_000n
+}
+```
+
+The provider must restore and renew its own fee-input reservations. The server
+persists its signing intent before requesting wallet signatures and retains the
+exact signed transaction before publication. Restart restores an interrupted
+signer using the same reserved inputs, or reuses a completed signed attempt.
+The per-remedy and lifetime budgets include incomplete reservations. Backups
+that require sponsorship use version 3 updates and acknowledgements. A server
+without this capability refuses them, and a legacy acknowledgement cannot mark
+them protected, including the earlier version 2 sponsorship protocol. Removing
+sponsorship while such backups remain also refuses startup. Ordinary remedies keep their existing signature mode.
+
+Each remedy template spends only the breached commitment itself. Sponsored
+Bitcoin fee inputs are appended separately. If the peer first spends an HTLC
+into a second-level transaction, the external tower cannot follow that child,
+even when its txid is predictable. Arbitrary peer fee inputs
+also prevent a general solution based only on pre-signing child remedies. The
+online wallet's native resolver can recover revoked children. Offline
+protection after that first-level spend is a current boundary, and standard
+upstream towers do not supply asset recovery.
+
 ## Close and recover
 
 Use the native node's ordinary cooperative or force-close API. The auxiliary
 provider supplies shutdown keys, asset leaves and recovery data. Native channel
 snapshots retain the signed asset commitments, virtual HTLC signatures and
-contract resolution payloads needed after a restart.
+contract resolution payloads needed after a restart. Cooperative close uses
+the pinned upstream layout: separate 1,000-satoshi asset anchors and Bitcoin
+payouts, with small Bitcoin remainders folded into the asset anchor.
 
 Recovery covers cooperative outputs, delayed balances, direct HTLC claims,
 presigned HTLC second levels, their delayed children, and revoked commitments
@@ -172,10 +362,9 @@ public wallet address metadata and verifies the resulting BIP86 script. Custom
 wallet integrations can supply `noAssetAllocations` for such fee change. Unknown
 P2TR outputs fail proof finalization until their exclusion data is available.
 
-The local native resolver handles asset justice transactions. The standard
-external watchtower V1 blob cannot represent the additional asset leaves;
-attempts to encode those channels in that format are refused. External asset
-watchtower interoperability requires a compatible extended protocol.
+The local native resolver handles asset justice transactions. Standard
+external watchtower V1 encoding is refused for auxiliary asset channels; use
+the native extension described above within its stated coverage.
 
 Call `adapter.lightning.close()` when tearing down the service, and stop the
 native node through its own lifecycle API. Restore the same storage and key
@@ -201,16 +390,57 @@ npm run regtest:lightning
 npm run regtest:lightning-rfq
 ```
 
-The RFQ smoke command connects a native Beignet node to the pinned tapd peer;
-without a configured price oracle it verifies the expected rejection. The
-bundled standalone tapd and vanilla LND do not advertise the auxiliary asset
-channel features, so the asset funding preflight refuses that peer. Full asset
-channel interoperability with an integrated tapd/LND peer has not been verified.
-The native Beignet lifecycle does not depend on that external deployment.
+The RFQ smoke command connects to the standalone tapd stack. That deployment
+and vanilla LND do not advertise the integrated auxiliary channel features;
+funding preflight refuses them. The optional integrated stack in
+[`docker/native-interop`](../docker/native-interop/README.md) builds the pinned
+TAP source with its matching LND fork.
 
-The public payment service currently accepts ordinary BOLT11 routes and direct
-RFQ aliases. Blinded payment paths, asset splices, FFOR asset custody and dual-funded asset
-opens are refused. Outgoing payments explicitly select an asset channel.
-Operating a universe server, federation synchronization and npm publication are
-separate work. The existing independent review requirement for real-value use
-continues to apply.
+```sh
+npm run regtest:lightning:tapd
+npm run regtest:lightning:tapd:matrix
+npm run regtest:lightning:tapd:blinded
+# Optional peer repairs, separate from the unmodified-pin results:
+npm run regtest:lightning:tapd:repaired
+npm run regtest:lightning:watchtower
+npm run regtest:lightning:interactive
+```
+
+The integrated peer matrix has verified native-funded and upstream-funded
+channels, grouped assets, bidirectional asset payments, both-node restart,
+cooperative close, force close and proof recovery. Native-funded three-ID
+channels preserve their common authenticated group. Small payments below the
+upstream carrier threshold use its explicit `SendToRoute` path because
+precomputed `first_hop_custom_records` bypass the upstream carrier adjustment.
+
+The exact upstream pin has three recorded limitations: asymmetric CSV delays
+produce an invalid virtual HTLC signature, a zero-asset commitment owner can
+lose an exclusion proof during offered-HTLC timeout import, and partial grouped
+funding can construct passive change proofs with an internal key that differs
+from the funded Bitcoin output. The unmodified matrix uses equal delays,
+retains asset balances on both sides for the timeout case, and funds the whole
+group in that case. A separately tested repair profile covers the asymmetric,
+zero-balance and passive-change cases. Native verification remains strict in
+both profiles.
+
+Standard peer `0x83` HTLC signatures also permit a malicious commitment owner
+to append an unknown Taproot output, preventing complete asset exclusion proofs.
+Local output-bound broadcasts and fixed-output tower remedies stop third-party
+mutations of those transactions, but cannot revoke the peer's standard
+authorization. This affects native channels using that standard signature too.
+The [source-backed interoperability notes](../docker/native-interop/README.md)
+separate this protocol risk from the verified lifecycle cases and repair profile.
+
+| Capability | Native Beignet | Pinned integrated peer evidence |
+| --- | --- | --- |
+| Asset funding, ordinary RFQ payments and close proofs | Implemented | Live bidirectional and grouped matrix |
+| Blinded BOLT11 invoices | Native asset invoices, required feature 262 and optional feature 263 and multipart restart tests | Live native asset payer through native exchange to upstream blinded Bitcoin recipient; direct asset API limits documented |
+| Signed BOLT12 asset invoices and offers | Implemented, including compulsory MPP | Not asserted by the upstream peer matrix |
+| Dual funding, splices and owned withdrawals | Native extension 446/447 | Not an upstream extension |
+| Offline asset voucher custody | Native extension 448/449 | Not an upstream extension |
+| External asset watchtower | Native signed-package extension with the coverage above | Standard V1 format has no asset recovery |
+
+Outgoing payments explicitly select an asset channel. Operating a universe
+server, federation synchronization and npm publication remain separate work.
+The existing independent review requirement for real-value use continues to
+apply.

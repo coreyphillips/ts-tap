@@ -1,0 +1,7 @@
+# Explicit local repairs to the pinned peer, never enabled by default.
+services:
+  integrated:
+    image: ts-tap-native-interop:repaired
+    build:
+      args:
+        REPAIR_UPSTREAM: '1'

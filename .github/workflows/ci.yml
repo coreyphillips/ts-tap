@@ -55,3 +55,55 @@ jobs:
         run: docker compose -f docker/compose.yml logs --no-color
       - if: always()
         run: npm run regtest:stop
+
+  native-lightning:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [standard, watchtower, interactive]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: bash scripts/lightning-native.sh '${{ matrix.scenario }}'
+        env:
+          NATIVE_INTERACTIVE_FEE_COINS: '0'
+      - if: always()
+        run: docker compose -f docker/compose.yml logs --no-color
+      - if: always()
+        run: npm run regtest:stop
+
+  native-upstream:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repair: '0'
+            scenario: matrix
+          - repair: '1'
+            scenario: matrix
+          - repair: '0'
+            scenario: blinded
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npm run regtest:lightning:tapd:${{ matrix.scenario }}
+        env:
+          NATIVE_INTEROP_REPAIR_UPSTREAM: ${{ matrix.repair }}
+      - if: always()
+        run: docker compose -f docker/native-interop/compose.yml logs --no-color
+      - if: always()
+        run: docker compose -f docker/native-interop/compose.yml down
