@@ -1,2 +1,4 @@
-# Unified patch context preserves its marker spaces and upstream indentation.
+tests/testdata/** -text
+# Patch context carries intentional whitespace from the target source.
+docker/*.patch -whitespace
 docker/native-interop/repairs/*.patch -whitespace
