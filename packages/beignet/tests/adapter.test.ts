@@ -366,6 +366,75 @@ describe('Beignet adapter with an actual Wallet', function () {
 			)
 		).to.equal(true);
 	});
+	/** A 330 sat anchor at a TAP key of this wallet, and a template moving it to the same script. */
+	const foreignAnchor = async (): Promise<{
+		tx: Transaction;
+		outputKey: Buffer;
+		script: Buffer;
+		tpl: tapsend.AnchorTemplate;
+	}> => {
+		const key = await keys.deriveNextKey(212);
+		const root = Buffer.alloc(32, 22);
+		const outputKey = Buffer.from(
+			ecc.xOnlyPointAddTweak(
+				key.pubKey.subarray(1),
+				bitcoinCrypto.taggedHash(
+					'TapTweak',
+					Buffer.concat([key.pubKey.subarray(1), root])
+				)
+			)!.xOnlyPubkey
+		);
+		const script = payments.p2tr({
+			pubkey: outputKey,
+			network: networks.regtest
+		}).output!;
+		const tx = new Transaction();
+		tx.addInput(Buffer.alloc(32, 9), 0);
+		tx.addOutput(script, 330);
+		previous.set(tx.getId(), tx);
+		const [d, tr] = tappsbt.bip32DerivationFromKeyDesc(
+			{ pubKey: key.pubKey, ...key.locator },
+			1
+		);
+		const tpl: tapsend.AnchorTemplate = {
+			tx: {
+				version: 2,
+				lockTime: 0,
+				txIn: [
+					{
+						prevOut: { hash: tx.getHash(), index: 0 },
+						sequence: 0xfffffffd,
+						signatureScript: Buffer.alloc(0),
+						witness: []
+					}
+				],
+				txOut: [{ value: 330n, pkScript: script }]
+			},
+			inputs: [
+				{
+					prevOut: { hash: tx.getHash(), index: 0 },
+					anchor: {
+						value: 330n,
+						pkScript: script,
+						sigHashType: 0,
+						internalKey: key.pubKey,
+						merkleRoot: root,
+						tapscriptSibling: Buffer.alloc(0),
+						bip32Derivation: [d],
+						trBip32Derivation: [tr]
+					}
+				}
+			],
+			outputs: [
+				{
+					internalKey: key.pubKey,
+					bip32Derivation: [d],
+					trBip32Derivation: [tr]
+				}
+			]
+		};
+		return { tx, outputKey, script, tpl };
+	};
 	for (const addressType of [
 		EAddressType.p2wpkh,
 		EAddressType.p2pkh,
@@ -377,64 +446,7 @@ describe('Beignet adapter with an actual Wallet', function () {
 				await wallet.stop();
 				await setupWallet(addressType);
 			}
-			const key = await keys.deriveNextKey(212);
-			const root = Buffer.alloc(32, 22);
-			const outputKey = ecc.xOnlyPointAddTweak(
-				key.pubKey.subarray(1),
-				bitcoinCrypto.taggedHash(
-					'TapTweak',
-					Buffer.concat([key.pubKey.subarray(1), root])
-				)
-			)!;
-			const script = payments.p2tr({
-				pubkey: Buffer.from(outputKey.xOnlyPubkey),
-				network: networks.regtest
-			}).output!;
-			const tx = new Transaction();
-			tx.addInput(Buffer.alloc(32, 9), 0);
-			tx.addOutput(script, 330);
-			previous.set(tx.getId(), tx);
-			const [d, tr] = tappsbt.bip32DerivationFromKeyDesc(
-				{ pubKey: key.pubKey, ...key.locator },
-				1
-			);
-			const tpl: tapsend.AnchorTemplate = {
-				tx: {
-					version: 2,
-					lockTime: 0,
-					txIn: [
-						{
-							prevOut: { hash: tx.getHash(), index: 0 },
-							sequence: 0xfffffffd,
-							signatureScript: Buffer.alloc(0),
-							witness: []
-						}
-					],
-					txOut: [{ value: 330n, pkScript: script }]
-				},
-				inputs: [
-					{
-						prevOut: { hash: tx.getHash(), index: 0 },
-						anchor: {
-							value: 330n,
-							pkScript: script,
-							sigHashType: 0,
-							internalKey: key.pubKey,
-							merkleRoot: root,
-							tapscriptSibling: Buffer.alloc(0),
-							bip32Derivation: [d],
-							trBip32Derivation: [tr]
-						}
-					}
-				],
-				outputs: [
-					{
-						internalKey: key.pubKey,
-						bip32Derivation: [d],
-						trBip32Derivation: [tr]
-					}
-				]
-			};
+			const { tx, outputKey, script, tpl } = await foreignAnchor();
 			const point = `${tx.getId()}:0`;
 			const src = wallet.data.addressIndex[addressType];
 			unwrap(
@@ -473,11 +485,7 @@ describe('Beignet adapter with an actual Wallet', function () {
 				Transaction.SIGHASH_DEFAULT
 			);
 			expect(
-				ecc.verifySchnorr(
-					hash,
-					outputKey.xOnlyPubkey,
-					bitcoinTx.ins[0].witness[0]
-				)
+				ecc.verifySchnorr(hash, outputKey, bitcoinTx.ins[0].witness[0])
 			).to.equal(true);
 			const feeInput = bitcoinTx.ins[1];
 			if (addressType === EAddressType.p2tr) {
@@ -556,6 +564,119 @@ describe('Beignet adapter with an actual Wallet', function () {
 			throw new Error('accepted');
 		} catch (error) {
 			expect((error as Error).message).to.contain('previous output');
+		}
+	});
+	const rejectsFee = async (
+		pending: Promise<unknown>,
+		message: string
+	): Promise<void> => {
+		try {
+			await pending;
+			throw new Error('accepted');
+		} catch (error) {
+			expect(isTapError(error, BeignetErrorCode.Fee), String(error)).to.equal(
+				true
+			);
+			expect((error as Error).message).to.contain(message);
+		}
+	};
+	/** What every input of a funded PSBT spends, less what its outputs pay. */
+	const feeOf = (base64: string): number => {
+		const psbt = Psbt.fromBase64(base64);
+		return (
+			psbt.data.inputs.reduce((sum, i) => sum + i.witnessUtxo!.value, 0) -
+			psbt.txOutputs.reduce((sum, o) => sum + o.value, 0)
+		);
+	};
+	it('refuses a fee rate that is not finite and above zero, or above the limit, without touching reservations', async () => {
+		const { tpl } = await foreignAnchor();
+		const capped = createBeignetAdapter(wallet, { maxFeeRate: 10 }).anchor;
+		const held = await anchor.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 1,
+			reservationId: 'mint:held'
+		});
+		const cases: [BeignetWallet, number, string][] = [
+			...[NaN, Infinity, -Infinity, 0, -1].map(
+				(feeRate): [BeignetWallet, number, string] => [
+					anchor,
+					feeRate,
+					'not a positive sat/vB value'
+				]
+			),
+			// tapd's sat/kw floor, and the rate tapd examples pass in sat/kw.
+			[anchor, 253, 'above the 250 sat/vB limit'],
+			[anchor, 500, 'above the 250 sat/vB limit'],
+			[capped, 10.5, 'above the 10 sat/vB limit']
+		];
+		for (const [funder, feeRate, message] of cases) {
+			for (const reservationId of ['mint:held', 'mint:other'])
+				await rejectsFee(
+					funder.fundGenesis({ anchorValue: 330n, feeRate, reservationId }),
+					message
+				);
+			await rejectsFee(funder.fundTransfer(tpl, feeRate, 'mint:held'), message);
+		}
+		expect(wallet.listFrozenUtxos().map((u) => u.freezeTag)).to.deep.equal([
+			'ts-tap-fee:mint:held'
+		]);
+		await anchor.signGenesis(held.psbt);
+		await anchor.releaseFunding('mint:held');
+		await capped.fundGenesis({
+			anchorValue: 330n,
+			feeRate: 10,
+			reservationId: 'mint:capped'
+		});
+	});
+	it('refuses a mint or transfer whose absolute fee is above the limit', async () => {
+		const { tpl } = await foreignAnchor();
+		const funders = [
+			{
+				id: 'mint:fee',
+				fund: (w: BeignetWallet): Promise<{ psbt: string }> =>
+					w.fundGenesis({
+						anchorValue: 330n,
+						feeRate: 3,
+						reservationId: 'mint:fee'
+					})
+			},
+			{
+				id: 'send:fee',
+				fund: (w: BeignetWallet): Promise<{ psbt: string }> =>
+					w.fundTransfer(tpl, 3, 'send:fee')
+			}
+		];
+		for (const { id, fund } of funders) {
+			const fee = feeOf((await fund(anchor)).psbt);
+			expect(fee).to.be.above(0);
+			await anchor.releaseFunding(id);
+			const atLimit = await fund(
+				new BeignetWallet(wallet, keys, { maxFee: fee })
+			);
+			expect(feeOf(atLimit.psbt)).to.equal(fee);
+			await anchor.releaseFunding(id);
+			await rejectsFee(
+				fund(new BeignetWallet(wallet, keys, { maxFee: fee - 1 })),
+				`fee of ${fee} sat is above the ${fee - 1} sat limit`
+			);
+			expect(wallet.listFrozenUtxos()).to.have.length(0);
+		}
+	});
+	it('refuses fee limits that are not positive', () => {
+		for (const limits of [
+			{ maxFeeRate: 0 },
+			{ maxFeeRate: NaN },
+			{ maxFee: -1 },
+			{ maxFee: NaN }
+		]) {
+			try {
+				createBeignetAdapter(wallet, limits);
+				throw new Error('accepted');
+			} catch (error) {
+				expect(isTapError(error, BeignetErrorCode.Fee), String(error)).to.equal(
+					true
+				);
+			}
 		}
 	});
 	it('reserves fee inputs before another flow or ordinary wallet send can select them', async () => {

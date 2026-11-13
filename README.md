@@ -47,6 +47,12 @@ await tap.minter.waitForConfirmation(batch.batchId);
 console.log(await tap.freighter.listBalances());
 ```
 
+Every `feeRate` in ts-tap is in sat/vB. tapd's RPC `fee_rate` fields are in
+sat/kw, and 1 sat/vB is 250 sat/kw, so divide a rate taken from tapd by 250.
+`finalize`, `send` and `burn` refuse a rate that is not finite and above
+zero. The Beignet adapter also refuses rates and fees above its limits; see
+[fees](docs/beignet.md#fees).
+
 Pass the same `stores` and `keyIndexes` every time the adapter is rebuilt.
 Parcel and batch ids are derived keys, so the adapter throws if `stores` is
 given without `keyIndexes`. `createBeignetAdapter(wallet)` with no options

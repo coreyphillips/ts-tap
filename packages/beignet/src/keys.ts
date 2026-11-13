@@ -7,6 +7,11 @@ export const BeignetErrorCode = {
 	Wallet: 'ERR_BEIGNET_WALLET',
 	Key: 'ERR_BEIGNET_KEY',
 	Funding: 'ERR_BEIGNET_FUNDING',
+	/**
+	 * A fee rate is not a finite sat/vB value above zero, or a fee rate or
+	 * absolute fee is above the adapter's limit.
+	 */
+	Fee: 'ERR_BEIGNET_FEE',
 	Chain: 'ERR_BEIGNET_CHAIN',
 	Timeout: 'ERR_BEIGNET_TIMEOUT'
 } as const;

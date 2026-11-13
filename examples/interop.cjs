@@ -104,6 +104,7 @@ async function runInterop() {
 				amount: '1000'
 			}
 		});
+		// tapd's fee_rate is sat/kw (500 is 2 sat/vB); ts-tap's feeRate is sat/vB.
 		await tapd('/v1/taproot-assets/assets/mint/finalize', { fee_rate: 500 });
 		await mine(6);
 		const native = await until('tapd mint', async () => {
@@ -169,6 +170,7 @@ async function runInterop() {
 			});
 			await tapd('/v1/taproot-assets/send', {
 				tap_addrs: [address.encodeAddress(incoming)],
+				// sat/kw, as above.
 				fee_rate: 500
 			});
 			await mine(6);

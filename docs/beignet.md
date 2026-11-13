@@ -160,6 +160,35 @@ for V2. `hashmail` delivery is intentionally unsupported and fails with a
 stable `TapError` code. A decodable address is not evidence that its courier
 can be used.
 
+## Fees
+
+Every `feeRate` in ts-tap and the adapter is in sat/vB. tapd's RPC
+`fee_rate` fields are in sat/kw, where 1 sat/vB is 250 sat/kw, so divide a
+rate taken from tapd code by 250. `finalize` throws
+`ERR_TAPGARDEN_INVALID_FEE_RATE` for a rate that is not finite and above
+zero, and leaves the batch pending. `send` and `burn` throw
+`tapfreighter.invalid_request` for the same rates.
+
+The adapter funds a padded temporary output and returns the excess to change
+before signing. That skips Beignet's own check that a fee is at most half
+the amount sent, so the adapter applies two limits of its own. Set them in
+the `createBeignetAdapter` options or the `BeignetWallet` constructor.
+
+| Option       | Default     | Refuses                                     |
+| ------------ | ----------- | ------------------------------------------- |
+| `maxFeeRate` | 250 sat/vB  | A requested fee rate above it               |
+| `maxFee`     | 500,000 sat | A funded transaction whose fee is above it  |
+
+The default rate limit is below tapd's 253 sat/kw floor, so any rate tapd
+would accept in sat/kw is refused rather than paid as sat/vB. Raise it if
+the host must pay more in a fee spike. The adapter throws `ERR_BEIGNET_FEE`
+for either limit, and for a rate that is not finite and above zero. It does
+so before signing, and a refused attempt holds no fee inputs.
+
+A send the adapter refuses is cancelled, as any send that fails before
+broadcast is. A refused mint stays frozen with the rate it was given. Cancel
+it and queue its seedlings again, or raise the limit and call `resume`.
+
 ## Interface mapping
 
 | Core capability                | Beignet implementation                                                                               |
