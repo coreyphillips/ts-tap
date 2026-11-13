@@ -5,15 +5,47 @@
   "description": "Beignet wallet adapter for ts-tap",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node ../../scripts/clean.cjs dist && tsc -p tsconfig.json",
     "test": "mocha --exit --timeout 30000 -r ts-node/register 'tests/**/*.test.ts'"
   },
-  "dependencies": {
-    "ts-tap": "file:../..",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coreyphillips/ts-tap.git",
+    "directory": "packages/beignet"
+  },
+  "engines": {
+    "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
+  },
+  "author": "coreyphillips",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/coreyphillips/ts-tap/issues"
+  },
+  "homepage": "https://github.com/coreyphillips/ts-tap/blob/main/docs/beignet.md",
+  "peerDependencies": {
     "beignet": "0.36.1",
+    "ts-tap": "0.0.1"
+  },
+  "dependencies": {
     "bitcoinjs-lib": "6.1.4",
     "bip32": "4.0.0",
     "@bitcoinerlab/secp256k1": "1.0.5"
+  },
+  "devDependencies": {
+    "beignet": "0.36.1",
+    "ts-tap": "file:../.."
   }
 }

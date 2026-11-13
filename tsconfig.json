@@ -5,6 +5,8 @@
     "target": "es2020",
     "moduleResolution": "node",
     "sourceMap": true,
+    // Embed the sources: src/ is not part of the published packages.
+    "inlineSources": true,
     "declarationDir": "./dist/types",
     "outDir": "./dist",
     "removeComments": false,
@@ -30,6 +32,6 @@
   "ts-node": {
     "transpileOnly": true
   },
-  "include": ["src/**/*.ts", "types/**/*.d.ts"],
+  "include": ["src/**/*.ts"],
   "exclude": ["./tests/", "node_modules", "./dist/"]
 }

@@ -12,14 +12,15 @@
     },
     "./package.json": "./package.json"
   },
+  "sideEffects": false,
   "scripts": {
-    "test": "npm run build && env mocha --exit -r ts-node/register 'tests/**/*.test.ts'",
+    "test": "mocha --exit -r ts-node/register 'tests/**/*.test.ts'",
     "lint": "eslint . --cache --ext .js,.jsx,.ts,.tsx",
     "lint:check": "eslint . --ext .js,.jsx,.ts,.tsx",
     "lint:fix": "eslint . --fix --ext .js,.jsx,.ts,.tsx",
     "tsc:check": "tsc -p tsconfig.json --noEmit",
     "tsc:check:tests": "tsc -p tsconfig.test.json --noEmit",
-    "build": "tsc",
+    "build": "node scripts/clean.cjs dist && tsc",
     "prepublishOnly": "npm run build",
     "build:all": "npm run build && npm run build --workspace=@ts-tap/beignet",
     "test:beignet": "npm run build:all && npm test --workspace=@ts-tap/beignet",
@@ -27,7 +28,9 @@
     "tsc:check:beignet": "npm run build && tsc -p packages/beignet/tsconfig.test.json --noEmit",
     "regtest": "bash scripts/regtest.sh",
     "regtest:stop": "docker compose -f docker/compose.yml down",
-    "tsc:check:examples": "npm run build:all && tsc -p examples/tsconfig.json"
+    "tsc:check:examples": "npm run build:all && tsc -p examples/tsconfig.json",
+    "fixtures:allocation": "node scripts/allocation-fixture.cjs",
+    "fixtures:testdata": "node scripts/vendor-testdata.cjs"
   },
   "repository": {
     "type": "git",
