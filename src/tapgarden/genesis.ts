@@ -2,7 +2,7 @@ import { TapError } from '../errors';
 import {
 	bip86ScriptKey,
 	determineScriptKeyType,
-	type ScriptKeyType
+	ScriptKeyType
 } from '../asset/script-key';
 import { genesisId } from '../asset/genesis';
 import {
@@ -51,7 +51,8 @@ export { bip86ScriptKey } from '../asset/script-key';
 
 /**
  * The script key type to store on a record of `a`, from the derivation the
- * record holds. A `declared` type wins, as Go's TweakedScriptKey.Type does.
+ * record holds. A `declared` type wins, as Go's TweakedScriptKey.Type does,
+ * even on a watch-only record: a Channel type cannot be inferred again.
  */
 export const recordScriptKeyType = (
 	a: Asset,
@@ -59,25 +60,26 @@ export const recordScriptKeyType = (
 	scriptKeyTweak?: string,
 	declared?: ScriptKeyType
 ): ScriptKeyType =>
-	determineScriptKeyType(
-		{
-			pubKey: a.scriptKey,
-			...(scriptKeyDescriptor
-				? {
-						tweakedScriptKey: {
-							rawKey: {
-								pubKey: Buffer.from(scriptKeyDescriptor.pubKey, 'hex'),
-								family: scriptKeyDescriptor.family,
-								index: scriptKeyDescriptor.index
-							},
-							tweak: Buffer.from(scriptKeyTweak ?? '', 'hex'),
-							...(declared !== undefined ? { type: declared } : {})
-						}
-				  }
-				: {})
-		},
-		a
-	);
+	declared !== undefined && declared !== ScriptKeyType.Unknown
+		? declared
+		: determineScriptKeyType(
+				{
+					pubKey: a.scriptKey,
+					...(scriptKeyDescriptor
+						? {
+								tweakedScriptKey: {
+									rawKey: {
+										pubKey: Buffer.from(scriptKeyDescriptor.pubKey, 'hex'),
+										family: scriptKeyDescriptor.family,
+										index: scriptKeyDescriptor.index
+									},
+									tweak: Buffer.from(scriptKeyTweak ?? '', 'hex')
+								}
+						  }
+						: {})
+				},
+				a
+		  );
 
 /** How the group witness of an asset is signed. */
 export interface GroupSigning {

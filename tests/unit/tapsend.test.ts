@@ -494,8 +494,9 @@ describe('tapsend transfers', function () {
 		addOutput(split, 600n, keyed(), 0, freshKey(env.keys), 0);
 		split.outputs[0].type = VOutputType.SplitRoot;
 		addOutput(split, 400n, keyed(), 1, freshKey(env.keys), 0);
-		for (const pkt of [full, split]) {
-			prepareOutputAssets(pkt);
+		for (const built of [full, split]) {
+			prepareOutputAssets(built);
+			const pkt = decodePacket(encodePacket(built));
 			for (const o of pkt.outputs) {
 				// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 				expect(o.asset!.tweakedScriptKey).deep.equal(
@@ -1153,6 +1154,27 @@ describe('tapsend transfers', function () {
 			{ others: [pass] }
 		);
 		await verifyAppended(env, leaf, otherProofs[0][0], 1);
+	});
+
+	it('a passive packet output keeps the derivation of its input', async () => {
+		const env = newEnv();
+		const m = await mint(env);
+		const pkt = packetFrom(env, m, VPacketVersion.V1);
+		const index = locatorOf(env.keys, m.proof.asset.scriptKey);
+		const derivation = {
+			rawKey: { pubKey: keyAt(env.keys, index), family: FAMILY, index },
+			tweak: Buffer.alloc(0)
+		};
+		const pass = createPassivePacket(
+			m.proof.asset,
+			[pkt],
+			await determinePassiveAssetAnchorOutput(env.keys, [pkt]),
+			pkt.inputs[0].prevId.outPoint,
+			pkt.inputs[0].anchor,
+			{ scriptKey: derivation }
+		);
+		expect(pass.outputs[0].scriptKey.tweakedScriptKey).deep.equal(derivation);
+		expect(pass.outputs[0].asset?.tweakedScriptKey).deep.equal(derivation);
 	});
 
 	describe('signing methods', () => {

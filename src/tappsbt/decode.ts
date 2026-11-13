@@ -516,6 +516,13 @@ const decodeOutput = (
 	}
 	f = customValue(unknowns, T.TapAsset);
 	if (f) vOut.asset = decodeAsset(f.value);
+	// The asset TLV holds only the key. prepareOutputAssets put the output's
+	// derivation on the asset, so restore it the same way.
+	if (
+		vOut.asset?.scriptKey.subarray(1).equals(xOnly) &&
+		vOut.scriptKey.tweakedScriptKey
+	)
+		vOut.asset.tweakedScriptKey = vOut.scriptKey.tweakedScriptKey;
 	f = customValue(unknowns, T.TapSplitAsset);
 	if (f) vOut.splitAsset = decodeAsset(f.value);
 	f = customValue(unknowns, T.TapAnchorTapscriptSibling);

@@ -18,6 +18,7 @@ import {
 	type RawKeyDescriptor
 } from '../../src/asset';
 import { ecc } from '../../src/crypto/keys';
+import { recordScriptKeyType } from '../../src/tapgarden';
 
 const pub = (b: number): Buffer =>
 	Buffer.from(ecc.pointFromScalar(Buffer.alloc(32, b), true) as Uint8Array);
@@ -131,6 +132,17 @@ describe('determineScriptKeyType', () => {
 				}
 			})
 		).equal(ScriptKeyType.ScriptPathExternal);
+	});
+
+	it('keeps a declared type on a record with no derivation', () => {
+		expect(
+			recordScriptKeyType(
+				asset(bip86ScriptKey(raw.pubKey)),
+				undefined,
+				undefined,
+				ScriptKeyType.Channel
+			)
+		).equal(ScriptKeyType.Channel);
 	});
 });
 
