@@ -8,7 +8,8 @@ import { expect } from 'chai';
 import {
 	CourierErrorCode,
 	MemoryCourier,
-	UniverseRpcCourier
+	UniverseRpcCourier,
+	type CourierFetch
 } from '../../src/courier';
 import { isTapError, TapError, WalletErrorCode } from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
@@ -1286,17 +1287,14 @@ describe('tapfreighter final review regressions', () => {
 		};
 		const receiving = e.freighter.receive(addr);
 		await ready;
-		const sending = e.freighter
+		// The receive stays held until the send has confirmed, so a send that
+		// waits on its own receive never settles and the test times out.
+		const sent = await e.freighter
 			.send({ addresses: [addr], feeRate: 1 })
 			.then((p) => e.freighter.waitForConfirmation(p.id));
-		const advanced = await Promise.race([
-			sending.then(() => true),
-			new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500))
-		]);
+		expect(sent.state).equal(SendState.Complete);
 		release();
-		const results = await Promise.allSettled([sending, receiving]);
-		expect(advanced, 'send blocked behind its own receive').equal(true);
-		expect(results.every((r) => r.status === 'fulfilled')).equal(true);
+		await receiving;
 		expect((await e.freighter.listBalances())[0].balance).equal(1000n);
 	});
 
@@ -1463,6 +1461,54 @@ describe('tapfreighter final review regressions', () => {
 		expect(await e.cfg.stores.parcels.listParcels()).deep.equal(before);
 		expect(e.wallet.transferFunds).equal(0);
 		expect(requests).equal(0);
+	});
+
+	it('sends and receives through UniverseRpcCourier over a mocked fetch', async () => {
+		const e = await env();
+		// One universe both sides talk to: an upload stores the leaf under its
+		// URL, and a fetch of that URL returns it.
+		const leaves = new Map<string, string>();
+		const calls: { method: string; url: string }[] = [];
+		const fetch: CourierFetch = async (url, init) => {
+			calls.push({ method: init.method, url });
+			if (url.endsWith('/info'))
+				return { ok: true, status: 200, json: async () => ({}) };
+			if (init.body) leaves.set(url, JSON.parse(init.body).asset_leaf.proof);
+			const proof = leaves.get(url);
+			return {
+				ok: !!proof,
+				status: proof ? 200 : 404,
+				json: async () => ({ asset_leaf: { proof } })
+			};
+		};
+		const courier = (uri: string): UniverseRpcCourier =>
+			new UniverseRpcCourier(uri, {
+				fetch,
+				endpoint: 'http://localhost:8089',
+				retry: { attempts: 1 }
+			});
+		const sender = new Freighter({ ...e.cfg, courier });
+		const receiver = new Freighter({ ...e.receiverCfg, courier });
+		const addr = await address(e, 400n);
+
+		const p = await sender.send({ addresses: [addr], feeRate: 1 });
+		expect((await sender.waitForConfirmation(p.id)).state).equal(
+			SendState.Complete
+		);
+		const uploads = calls.filter((c) => c.method === 'POST').map((c) => c.url);
+		expect(uploads).length.greaterThan(0);
+		const sent = calls.length;
+		const received = await receiver.receive(addr);
+		expect(received.state).equal(ReceiveState.Complete);
+		// The receiver only reads, and only what the sender uploaded.
+		const reads = calls.slice(sent);
+		expect(reads).length.greaterThan(0);
+		for (const c of reads) {
+			expect(c.method).equal('GET');
+			expect(uploads).include(c.url);
+		}
+		expect((await receiver.listBalances())[0].balance).equal(400n);
+		expect((await sender.listBalances())[0].balance).equal(600n);
 	});
 });
 
@@ -2504,8 +2550,9 @@ describe('tapfreighter ownership proofs', () => {
 
 describe('tapfreighter resume', () => {
 	/**
-	 * Holds each confirmation wait until a second one has started, or until
-	 * a second has passed, and reports the most waits seen at once.
+	 * Holds each confirmation wait until a second one has started, and
+	 * reports the most waits seen at once. Waits made one after another
+	 * never open the gate, so the test times out.
 	 */
 	const overlapWaits = (chain: TransferChain): (() => number) => {
 		const wait = chain.waitForConfirmation.bind(chain);
@@ -2514,7 +2561,6 @@ describe('tapfreighter resume', () => {
 		let open!: () => void;
 		const gate = new Promise<void>((resolve) => {
 			open = resolve;
-			setTimeout(resolve, 1000);
 		});
 		chain.waitForConfirmation = async (tx): Promise<AnchorBlock> => {
 			peak = Math.max(peak, ++waiting);
@@ -3762,17 +3808,30 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 		).deep.equal(['400', '600']);
 	});
 
-	it('takes the inputs of a pre-broadcast parcel whose lease expired', async () => {
-		const e = await env();
-		const leased = new Freighter({ ...e.cfg, reservationLeaseMs: 50 });
-		// Hold the clock until the lease has been seen to hold: under coverage,
-		// the refused send alone can outlast a real 50 ms lease.
+	/**
+	 * Runs `body` with Date.now frozen, moving only when the test calls
+	 * `tick`, so a lease expires exactly when the test says it does.
+	 */
+	const withClock = async (
+		body: (tick: (ms: number) => void) => Promise<void>
+	): Promise<void> => {
 		const realNow = Date.now;
-		const start = realNow();
-		Date.now = (): number => start;
-		let stale: Awaited<ReturnType<Freighter['queueSend']>>;
+		let now = realNow();
+		Date.now = (): number => now;
 		try {
-			stale = await leased.queueSend({
+			await body((ms) => {
+				now += ms;
+			});
+		} finally {
+			Date.now = realNow;
+		}
+	};
+
+	it('takes the inputs of a pre-broadcast parcel whose lease expired', () =>
+		withClock(async (tick) => {
+			const e = await env();
+			const leased = new Freighter({ ...e.cfg, reservationLeaseMs: 50 });
+			const stale = await leased.queueSend({
 				addresses: [await address(e, 100n)],
 				feeRate: 1
 			});
@@ -3790,60 +3849,61 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 					E.InsufficientBalance
 				)
 			).equal(true);
-		} finally {
-			Date.now = realNow;
-		}
-		await new Promise((resolve) => setTimeout(resolve, 60));
-		// Without a lease nothing expires.
-		expect(
-			isTapError(
-				await rejection(
-					e.freighter.send({ addresses: [await address(e, 100n)], feeRate: 1 })
-				),
-				E.InsufficientBalance
-			)
-		).equal(true);
-		const fresh = await leased.send({
-			addresses: [await address(e, 100n)],
-			feeRate: 1
-		});
-		expect(fresh.state).equal(SendState.WaitTxConf);
-		const old = await leased.getParcel(stale.id);
-		expect(old.state).equal(SendState.Cancelled);
-		expect(old.error).match(/lease_expired/);
-		expect(
-			isTapError(await rejection(leased.advance(stale.id)), E.ParcelCancelled)
-		).equal(true);
-	});
+			tick(60);
+			// Without a lease nothing expires.
+			expect(
+				isTapError(
+					await rejection(
+						e.freighter.send({
+							addresses: [await address(e, 100n)],
+							feeRate: 1
+						})
+					),
+					E.InsufficientBalance
+				)
+			).equal(true);
+			const fresh = await leased.send({
+				addresses: [await address(e, 100n)],
+				feeRate: 1
+			});
+			expect(fresh.state).equal(SendState.WaitTxConf);
+			const old = await leased.getParcel(stale.id);
+			expect(old.state).equal(SendState.Cancelled);
+			expect(old.error).match(/lease_expired/);
+			expect(
+				isTapError(await rejection(leased.advance(stale.id)), E.ParcelCancelled)
+			).equal(true);
+		}));
 
-	it('keeps a parcel at Broadcast whose lease expired', async () => {
-		const e = await env();
-		const leased = new Freighter({ ...e.cfg, reservationLeaseMs: 1 });
-		const p = await leased.queueSend({
-			addresses: [await address(e, 100n)],
-			feeRate: 1
-		});
-		await leased.advance(p.id, SendState.Broadcast);
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		expect(
-			isTapError(
-				await rejection(
-					leased.send({ addresses: [await address(e, 100n)], feeRate: 1 })
-				),
-				E.InsufficientBalance
-			)
-		).equal(true);
-		expect((await leased.getParcel(p.id)).state).equal(SendState.Broadcast);
-		const [record] = await queryAssets(e.cfg.stores.assets, {
-			unspentOnly: true
-		});
-		expect(
-			isTapError(
-				await rejection(leased.releaseLease(record.anchorOutPoint)),
-				E.NotCancellable
-			)
-		).equal(true);
-	});
+	it('keeps a parcel at Broadcast whose lease expired', () =>
+		withClock(async (tick) => {
+			const e = await env();
+			const leased = new Freighter({ ...e.cfg, reservationLeaseMs: 1 });
+			const p = await leased.queueSend({
+				addresses: [await address(e, 100n)],
+				feeRate: 1
+			});
+			await leased.advance(p.id, SendState.Broadcast);
+			tick(10);
+			expect(
+				isTapError(
+					await rejection(
+						leased.send({ addresses: [await address(e, 100n)], feeRate: 1 })
+					),
+					E.InsufficientBalance
+				)
+			).equal(true);
+			expect((await leased.getParcel(p.id)).state).equal(SendState.Broadcast);
+			const [record] = await queryAssets(e.cfg.stores.assets, {
+				unspentOnly: true
+			});
+			expect(
+				isTapError(
+					await rejection(leased.releaseLease(record.anchorOutPoint)),
+					E.NotCancellable
+				)
+			).equal(true);
+		}));
 
 	it('releaseLease frees an anchor a stuck send holds', async () => {
 		const e = await env();
@@ -3997,17 +4057,11 @@ describe('tapfreighter verification cost', function () {
 			.send({ addresses: [await address(e, 7n)], feeRate: 1 })
 			.then((p) => sender.waitForConfirmation(p.id));
 		await ready;
-		const receiving = e.freighter.receive(addr);
-		const received = await Promise.race([
-			receiving.then(() => true),
-			new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2000))
-		]);
+		// The send stays held until the receive has finished, so a receive that
+		// waits on the send never settles and the test times out.
+		const received = await e.freighter.receive(addr);
+		expect(received.state).equal(ReceiveState.Complete);
 		release();
-		const results = await Promise.allSettled([sending, receiving]);
-		expect(received, 'receive blocked behind a send verifying proofs').equal(
-			true
-		);
-		expect(results.map((r) => r.status)).deep.equal(['fulfilled', 'fulfilled']);
-		expect((await receiving).state).equal(ReceiveState.Complete);
+		await sending;
 	});
 });
