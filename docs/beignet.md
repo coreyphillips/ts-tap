@@ -335,6 +335,18 @@ Implement `releaseAssets(parcelId)` atomically as well. It clears the
 reservation on every record that parcel holds, and it is the only call that
 may clear the reservation of an unspent record.
 
+Index what the filters of `listAssets`, `listParcels` and `listReceives`
+match on, and implement `getAsset`: a send then reads only the records of the
+assets it moves and the parcels still in flight. A store that ignores a
+filter stays correct, because callers filter again, but every send then reads
+every record. `getAsset` is optional until the next breaking release.
+
+A send drops its packets, funding and input copies when it completes, and
+its proof files once its block is buried (the proof store keeps them).
+`freighter.pruneCompleted()` drops the files of every completed send without
+waiting, and slims sends stored before this behaviour. It reads every parcel,
+so run it as maintenance, not per send.
+
 The minter and freighter run every step that reads a batch or parcel and
 writes it back, and the freighter's coin selection, under a lock. By
 default that lock lives in the process and is shared by every `Minter` and

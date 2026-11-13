@@ -63,6 +63,7 @@ import {
 	type OwnedAssetRecord
 } from '../tapgarden/interface';
 import type { AssetBalance } from '../tapgarden/minter';
+import { findAsset, queryAssets } from '../tapgarden/query';
 import {
 	decodePacket,
 	encodePacket,
@@ -92,6 +93,7 @@ import {
 	type AnchorTemplate
 } from '../tapsend';
 import { TapfreighterErrorCode as E } from './errors';
+import { parcelMatches, receiveMatches } from './query';
 import {
 	ReceiveState,
 	SendState,
@@ -101,9 +103,11 @@ import {
 	type FreighterConfig,
 	type Ownership,
 	type OwnershipProofRequest,
+	type ParcelFilter,
 	type ParcelOutcome,
 	type ProofLocator,
 	type ProofRepair,
+	type ReceiveFilter,
 	type ReceiveOutcome,
 	type ReceiveRecord,
 	type SendParcel,
@@ -132,6 +136,26 @@ const deserialize = <T>(value: string): T =>
 			return Buffer.from(v.$buffer, 'hex');
 		return v;
 	}) as T;
+/**
+ * Drops what a completed send no longer needs: the selection, funding and
+ * input copies, and with `files` the proof files the proof store also holds.
+ */
+const compact = (p: SendParcel, files: boolean): void => {
+	if (p.inputs)
+		p.inputLocators = p.inputs.map((a) => ({
+			assetId: a.assetId,
+			scriptKey: a.scriptKey,
+			anchorOutPoint: a.anchorOutPoint,
+			...(a.groupKey ? { groupKey: a.groupKey } : {})
+		}));
+	delete p.inputs;
+	delete p.packets;
+	delete p.unsignedPackets;
+	delete p.prunedAssets;
+	delete p.template;
+	delete p.psbt;
+	if (files) for (const f of p.proofs ?? []) delete f.file;
+};
 const locatorOf = (p: Proof): ProofLocator => ({
 	assetId: hex(assetId(p.asset)),
 	scriptKey: hex(p.asset.scriptKey),
@@ -178,6 +202,24 @@ export class Freighter {
 	private save(p: SendParcel): Promise<void> {
 		return this.stores.parcels.putParcel(p);
 	}
+	private async parcelsWhere(filter: ParcelFilter): Promise<SendParcel[]> {
+		return (await this.stores.parcels.listParcels(filter)).filter((p) =>
+			parcelMatches(p, filter)
+		);
+	}
+	private async receivesWhere(filter: ReceiveFilter): Promise<ReceiveRecord[]> {
+		return (await this.stores.receives.listReceives(filter)).filter((r) =>
+			receiveMatches(r, filter)
+		);
+	}
+	private asset(l: ProofLocator): Promise<OwnedAssetRecord | undefined> {
+		return findAsset(
+			this.stores.assets,
+			l.assetId,
+			l.scriptKey,
+			l.anchorOutPoint
+		);
+	}
 	/**
 	 * A parcel id is a fresh key, so finding it already stored means the key
 	 * ring's index counter went backwards. Saving would replace that parcel.
@@ -207,9 +249,8 @@ export class Freighter {
 			groupVerifier: async (key): Promise<void> => {
 				if (
 					!(await this.stores.assets.getGroup(hex(key))) &&
-					!(await this.stores.assets.listAssets()).some(
-						(a) => a.groupKey === hex(key)
-					)
+					!(await queryAssets(this.stores.assets, { groupKey: hex(key) }))
+						.length
 				)
 					fail(E.InvalidProof, 'unknown asset group');
 			},
@@ -413,9 +454,7 @@ export class Freighter {
 	 * stored state there, and does not stop the others.
 	 */
 	async resume(): Promise<ParcelOutcome[]> {
-		const live = (await this.stores.parcels.listParcels()).filter(
-			(p) => p.state < SendState.Complete
-		);
+		const live = await this.parcelsWhere({ activeOnly: true });
 		const out = await Promise.all(
 			live.map(async (p): Promise<ParcelOutcome | undefined> => {
 				try {
@@ -508,11 +547,7 @@ export class Freighter {
 					await this.save(p);
 					break;
 				case SendState.StorePreBroadcast:
-					await this.stores.anchors.putAnchor({
-						id: p.id,
-						signedTx: p.signedTx ?? fail(E.InvalidState),
-						confirmed: false
-					});
+					if (!p.signedTx) fail(E.InvalidState);
 					p.state = SendState.Broadcast;
 					await this.save(p);
 					break;
@@ -593,8 +628,8 @@ export class Freighter {
 	/** Anchors of parcels short of Complete, whose own transaction may spend them. */
 	private async heldAnchors(except?: string): Promise<Set<string>> {
 		return new Set(
-			(await this.stores.parcels.listParcels())
-				.filter((x) => x.id !== except && x.state < SendState.Complete)
+			(await this.parcelsWhere({ activeOnly: true }))
+				.filter((x) => x.id !== except)
 				.flatMap((x) => (x.inputs ?? []).map((a) => a.anchorOutPoint))
 		);
 	}
@@ -606,27 +641,24 @@ export class Freighter {
 		);
 	}
 	/**
-	 * Sets or clears spentExternally on the anchor's unspent records, in the
-	 * store and in `all`, whose records a send later writes back. Returns the
-	 * records it changed. Callers must hold the wallet lock and have checked
-	 * the anchor is not held.
+	 * Sets or clears spentExternally on the anchor's unspent records. Returns
+	 * the records it changed. Callers must hold the wallet lock and have
+	 * checked the anchor is not held.
 	 */
 	private async markSpentExternally(
 		anchorOutPoint: string,
-		all: OwnedAssetRecord[],
 		spent: boolean
 	): Promise<OwnedAssetRecord[]> {
 		const changed: OwnedAssetRecord[] = [];
-		for (const [i, a] of all.entries()) {
-			if (
-				a.anchorOutPoint !== anchorOutPoint ||
-				a.spent ||
-				!!a.spentExternally === spent
-			)
-				continue;
-			all[i] = { ...a, spentExternally: spent || undefined };
-			await this.stores.assets.putAsset(all[i]);
-			changed.push(all[i]);
+		const at = await queryAssets(this.stores.assets, {
+			anchorOutPoint,
+			unspentOnly: true
+		});
+		for (const a of at) {
+			if (!!a.spentExternally === spent) continue;
+			const next = { ...a, spentExternally: spent || undefined };
+			await this.stores.assets.putAsset(next);
+			changed.push(next);
 		}
 		return changed;
 	}
@@ -639,39 +671,23 @@ export class Freighter {
 	 */
 	reconcile(): Promise<OwnedAssetRecord[]> {
 		return this.locked(async () => {
-			const all = await this.stores.assets.listAssets();
+			const all = await queryAssets(this.stores.assets, { unspentOnly: true });
 			const skip = await this.heldAnchors();
 			const changed: OwnedAssetRecord[] = [];
 			for (const a of all) {
-				if (a.spent || a.watchOnly || skip.has(a.anchorOutPoint)) continue;
+				if (a.watchOnly || skip.has(a.anchorOutPoint)) continue;
 				skip.add(a.anchorOutPoint);
 				const unspent = await this.anchorUnspent(
 					fileLastProof(await this.proofFile(a))
 				);
 				changed.push(
-					...(await this.markSpentExternally(a.anchorOutPoint, all, !unspent))
+					...(await this.markSpentExternally(a.anchorOutPoint, !unspent))
 				);
 			}
 			return changed;
 		});
 	}
 	private async select(p: SendParcel): Promise<void> {
-		const all = await this.stores.assets.listAssets();
-		const reserved = await this.heldAnchors(p.id);
-		const eligible = all
-			.filter(
-				(a) =>
-					!reserved.has(a.anchorOutPoint) &&
-					!a.spent &&
-					!a.watchOnly &&
-					(!a.reservedBy || a.reservedBy === p.id) &&
-					!isPrunable(decodeAsset(unhex(a.asset)))
-			)
-			// An anchor marked spentExternally is checked again only when the
-			// others fall short, in case its spend has left the mempool.
-			.sort(
-				(a, b) => Number(!!a.spentExternally) - Number(!!b.spentExternally)
-			);
 		const addrs = p.addresses.map((a) => decodeAddress(a));
 		const needs = new Map<string, bigint>();
 		if (p.burn) needs.set(p.burn.assetId, BigInt(p.burn.amount));
@@ -685,6 +701,30 @@ export class Freighter {
 				(needs.get(k) ?? 0n) + (p.amounts ? BigInt(p.amounts[index]) : a.amount)
 			);
 		}
+		const candidates = new Map<string, OwnedAssetRecord>();
+		for (const id of needs.keys())
+			for (const a of await queryAssets(
+				this.stores.assets,
+				id.startsWith('group:')
+					? { groupKey: id.slice(6), unspentOnly: true }
+					: { assetId: id, unspentOnly: true }
+			))
+				candidates.set(recordKey(a), a);
+		const reserved = await this.heldAnchors(p.id);
+		const eligible = [...candidates.values()]
+			.filter(
+				(a) =>
+					!reserved.has(a.anchorOutPoint) &&
+					!a.spent &&
+					!a.watchOnly &&
+					(!a.reservedBy || a.reservedBy === p.id) &&
+					!isPrunable(decodeAsset(unhex(a.asset)))
+			)
+			// An anchor marked spentExternally is checked again only when the
+			// others fall short, in case its spend has left the mempool.
+			.sort(
+				(a, b) => Number(!!a.spentExternally) - Number(!!b.spentExternally)
+			);
 		// Each candidate's anchor is checked before it counts, so one spent
 		// outside this wallet is skipped and marked instead of failing the send.
 		const live = new Map<string, boolean>();
@@ -696,7 +736,7 @@ export class Freighter {
 			if (!live.has(op)) {
 				const unspent = await this.anchorUnspent(proof);
 				live.set(op, unspent);
-				await this.markSpentExternally(op, all, !unspent);
+				await this.markSpentExternally(op, !unspent);
 				if (!unspent) return false;
 			}
 			proofs.set(recordKey(a), proof);
@@ -763,7 +803,13 @@ export class Freighter {
 			else prepareOutputAssets(pkt);
 		}
 		const anchorIds = new Set(selected.map((a) => a.anchorOutPoint));
-		const anchored = all.filter((a) => anchorIds.has(a.anchorOutPoint));
+		// Spent records stay: a tombstone or burn is still in its anchor's
+		// commitment.
+		const anchored: OwnedAssetRecord[] = [];
+		for (const op of anchorIds)
+			anchored.push(
+				...(await queryAssets(this.stores.assets, { anchorOutPoint: op }))
+			);
 		for (const a of anchored)
 			if (a.reservedBy && a.reservedBy !== p.id)
 				fail(E.InsufficientBalance, 'anchor already reserved');
@@ -1002,16 +1048,14 @@ export class Freighter {
 	}
 	private async protect(p: SendParcel, tx: MsgTx): Promise<void> {
 		if (!this.cfg.wallet.protectAnchor) return;
-		const receiveKeys = (await this.stores.receives.listReceives()).map((r) =>
-			unhex(r.anchorKey.pubKey).subarray(1)
-		);
 		const owned = new Set<string>();
 		for (const pkt of this.packets(p))
 			for (const o of pkt.outputs) {
 				const key = o.anchorOutputInternalKey?.subarray(1);
 				if (
 					o.anchorOutputBip32Derivation.length > 0 ||
-					(key && receiveKeys.some((k) => k.equals(key)))
+					(key &&
+						(await this.receivesWhere({ internalKey: hex(key) })).length > 0)
 				)
 					owned.add(
 						formatOutPoint({ hash: txid(tx), index: o.anchorOutputIndex })
@@ -1117,13 +1161,10 @@ export class Freighter {
 		const stored = p.block!;
 		// p.inputs is a snapshot from selection. Writing it back would undo
 		// anything stored on those records since, such as a later import.
-		const current = new Map(
-			(await this.stores.assets.listAssets()).map((a) => [recordKey(a), a])
-		);
-		const inputs = (p.inputs ?? []).map((a) => current.get(recordKey(a)) ?? a);
+		const inputs: OwnedAssetRecord[] = [];
+		for (const a of p.inputs ?? []) inputs.push((await this.asset(a)) ?? a);
 		const records: OwnedAssetRecord[] = [];
 		const proofs: NonNullable<SendParcel['proofs']> = [];
-		const receives = await this.stores.receives.listReceives();
 		const built = await this.outputProofs(p, {
 			header: decodeBlockHeader(unhex(stored.header)),
 			height: stored.height,
@@ -1146,7 +1187,12 @@ export class Freighter {
 				file: hex(encodeFile(file)),
 				...(address ? { address } : {})
 			});
-			const received = receives.find((r) => {
+			// Each address has its own internal key, so this reads at most a few.
+			const received = (
+				await this.receivesWhere({
+					internalKey: hex(proof.inclusionProof.internalKey.subarray(1))
+				})
+			).find((r) => {
 				const addr = decodeAddress(r.address);
 				return (
 					addr.version === AddressVersion.V2
@@ -1197,7 +1243,7 @@ export class Freighter {
 			await this.stores.proofs.putProofFile(
 				f.locator.assetId,
 				f.locator.scriptKey,
-				unhex(f.file),
+				unhex(f.file!),
 				f.locator.anchorOutPoint
 			);
 		for (const a of inputs)
@@ -1213,11 +1259,6 @@ export class Freighter {
 		}
 		for (const op of new Set((p.inputs ?? []).map((a) => a.anchorOutPoint)))
 			await this.cfg.wallet.releaseAnchor?.(op);
-		await this.stores.anchors.putAnchor({
-			id: p.id,
-			signedTx: p.signedTx!,
-			confirmed: true
-		});
 		p.proofs = proofs;
 		p.state = SendState.TransferProofs;
 		await this.save(p);
@@ -1246,16 +1287,26 @@ export class Freighter {
 			const courier = this.courier(address.proofCourierAddr);
 			if (courier.deliverProofs)
 				await courier.deliverProofs(
-					files.map((f) => ({ locator: f.locator, file: unhex(f.file) })),
+					files.map((f) => ({
+						locator: f.locator,
+						file: unhex(f.file ?? fail(E.InvalidState))
+					})),
 					address
 				);
 			else
 				for (const f of files)
-					await courier.deliverProof(f.locator, unhex(f.file), address);
+					await courier.deliverProof(
+						f.locator,
+						unhex(f.file ?? fail(E.InvalidState)),
+						address
+					);
 			for (const f of files) f.delivered = true;
 			await this.save(p);
 		}
 		p.state = SendState.Complete;
+		// The files stay until the block is buried: the reorg watcher may
+		// need to deliver them again, and callers read them from the result.
+		compact(p, false);
 		await this.save(p);
 	}
 	/**
@@ -1286,10 +1337,7 @@ export class Freighter {
 	 * Sends that delivered the file deliver it again.
 	 */
 	repairProof(locator: ProofLocator): Promise<ProofRepair[]> {
-		return this.repair(
-			new ReorgRepair(this.cfg.chain, this.depth),
-			recordKey(locator)
-		);
+		return this.repair(new ReorgRepair(this.cfg.chain, this.depth), locator);
 	}
 	/**
 	 * Chain waits run outside the wallet lock so sends are not held up. A
@@ -1297,12 +1345,17 @@ export class Freighter {
 	 */
 	private async repair(
 		repair: ReorgRepair,
-		only?: string
+		locator?: ProofLocator
 	): Promise<ProofRepair[]> {
 		const out: ProofRepair[] = [];
-		for (const a of await this.stores.assets.listAssets()) {
+		const only = locator && recordKey(locator);
+		const assets = locator
+			? [await this.asset(locator)].filter(
+					(a): a is OwnedAssetRecord => a !== undefined
+			  )
+			: await queryAssets(this.stores.assets, { unspentOnly: true });
+		for (const a of assets) {
 			const id = recordKey(a);
-			if (only ? id !== only : a.spent) continue;
 			try {
 				const get = (): Promise<Buffer | undefined> =>
 					this.stores.proofs.getProofFile(
@@ -1329,7 +1382,10 @@ export class Freighter {
 				out.push({ id, error });
 			}
 		}
-		for (const p of await this.stores.parcels.listParcels()) {
+		const parcels = only
+			? await this.stores.parcels.listParcels()
+			: await this.parcelsWhere({ unburiedOnly: true });
+		for (const p of parcels) {
 			if (
 				(p.state !== SendState.TransferProofs &&
 					p.state !== SendState.Complete) ||
@@ -1358,12 +1414,40 @@ export class Freighter {
 		repair: ReorgRepair
 	): Promise<boolean> {
 		const p = await this.getParcel(id);
+		const proven = p.block?.header;
 		let changed = false;
 		for (const f of p.proofs ?? []) {
-			const file = decodeFile(unhex(f.file));
-			if (!(await repair.file(file))) continue;
+			const get = (): Promise<Buffer | undefined> =>
+				this.stores.proofs.getProofFile(
+					f.locator.assetId,
+					f.locator.scriptKey,
+					f.locator.anchorOutPoint
+				);
+			const bytes = f.file
+				? unhex(f.file)
+				: (await get()) ?? fail(E.ProofNotFound, recordKey(f.locator));
+			const file = decodeFile(bytes);
+			const moved = await repair.file(file);
+			// A dropped file is read back from the proof store, where the pass
+			// over stored files may already have moved it off the send's block.
+			if (
+				!moved &&
+				(f.file ||
+					hex(encodeBlockHeader(fileLastProof(file).blockHeader)) === proven)
+			)
+				continue;
 			await this.verifyFiles([file]);
-			f.file = hex(encodeFile(file));
+			const repaired = encodeFile(file);
+			await this.locked(async () => {
+				if ((await get())?.equals(bytes))
+					await this.stores.proofs.putProofFile(
+						f.locator.assetId,
+						f.locator.scriptKey,
+						repaired,
+						f.locator.anchorOutPoint
+					);
+			});
+			f.file = hex(repaired);
 			if (f.address) f.delivered = false;
 			const last = fileLastProof(file);
 			p.block = {
@@ -1378,6 +1462,7 @@ export class Freighter {
 		if (!changed && p.state !== SendState.TransferProofs) {
 			if (p.block && !repair.watched(p.block.height)) {
 				p.buried = true;
+				compact(p, true);
 				await this.save(p);
 			}
 			return false;
@@ -1389,6 +1474,30 @@ export class Freighter {
 		await this.save(p);
 		await this.deliver(p);
 		return true;
+	}
+	/**
+	 * Drops the proof files of every completed send, as burial does, and the
+	 * selection and funding data of sends stored before completion dropped
+	 * it. Balances, resume() and the parcel's state, addresses, transaction,
+	 * block and proof locators are unaffected. The reorg watcher reads a
+	 * dropped file back from the proof store. Reads every parcel, so run it
+	 * as maintenance rather than per send. Returns the ids it changed.
+	 */
+	async pruneCompleted(): Promise<string[]> {
+		const out: string[] = [];
+		for (const { id, state } of await this.stores.parcels.listParcels()) {
+			if (state !== SendState.Complete) continue;
+			await this.locked(async () => {
+				const p = await this.getParcel(id);
+				if (p.state !== SendState.Complete) return;
+				const before = JSON.stringify(p);
+				compact(p, true);
+				if (JSON.stringify(p) === before) return;
+				await this.save(p);
+				out.push(id);
+			}, `send:${id}`);
+		}
+		return out;
 	}
 	/**
 	 * The encoded proof file of an asset held at `scriptKey`. Without
@@ -1436,9 +1545,7 @@ export class Freighter {
 				(await this.soleAnchor(hex(req.assetId), hex(req.scriptKey)))
 		};
 		const a =
-			(await this.stores.assets.listAssets()).find(
-				(r) => recordKey(r) === recordKey(locator)
-			) ?? fail(E.ProofNotFound, recordKey(locator));
+			(await this.asset(locator)) ?? fail(E.ProofNotFound, recordKey(locator));
 		if (a.spent || a.spentExternally) fail(E.AnchorSpent, recordKey(a));
 		if (
 			a.watchOnly ||
@@ -1498,9 +1605,7 @@ export class Freighter {
 				fail(E.NotOwned);
 		}
 		const unspent = await this.anchorUnspent(p);
-		const prior = (await this.stores.assets.listAssets()).find(
-			(a) => recordKey(a) === recordKey(locator)
-		);
+		const prior = await this.asset(locator);
 		const record: OwnedAssetRecord = {
 			...prior,
 			...locator,
@@ -1575,10 +1680,6 @@ export class Freighter {
 						r.proofs = results.map((f) => ({ ...f, file: hex(f.file) }));
 						r.locator = results[0].locator;
 						r.file = hex(results[0].file);
-						await this.stores.mailboxes.putMailbox({
-							id,
-							data: JSON.stringify(r.proofs)
-						});
 					} else {
 						const found = await this.cfg.chain.waitForOutput(
 							addressPkScript(address, decodeGenesis(unhex(r.genesis)))
@@ -1697,7 +1798,6 @@ export class Freighter {
 							address,
 							r.proofs!.map((f) => ({ ...f, file: unhex(f.file) }))
 						);
-						await this.stores.mailboxes.removeMailbox(id);
 					}
 					r.state = ReceiveState.Complete;
 					await this.stores.receives.putReceive(r);
@@ -1711,7 +1811,9 @@ export class Freighter {
 	}
 	async listBalances(): Promise<AssetBalance[]> {
 		const by = new Map<string, AssetBalance>();
-		for (const a of await this.stores.assets.listAssets()) {
+		for (const a of await queryAssets(this.stores.assets, {
+			unspentOnly: true
+		})) {
 			if (
 				a.spent ||
 				a.spentExternally ||

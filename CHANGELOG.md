@@ -17,3 +17,9 @@ published yet; both packages are at 0.0.1 and marked private.
   with `ERR_MAILBOX_NOT_BIDIRECTIONAL`. A `MailboxStream` must now reject
   with `ERR_MAILBOX_CLOSED` once its socket closes, and the Beignet
   WebSocket transport does.
+- Store queries: `listAssets`, `listParcels` and `listReceives` take an
+  optional filter, and the asset store gains an optional `getAsset`. A send
+  no longer lists every asset, parcel and receive. `FreighterStores` drops
+  the `anchors` and `mailboxes` stores, which nothing read. Completed sends
+  drop their selection and funding data, and their proof files once buried;
+  `freighter.pruneCompleted()` drops the files sooner.

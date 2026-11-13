@@ -228,6 +228,16 @@ export interface MintBatchStore {
 	listBatches(): Promise<MintBatch[]>;
 }
 
+/** Narrows listAssets. A record must match every field that is set. */
+export interface AssetFilter {
+	assetId?: string;
+	groupKey?: string;
+	/** `txid:index`. */
+	anchorOutPoint?: string;
+	/** Leaves out spent records. Watch-only and spentExternally ones stay. */
+	unspentOnly?: boolean;
+}
+
 export interface AssetStore {
 	putGroup(g: AssetGroupRecord): Promise<void>;
 	getGroup(groupKey: string): Promise<AssetGroupRecord | undefined>;
@@ -238,7 +248,21 @@ export interface AssetStore {
 	 * releaseAssets change it.
 	 */
 	putAsset(a: OwnedAssetRecord): Promise<void>;
-	listAssets(): Promise<OwnedAssetRecord[]>;
+	/**
+	 * The records matching `filter`, or every record without one. Callers
+	 * apply the filter again, so a store that ignores it stays correct but
+	 * makes every send read every record. Index these fields in a durable store.
+	 */
+	listAssets(filter?: AssetFilter): Promise<OwnedAssetRecord[]>;
+	/**
+	 * One record by its identity. Optional until the next breaking release;
+	 * without it, lookups fall back to listAssets by asset ID and outpoint.
+	 */
+	getAsset?(
+		assetId: string,
+		scriptKey: string,
+		anchorOutPoint: string
+	): Promise<OwnedAssetRecord | undefined>;
 	/**
 	 * Atomically reserves every expected record for one parcel. Return false
 	 * without writes if any asset changed, was spent, is watch-only, or has another owner.

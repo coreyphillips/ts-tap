@@ -5,4 +5,5 @@ export * from './genesis';
 export * from './lock';
 export * from './memory';
 export * from './minter';
+export * from './query';
 export * from './reorg';

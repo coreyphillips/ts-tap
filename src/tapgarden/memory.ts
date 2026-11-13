@@ -1,4 +1,7 @@
+import { IndexedRecords } from './indexed';
+import { assetMatches } from './query';
 import type {
+	AssetFilter,
 	AssetGroupRecord,
 	AssetStore,
 	MintBatch,
@@ -31,7 +34,7 @@ export class MemoryMintBatchStore implements MintBatchStore {
 
 export class MemoryAssetStore implements AssetStore {
 	private readonly groups = new Map<string, string>();
-	private readonly assets = new Map<string, string>();
+	private readonly assets = new IndexedRecords<OwnedAssetRecord>();
 
 	async putGroup(g: AssetGroupRecord): Promise<void> {
 		this.groups.set(g.groupKey, JSON.stringify(g));
@@ -43,10 +46,18 @@ export class MemoryAssetStore implements AssetStore {
 
 	async putAsset(a: OwnedAssetRecord): Promise<void> {
 		const key = `${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
-		const existing = parse<OwnedAssetRecord>(this.assets.get(key));
+		const existing = this.assets.get(key);
 		const value = { ...a, ...(existing?.spent ? { spent: true } : {}) };
 		if (!value.spent) value.reservedBy = existing?.reservedBy;
-		this.assets.set(key, JSON.stringify(value));
+		this.assets.set(key, value);
+	}
+
+	async getAsset(
+		assetId: string,
+		scriptKey: string,
+		anchorOutPoint: string
+	): Promise<OwnedAssetRecord | undefined> {
+		return this.assets.get(`${assetId}:${scriptKey}:${anchorOutPoint}`);
 	}
 
 	async reserveAssets(
@@ -56,7 +67,7 @@ export class MemoryAssetStore implements AssetStore {
 		const updates: [string, OwnedAssetRecord][] = [];
 		for (const e of expected) {
 			const key = `${e.assetId}:${e.scriptKey}:${e.anchorOutPoint}`;
-			const current = parse<OwnedAssetRecord>(this.assets.get(key));
+			const current = this.assets.get(key);
 			if (
 				!current ||
 				current.spent ||
@@ -69,22 +80,20 @@ export class MemoryAssetStore implements AssetStore {
 			updates.push([key, { ...current, reservedBy: parcelId }]);
 		}
 		// No awaits between compare and write: all reservations are atomic.
-		for (const [key, value] of updates)
-			this.assets.set(key, JSON.stringify(value));
+		for (const [key, value] of updates) this.assets.set(key, value);
 		return true;
 	}
 
 	async releaseAssets(parcelId: string): Promise<void> {
-		for (const [key, s] of this.assets) {
-			const { reservedBy, ...rest } = JSON.parse(s) as OwnedAssetRecord;
-			if (reservedBy === parcelId) this.assets.set(key, JSON.stringify(rest));
+		for (const key of this.assets.keys((r) => r.reservedBy === parcelId)) {
+			const record = this.assets.get(key)!;
+			delete record.reservedBy;
+			this.assets.set(key, record);
 		}
 	}
 
-	async listAssets(): Promise<OwnedAssetRecord[]> {
-		return [...this.assets.values()].map(
-			(s) => JSON.parse(s) as OwnedAssetRecord
-		);
+	async listAssets(filter?: AssetFilter): Promise<OwnedAssetRecord[]> {
+		return this.assets.list((r) => assetMatches(r, filter));
 	}
 }
 

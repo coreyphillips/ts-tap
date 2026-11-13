@@ -120,7 +120,10 @@ export interface SendParcel {
 	 * them again.
 	 */
 	unsignedPackets?: string[];
+	/** Dropped once the send completes, leaving inputLocators. */
 	inputs?: OwnedAssetRecord[];
+	/** Where the inputs were, kept after inputs is dropped. */
+	inputLocators?: ProofLocator[];
 	prunedAssets?: { anchor: string; assets: string[] }[];
 	/** Encoded funded AnchorTemplate, using the module's lossless JSON codec. */
 	template?: string;
@@ -129,24 +132,18 @@ export interface SendParcel {
 	block?: { header: string; height: number; merkleProof: string };
 	/** Set once the reorg pass sees `block` on the best chain reorgSafeDepth deep. */
 	buried?: boolean;
+	/**
+	 * Every output proof, also in the proof store. A file is dropped once
+	 * the send's block is buried, or by pruneCompleted().
+	 */
 	proofs?: {
 		locator: ProofLocator;
-		file: string;
+		file?: string;
 		address?: string;
 		delivered?: boolean;
 	}[];
 }
 
-export interface PendingAnchor {
-	id: string;
-	signedTx: string;
-	confirmed: boolean;
-}
-export interface MailboxRecord {
-	id: string;
-	/** Opaque host/courier state, JSON-serializable. */
-	data: string;
-}
 export const ReceiveState = {
 	Registered: 0,
 	Located: 1,
@@ -199,30 +196,43 @@ export interface ReceiveOutcome {
 	/** Why the receive stopped short of Complete. */
 	error?: unknown;
 }
+/** Narrows listParcels. A parcel must match every field that is set. */
+export interface ParcelFilter {
+	/** Only parcels short of Complete and not cancelled. */
+	activeOnly?: boolean;
+	/** Only parcels at TransferProofs or Complete that are not yet buried. */
+	unburiedOnly?: boolean;
+}
 export interface SendParcelStore {
 	putParcel(parcel: SendParcel): Promise<void>;
 	getParcel(id: string): Promise<SendParcel | undefined>;
-	listParcels(): Promise<SendParcel[]>;
+	/**
+	 * The parcels matching `filter`, or every parcel without one. Callers
+	 * apply the filter again, so a store that ignores it stays correct but
+	 * makes every send read every parcel. Index state and buried in a
+	 * durable store.
+	 */
+	listParcels(filter?: ParcelFilter): Promise<SendParcel[]>;
 }
-export interface PendingAnchorStore {
-	putAnchor(anchor: PendingAnchor): Promise<void>;
-	getAnchor(id: string): Promise<PendingAnchor | undefined>;
-	listAnchors(): Promise<PendingAnchor[]>;
-}
-export interface MailboxStore {
-	putMailbox(record: MailboxRecord): Promise<void>;
-	getMailbox(id: string): Promise<MailboxRecord | undefined>;
-	removeMailbox(id: string): Promise<void>;
+/** Narrows listReceives. */
+export interface ReceiveFilter {
+	/**
+	 * The address's internal key, x-only (32 bytes) hex: the stored
+	 * anchorKey without its first byte. Each address has its own.
+	 */
+	internalKey?: string;
 }
 export interface ReceiveStore {
 	putReceive(record: ReceiveRecord): Promise<void>;
 	getReceive(id: string): Promise<ReceiveRecord | undefined>;
-	listReceives(): Promise<ReceiveRecord[]>;
+	/**
+	 * The receives matching `filter`, or every receive without one. Callers
+	 * apply the filter again, as for listParcels.
+	 */
+	listReceives(filter?: ReceiveFilter): Promise<ReceiveRecord[]>;
 }
 export interface FreighterStores extends MintStores {
 	parcels: SendParcelStore;
-	anchors: PendingAnchorStore;
-	mailboxes: MailboxStore;
 	receives: ReceiveStore;
 }
 export interface FreighterConfig {
