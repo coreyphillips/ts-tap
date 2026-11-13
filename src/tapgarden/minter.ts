@@ -1,4 +1,4 @@
-import { isTapError, TapError } from '../errors';
+import { isTapError, TapError, WalletErrorCode } from '../errors';
 import { assetId as idOf } from '../asset/commitment';
 import { decodeAsset, encodeAsset } from '../asset/codec';
 import { formatOutPoint, parseOutPoint } from '../asset/genesis';
@@ -457,13 +457,27 @@ export class Minter {
 	private async advanceTo(b: MintBatch, target: BatchState): Promise<void> {
 		if (isCancelled(b)) fail(TapgardenErrorCode.BatchCancelled, b.id);
 		let sent = false;
+		let refunded = false;
 		while (b.state < target) {
 			switch (b.state) {
 				case BatchState.Frozen:
 					await this.commit(b);
 					break;
 				case BatchState.Committed:
-					await this.broadcast(b);
+					try {
+						await this.broadcast(b);
+					} catch (error) {
+						if (
+							!isTapError(error, WalletErrorCode.FundingLost) ||
+							b.genesis?.signedTx
+						)
+							throw error;
+						await this.unfund(b);
+						// A wallet that loses every funding it makes would loop.
+						if (refunded) throw error;
+						refunded = true;
+						break;
+					}
 					sent = true;
 					break;
 				case BatchState.Broadcast:
@@ -581,6 +595,18 @@ export class Minter {
 			newGroups: sprouts.flatMap((s) => (s.newGroup ? [s.newGroup] : []))
 		};
 		b.state = BatchState.Committed;
+		await this.save(b);
+	}
+
+	/**
+	 * Takes a batch the wallet cannot sign back to Frozen, which releases the
+	 * fee inputs and funds again. With no signed transaction stored, nothing
+	 * can have been broadcast. The new genesis outpoint changes every asset
+	 * ID, which no one has seen yet.
+	 */
+	private async unfund(b: MintBatch): Promise<void> {
+		b.genesis = undefined;
+		b.state = BatchState.Frozen;
 		await this.save(b);
 	}
 

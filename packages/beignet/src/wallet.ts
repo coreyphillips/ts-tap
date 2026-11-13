@@ -10,6 +10,7 @@ import {
 import * as ecc from '@bitcoinerlab/secp256k1';
 import {
 	TapError,
+	WalletErrorCode,
 	proof,
 	tapgarden,
 	tapfreighter,
@@ -576,13 +577,14 @@ export class BeignetWallet implements AnchorWallet {
 			.filter((u) => `${u.tx_hash}:${u.tx_pos}` === coin);
 		return rows.length > 0 && rows.every((u) => u.freezeTag === tag);
 	}
+	// A PSBT that fails here can never be signed, so the flows fund again.
 	private checkFunding(psbt: Psbt): void {
 		const record = psbt.data.globalMap.unknownKeyVals?.find((v) =>
 			v.key.equals(FUNDING_KEY)
 		);
 		if (!record)
 			throw new TapError(
-				BeignetErrorCode.Funding,
+				WalletErrorCode.FundingLost,
 				'PSBT has no funding reservation'
 			);
 		const reservation = JSON.parse(
@@ -598,7 +600,7 @@ export class BeignetWallet implements AnchorWallet {
 			)
 		)
 			throw new TapError(
-				BeignetErrorCode.Funding,
+				WalletErrorCode.FundingLost,
 				'fee input reservation is no longer owned'
 			);
 	}

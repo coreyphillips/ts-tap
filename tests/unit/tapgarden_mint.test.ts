@@ -1,13 +1,15 @@
 import { expect } from 'chai';
 import fs from 'fs';
 import path from 'path';
-import { TapError, isTapError } from '../../src/errors';
+import { TapError, isTapError, WalletErrorCode } from '../../src/errors';
 import { AssetErrorCode } from '../../src/asset/errors';
+import { formatOutPoint } from '../../src/asset/genesis';
 import { AssetType } from '../../src/asset/types';
 import { ProofErrorCode } from '../../src/proof/errors';
 import { decodeFile, fileLastProof } from '../../src/proof/file';
 import { MetaType, type MetaReveal } from '../../src/proof/meta';
 import { TransitionVersion } from '../../src/proof/proof';
+import { decodeTx } from '../../src/proof/tx';
 import type { VerifierContext } from '../../src/proof/verifier';
 import { verifyFile } from '../../src/proof/verify';
 import { VmErrorCode } from '../../src/vm/errors';
@@ -724,6 +726,100 @@ describe('tapgarden key reuse', () => {
 });
 
 describe('tapgarden funding reservations', () => {
+	/**
+	 * Holds each funding's genesis input under the batch's reservation id,
+	 * and refuses to sign once that input is no longer held, as Beignet
+	 * does. Returns the held inputs.
+	 */
+	const feeCoins = (e: Env): Map<string, string> => {
+		const held = new Map<string, string>();
+		const fund = e.wallet.fundGenesis.bind(e.wallet);
+		e.config.wallet.fundGenesis = async (req): ReturnType<typeof fund> => {
+			const funded = await fund(req);
+			held.set(formatOutPoint(funded.genesisPoint), req.reservationId!);
+			return funded;
+		};
+		e.config.wallet.releaseFunding = async (id): Promise<void> => {
+			for (const [coin, owner] of held) if (owner === id) held.delete(coin);
+		};
+		const sign = e.wallet.signGenesis.bind(e.wallet);
+		e.config.wallet.signGenesis = async (psbt): ReturnType<typeof sign> => {
+			const tx = decodeTx(Buffer.from(psbt, 'hex'));
+			if (!held.has(formatOutPoint(tx.txIn[0].prevOut)))
+				throw new TapError(
+					WalletErrorCode.FundingLost,
+					'fee input reservation is no longer owned'
+				);
+			return sign(psbt);
+		};
+		return held;
+	};
+
+	it('keeps a funded PSBT through a signer failure, and funds again once its fee input is gone', async () => {
+		const e = newEnv();
+		const held = feeCoins(e);
+		const sign = e.config.wallet.signGenesis;
+		let offline = true;
+		e.config.wallet.signGenesis = async (psbt): ReturnType<typeof sign> => {
+			if (offline) throw new TapError('ERR_TEST_SIGNER_OFFLINE');
+			return sign(psbt);
+		};
+		const { batchId } = await e.minter.queue(normal);
+		await expectCodeAsync(
+			e.minter.finalize({ feeRate: 1 }),
+			'ERR_TEST_SIGNER_OFFLINE'
+		);
+		const funded = await e.minter.getBatch(batchId);
+		expect(funded.state).to.equal(BatchState.Committed);
+		expect(funded.genesis?.psbt).to.be.a('string');
+		expect([...held.values()]).to.deep.equal([`mint:${batchId}`]);
+
+		offline = false;
+		// The fee coin was spent elsewhere, or the wallet was restored from a
+		// snapshot taken before it was reserved.
+		held.clear();
+		const [b] = await new Minter(e.config).resume();
+		expect(b.error).to.equal(undefined);
+		expect(b.state).to.equal(BatchState.Finalized);
+		expect(e.wallet.funds).to.equal(2);
+		expect(e.wallet.signs).to.equal(1);
+		expect(e.wallet.broadcastTxids().size).to.equal(1);
+		expect(held.size).to.equal(0);
+		// The new genesis outpoint gives the asset a new ID.
+		const final = await e.minter.getBatch(batchId);
+		expect(final.genesis!.genesisPoint).to.not.equal(
+			funded.genesis!.genesisPoint
+		);
+		expect(final.genesis!.assets).to.not.deep.equal(funded.genesis!.assets);
+		const [minted] = await e.minter.listAssets();
+		expect(minted.assetId).to.equal(b.result!.assetIds[0].toString('hex'));
+		expect((await e.minter.listBalances())[0].balance).to.equal(normal.amount);
+	});
+
+	it('funds a batch at most twice per attempt while the wallet keeps losing its funding', async () => {
+		const e = newEnv();
+		const held = feeCoins(e);
+		const fund = e.config.wallet.fundGenesis;
+		e.config.wallet.fundGenesis = async (req): ReturnType<typeof fund> => {
+			const funded = await fund(req);
+			held.clear();
+			return funded;
+		};
+		const { batchId } = await e.minter.queue(normal);
+		await expectCodeAsync(
+			e.minter.finalize({ feeRate: 1 }),
+			WalletErrorCode.FundingLost
+		);
+		expect(e.wallet.funds).to.equal(2);
+		expect(e.wallet.signs).to.equal(0);
+		const b = await e.minter.getBatch(batchId);
+		expect(b.state).to.equal(BatchState.Frozen);
+		expect(b.genesis).to.equal(undefined);
+		expect((await e.minter.cancel(batchId)).state).to.equal(
+			BatchState.SeedlingCancelled
+		);
+	});
+
 	for (const stop of ['funding', 'saved', 'broadcast', 'release']) {
 		it(`retains or reclaims fee reservations after ${stop} failure`, async () => {
 			const e = newEnv();

@@ -393,6 +393,10 @@ the wallet's public send lock. Mint and send flows supply a stable operation
 ID, retain reservations across restart and broadcast, and release their own
 tags once the transaction confirms. A retry that
 has not persisted a funded transaction can reclaim its previous reservation.
+If a reserved fee coin is lost before the transaction is signed, because it
+was spent elsewhere or a restored wallet forgot its freeze, signing throws
+`ERR_WALLET_FUNDING_LOST`. The flow then drops the funded transaction and
+funds the send or batch again. A batch funded again gets new asset IDs.
 Persist Beignet's coin-control state together with the flow stores; an
 in-memory Beignet wallet cannot preserve these reservations across process
 exit. Applications calling `fundGenesis` or `fundTransfer` directly must

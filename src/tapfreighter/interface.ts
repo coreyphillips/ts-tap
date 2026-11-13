@@ -40,7 +40,11 @@ export interface TransferWallet {
 		feeRate: number,
 		reservationId?: string
 	): Promise<{ psbt: string; template: AnchorTemplate }>;
-	/** Signs both wallet inputs and asset anchor inputs from the funded PSBT. */
+	/**
+	 * Signs both wallet inputs and asset anchor inputs from the funded PSBT.
+	 * Throw WalletErrorCode.FundingLost when it can never be signed, and the
+	 * send funds again.
+	 */
 	signTransfer(psbt: string): Promise<MsgTx>;
 	/** Rebroadcasting an identical transaction must succeed. */
 	broadcast(tx: MsgTx): Promise<void>;
@@ -109,6 +113,12 @@ export interface SendParcel {
 	burn?: { assetId: string; amount: string };
 	/** Serialized packets retain input proofs and public key derivations. */
 	packets?: string[];
+	/**
+	 * The packets as selected, before VirtualSign signed them. Held until the
+	 * anchor transaction is signed, so a send whose funding is lost can sign
+	 * them again.
+	 */
+	unsignedPackets?: string[];
 	inputs?: OwnedAssetRecord[];
 	prunedAssets?: { anchor: string; assets: string[] }[];
 	/** Encoded funded AnchorTemplate, using the module's lossless JSON codec. */

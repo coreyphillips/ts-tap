@@ -4,8 +4,9 @@ import type { AnchorBlock } from '../proof/create';
 import type { BlockHeader, MsgTx } from '../proof/tx';
 
 /**
- * The stages of a mint batch, tapd's BatchState. A batch only moves forward
- * and is persisted after every move.
+ * The stages of a mint batch, tapd's BatchState. A batch is persisted after
+ * every move. It only moves forward, except that a Committed batch whose
+ * funding the wallet reports lost goes back to Frozen before it is signed.
  */
 export const BatchState = {
 	/** Accepting seedlings. */
@@ -82,7 +83,11 @@ export interface WalletAnchor {
 		outputIndex: number,
 		pkScript: Buffer
 	): Promise<string>;
-	/** Signs every input and returns the final transaction, witnesses included. */
+	/**
+	 * Signs every input and returns the final transaction, witnesses included.
+	 * Throw WalletErrorCode.FundingLost when the PSBT can never be signed, and
+	 * the batch is funded again.
+	 */
 	signGenesis(psbt: string): Promise<MsgTx>;
 	/** Broadcasts. Broadcasting the same transaction again must succeed. */
 	broadcast(tx: MsgTx): Promise<void>;
