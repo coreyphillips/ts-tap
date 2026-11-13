@@ -44,7 +44,7 @@ import {
 	type Proof,
 	type File
 } from '../../src/proof';
-import { isTapError } from '../../src/errors';
+import { isTapError, TapError } from '../../src/errors';
 import {
 	formatOutPoint,
 	genesisId,
@@ -911,6 +911,96 @@ describe('authenticated mailbox', () => {
 			CourierErrorCode.MailboxAuthentication
 		);
 		expect(stream.closed).to.equal(true);
+	});
+	describe('a stream closed before authentication', () => {
+		const closedError = (): TapError =>
+			new TapError(CourierErrorCode.MailboxClosed, 'socket closed');
+		const over = (stream: MailboxStream): AuthMailbox =>
+			new AuthMailbox(
+				new CourierHttp('authmailbox+universerpc://h:1', {
+					fetch: new MockUniverse().fetch,
+					endpoint: 'https://h:8089'
+				}),
+				{
+					async connect(): Promise<MailboxStream> {
+						return stream;
+					}
+				},
+				{
+					async signChallenge(_r, h): Promise<Buffer> {
+						return signature(h);
+					}
+				}
+			);
+		const challenge = {
+			result: {
+				challenge: { challenge_hash: Buffer.alloc(32, 5).toString('hex') }
+			}
+		};
+		it('reports a server without bidirectional streaming when no challenge arrives', async () => {
+			const stream = new FakeStream([]);
+			stream.receive = async (): Promise<unknown> => {
+				throw closedError();
+			};
+			await assertCode(
+				() => over(stream).receive(receiver),
+				CourierErrorCode.MailboxNotBidirectional
+			);
+			expect(stream.sent).to.have.length(1);
+			expect(stream.closed).to.equal(true);
+		});
+		it('reports it when the stream closes before the signed challenge is sent', async () => {
+			// Stock tapd sends the challenge, then ends the stream on the
+			// request side's EOF, so the answer meets a closed socket.
+			const stream = new FakeStream([challenge]);
+			const send = stream.send.bind(stream);
+			stream.send = async (message): Promise<void> => {
+				if (stream.sent.length) throw closedError();
+				await send(message);
+			};
+			await assertCode(
+				() => over(stream).receive(receiver),
+				CourierErrorCode.MailboxNotBidirectional
+			);
+		});
+		it('reports it when the stream closes after the signed challenge', async () => {
+			const closing = new FakeStream([challenge]);
+			const receive = closing.receive.bind(closing);
+			closing.receive = async (): Promise<unknown> => {
+				if (closing.sent.length > 1) throw closedError();
+				return receive();
+			};
+			await assertCode(
+				() => over(closing).receive(receiver),
+				CourierErrorCode.MailboxNotBidirectional
+			);
+			expect(closing.sent[1].auth_sig).to.not.equal(undefined);
+		});
+		it('keeps the server error when the server rejects the handshake', async () => {
+			const stream = new FakeStream([
+				{ error: { code: 16, message: 'invalid signature' } }
+			]);
+			await assertCode(
+				() => over(stream).receive(receiver),
+				CourierErrorCode.MailboxProtocol
+			);
+		});
+		it('passes a close after authentication through unchanged', async () => {
+			const stream = new FakeStream([
+				challenge,
+				{ result: { auth_success: true } }
+			]);
+			const receive = stream.receive.bind(stream);
+			let reads = 0;
+			stream.receive = async (): Promise<unknown> => {
+				if (reads++ === 2) throw closedError();
+				return receive();
+			};
+			await assertCode(
+				() => over(stream).receive(receiver),
+				CourierErrorCode.MailboxClosed
+			);
+		});
 	});
 });
 

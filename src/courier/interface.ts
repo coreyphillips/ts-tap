@@ -49,7 +49,12 @@ export type CourierFetch = (
 	init: { method: string; headers: Record<string, string>; body?: string }
 ) => Promise<FetchResponse>;
 
-/** A JSON WebSocket over tapd's grpc-gateway WebSocket proxy. */
+/**
+ * A JSON WebSocket over tapd's grpc-gateway WebSocket proxy. Once the peer or
+ * the network closes it, `send` and `receive` must reject with
+ * `CourierErrorCode.MailboxClosed`. That is how the mailbox tells a server
+ * without bidirectional streaming apart from other failures.
+ */
 export interface MailboxStream {
 	send(message: unknown): Promise<void>;
 	receive(): Promise<unknown>;

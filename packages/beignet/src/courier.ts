@@ -92,13 +92,17 @@ export const webSocketMailboxTransport = (
 			reject(error: Error): void;
 		}[] = [];
 		let failure: Error | undefined;
-		const fail = (): void => {
-			failure = new TapError(
-				courier.CourierErrorCode.MailboxAuthentication,
-				'mailbox socket closed'
-			);
+		const fail = (error: Error): void => {
+			if (!failure) failure = error;
 			for (const waiter of waiters.splice(0)) waiter.reject(failure);
 		};
+		const closed = (): void =>
+			fail(
+				new TapError(
+					courier.CourierErrorCode.MailboxClosed,
+					'mailbox socket closed'
+				)
+			);
 		socket.addEventListener('message', (event) => {
 			try {
 				const value: unknown = JSON.parse(String(event.data));
@@ -106,12 +110,17 @@ export const webSocketMailboxTransport = (
 				if (waiter) waiter.resolve(value);
 				else queue.push(value);
 			} catch {
-				fail();
+				fail(
+					new TapError(
+						courier.CourierErrorCode.MailboxProtocol,
+						'invalid mailbox message'
+					)
+				);
 				socket.close();
 			}
 		});
-		socket.addEventListener('close', fail);
-		socket.addEventListener('error', fail);
+		socket.addEventListener('close', closed);
+		socket.addEventListener('error', closed);
 		await new Promise<void>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				reject(
@@ -149,7 +158,7 @@ export const webSocketMailboxTransport = (
 			},
 			async close(): Promise<void> {
 				socket.close();
-				fail();
+				closed();
 			}
 		};
 	}
