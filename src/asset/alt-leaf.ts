@@ -6,6 +6,7 @@ import {
 	encodeTlvStreamSorted,
 	expectLength,
 	sha256,
+	u16,
 	u8,
 	type TlvRecord
 } from '../encoding';
@@ -113,9 +114,10 @@ export const encodeAltLeaf = (a: Asset): Buffer => {
 			value: encodePrevWitnesses(a.prevWitnesses, EncodeType.Normal)
 		});
 	}
-	const sv = Buffer.alloc(2);
-	sv.writeUInt16BE(a.scriptVersion);
-	records.push({ type: AssetLeafType.ScriptVersion, value: sv });
+	records.push({
+		type: AssetLeafType.ScriptVersion,
+		value: u16(a.scriptVersion)
+	});
 	records.push({
 		type: AssetLeafType.ScriptKey,
 		value: expectLength(a.scriptKey, 33, 'script key')

@@ -1,12 +1,14 @@
 import { expect } from 'chai';
 import {
 	decodeAltLeaves,
+	encodeAltLeaf,
 	encodeAltLeaves,
 	newAltLeaf,
 	validateAltLeaf,
 	validateAltLeaves
 } from '../../src/asset/alt-leaf';
 import { deriveBurnKey } from '../../src/asset/burn';
+import { encodeAsset, encodeGenesis } from '../../src/asset/codec';
 import {
 	assetCommitmentKey,
 	tapCommitmentKey
@@ -46,7 +48,7 @@ import {
 	TAPROOT_NUMS_KEY,
 	verifyPedersenCommitment
 } from '../../src/crypto/pedersen';
-import { decodeTlvStream, sha256 } from '../../src/encoding';
+import { decodeTlvStream, EncodingErrorCode, sha256 } from '../../src/encoding';
 import { isTapError } from '../../src/errors';
 import { hex, loadVectors, readTestdata } from '../helpers';
 import { assetFromVector } from '../vectors/asset_vector_helpers';
@@ -291,6 +293,26 @@ describe('alt leaves', () => {
 			() => decodeAltLeaves(Buffer.from([5, 0])),
 			AssetErrorCode.TooManyInputs
 		);
+	});
+
+	it('rejects a script version or output index that is not an integer', () => {
+		const a = newAltLeaf(key(1));
+		for (const v of [NaN, 1.5, -1, 0x10000]) {
+			expectCode(
+				() => encodeAltLeaf({ ...a, scriptVersion: v }),
+				EncodingErrorCode.IntegerOverflow
+			);
+			expectCode(
+				() => encodeAsset({ ...a, scriptVersion: v }),
+				EncodingErrorCode.IntegerOverflow
+			);
+		}
+		for (const v of [NaN, 1.7, -1, 2 ** 32]) {
+			expectCode(
+				() => encodeGenesis({ ...a.genesis, outputIndex: v }),
+				EncodingErrorCode.IntegerOverflow
+			);
+		}
 	});
 
 	it('rejects alt leaves that look like assets', () => {
