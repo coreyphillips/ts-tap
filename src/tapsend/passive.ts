@@ -227,7 +227,6 @@ export const createPassiveAssets = async (
 	for (const [k, c] of inputCommitments) {
 		const keys = spent.get(k);
 		if (!keys) throw new TapError(TapsendErrorCode.MissingPassiveAnchor, k);
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		const { prevOut } = anchors.get(k)!;
 		for (const a of c.committedAssets()) {
 			if (isAltLeaf(a) || keys.has(leafKey(a))) continue;
@@ -248,7 +247,6 @@ export const createPassiveAssets = async (
 		activePackets
 	);
 	const packets = passive.map(({ asset, info, k }) => {
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		const { prevOut, anchor: inputAnchor } = anchors.get(k)!;
 		return createPassivePacket(
 			asset,

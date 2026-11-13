@@ -474,7 +474,6 @@ const addStxoProofs = (
 ): void => {
 	const rootOutput = requireOutput(byIndex, rootIndex);
 	// createInclusionProof always sets a commitment proof.
-	// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 	const target = (proof.splitRootProof ?? proof.inclusionProof)
 		.commitmentProof!;
 	target.stxoProofs = stxoInclusionProofs(root, rootOutput);
@@ -520,7 +519,6 @@ export const createTransitionProof = (p: TransitionProofParams): Proof => {
 		if (p.rootOutputIndex === undefined) {
 			throw new TapError(ProofErrorCode.MissingSplitRootProof);
 		}
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		root = p.newAsset.prevWitnesses[0].splitCommitment!.rootAsset;
 		rootIndex = p.rootOutputIndex;
 		proof.splitRootProof = createInclusionProof(

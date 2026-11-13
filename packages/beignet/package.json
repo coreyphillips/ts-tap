@@ -19,7 +19,7 @@
   ],
   "scripts": {
     "build": "node ../../scripts/clean.cjs dist && tsc -p tsconfig.json",
-    "test": "mocha --exit --timeout 30000 -r ts-node/register 'tests/**/*.test.ts'"
+    "test": "mocha --exit --timeout 30000 --require ../../scripts/register-ts.cjs 'tests/**/*.test.ts'"
   },
   "repository": {
     "type": "git",

@@ -135,7 +135,6 @@ const verifyAssetStateTransition = async (
 	let splitAsset: SplitAsset | undefined;
 	if (hasSplitCommitmentWitness(p.asset)) {
 		splitAsset = { asset: p.asset, outputIndex: p.inclusionProof.outputIndex };
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		newAsset = p.asset.prevWitnesses[0].splitCommitment!.rootAsset;
 	}
 
@@ -338,6 +337,5 @@ export const verifyFileFrom = async (
 		});
 	}
 	// validateFile rejects an empty file, so the loop ran at least once.
-	// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 	return prev!;
 };

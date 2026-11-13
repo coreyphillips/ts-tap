@@ -193,7 +193,6 @@ export const validateSplitRootLocators = (packets: VPacket[]): void => {
 						splitCommitmentRoot: undefined,
 						prevWitnesses: [
 							{
-								// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 								...vOut.splitAsset!.prevWitnesses[0],
 								splitCommitment: { proof, rootAsset: root }
 							}

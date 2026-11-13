@@ -50,7 +50,6 @@ describe('virtual transaction', () => {
 		const { tx } = virtualTx(a, inputs);
 		a.prevWitnesses.forEach((w, idx) => {
 			expect(w.txWitness).to.have.length(1);
-			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			const prev = inputs.get(inputSetKey(w.prevId!))!.asset;
 			const sigHash = inputKeySpendSigHash(
 				tx,
@@ -94,7 +93,6 @@ describe('virtual transaction', () => {
 	it('a root asset pays to its split commitment root', () => {
 		const split = byComment('split state transition');
 		const root = assetFromVector(split.asset);
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		const scr = root.splitCommitmentRoot!;
 		const { tx } = virtualTx(root, inputSetFromVector(split.input_set));
 		expect(tx.txOut[0]).to.deep.equal({

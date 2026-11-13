@@ -34,12 +34,19 @@ export const broadcastInChild = async (
 ): Promise<{ id: string; anchorTxid: string }> => {
 	const { stdout: out } = await promisify(execFile)(
 		process.execPath,
-		['-r', 'ts-node/register', __filename, step, file, to ?? ''],
+		[
+			'--require',
+			path.join(__dirname, '..', 'scripts', 'register-ts.cjs'),
+			__filename,
+			step,
+			file,
+			to ?? ''
+		],
 		{
 			// The seed goes by environment, not argv, which other users can list.
 			env: {
 				...process.env,
-				TS_NODE_PROJECT: path.join(__dirname, 'tsconfig.json'),
+				TS_REGISTER_PROJECT: path.join(__dirname, 'tsconfig.json'),
 				TAP_EXAMPLE_MNEMONIC: mnemonic
 			},
 			encoding: 'utf8',

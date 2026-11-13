@@ -24,13 +24,9 @@
     "noImplicitReturns": true,
     "noFallthroughCasesInSwitch": true,
     "skipLibCheck": true,
-    "useUnknownInCatchVariables": false,
     // No "dom": browser-only APIs should fail to compile. Node built-in
     // imports are kept out of src/ by eslint and tests/unit/runtime.test.ts.
     "lib": ["es2020", "es2022.error"]
-  },
-  "ts-node": {
-    "transpileOnly": true
   },
   "include": ["src/**/*.ts"],
   "exclude": ["./tests/", "node_modules", "./dist/"]

@@ -37,7 +37,7 @@ export const hashProof = (proofBytes: Buffer, prevHash: Buffer): Buffer =>
 	sha256(prevHash, proofBytes);
 
 const link = (proofs: readonly Buffer[]): HashedProof[] => {
-	let prev = ZERO_HASH;
+	let prev: Buffer = ZERO_HASH;
 	return proofs.map((proofBytes) => {
 		const hash = hashProof(proofBytes, prev);
 		prev = hash;
@@ -86,7 +86,7 @@ export const decodeFile = (b: Buffer): File => {
 		throw new TapError(ProofErrorCode.FileTooLarge, 'too many proofs in file');
 	}
 	const proofs: HashedProof[] = [];
-	let prev = ZERO_HASH;
+	let prev: Buffer = ZERO_HASH;
 	for (let i = 0n; i < n; i++) {
 		const len = r.readBigSize();
 		if (len > BigInt(FILE_MAX_PROOF_SIZE_BYTES)) {
@@ -113,7 +113,7 @@ export const decodeFile = (b: Buffer): File => {
 
 /** Recomputes the hash chain and checks every stored hash against it. */
 export const checkFileHashChain = (f: File): void => {
-	let prev = ZERO_HASH;
+	let prev: Buffer = ZERO_HASH;
 	f.proofs.forEach((p, i) => {
 		const expected = hashProof(p.proofBytes, prev);
 		if (!p.hash.equals(expected)) {

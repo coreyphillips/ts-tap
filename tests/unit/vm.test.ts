@@ -179,10 +179,8 @@ const lockedTransition = (
 ): { newAsset: Asset; inputs: InputSet } => {
 	const tc = byComment(PLAIN);
 	const base = assetFromVector(tc.asset);
-	// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 	const vectorPrevId = base.prevWitnesses[0].prevId!;
 	const input: Asset = {
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		...inputSetFromVector(tc.input_set).get(inputSetKey(vectorPrevId))!.asset,
 		scriptKey: KEY_PUB
 	};
