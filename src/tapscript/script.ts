@@ -1,6 +1,6 @@
 import { ripemd160 } from '@noble/hashes/ripemd160';
 import { sha1 } from '@noble/hashes/sha1';
-import { TapError } from '../errors';
+import { TapError, type TapErrorCode } from '../errors';
 import { sha256, taggedHash } from '../encoding';
 import { ecc } from '../crypto/keys';
 import type { MsgTx, TxOut } from '../proof/tx';
@@ -109,7 +109,7 @@ export const Op = {
 	OP_CHECKSIGADD: 0xba
 } as const;
 
-const fail: (code: string, msg: string) => never = (code, msg) => {
+const fail: (code: TapErrorCode, msg: string) => never = (code, msg) => {
 	throw new TapError(code, msg);
 };
 
@@ -386,7 +386,7 @@ const executeTapscript = (
 	const pushBool = (b: boolean): void => {
 		stack.push(b ? TRUE : FALSE);
 	};
-	const verifyTop = (code: string, name: string): void => {
+	const verifyTop = (code: TapErrorCode, name: string): void => {
 		if (!asBool(pop())) fail(code, `${name} failed`);
 	};
 

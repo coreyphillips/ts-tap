@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import type { TlvRecord } from '../../src/encoding';
 import {
 	ByteReader,
@@ -82,7 +82,7 @@ const makeAsset = (
 	...opts
 });
 
-const expectCode = (fn: () => unknown, code: string): void => {
+const expectCode = (fn: () => unknown, code: TapErrorCode): void => {
 	try {
 		fn();
 	} catch (e) {

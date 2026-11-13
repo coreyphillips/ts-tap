@@ -13,7 +13,7 @@ import { copyAsset } from '../../src/asset/copy';
 import { AssetType, type Asset } from '../../src/asset/types';
 import { TapscriptPreimageType } from '../../src/commitment/tapscript';
 import { ecc } from '../../src/crypto/keys';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import { decodeFile, fileLastProof } from '../../src/proof/file';
 import { ProofErrorCode } from '../../src/proof/errors';
 import { proofOutPoint, type Proof } from '../../src/proof/proof';
@@ -48,7 +48,7 @@ import {
 } from '../../src/tappsbt';
 import { newEnv, type Env } from './tapgarden_fixtures';
 
-const expectCode = (f: () => unknown, code: string): void => {
+const expectCode = (f: () => unknown, code: TapErrorCode): void => {
 	try {
 		f();
 	} catch (e) {
@@ -60,7 +60,7 @@ const expectCode = (f: () => unknown, code: string): void => {
 
 const expectCodeAsync = async (
 	pr: Promise<unknown>,
-	code: string
+	code: TapErrorCode
 ): Promise<void> => {
 	try {
 		await pr;

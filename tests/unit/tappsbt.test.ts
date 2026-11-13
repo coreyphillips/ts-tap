@@ -1,7 +1,7 @@
 import { expect } from 'chai';
 import { assetId } from '../../src/asset';
 import { splitCommitmentLeaf, splitLocatorHash } from '../../src/commitment';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import { verifyMerkleProof } from '../../src/mssmt';
 import { ComputedNode } from '../../src/mssmt/node';
 import {
@@ -17,7 +17,7 @@ import { readTestdata } from '../helpers';
 const packetBytes = (): Buffer =>
 	Buffer.from(readTestdata('packet.hex').trim(), 'hex');
 
-const expectCode = (f: () => unknown, code: string): void => {
+const expectCode = (f: () => unknown, code: TapErrorCode): void => {
 	try {
 		f();
 	} catch (e) {

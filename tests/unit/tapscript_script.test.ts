@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
 import { taggedHash } from '../../src/encoding';
 import type { MsgTx, TxOut } from '../../src/proof/tx';
@@ -143,7 +143,7 @@ const leafSpend = (leaf: Buffer, opts: SpendOptions = {}): Spend => {
 	return { tx, prevOuts, leafHash, sign, run };
 };
 
-const expectCode = (fn: () => void, code: string): void => {
+const expectCode = (fn: () => void, code: TapErrorCode): void => {
 	try {
 		fn();
 	} catch (e) {

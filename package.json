@@ -33,7 +33,8 @@
     "tsc:check:examples": "tsc -p examples/tsconfig.json",
     "fixtures:allocation": "node scripts/allocation-fixture.cjs",
     "fixtures:testdata": "node scripts/vendor-testdata.cjs",
-    "fixtures:script-corpus": "node scripts/script-corpus.cjs"
+    "fixtures:script-corpus": "node scripts/script-corpus.cjs",
+    "docs:error-codes": "node -r ts-node/register scripts/error-codes.ts"
   },
   "repository": {
     "type": "git",

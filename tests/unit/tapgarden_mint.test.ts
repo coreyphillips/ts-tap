@@ -1,7 +1,12 @@
 import { expect } from 'chai';
 import fs from 'fs';
 import path from 'path';
-import { TapError, isTapError, WalletErrorCode } from '../../src/errors';
+import {
+	TapError,
+	isTapError,
+	WalletErrorCode,
+	type TapErrorCode
+} from '../../src/errors';
 import { AssetErrorCode } from '../../src/asset/errors';
 import { formatOutPoint } from '../../src/asset/genesis';
 import { AssetType } from '../../src/asset/types';
@@ -27,6 +32,9 @@ import {
 } from '../../src/tapgarden';
 import { hostLock, newEnv, TestKeys, type Env } from './tapgarden_fixtures';
 
+// A host failure outside the code tables, which the flows must pass through.
+const SIGNER_OFFLINE = 'ERR_TEST_SIGNER_OFFLINE' as TapErrorCode;
+
 const expectCode = (fn: () => unknown, code: string): void => {
 	try {
 		fn();
@@ -40,7 +48,7 @@ const expectCode = (fn: () => unknown, code: string): void => {
 
 const expectCodeAsync = async (
 	pr: Promise<unknown>,
-	code: string
+	code: TapErrorCode
 ): Promise<void> => {
 	try {
 		await pr;
@@ -829,14 +837,11 @@ describe('tapgarden funding reservations', () => {
 		const sign = e.config.wallet.signGenesis;
 		let offline = true;
 		e.config.wallet.signGenesis = async (psbt): ReturnType<typeof sign> => {
-			if (offline) throw new TapError('ERR_TEST_SIGNER_OFFLINE');
+			if (offline) throw new TapError(SIGNER_OFFLINE);
 			return sign(psbt);
 		};
 		const { batchId } = await e.minter.queue(normal);
-		await expectCodeAsync(
-			e.minter.finalize({ feeRate: 1 }),
-			'ERR_TEST_SIGNER_OFFLINE'
-		);
+		await expectCodeAsync(e.minter.finalize({ feeRate: 1 }), SIGNER_OFFLINE);
 		const funded = await e.minter.getBatch(batchId);
 		expect(funded.state).to.equal(BatchState.Committed);
 		expect(funded.genesis?.psbt).to.be.a('string');

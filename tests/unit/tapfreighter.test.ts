@@ -11,7 +11,12 @@ import {
 	UniverseRpcCourier,
 	type CourierFetch
 } from '../../src/courier';
-import { isTapError, TapError, WalletErrorCode } from '../../src/errors';
+import {
+	isTapError,
+	TapError,
+	WalletErrorCode,
+	type TapErrorCode
+} from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
 import { ProofErrorCode } from '../../src/proof/errors';
 import { verifyFile, verifyOwnership } from '../../src/proof/verify';
@@ -83,6 +88,9 @@ import {
 	hostLock,
 	TestKeys
 } from './tapgarden_fixtures';
+
+// A host failure outside the code tables, which the flows must pass through.
+const SIGNER_OFFLINE = 'ERR_TEST_SIGNER_OFFLINE' as TapErrorCode;
 
 class Wallet extends FakeWallet implements TransferWallet {
 	transferFunds = 0;
@@ -738,7 +746,7 @@ describe('tapfreighter flows', () => {
 			(o): o is PromiseRejectedResult => o.status === 'rejected'
 		);
 		expect(
-			isTapError(lost.reason, TapfreighterErrorCode.InsufficientBalance),
+			isTapError(lost.reason, TapfreighterErrorCode.ReservationConflict),
 			String(lost.reason)
 		).equal(true);
 		expect(e.wallet.transferFunds).equal(1);
@@ -1364,7 +1372,7 @@ describe('tapfreighter final review regressions', () => {
 			} catch (error) {
 				code = (error as { code: string }).code;
 			}
-			expect(code).equal('tapfreighter.invalid_anchor');
+			expect(code).equal('ERR_TAPFREIGHTER_INVALID_ANCHOR');
 			expect(e.wallet.broadcastTxids().size).equal(1);
 		});
 	}
@@ -1387,7 +1395,7 @@ describe('tapfreighter final review regressions', () => {
 		} catch (error) {
 			code = (error as { code: string }).code;
 		}
-		expect(code).equal('tapfreighter.invalid_anchor');
+		expect(code).equal('ERR_TAPFREIGHTER_INVALID_ANCHOR');
 		expect(e.wallet.transferSigns).equal(0);
 		expect(e.wallet.broadcastTxids().size).equal(1);
 	});
@@ -1407,7 +1415,7 @@ describe('tapfreighter final review regressions', () => {
 		} catch (error) {
 			code = (error as { code: string }).code;
 		}
-		expect(code).equal('tapfreighter.insufficient_balance');
+		expect(code).equal('ERR_TAPFREIGHTER_INSUFFICIENT_BALANCE');
 		expect(e.wallet.transferFunds).equal(0);
 		expect(e.wallet.broadcastTxids().size).equal(1);
 	});
@@ -1431,7 +1439,7 @@ describe('tapfreighter final review regressions', () => {
 			} catch (error) {
 				code = (error as { code: string }).code;
 			}
-			expect(code).equal('tapfreighter.unsupported_courier');
+			expect(code).equal('ERR_TAPFREIGHTER_UNSUPPORTED_COURIER');
 		}
 	});
 
@@ -1565,7 +1573,7 @@ describe('tapfreighter funding reservations', () => {
 		const sign = e.cfg.wallet.signTransfer;
 		let offline = true;
 		e.cfg.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
-			if (offline) throw new TapError('ERR_TEST_SIGNER_OFFLINE');
+			if (offline) throw new TapError(SIGNER_OFFLINE);
 			return sign(psbt);
 		};
 		const addr = await address(e, 400n);
@@ -1576,7 +1584,7 @@ describe('tapfreighter funding reservations', () => {
 		} catch (err) {
 			error = err;
 		}
-		expect(isTapError(error, 'ERR_TEST_SIGNER_OFFLINE')).equal(true);
+		expect(isTapError(error, SIGNER_OFFLINE)).equal(true);
 		const funded = await e.freighter.getParcel(p.id);
 		expect(funded.state).equal(SendState.AnchorSign);
 		expect(funded.psbt).a('string');
@@ -1776,7 +1784,7 @@ describe('tapfreighter funding reservations', () => {
 		} catch (error) {
 			code = (error as { code: string }).code;
 		}
-		expect(code).equal('tapfreighter.invalid_proof');
+		expect(code).equal('ERR_TAPFREIGHTER_INVALID_PROOF');
 		expect(await e.receiver.listBalances()).deep.equal([]);
 	});
 
@@ -1797,7 +1805,7 @@ describe('tapfreighter funding reservations', () => {
 		} catch (error) {
 			code = (error as { code: string }).code;
 		}
-		expect(code).equal('tapfreighter.invalid_proof');
+		expect(code).equal('ERR_TAPFREIGHTER_INVALID_PROOF');
 		expect((await e.receiver.listBalances())[0].balance).equal(400n);
 	});
 });
@@ -2376,7 +2384,7 @@ describe('tapfreighter ownership proofs', () => {
 	};
 	const expectCode = async (
 		pending: Promise<unknown>,
-		code: string
+		code: TapErrorCode
 	): Promise<void> => {
 		const error = await rejection(pending);
 		expect(isTapError(error, code), String(error)).equal(true);
@@ -2711,7 +2719,7 @@ describe('tapfreighter reorg safety', () => {
 		decodeTx(Buffer.from(p.signedTx!, 'hex'));
 	const expectCode = async (
 		run: Promise<unknown>,
-		code: string
+		code: TapErrorCode
 	): Promise<void> => {
 		try {
 			await run;
@@ -3714,7 +3722,7 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 		const [mint] = (await e.minter.listAssets()).filter((a) => a.spent);
 		const spent = await send(50n, [mint.anchorOutPoint]);
 		expect(isTapError(spent.error, E.InputUnavailable)).equal(true);
-		// So is one another send holds.
+		// One another send holds is a conflict, not a missing input.
 		const held = await e.freighter.queueSend({
 			addresses: [await address(e, 10n)],
 			feeRate: 1,
@@ -3722,7 +3730,7 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 		});
 		await e.freighter.advance(held.id, SendState.AnchorSign);
 		const taken = await send(50n, [at['300']]);
-		expect(isTapError(taken.error, E.InputUnavailable)).equal(true);
+		expect(isTapError(taken.error, E.ReservationConflict)).equal(true);
 		expect((taken.error as Error).message).match(/held by another send/);
 		expect(e.wallet.broadcasts.length).equal(sent);
 		expect(
@@ -3846,6 +3854,21 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 					await rejection(
 						leased.send({ addresses: [await address(e, 100n)], feeRate: 1 })
 					),
+					E.ReservationConflict
+				)
+			).equal(true);
+			// More than the wallet holds, reserved or not, is a lack of funds.
+			const owned = (await e.freighter.listAssets())
+				.filter((a) => a.assetId === reservation.assetId && !a.spent)
+				.reduce((t, a) => t + BigInt(a.amount), 0n);
+			expect(
+				isTapError(
+					await rejection(
+						leased.send({
+							addresses: [await address(e, owned + 1n)],
+							feeRate: 1
+						})
+					),
 					E.InsufficientBalance
 				)
 			).equal(true);
@@ -3859,7 +3882,7 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 							feeRate: 1
 						})
 					),
-					E.InsufficientBalance
+					E.ReservationConflict
 				)
 			).equal(true);
 			const fresh = await leased.send({
@@ -3869,7 +3892,7 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 			expect(fresh.state).equal(SendState.WaitTxConf);
 			const old = await leased.getParcel(stale.id);
 			expect(old.state).equal(SendState.Cancelled);
-			expect(old.error).match(/lease_expired/);
+			expect(old.error).match(/LEASE_EXPIRED/);
 			expect(
 				isTapError(await rejection(leased.advance(stale.id)), E.ParcelCancelled)
 			).equal(true);
@@ -3890,7 +3913,7 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 					await rejection(
 						leased.send({ addresses: [await address(e, 100n)], feeRate: 1 })
 					),
-					E.InsufficientBalance
+					E.ReservationConflict
 				)
 			).equal(true);
 			expect((await leased.getParcel(p.id)).state).equal(SendState.Broadcast);

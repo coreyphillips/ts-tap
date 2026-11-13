@@ -83,7 +83,7 @@ const readCompactVarBytes = (r: ByteReader): Buffer => {
 
 const nonCanonical = (): TapError =>
 	new TapError(
-		EncodingErrorCode.NonMinimalBigSize,
+		EncodingErrorCode.NonMinimalCompactSize,
 		'non-canonical compact size'
 	);
 

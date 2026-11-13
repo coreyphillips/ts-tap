@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import {
 	b64Decode,
 	b64Encode,
@@ -41,7 +41,7 @@ describe('psbt_encoding_generated.json', () => {
 
 describe('psbt_encoding_error_cases.json', () => {
 	const cases = loadVectors('psbt_encoding_error_cases.json').error_test_cases;
-	const CODES: Record<string, string> = {
+	const CODES: Record<string, TapErrorCode> = {
 		'missing chain params HRP': TappsbtErrorCode.MissingHrp
 	};
 

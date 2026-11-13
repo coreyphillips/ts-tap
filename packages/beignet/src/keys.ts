@@ -16,6 +16,15 @@ export const BeignetErrorCode = {
 	Timeout: 'ERR_BEIGNET_TIMEOUT'
 } as const;
 
+export type BeignetErrorCode =
+	(typeof BeignetErrorCode)[keyof typeof BeignetErrorCode];
+
+declare module 'ts-tap' {
+	interface TapErrorCodes {
+		beignet: BeignetErrorCode;
+	}
+}
+
 export const unwrap = <T>(result: Result<T>): T => {
 	if (result.isErr()) {
 		throw new TapError(BeignetErrorCode.Wallet, result.error.message);

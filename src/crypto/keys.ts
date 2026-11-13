@@ -3,9 +3,9 @@ import { TapError } from '../errors';
 
 export const KeyErrorCode = {
 	/** A public key had the wrong length for its encoding. */
-	InvalidKeyLength: 'ERR_INVALID_KEY_LENGTH',
+	InvalidKeyLength: 'ERR_CRYPTO_INVALID_KEY_LENGTH',
 	/** A public key is not a valid secp256k1 point. */
-	InvalidKey: 'ERR_INVALID_KEY'
+	InvalidKey: 'ERR_CRYPTO_INVALID_KEY'
 } as const;
 
 /**

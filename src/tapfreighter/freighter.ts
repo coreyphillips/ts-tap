@@ -4,7 +4,12 @@ import {
 	uniqueScriptKeyTweak
 } from '../asset/script-key';
 import { taprootOutputKey } from '../proof/taproot';
-import { isTapError, TapError, WalletErrorCode } from '../errors';
+import {
+	isTapError,
+	TapError,
+	WalletErrorCode,
+	type TapErrorCode
+} from '../errors';
 import {
 	AddressVersion,
 	addressPkScript,
@@ -167,7 +172,7 @@ import {
 
 const hex = (b: Buffer): string => b.toString('hex');
 const unhex = (s: string): Buffer => Buffer.from(s, 'hex');
-const fail = (code: string, detail?: string): never => {
+const fail = (code: TapErrorCode, detail?: string): never => {
 	throw new TapError(code, detail);
 };
 const recordKey = (
@@ -1043,13 +1048,17 @@ export class Freighter {
 		const candidates = await this.candidates(needs);
 		const reserved = await this.heldAnchors(p.id);
 		const excluded = new Set(p.selection?.excludeScriptKeyTypes ?? []);
-		/** Why a record cannot be spent, or undefined when it can. */
-		const unavailable = (a: OwnedAssetRecord): string | undefined => {
+		/** Why another unfinished send keeps a record from this one, if it does. */
+		const heldBy = (a: OwnedAssetRecord): string | undefined => {
 			if (reserved.has(a.anchorOutPoint)) return 'held by another send';
-			if (a.spent) return 'spent';
-			if (a.watchOnly) return 'watch-only';
 			if (a.reservedBy && a.reservedBy !== p.id)
 				return `reserved by send ${a.reservedBy}`;
+			return undefined;
+		};
+		/** Why this send can never spend a record, or undefined when it can. */
+		const unspendable = (a: OwnedAssetRecord): string | undefined => {
+			if (a.spent) return 'spent';
+			if (a.watchOnly) return 'watch-only';
 			if (
 				a.scriptKeyType !== undefined
 					? isUnspendableScriptKeyType(a.scriptKeyType)
@@ -1060,7 +1069,7 @@ export class Freighter {
 				return `script key type ${a.scriptKeyType} is excluded`;
 			return undefined;
 		};
-		const eligible = candidates.filter((a) => !unavailable(a));
+		const eligible = candidates.filter((a) => !unspendable(a) && !heldBy(a));
 		const matches = (id: string, a: OwnedAssetRecord): boolean =>
 			id.startsWith('group:') ? a.groupKey === id.slice(6) : a.assetId === id;
 		// Each candidate's anchor is checked before it counts, so one spent
@@ -1099,9 +1108,13 @@ export class Freighter {
 					);
 				for (const a of at) {
 					const why =
-						unavailable(a) ??
-						(has(a) || (await usable(a)) ? undefined : 'anchor spent on chain');
+						unspendable(a) ??
+						(heldBy(a) || has(a) || (await usable(a))
+							? undefined
+							: 'anchor spent on chain');
 					if (why) fail(E.InputUnavailable, `${recordKey(a)}: ${why}`);
+					const holder = heldBy(a);
+					if (holder) fail(E.ReservationConflict, `${recordKey(a)}: ${holder}`);
 					if (!has(a)) selected.push(a);
 				}
 			}
@@ -1155,7 +1168,20 @@ export class Freighter {
 					total += BigInt(a.amount);
 					if (total >= need) break;
 				}
-				if (total < need) fail(E.InsufficientBalance, id);
+				if (total < need) {
+					// Records an unfinished send holds may be free again once it
+					// ends, so a shortfall they cover is a conflict, not a lack of
+					// funds.
+					const held = candidates
+						.filter((a) => matches(id, a) && !unspendable(a) && heldBy(a))
+						.reduce((t, a) => t + BigInt(a.amount), 0n);
+					fail(
+						total + held >= need
+							? E.ReservationConflict
+							: E.InsufficientBalance,
+						id
+					);
+				}
 			}
 		}
 		const chosen = selected.map((a) => ({
@@ -1229,7 +1255,7 @@ export class Freighter {
 			);
 		for (const a of anchored)
 			if (a.reservedBy && a.reservedBy !== p.id)
-				fail(E.InsufficientBalance, 'anchor already reserved');
+				fail(E.ReservationConflict, 'anchor already reserved');
 		const commitments = new Map<string, TapCommitment>();
 		for (const op of anchorIds) {
 			const at = anchored.filter((a) => a.anchorOutPoint === op);
@@ -1295,19 +1321,27 @@ export class Freighter {
 					fail(E.AnchorSpent, key);
 				checked.add(key);
 			}
-		if (
-			!(await this.reservations().reserveAssets(
-				p.id,
-				(p.inputs ?? []).filter(
-					(a) => !isPrunable(decodeAsset(unhex(a.asset)))
-				),
-				Date.now()
-			))
-		)
-			fail(
-				E.InsufficientBalance,
-				'selected assets changed or were reserved by another send'
+		const inputs = (p.inputs ?? []).filter(
+			(a) => !isPrunable(decodeAsset(unhex(a.asset)))
+		);
+		if (await this.reservations().reserveAssets(p.id, inputs, Date.now()))
+			return;
+		// The store only refuses. A record that is gone, spent, watch-only or
+		// rewritten stays that way, and anything else was held by another send.
+		for (const a of inputs) {
+			const now = await findAsset(
+				this.stores.assets,
+				a.assetId,
+				a.scriptKey,
+				a.anchorOutPoint
 			);
+			if (!now || now.spent || now.watchOnly || now.asset !== a.asset)
+				fail(E.InsufficientBalance, `${recordKey(a)} changed since selection`);
+		}
+		fail(
+			E.ReservationConflict,
+			'selected assets were reserved by another send'
+		);
 	}
 	private async signVirtual(p: SendParcel): Promise<void> {
 		// This persisted stage has no authoritative funded PSBT. Reclaim any

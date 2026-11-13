@@ -108,7 +108,7 @@ describe('address creation', () => {
 				},
 				AddressErrorCode.InvalidProofCourierAddr
 			],
-			[{ scriptKey: Buffer.alloc(33, 1) }, 'ERR_INVALID_KEY']
+			[{ scriptKey: Buffer.alloc(33, 1) }, 'ERR_CRYPTO_INVALID_KEY']
 		];
 		for (const [over, code] of cases) {
 			try {

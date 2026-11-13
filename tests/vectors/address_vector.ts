@@ -4,7 +4,7 @@ import {
 	decodeTapscriptPreimage
 } from '../../src/commitment';
 import { parseCompressedPubKey } from '../../src/crypto/keys';
-import { TapError } from '../../src/errors';
+import { TapError, type TapErrorCode } from '../../src/errors';
 
 /** One address in the JSON form Go's address.TestAddress marshals to. */
 export interface TestAddress {
@@ -24,7 +24,7 @@ export interface TestAddress {
 
 const HEX_COMPRESSED_PUBKEY_LEN = 66;
 
-const fail = (code: string, msg?: string): never => {
+const fail = (code: TapErrorCode, msg?: string): never => {
 	throw new TapError(code, msg);
 };
 

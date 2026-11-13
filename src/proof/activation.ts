@@ -60,7 +60,9 @@ export const hasSpenderProofs = (p: Proof): boolean =>
  * integrity checks verify what is present. An issuance spends no inputs, so
  * no rule applies to it.
  */
-export const checkActivationEvidence = (p: Proof): string | undefined => {
+export const checkActivationEvidence = (
+	p: Proof
+): ProofErrorCode | undefined => {
 	if (isGenesisAsset(p.asset)) return undefined;
 	const isSplitWitness = hasSplitCommitmentWitness(p.asset);
 	const isSplit = p.asset.splitCommitmentRoot !== undefined || isSplitWitness;
