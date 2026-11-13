@@ -1478,6 +1478,7 @@ export class Freighter {
 			if (state !== SendState.Complete) continue;
 			await this.locked(async () => {
 				const p = await this.getParcel(id);
+				if (p.state !== SendState.Complete) return;
 				const before = JSON.stringify(p);
 				compact(p, true);
 				if (JSON.stringify(p) === before) return;
