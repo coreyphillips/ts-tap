@@ -25,6 +25,11 @@ import {
 export const COURIER_URI = 'universerpc://tapd:10029';
 export const MAILBOX_URI = 'authmailbox+universerpc://tapd:10029';
 const endpoint = 'https://127.0.0.1:18089';
+/**
+ * Courier URIs name tapd's gRPC listener. This maps each known courier host
+ * to the REST listener published for it; any other courier is rejected.
+ */
+const restEndpoints = new Map([['tapd:10029', endpoint]]);
 let macaroon: string | undefined;
 
 export const bitcoin = async <T = unknown>(
@@ -196,7 +201,8 @@ export const connectAdapter = (
 		let instance = instances.get(uri);
 		if (!instance) {
 			instance = new courier.UniverseRpcCourier(uri, {
-				endpoint,
+				resolveEndpoint: (_uri, host): string | undefined =>
+					restEndpoints.get(host),
 				fetch,
 				retry: { attempts: 30, initialDelayMs: 100, maxDelayMs: 1000 },
 				mailbox

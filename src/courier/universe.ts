@@ -115,7 +115,11 @@ export interface UniverseCourierOptions extends CourierHttpOptions {
 	maxProofs?: number;
 }
 
-/** REST Universe proof courier and optional authenticated V2 mailbox. */
+/**
+ * REST Universe proof courier and optional authenticated V2 mailbox. The
+ * constructor throws `ERR_COURIER_ENDPOINT` unless the options give a REST
+ * endpoint for `uri`, so a courier factory fails before a send is funded.
+ */
 export class UniverseRpcCourier implements Courier {
 	readonly http: CourierHttp;
 	readonly mailbox?: AuthMailbox;

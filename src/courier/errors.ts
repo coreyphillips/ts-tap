@@ -1,6 +1,8 @@
 export const CourierErrorCode = {
 	UnsupportedCourier: 'ERR_COURIER_UNSUPPORTED',
 	InvalidAddress: 'ERR_COURIER_ADDRESS',
+	/** Neither `endpoint` nor `resolveEndpoint` gave a REST endpoint for the URI. */
+	EndpointRequired: 'ERR_COURIER_ENDPOINT',
 	Http: 'ERR_COURIER_HTTP',
 	InvalidResponse: 'ERR_COURIER_RESPONSE',
 	LocatorMismatch: 'ERR_COURIER_LOCATOR_MISMATCH',

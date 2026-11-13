@@ -179,6 +179,11 @@ export interface FreighterConfig {
 	/** Taproot Asset address prefix, defaults to taprt for regtest. */
 	hrp?: string;
 	activationHeight?: number;
+	/**
+	 * Called for every address before a send is stored or funded. Throw for a
+	 * courier the application cannot reach, so the send fails before any
+	 * assets move rather than at proof delivery.
+	 */
 	courier?: (uri: string) => FlowCourier;
 	/** Resolves group anchors when importing a reissuance into a fresh store. */
 	groupProofResolver?: (groupKey: string) => Promise<Buffer>;

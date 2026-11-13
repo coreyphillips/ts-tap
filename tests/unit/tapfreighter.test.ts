@@ -5,7 +5,11 @@ import {
 	newFile
 } from '../../src/proof/file';
 import { expect } from 'chai';
-import { MemoryCourier } from '../../src/courier';
+import {
+	CourierErrorCode,
+	MemoryCourier,
+	UniverseRpcCourier
+} from '../../src/courier';
 import { isTapError } from '../../src/errors';
 import { AddressVersion, type TapAddress } from '../../src/address';
 import { AssetType, type OutPoint } from '../../src/asset/types';
@@ -1097,6 +1101,34 @@ describe('tapfreighter final review regressions', () => {
 			}
 			expect(code).equal('tapfreighter.unsupported_courier');
 		}
+	});
+
+	it('fails a send to an unmapped courier before storing or funding it', async () => {
+		const e = await env();
+		const addr = await address(e, 400n);
+		let requests = 0;
+		const f = new Freighter({
+			...e.cfg,
+			courier: (uri): UniverseRpcCourier =>
+				new UniverseRpcCourier(uri, {
+					fetch: async (): Promise<never> => {
+						requests++;
+						throw new Error('unexpected request');
+					},
+					resolveEndpoint: (): undefined => undefined
+				})
+		});
+		const before = await e.cfg.stores.parcels.listParcels();
+		let error: unknown;
+		try {
+			await f.send({ addresses: [addr], feeRate: 1 });
+		} catch (caught) {
+			error = caught;
+		}
+		expect(isTapError(error, CourierErrorCode.EndpointRequired)).equal(true);
+		expect(await e.cfg.stores.parcels.listParcels()).deep.equal(before);
+		expect(e.wallet.transferFunds).equal(0);
+		expect(requests).equal(0);
 	});
 });
 

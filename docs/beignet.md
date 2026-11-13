@@ -97,9 +97,45 @@ restart it has forgotten its assets and reuses keys.
 For transfers, configure `courier(uri)` and optionally `proofPublisher`.
 [`connectAdapter`](../examples/helpers.ts) is a complete runnable example:
 it supplies `UniverseRpcCourier`, injected `fetch`, a WebSocket mailbox
-transport and Beignet's cryptography. The courier URI in an address identifies
-tapd's gRPC endpoint; the explicit REST `endpoint` maps that service to its
-HTTP gateway. The local Docker endpoint mapping is only for the example.
+transport and Beignet's cryptography.
+
+### Courier endpoints: gRPC versus REST
+
+The courier URI in an address, such as `universerpc://universe.example:10029`,
+names tapd's gRPC listener (`--rpclisten`). `UniverseRpcCourier` speaks REST,
+which tapd serves on a separate listener (`--restlisten`, 8089 by default).
+tapd does not serve both on one port, and the address does not say where its
+REST listener is. The application has to supply that mapping.
+
+Give `UniverseRpcCourier` either a fixed `endpoint` or a `resolveEndpoint`
+function. The resolver receives the URI and its host and port, so the
+`universerpc` and `authmailbox+universerpc` URIs of one server can share an
+entry. `endpoint` wins if both are set.
+
+```ts
+const restEndpoints = new Map([
+	['universe.example:10029', 'https://universe.example:8089']
+]);
+const tap = createBeignetAdapter(wallet, {
+	stores,
+	keyIndexes,
+	courier: (uri) =>
+		new courier.UniverseRpcCourier(uri, {
+			fetch,
+			resolveEndpoint: (_uri, host) => restEndpoints.get(host)
+		})
+});
+```
+
+Without either option, or when the resolver returns `undefined`, the
+constructor throws `ERR_COURIER_ENDPOINT`. The library never sends REST to the
+URI's own host and port unless the application maps it there. The freighter
+builds every address's courier before it stores or funds a send, so a send
+to an unmapped courier fails up front with that code instead of after the
+anchor confirms, when the assets have already moved. A mapping is not checked
+for reachability; an endpoint that is wrong or down still fails at delivery,
+where the parcel keeps retrying. The local Docker mapping in the helper is
+only for the example.
 
 ```ts
 const recipient = await receiver.freighter.createAddress({
