@@ -212,15 +212,17 @@ owned by another parcel. A per-record loop is not an atomic reservation.
 
 Use one active writer for each wallet's flow stores. A signed anchor is
 stored before broadcast. Retrying after a network failure rebroadcasts the
-same transaction rather than funding another one. Keep failed or timed-out
-parcels and call `resume` after restoring their dependencies. Proof delivery
+same transaction rather than funding another one. A wait for confirmation
+started by `resume` or a later `waitForConfirmation` call broadcasts it again
+first, in case it left the mempool. Keep failed or timed-out parcels and call
+`resume` after restoring their dependencies. Proof delivery
 occurs after confirmation and can be retried independently of the Bitcoin
 transaction.
 
 The Beignet adapter reserves Bitcoin fee inputs with tagged freezes under
 the wallet's public send lock. Mint and send flows supply a stable operation
-ID, retain reservations across restart and uncertain broadcasts, and release
-their own tags after a successful or already-known broadcast. A retry that
+ID, retain reservations across restart and broadcast, and release their own
+tags once the transaction confirms. A retry that
 has not persisted a funded transaction can reclaim its previous reservation.
 Persist Beignet's coin-control state together with the flow stores; an
 in-memory Beignet wallet cannot preserve these reservations across process

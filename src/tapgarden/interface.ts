@@ -40,7 +40,7 @@ export type {
 } from '../keychain';
 
 export interface FundGenesisRequest {
-	/** Stable batch ID for reserving the wallet fee inputs until broadcast. */
+	/** Stable batch ID for reserving the wallet fee inputs until confirmation. */
 	reservationId?: string;
 	/** Value of the P2TR output that will anchor the assets. */
 	anchorValue: bigint;
