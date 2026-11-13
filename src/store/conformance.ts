@@ -6,6 +6,7 @@ import {
 	type OwnedAssetRecord
 } from '../tapgarden/interface';
 import {
+	ReceiveState,
 	SendState,
 	type FreighterStores,
 	type ReceiveRecord,
@@ -205,6 +206,24 @@ const receive = (n: number, prefix = '02'): ReceiveRecord => ({
 	anchorKey: { pubKey: `${prefix}${hex(400 + n)}`, family: 212, index: n },
 	state: 0
 });
+// Resuming a Verified receive reads proofs back, so every field must survive.
+const verifiedReceive = (n: number): ReceiveRecord => {
+	const locator = {
+		assetId: hex(n),
+		scriptKey: `02${hex(5)}`,
+		anchorOutPoint: outPoint(n),
+		groupKey: `02${hex(9)}`
+	};
+	return {
+		...receive(n),
+		state: ReceiveState.Verified,
+		locator,
+		file: 'ff',
+		proofs: [{ locator, file: 'ff', mailboxMessageId: '7' }],
+		previousLocators: [{ ...locator, anchorOutPoint: outPoint(n + 10) }],
+		groupProofs: ['00']
+	};
+};
 
 /**
  * The store contract as checks, one per rule. Each check opens its own
@@ -311,9 +330,15 @@ export const storeConformanceChecks = (
 				const first = asset(1, 1);
 				const second = { ...asset(1, 2), amount: '5' };
 				const otherAsset = { ...asset(2, 1), scriptKey: first.scriptKey };
-				for (const a of [first, second, otherAsset])
+				const otherKey = { ...first, scriptKey: `02${hex(199)}`, amount: '6' };
+				for (const a of [first, second, otherAsset, otherKey])
 					await stores.assets.putAsset(a);
 				same(await getAsset(stores, first), first, 'first receipt');
+				same(
+					await getAsset(stores, otherKey),
+					otherKey,
+					'another script key at the same asset ID and anchor'
+				);
 				same(
 					await getAsset(stores, second),
 					second,
@@ -326,7 +351,7 @@ export const storeConformanceChecks = (
 				);
 				same(
 					assetKeys(await stores.assets.listAssets()),
-					assetKeys([first, second, otherAsset]),
+					assetKeys([first, second, otherAsset, otherKey]),
 					'listAssets'
 				);
 				const p = stores.proofs;
@@ -341,7 +366,7 @@ export const storeConformanceChecks = (
 					],
 					[
 						'another script key at the same anchor',
-						{ ...first, scriptKey: `02${hex(199)}` },
+						otherKey,
 						Buffer.from('dd', 'hex')
 					]
 				];
@@ -729,21 +754,7 @@ export const storeConformanceChecks = (
 		c(
 			'receives round-trip exactly and list by internal key',
 			async ({ stores }) => {
-				const rows = [
-					{
-						...receive(1),
-						state: 3 as const,
-						locator: {
-							assetId: hex(1),
-							scriptKey: `02${hex(5)}`,
-							anchorOutPoint: outPoint(1)
-						},
-						file: 'ff',
-						groupProofs: ['00']
-					},
-					receive(2, '03'),
-					receive(3)
-				];
+				const rows = [verifiedReceive(1), receive(2, '03'), receive(3)];
 				for (const r of rows) await stores.receives.putReceive(r);
 				same(
 					await stores.receives.getReceive(rows[0].id),
@@ -820,7 +831,7 @@ export const storeConformanceChecks = (
 				const spent = { ...asset(2, 1), spent: true };
 				const b = fullBatch();
 				const p = fullParcel('p1', SendState.Broadcast);
-				const r = receive(1);
+				const r = verifiedReceive(1);
 				const file = Buffer.from('0102', 'hex');
 				await set.stores.batches.putBatch(b);
 				await set.stores.assets.putGroup(b.genesis!.newGroups[0]);
