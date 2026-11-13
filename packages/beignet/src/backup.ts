@@ -172,7 +172,8 @@ export const recoverFromUniverse = async (
 		};
 		try {
 			const file = await universe.receiveProof(locator);
-			const last = proof.fileLastProof(proof.decodeFile(file));
+			const decoded = proof.decodeFile(file);
+			const last = proof.fileLastProof(decoded);
 			const anchorIndex = byInternal.get(
 				last.inclusionProof.internalKey.subarray(1).toString('hex')
 			);
@@ -182,9 +183,11 @@ export const recoverFromUniverse = async (
 					'anchor internal key is not on the scanned TAP path'
 				);
 			const groupKey = last.asset.groupKey?.groupPubKey.toString('hex');
-			const groupProofs = groupKey
-				? [await universe.receiveGroupProof(groupKey)]
-				: [];
+			// A file whose issuance reveals its group proves the group itself.
+			const groupProofs =
+				groupKey && !proof.fileProofAt(decoded, 0).groupKeyReveal
+					? [await universe.receiveGroupProof(groupKey)]
+					: [];
 			result.assets.push(
 				await freighter.importProof(
 					file,

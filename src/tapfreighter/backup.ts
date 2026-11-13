@@ -1,3 +1,4 @@
+import { AddressVersion, decodeAddress } from '../address';
 import { genesisId } from '../asset/genesis';
 import { groupKeyRevealRawKey } from '../asset/group-key';
 import { isGenesisAsset } from '../asset/predicates';
@@ -11,21 +12,17 @@ import {
 } from '../proof/file';
 import { decodeProof } from '../proof/proof';
 import type { KeyIndexStore } from '../store/keys';
-import { keyFromRecord } from '../tapgarden/genesis';
+import { bip86ScriptKey, keyFromRecord } from '../tapgarden/genesis';
 import type {
 	AssetGroupRecord,
 	KeyRecord,
 	OwnedAssetRecord
 } from '../tapgarden/interface';
 import { queryAssets } from '../tapgarden/query';
+import { seedlingDecDisplay } from '../tapgarden/seedling';
 import { TapfreighterErrorCode as E } from './errors';
 import type { Freighter } from './freighter';
-import {
-	ReceiveState,
-	type FreighterStores,
-	type Ownership,
-	type ReceiveRecord
-} from './interface';
+import type { FreighterStores, Ownership, ReceiveRecord } from './interface';
 
 export const WALLET_BACKUP_TYPE = 'ts-tap/wallet-backup';
 export const WALLET_BACKUP_VERSION = 1;
@@ -100,6 +97,10 @@ export const exportBackup = async (ctx: BackupContext): Promise<Buffer> => {
 	const { stores, keyIndexes } = ctx;
 	if (!keyIndexes.listNext)
 		invalid('the key index store cannot list its counters');
+	// Read before the assets. A receive writes its assets before it is marked
+	// Complete, so one that completes between the reads is in the asset list,
+	// and one read short of Complete is finished by resumeReceives().
+	const receives = await stores.receives.listReceives();
 	const assets: WalletBackup['assets'] = [];
 	for (const a of await queryAssets(stores.assets, { unspentOnly: true })) {
 		if (
@@ -129,7 +130,6 @@ export const exportBackup = async (ctx: BackupContext): Promise<Buffer> => {
 		if (a.groupKey) groupKeys.add(a.groupKey);
 	for (const b of await stores.batches.listBatches())
 		for (const g of b.genesis?.newGroups ?? []) groupKeys.add(g.groupKey);
-	const receives = await stores.receives.listReceives();
 	const groups: AssetGroupRecord[] = [];
 	const groupProofs: string[] = [];
 	for (const key of groupKeys) {
@@ -262,7 +262,9 @@ export const importBackup = async (
 			!groupKeyRevealRawKey(reveal).equals(unhex(g.rawKey.pubKey)) ||
 			reveal.version !== g.version ||
 			hex(genesisId(p.asset.genesis)) !== g.anchorAssetId ||
-			hex(reveal.tapscriptRoot) !== g.tapscriptRoot
+			hex(reveal.tapscriptRoot) !== g.tapscriptRoot ||
+			p.asset.genesis.type !== g.anchorType ||
+			seedlingDecDisplay(p.metaReveal) !== g.decimalDisplay
 		)
 			invalid(`group ${g.groupKey} does not match its issuance proof`);
 		anchors.push(anchor);
@@ -270,14 +272,31 @@ export const importBackup = async (
 	for (const r of backup.receives) {
 		await local(r.scriptKey, 'receive script');
 		await local(r.anchorKey, 'receive anchor');
-		// Resuming a Verified receipt imports its proofs without fetching them
-		// again. Earlier states fetch and verify on resume.
-		if (r.state === ReceiveState.Verified)
-			for (const f of r.proofs ?? [])
-				await freighter.verifyProof(unhex(f.file), undefined, [
-					...groupProofs,
-					...(r.groupProofs ?? []).map(unhex)
-				]);
+		// Resume checks proofs against the address and imports them with these
+		// descriptors, so the descriptors must be the address's keys.
+		const address = decodeAddress(r.address);
+		const script = keyFromRecord(r.scriptKey).pubKey;
+		if (
+			!(address.version === AddressVersion.V2 ? script : bip86ScriptKey(script))
+				.subarray(1)
+				.equals(address.scriptKey.subarray(1)) ||
+			!unhex(r.anchorKey.pubKey)
+				.subarray(1)
+				.equals(address.internalKey.subarray(1))
+		)
+			invalid(`receive ${r.id} keys are not its address's`);
+		// Existing receipts are kept on import, so a bad file here would
+		// outlast a later import of a good backup.
+		for (const g of r.groupProofs ?? []) await freighter.verifyProof(unhex(g));
+		const files = new Set([
+			...(r.proofs ?? []).map((f) => f.file),
+			...(r.file ? [r.file] : [])
+		]);
+		for (const f of files)
+			await freighter.verifyProof(unhex(f), undefined, [
+				...groupProofs,
+				...(r.groupProofs ?? []).map(unhex)
+			]);
 	}
 	const next = new Map<number, number>();
 	const raise = (family: number, n: number): void => {

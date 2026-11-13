@@ -3365,4 +3365,94 @@ describe('tapfreighter wallet backup', () => {
 			undefined
 		);
 	});
+
+	for (const field of ['anchorType', 'decimalDisplay'] as const)
+		it(`rejects a group whose ${field} is not its issuance's`, async () => {
+			const e = await env(1);
+			await mintGroup(e);
+			const backup = JSON.parse((await backupOf(e)).toString()) as WalletBackup;
+			backup.groups[0][field] += 1;
+			const error = await rejected(
+				importBackup(fresh(e).ctx, JSON.stringify(backup))
+			);
+			expect(isTapError(error, TapfreighterErrorCode.InvalidBackup)).to.equal(
+				true
+			);
+		});
+
+	it('keeps an asset whose receive completes while the backup is read', async () => {
+		const e = await env();
+		const to = await address(e, 400n);
+		const sent = await e.freighter.send({ addresses: [to], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(to, ReceiveState.Verified);
+		const receives = e.receiverCfg.stores.receives;
+		const list = receives.listReceives.bind(receives);
+		let completed = false;
+		receives.listReceives = async (...args: Parameters<typeof list>) => {
+			if (!completed) {
+				completed = true;
+				await e.receiver.receive(to);
+			}
+			return list(...args);
+		};
+		const r = fresh(e, undefined, Buffer.alloc(32, 33));
+		await importBackup(r.ctx, await receiverBackup(e));
+		expect((await r.freighter.listBalances())[0].balance).equal(400n);
+	});
+
+	it('rejects an invalid proof or group proof in a receipt at any state', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const located = await address(e, 400n, AddressVersion.V2);
+		const { reissue } = await mintGroup(e);
+		const complete = await reissueAddress(e, reissue, 20n);
+		for (const to of [located, complete]) {
+			const sent = await e.freighter.send({ addresses: [to], feeRate: 1 });
+			await e.freighter.waitForConfirmation(sent.id);
+		}
+		await e.receiver.receive(located, ReceiveState.Located);
+		await e.receiver.receive(complete);
+		const valid = (await receiverBackup(e)).toString();
+		const corrupt = (f: string): string => {
+			const file = decodeFile(Buffer.from(f, 'hex'));
+			const last = fileLastProof(file);
+			last.asset.amount += 1n;
+			return encodeFile(newFile(file.version, [last])).toString('hex');
+		};
+		const receipt = (b: WalletBackup, a: TapAddress): ReceiveRecord =>
+			b.receives.find((x) => x.id === encodeAddress(a))!;
+		const badProof = JSON.parse(valid) as WalletBackup;
+		const proof = receipt(badProof, located).proofs![0];
+		proof.file = corrupt(proof.file);
+		const badGroup = JSON.parse(valid) as WalletBackup;
+		const groups = receipt(badGroup, complete).groupProofs!;
+		groups[0] = corrupt(groups[0]);
+		for (const bad of [badProof, badGroup]) {
+			const r = fresh(e, undefined, Buffer.alloc(32, 33));
+			expect(
+				await rejected(importBackup(r.ctx, JSON.stringify(bad)))
+			).not.to.equal('accepted');
+			expect(await r.ctx.stores.receives.listReceives()).deep.equal([]);
+		}
+		await importBackup(fresh(e, undefined, Buffer.alloc(32, 33)).ctx, valid);
+	});
+
+	it('rejects receive descriptors that are not its address keys', async () => {
+		const e = await env();
+		const to = await address(e, 400n);
+		const sent = await e.freighter.send({ addresses: [to], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(to, ReceiveState.Verified);
+		const backup = JSON.parse(
+			(await receiverBackup(e)).toString()
+		) as WalletBackup;
+		backup.receives[0].scriptKey = backup.receives[0].anchorKey;
+		const r = fresh(e, undefined, Buffer.alloc(32, 33));
+		const error = await rejected(importBackup(r.ctx, JSON.stringify(backup)));
+		expect(isTapError(error, TapfreighterErrorCode.InvalidBackup)).to.equal(
+			true
+		);
+		expect(await r.ctx.stores.receives.listReceives()).deep.equal([]);
+	});
 });
