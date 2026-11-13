@@ -59,8 +59,9 @@ export const buriedBlock = async (
 		chain.waitForConfirmation(tx, depth, signal),
 		signal
 	);
-	await chain.verifyHeader(block.header, block.height);
-	const confirmations = (await chain.currentHeight()) - block.height + 1;
+	await abortable(chain.verifyHeader(block.header, block.height), signal);
+	const confirmations =
+		(await abortable(chain.currentHeight(), signal)) - block.height + 1;
 	if (confirmations < depth)
 		throw new TapError(
 			TapgardenErrorCode.NotBuried,

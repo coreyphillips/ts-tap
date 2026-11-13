@@ -566,9 +566,11 @@ export class Freighter {
 		target: SendState = SendState.Complete,
 		options: WaitOptions = {}
 	): Promise<SendParcel> {
-		return this.locked(
-			() => this.step(id, target, options.signal),
-			`send:${id}`
+		// abortable() also covers the wait for the lock. A call aborted while
+		// queued still runs once the lock frees, and step() then stops at once.
+		return abortable(
+			this.locked(() => this.step(id, target, options.signal), `send:${id}`),
+			options.signal
 		);
 	}
 	/** Runs under the parcel's send lock. */
@@ -1765,25 +1767,30 @@ export class Freighter {
 		options: WaitOptions = {}
 	): Promise<ReceiveRecord> {
 		const id = encodeAddress(address);
-		return this.locked(async () => {
-			throwIfAborted(options.signal);
-			const r =
-				(await this.stores.receives.getReceive(id)) ?? fail(E.AddressNotFound);
-			const courier = this.courier(address.proofCourierAddr);
-			while (r.state < target) {
-				const from = r.state;
-				try {
-					throwIfAborted(options.signal);
-					await this.receiveStage(address, r, courier, options.signal);
-				} catch (error) {
-					// A Registered receive that fails has usually found nothing yet.
-					if (!isAbortError(error) && from !== ReceiveState.Registered)
-						this.emit({ flow: 'receive', id, from, to: r.state, error });
-					throw error;
+		// As in advance(), so a call queued behind the lock can be aborted.
+		return abortable(
+			this.locked(async () => {
+				throwIfAborted(options.signal);
+				const r =
+					(await this.stores.receives.getReceive(id)) ??
+					fail(E.AddressNotFound);
+				const courier = this.courier(address.proofCourierAddr);
+				while (r.state < target) {
+					const from = r.state;
+					try {
+						throwIfAborted(options.signal);
+						await this.receiveStage(address, r, courier, options.signal);
+					} catch (error) {
+						// A Registered receive that fails has usually found nothing yet.
+						if (!isAbortError(error) && from !== ReceiveState.Registered)
+							this.emit({ flow: 'receive', id, from, to: r.state, error });
+						throw error;
+					}
 				}
-			}
-			return r;
-		}, `receive:${id}`);
+				return r;
+			}, `receive:${id}`),
+			options.signal
+		);
 	}
 	/**
 	 * Watches every address short of Complete until `signal` aborts: the

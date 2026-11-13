@@ -114,7 +114,10 @@ export class CourierHttp {
 			let grpc: { code: number; message: string } | undefined;
 			let detail = '';
 			try {
-				const error = (await response.json()) as Record<string, unknown>;
+				const error = (await abortable(response.json(), signal)) as Record<
+					string,
+					unknown
+				>;
 				if (error && typeof error === 'object') {
 					const message =
 						typeof error.message === 'string'
@@ -124,7 +127,8 @@ export class CourierHttp {
 					if (Number.isSafeInteger(error.code))
 						grpc = { code: error.code as number, message: message ?? '' };
 				}
-			} catch {
+			} catch (error) {
+				if (isAbortError(error)) throw error;
 				/* The HTTP status still identifies a non-JSON error. */
 			}
 			throw new CourierHttpError(

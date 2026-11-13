@@ -40,6 +40,7 @@ const confirmMint = async (adapter: Adapter): Promise<tapgarden.MintResult> => {
 			.filter((e) => e.flow === 'mint' && e.id === batch.batchId)
 			.map((e) => e.to),
 		[
+			BatchState.Pending,
 			BatchState.Frozen,
 			BatchState.Committed,
 			BatchState.Broadcast,

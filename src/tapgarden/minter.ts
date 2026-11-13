@@ -1,5 +1,6 @@
 import { isTapError, TapError, WalletErrorCode } from '../errors';
 import {
+	abortable,
 	emitter,
 	isAbortError,
 	silentLogger,
@@ -546,12 +547,16 @@ export class Minter {
 		target: BatchState,
 		signal?: AbortSignalLike
 	): Promise<MintBatch> {
-		return this.locked(id, async () => {
-			throwIfAborted(signal);
-			const b = await this.getBatch(id);
-			await this.advanceTo(b, target, signal);
-			return b;
-		});
+		// abortable() also covers the wait for the lock, as in Freighter.advance().
+		return abortable(
+			this.locked(id, async () => {
+				throwIfAborted(signal);
+				const b = await this.getBatch(id);
+				await this.advanceTo(b, target, signal);
+				return b;
+			}),
+			signal
+		);
 	}
 
 	private async advanceTo(
@@ -990,15 +995,18 @@ export class Minter {
 		const anchorOutPoint = this.anchorOutPoint(b);
 		for (const { proof, file } of minted) {
 			const a = proof.asset;
-			await this.cfg.proofPublisher.deliverProof(
-				{
-					assetId: hex(idOf(a)),
-					scriptKey: hex(a.scriptKey),
-					anchorOutPoint,
-					...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {})
-				},
-				file,
-				undefined,
+			await abortable(
+				this.cfg.proofPublisher.deliverProof(
+					{
+						assetId: hex(idOf(a)),
+						scriptKey: hex(a.scriptKey),
+						anchorOutPoint,
+						...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {})
+					},
+					file,
+					undefined,
+					signal
+				),
 				signal
 			);
 		}

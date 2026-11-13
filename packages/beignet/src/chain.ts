@@ -1,8 +1,10 @@
 import type { Wallet } from 'beignet';
 import {
 	TapError,
+	abortable,
 	asset,
 	encoding,
+	isAbortError,
 	proof,
 	sleep,
 	tapfreighter,
@@ -191,10 +193,10 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		do {
 			throwIfAborted(signal);
 			try {
-				const result = await read();
+				const result = await abortable(read(), signal);
 				if (result !== undefined) return result;
 			} catch (error) {
-				if (!(error instanceof TapError)) throw error;
+				if (!(error instanceof TapError) || isAbortError(error)) throw error;
 				last = error;
 			}
 			await sleep(this.pollIntervalMs, signal);
