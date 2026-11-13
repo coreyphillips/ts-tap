@@ -62,8 +62,20 @@ import {
 	type AssetStore,
 	type OwnedAssetRecord
 } from '../tapgarden/interface';
-import type { AssetBalance } from '../tapgarden/minter';
 import { findAsset, queryAssets } from '../tapgarden/query';
+import {
+	fetchMeta,
+	listBalances,
+	listGroups,
+	listUtxos,
+	stamp,
+	type AssetBalance,
+	type BalanceOptions,
+	type GroupBalance,
+	type GroupView,
+	type UtxoView
+} from '../tapgarden/views';
+import type { MetaReveal } from '../proof/meta';
 import {
 	decodePacket,
 	encodePacket,
@@ -95,6 +107,18 @@ import {
 import { TapfreighterErrorCode as E } from './errors';
 import { parcelMatches, receiveMatches } from './query';
 import {
+	addressView,
+	burnView,
+	receiveView,
+	transferView,
+	type AddressView,
+	type BurnView,
+	type ReceiveQuery,
+	type ReceiveView,
+	type TransferQuery,
+	type TransferView
+} from './views';
+import {
 	ReceiveState,
 	SendState,
 	type BurnRequest,
@@ -110,6 +134,7 @@ import {
 	type ReceiveFilter,
 	type ReceiveOutcome,
 	type ReceiveRecord,
+	type ReceiveStore,
 	type SendParcel,
 	type SendRequest
 } from './interface';
@@ -163,6 +188,11 @@ const locatorOf = (p: Proof): ProofLocator => ({
 	...(p.asset.groupKey ? { groupKey: hex(p.asset.groupKey.groupPubKey) } : {})
 });
 
+const byCreation = (
+	x: { createdAt?: number },
+	y: { createdAt?: number }
+): number => (x.createdAt ?? 0) - (y.createdAt ?? 0);
+
 type ReservingAssetStore = AssetStore &
 	Required<Pick<AssetStore, 'reserveAssets' | 'releaseAssets'>>;
 
@@ -200,7 +230,18 @@ export class Freighter {
 		return this.cfg.hrp ?? 'taprt';
 	}
 	private save(p: SendParcel): Promise<void> {
+		stamp(p);
 		return this.stores.parcels.putParcel(p);
+	}
+	/** Every receive write goes through here, so each record carries its times. */
+	private get receives(): Pick<ReceiveStore, 'putReceive'> {
+		const store = this.stores.receives;
+		return {
+			putReceive: (r): Promise<void> => {
+				stamp(r);
+				return store.putReceive(r);
+			}
+		};
 	}
 	private async parcelsWhere(filter: ParcelFilter): Promise<SendParcel[]> {
 		return (await this.stores.parcels.listParcels(filter)).filter((p) =>
@@ -327,7 +368,7 @@ export class Freighter {
 		const encoded = encodeAddress(address);
 		if (await this.stores.receives.getReceive(encoded))
 			fail(E.KeyReused, `address ${encoded}`);
-		await this.stores.receives.putReceive({
+		await this.receives.putReceive({
 			id: encoded,
 			address: encoded,
 			genesis: hex(encodeGenesis(req.genesis)),
@@ -431,7 +472,7 @@ export class Freighter {
 			try {
 				return await this.step(id, SendState.WaitTxConf);
 			} catch (error) {
-				await this.abandon(id, false);
+				await this.abandon(id, false, error);
 				throw error;
 			}
 		}, `send:${id}`);
@@ -580,7 +621,11 @@ export class Freighter {
 	 * failed stage left in memory: broadcast only ever runs once Broadcast is
 	 * stored. With strict unset, a parcel at or past Broadcast is kept.
 	 */
-	private async abandon(id: string, strict: boolean): Promise<SendParcel> {
+	private async abandon(
+		id: string,
+		strict: boolean,
+		cause?: unknown
+	): Promise<SendParcel> {
 		const p = await this.getParcel(id);
 		if (p.state !== SendState.Cancelled) {
 			if (p.state >= SendState.Broadcast)
@@ -589,6 +634,8 @@ export class Freighter {
 			// between leaves a cancelled parcel whose releases cancel() can
 			// repeat, never a live parcel whose coins another send could take.
 			p.state = SendState.Cancelled;
+			if (cause !== undefined)
+				p.error = cause instanceof Error ? cause.message : String(cause);
 			await this.save(p);
 		}
 		await this.locked(() => this.reservations().releaseAssets(id));
@@ -1654,7 +1701,7 @@ export class Freighter {
 			r.file = undefined;
 			r.proofs = undefined;
 			r.state = ReceiveState.Registered;
-			await this.stores.receives.putReceive(r);
+			await this.receives.putReceive(r);
 		}, `receive:${id}`);
 		return this.receive(address);
 	}
@@ -1695,7 +1742,7 @@ export class Freighter {
 						};
 					}
 					r.state = ReceiveState.Located;
-					await this.stores.receives.putReceive(r);
+					await this.receives.putReceive(r);
 				} else if (r.state === ReceiveState.Located) {
 					const files = r.proofs ?? [
 						{
@@ -1759,7 +1806,7 @@ export class Freighter {
 					r.proofs = files;
 					r.file = files[0].file;
 					r.state = ReceiveState.Verified;
-					await this.stores.receives.putReceive(r);
+					await this.receives.putReceive(r);
 				} else if (r.state === ReceiveState.Verified) {
 					// The block may have been reorged out since verification, or
 					// verified under a smaller depth.
@@ -1800,7 +1847,7 @@ export class Freighter {
 						);
 					}
 					r.state = ReceiveState.Complete;
-					await this.stores.receives.putReceive(r);
+					await this.receives.putReceive(r);
 				}
 			}
 			return r;
@@ -1809,28 +1856,87 @@ export class Freighter {
 	async listAssets(): Promise<OwnedAssetRecord[]> {
 		return this.stores.assets.listAssets();
 	}
-	async listBalances(): Promise<AssetBalance[]> {
-		const by = new Map<string, AssetBalance>();
-		for (const a of await queryAssets(this.stores.assets, {
-			unspentOnly: true
-		})) {
+	/**
+	 * The balance of every asset ID held, or with `groupBy: 'groupKey'` of
+	 * every group. Watch-only, spent and burnt records never count.
+	 */
+	listBalances(
+		opts?: BalanceOptions & { groupBy?: 'assetId' }
+	): Promise<AssetBalance[]>;
+	listBalances(
+		opts: BalanceOptions & { groupBy: 'groupKey' }
+	): Promise<GroupBalance[]>;
+	listBalances(opts?: BalanceOptions): Promise<AssetBalance[] | GroupBalance[]>;
+	listBalances(
+		opts: BalanceOptions = {}
+	): Promise<AssetBalance[] | GroupBalance[]> {
+		return listBalances(this.stores.assets, opts);
+	}
+	/** Every anchor output holding a spendable asset, with the assets in it. */
+	listUtxos(): Promise<UtxoView[]> {
+		return listUtxos(this.stores.assets);
+	}
+	/** Every group this wallet holds an asset of or can issue into. */
+	listGroups(): Promise<GroupView[]> {
+		return listGroups(this.stores.assets);
+	}
+	/**
+	 * The meta reveal from the asset's issuance proof, undefined when it was
+	 * minted without one. Throws ProofNotFound for an asset with no stored proof.
+	 */
+	fetchMeta(id: Buffer): Promise<MetaReveal | undefined> {
+		return fetchMeta(this.stores, id);
+	}
+	/** Sends and burns matching `query`, oldest first. getParcel() returns the stored record. */
+	async listTransfers(query: TransferQuery = {}): Promise<TransferView[]> {
+		const parcels = await this.parcelsWhere(
+			query.activeOnly ? { activeOnly: true } : {}
+		);
+		const out: TransferView[] = [];
+		for (const p of parcels) {
+			const v = await transferView(p, this.stores.assets);
 			if (
-				a.spent ||
-				a.spentExternally ||
-				a.watchOnly ||
-				isPrunable(decodeAsset(unhex(a.asset)))
+				(query.state === undefined || v.state === query.state) &&
+				(query.kind === undefined || v.kind === query.kind) &&
+				(query.anchorTxid === undefined || v.anchorTxid === query.anchorTxid)
 			)
-				continue;
-			const b = by.get(a.assetId) ?? {
-				assetId: a.assetId,
-				name: a.name,
-				type: a.type,
-				...(a.groupKey ? { groupKey: a.groupKey } : {}),
-				balance: 0n
-			};
-			b.balance += BigInt(a.amount);
-			by.set(a.assetId, b);
+				out.push(v);
 		}
-		return [...by.values()];
+		return out.sort(byCreation);
+	}
+	/** Burns that were not cancelled, confirmed or not, oldest first. */
+	async listBurns(): Promise<BurnView[]> {
+		const out: BurnView[] = [];
+		for (const p of await this.parcelsWhere({}))
+			if (p.burn && p.state !== SendState.Cancelled) out.push(burnView(p));
+		return out.sort(byCreation);
+	}
+	/** Every address this wallet created, oldest first. */
+	async listAddresses(): Promise<AddressView[]> {
+		return (await this.stores.receives.listReceives())
+			.map(addressView)
+			.sort(byCreation);
+	}
+	/**
+	 * Every address that has located a transfer, with what it received,
+	 * oldest first. An address still waiting for its first payment is left out.
+	 */
+	async listReceives(query: ReceiveQuery = {}): Promise<ReceiveView[]> {
+		const records =
+			query.address !== undefined
+				? [await this.stores.receives.getReceive(query.address)].filter(
+						(r): r is ReceiveRecord => r !== undefined
+				  )
+				: await this.stores.receives.listReceives();
+		const out: ReceiveView[] = [];
+		for (const r of records) {
+			const v = await receiveView(r, this.stores.assets);
+			if (
+				v.outputs.length &&
+				(query.state === undefined || v.state === query.state)
+			)
+				out.push(v);
+		}
+		return out.sort(byCreation);
 	}
 }

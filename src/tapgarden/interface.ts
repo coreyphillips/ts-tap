@@ -175,6 +175,9 @@ export interface MintBatch {
 	block?: { header: string; height: number; merkleProof: string };
 	/** Set once the reorg pass sees `block` on the best chain reorgSafeDepth deep. */
 	buried?: boolean;
+	/** Milliseconds since the Unix epoch, set by the Minter on each write. */
+	createdAt?: number;
+	updatedAt?: number;
 }
 
 /** A group this wallet can issue into. */

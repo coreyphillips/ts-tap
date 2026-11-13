@@ -196,9 +196,10 @@ the on-chain scope.
 - No backup or restore API, and a seed alone recovers no assets ([#49](https://github.com/coreyphillips/ts-tap/issues/49)).
 - No fee bumping (RBF or CPFP) and no abandon on conflict for a stuck anchor
   transaction ([#48](https://github.com/coreyphillips/ts-tap/issues/48)).
-- Apart from `listBalances()` and `minter.listBatches()`, no query APIs for
-  transfers, receives, UTXOs, groups, burns or metadata, and no balances by
-  group ([#51](https://github.com/coreyphillips/ts-tap/issues/51)).
+- The query calls (`listTransfers`, `listReceives`, `listAddresses`,
+  `listBurns`, `listUtxos`, `listGroups`, `fetchMeta`, `minter.listBatches`)
+  filter in memory and do not paginate. A transfer reports its fee rate, not
+  the fee paid, which only the wallet knows.
 - Mint options missing against tapd: group anchor seedlings, external group
   keys, custom tapscript roots, custom script keys and a batch sibling
   ([#52](https://github.com/coreyphillips/ts-tap/issues/52)).

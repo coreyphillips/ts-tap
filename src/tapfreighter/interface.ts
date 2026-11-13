@@ -142,6 +142,11 @@ export interface SendParcel {
 		address?: string;
 		delivered?: boolean;
 	}[];
+	/** Why send() or burn() failed and cancelled the parcel. */
+	error?: string;
+	/** Milliseconds since the Unix epoch, set by the Freighter on each write. */
+	createdAt?: number;
+	updatedAt?: number;
 }
 
 export const ReceiveState = {
@@ -163,6 +168,9 @@ export interface ReceiveRecord {
 	proofs?: { locator: ProofLocator; file: string; mailboxMessageId?: string }[];
 	previousLocators?: ProofLocator[];
 	groupProofs?: string[];
+	/** Milliseconds since the Unix epoch, set by the Freighter on each write. */
+	createdAt?: number;
+	updatedAt?: number;
 }
 /** What resume() did with one parcel. */
 export interface ParcelOutcome {
