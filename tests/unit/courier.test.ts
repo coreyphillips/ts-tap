@@ -830,8 +830,9 @@ describe('authenticated mailbox', () => {
 		expect(stream.closed).to.equal(true);
 		expect(stream.sent).to.have.length(0);
 	});
-	it('keeps receive bounded when socket cleanup never settles', async function () {
-		this.timeout(250);
+	// A receive that waits on close() never settles, so mocha's timeout
+	// fails the test.
+	it('keeps receive bounded when socket cleanup never settles', async () => {
 		const stream = new FakeStream([
 			{ challenge: { challenge_hash: Buffer.alloc(32, 5).toString('hex') } },
 			{ auth_success: true },

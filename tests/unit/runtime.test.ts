@@ -8,25 +8,6 @@ const ROOT = path.join(__dirname, '..', '..');
 const readJson = (p: string): Record<string, unknown> =>
 	JSON.parse(fs.readFileSync(p, 'utf8'));
 
-// beignet's runtime dependencies, from its package.json. This library may use
-// only a subset of them, at exactly these versions, so beignet never ends up
-// with two copies of a crypto library.
-const BEIGNET_DEPENDENCIES: Record<string, string> = {
-	'@bitcoinerlab/secp256k1': '1.0.5',
-	'@brandonblack/musig': '^0.0.1-alpha.1',
-	'@noble/hashes': '1.8.0',
-	'@noble/secp256k1': '1.7.2',
-	bech32: '2.0.0',
-	bip21: '2.0.3',
-	bip32: '4.0.0',
-	bip39: '3.1.0',
-	'bitcoin-address-validation': '2.2.3',
-	'bitcoin-units': '0.3.0',
-	'bitcoinjs-lib': '6.1.4',
-	ecpair: '2.1.0',
-	'lodash.clonedeep': '4.5.0'
-};
-
 const listFiles = (dir: string): string[] =>
 	fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
 		const p = path.join(dir, e.name);
@@ -46,13 +27,38 @@ const findPackageJson = (name: string, from: string): string => {
 describe('runtime constraints', () => {
 	const pkg = readJson(path.join(ROOT, 'package.json'));
 	const deps = (pkg.dependencies ?? {}) as Record<string, string>;
+	const adapter = readJson(
+		path.join(ROOT, 'packages', 'beignet', 'package.json')
+	);
+	// The Beignet the adapter is built against, so the list below follows a
+	// Beignet upgrade without anyone copying it by hand.
+	const beignet = readJson(
+		findPackageJson('beignet', path.join(ROOT, 'packages', 'beignet'))
+	);
+	const beignetDeps = (beignet.dependencies ?? {}) as Record<string, string>;
 
+	it('tests against the Beignet version the adapter pins', () => {
+		const peers = adapter.peerDependencies as Record<string, string>;
+		expect(beignet.version).to.equal(peers.beignet);
+	});
+
+	// Beignet must never end up with two copies of a crypto library.
 	it('runtime dependencies are a subset of beignet at the same versions', () => {
 		for (const [name, version] of Object.entries(deps)) {
-			expect(BEIGNET_DEPENDENCIES, name).to.have.property(name, version);
+			expect(beignetDeps, name).to.have.property(name, version);
 		}
 		expect(pkg).to.not.have.property('optionalDependencies');
 		expect(pkg).to.not.have.property('peerDependencies');
+	});
+
+	it('adapter dependencies that beignet also has are at its versions', () => {
+		const shared = Object.entries(
+			(adapter.dependencies ?? {}) as Record<string, string>
+		).filter(([name]) => name in beignetDeps);
+		expect(shared).to.not.deep.equal([]);
+		for (const [name, version] of shared) {
+			expect(beignetDeps, name).to.have.property(name, version);
+		}
 	});
 
 	it('no runtime dependency, direct or transitive, is a native addon', () => {
@@ -157,8 +163,19 @@ const VECTOR_SHA256: Record<string, string> = {
 		'24856990e4f59d9b2e90ff5811d097907a2371d311f237599cd7b3af8cceb11d'
 };
 
+// SHA-256 of vectors from other projects, named in tests/testdata/README.md.
+const EXTERNAL_VECTOR_SHA256: Record<string, string> = {
+	'bip341/wallet-test-vectors.json':
+		'403e19fb81dd1f31e745699216308f61fb403774b2aafa87b631b8f7c042d37f',
+	'script_assets_taproot.json':
+		'4ce47507223590aced934906f82d198c9d23eeb26918654dde0cfcc54ae3830b'
+};
+
 describe('vendored vectors', () => {
-	for (const [name, digest] of Object.entries(VECTOR_SHA256)) {
+	for (const [name, digest] of Object.entries({
+		...VECTOR_SHA256,
+		...EXTERNAL_VECTOR_SHA256
+	})) {
 		it(`${name} is unmodified`, () => {
 			const data = fs.readFileSync(
 				path.join(__dirname, '..', 'testdata', name)

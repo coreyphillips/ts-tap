@@ -1280,14 +1280,14 @@ describe('tapgarden resume', () => {
 			await e.minter.queue(s);
 			ids.push((await e.minter.finalize({ feeRate: 1 })).batchId);
 		}
-		// Each wait is held until a second one starts, or for a second.
+		// Each wait is held until a second one starts. Waits made one after
+		// another never open the gate, so the test times out.
 		const wait = e.chain.waitForConfirmation.bind(e.chain);
 		let waiting = 0;
 		let peak = 0;
 		let open!: () => void;
 		const gate = new Promise<void>((resolve) => {
 			open = resolve;
-			setTimeout(resolve, 1000);
 		});
 		e.chain.waitForConfirmation = async (tx): ReturnType<typeof wait> => {
 			peak = Math.max(peak, ++waiting);

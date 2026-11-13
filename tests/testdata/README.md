@@ -32,6 +32,14 @@ proof testdata is also unchanged between the pinned commit and `v0.8.8`, and
 so are the VM and vPSBT files. The two `psbt_encoding_*.json` files are
 byte-identical to rust-tap's copies.
 
+Two files come from elsewhere. `bip341/wallet-test-vectors.json` is BIP 341's
+`bip-0341/wallet-test-vectors.json` from https://github.com/bitcoin/bips at
+commit `e35a46ecf3031c21dc7f7fdb694986789a3a8144`.
+`script_assets_taproot.json` is a subset of Bitcoin Core's taproot script
+corpus (`unit_test_data/script_assets_test.json` in
+https://github.com/bitcoin-core/qa-assets); `npm run fixtures:script-corpus`
+regenerates it and names the commit and selection rule in the file.
+
 Do NOT edit these files. They are the acceptance gate for wire-format
 compatibility: bytes produced by this library must be identical to the
 `expected` values, and decoding an `expected` value and re-encoding it must
