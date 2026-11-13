@@ -291,6 +291,7 @@ describe('universe courier', () => {
 		server.failures = [503, 429, 503];
 		const delays: number[] = [];
 		const http = new CourierHttp('universerpc://h:1', {
+			endpoint: 'https://h:8089',
 			fetch: server.fetch,
 			retry: {
 				attempts: 4,
@@ -305,6 +306,7 @@ describe('universe courier', () => {
 		expect(delays).to.deep.equal([2, 3, 3]);
 		let count = 0;
 		const bad = new CourierHttp('universerpc://h:1', {
+			endpoint: 'https://h:8089',
 			fetch: async (): Promise<FetchResponse> => {
 				count++;
 				return {
@@ -324,6 +326,7 @@ describe('universe courier', () => {
 	it('does not retry malformed JSON in an HTTP success response', async () => {
 		let calls = 0;
 		const http = new CourierHttp('universerpc://h:1', {
+			endpoint: 'https://h:8089',
 			fetch: async (): Promise<FetchResponse> => {
 				calls++;
 				return {
@@ -339,6 +342,50 @@ describe('universe courier', () => {
 			CourierErrorCode.InvalidResponse
 		);
 		expect(calls).to.equal(1);
+	});
+	it('never derives a REST endpoint from the gRPC courier URI', () => {
+		const uri = 'universerpc://universe.example:10029';
+		const server = new MockUniverse();
+		const unresolved = [
+			{ fetch: server.fetch },
+			{ fetch: server.fetch, resolveEndpoint: (): undefined => undefined }
+		];
+		for (const options of unresolved)
+			expect(() => new UniverseRpcCourier(uri, options))
+				.to.throw()
+				.that.satisfies((error: unknown) =>
+					isTapError(error, CourierErrorCode.EndpointRequired)
+				);
+		expect(server.calls).to.have.length(0);
+	});
+	it('resolves the REST endpoint through the host mapping', async () => {
+		const server = new MockUniverse();
+		const seen: [string, string][] = [];
+		const options = {
+			fetch: server.fetch,
+			resolveEndpoint: (uri: string, host: string): string | undefined => {
+				seen.push([uri, host]);
+				return host === 'universe.example:10029'
+					? 'https://rest.universe.example/'
+					: undefined;
+			}
+		};
+		const mailbox = 'authmailbox+universerpc://universe.example:10029';
+		for (const uri of ['universerpc://universe.example:10029', mailbox])
+			expect(new UniverseRpcCourier(uri, options).http.endpoint).to.equal(
+				'https://rest.universe.example'
+			);
+		expect(seen[1]).to.deep.equal([mailbox, 'universe.example:10029']);
+		await new UniverseRpcCourier(mailbox, options).info();
+		expect(server.calls[0].url).to.equal(
+			'https://rest.universe.example/v1/taproot-assets/universe/info'
+		);
+		const explicit = new UniverseRpcCourier(mailbox, {
+			...options,
+			endpoint: 'http://127.0.0.1:8089'
+		});
+		expect(explicit.http.endpoint).to.equal('http://127.0.0.1:8089');
+		expect(seen).to.have.length(3);
 	});
 	it('rejects hashmail delivery and receipt with a stable code', () => {
 		expect(
@@ -414,6 +461,8 @@ describe('authenticated mailbox', () => {
 			}
 		};
 		const http = new CourierHttp('authmailbox+universerpc://mailbox:10029', {
+			resolveEndpoint: (_uri, host): string | undefined =>
+				host === 'mailbox:10029' ? 'https://mailbox:8089' : undefined,
 			fetch: async (url, init): Promise<FetchResponse> => {
 				calls.push({ url, body: JSON.parse(init.body!) });
 				return {
@@ -434,7 +483,7 @@ describe('authenticated mailbox', () => {
 			signature(sha256(challenge)).toString('hex')
 		);
 		expect(calls[0].url).to.equal(
-			'wss://mailbox:10029/v1/taproot-assets/mailbox/receive?method=POST'
+			'wss://mailbox:8089/v1/taproot-assets/mailbox/receive?method=POST'
 		);
 		expect(stream.closed).to.equal(true);
 		expect(await mailbox.remove(receiver, [messages[0].id])).to.equal(1n);
@@ -454,6 +503,7 @@ describe('authenticated mailbox', () => {
 		const accepted = new Map<string, { id: string; receiver: string }>();
 		let requests = 0;
 		const http = new CourierHttp('authmailbox+universerpc://h:1', {
+			endpoint: 'https://h:8089',
 			fetch: async (_url, init): Promise<FetchResponse> => {
 				requests++;
 				const body = JSON.parse(init.body!) as {
@@ -525,7 +575,8 @@ describe('authenticated mailbox', () => {
 		stream.receive = (): Promise<unknown> => new Promise(() => {});
 		const mailbox = new AuthMailbox(
 			new CourierHttp('authmailbox+universerpc://h:1', {
-				fetch: new MockUniverse().fetch
+				fetch: new MockUniverse().fetch,
+				endpoint: 'https://h:8089'
 			}),
 			{
 				async connect(): Promise<MailboxStream> {
@@ -549,7 +600,8 @@ describe('authenticated mailbox', () => {
 		let connect!: (stream: MailboxStream) => void;
 		const mailbox = new AuthMailbox(
 			new CourierHttp('authmailbox+universerpc://h:1', {
-				fetch: new MockUniverse().fetch
+				fetch: new MockUniverse().fetch,
+				endpoint: 'https://h:8089'
 			}),
 			{
 				connect: (): Promise<MailboxStream> =>
@@ -585,7 +637,8 @@ describe('authenticated mailbox', () => {
 		};
 		const mailbox = new AuthMailbox(
 			new CourierHttp('authmailbox+universerpc://h:1', {
-				fetch: new MockUniverse().fetch
+				fetch: new MockUniverse().fetch,
+				endpoint: 'https://h:8089'
 			}),
 			{
 				async connect(): Promise<MailboxStream> {
@@ -610,7 +663,8 @@ describe('authenticated mailbox', () => {
 		};
 		const mailbox = new AuthMailbox(
 			new CourierHttp('authmailbox+universerpc://h:1', {
-				fetch: new MockUniverse().fetch
+				fetch: new MockUniverse().fetch,
+				endpoint: 'https://h:8089'
 			}),
 			{
 				async connect(): Promise<MailboxStream> {
@@ -632,7 +686,8 @@ describe('authenticated mailbox', () => {
 		const stream = new FakeStream([{ result: { messages: { messages: [] } } }]);
 		const mailbox = new AuthMailbox(
 			new CourierHttp('authmailbox+universerpc://h:1', {
-				fetch: new MockUniverse().fetch
+				fetch: new MockUniverse().fetch,
+				endpoint: 'https://h:8089'
 			}),
 			{
 				async connect(): Promise<MailboxStream> {

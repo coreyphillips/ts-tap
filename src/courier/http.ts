@@ -14,8 +14,20 @@ export class CourierHttpError extends TapError {
 
 export interface CourierHttpOptions {
 	fetch: CourierFetch;
-	/** REST endpoint, for example http://127.0.0.1:8089 in a private regtest. */
+	/**
+	 * tapd's REST endpoint for this courier, for example http://127.0.0.1:8089
+	 * in a private regtest. The courier URI names tapd's gRPC listener, which
+	 * does not serve REST, so the URI's own host and port are never used.
+	 * Takes precedence over `resolveEndpoint`.
+	 */
 	endpoint?: string;
+	/**
+	 * Maps a courier URI to its REST endpoint. `host` is the URI's host and
+	 * port, so `universerpc://u:10029` and `authmailbox+universerpc://u:10029`
+	 * can share one entry. Return undefined for a courier the application does
+	 * not know; construction then fails with `ERR_COURIER_ENDPOINT`.
+	 */
+	resolveEndpoint?: (uri: string, host: string) => string | undefined;
 	headers?: Record<string, string>;
 	retry?: RetryOptions;
 }
@@ -43,9 +55,14 @@ export class CourierHttp {
 				'expected a universe courier URI'
 			);
 		this.authMailbox = parsed.scheme === 'authmailbox+universerpc';
-		this.endpoint = (
-			options.endpoint ?? `https://${parsed.host.replace(/%/g, '%25')}`
-		).replace(/\/$/, '');
+		const endpoint =
+			options.endpoint ?? options.resolveEndpoint?.(uri, parsed.host);
+		if (typeof endpoint !== 'string')
+			throw new TapError(
+				CourierErrorCode.EndpointRequired,
+				`no REST endpoint configured for ${uri}`
+			);
+		this.endpoint = endpoint.replace(/\/$/, '');
 		if (!/^https?:\/\/[^/?#]+(?:\/[^?#]*)?$/.test(this.endpoint))
 			throw new TapError(
 				CourierErrorCode.InvalidAddress,

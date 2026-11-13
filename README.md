@@ -54,7 +54,10 @@ keeps everything in memory and is only for throwaway use: after a restart it
 has forgotten its assets and hands out keys it has already used.
 
 For sends and receives, configure a courier as shown in
-[`examples/helpers.ts`](examples/helpers.ts). The complete workflows are in
+[`examples/helpers.ts`](examples/helpers.ts). A courier URI names tapd's gRPC
+port, so the application must map it to a REST endpoint; see
+[courier endpoints](docs/beignet.md#courier-endpoints-grpc-versus-rest).
+The complete workflows are in
 [`examples/run.ts`](examples/run.ts), with the integration and persistence
 contract in the [Beignet walkthrough](docs/beignet.md).
 
