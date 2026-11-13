@@ -172,12 +172,16 @@ const fullParcel = (
 	feeRate: 2.25,
 	burn: { assetId: hex(1), amount: '1' },
 	packets: ['70736274ff'],
+	unsignedPackets: ['70736274ff00'],
 	inputs: [asset(1, 1, { reservedBy: id })],
 	inputLocators: [
 		{ assetId: hex(1), scriptKey: `02${hex(101)}`, anchorOutPoint: outPoint(1) }
 	],
 	prunedAssets: [{ anchor: outPoint(1), assets: ['00'] }],
 	template: '{"version":2}',
+	psbt: 'cHNidP8BAA==',
+	signedTx: '0200000001',
+	block: { header: hex(8, 80), height: 840001, merkleProof: 'beef' },
 	proofs: [
 		{
 			locator: {
@@ -326,36 +330,29 @@ export const storeConformanceChecks = (
 					'listAssets'
 				);
 				const p = stores.proofs;
-				await p.putProofFile(
-					first.assetId,
-					first.scriptKey,
-					Buffer.from('aa', 'hex'),
-					first.anchorOutPoint
-				);
-				await p.putProofFile(
-					second.assetId,
-					second.scriptKey,
-					Buffer.from('bb', 'hex'),
-					second.anchorOutPoint
-				);
-				same(
-					await p.getProofFile(
-						first.assetId,
-						first.scriptKey,
-						first.anchorOutPoint
-					),
-					Buffer.from('aa', 'hex'),
-					'first proof'
-				);
-				same(
-					await p.getProofFile(
-						second.assetId,
-						second.scriptKey,
-						second.anchorOutPoint
-					),
-					Buffer.from('bb', 'hex'),
-					'second proof'
-				);
+				// Proofs that share an outpoint, an asset ID or a script key.
+				const files: [string, OwnedAssetRecord, Buffer][] = [
+					['first proof', first, Buffer.from('aa', 'hex')],
+					['second proof', second, Buffer.from('bb', 'hex')],
+					[
+						'another asset at the same anchor',
+						otherAsset,
+						Buffer.from('cc', 'hex')
+					],
+					[
+						'another script key at the same anchor',
+						{ ...first, scriptKey: `02${hex(199)}` },
+						Buffer.from('dd', 'hex')
+					]
+				];
+				for (const [, a, file] of files)
+					await p.putProofFile(a.assetId, a.scriptKey, file, a.anchorOutPoint);
+				for (const [what, a, file] of files)
+					same(
+						await p.getProofFile(a.assetId, a.scriptKey, a.anchorOutPoint),
+						file,
+						what
+					);
 				same(
 					await p.getProofFile(first.assetId, first.scriptKey, outPoint(3)),
 					undefined,

@@ -92,17 +92,40 @@ export const openJournaledBackend = async (
 			else await kv.set(key, value);
 		await kv.delete(JOURNAL_KEY);
 	};
-	const pending = await kv.get(JOURNAL_KEY);
-	if (pending !== undefined) await apply(JSON.parse(pending));
+	const recover = async (): Promise<void> => {
+		const pending = await kv.get(JOURNAL_KEY);
+		if (pending !== undefined) await apply(JSON.parse(pending));
+	};
+	await recover();
 	const one = serial();
+	// A failed write can leave half of it applied, with the rest only in the
+	// journal. Finish it before anything reads, or a later write replaces
+	// the journal and the rest is lost.
+	let failed = false;
+	const finish = async (): Promise<void> => {
+		if (!failed) return;
+		await recover();
+		failed = false;
+	};
 	return {
-		get: (key) => kv.get(key),
-		keys: async (prefix) =>
-			(await kv.keys(prefix)).filter((k) => k !== JOURNAL_KEY),
+		get: async (key): Promise<string | undefined> => {
+			if (failed) await one(finish);
+			return kv.get(key);
+		},
+		keys: async (prefix): Promise<string[]> => {
+			if (failed) await one(finish);
+			return (await kv.keys(prefix)).filter((k) => k !== JOURNAL_KEY);
+		},
 		write: (writes) =>
 			one(async () => {
-				await kv.set(JOURNAL_KEY, JSON.stringify(writes));
-				await apply(writes);
+				await finish();
+				try {
+					await kv.set(JOURNAL_KEY, JSON.stringify(writes));
+					await apply(writes);
+				} catch (error) {
+					failed = true;
+					throw error;
+				}
 			})
 	};
 };
@@ -188,8 +211,9 @@ export interface KeyValueStores {
  * Every flow store and the key index counter over one backend: the
  * reference durable store. Records are JSON, proof files hex. Every
  * read-modify-write runs one at a time per backend object, and each writes
- * its record and index entries in one backend write. Another process over
- * the same data needs the host's lock (FlowLock) as well.
+ * its record and index entries in one backend write. Keep one backend
+ * object open over the data at a time: two can hand out the same key
+ * index, and a FlowLock does not cover reserveNext.
  */
 export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 	let mutex = mutexes.get(backend);

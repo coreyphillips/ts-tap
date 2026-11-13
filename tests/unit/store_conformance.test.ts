@@ -163,21 +163,22 @@ describe('store conformance runner', () => {
 });
 
 describe('journaled key-value backend', () => {
+	const rows = [1, 2, 3].map(
+		(n): OwnedAssetRecord => ({
+			assetId: n.toString(16).padStart(64, '0'),
+			scriptKey: `02${'11'.repeat(32)}`,
+			name: `a${n}`,
+			type: 0,
+			amount: '1',
+			anchorOutPoint: `${'22'.repeat(32)}:0`,
+			asset: '00'
+		})
+	);
+
 	it('applies a write cut short by a crash when it is next opened', async () => {
 		const data = new Map<string, string>();
 		const { stores } = keyValueStores(
 			await openJournaledBackend(simpleMap(data))
-		);
-		const rows = [1, 2, 3].map(
-			(n): OwnedAssetRecord => ({
-				assetId: n.toString(16).padStart(64, '0'),
-				scriptKey: `02${'11'.repeat(32)}`,
-				name: `a${n}`,
-				type: 0,
-				amount: '1',
-				anchorOutPoint: `${'22'.repeat(32)}:0`,
-				asset: '00'
-			})
 		);
 		for (const a of rows) await stores.assets.putAsset(a);
 
@@ -204,5 +205,42 @@ describe('journaled key-value backend', () => {
 		const listed = await reopened.stores.assets.listAssets();
 		expect(listed.map((a) => a.reservedBy)).deep.equal(['p', 'p', 'p']);
 		expect(await reopened.stores.assets.reserveAssets!('q', rows)).equal(false);
+	});
+
+	it('finishes a failed write before the next write replaces its journal', async () => {
+		const data = new Map<string, string>();
+		const kv = simpleMap(data);
+		let failing = false;
+		const { stores, keyIndexes } = keyValueStores(
+			await openJournaledBackend({
+				...kv,
+				set: async (k, v) => {
+					if (failing && k.startsWith('asset.reserved/')) {
+						failing = false;
+						throw new Error('transient');
+					}
+					await kv.set(k, v);
+				}
+			})
+		);
+		for (const a of rows) await stores.assets.putAsset(a);
+		failing = true;
+		await stores.assets.reserveAssets!('p', rows).then(
+			() => expect.fail('the write should have failed'),
+			(e) => expect(e.message).equal('transient')
+		);
+		await keyIndexes.reserveNext(212);
+
+		const reopened = keyValueStores(
+			await openJournaledBackend(simpleMap(data))
+		);
+		await reopened.stores.assets.releaseAssets!('p');
+		const listed = await reopened.stores.assets.listAssets();
+		expect(listed.map((a) => a.reservedBy)).deep.equal([
+			undefined,
+			undefined,
+			undefined
+		]);
+		expect(await reopened.stores.assets.reserveAssets!('q', rows)).equal(true);
 	});
 });

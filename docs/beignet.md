@@ -363,7 +363,10 @@ same scope must run one at a time. Calls with different scopes must not wait
 on each other, because a call holding one scope may take another. The
 stores do not compare and set batch or parcel state, so a writer that
 bypasses the lock is not detected
-([#42](https://github.com/coreyphillips/ts-tap/issues/42)).
+([#42](https://github.com/coreyphillips/ts-tap/issues/42)). The lock does
+not cover `keyIndexes.reserveNext`, so the counter must be atomic in the
+database itself. `store.keyValueStores` makes it atomic only within one
+backend object.
 
 A signed anchor is stored before broadcast. Retrying after a network failure
 rebroadcasts the same transaction rather than funding another one. A wait

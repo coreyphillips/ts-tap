@@ -31,6 +31,11 @@ for a test framework to run as separate tests. CI runs them against the
 in-memory stores and the reference store below
 (`tests/unit/store_conformance.test.ts`).
 
+The suite is stricter than the interface comments on one point: each list
+call must return exactly what its filter matches. Callers filter again, so
+a store that ignores a filter still works, but every send then reads every
+record.
+
 ## The reference durable store
 
 `store.keyValueStores(backend)` implements every store and the key index
@@ -55,9 +60,12 @@ file using Node's built-in `node:sqlite`. Example 7 in `examples/run.ts`
 broadcasts from a separate process over that file and completes the mint
 and send after reopening it.
 
-`keyValueStores` runs every read-modify-write one at a time per backend
-object. Two processes over the same data must also share a `FlowLock`, as
-described in [beignet.md](beignet.md#persistence-and-restart).
+`keyValueStores` runs every read-modify-write, `reserveNext` included, one
+at a time per backend object, and no further. Keep one backend object open
+over the data at a time, as example 7 does by closing the file before
+another process opens it. Two open at once can hand out the same key
+index, and a shared `FlowLock` does not prevent it because the lock does
+not cover `reserveNext`.
 
 ## Key layout
 
