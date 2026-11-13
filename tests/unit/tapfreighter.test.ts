@@ -2576,6 +2576,8 @@ describe('tapfreighter reorg safety', () => {
 		const m = await minter.finalize({ feeRate: 1 });
 		await minter.waitForConfirmation(m.batchId);
 		const before = await minter.getBatch(m.batchId);
+		// Five deep, so the orphaned height is past the safe depth once replaced.
+		chain.mine(4);
 		chain.reorgOut(decodeTx(Buffer.from(before.genesis!.signedTx!, 'hex')));
 		const minted = (await spendable(e.freighter)).filter(
 			(a) => a.name === 'reorged'
@@ -2674,9 +2676,16 @@ describe('tapfreighter reorg safety', () => {
 		const [got] = await spendable(e.receiver);
 		await verifyStored(e.receiver, [got]);
 
+		// The orphaned height is past the safe depth, but the pass still
+		// repairs it rather than retiring it by age.
+		const id = `${got.assetId}:${got.scriptKey}:${got.anchorOutPoint}`;
 		chain.reorgOut(sentTx(p));
 		chain.mine(10);
-		expect(await e.receiver.repairProofs()).deep.equal([]);
+		expect(
+			(await e.receiver.repairProofs()).map((r) => [r.id, r.error])
+		).deep.equal([[id, undefined]]);
+		await verifyStored(e.receiver, [got]);
+		chain.reorgOut(sentTx(p));
 		const locator = {
 			assetId: got.assetId,
 			scriptKey: got.scriptKey,
@@ -2684,9 +2693,7 @@ describe('tapfreighter reorg safety', () => {
 		};
 		expect(
 			(await e.receiver.repairProof(locator)).map((r) => [r.id, r.error])
-		).deep.equal([
-			[`${got.assetId}:${got.scriptKey}:${got.anchorOutPoint}`, undefined]
-		]);
+		).deep.equal([[id, undefined]]);
 		await verifyStored(e.receiver, [got]);
 		const back = await e.freighter.createAddress({
 			genesis: decodeAsset(Buffer.from(got.asset, 'hex')).genesis,
@@ -2698,5 +2705,19 @@ describe('tapfreighter reorg safety', () => {
 		await e.receiver.waitForConfirmation(sent.id);
 		await e.freighter.receive(back);
 		expect((await e.receiver.listBalances())[0].balance).equal(300n);
+	});
+
+	it('imports a receive stopped at Verified after its block was reorged out', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const addr = await address(e, 400n);
+		const p = await e.freighter.waitForConfirmation(
+			(await e.freighter.send({ addresses: [addr], feeRate: 1 })).id
+		);
+		await e.receiver.receive(addr, ReceiveState.Verified);
+		chain.reorgOut(sentTx(p));
+		expect((await e.receiver.receive(addr)).state).equal(ReceiveState.Complete);
+		const [got] = await spendable(e.receiver);
+		await verifyStored(e.receiver, [got]);
 	});
 });

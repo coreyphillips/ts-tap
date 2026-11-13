@@ -1,6 +1,11 @@
 import { TapError } from '../errors';
 import type { AnchorBlock } from '../proof/create';
-import { fileProofAt, replaceProofAt, type File } from '../proof/file';
+import {
+	fileLastProof,
+	fileProofAt,
+	replaceProofAt,
+	type File
+} from '../proof/file';
 import { newTxMerkleProof, type TxMerkleProof } from '../proof/merkle';
 import { blockHash, txid, type BlockHeader, type MsgTx } from '../proof/tx';
 import { TapgardenErrorCode } from './errors';
@@ -74,7 +79,7 @@ export class ReorgRepair {
 		private readonly chain: ChainBridge,
 		private readonly depth: number,
 		/** Which proof heights to check. Every height by default. */
-		private readonly watched: (height: number) => boolean = () => true
+		readonly watched: (height: number) => boolean = () => true
 	) {}
 
 	onBestChain(header: BlockHeader, height: number): Promise<boolean> {
@@ -107,6 +112,14 @@ export class ReorgRepair {
 	 * Returns whether anything changed. The caller verifies the result.
 	 */
 	async file(f: File): Promise<boolean> {
+		// Every other proof sits in an ancestor of the last proof's block. If
+		// that block has gone, the window says nothing, because an orphaned
+		// height ages past it while the transaction is still shallow.
+		const last = fileLastProof(f);
+		const orphaned = !(await this.onBestChain(
+			last.blockHeader,
+			last.blockHeight
+		));
 		let changed = false;
 		for (let i = 0; i < f.proofs.length; i++) {
 			const p = fileProofAt(f, i);
@@ -114,7 +127,7 @@ export class ReorgRepair {
 			for (const input of p.additionalInputs)
 				if (await this.file(input)) moved = true;
 			if (
-				this.watched(p.blockHeight) &&
+				(orphaned || this.watched(p.blockHeight)) &&
 				!(await this.onBestChain(p.blockHeader, p.blockHeight))
 			) {
 				const block = await this.block(p.anchorTx);

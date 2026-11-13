@@ -1241,7 +1241,8 @@ export class Freighter {
 	 * One pass of the reorg watcher, for hosts to run on each new block.
 	 * Checks every proof less than reorgSafeDepth deep in the stored files of
 	 * unspent assets, received ones included, and in the files of sends at
-	 * or past proof delivery. A proof whose block left the best chain moves to
+	 * or past proof delivery until the send's block is seen that deep. A file
+	 * whose last block has gone is checked at every depth. A proof whose block left the best chain moves to
 	 * the block holding its anchor transaction now, once that block is
 	 * minConfirmations deep. Each repaired file is verified before it is
 	 * stored, and a send whose files changed delivers them again. Returns
@@ -1311,7 +1312,9 @@ export class Freighter {
 			if (
 				(p.state !== SendState.TransferProofs &&
 					p.state !== SendState.Complete) ||
-				(only && !p.proofs?.some((f) => recordKey(f.locator) === only))
+				(only
+					? !p.proofs?.some((f) => recordKey(f.locator) === only)
+					: p.buried)
 			)
 				continue;
 			try {
@@ -1349,7 +1352,14 @@ export class Freighter {
 			};
 			changed = true;
 		}
-		if (!changed) return false;
+		if (!changed) {
+			if (p.block && !repair.watched(p.block.height)) {
+				p.buried = true;
+				await this.save(p);
+			}
+			return false;
+		}
+		delete p.buried;
 		// Stored before delivery, so a courier failure leaves the parcel for
 		// resume() to deliver.
 		p.state = SendState.TransferProofs;
@@ -1619,6 +1629,13 @@ export class Freighter {
 					r.state = ReceiveState.Verified;
 					await this.stores.receives.putReceive(r);
 				} else if (r.state === ReceiveState.Verified) {
+					// The block may have been reorged out since verification.
+					const repair = new ReorgRepair(this.cfg.chain, this.depth);
+					for (const f of r.proofs!) {
+						const file = decodeFile(unhex(f.file));
+						if (await repair.file(file)) f.file = hex(encodeFile(file));
+					}
+					r.file = r.proofs![0].file;
 					for (const f of r.proofs!)
 						await this.locked(() =>
 							this.importChecked(

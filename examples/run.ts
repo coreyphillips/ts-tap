@@ -262,16 +262,16 @@ export const runExamples = async (): Promise<void> => {
 		const restartGenesis = asset.decodeAsset(
 			Buffer.from(restart.asset, 'hex')
 		).genesis;
-		unwrap(await wallets[1].refreshWallet({}));
-		const reorgAddress = await a.freighter.createAddress({
+		unwrap(await wallets[0].refreshWallet({}));
+		const reorgAddress = await b.freighter.createAddress({
 			genesis: restartGenesis,
 			amount: 5n,
 			version: 1,
 			proofCourierAddr: COURIER_URI
 		});
 		const reorged = await confirmSend(
-			b,
-			await b.freighter.send({ addresses: [reorgAddress], feeRate: 1 })
+			a,
+			await a.freighter.send({ addresses: [reorgAddress], feeRate: 1 })
 		);
 		await bitcoin(
 			'invalidateblock',
@@ -279,18 +279,19 @@ export const runExamples = async (): Promise<void> => {
 			''
 		);
 		await mine();
-		const repairs = await b.freighter.repairProofs();
+		const repairs = await a.freighter.repairProofs();
 		for (const r of repairs) if (r.error) throw r.error;
 		assert.ok(repairs.some((r) => r.id === reorged.id && r.parcel));
 		assert.notEqual(
-			(await b.freighter.getParcel(reorged.id)).block!.header,
+			(await a.freighter.getParcel(reorged.id)).block!.header,
 			reorged.block!.header
 		);
-		await a.freighter.receive(reorgAddress);
-		assert.equal(await balance(a, restart.assetId), 15n);
-		const after = await b.freighter.send({
+		await b.freighter.receive(reorgAddress);
+		assert.equal(await balance(b, restart.assetId), 5n);
+		unwrap(await wallets[0].refreshWallet({}));
+		const after = await a.freighter.send({
 			addresses: [
-				await a.freighter.createAddress({
+				await b.freighter.createAddress({
 					genesis: restartGenesis,
 					amount: 1n,
 					version: 1,
@@ -299,7 +300,7 @@ export const runExamples = async (): Promise<void> => {
 			],
 			feeRate: 1
 		});
-		await confirmSend(b, after);
+		await confirmSend(a, after);
 		console.log('8. Reorg after a transfer repaired and spent passed.');
 		assert.ok((await bitcoin<number>('getblockcount')) > 101);
 	} finally {

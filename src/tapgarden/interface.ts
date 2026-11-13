@@ -173,6 +173,8 @@ export interface MintBatch {
 	genesis?: GenesisRecord;
 	/** Set from Confirmed on. */
 	block?: { header: string; height: number; merkleProof: string };
+	/** Set once the reorg pass sees `block` on the best chain reorgSafeDepth deep. */
+	buried?: boolean;
 }
 
 /** A group this wallet can issue into. */

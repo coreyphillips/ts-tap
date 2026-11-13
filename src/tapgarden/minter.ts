@@ -909,8 +909,8 @@ export class Minter {
 
 	/**
 	 * One pass of the reorg watcher, for hosts to run on each new block.
-	 * Every finalized batch whose block is less than reorgSafeDepth deep has
-	 * its header checked against the best chain. A batch whose block was
+	 * Every finalized batch has its header checked against the best chain
+	 * until the pass sees it there reorgSafeDepth deep. A batch whose block was
 	 * replaced waits for the genesis transaction to reach minConfirmations
 	 * again, then its proofs are rebuilt against the new block, verified,
 	 * stored and published again. Returns the batches it rebuilt or failed
@@ -919,14 +919,11 @@ export class Minter {
 	async repairProofs(): Promise<BatchRepair[]> {
 		const tip = await this.cfg.chain.currentHeight();
 		const watched = (await this.stores.batches.listBatches()).filter(
-			(b) =>
-				b.state === BatchState.Finalized &&
-				b.block &&
-				tip - b.block.height + 1 < this.safeDepth
+			(b) => b.state === BatchState.Finalized && b.block && !b.buried
 		);
 		const out = await Promise.all(
 			watched.map((b) =>
-				this.repairBatch(b.id).then(
+				this.checkBatch(b.id, tip).then(
 					(changed) => (changed ? { batchId: b.id } : undefined),
 					(error: unknown) => ({ batchId: b.id, error })
 				)
@@ -941,6 +938,11 @@ export class Minter {
 	 * does. Returns whether it rebuilt them.
 	 */
 	repairBatch(batchId: string): Promise<boolean> {
+		return this.checkBatch(batchId);
+	}
+
+	/** With `tip`, a batch seen on the best chain reorgSafeDepth deep is marked buried. */
+	private checkBatch(batchId: string, tip?: number): Promise<boolean> {
 		return this.locked(batchId, async () => {
 			const b = await this.getBatch(batchId);
 			if (b.state !== BatchState.Finalized || !b.block)
@@ -952,7 +954,15 @@ export class Minter {
 					() => true,
 					() => false
 				);
-			if (onChain) return false;
+			if (onChain) {
+				// Never retired by age alone: an orphaned block's old height
+				// says nothing about how deep the transaction is now.
+				if (tip !== undefined && tip - stored.height + 1 >= this.safeDepth) {
+					b.buried = true;
+					await this.save(b);
+				}
+				return false;
+			}
 			const tx = this.signedTx(b);
 			const block = await buriedBlock(this.cfg.chain, tx, this.depth);
 			const minted = await this.mintingProofs(b, tx, block);
@@ -972,6 +982,7 @@ export class Minter {
 				height: block.height,
 				merkleProof: hex(encodeTxMerkleProof(anchorMerkleProof(block)))
 			};
+			delete b.buried;
 			await this.save(b);
 			return true;
 		});

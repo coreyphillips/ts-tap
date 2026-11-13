@@ -127,6 +127,8 @@ export interface SendParcel {
 	psbt?: string;
 	signedTx?: string;
 	block?: { header: string; height: number; merkleProof: string };
+	/** Set once the reorg pass sees `block` on the best chain reorgSafeDepth deep. */
+	buried?: boolean;
 	proofs?: {
 		locator: ProofLocator;
 		file: string;
