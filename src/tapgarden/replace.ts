@@ -79,10 +79,11 @@ export const findConflict = async (
 
 /**
  * Waits until one of `versions` is buried `depth` deep, findConflict finds
- * a conflicting spend, or `woken` resolves. Conflicts are looked for at the
- * start and then every `interval` ms. A version whose wait rejects drops
- * out, and the wait rejects only once every version has. Waits that lose
- * the race are left to settle on their own: a chain bridge cannot cancel them.
+ * a conflicting spend, `stale` reports that the stored record moved on, or
+ * `woken` resolves. Conflicts and staleness are checked at the start and
+ * then every `interval` ms. A version whose wait rejects drops out, and the
+ * wait rejects only once every version has. Waits that lose the race are
+ * left to settle on their own: a chain bridge cannot cancel them.
  */
 export const watchVersions = (
 	chain: ChainBridge,
@@ -92,6 +93,8 @@ export const watchVersions = (
 		interval: number;
 		woken: Promise<void>;
 		scripts?: ReadonlyMap<string, Buffer>;
+		/** Whether the stored record differs from `versions`, as after a bump by another coordinator. */
+		stale?: () => Promise<boolean>;
 	}
 ): Promise<VersionsOutcome> =>
 	new Promise((resolve, reject) => {
@@ -119,7 +122,7 @@ export const watchVersions = (
 				}
 			);
 		void opts.woken.then(() => finish(() => resolve({ kind: 'woken' })));
-		if (!chain.confirmedSpend) return;
+		if (!chain.confirmedSpend && !opts.stale) return;
 		const check = async (): Promise<void> => {
 			if (done) return;
 			try {
@@ -134,6 +137,8 @@ export const watchVersions = (
 			} catch {
 				// A failed lookup is tried again at the next interval.
 			}
+			if (await opts.stale?.().catch(() => false))
+				return finish(() => resolve({ kind: 'woken' }));
 			if (!done) timer = setTimeout(() => void check(), opts.interval);
 		};
 		void check();

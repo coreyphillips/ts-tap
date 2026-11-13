@@ -306,8 +306,9 @@ export interface FreighterConfig {
 	reorgSafeDepth?: number;
 	/**
 	 * Milliseconds between checks, while a send's anchor transaction waits to
-	 * confirm, for a conflicting spend of its asset inputs. Needs the chain's
-	 * confirmedSpend. DEFAULT_CONFLICT_CHECK_INTERVAL by default.
+	 * confirm, for a conflicting spend of its asset inputs (which needs the
+	 * chain's confirmedSpend) and for a version another coordinator stored.
+	 * DEFAULT_CONFLICT_CHECK_INTERVAL by default.
 	 */
 	conflictCheckInterval?: number;
 	/** Taproot Asset address prefix, defaults to taprt for regtest. */

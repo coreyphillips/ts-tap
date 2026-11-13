@@ -311,8 +311,8 @@ describe('fee bumping', () => {
 	it('finds a version a restarted freighter did not wait on', async () => {
 		const e = await setup();
 		const { sent, done } = await stuck(e);
-		// A bump through another coordinator does not wake this wait, so the
-		// confirmed spend of its input looks like a conflict until settled.
+		// A bump through another coordinator does not wake this wait at once,
+		// so the confirmed spend of its input can look like a conflict until settled.
 		const other = new Freighter(e.cfg);
 		const bumped = await other.bumpFee(sent.id, 3);
 		const replacement = decodeTx(Buffer.from(bumped.signedTx!, 'hex'));
@@ -401,8 +401,8 @@ describe('fee bumping', () => {
 		const { sent, done } = await stuck(e);
 		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
 		const fee = formatOutPoint(original.txIn[original.txIn.length - 1].prevOut);
-		// Another coordinator's bump does not wake this wait, which still
-		// counts the original fee input as shared by every version.
+		// Another coordinator's bump does not wake this wait at once, so it
+		// can still count the original fee input as shared by every version.
 		const bumped = await new Freighter(e.cfg).bumpFee(sent.id, 3);
 		const replacement = decodeTx(Buffer.from(bumped.signedTx!, 'hex'));
 		expect(
@@ -465,6 +465,38 @@ describe('fee bumping', () => {
 		await expectProvenIn(e, p, original);
 	});
 
+	it('completes a wait on a replacement another coordinator made, without confirmedSpend', async () => {
+		const e = await setup();
+		e.chain.confirmedSpend = undefined as never;
+		const { sent, done } = await stuck(e);
+		const bumped = await new Freighter(e.cfg).bumpFee(sent.id, 3);
+		const replacement = decodeTx(Buffer.from(bumped.signedTx!, 'hex'));
+		e.chain.allow(replacement);
+		await expectProvenIn(e, await done, replacement);
+	});
+
+	it('reports a failure to protect the anchors when a bumped send resumes', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		await e.freighter.bumpFee(sent.id, 5);
+		const failure = new Error('protect failed');
+		Object.assign(e.wallet, {
+			protectAnchor: async (): Promise<void> => {
+				throw failure;
+			}
+		});
+		try {
+			await new Freighter(e.cfg).waitForConfirmation(sent.id);
+			expect.fail('waited');
+		} catch (error) {
+			expect(error).to.equal(failure);
+		}
+	});
+
 	it('broadcasts a saved CPFP child again when the send resumes', async () => {
 		const e = await setup();
 		e.chain.hold = true;
@@ -508,6 +540,85 @@ describe('mint fee bumping', () => {
 			done
 		};
 	};
+
+	const otherMinter = (e: Awaited<ReturnType<typeof setup>>): Minter =>
+		new Minter({
+			keyRing: e.cfg.keyRing,
+			signer: e.cfg.signer,
+			wallet: e.wallet,
+			chain: e.chain,
+			stores: e.cfg.stores,
+			conflictCheckInterval: 5
+		});
+
+	/** A batch broadcast with no wait in flight. */
+	const sentMint = async (): Promise<{
+		e: Awaited<ReturnType<typeof setup>>;
+		batchId: string;
+	}> => {
+		const e = await setup();
+		e.chain.hold = true;
+		await e.minter.queue({ name: 'sent', type: AssetType.Normal, amount: 5n });
+		return { e, batchId: (await e.minter.finalize({ feeRate: 1 })).batchId };
+	};
+
+	it('abandons a signed batch at Committed whose rebroadcast a confirmed conflict rejects', async () => {
+		const { e, batchId } = await sentMint();
+		// Sent, then storing Broadcast failed.
+		const b = (await e.cfg.stores.batches.getBatch(batchId))!;
+		await e.cfg.stores.batches.putBatch({ ...b, state: BatchState.Committed });
+		const tx = decodeTx(Buffer.from(b.genesis!.signedTx!, 'hex'));
+		e.chain.spends.set(formatOutPoint(tx.txIn[0].prevOut), {
+			txid: hash('other'),
+			height: await e.chain.currentHeight()
+		});
+		e.wallet.reject = new Error('bad-txns-inputs-missingorspent');
+		e.wallet.released = [];
+		try {
+			await otherMinter(e).waitForConfirmation(batchId);
+			expect.fail('minted');
+		} catch (error) {
+			expect(isTapError(error, TapgardenErrorCode.BatchAbandoned)).to.equal(
+				true
+			);
+		}
+		expect((await e.minter.getBatch(batchId)).state).to.equal(
+			BatchState.Abandoned
+		);
+		expect(e.wallet.released).to.include(`mint:${batchId}`);
+	});
+
+	it('completes a wait on a replacement another minter made, without confirmedSpend', async () => {
+		const { e, batchId } = await sentMint();
+		e.chain.confirmedSpend = undefined as never;
+		const done = e.minter.waitForConfirmation(batchId);
+		done.catch(() => undefined);
+		await new Promise((res) => setTimeout(res, 20));
+		await otherMinter(e).bumpFee(batchId, 4);
+		const after = await e.minter.getBatch(batchId);
+		const replacement = decodeTx(Buffer.from(after.genesis!.signedTx!, 'hex'));
+		e.chain.allow(replacement);
+		const result = await done;
+		expect(result.state).to.equal(BatchState.Finalized);
+		expect(result.anchorOutPoint.hash.equals(txid(replacement))).to.equal(true);
+	});
+
+	it('reports a failure to protect the anchor when a bumped batch resumes', async () => {
+		const { e, batchId } = await sentMint();
+		await e.minter.bumpFee(batchId, 4);
+		const failure = new Error('protect failed');
+		Object.assign(e.wallet, {
+			protectAnchor: async (): Promise<void> => {
+				throw failure;
+			}
+		});
+		try {
+			await otherMinter(e).waitForConfirmation(batchId);
+			expect.fail('waited');
+		} catch (error) {
+			expect(error).to.equal(failure);
+		}
+	});
 
 	it('replaces a genesis transaction keeping the genesis point and asset IDs', async () => {
 		const { e, batchId, assetIds, done } = await stuckMint();

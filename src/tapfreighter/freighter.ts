@@ -776,7 +776,12 @@ export class Freighter {
 					interval:
 						this.cfg.conflictCheckInterval ?? DEFAULT_CONFLICT_CHECK_INTERVAL,
 					woken: sleep.woken,
-					scripts: this.inputScripts(p)
+					scripts: this.inputScripts(p),
+					// Another coordinator's bump or settlement wakes no wait here.
+					stale: async () => {
+						const now = await this.stores.parcels.getParcel(p.id);
+						return now?.state !== p.state || now.signedTx !== p.signedTx;
+					}
 				}
 			);
 		} finally {
@@ -1351,17 +1356,23 @@ export class Freighter {
 	 *
 	 * A rejected broadcast may still have reached the network, so the
 	 * anchors are protected then too. That attempt can fail for a wallet that
-	 * never saw the transaction, and the broadcast error is the one reported.
+	 * never saw the transaction, and the broadcast error is the one reported
+	 * unless `rejected` returns. Returns whether the wallet accepted it.
 	 */
-	private async broadcast(p: SendParcel): Promise<void> {
+	private async broadcast(
+		p: SendParcel,
+		rejected = (error: unknown): Promise<void> => Promise.reject(error)
+	): Promise<boolean> {
 		const tx = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
 		try {
 			await this.cfg.wallet.broadcast(tx);
 		} catch (err) {
 			await this.protect(p, tx).catch(() => undefined);
-			throw err;
+			await rejected(err);
+			return false;
 		}
 		await this.protect(p, tx);
+		return true;
 	}
 	/**
 	 * Sends the current version again, then its saved CPFP children. A
@@ -1370,9 +1381,7 @@ export class Freighter {
 	 * may have confirmed, and the wait recognises that and conflicts alike.
 	 */
 	private async rebroadcast(p: SendParcel): Promise<void> {
-		try {
-			await this.broadcast(p);
-		} catch (error) {
+		const sent = await this.broadcast(p, async (error) => {
 			if (p.replaced?.length) return;
 			const spent = await sharedInputSpent(
 				this.cfg.chain,
@@ -1380,8 +1389,8 @@ export class Freighter {
 				this.inputScripts(p)
 			).catch(() => false);
 			if (!spent) throw error;
-			return;
-		}
+		});
+		if (!sent) return;
 		const parent = txid(decodeTx(unhex(p.signedTx!)));
 		for (const child of p.children ?? []) {
 			const tx = decodeTx(unhex(child));

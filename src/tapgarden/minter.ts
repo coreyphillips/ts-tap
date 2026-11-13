@@ -122,8 +122,9 @@ export interface MinterConfig {
 	anchorValue?: bigint;
 	/**
 	 * Milliseconds between checks, while a genesis transaction waits to
-	 * confirm, for a conflicting spend of its genesis point. Needs the chain's
-	 * confirmedSpend. {@link DEFAULT_CONFLICT_CHECK_INTERVAL} by default.
+	 * confirm, for a conflicting spend of its genesis point (which needs the
+	 * chain's confirmedSpend) and for a version another coordinator stored.
+	 * {@link DEFAULT_CONFLICT_CHECK_INTERVAL} by default.
 	 */
 	conflictCheckInterval?: number;
 	/** Optional issuance proof publisher, retried until successful. */
@@ -678,7 +679,15 @@ export class Minter {
 				{
 					interval:
 						this.cfg.conflictCheckInterval ?? DEFAULT_CONFLICT_CHECK_INTERVAL,
-					woken: sleep.woken
+					woken: sleep.woken,
+					// Another coordinator's bump or settlement wakes no wait here.
+					stale: async () => {
+						const now = await this.stores.batches.getBatch(b.id);
+						return (
+							now?.state !== b.state ||
+							now.genesis?.signedTx !== b.genesis?.signedTx
+						);
+					}
 				}
 			);
 		} finally {
@@ -753,20 +762,9 @@ export class Minter {
 					break;
 				case BatchState.Broadcast:
 					// The transaction may have left the mempool since a previous
-					// call sent it, and nothing else sends it again. A rejection
-					// is left to the wait once bumped, or once a confirmed spend
-					// of an input every version shares explains it: a version
-					// may have confirmed, and the wait recognises that and
-					// conflicts alike.
+					// call sent it, and nothing else sends it again.
 					if (!sent && rebroadcast)
-						await this.publish(b).catch(async (error) => {
-							if (this.genesisOf(b).replaced?.length) return;
-							const spent = await sharedInputSpent(
-								this.cfg.chain,
-								this.versions(b).map((v) => decodeTx(unhex(v.signedTx)))
-							).catch(() => false);
-							if (!spent) throw error;
-						});
+						await this.publish(b, (error) => this.rejected(b, error));
 					// advance() waits outside the lock.
 					return;
 				case BatchState.Confirmed:
@@ -939,6 +937,9 @@ export class Minter {
 	// first broadcast, so a restart broadcasts the same one again.
 	private async broadcast(b: MintBatch): Promise<void> {
 		const g = this.genesisOf(b);
+		// A stored signed transaction may already be on the network: a
+		// previous call can have sent it and failed to store Broadcast.
+		const resent = Boolean(g.signedTx);
 		if (!g.signedTx) {
 			const tx = await this.cfg.wallet.signGenesis(g.psbt);
 			this.checkGenesisTx(b, tx);
@@ -949,17 +950,38 @@ export class Minter {
 			g.signedTx = hex(encodeTx(tx));
 			await this.save(b);
 		}
-		await this.publish(b);
+		if (resent) await this.publish(b, (error) => this.rejected(b, error));
+		else await this.publish(b);
 		b.state = BatchState.Broadcast;
 		await this.save(b);
+	}
+
+	/**
+	 * Decides a rejected broadcast of a transaction that may already be on
+	 * the network. It is left to the wait once bumped, or once a confirmed
+	 * spend of an input every version shares explains it: a version may have
+	 * confirmed, and the wait recognises that and conflicts alike.
+	 */
+	private async rejected(b: MintBatch, error: unknown): Promise<void> {
+		if (this.genesisOf(b).replaced?.length) return;
+		const spent = await sharedInputSpent(
+			this.cfg.chain,
+			this.versions(b).map((v) => decodeTx(unhex(v.signedTx)))
+		).catch(() => false);
+		if (!spent) throw error;
 	}
 
 	// A wallet that sees the new anchor could spend it before its proofs are
 	// stored, so it is protected as soon as it is broadcast. A batch with a
 	// signed transaction cannot be cancelled, so there is no abandon to undo.
 	// A rejected broadcast may still have reached the network, so the anchor
-	// is protected then too, and the broadcast error is the one reported.
-	private async publish(b: MintBatch): Promise<void> {
+	// is protected then too, and the broadcast error is the one reported
+	// unless `rejected` returns. After an accepted broadcast, a failure to
+	// protect is always thrown.
+	private async publish(
+		b: MintBatch,
+		rejected = (error: unknown): Promise<void> => Promise.reject(error)
+	): Promise<void> {
 		const tx = this.signedTx(b);
 		const protect = async (): Promise<void> =>
 			this.cfg.wallet.protectAnchor?.(
@@ -972,7 +994,7 @@ export class Minter {
 			await this.cfg.wallet.broadcast(tx);
 		} catch (err) {
 			await protect().catch(() => undefined);
-			throw err;
+			return rejected(err);
 		}
 		await protect();
 	}
