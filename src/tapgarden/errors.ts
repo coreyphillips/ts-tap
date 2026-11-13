@@ -35,6 +35,8 @@ export const TapgardenErrorCode = {
 	MissingSeedling: 'ERR_TAPGARDEN_MISSING_SEEDLING',
 	/** No proof file is stored for the asset ID and script key. */
 	ProofNotFound: 'ERR_TAPGARDEN_PROOF_NOT_FOUND',
+	/** More than one anchor holds the asset ID and script key, so an export must name one. */
+	AmbiguousProof: 'ERR_TAPGARDEN_AMBIGUOUS_PROOF',
 	/** The key ring returned a key that already identifies a stored batch. */
 	KeyReused: 'ERR_TAPGARDEN_KEY_REUSED',
 	/** The batch was cancelled and will never be minted. */

@@ -17,7 +17,9 @@ import { computeTaprootScript } from '../../src/tapscript/tx';
 import { AddressVersion, type TapAddress } from '../../src/address';
 import { AssetType, type OutPoint } from '../../src/asset/types';
 import { decodeAsset } from '../../src/asset/codec';
-import { parseOutPoint } from '../../src/asset/genesis';
+import { formatOutPoint, parseOutPoint } from '../../src/asset/genesis';
+import type { AnchorBlock } from '../../src/proof/create';
+import { proofOutPoint } from '../../src/proof/proof';
 import { encodeTx, decodeTx, txid, type MsgTx } from '../../src/proof/tx';
 import { TapsendErrorCode, type AnchorTemplate } from '../../src/tapsend';
 import {
@@ -38,7 +40,9 @@ import {
 	Minter,
 	memoryMintStores,
 	bip86ScriptKey,
-	keyFromRecord
+	keyFromRecord,
+	TapgardenErrorCode,
+	type OwnedAssetRecord
 } from '../../src/tapgarden';
 import { FakeWallet, FakeChain, TestKeys } from './tapgarden_fixtures';
 
@@ -1734,5 +1738,244 @@ describe('tapfreighter cancellation', () => {
 		store.releaseAssets = release;
 		expect(await new Freighter(e.cfg).resume()).deep.equal([]);
 		expect(e.wallet.broadcastTxids().size).equal(sent);
+	});
+});
+
+describe('tapfreighter flow state', () => {
+	const rejection = async (pending: Promise<unknown>): Promise<unknown> => {
+		try {
+			await pending;
+		} catch (error) {
+			return error;
+		}
+		return expect.fail('resolved');
+	};
+	const anchorOf = (file: Buffer): string =>
+		formatOutPoint(proofOutPoint(fileLastProof(decodeFile(file))));
+	const displayTxid = (tx: MsgTx): string =>
+		Buffer.from(txid(tx)).reverse().toString('hex');
+
+	it('keeps a change made to an input record between selection and confirmation', async () => {
+		const e = await env();
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const selected = await e.freighter.advance(p.id, SendState.VirtualSign);
+		const [input] = selected.inputs!;
+		const find = async (): Promise<OwnedAssetRecord> =>
+			(await e.cfg.stores.assets.listAssets()).find(
+				(a) => a.anchorOutPoint === input.anchorOutPoint
+			)!;
+		await e.cfg.stores.assets.putAsset({ ...(await find()), name: 'renamed' });
+		await e.freighter.advance(p.id);
+		const after = await find();
+		expect(after.name).equal('renamed');
+		expect(after.spent).equal(true);
+		expect(after.reservedBy).equal(undefined);
+	});
+
+	it('exports the proof of the current anchor of a passive asset from Minter and Freighter', async () => {
+		const e = await env(1, true);
+		const p = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(p.id);
+		const records = (await e.freighter.listAssets()).filter(
+			(a) => a.name === 'passive'
+		);
+		expect(records).length(2);
+		const old = records.find((a) => a.spent)!;
+		const live = records.find((a) => !a.spent)!;
+		const id = Buffer.from(live.assetId, 'hex');
+		const key = Buffer.from(live.scriptKey, 'hex');
+		// The restored store gets the current file first, so a store that
+		// answered with its newest match would export the spent anchor.
+		const stores = memoryFreighterStores();
+		const restored = new Freighter({ ...e.cfg, stores });
+		await restored.importProof(
+			await e.freighter.exportProof(id, key, live.anchorOutPoint)
+		);
+		await restored.importProof(
+			await e.minter.exportProof(id, key, old.anchorOutPoint)
+		);
+		for (const exporter of [
+			e.minter,
+			e.freighter,
+			restored,
+			new Minter({ ...e.cfg, wallet: e.wallet, stores })
+		]) {
+			expect(anchorOf(await exporter.exportProof(id, key))).equal(
+				live.anchorOutPoint
+			);
+			expect(
+				anchorOf(await exporter.exportProof(id, key, old.anchorOutPoint))
+			).equal(old.anchorOutPoint);
+		}
+	});
+
+	it('refuses to guess between two unspent anchors of one asset and script key', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		for (const next of [false, true]) {
+			const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			await e.freighter.waitForConfirmation(p.id);
+			await (next ? e.receiver.receiveNext(addr) : e.receiver.receive(addr));
+		}
+		const held = await e.receiver.listAssets();
+		expect(held).length(2);
+		const id = Buffer.from(held[0].assetId, 'hex');
+		const key = Buffer.from(held[0].scriptKey, 'hex');
+		const minter = new Minter({ ...e.receiverCfg, wallet: e.wallet });
+		expect(
+			isTapError(
+				await rejection(e.receiver.exportProof(id, key)),
+				TapfreighterErrorCode.AmbiguousProof
+			)
+		).equal(true);
+		expect(
+			isTapError(
+				await rejection(minter.exportProof(id, key)),
+				TapgardenErrorCode.AmbiguousProof
+			)
+		).equal(true);
+		for (const a of held) {
+			expect(
+				anchorOf(await e.receiver.exportProof(id, key, a.anchorOutPoint))
+			).equal(a.anchorOutPoint);
+			expect(
+				anchorOf(await minter.exportProof(id, key, a.anchorOutPoint))
+			).equal(a.anchorOutPoint);
+		}
+	});
+
+	it('protects the anchors a send, a burn and a mint create before waiting for them to confirm', async () => {
+		const e = await env(1, true);
+		const log: string[] = [];
+		e.cfg.wallet.protectAnchor = async (op): Promise<void> => {
+			log.push(`protect ${op}`);
+		};
+		const chain = e.cfg.chain;
+		const wait = chain.waitForConfirmation.bind(chain);
+		chain.waitForConfirmation = async (tx): Promise<AnchorBlock> => {
+			log.push(`wait ${displayTxid(tx)}`);
+			return wait(tx);
+		};
+		const protectedBeforeWait = (id: string): string[] => {
+			const at = log.indexOf(`wait ${id}`);
+			expect(at).greaterThan(-1);
+			return [
+				...new Set(
+					log
+						.slice(0, at)
+						.filter((l) => l.startsWith(`protect ${id}:`))
+						.map((l) => l.slice('protect '.length))
+				)
+			].sort();
+		};
+		/** Anchors of `id` whose internal key the sender's store records as its own. */
+		const owned = async (id: string): Promise<string[]> =>
+			[
+				...new Set(
+					(await e.freighter.listAssets())
+						.filter(
+							(a) =>
+								a.anchorOutPoint.startsWith(`${id}:`) && a.anchorKeyDescriptor
+						)
+						.map((a) => a.anchorOutPoint)
+				)
+			].sort();
+
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const sendId = displayTxid(decodeTx(Buffer.from(sent.signedTx!, 'hex')));
+		await e.freighter.waitForConfirmation(sent.id);
+		const atSend = (await e.freighter.listAssets()).filter((a) =>
+			a.anchorOutPoint.startsWith(`${sendId}:`)
+		);
+		// The receiver's output is in the store but its anchor key is not ours.
+		expect(atSend.some((a) => !a.anchorKeyDescriptor)).equal(true);
+		expect(await owned(sendId)).not.empty;
+		expect(protectedBeforeWait(sendId)).deep.equal(await owned(sendId));
+
+		const [flow] = (await e.freighter.listBalances()).filter(
+			(b) => b.name === 'flow asset'
+		);
+		const burn = await e.freighter.burn({
+			assetId: Buffer.from(flow.assetId, 'hex'),
+			amount: 100n,
+			feeRate: 1
+		});
+		const burnId = displayTxid(decodeTx(Buffer.from(burn.signedTx!, 'hex')));
+		await e.freighter.waitForConfirmation(burn.id);
+		expect(
+			(await e.freighter.listAssets()).some(
+				(a) =>
+					a.anchorOutPoint.startsWith(`${burnId}:`) &&
+					a.spent &&
+					a.anchorKeyDescriptor
+			)
+		).equal(true);
+		expect(protectedBeforeWait(burnId)).deep.equal(await owned(burnId));
+
+		await e.minter.queue({
+			name: 'later',
+			type: AssetType.Normal,
+			amount: 5n
+		});
+		const mint = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(mint.batchId);
+		const anchor = formatOutPoint(mint.anchorOutPoint);
+		expect(protectedBeforeWait(anchor.split(':')[0])).deep.equal([anchor]);
+	});
+
+	it('protects new anchors when a send or mint broadcast fails after reaching the wallet', async () => {
+		const e = await env(1, true);
+		const protects: string[] = [];
+		e.cfg.wallet.protectAnchor = async (op): Promise<void> => {
+			protects.push(op);
+		};
+		const base = e.wallet.broadcast.bind(e.wallet);
+		e.wallet.broadcast = async (tx): Promise<void> => {
+			await base(tx);
+			throw new Error('connection lost after broadcast');
+		};
+		const lastId = (): string => displayTxid(e.wallet.broadcasts.at(-1)!);
+		const protectedOf = (id: string): string[] =>
+			[...new Set(protects.filter((op) => op.startsWith(`${id}:`)))].sort();
+
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		await rejection(e.freighter.advance(p.id));
+		const sendId = lastId();
+		const atSend = protectedOf(sendId);
+
+		await e.minter.queue({ name: 'later', type: AssetType.Normal, amount: 5n });
+		await rejection(e.minter.finalize({ feeRate: 1 }));
+		const mintId = lastId();
+		const atMint = protectedOf(mintId);
+
+		e.wallet.broadcast = base;
+		await e.freighter.waitForConfirmation(p.id);
+		const owned = [
+			...new Set(
+				(await e.freighter.listAssets())
+					.filter(
+						(a) =>
+							a.anchorOutPoint.startsWith(`${sendId}:`) && a.anchorKeyDescriptor
+					)
+					.map((a) => a.anchorOutPoint)
+			)
+		].sort();
+		expect(owned).not.empty;
+		expect(atSend).deep.equal(owned);
+
+		const [mint] = await e.minter.resume();
+		expect(atMint).deep.equal([formatOutPoint(mint.anchorOutPoint)]);
 	});
 });

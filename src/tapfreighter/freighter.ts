@@ -45,10 +45,12 @@ import {
 	decodeTx,
 	encodeBlockHeader,
 	encodeTx,
-	txid
+	txid,
+	type MsgTx
 } from '../proof/tx';
 import { verifyFile } from '../proof/verify';
 import type { VerifierContext } from '../proof/verifier';
+import { exportAnchors } from '../tapgarden/anchors';
 import { bip86ScriptKey, keyFromRecord, keyRecord } from '../tapgarden/genesis';
 import {
 	TAPROOT_ASSETS_KEY_FAMILY,
@@ -891,10 +893,46 @@ export class Freighter {
 		// finalization. The proof uses the resulting final transaction ID.
 		validateAnchorOutputs({ ...template, tx: final }, packets);
 	}
-	private broadcast(p: SendParcel): Promise<void> {
-		return this.cfg.wallet.broadcast(
-			decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)))
+	/**
+	 * Broadcasts, then protects every anchor the wallet will own: those with
+	 * its anchor key (change, passive, tombstone and burn) and those paying
+	 * its own receive addresses. A wallet that sees them could otherwise
+	 * spend one before the proofs are stored. Only a parcel stored at
+	 * Broadcast or later gets here, and cancel() refuses those, so there is
+	 * no abandon that would need to release them.
+	 *
+	 * A rejected broadcast may still have reached the network, so the
+	 * anchors are protected then too. That attempt can fail for a wallet that
+	 * never saw the transaction, and the broadcast error is the one reported.
+	 */
+	private async broadcast(p: SendParcel): Promise<void> {
+		const tx = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
+		try {
+			await this.cfg.wallet.broadcast(tx);
+		} catch (err) {
+			await this.protect(p, tx).catch(() => undefined);
+			throw err;
+		}
+		await this.protect(p, tx);
+	}
+	private async protect(p: SendParcel, tx: MsgTx): Promise<void> {
+		if (!this.cfg.wallet.protectAnchor) return;
+		const receiveKeys = (await this.stores.receives.listReceives()).map((r) =>
+			unhex(r.anchorKey.pubKey).subarray(1)
 		);
+		const owned = new Set<string>();
+		for (const pkt of this.packets(p))
+			for (const o of pkt.outputs) {
+				const key = o.anchorOutputInternalKey?.subarray(1);
+				if (
+					o.anchorOutputBip32Derivation.length > 0 ||
+					(key && receiveKeys.some((k) => k.equals(key)))
+				)
+					owned.add(
+						formatOutPoint({ hash: txid(tx), index: o.anchorOutputIndex })
+					);
+			}
+		for (const op of owned) await this.cfg.wallet.protectAnchor(op);
 	}
 	private async confirm(p: SendParcel): Promise<void> {
 		const block = await this.cfg.chain.waitForConfirmation(
@@ -986,6 +1024,12 @@ export class Freighter {
 			await this.confirm(p);
 			stored = p.block!;
 		}
+		// p.inputs is a snapshot from selection. Writing it back would undo
+		// anything stored on those records since, such as a later import.
+		const current = new Map(
+			(await this.stores.assets.listAssets()).map((a) => [recordKey(a), a])
+		);
+		const inputs = (p.inputs ?? []).map((a) => current.get(recordKey(a)) ?? a);
 		const records: OwnedAssetRecord[] = [];
 		const proofs: NonNullable<SendParcel['proofs']> = [];
 		const receives = await this.stores.receives.listReceives();
@@ -1021,7 +1065,7 @@ export class Freighter {
 					.subarray(1)
 					.equals(proof.asset.scriptKey.subarray(1));
 			});
-			const existing = p.inputs?.find(
+			const existing = inputs.find(
 				(a) =>
 					a.assetId === locator.assetId && a.scriptKey === locator.scriptKey
 			);
@@ -1065,7 +1109,7 @@ export class Freighter {
 				unhex(f.file),
 				f.locator.anchorOutPoint
 			);
-		for (const a of p.inputs ?? [])
+		for (const a of inputs)
 			await this.stores.assets.putAsset({
 				...a,
 				spent: true,
@@ -1111,17 +1155,33 @@ export class Freighter {
 		p.state = SendState.Complete;
 		await this.save(p);
 	}
+	/**
+	 * The encoded proof file of an asset held at `scriptKey`. Without
+	 * `anchorOutPoint` it is the file of the one unspent record, and
+	 * AmbiguousProof is thrown when several records could be meant.
+	 */
 	async exportProof(
 		assetIdBytes: Buffer,
 		scriptKey: Buffer,
 		anchorOutPoint?: string
 	): Promise<Buffer> {
+		const key = `${hex(assetIdBytes)}:${hex(scriptKey)}`;
+		let op = anchorOutPoint;
+		if (op === undefined) {
+			const ops = await exportAnchors(
+				this.stores.assets,
+				hex(assetIdBytes),
+				hex(scriptKey)
+			);
+			if (ops.length > 1) fail(E.AmbiguousProof, key);
+			op = ops[0] ?? fail(E.ProofNotFound, key);
+		}
 		return (
 			(await this.stores.proofs.getProofFile(
 				hex(assetIdBytes),
 				hex(scriptKey),
-				anchorOutPoint
-			)) ?? fail(E.ProofNotFound)
+				op
+			)) ?? fail(E.ProofNotFound, `${key}:${op}`)
 		);
 	}
 	importProof(
