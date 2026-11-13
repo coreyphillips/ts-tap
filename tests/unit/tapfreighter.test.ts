@@ -17,6 +17,7 @@ import { computeTaprootScript } from '../../src/tapscript/tx';
 import { AddressVersion, type TapAddress } from '../../src/address';
 import { AssetType, type OutPoint } from '../../src/asset/types';
 import { decodeAsset } from '../../src/asset/codec';
+import { parseOutPoint } from '../../src/asset/genesis';
 import { encodeTx, decodeTx, txid, type MsgTx } from '../../src/proof/tx';
 import { TapsendErrorCode, type AnchorTemplate } from '../../src/tapsend';
 import {
@@ -168,6 +169,25 @@ const address = async (
 				: 'universerpc://localhost:10029'
 	});
 };
+
+/** Spends an anchor with a transaction no wallet store records. */
+const spendExternally = (
+	e: Awaited<ReturnType<typeof env>>,
+	anchorOutPoint: string
+): Promise<void> =>
+	e.wallet.broadcast({
+		version: 2,
+		txIn: [
+			{
+				prevOut: parseOutPoint(anchorOutPoint),
+				signatureScript: Buffer.alloc(0),
+				witness: [],
+				sequence: 0xffffffff
+			}
+		],
+		txOut: [{ value: 1n, pkScript: Buffer.from([0x6a]) }],
+		lockTime: 0
+	});
 
 describe('tapfreighter flows', () => {
 	it('normalizes odd-y BIP86 outputs to the canonical script key accepted by tapd', () => {
@@ -694,41 +714,96 @@ describe('tapfreighter flows', () => {
 			).equals(bytes)
 		).equal(true);
 	});
-	it('rejects coin selection after an external transaction spends the anchor', async () => {
+	it('marks an anchor spent by an external transaction and selects nothing from it', async () => {
 		const e = await env();
 		const [a] = await e.minter.listAssets();
-		const minted = decodeFile(
-			await e.freighter.exportProof(
-				Buffer.from(a.assetId, 'hex'),
-				Buffer.from(a.scriptKey, 'hex')
-			)
-		);
-		const proof = fileLastProof(minted);
-		await e.wallet.broadcast({
-			version: 2,
-			txIn: [
-				{
-					prevOut: {
-						hash: txid(proof.anchorTx),
-						index: proof.inclusionProof.outputIndex
-					},
-					signatureScript: Buffer.alloc(0),
-					witness: [],
-					sequence: 0xffffffff
-				}
-			],
-			txOut: [{ value: 1n, pkScript: Buffer.from([0x6a]) }],
-			lockTime: 0
-		});
+		await spendExternally(e, a.anchorOutPoint);
 		const addr = await address(e, 100n);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			let code = '';
+			try {
+				await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			} catch (error) {
+				code = (error as { code: string }).code;
+			}
+			expect(code).equal(TapfreighterErrorCode.InsufficientBalance);
+		}
+		expect(e.wallet.transferFunds).equal(0);
+		const [record] = await e.freighter.listAssets();
+		expect(record.spent).equal(true);
+		expect(record.spentExternally).equal(true);
+		expect(await e.freighter.listBalances()).deep.equal([]);
+	});
+	it('skips an externally spent anchor and sends from the live ones', async function () {
+		this.timeout(20_000);
+		const e = await env();
+		for (const amount of [100n, 200n, 300n]) {
+			const addr = await address(e, amount);
+			const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			await e.freighter.waitForConfirmation(p.id);
+			await e.receiver.receive(addr);
+		}
+		const held = (await e.receiver.listAssets()).filter((r) => !r.spent);
+		expect(held.map((r) => r.amount)).deep.equal(['100', '200', '300']);
+		await spendExternally(e, held[0].anchorOutPoint);
+		// The recorded balance still includes the dead 100 until a send or
+		// reconcile() finds it.
+		expect((await e.receiver.listBalances())[0].balance).equal(600n);
+		const [mine] = await e.minter.listAssets();
+		const back = (amount: bigint): Promise<TapAddress> =>
+			e.freighter.createAddress({
+				genesis: decodeAsset(Buffer.from(mine.asset, 'hex')).genesis,
+				amount,
+				proofCourierAddr: 'universerpc://localhost:10029'
+			});
+		// 550 is covered only if the spent anchor is counted.
 		let code = '';
 		try {
-			await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			await e.receiver.send({ addresses: [await back(550n)], feeRate: 1 });
 		} catch (error) {
 			code = (error as { code: string }).code;
 		}
-		expect(code).equal('tapfreighter.anchor_spent');
-		expect(e.wallet.transferFunds).equal(0);
+		expect(code).equal(TapfreighterErrorCode.InsufficientBalance);
+		expect((await e.receiver.listBalances())[0].balance).equal(500n);
+		const p = await e.receiver.send({
+			addresses: [await back(400n)],
+			feeRate: 1
+		});
+		await e.receiver.waitForConfirmation(p.id);
+		expect((await e.receiver.listBalances())[0].balance).equal(100n);
+		const dead = (await e.receiver.listAssets()).find(
+			(r) => r.anchorOutPoint === held[0].anchorOutPoint
+		)!;
+		expect(dead.spent).equal(true);
+		expect(dead.spentExternally).equal(true);
+		const spent = (await e.receiver.listAssets()).filter(
+			(r) => r.spent && !r.spentExternally
+		);
+		expect(spent.map((r) => r.anchorOutPoint).sort()).deep.equal(
+			[held[1].anchorOutPoint, held[2].anchorOutPoint].sort()
+		);
+	});
+	it('reconciles externally spent anchors and leaves those of a pending send alone', async () => {
+		const e = await env();
+		const addr = await address(e, 400n);
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		expect(p.state).equal(SendState.WaitTxConf);
+		// The pending send's own transaction spends its input anchor.
+		expect(await e.freighter.reconcile()).deep.equal([]);
+		expect((await e.freighter.listAssets()).some((r) => r.spent)).equal(false);
+		await e.freighter.waitForConfirmation(p.id);
+		const [change] = (await e.freighter.listAssets()).filter(
+			(r) => !r.spent && !r.watchOnly
+		);
+		expect(await e.freighter.reconcile()).deep.equal([]);
+		await spendExternally(e, change.anchorOutPoint);
+		const marked = await e.freighter.reconcile();
+		expect(marked.map((r) => r.anchorOutPoint)).deep.equal([
+			change.anchorOutPoint
+		]);
+		expect(marked[0].spentExternally).equal(true);
+		expect(await e.freighter.listBalances()).deep.equal([]);
+		expect(await e.freighter.reconcile()).deep.equal([]);
 	});
 	it('imports unknown ownership as watch-only and preserves distinct outpoint proofs', async () => {
 		const e = await env();

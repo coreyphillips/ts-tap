@@ -184,6 +184,12 @@ export interface OwnedAssetRecord {
 	scriptKeyTweak?: string;
 	anchorKeyDescriptor?: KeyRecord;
 	spent?: boolean;
+	/**
+	 * Set with spent when the anchor was found spent on chain by a transaction
+	 * this wallet has no record of, such as one made by another copy of the
+	 * wallet. No proof of that spend is stored.
+	 */
+	spentExternally?: boolean;
 	reservedBy?: string;
 	watchOnly?: boolean;
 	/** Encoded asset. */
