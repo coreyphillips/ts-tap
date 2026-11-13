@@ -475,7 +475,6 @@ export class Freighter {
 		if (p.state !== SendState.Cancelled) {
 			if (p.state >= SendState.Broadcast)
 				return strict ? fail(E.NotCancellable, `${id} state ${p.state}`) : p;
-			this.reservations();
 			// Cancelled is stored before anything is released. A crash in
 			// between leaves a cancelled parcel whose releases cancel() can
 			// repeat, never a live parcel whose coins another send could take.

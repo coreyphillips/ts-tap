@@ -1527,11 +1527,32 @@ describe('tapfreighter cancellation', () => {
 		const store = e.cfg.stores.assets;
 		const [owned] = await store.listAssets();
 		expect(await store.reserveAssets!('one', [owned])).equal(true);
+		const [stale] = await store.listAssets();
 		await store.putAsset({ ...owned, reservedBy: undefined });
+		await store.putAsset({ ...owned, reservedBy: 'two' });
 		await store.releaseAssets!('two');
 		expect(await reserved(e)).deep.equal(['one']);
 		await store.releaseAssets!('one');
 		await store.releaseAssets!('one');
+		// A mint replay writes back the record it read before the release.
+		await store.putAsset(stale);
 		expect(await store.listAssets()).deep.equal([owned]);
+	});
+
+	it('cancels a failed send even when the asset store cannot release', async () => {
+		const e = await env();
+		const store = e.cfg.stores.assets;
+		const release = store.releaseAssets;
+		store.releaseAssets = undefined;
+		const sent = e.wallet.broadcastTxids().size;
+		const error = await rejection(
+			e.freighter.send({ addresses: [await address(e, 400n)], feeRate: 1 })
+		);
+		expect(isTapError(error, E.InvalidState)).equal(true);
+		const [p] = await e.cfg.stores.parcels.listParcels();
+		expect(p.state).equal(SendState.Cancelled);
+		store.releaseAssets = release;
+		expect(await new Freighter(e.cfg).resume()).deep.equal([]);
+		expect(e.wallet.broadcastTxids().size).equal(sent);
 	});
 });

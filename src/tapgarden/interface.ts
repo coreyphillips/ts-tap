@@ -200,9 +200,10 @@ export interface AssetStore {
 	putGroup(g: AssetGroupRecord): Promise<void>;
 	getGroup(groupKey: string): Promise<AssetGroupRecord | undefined>;
 	/**
-	 * Upsert by full outpoint identity. A replay must never clear spent=true,
-	 * or clear an existing reservedBy while the record remains unspent. Only
-	 * releaseAssets clears the reservation of an unspent record.
+	 * Upsert by full outpoint identity. A replay must never clear spent=true.
+	 * While the record stays unspent, keep the stored reservedBy and ignore
+	 * the caller's, which may come from a stale read: only reserveAssets and
+	 * releaseAssets change it.
 	 */
 	putAsset(a: OwnedAssetRecord): Promise<void>;
 	listAssets(): Promise<OwnedAssetRecord[]>;
