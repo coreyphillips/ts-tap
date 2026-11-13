@@ -45,8 +45,7 @@ export class MemoryAssetStore implements AssetStore {
 		const key = `${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
 		const existing = parse<OwnedAssetRecord>(this.assets.get(key));
 		const value = { ...a, ...(existing?.spent ? { spent: true } : {}) };
-		if (existing?.reservedBy && !value.spent && !value.reservedBy)
-			value.reservedBy = existing.reservedBy;
+		if (!value.spent) value.reservedBy = existing?.reservedBy;
 		this.assets.set(key, JSON.stringify(value));
 	}
 
@@ -73,6 +72,13 @@ export class MemoryAssetStore implements AssetStore {
 		for (const [key, value] of updates)
 			this.assets.set(key, JSON.stringify(value));
 		return true;
+	}
+
+	async releaseAssets(parcelId: string): Promise<void> {
+		for (const [key, s] of this.assets) {
+			const { reservedBy, ...rest } = JSON.parse(s) as OwnedAssetRecord;
+			if (reservedBy === parcelId) this.assets.set(key, JSON.stringify(rest));
+		}
 	}
 
 	async listAssets(): Promise<OwnedAssetRecord[]> {

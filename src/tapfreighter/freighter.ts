@@ -3,7 +3,7 @@ import {
 	uniqueScriptKeyTweak
 } from '../courier/fragment';
 import { taprootOutputKey } from '../proof/taproot';
-import { TapError } from '../errors';
+import { isTapError, TapError } from '../errors';
 import {
 	AddressVersion,
 	addressPkScript,
@@ -51,6 +51,7 @@ import type { VerifierContext } from '../proof/verifier';
 import { bip86ScriptKey, keyFromRecord, keyRecord } from '../tapgarden/genesis';
 import {
 	TAPROOT_ASSETS_KEY_FAMILY,
+	type AssetStore,
 	type OwnedAssetRecord
 } from '../tapgarden/interface';
 import type { AssetBalance } from '../tapgarden/minter';
@@ -123,6 +124,9 @@ const locatorOf = (p: Proof): ProofLocator => ({
 	anchorOutPoint: formatOutPoint(proofOutPoint(p)),
 	...(p.asset.groupKey ? { groupKey: hex(p.asset.groupKey.groupPubKey) } : {})
 });
+
+type ReservingAssetStore = AssetStore &
+	Required<Pick<AssetStore, 'reserveAssets' | 'releaseAssets'>>;
 
 const storeLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
 
@@ -309,14 +313,30 @@ export class Freighter {
 				...(req.amounts ? { amounts: req.amounts.map(String) } : {}),
 				feeRate: req.feeRate
 			};
-			await this.save(p);
-			return p;
+			return this.enqueue(p);
 		});
 	}
-	/** Sends through broadcast. Call waitForConfirmation to finish proof delivery. */
+	/**
+	 * A write that stores the parcel and then rejects leaves the caller no id
+	 * to cancel, so resume() would run a send the caller saw fail.
+	 */
+	private enqueue(p: SendParcel): Promise<SendParcel> {
+		return this.locked(async () => {
+			try {
+				await this.save(p);
+			} catch (error) {
+				await this.save({ ...p, state: SendState.Cancelled });
+				throw error;
+			}
+			return p;
+		}, `send:${p.id}`);
+	}
+	/**
+	 * Sends through broadcast. Call waitForConfirmation to finish proof
+	 * delivery. A send that fails before Broadcast is cancelled before it throws.
+	 */
 	async send(req: SendRequest): Promise<SendParcel> {
-		const p = await this.queueSend(req);
-		return this.advance(p.id, SendState.WaitTxConf);
+		return this.dispatch((await this.queueSend(req)).id);
 	}
 	async queueBurn(req: BurnRequest): Promise<SendParcel> {
 		return this.locked(async () => {
@@ -334,83 +354,146 @@ export class Freighter {
 				feeRate: req.feeRate,
 				burn: { assetId: hex(req.assetId), amount: req.amount.toString() }
 			};
-			await this.save(p);
-			return p;
+			return this.enqueue(p);
 		});
 	}
+	/** Burns through broadcast, cancelling a burn that fails before Broadcast. */
 	async burn(req: BurnRequest): Promise<SendParcel> {
-		const p = await this.queueBurn(req);
-		return this.advance(p.id, SendState.WaitTxConf);
+		return this.dispatch((await this.queueBurn(req)).id);
+	}
+	/**
+	 * The caller who sees the error will likely send again, so a parcel left
+	 * queued would let resume() pay twice. Failing and cancelling share one
+	 * lock so nothing advances the parcel in between.
+	 */
+	private dispatch(id: string): Promise<SendParcel> {
+		return this.locked(async () => {
+			try {
+				return await this.step(id, SendState.WaitTxConf);
+			} catch (error) {
+				await this.abandon(id, false);
+				throw error;
+			}
+		}, `send:${id}`);
+	}
+	/**
+	 * Abandons a parcel that has not reached Broadcast. resume() skips it,
+	 * and its assets and fee inputs are released for other sends. Cancelling
+	 * a cancelled parcel repeats only the idempotent releases.
+	 */
+	cancel(id: string): Promise<SendParcel> {
+		return this.locked(() => this.abandon(id, true), `send:${id}`);
 	}
 	waitForConfirmation(id: string): Promise<SendParcel> {
 		return this.advance(id, SendState.Complete);
 	}
+	/** Advances every parcel that is neither complete nor cancelled. */
 	async resume(): Promise<SendParcel[]> {
 		const out: SendParcel[] = [];
-		for (const p of await this.stores.parcels.listParcels())
-			if (p.state < SendState.Complete) out.push(await this.advance(p.id));
+		for (const p of await this.stores.parcels.listParcels()) {
+			if (p.state >= SendState.Complete) continue;
+			try {
+				out.push(await this.advance(p.id));
+			} catch (error) {
+				// cancel() may have run since the listing.
+				if (!isTapError(error, E.ParcelCancelled)) throw error;
+			}
+		}
 		return out;
 	}
 	advance(
 		id: string,
 		target: SendState = SendState.Complete
 	): Promise<SendParcel> {
-		return this.locked(async () => {
-			const p = await this.getParcel(id);
-			let sent = false;
-			while (p.state < target) {
-				switch (p.state) {
-					case SendState.StartHandleAddrParcel:
-						p.state = SendState.VirtualCommitmentSelect;
-						await this.save(p);
-						break;
-					case SendState.VirtualCommitmentSelect:
-						await this.locked(() => this.select(p));
-						break;
-					case SendState.VirtualSign:
-						await this.signVirtual(p);
-						break;
-					case SendState.AnchorSign:
-						await this.signAnchor(p);
-						break;
-					case SendState.VerifyPreBroadcast:
-						this.checkAnchor(p);
-						p.state = SendState.StorePreBroadcast;
-						await this.save(p);
-						break;
-					case SendState.StorePreBroadcast:
-						await this.stores.anchors.putAnchor({
-							id: p.id,
-							signedTx: p.signedTx ?? fail(E.InvalidState),
-							confirmed: false
-						});
-						p.state = SendState.Broadcast;
-						await this.save(p);
-						break;
-					case SendState.Broadcast:
-						await this.broadcast(p);
-						sent = true;
-						p.state = SendState.WaitTxConf;
-						await this.save(p);
-						break;
-					case SendState.WaitTxConf:
-						// The transaction may have left the mempool since a
-						// previous call sent it, and nothing else sends it again.
-						if (!sent) await this.broadcast(p);
-						await this.confirm(p);
-						break;
-					case SendState.StorePostAnchorTxConf:
-						await this.locked(() => this.storeProofs(p));
-						break;
-					case SendState.TransferProofs:
-						await this.deliver(p);
-						break;
-					default:
-						fail(E.InvalidState, `${p.state}`);
-				}
+		return this.locked(() => this.step(id, target), `send:${id}`);
+	}
+	/** Runs under the parcel's send lock. */
+	private async step(id: string, target: SendState): Promise<SendParcel> {
+		const p = await this.getParcel(id);
+		if (p.state === SendState.Cancelled) fail(E.ParcelCancelled, id);
+		let sent = false;
+		while (p.state < target) {
+			switch (p.state) {
+				case SendState.StartHandleAddrParcel:
+					p.state = SendState.VirtualCommitmentSelect;
+					await this.save(p);
+					break;
+				case SendState.VirtualCommitmentSelect:
+					await this.locked(() => this.select(p));
+					break;
+				case SendState.VirtualSign:
+					await this.signVirtual(p);
+					break;
+				case SendState.AnchorSign:
+					await this.signAnchor(p);
+					break;
+				case SendState.VerifyPreBroadcast:
+					this.checkAnchor(p);
+					p.state = SendState.StorePreBroadcast;
+					await this.save(p);
+					break;
+				case SendState.StorePreBroadcast:
+					await this.stores.anchors.putAnchor({
+						id: p.id,
+						signedTx: p.signedTx ?? fail(E.InvalidState),
+						confirmed: false
+					});
+					p.state = SendState.Broadcast;
+					await this.save(p);
+					break;
+				case SendState.Broadcast:
+					await this.broadcast(p);
+					sent = true;
+					p.state = SendState.WaitTxConf;
+					await this.save(p);
+					break;
+				case SendState.WaitTxConf:
+					// The transaction may have left the mempool since a
+					// previous call sent it, and nothing else sends it again.
+					if (!sent) await this.broadcast(p);
+					await this.confirm(p);
+					break;
+				case SendState.StorePostAnchorTxConf:
+					await this.locked(() => this.storeProofs(p));
+					break;
+				case SendState.TransferProofs:
+					await this.deliver(p);
+					break;
+				default:
+					fail(E.InvalidState, `${p.state}`);
 			}
-			return p;
-		}, `send:${id}`);
+		}
+		return p;
+	}
+	/**
+	 * Runs under the parcel's send lock. The stored state decides, not one a
+	 * failed stage left in memory: broadcast only ever runs once Broadcast is
+	 * stored. With strict unset, a parcel at or past Broadcast is kept.
+	 */
+	private async abandon(id: string, strict: boolean): Promise<SendParcel> {
+		const p = await this.getParcel(id);
+		if (p.state !== SendState.Cancelled) {
+			if (p.state >= SendState.Broadcast)
+				return strict ? fail(E.NotCancellable, `${id} state ${p.state}`) : p;
+			// Cancelled is stored before anything is released. A crash in
+			// between leaves a cancelled parcel whose releases cancel() can
+			// repeat, never a live parcel whose coins another send could take.
+			p.state = SendState.Cancelled;
+			await this.save(p);
+		}
+		await this.locked(() => this.reservations().releaseAssets(id));
+		await this.cfg.wallet.releaseFunding?.(`send:${id}`);
+		return p;
+	}
+	/** A send must be able to release whatever it reserves. */
+	private reservations(): ReservingAssetStore {
+		const store = this.stores.assets;
+		if (!store.reserveAssets || !store.releaseAssets)
+			fail(
+				E.InvalidState,
+				'transfer asset store must implement atomic reserveAssets and releaseAssets'
+			);
+		return store as ReservingAssetStore;
 	}
 	private async proofFile(a: OwnedAssetRecord): Promise<File> {
 		const bytes = await this.stores.proofs.getProofFile(
@@ -601,14 +684,8 @@ export class Freighter {
 					fail(E.AnchorSpent, key);
 				checked.add(key);
 			}
-		const store = this.stores.assets;
-		if (!store.reserveAssets)
-			fail(
-				E.InvalidState,
-				'transfer asset store must implement atomic reserveAssets'
-			);
 		if (
-			!(await store.reserveAssets!(
+			!(await this.reservations().reserveAssets(
 				p.id,
 				(p.inputs ?? []).filter((a) => !isPrunable(decodeAsset(unhex(a.asset))))
 			))

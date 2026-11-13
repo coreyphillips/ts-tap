@@ -13,5 +13,9 @@ export const TapfreighterErrorCode = {
 	NotOwned: 'tapfreighter.not_owned',
 	UnsupportedCourier: 'tapfreighter.unsupported_courier',
 	/** The key ring returned a key that already identifies a stored record. */
-	KeyReused: 'tapfreighter.key_reused'
+	KeyReused: 'tapfreighter.key_reused',
+	/** The parcel was cancelled and will never be sent. */
+	ParcelCancelled: 'tapfreighter.parcel_cancelled',
+	/** The parcel reached Broadcast, so its transaction may be on the network. */
+	NotCancellable: 'tapfreighter.not_cancellable'
 } as const;
