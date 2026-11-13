@@ -8,9 +8,10 @@ export interface ChainOptions {
 	timeoutMs?: number;
 	/**
 	 * A header fetched for meanBlockTimestamp() with at least this many
-	 * confirmations is reused instead of fetched again. Default 6. Through
-	 * `createBeignetAdapter`, the larger of the flows' minConfirmations and
-	 * reorgSafeDepth. Shallower headers are always fetched.
+	 * confirmations is reused instead of fetched again, while it still links
+	 * to the newest header of the window, which is always fetched. Default 6.
+	 * Through `createBeignetAdapter`, the larger of the flows' minConfirmations
+	 * and reorgSafeDepth. Shallower headers are always fetched.
 	 */
 	headerCacheDepth?: number;
 }
@@ -42,8 +43,8 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		this.tip = height;
 		return height;
 	}
-	private async header(height: number): Promise<string> {
-		const cached = this.headers.get(height);
+	private async header(height: number, fresh = false): Promise<string> {
+		const cached = fresh ? undefined : this.headers.get(height);
 		if (cached) return cached;
 		// Read before fetching: a header fetched while shallow can be orphaned
 		// and still age past the depth, so only one buried when fetched is kept.
@@ -102,10 +103,26 @@ export class BeignetChain implements tapfreighter.TransferChain {
 	async meanBlockTimestamp(height: number): Promise<number> {
 		const heights: number[] = [];
 		for (let i = 0; i < 11 && i <= height; i++) heights.push(height - i);
-		const times = (await Promise.all(heights.map((h) => this.header(h)))).map(
-			(hexHeader) =>
-				proof.decodeBlockHeader(Buffer.from(hexHeader, 'hex')).timestamp
-		);
+		const fetch = async (
+			fresh: (i: number) => boolean
+		): Promise<proof.BlockHeader[]> =>
+			(await Promise.all(heights.map((h, i) => this.header(h, fresh(i))))).map(
+				(hexHeader) => proof.decodeBlockHeader(Buffer.from(hexHeader, 'hex'))
+			);
+		// The newest header is always fetched, and cached ones count only if they
+		// chain up to it, so explicit repair sees a reorg here at any depth too.
+		let headers = await fetch((i) => i === 0);
+		if (
+			headers.some(
+				(h, i) =>
+					i + 1 < headers.length &&
+					!h.prevBlock.equals(proof.blockHash(headers[i + 1]))
+			)
+		) {
+			this.headers.clear();
+			headers = await fetch(() => true);
+		}
+		const times = headers.map((h) => h.timestamp);
 		times.sort((a, b) => a - b);
 		return times[Math.floor(times.length / 2)];
 	}

@@ -1115,15 +1115,19 @@ describe('Beignet adapter with an actual Wallet', function () {
 		}
 	});
 	it("caches median-time headers only past the flows' safe depth and checks headers fresh", async () => {
+		const replaced = new Map<number, proof.BlockHeader>();
+		const served = (height: number): proof.BlockHeader =>
+			replaced.get(height) ?? at(height);
 		const at = (height: number, nonce = 0): proof.BlockHeader => ({
 			version: 1,
-			prevBlock: Buffer.alloc(32, height),
+			prevBlock: height
+				? proof.blockHash(served(height - 1))
+				: Buffer.alloc(32),
 			merkleRoot: Buffer.alloc(32),
 			timestamp: height,
 			bits: 0x207fffff,
 			nonce
 		});
-		const replaced = new Map<number, proof.BlockHeader>();
 		let fetched = 0;
 		wallet.electrum.subscribeToHeader = async (): ReturnType<
 			Wallet['electrum']['subscribeToHeader']
@@ -1132,8 +1136,7 @@ describe('Beignet adapter with an actual Wallet', function () {
 			height = 0
 		}): ReturnType<Wallet['electrum']['getBlockHex']> => {
 			fetched++;
-			const header = replaced.get(height) ?? at(height);
-			return ok(proof.encodeBlockHeader(header).toString('hex'));
+			return ok(proof.encodeBlockHeader(served(height)).toString('hex'));
 		};
 		const { chain } = createBeignetAdapter(wallet, { minConfirmations: 12 });
 		await chain.currentHeight();
@@ -1143,14 +1146,17 @@ describe('Beignet adapter with an actual Wallet', function () {
 		await chain.meanBlockTimestamp(90);
 		expect(fetched - before).to.equal(1);
 		// A cached header replaced deep is still caught, as explicit repair needs.
-		replaced.set(85, at(85, 1));
+		const original = at(85);
+		replaced.set(85, { ...at(85, 1), timestamp: 0 });
 		try {
-			await chain.verifyHeader(at(85), 85);
+			await chain.verifyHeader(original, 85);
 			throw new Error('accepted');
 		} catch (error) {
 			expect(isTapError(error, BeignetErrorCode.Chain)).to.equal(true);
 		}
-		await chain.verifyHeader(at(85, 1), 85);
+		await chain.verifyHeader(served(85), 85);
+		// The median time comes from the new chain, not the cached old one.
+		expect(await chain.meanBlockTimestamp(90)).to.equal(84);
 	});
 	it('keeps waiting for a confirmation through failed Electrum calls', async () => {
 		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
