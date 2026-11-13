@@ -218,12 +218,12 @@ export class AssetCommitment {
 		return AssetCommitment.fromAssets(this.assets().map(copyAsset));
 	}
 
-	/** Upserts every asset of `other` into this commitment. */
+	/** Upserts a copy of every asset of `other` into this commitment. */
 	merge(other: AssetCommitment): void {
 		if (other.assetType !== this.assetType) {
 			throw new TapError(CommitmentErrorCode.AssetTypeMismatch);
 		}
 		if (!other.assetMap) throw new TapError(CommitmentErrorCode.MissingTree);
-		for (const a of other.assetMap.values()) this.upsert(a);
+		for (const a of other.assetMap.values()) this.upsert(copyAsset(a));
 	}
 }

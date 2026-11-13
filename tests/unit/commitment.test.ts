@@ -10,7 +10,7 @@ import {
 } from '../../src/encoding';
 import { BranchNode, verifyMerkleProof } from '../../src/mssmt';
 import { ecc, toXOnly, tweakPubKey } from '../../src/crypto/keys';
-import { decodeAsset } from '../../src/asset/codec';
+import { decodeAsset, encodeAsset } from '../../src/asset/codec';
 import {
 	assetCommitmentKey,
 	assetId,
@@ -213,6 +213,21 @@ describe('AssetCommitment', () => {
 		expect(a.amount).to.equal(1000n);
 		expect(a.prevWitnesses[0].txWitness[0][0]).to.equal(1);
 		expect(a.genesis.firstPrevOut.hash).to.deep.equal(hash);
+		expect(c.root()).to.deep.equal(root);
+	});
+
+	it('merges copies, so changing a merged asset leaves the commitment alone', () => {
+		const a = makeAsset(g, 'k1');
+		const b = makeAsset(g, 'k2', { amount: 7n });
+		const c = AssetCommitment.fromAssets([a]);
+		c.merge(AssetCommitment.fromAssets([b]));
+		const root = c.root();
+		const key = assetCommitmentKey(b);
+		const stored = encodeAsset(c.asset(key)!);
+		b.amount = 1n;
+		b.scriptKey[1] ^= 1;
+		b.genesis.metaHash[0] ^= 1;
+		expect(encodeAsset(c.asset(key)!)).to.deep.equal(stored);
 		expect(c.root()).to.deep.equal(root);
 	});
 
@@ -555,6 +570,28 @@ describe('commitment proof codec', () => {
 	});
 });
 
+describe('TapCommitment.merge', () => {
+	it('stores copies, so changing the merged commitment leaves it alone', () => {
+		const x = makeAsset(genesis('mx'), 'k1');
+		const y = makeAsset(genesis('my'), 'k2', { amount: 5n });
+		const t = TapCommitment.fromAssets(undefined, [x]);
+		const other = TapCommitment.fromAssets(undefined, [y]);
+		t.merge(other);
+		const root = t.rootNode().nodeHash();
+		const tapKey = tapCommitmentKey(y);
+		const stored = encodeAsset(t.commitment(tapKey)!.assets()[0]);
+
+		y.amount = 1n;
+		y.scriptKey[1] ^= 1;
+		other.commitment(tapKey)!.upsert(makeAsset(genesis('my'), 'k3'));
+		expect(t.commitment(tapKey)!.assets()).to.have.length(1);
+		expect(encodeAsset(t.commitment(tapKey)!.assets()[0])).to.deep.equal(
+			stored
+		);
+		expect(t.rootNode().nodeHash()).to.deep.equal(root);
+	});
+});
+
 describe('alt leaves', () => {
 	const altLeaf = (seed: string): Asset =>
 		makeAsset(
@@ -692,6 +729,52 @@ describe('split commitments', () => {
 				),
 			CommitmentErrorCode.ZeroSplitAmount
 		);
+	});
+
+	it('shares no state with its inputs or between its assets', () => {
+		const g = genesis('split');
+		const id = genesisId(g);
+		const input = makeAsset(g, 'in', {
+			amount: 100n,
+			groupKey: { groupPubKey: pubKey('group') },
+			unknownOddTypes: [{ type: 101n, value: Buffer.from([1]) }]
+		});
+		const outPoint = { hash: sha256(Buffer.from('tx')), index: 2 };
+		const sc = newSplitCommitment(
+			[{ asset: input, outPoint }],
+			{ outputIndex: 0, assetId: id, scriptKey: pubKey('c'), amount: 60n },
+			[{ outputIndex: 1, assetId: id, scriptKey: pubKey('r'), amount: 40n }]
+		);
+		const snapshot = (): string[] => [
+			encodeAsset(sc.rootAsset).toString('hex'),
+			...[...sc.splitAssets.values()].map((s) =>
+				encodeAsset(s.asset).toString('hex')
+			),
+			...[...sc.prevAssets.values()].map((p) =>
+				encodeAsset(p.asset).toString('hex')
+			)
+		];
+		const before = snapshot();
+
+		input.genesis.tag = 'changed';
+		input.genesis.metaHash[0] ^= 1;
+		input.genesis.firstPrevOut.hash[0] ^= 1;
+		input.groupKey!.groupPubKey[1] ^= 1;
+		input.scriptKey[1] ^= 1;
+		input.unknownOddTypes[0].value[0] = 2;
+		input.unknownOddTypes.push({ type: 103n, value: Buffer.from([3]) });
+		outPoint.hash[0] ^= 1;
+		expect(snapshot()).to.deep.equal(before);
+
+		const [first, second] = [...sc.splitAssets.values()].map(
+			(s) => s.asset.prevWitnesses[0]
+		);
+		expect(first.prevId).to.not.equal(second.prevId);
+		first.prevId!.id[0] = 1;
+		first.splitCommitment!.rootAsset.amount = 1n;
+		expect(second.prevId!.id[0]).to.equal(0);
+		expect(second.splitCommitment!.rootAsset.amount).to.equal(60n);
+		expect(sc.rootAsset.amount).to.equal(60n);
 	});
 
 	it('builds the same split for either parity of a locator key', () => {

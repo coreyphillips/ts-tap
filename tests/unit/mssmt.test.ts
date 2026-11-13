@@ -159,6 +159,20 @@ describe('mssmt', () => {
 		}
 	});
 
+	it('rejects a key that is not 32 bytes when computing a proof root', () => {
+		const k = Buffer.alloc(32, 1);
+		const leaf = new LeafNode(Buffer.from('a'), 1n);
+		const proof = new FullTree().insert(k, leaf).merkleProof(k);
+		for (const bad of [
+			k.subarray(0, 31),
+			Buffer.concat([k, Buffer.alloc(1)])
+		]) {
+			expect(() => proof.root(bad, leaf))
+				.to.throw(TapError)
+				.with.property('code', MssmtErrorCode.InvalidHashLength);
+		}
+	});
+
 	it('rejects malformed compressed proofs', () => {
 		const tree = new FullTree().insert(
 			Buffer.alloc(32, 1),

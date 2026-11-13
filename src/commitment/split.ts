@@ -6,6 +6,7 @@ import { CompactedTree, MemoryTreeStore, checkedAdd } from '../mssmt';
 import { parseCompressedPubKey } from '../crypto/keys';
 import { NUMS_KEY } from '../asset/burn';
 import { assetId, assetLeaf } from '../asset/commitment';
+import { copyAsset, copyPrevId } from '../asset/copy';
 import type { Asset, OutPoint, PrevId } from '../asset/types';
 import { AssetType } from '../asset/types';
 import { CommitmentErrorCode } from './errors';
@@ -88,9 +89,12 @@ const ZERO_PREV_ID: PrevId = {
 	scriptKey: Buffer.alloc(33)
 };
 
-/** Go's CopySpendTemplate: the asset without split root or lock times. */
+/**
+ * Go's CopySpendTemplate: a deep copy of the asset without split root or
+ * lock times, so no split asset shares state with the input.
+ */
 const spendTemplate = (a: Asset): Asset => ({
-	...a,
+	...copyAsset(a),
 	splitCommitmentRoot: undefined,
 	lockTime: 0n,
 	relativeLockTime: 0n
@@ -156,7 +160,7 @@ export const newSplitCommitment = (
 			amount: l.amount,
 			version: l.assetVersion ?? 0,
 			scriptKey: Buffer.concat([Buffer.from([0x02]), scriptKey.subarray(1)]),
-			prevWitnesses: [{ prevId: ZERO_PREV_ID, txWitness: [] }]
+			prevWitnesses: [{ prevId: copyPrevId(ZERO_PREV_ID), txWitness: [] }]
 		};
 		const key = splitLocatorHash(l);
 		tree.insert(key, assetLeaf(split));
@@ -179,13 +183,13 @@ export const newSplitCommitment = (
 	const prevAssets = new Map<string, { prevId: PrevId; asset: Asset }>();
 	const root = tree.root();
 	const rootAsset: Asset = {
-		...rootSplit!.asset,
+		...copyAsset(rootSplit!.asset),
 		prevWitnesses: inputs.map((i) => {
-			const prevId: PrevId = {
+			const prevId = copyPrevId({
 				outPoint: i.outPoint,
 				id: assetId(i.asset),
 				scriptKey: i.asset.scriptKey
-			};
+			});
 			prevAssets.set(
 				Buffer.concat([
 					i.outPoint.hash,
@@ -193,11 +197,14 @@ export const newSplitCommitment = (
 					prevId.id,
 					prevId.scriptKey
 				]).toString('hex'),
-				{ prevId, asset: i.asset }
+				{ prevId, asset: copyAsset(i.asset) }
 			);
-			return { prevId, txWitness: [] };
+			return { prevId: copyPrevId(prevId), txWitness: [] };
 		}),
-		splitCommitmentRoot: { hash: root.nodeHash(), sum: root.nodeSum() }
+		splitCommitmentRoot: {
+			hash: Buffer.from(root.nodeHash()),
+			sum: root.nodeSum()
+		}
 	};
 
 	for (const l of locators) {
@@ -207,9 +214,12 @@ export const newSplitCommitment = (
 			...s.asset,
 			prevWitnesses: [
 				{
-					prevId: ZERO_PREV_ID,
+					prevId: copyPrevId(ZERO_PREV_ID),
 					txWitness: [],
-					splitCommitment: { proof: tree.merkleProof(key), rootAsset }
+					splitCommitment: {
+						proof: tree.merkleProof(key),
+						rootAsset: copyAsset(rootAsset)
+					}
 				}
 			]
 		};

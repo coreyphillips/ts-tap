@@ -1,6 +1,7 @@
 import { AddressErrorCode, AddressVersion, type TapAddress } from '../address';
 import { NUMS_KEY } from '../asset/burn';
 import { assetId } from '../asset/commitment';
+import { copyAsset } from '../asset/copy';
 import type { Asset } from '../asset/types';
 import {
 	encodeTapscriptPreimage,
@@ -100,7 +101,7 @@ export const setInputAsset = (
 ): void => {
 	if (index >= pkt.inputs.length) pkt.inputs.push(inputForId(Buffer.alloc(32)));
 	const vIn = pkt.inputs[index];
-	vIn.asset = { ...a };
+	vIn.asset = copyAsset(a);
 	if (!scriptKeyDerivation) return;
 	const [d, trD] = bip32DerivationFromKeyDesc(
 		scriptKeyDerivation.rawKey,

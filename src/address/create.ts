@@ -77,10 +77,16 @@ export interface NewAddressParams {
 }
 
 /**
- * Creates an address with the checks Go's address.New applies: the amount
- * fits the asset type, the version, HRP and keys are valid, and the proof
- * courier is one tapd can use. A V2 address for a grouped asset names only
- * the group, so its asset ID is zero.
+ * Creates an address after checking that the amount fits the asset type,
+ * that the version, HRP and keys are valid, and that a V2 address uses the
+ * auth mailbox courier. A V2 address for a grouped asset names only the
+ * group, so its asset ID is zero.
+ *
+ * Two checks differ from Go's address.New. This one also runs
+ * validateCourierAddress, which New does not, so the address never names a
+ * courier tapd cannot use. New also refuses a group key without a group
+ * witness; this takes no witness, because the encoded address has no field
+ * for one.
  */
 export const newAddress = (p: NewAddressParams): TapAddress => {
 	const version = p.version ?? AddressVersion.V1;

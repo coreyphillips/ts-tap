@@ -302,7 +302,7 @@ export class TapCommitment {
 		);
 	}
 
-	/** Merges every asset commitment of `other` into this one. */
+	/** Merges a copy of every asset commitment of `other` into this one. */
 	merge(other: TapCommitment): void {
 		if (!other.assetCommitments) {
 			throw new TapError(CommitmentErrorCode.MissingTree);
@@ -318,7 +318,7 @@ export class TapCommitment {
 		for (const [k, oc] of other.assetCommitments) {
 			const existing = commitments.get(k);
 			if (existing) existing.merge(oc);
-			this.upsert(existing ?? oc);
+			this.upsert(existing ?? oc.copy());
 		}
 	}
 

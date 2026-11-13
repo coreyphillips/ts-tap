@@ -10,7 +10,8 @@ import {
 	LAST_BIT_INDEX,
 	MAX_TREE_LEVELS,
 	bitIndex,
-	branchHash
+	branchHash,
+	checkHash
 } from './node';
 
 const U64_MAX_SUM = (1n << 64n) - 1n;
@@ -26,8 +27,9 @@ export class Proof {
 		this.nodes = nodes;
 	}
 
-	/** Recomputes the root from the leaf at `key`. Throws on a bad proof. */
+	/** Recomputes the root from the leaf at `key`. Throws on a bad proof or key. */
 	root(key: Uint8Array, leaf: Node): BranchNode {
+		checkHash(key, 'key');
 		if (this.nodes.length !== MAX_TREE_LEVELS) {
 			throw new TapError(
 				MssmtErrorCode.InvalidProofLength,
