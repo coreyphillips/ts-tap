@@ -24,6 +24,7 @@ import { isBurn, isUnSpendable } from '../asset/predicates';
 import { TapCommitment } from '../commitment/tap-commitment';
 import { fromPsbtKeyDescriptor, toPsbtKeyDescriptor } from '../keychain';
 import { networkActivationHeight } from '../proof/activation';
+import { placeholderBlock, type AnchorBlock } from '../proof/create';
 import {
 	appendProof,
 	decodeFile,
@@ -62,6 +63,7 @@ import {
 	fromAddresses,
 	keyDescFromBip32Derivation,
 	type TweakedScriptKey,
+	type VOutput,
 	type VPacket
 } from '../tappsbt';
 import {
@@ -429,6 +431,9 @@ export class Freighter {
 					break;
 				case SendState.VerifyPreBroadcast:
 					this.checkAnchor(p);
+					// Once broadcast, a proof that cannot be built strands the
+					// spent inputs with no output proven, so build them all now.
+					await this.outputProofs(p);
 					p.state = SendState.StorePreBroadcast;
 					await this.save(p);
 					break;
@@ -838,17 +843,15 @@ export class Freighter {
 		p.state = SendState.StorePostAnchorTxConf;
 		await this.save(p);
 	}
-	private async storeProofs(p: SendParcel): Promise<void> {
-		let stored = p.block ?? fail(E.InvalidState);
-		try {
-			await this.cfg.chain.verifyHeader(
-				decodeBlockHeader(unhex(stored.header)),
-				stored.height
-			);
-		} catch {
-			await this.confirm(p);
-			stored = p.block!;
-		}
+	/**
+	 * Builds and verifies the proof file of every virtual output. Without a
+	 * block the proofs sit in a placeholder block, and the chain and time
+	 * lock checks of each file's last proof are skipped.
+	 */
+	private async outputProofs(
+		p: SendParcel,
+		block?: AnchorBlock
+	): Promise<{ output: VOutput; proof: Proof; file: File }[]> {
 		const packets = this.packets(p);
 		const commitments = createOutputCommitments(packets, {
 			noSTXOProofs: true
@@ -857,9 +860,8 @@ export class Freighter {
 			p.template ?? fail(E.InvalidState)
 		);
 		const finalTx = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
-		const records: OwnedAssetRecord[] = [];
-		const proofs: NonNullable<SendParcel['proofs']> = [];
-		const receives = await this.stores.receives.listReceives();
+		const ctx = this.verifierContext();
+		const out: { output: VOutput; proof: Proof; file: File }[] = [];
 		for (const pkt of packets) {
 			const files: File[] = [];
 			for (const input of pkt.inputs) {
@@ -873,15 +875,10 @@ export class Freighter {
 				files.push(await this.proofFile(a));
 			}
 			for (let outIndex = 0; outIndex < pkt.outputs.length; outIndex++) {
-				const output = pkt.outputs[outIndex];
 				const proof = createProofSuffix({
 					finalTx,
 					template,
-					block: {
-						header: decodeBlockHeader(unhex(stored.header)),
-						height: stored.height,
-						txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
-					},
+					block: block ?? placeholderBlock(finalTx),
 					vPkt: pkt,
 					outputCommitments: commitments,
 					outIndex,
@@ -890,68 +887,101 @@ export class Freighter {
 				});
 				const file = decodeFile(encodeFile(files[0]));
 				appendProof(file, proof);
-				await verifyFile(file, this.verifierContext());
-				const locator = locatorOf(proof);
-				const address = p.addresses.find((str) => {
-					const addr = decodeAddress(str);
-					return (
-						addr.version === AddressVersion.V2
-							? deriveUniqueScriptKey(addr.scriptKey, assetId(proof.asset))
-							: addr.scriptKey
-					)
-						.subarray(1)
-						.equals(proof.asset.scriptKey.subarray(1));
-				});
-				proofs.push({
-					locator,
-					file: hex(encodeFile(file)),
-					...(address ? { address } : {})
-				});
-				const received = receives.find((r) => {
-					const addr = decodeAddress(r.address);
-					return (
-						addr.version === AddressVersion.V2
-							? deriveUniqueScriptKey(addr.scriptKey, assetId(proof.asset))
-							: addr.scriptKey
-					)
-						.subarray(1)
-						.equals(proof.asset.scriptKey.subarray(1));
-				});
-				const existing = p.inputs?.find(
-					(a) =>
-						a.assetId === locator.assetId && a.scriptKey === locator.scriptKey
-				);
-				const script = output.scriptKey.tweakedScriptKey?.rawKey;
-				const anchor = output.anchorOutputBip32Derivation[0];
-				const scriptKeyDescriptor = script
-					? keyRecord(fromPsbtKeyDescriptor(script))
-					: received?.scriptKey ?? existing?.scriptKeyDescriptor;
-				const anchorKeyDescriptor = anchor
-					? keyRecord(fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor)))
-					: received?.anchorKey;
-				const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
-				records.push({
-					...locator,
-					name: proof.asset.genesis.tag,
-					type: proof.asset.genesis.type,
-					amount: proof.asset.amount.toString(),
-					asset: hex(encodeAsset(proof.asset)),
-					scriptKeyDescriptor,
-					anchorKeyDescriptor,
-					watchOnly: !owned,
-					spent: isBurn(proof.asset) || isUnSpendable(proof.asset),
-					...(output.scriptKey.tweakedScriptKey?.tweak.length
-						? { scriptKeyTweak: hex(output.scriptKey.tweakedScriptKey.tweak) }
-						: existing?.scriptKeyTweak
-						? { scriptKeyTweak: existing.scriptKeyTweak }
-						: received &&
-						  decodeAddress(received.address).version === AddressVersion.V2
-						? {
-								scriptKeyTweak: hex(uniqueScriptKeyTweak(assetId(proof.asset)))
+				await verifyFile(
+					file,
+					ctx,
+					block
+						? {}
+						: {
+								skipChainVerificationForFinalProof: true,
+								skipTimeLockValidationForFinalProof: true
 						  }
-						: {})
-				});
+				);
+				out.push({ output: pkt.outputs[outIndex], proof, file });
 			}
+		}
+		return out;
+	}
+	private async storeProofs(p: SendParcel): Promise<void> {
+		let stored = p.block ?? fail(E.InvalidState);
+		try {
+			await this.cfg.chain.verifyHeader(
+				decodeBlockHeader(unhex(stored.header)),
+				stored.height
+			);
+		} catch {
+			await this.confirm(p);
+			stored = p.block!;
+		}
+		const records: OwnedAssetRecord[] = [];
+		const proofs: NonNullable<SendParcel['proofs']> = [];
+		const receives = await this.stores.receives.listReceives();
+		const built = await this.outputProofs(p, {
+			header: decodeBlockHeader(unhex(stored.header)),
+			height: stored.height,
+			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+		});
+		for (const { output, proof, file } of built) {
+			const locator = locatorOf(proof);
+			const address = p.addresses.find((str) => {
+				const addr = decodeAddress(str);
+				return (
+					addr.version === AddressVersion.V2
+						? deriveUniqueScriptKey(addr.scriptKey, assetId(proof.asset))
+						: addr.scriptKey
+				)
+					.subarray(1)
+					.equals(proof.asset.scriptKey.subarray(1));
+			});
+			proofs.push({
+				locator,
+				file: hex(encodeFile(file)),
+				...(address ? { address } : {})
+			});
+			const received = receives.find((r) => {
+				const addr = decodeAddress(r.address);
+				return (
+					addr.version === AddressVersion.V2
+						? deriveUniqueScriptKey(addr.scriptKey, assetId(proof.asset))
+						: addr.scriptKey
+				)
+					.subarray(1)
+					.equals(proof.asset.scriptKey.subarray(1));
+			});
+			const existing = p.inputs?.find(
+				(a) =>
+					a.assetId === locator.assetId && a.scriptKey === locator.scriptKey
+			);
+			const script = output.scriptKey.tweakedScriptKey?.rawKey;
+			const anchor = output.anchorOutputBip32Derivation[0];
+			const scriptKeyDescriptor = script
+				? keyRecord(fromPsbtKeyDescriptor(script))
+				: received?.scriptKey ?? existing?.scriptKeyDescriptor;
+			const anchorKeyDescriptor = anchor
+				? keyRecord(fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor)))
+				: received?.anchorKey;
+			const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
+			records.push({
+				...locator,
+				name: proof.asset.genesis.tag,
+				type: proof.asset.genesis.type,
+				amount: proof.asset.amount.toString(),
+				asset: hex(encodeAsset(proof.asset)),
+				scriptKeyDescriptor,
+				anchorKeyDescriptor,
+				watchOnly: !owned,
+				spent: isBurn(proof.asset) || isUnSpendable(proof.asset),
+				...(output.scriptKey.tweakedScriptKey?.tweak.length
+					? { scriptKeyTweak: hex(output.scriptKey.tweakedScriptKey.tweak) }
+					: existing?.scriptKeyTweak
+					? { scriptKeyTweak: existing.scriptKeyTweak }
+					: received &&
+					  decodeAddress(received.address).version === AddressVersion.V2
+					? {
+							scriptKeyTweak: hex(uniqueScriptKeyTweak(assetId(proof.asset)))
+					  }
+					: {})
+			});
 		}
 		// Verify every output before changing any balance. Repeating these
 		// idempotent writes after a crash is safe.

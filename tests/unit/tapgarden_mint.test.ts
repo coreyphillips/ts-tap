@@ -932,6 +932,48 @@ describe('tapgarden batch cancellation', () => {
 		expect(e.wallet.broadcasts).to.have.length(0);
 	});
 
+	it('fails a batch before broadcast when a funded P2TR output pays to another key, and cancels it', async () => {
+		const { e, held } = setup(0);
+		const fund = e.config.wallet.fundGenesis;
+		let faulty = true;
+		// Only the minting proofs look at the change output's internal key.
+		e.config.wallet.fundGenesis = async (req): ReturnType<typeof fund> => {
+			const funded = await fund(req);
+			if (!faulty) return funded;
+			const other = await new TestKeys(Buffer.alloc(32, 9)).deriveNextKey(0);
+			return {
+				...funded,
+				p2trOutputs: [{ outputIndex: 1, internalKey: other.pubKey }]
+			};
+		};
+		const { batchId } = await e.minter.queue(normal);
+		await expectCodeAsync(
+			e.minter.finalize({ feeRate: 1 }),
+			ProofErrorCode.InvalidAnchorOutput
+		);
+		const b = await e.minter.getBatch(batchId);
+		expect(b.state).to.equal(BatchState.Committed);
+		expect(b.genesis?.signedTx).to.equal(undefined);
+		expect(e.wallet.signs).to.equal(1);
+		expect(e.wallet.broadcasts).to.have.length(0);
+		expect([...held]).to.deep.equal([`mint:${batchId}`]);
+
+		expect((await e.minter.cancel(batchId)).state).to.equal(
+			BatchState.SproutCancelled
+		);
+		expect(held.size).to.equal(0);
+		faulty = false;
+		expect(await new Minter(e.config).resume()).to.deep.equal([]);
+		expect(e.wallet.broadcasts).to.have.length(0);
+
+		const { batchId: next } = await e.minter.queue(normal);
+		await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(next);
+		expect((await e.minter.listAssets()).map((a) => a.batchId)).to.deep.equal([
+			next
+		]);
+	});
+
 	it('cancels a pending batch, and a queue() overlapping the cancel cannot revive it', async () => {
 		const { e } = setup(0);
 		const { batchId } = await e.minter.queue(normal);

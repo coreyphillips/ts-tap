@@ -16,6 +16,8 @@ import { networkActivationHeight } from '../proof/activation';
 import {
 	anchorOutputKey,
 	createMintingProofs,
+	placeholderBlock,
+	type AnchorBlock,
 	type AnchorOutput
 } from '../proof/create';
 import { decodeFile, encodeFile, FileVersion, newFile } from '../proof/file';
@@ -29,6 +31,7 @@ import {
 	encodeMetaReveal,
 	type MetaReveal
 } from '../proof/meta';
+import type { Proof } from '../proof/proof';
 import {
 	decodeBlockHeader,
 	decodeTx,
@@ -54,6 +57,7 @@ import {
 	TAPROOT_ASSETS_KEY_FAMILY,
 	type AssetSigner,
 	type ChainBridge,
+	type KeyRecord,
 	type KeyRing,
 	type MintBatch,
 	type MintStores,
@@ -577,6 +581,10 @@ export class Minter {
 		if (!g.signedTx) {
 			const tx = await this.cfg.wallet.signGenesis(g.psbt);
 			this.checkGenesisTx(b, tx);
+			// Once broadcast, a proof that cannot be built strands the batch
+			// with no asset proven, so build them all now. A failure leaves
+			// no signed transaction stored, so the batch can still be cancelled.
+			await this.mintingProofs(b, tx);
 			g.signedTx = hex(encodeTx(tx));
 			await this.save(b);
 		}
@@ -617,20 +625,18 @@ export class Minter {
 		await this.save(b);
 	}
 
-	// Confirmed -> Finalized. Every proof file is verified before anything
-	// is stored, and storing is idempotent, so a restart here repeats it.
-	private async finalizeProofs(b: MintBatch): Promise<void> {
+	/**
+	 * Builds and verifies the minting proof file of every asset, and finds
+	 * the seedling key each asset's script key came from. Without a block
+	 * the proofs sit in a placeholder block and their chain checks are
+	 * skipped.
+	 */
+	private async mintingProofs(
+		b: MintBatch,
+		anchorTx: MsgTx,
+		block?: AnchorBlock
+	): Promise<{ proof: Proof; file: Buffer; scriptKey: KeyRecord }[]> {
 		const g = this.genesisOf(b);
-		if (!b.block) {
-			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not confirmed');
-		}
-		// The stored block may have been reorged out since. The signed tx is
-		// the same, so wait for the block that holds it now.
-		await this.cfg.chain
-			.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
-			.catch(() => this.confirm(b));
-		const stored = b.block;
-		const anchorTx = this.signedTx(b);
 		const assets = g.assets.map((a) => decodeAsset(unhex(a)));
 		const metaReveals = new Map<string, MetaReveal>();
 		b.seedlings.forEach((s, i) => {
@@ -645,11 +651,7 @@ export class Minter {
 			])
 		);
 		const proofs = createMintingProofs({
-			block: {
-				header: decodeBlockHeader(unhex(stored.header)),
-				height: stored.height,
-				txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
-			},
+			block: block ?? placeholderBlock(anchorTx),
 			anchorTx,
 			outputs: this.anchorOutputs(b),
 			outputIndex: g.anchorOutputIndex,
@@ -660,14 +662,6 @@ export class Minter {
 				: {})
 		});
 
-		const ctx = this.verifierContext();
-		const files: Buffer[] = [];
-		for (const p of proofs) {
-			const f = encodeFile(newFile(FileVersion.V0, [p]));
-			await verifyFile(decodeFile(f), ctx);
-			files.push(f);
-		}
-
 		// Proofs come back in commitment order, which groups assets by tap
 		// commitment key, so each asset finds its seedling by script key.
 		const seedlingKeys = new Map(
@@ -676,30 +670,64 @@ export class Minter {
 				s.scriptKey
 			])
 		);
-		const scriptKeyDescriptors = proofs.map(
-			(p) =>
-				seedlingKeys.get(hex(p.asset.scriptKey)) ??
-				fail(TapgardenErrorCode.MissingSeedling, hex(p.asset.scriptKey))
-		);
+		const ctx = this.verifierContext();
+		const out: { proof: Proof; file: Buffer; scriptKey: KeyRecord }[] = [];
+		for (const proof of proofs) {
+			const file = encodeFile(newFile(FileVersion.V0, [proof]));
+			await verifyFile(
+				decodeFile(file),
+				ctx,
+				block ? {} : { skipChainVerificationForFinalProof: true }
+			);
+			out.push({
+				proof,
+				file,
+				scriptKey:
+					seedlingKeys.get(hex(proof.asset.scriptKey)) ??
+					fail(TapgardenErrorCode.MissingSeedling, hex(proof.asset.scriptKey))
+			});
+		}
+		return out;
+	}
+
+	// Confirmed -> Finalized. Every proof file is verified before anything
+	// is stored, and storing is idempotent, so a restart here repeats it.
+	private async finalizeProofs(b: MintBatch): Promise<void> {
+		const g = this.genesisOf(b);
+		if (!b.block) {
+			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not confirmed');
+		}
+		// The stored block may have been reorged out since. The signed tx is
+		// the same, so wait for the block that holds it now.
+		await this.cfg.chain
+			.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
+			.catch(() => this.confirm(b));
+		const stored = b.block;
+		const anchorTx = this.signedTx(b);
+		const minted = await this.mintingProofs(b, anchorTx, {
+			header: decodeBlockHeader(unhex(stored.header)),
+			height: stored.height,
+			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+		});
 
 		const anchorOutPoint = formatOutPoint({
 			hash: txid(anchorTx),
 			index: g.anchorOutputIndex
 		});
 		for (const grp of g.newGroups) await this.stores.assets.putGroup(grp);
-		for (let i = 0; i < proofs.length; i++) {
-			const a = proofs[i].asset;
+		for (const { proof, file, scriptKey } of minted) {
+			const a = proof.asset;
 			const id = hex(idOf(a));
 			await this.stores.proofs.putProofFile(
 				id,
 				hex(a.scriptKey),
-				files[i],
+				file,
 				anchorOutPoint
 			);
 			const existing = (await this.stores.assets.listAssets()).find(
 				(record) =>
 					record.assetId === id &&
-					record.scriptKey === hex(proofs[i].asset.scriptKey) &&
+					record.scriptKey === hex(a.scriptKey) &&
 					record.anchorOutPoint === anchorOutPoint
 			);
 			await this.stores.assets.putAsset({
@@ -712,15 +740,15 @@ export class Minter {
 				...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {}),
 				anchorOutPoint,
 				batchId: b.id,
-				scriptKeyDescriptor: scriptKeyDescriptors[i],
+				scriptKeyDescriptor: scriptKey,
 				anchorKeyDescriptor: b.batchKey,
 				asset: hex(encodeAsset(a))
 			});
 		}
 		await this.cfg.wallet.protectAnchor?.(anchorOutPoint);
 		if (this.cfg.proofPublisher) {
-			for (let i = 0; i < proofs.length; i++) {
-				const a = proofs[i].asset;
+			for (const { proof, file } of minted) {
+				const a = proof.asset;
 				await this.cfg.proofPublisher.deliverProof(
 					{
 						assetId: hex(idOf(a)),
@@ -728,7 +756,7 @@ export class Minter {
 						anchorOutPoint,
 						...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {})
 					},
-					files[i]
+					file
 				);
 			}
 		}
