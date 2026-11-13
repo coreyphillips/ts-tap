@@ -1,6 +1,11 @@
 import type { Wallet } from 'beignet';
-import { tapgarden, tapfreighter } from 'ts-tap';
-import { BeignetKeys, MemoryKeyIndexStore, type KeyIndexStore } from './keys';
+import { TapError, tapgarden, tapfreighter } from 'ts-tap';
+import {
+	BeignetErrorCode,
+	BeignetKeys,
+	MemoryKeyIndexStore,
+	type KeyIndexStore
+} from './keys';
 import { BeignetWallet } from './wallet';
 import { BeignetChain, type ChainOptions } from './chain';
 
@@ -10,7 +15,10 @@ export * from './chain';
 export * from './courier';
 
 export interface BeignetAdapterOptions extends ChainOptions {
-	/** Reuse these stores and keyIndexes when rebuilding the adapter. */
+	/**
+	 * Durable stores and key indexes travel together: `keyIndexes` is required
+	 * whenever `stores` is given. Leave both out only for throwaway in-memory use.
+	 */
 	stores?: tapfreighter.FreighterStores;
 	keyIndexes?: KeyIndexStore;
 	activationHeight?: number;
@@ -34,6 +42,14 @@ export const createBeignetAdapter = (
 	wallet: Wallet,
 	options: BeignetAdapterOptions = {}
 ): BeignetAdapter => {
+	// Parcel and batch ids are derived keys, so a fresh counter over old
+	// stores would hand out ids that are already in use.
+	if (options.stores && !options.keyIndexes) {
+		throw new TapError(
+			BeignetErrorCode.Key,
+			'keyIndexes is required when stores is supplied'
+		);
+	}
 	const stores = options.stores ?? tapfreighter.memoryFreighterStores();
 	const keyIndexes = options.keyIndexes ?? new MemoryKeyIndexStore();
 	const keys = new BeignetKeys(wallet, keyIndexes);

@@ -155,6 +155,18 @@ export class Freighter {
 	private save(p: SendParcel): Promise<void> {
 		return this.stores.parcels.putParcel(p);
 	}
+	/**
+	 * A parcel id is a fresh key, so finding it already stored means the key
+	 * ring's index counter went backwards. Saving would replace that parcel.
+	 */
+	private async newParcelId(): Promise<string> {
+		const id = hex(
+			(await this.cfg.keyRing.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY)).pubKey
+		);
+		if (await this.stores.parcels.getParcel(id))
+			fail(E.KeyReused, `parcel ${id}`);
+		return id;
+	}
 	private courier(uri: string): FlowCourier {
 		if (uri.toLowerCase().startsWith('hashmail:'))
 			return fail(E.UnsupportedCourier, 'hashmail delivery is not supported');
@@ -249,6 +261,8 @@ export class Freighter {
 			internalKey: anchorKey.pubKey
 		});
 		const encoded = encodeAddress(address);
+		if (await this.stores.receives.getReceive(encoded))
+			fail(E.KeyReused, `address ${encoded}`);
 		await this.stores.receives.putReceive({
 			id: encoded,
 			address: encoded,
@@ -288,11 +302,8 @@ export class Freighter {
 					fail(E.InvalidRequest, 'address network or amount');
 				this.courier(a.proofCourierAddr);
 			}
-			const key = await this.cfg.keyRing.deriveNextKey(
-				TAPROOT_ASSETS_KEY_FAMILY
-			);
 			const p: SendParcel = {
-				id: hex(key.pubKey),
+				id: await this.newParcelId(),
 				state: SendState.StartHandleAddrParcel,
 				addresses: req.addresses.map(encodeAddress),
 				...(req.amounts ? { amounts: req.amounts.map(String) } : {}),
@@ -316,11 +327,8 @@ export class Freighter {
 				req.feeRate <= 0
 			)
 				fail(E.InvalidRequest);
-			const key = await this.cfg.keyRing.deriveNextKey(
-				TAPROOT_ASSETS_KEY_FAMILY
-			);
 			const p: SendParcel = {
-				id: hex(key.pubKey),
+				id: await this.newParcelId(),
 				state: SendState.StartHandleAddrParcel,
 				addresses: [],
 				feeRate: req.feeRate,

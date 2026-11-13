@@ -23,7 +23,7 @@ import {
 	type MintResult,
 	type Seedling
 } from '../../src/tapgarden';
-import { newEnv, type Env } from './tapgarden_fixtures';
+import { newEnv, TestKeys, type Env } from './tapgarden_fixtures';
 
 const expectCode = (fn: () => unknown, code: string): void => {
 	try {
@@ -661,6 +661,22 @@ describe('tapgarden mint flow', () => {
 		expect(env.wallet.funds).to.equal(1);
 		expect(env.wallet.broadcastTxids().size).to.equal(1);
 		await verifyAll(env, TransitionVersion.V1);
+	});
+});
+
+describe('tapgarden key reuse', () => {
+	it('refuses to replace a stored batch when a restarted key ring repeats its key', async () => {
+		const env = newEnv();
+		const { batchId } = await env.minter.queue(normal);
+		await env.minter.finalize({ feeRate: 1 });
+		const before = await env.stores.batches.getBatch(batchId);
+		const restarted = new Minter({ ...env.config, keyRing: new TestKeys() });
+		await expectCodeAsync(
+			restarted.queue(collectible),
+			TapgardenErrorCode.KeyReused
+		);
+		expect(await env.stores.batches.getBatch(batchId)).to.deep.equal(before);
+		expect(await env.stores.batches.listBatches()).to.have.length(1);
 	});
 });
 

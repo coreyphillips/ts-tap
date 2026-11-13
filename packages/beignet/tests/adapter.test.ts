@@ -23,15 +23,19 @@ import {
 } from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import {
+	asset,
 	encoding,
 	proof,
 	tappsbt,
+	tapgarden,
 	tapsend,
 	tapfreighter,
 	courier,
 	isTapError
 } from 'ts-tap';
 import {
+	createBeignetAdapter,
+	type BeignetAdapter,
 	createBeignetMailbox,
 	webSocketMailboxTransport,
 	type MailboxSocket,
@@ -126,6 +130,87 @@ describe('Beignet adapter with an actual Wallet', function () {
 		expect(
 			a.pubKey.equals(root.derivePath("m/1017'/1'/212'/0/0").publicKey)
 		).to.equal(false);
+	});
+	it('refuses durable stores without their key index store', () => {
+		const stores = tapfreighter.memoryFreighterStores();
+		try {
+			createBeignetAdapter(wallet, { stores });
+			throw new Error('accepted');
+		} catch (error) {
+			expect(isTapError(error, BeignetErrorCode.Key)).to.equal(true);
+		}
+		const keyIndexes = new MemoryKeyIndexStore();
+		const tap = createBeignetAdapter(wallet, { stores, keyIndexes });
+		expect(tap.stores).to.equal(stores);
+		expect(tap.keyIndexes).to.equal(keyIndexes);
+	});
+	it('does not overwrite a parcel or batch when rebuilt over the same stores with a fresh counter', async () => {
+		const stores = tapfreighter.memoryFreighterStores();
+		const rebuild = (): BeignetAdapter =>
+			createBeignetAdapter(wallet, {
+				stores,
+				keyIndexes: new MemoryKeyIndexStore(),
+				courier: () => ({
+					deliverProof: async (): Promise<void> => undefined,
+					receiveProof: async (): Promise<Buffer> => Buffer.alloc(0)
+				})
+			});
+		const recipient = await createBeignetAdapter(
+			wallet
+		).freighter.createAddress({
+			genesis: {
+				firstPrevOut: { hash: Buffer.alloc(32, 1), index: 0 },
+				tag: 'elsewhere',
+				metaHash: Buffer.alloc(32),
+				outputIndex: 0,
+				type: asset.AssetType.Normal
+			},
+			amount: 10n,
+			version: 1,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		const send = { addresses: [recipient], feeRate: 1 };
+		const first = rebuild();
+		const parcel = await first.freighter.queueSend(send);
+		const { batchId } = await first.minter.queue({
+			name: 'first',
+			type: asset.AssetType.Normal,
+			amount: 1n
+		});
+		// Leave the batch in flight, so the next queue starts a new batch.
+		wallet.broadcastTransaction = async (): ReturnType<
+			Wallet['broadcastTransaction']
+		> => err('offline');
+		await first.minter.finalize({ feeRate: 1 }).catch(() => undefined);
+		const parcelBefore = await stores.parcels.getParcel(parcel.id);
+		const batchBefore = await stores.batches.getBatch(batchId);
+		expect(batchBefore!.state).to.not.equal(tapgarden.BatchState.Pending);
+		const second = rebuild();
+		const rejects = async (
+			pending: Promise<unknown>,
+			code: string
+		): Promise<void> => {
+			try {
+				await pending;
+				throw new Error('accepted');
+			} catch (error) {
+				expect(isTapError(error, code), String(error)).to.equal(true);
+			}
+		};
+		await rejects(
+			second.freighter.queueSend(send),
+			tapfreighter.TapfreighterErrorCode.KeyReused
+		);
+		await rejects(
+			second.minter.queue({
+				name: 'second',
+				type: asset.AssetType.Normal,
+				amount: 1n
+			}),
+			tapgarden.TapgardenErrorCode.KeyReused
+		);
+		expect(await stores.parcels.listParcels()).to.deep.equal([parcelBefore]);
+		expect(await stores.batches.listBatches()).to.deep.equal([batchBefore]);
 	});
 	it('signs BIP86, script path and merkle-root virtual spends through the wallet', async () => {
 		const key = await keys.deriveNextKey(212);

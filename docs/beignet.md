@@ -61,11 +61,12 @@ do not put a real wallet seed into the regtest scripts.
 ## Construct an adapter
 
 ```ts
-import { asset, tapfreighter } from 'ts-tap';
-import { createBeignetAdapter, MemoryKeyIndexStore } from '@ts-tap/beignet';
+import { asset } from 'ts-tap';
+import { createBeignetAdapter } from '@ts-tap/beignet';
 
-const stores = tapfreighter.memoryFreighterStores();
-const keyIndexes = new MemoryKeyIndexStore();
+// The host's durable FreighterStores and KeyIndexStore for this wallet and
+// network. See "Persistence and restart".
+const { stores, keyIndexes } = await openTapStores(wallet);
 const tap = createBeignetAdapter(wallet, { stores, keyIndexes });
 
 await tap.minter.queue({
@@ -80,6 +81,18 @@ await tap.minter.waitForConfirmation(pending.batchId);
 The `wallet` is a connected, funded Beignet `Wallet`. On regtest, a miner
 must produce a block between broadcasting and waiting for confirmation.
 Amounts are `bigint` in base asset units, not floating-point decimal amounts.
+
+`stores` and `keyIndexes` travel together. Parcel and batch ids are derived
+keys, so a counter that starts again at zero over old stores would repeat
+them. The adapter therefore throws `ERR_BEIGNET_KEY` when `stores` is given
+without `keyIndexes`. If a counter goes backwards anyway, the freighter and
+minter refuse with `tapfreighter.key_reused` or `ERR_TAPGARDEN_KEY_REUSED`
+instead of replacing the stored parcel, batch or address.
+
+`createBeignetAdapter(wallet)` with no options, like
+`tapfreighter.memoryFreighterStores()` with `MemoryKeyIndexStore`, keeps
+everything in memory. Use it only for tests and throwaway wallets: after a
+restart it has forgotten its assets and reuses keys.
 
 For transfers, configure `courier(uri)` and optionally `proofPublisher`.
 [`connectAdapter`](../examples/helpers.ts) is a complete runnable example:
