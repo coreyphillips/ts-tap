@@ -299,19 +299,48 @@ asset keys. The separate hardened purpose avoids Beignet Lightning's
 The virtual packet carries the protocol's logical family/index descriptor;
 the adapter maps that descriptor to its own physical derivation path.
 
-A seed alone recovers nothing asset-related. The proofs that make an output
-an asset exist only off chain, and nothing scans the TAP key path to find
-anchors again. The path is this adapter's own: tapd and lnd derive asset
-keys under `m/1017'`, so a seed restored into either does not find these
-keys, and a tapd seed restored here does not find tapd's.
+A seed alone recovers only what was published. The proofs that make an
+output an asset exist off chain, and a taproot anchor commits to its asset
+tree, so its output script cannot be computed from a key and searched for on
+chain. The path is this adapter's own: tapd and lnd derive asset keys under
+`m/1017'`, so a seed restored into either does not find these keys, and a
+tapd seed restored here does not find tapd's.
 
-There is no backup or restore API yet
-([#49](https://github.com/coreyphillips/ts-tap/issues/49)). Until there is,
-the host must copy the key index counters, every store record and every
-proof file, and restore them together with the seed. Do not restore an old
-key-index counter over a newer wallet. `reserveNext` must be atomic and
-durable before it returns. Use the same `KeyIndexStore` when rebuilding an
-adapter.
+### Backup and restore
+
+`exportBackup()` returns one versioned JSON blob: the key index counters,
+every owned unspent asset record with its key descriptors, script key tweak
+and proof file, known groups with their issuance proofs, and every registered
+receive address. It holds no private keys, but it does reveal the wallet's
+assets and addresses, so store it as private data. Take it with no send in
+flight: a send's outputs are not in the backup until it completes.
+
+```ts
+const blob = await adapter.exportBackup();
+// Later, over empty stores and the same seed:
+await restored.importBackup(blob);
+```
+
+`importBackup()` verifies every proof, checks every key against the seed and
+every anchor against the chain before it writes anything, so a backup that
+fails one check leaves the stores as they were. It refuses a backup taken on
+another network, purpose, coin type or account. Key counters are raised to
+the backup's, and past every index its records use, and are never lowered.
+Records already in the stores are kept, so importing an old backup cannot
+make a spent asset spendable again. A key index store needs `listNext()` to
+export; without `advanceTo()`, import raises a counter by reserving.
+
+### Recovery from the seed alone
+
+`recoverFromUniverse(universe, { gapLimit })` lists the universe's asset
+trees, matches their leaf keys against BIP 86 script keys on the TAP path up
+to `gapLimit` (20) past the last match, then fetches, verifies and imports
+each match. It finds only assets whose proofs were published to that
+universe: mints with a `proofPublisher`, and transfers whose proofs the
+courier pushed. It does not find V2 receives, whose script keys are tweaked
+per asset, or anything held only in local stores. Afterwards the key counter
+is past every scanned index. It lists every root the universe has, so point
+it at a universe that holds this wallet's proofs, not a large public one.
 
 ## Persistence and restart
 

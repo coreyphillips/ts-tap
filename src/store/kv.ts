@@ -413,6 +413,19 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 				const index = Number((await backend.get(key)) ?? '0');
 				await backend.write([{ key, value: String(index + 1) }]);
 				return index;
+			}),
+		listNext: async () =>
+			Promise.all(
+				(await backend.keys(K.keyIndex)).map(async (key) => ({
+					family: Number(lastPart(key)),
+					next: Number((await backend.get(key)) ?? '0')
+				}))
+			),
+		advanceTo: (family, next) =>
+			locked(async () => {
+				const key = K.keyIndex + enc(String(family));
+				if (Number((await backend.get(key)) ?? '0') < next)
+					await backend.write([{ key, value: String(next) }]);
 			})
 	};
 

@@ -1574,16 +1574,27 @@ export class Freighter {
 	): Promise<OwnedAssetRecord> {
 		return this.locked(() => this.importChecked(bytes, ownership, groupProofs));
 	}
-	/** Verifies before writing anything. Unknown ownership imports as watch-only. */
-	private async importChecked(
+	/**
+	 * Every check importProof makes, with nothing written: the proof file
+	 * verifies, `ownership` (when given) matches its script and anchor keys,
+	 * and the anchor's state is read from the chain. Resolves to whether the
+	 * anchor is unspent.
+	 */
+	async verifyProof(
 		bytes: Buffer,
 		ownership?: Ownership,
 		groupProofs: readonly Buffer[] = []
-	): Promise<OwnedAssetRecord> {
+	): Promise<boolean> {
+		return (await this.checkImport(bytes, ownership, groupProofs)).unspent;
+	}
+	private async checkImport(
+		bytes: Buffer,
+		ownership?: Ownership,
+		groupProofs: readonly Buffer[] = []
+	): Promise<{ p: Proof; unspent: boolean }> {
 		const file = decodeFile(bytes);
 		await this.verifyFiles([file], groupProofs.map(decodeFile));
 		const p = fileLastProof(file);
-		const locator = locatorOf(p);
 		if (ownership) {
 			if (
 				!(await this.cfg.keyRing.isLocalKey(ownership.scriptKey)) ||
@@ -1604,7 +1615,16 @@ export class Freighter {
 			)
 				fail(E.NotOwned);
 		}
-		const unspent = await this.anchorUnspent(p);
+		return { p, unspent: await this.anchorUnspent(p) };
+	}
+	/** Verifies before writing anything. Unknown ownership imports as watch-only. */
+	private async importChecked(
+		bytes: Buffer,
+		ownership?: Ownership,
+		groupProofs: readonly Buffer[] = []
+	): Promise<OwnedAssetRecord> {
+		const { p, unspent } = await this.checkImport(bytes, ownership, groupProofs);
+		const locator = locatorOf(p);
 		const prior = await this.asset(locator);
 		const record: OwnedAssetRecord = {
 			...prior,

@@ -801,6 +801,24 @@ export const storeConformanceChecks = (
 				);
 			}
 		),
+		c(
+			'advanceTo raises a counter and never lowers it, and listNext reports it',
+			async ({ keyIndexes }) => {
+				if (!keyIndexes.advanceTo || !keyIndexes.listNext) return;
+				await keyIndexes.reserveNext(212);
+				await keyIndexes.advanceTo(212, 10);
+				await keyIndexes.advanceTo(212, 3);
+				await keyIndexes.advanceTo(214, 5);
+				same(await keyIndexes.reserveNext(212), 10, 'raised counter');
+				same(
+					(await keyIndexes.listNext())
+						.map((n) => `${n.family}:${n.next}`)
+						.sort(),
+					['212:11', '214:5'],
+					'listNext()'
+				);
+			}
+		),
 		{
 			name: 'reserveNext never repeats an index across a restart',
 			skip: noReopen,
