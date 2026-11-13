@@ -49,11 +49,11 @@ import {
 	verifyPedersenCommitment
 } from '../../src/crypto/pedersen';
 import { decodeTlvStream, EncodingErrorCode, sha256 } from '../../src/encoding';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import { hex, loadVectors, readTestdata } from '../helpers';
 import { assetFromVector } from '../vectors/asset_vector_helpers';
 
-const expectCode = (fn: () => unknown, code: string): void => {
+const expectCode = (fn: () => unknown, code: TapErrorCode): void => {
 	try {
 		fn();
 	} catch (e) {

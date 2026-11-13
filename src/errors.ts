@@ -1,3 +1,21 @@
+import type { CoreErrorCodes } from './error-codes';
+
+/**
+ * The codes of every table, keyed by table. An adapter package adds its own
+ * table by augmenting this interface from `declare module 'ts-tap'`, which
+ * puts its codes in {@link TapErrorCode}.
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-interface, @typescript-eslint/no-empty-object-type
+export interface TapErrorCodes extends CoreErrorCodes {}
+
+/** Every code a {@link TapError} can carry. See docs/error-codes.md. */
+export type TapErrorCode = TapErrorCodes[keyof TapErrorCodes];
+
+export interface TapErrorOptions {
+	/** The error that led to this one. */
+	cause?: unknown;
+}
+
 /**
  * Error thrown by every codec and data structure in this library.
  *
@@ -5,16 +23,17 @@
  * may change, the code is part of the public API.
  */
 export class TapError extends Error {
-	readonly code: string;
+	readonly code: TapErrorCode;
+	declare readonly cause?: unknown;
 
-	constructor(code: string, message?: string) {
-		super(message ? `${code}: ${message}` : code);
+	constructor(code: TapErrorCode, message?: string, options?: TapErrorOptions) {
+		super(message ? `${code}: ${message}` : code, options);
 		this.name = 'TapError';
 		this.code = code;
 	}
 }
 
-export const isTapError = (e: unknown, code?: string): e is TapError =>
+export const isTapError = (e: unknown, code?: TapErrorCode): e is TapError =>
 	e instanceof TapError && (code === undefined || e.code === code);
 
 /** Codes a host wallet throws as a TapError so the mint and send flows can act on them. */

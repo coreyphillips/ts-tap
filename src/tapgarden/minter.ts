@@ -1,4 +1,9 @@
-import { isTapError, TapError, WalletErrorCode } from '../errors';
+import {
+	isTapError,
+	TapError,
+	WalletErrorCode,
+	type TapErrorCode
+} from '../errors';
 import { assetId as idOf } from '../asset/commitment';
 import { decodeAsset, encodeAsset } from '../asset/codec';
 import { formatOutPoint, parseOutPoint } from '../asset/genesis';
@@ -176,7 +181,7 @@ export interface BatchOutcome {
 const hex = (b: Buffer): string => b.toString('hex');
 const unhex = (s: string): Buffer => Buffer.from(s, 'hex');
 
-const fail = (code: string, msg?: string): never => {
+const fail = (code: TapErrorCode, msg?: string): never => {
 	throw new TapError(code, msg);
 };
 

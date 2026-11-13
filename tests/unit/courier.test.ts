@@ -44,7 +44,7 @@ import {
 	type Proof,
 	type File
 } from '../../src/proof';
-import { isTapError, TapError } from '../../src/errors';
+import { isTapError, TapError, type TapErrorCode } from '../../src/errors';
 import {
 	formatOutPoint,
 	genesisId,
@@ -101,7 +101,7 @@ const ecdh: EcdhProvider = {
 };
 const assertCode = async (
 	fn: () => Promise<unknown>,
-	code: string
+	code: TapErrorCode
 ): Promise<void> => {
 	try {
 		await fn();

@@ -104,7 +104,7 @@ describe('address_tlv_encoding_generated.json', () => {
 			const a = { ...decodeAddress(cases[0].expected), version };
 			expect(() => encodeAddress(a))
 				.to.throw()
-				.with.property('code', 'ERR_INTEGER_OVERFLOW');
+				.with.property('code', 'ERR_ENCODING_INTEGER_OVERFLOW');
 		}
 	});
 

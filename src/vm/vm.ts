@@ -1,4 +1,4 @@
-import { TapError } from '../errors';
+import { TapError, type TapErrorCode } from '../errors';
 import type { Asset, Witness } from '../asset/types';
 import { AssetType, ScriptVersionV0 } from '../asset/types';
 import { assetId, assetLeaf, isSameGroup } from '../asset/commitment';
@@ -57,7 +57,7 @@ export interface EngineOptions {
 const noInputs = (msg: string): VmError =>
 	new VmError(VmErrorCode.NoInputs, msg);
 
-const transferWitness = (msg: string, innerCode?: string): VmError =>
+const transferWitness = (msg: string, innerCode?: TapErrorCode): VmError =>
 	new VmError(VmErrorCode.InvalidTransferWitness, msg, innerCode);
 
 const lookupPrev = (prevAssets: InputSet, w: Witness, what: string): Asset => {

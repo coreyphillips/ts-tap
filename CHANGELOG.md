@@ -5,6 +5,22 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Error codes (breaking): every code is `ERR_<AREA>_<NAME>`, `TapError.code`
+  is typed as the `TapErrorCode` union, and `new TapError(code, message, {
+  cause })` keeps the wrapped error. Adapters add their codes to the union by
+  augmenting `TapErrorCodes`, as `@ts-tap/beignet` does. Sends whose assets
+  another unfinished send holds now throw
+  `ERR_TAPFREIGHTER_RESERVATION_CONFLICT` rather than insufficient balance, as
+  does naming a held input. A non-minimal CompactSize in a tapscript preimage
+  throws `ERR_ENCODING_NON_MINIMAL_COMPACT_SIZE`. Every code is listed in
+  [docs/error-codes.md](docs/error-codes.md). Renamed codes:
+  - `tapfreighter.<name>` to `ERR_TAPFREIGHTER_<NAME>`, for all 19 codes.
+  - `ERR_TRUNCATED`, `ERR_NON_MINIMAL_BIGSIZE`, `ERR_INVALID_LENGTH`,
+    `ERR_TRAILING_BYTES` and `ERR_INTEGER_OVERFLOW` to `ERR_ENCODING_*`.
+  - `ERR_INVALID_KEY_LENGTH` and `ERR_INVALID_KEY` to `ERR_CRYPTO_*`.
+  - `ERR_INVALID_TAPSCRIPT_PREIMAGE_LEN`, `ERR_INVALID_TAPSCRIPT_PREIMAGE_TYPE`,
+    `ERR_PREIMAGE_IS_TAP_COMMITMENT`, `ERR_INVALID_TAP_LEAF` and
+    `ERR_RECORD_TOO_LARGE` to `ERR_COMMITMENT_*`.
 - Coin selection: `SendRequest.selection` and `BurnRequest.selection` take a
   `strategy` (`smallest-sufficient`, the default, `largest-first` or
   `fewest-passive`), explicit `inputs` to spend and nothing else, and

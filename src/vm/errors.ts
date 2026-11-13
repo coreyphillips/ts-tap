@@ -1,4 +1,4 @@
-import { TapError } from '../errors';
+import { TapError, type TapErrorCode } from '../errors';
 import { TapscriptErrorCode } from '../tapscript/errors';
 
 /** Go's vm.ErrorKind list, plus the tapscript errors the VM re-exports. */
@@ -46,9 +46,9 @@ export type VmErrorCode = (typeof VmErrorCode)[keyof typeof VmErrorCode];
  * engine's code.
  */
 export class VmError extends TapError {
-	readonly innerCode?: string;
+	readonly innerCode?: TapErrorCode;
 
-	constructor(code: string, message?: string, innerCode?: string) {
+	constructor(code: TapErrorCode, message?: string, innerCode?: TapErrorCode) {
 		super(code, message);
 		this.name = 'VmError';
 		this.innerCode = innerCode;

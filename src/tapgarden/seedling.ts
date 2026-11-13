@@ -1,4 +1,4 @@
-import { TapError } from '../errors';
+import { TapError, type TapErrorCode } from '../errors';
 import { parseCompressedPubKey, toXOnly, tweakPubKey } from '../crypto/keys';
 import { taggedHash } from '../encoding';
 import type { KeyDescriptor } from '../keychain';
@@ -67,7 +67,7 @@ export interface Seedling {
 	scriptKey?: SeedlingScriptKey;
 }
 
-const fail = (code: string, msg: string): never => {
+const fail = (code: TapErrorCode, msg: string): never => {
 	throw new TapError(code, msg);
 };
 

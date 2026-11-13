@@ -409,7 +409,7 @@ const fragment: SendFragment = {
 // A commitment proof may omit its merkle proof, or carry it empty, and still
 // decode, as in Go. Its encoding then holds an empty merkle proof, which the
 // decoder rejects as truncated.
-const EMPTY_MERKLE_PROOF = ['ERR_TRUNCATED'] as const;
+const EMPTY_MERKLE_PROOF = ['ERR_ENCODING_TRUNCATED'] as const;
 // An address with no courier record decodes, as in Go, but encodes an empty
 // courier that the decoder rejects.
 const NO_COURIER = ['ERR_ADDRESS_INVALID_PROOF_COURIER_ADDR'] as const;

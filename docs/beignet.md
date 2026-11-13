@@ -99,7 +99,7 @@ Amounts are `bigint` in base asset units, not floating-point decimal amounts.
 keys, so a counter that starts again at zero over old stores would repeat
 them. The adapter therefore throws `ERR_BEIGNET_KEY` when `stores` is given
 without `keyIndexes`. If a counter goes backwards anyway, the freighter and
-minter refuse with `tapfreighter.key_reused` or `ERR_TAPGARDEN_KEY_REUSED`
+minter refuse with `ERR_TAPFREIGHTER_KEY_REUSED` or `ERR_TAPGARDEN_KEY_REUSED`
 instead of replacing the stored parcel, batch or address.
 
 `createBeignetAdapter(wallet)` with no options, like
@@ -208,7 +208,7 @@ Every `feeRate` in ts-tap and the adapter is in sat/vB. tapd's RPC
 rate taken from tapd code by 250. `finalize` throws
 `ERR_TAPGARDEN_INVALID_FEE_RATE` for a rate that is not finite and above
 zero, and leaves the batch pending. `send` and `burn` throw
-`tapfreighter.invalid_request` for the same rates.
+`ERR_TAPFREIGHTER_INVALID_REQUEST` for the same rates.
 
 The adapter funds a padded temporary output and returns the excess to change
 before signing. That skips Beignet's own check that a fee is at most half
@@ -398,8 +398,8 @@ A parcel driven with `queueSend` and `advance`, or one interrupted by a
 process exit, stays queued whatever stage it stopped at. `resume` finishes
 it, and `cancel(id)` abandons it instead, as long as it has not reached the
 `Broadcast` stage. A cancelled parcel keeps its record with the `Cancelled`
-state, and `advance` on it throws `tapfreighter.parcel_cancelled`. Cancelling
-at or after `Broadcast` throws `tapfreighter.not_cancellable`. Cancelling twice
+state, and `advance` on it throws `ERR_TAPFREIGHTER_PARCEL_CANCELLED`. Cancelling
+at or after `Broadcast` throws `ERR_TAPFREIGHTER_NOT_CANCELLABLE`. Cancelling twice
 is harmless, and repeats the releases if a crash interrupted the first call.
 
 `freighter.resume()` and `minter.resume()` advance every unfinished parcel or
@@ -415,8 +415,9 @@ Coin selection checks each candidate anchor against the chain before it
 counts. An anchor spent by a transaction these stores never recorded, such
 as one from another copy of the wallet, is skipped. Its records are marked
 `spentExternally`, so they leave `listBalances()`. A send fails with
-`tapfreighter.insufficient_balance` only when the unspent anchors cannot
-cover it. `freighter.reconcile()` runs the same check over every unspent
+`ERR_TAPFREIGHTER_INSUFFICIENT_BALANCE` only when the unspent anchors cannot
+cover it, and with `ERR_TAPFREIGHTER_RESERVATION_CONFLICT` when they could but
+another unfinished send holds some of them. `freighter.reconcile()` runs the same check over every unspent
 owned anchor and returns the records it changed, for hosts to run at
 startup. Anchors held by an unfinished parcel are skipped.
 

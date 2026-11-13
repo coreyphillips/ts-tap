@@ -1,13 +1,13 @@
 import { expect } from 'chai';
 import { AssetErrorCode } from '../../src/asset';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import { loadVectors } from '../helpers';
 import { assetFromVector } from './asset_vector_helpers';
 
 const vectors = loadVectors('asset_tlv_encoding_error_cases.json');
 
 /** Go's panic message for each error case, mapped to our stable code. */
-const ERROR_CODES: Record<string, string> = {
+const ERROR_CODES: Record<string, TapErrorCode> = {
 	'missing genesis fields': AssetErrorCode.MissingGenesisFields,
 	'missing script key': AssetErrorCode.MissingScriptKey,
 	'invalid script key length': AssetErrorCode.InvalidScriptKeyLength,

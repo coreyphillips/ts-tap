@@ -22,7 +22,7 @@ import {
 } from '../../src/courier';
 import { ecc } from '../../src/crypto';
 import { sha256 } from '../../src/encoding';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import {
 	anchorOutputKey,
 	decodeFile,
@@ -99,7 +99,7 @@ const keyFor = (n: number): Buffer =>
 
 const assertCode = async (
 	fn: () => Promise<unknown>,
-	code: string
+	code: TapErrorCode
 ): Promise<void> => {
 	try {
 		await fn();

@@ -15,14 +15,14 @@ import {
 	validateFile
 } from '../../src/proof/file';
 import { ProofErrorCode } from '../../src/proof/errors';
-import { isTapError } from '../../src/errors';
+import { isTapError, type TapErrorCode } from '../../src/errors';
 import { readTestdata } from '../helpers';
 
 const load = (name: string): Buffer =>
 	Buffer.from(readTestdata(name).trim(), 'hex');
 
 const throwsCode =
-	(code: string) =>
+	(code: TapErrorCode) =>
 	(e: unknown): boolean =>
 		isTapError(e, code);
 

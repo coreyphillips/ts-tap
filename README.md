@@ -234,10 +234,13 @@ test under `tests/vectors/`.
 
 ## Errors
 
-Codecs throw `TapError`. Branch on its `code`, which is stable, and not on its
-message, which is not. Code naming is not yet uniform across modules, and an
-error code reference will follow
-([#65](https://github.com/coreyphillips/ts-tap/issues/65)).
+Codecs and flows throw `TapError`. Branch on its `code`, which is stable, and
+not on its message, which is not. `code` is typed as `TapErrorCode`, the union
+of every code, so a `switch` over it can be exhaustive. Codes are
+`ERR_<AREA>_<NAME>`; [docs/error-codes.md](docs/error-codes.md) lists them all.
+A send short of funds throws `ERR_TAPFREIGHTER_INSUFFICIENT_BALANCE`. One whose
+assets another unfinished send holds throws
+`ERR_TAPFREIGHTER_RESERVATION_CONFLICT`, and may succeed once that send ends.
 
 ## Runtime
 

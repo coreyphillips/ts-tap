@@ -1,4 +1,4 @@
-import { TapError, isTapError } from '../errors';
+import { TapError, isTapError, type TapErrorCode } from '../errors';
 import { ecc } from '../crypto/keys';
 import { ComputedNode } from '../mssmt/node';
 import { verifyMerkleProof, type Proof as MerkleProof } from '../mssmt/proof';
@@ -136,7 +136,7 @@ const verifyTaprootProof = (
 	proof: TaprootProof,
 	a: Asset,
 	inclusion: boolean,
-	failCode: string
+	failCode: TapErrorCode
 ): TapCommitment | undefined => {
 	if (proof.internalKey.length !== 33 || !ecc.isPoint(proof.internalKey)) {
 		throw new TapError(

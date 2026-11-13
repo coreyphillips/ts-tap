@@ -32,7 +32,8 @@ import {
 	tapfreighter,
 	courier,
 	isTapError,
-	WalletErrorCode
+	WalletErrorCode,
+	type TapErrorCode
 } from 'ts-tap';
 import {
 	createBeignetAdapter,
@@ -204,7 +205,7 @@ describe('Beignet adapter with an actual Wallet', function () {
 		const second = rebuild();
 		const rejects = async (
 			pending: Promise<unknown>,
-			code: string
+			code: TapErrorCode
 		): Promise<void> => {
 			try {
 				await pending;

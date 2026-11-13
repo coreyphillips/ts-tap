@@ -13,7 +13,7 @@ import {
 	tapscriptPreimageTapHash,
 	type TapscriptPreimage
 } from '../commitment/tapscript';
-import { TapError } from '../errors';
+import { TapError, type TapErrorCode } from '../errors';
 import type { Proof } from '../proof/proof';
 import type { TaprootProof, TapscriptProof } from '../proof/taproot';
 import { fromProofs } from '../tappsbt/create';
@@ -76,7 +76,7 @@ export interface Allocation {
 	outputCommitment?: TapCommitment;
 }
 
-const fail = (code: string, message?: string): never => {
+const fail = (code: TapErrorCode, message?: string): never => {
 	throw new TapError(code, message);
 };
 const sum = (amounts: readonly bigint[]): bigint => {
