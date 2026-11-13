@@ -2,14 +2,23 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 compose=(docker compose -f docker/compose.yml)
+cert_dir=
+finish() {
+	status=$?
+	[ -n "$cert_dir" ] && rm -rf "$cert_dir"
+	if [ "$status" -ne 0 ]; then
+		echo "regtest failed. The stack is left running for inspection:" >&2
+		echo "  ${compose[*]} logs" >&2
+		echo "Stop it with: npm run regtest:stop" >&2
+	fi
+}
+trap finish EXIT
 "${compose[@]}" up -d --wait bitcoind electrs lnd
-npm run build
-npm run build --workspace=@ts-tap/beignet
+npm run build:all
 node scripts/check-uri.cjs
 TS_NODE_PROJECT=examples/tsconfig.json node -r ts-node/register examples/run.ts --bootstrap
 "${compose[@]}" up -d --build --wait tapd
 cert_dir=$(mktemp -d)
-trap 'rm -rf "$cert_dir"' EXIT
 "${compose[@]}" cp tapd:/root/.tapd/tls.cert "$cert_dir/tapd.cert"
 export NODE_EXTRA_CA_CERTS="$cert_dir/tapd.cert"
 TS_NODE_PROJECT=examples/tsconfig.json node -r ts-node/register examples/run.ts --configure-universe

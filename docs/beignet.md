@@ -30,7 +30,10 @@ uses the pinned protocol with this explicit transport fix. A separately
 hosted tapd needs this fix or an equivalent working bidirectional transport.
 
 Only loopback ports are published: Bitcoin RPC 18443, Electrum 60401,
-tapd REST 18089 and tapd gRPC 10029. The script trusts the test server's
+tapd REST 18089 and tapd gRPC 10029. `TAP_BITCOIND_PORT`,
+`TAP_ELECTRUM_PORT`, `TAPD_REST_PORT` and `TAPD_RPC_PORT` override them, for
+the stack and the examples alike. With a different `COMPOSE_PROJECT_NAME` as
+well, a second stack runs beside the first. The script trusts the test server's
 own TLS certificate through `NODE_EXTRA_CA_CERTS`. No global TLS check is
 disabled. Credentials in the Compose file are only for this local regtest.
 

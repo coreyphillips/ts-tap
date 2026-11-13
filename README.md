@@ -161,6 +161,9 @@ npm run test:beignet
 npm run check:uri
 ```
 
+`npm test` runs the TypeScript sources and does not build. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for regenerating the checked-in test data.
+
 Node `^22.23.4 || ^24.22.1 || >=26.12.1`.
 
 ## License

@@ -1,0 +1,12 @@
+# Changelog
+
+Notable changes to `ts-tap` and `@ts-tap/beignet`. Nothing has been
+published yet; both packages are at 0.0.1 and marked private.
+
+## Unreleased
+
+- On-chain asset lifecycle: minting, sending, receiving, burning, proof
+  import and export, ownership proofs and proof delivery through universe
+  and mailbox couriers. See [Status](README.md#status).
+- `@ts-tap/beignet`, an adapter for Beignet wallets. `ts-tap` and `beignet`
+  are peer dependencies.

@@ -1,5 +1,7 @@
-#!/usr/bin/env node
-/* Live protocol interoperability against the isolated pinned tapd regtest. */
+/*
+ * Live protocol interoperability against the isolated pinned tapd regtest.
+ * It requires ./helpers.ts, so run it through ts-node as scripts/regtest.sh does.
+ */
 const assert = require('assert/strict');
 const { randomBytes } = require('crypto');
 const { asset, address, proof, tapgarden, tapfreighter } = require('ts-tap');

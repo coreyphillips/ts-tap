@@ -1,11 +1,16 @@
+# Set COMPOSE_PROJECT_NAME and the *_PORT variables below to run a second
+# stack beside this one.
 name: ts-tap-regtest
 services:
   bitcoind:
-    image: btcpayserver/bitcoin:31.0
-    ports: ['127.0.0.1:18443:18443']
+    image: btcpayserver/bitcoin:31.0@sha256:a753d6fe3d8051ff03015ec77f068d9698b85b9abe8864a783ed22a572c9dcce
+    ports: ['127.0.0.1:${TAP_BITCOIND_PORT:-18443}:18443']
     environment:
       BITCOIN_NETWORK: regtest
+      # maxtipage: a fresh chain's genesis block is from 2011, which keeps
+      # bitcoind in IBD and electrs from serving until a block is mined.
       BITCOIN_EXTRA_ARGS: |
+        maxtipage=2147483647
         server=1
         rpcport=18443
         rpcbind=0.0.0.0:18443
@@ -33,10 +38,10 @@ services:
       retries: 60
   electrs:
     user: '0:0'
-    image: getumbrel/electrs:v0.10.10
+    image: getumbrel/electrs:v0.10.10@sha256:c991fd3d8b19614fa7309525e8ccb6c0a87464f8bf6bd4dff1479b493f7308f2
     depends_on:
       bitcoind: { condition: service_healthy }
-    ports: ['127.0.0.1:60401:60401']
+    ports: ['127.0.0.1:${TAP_ELECTRUM_PORT:-60401}:60401']
     environment:
       ELECTRS_DB_DIR: /data/db
       ELECTRS_NETWORK: regtest
@@ -44,9 +49,17 @@ services:
       ELECTRS_DAEMON_RPC_ADDR: bitcoind:18443
       ELECTRS_DAEMON_P2P_ADDR: bitcoind:18444
       ELECTRS_LOG_FILTERS: INFO
-    volumes: ['./electrs.toml:/data/electrs.toml:ro', 'electrs:/data/db']
+    volumes:
+      - './electrs.toml:/data/electrs.toml:ro'
+      - './electrs-healthcheck.sh:/usr/local/bin/healthcheck:ro'
+      - 'electrs:/data/db'
+    healthcheck:
+      test: ['CMD', 'bash', '/usr/local/bin/healthcheck']
+      interval: 2s
+      timeout: 10s
+      retries: 90
   lnd:
-    image: lightninglabs/lnd:v0.20.0-beta
+    image: lightninglabs/lnd:v0.20.0-beta@sha256:4b33e89ce7d2db02bbf3c10649e567c36d175075921c97afc3bdfa36f2e7518a
     depends_on:
       bitcoind: { condition: service_healthy }
     volumes: ['lnd:/root/.lnd']
@@ -73,7 +86,9 @@ services:
       dockerfile: tapd.Dockerfile
     depends_on:
       lnd: { condition: service_healthy }
-    ports: ['127.0.0.1:18089:8089', '127.0.0.1:10029:10029']
+    ports:
+      - '127.0.0.1:${TAPD_REST_PORT:-18089}:8089'
+      - '127.0.0.1:${TAPD_RPC_PORT:-10029}:10029'
     volumes: ['lnd:/root/.lnd:ro', 'tapd:/root/.tapd']
     command:
       - --network=regtest

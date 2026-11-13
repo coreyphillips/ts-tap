@@ -24,7 +24,12 @@ import {
 /** These credentials and loopback endpoints are for the isolated local regtest only. */
 export const COURIER_URI = 'universerpc://tapd:10029';
 export const MAILBOX_URI = 'authmailbox+universerpc://tapd:10029';
-const endpoint = 'https://127.0.0.1:18089';
+// Host ports default to docker/compose.yml's and follow the same overrides.
+const port = (name: string, fallback: number): number =>
+	Number(process.env[name] ?? fallback);
+const bitcoindPort = port('TAP_BITCOIND_PORT', 18443);
+const electrumPort = port('TAP_ELECTRUM_PORT', 60401);
+const endpoint = `https://127.0.0.1:${port('TAPD_REST_PORT', 18089)}`;
 /**
  * Courier URIs name tapd's gRPC listener. This maps each known courier host
  * to the REST listener published for it; any other courier is rejected.
@@ -38,7 +43,7 @@ export const bitcoin = async <T = unknown>(
 	wallet = 'mining'
 ): Promise<T> => {
 	const result = await fetch(
-		`http://127.0.0.1:18443${
+		`http://127.0.0.1:${bitcoindPort}${
 			wallet ? `/wallet/${encodeURIComponent(wallet)}` : ''
 		}`,
 		{
@@ -65,11 +70,49 @@ export const bitcoin = async <T = unknown>(
 	return data.result;
 };
 
+/** The block height Electrum currently serves. */
+const electrumHeight = (): Promise<number> =>
+	new Promise((resolve, reject) => {
+		const socket = net.connect(electrumPort, '127.0.0.1');
+		let received = '';
+		socket.setTimeout(5000, () =>
+			socket.destroy(new Error('Electrum did not answer'))
+		);
+		socket.on('error', reject);
+		socket.on('connect', () =>
+			socket.write(
+				'{"id":1,"method":"blockchain.headers.subscribe","params":[]}\n'
+			)
+		);
+		socket.on('data', (chunk) => {
+			received += chunk.toString();
+			const end = received.indexOf('\n');
+			if (end < 0) return;
+			socket.destroy();
+			const reply = JSON.parse(received.slice(0, end)) as {
+				result?: { height: number };
+				error?: unknown;
+			};
+			if (reply.result) resolve(reply.result.height);
+			else reject(new Error(`Electrum: ${JSON.stringify(reply.error)}`));
+		});
+	});
+
+/** Wait until Electrum has indexed bitcoind's tip, so wallets see new blocks. */
+export const waitForElectrum = async (timeoutMs = 60000): Promise<void> => {
+	const tip = await bitcoin<number>('getblockcount', [], '');
+	const deadline = Date.now() + timeoutMs;
+	while ((await electrumHeight()) < tip) {
+		if (Date.now() > deadline)
+			throw new Error(`Electrum did not reach height ${tip}`);
+		await new Promise<void>((resolve) => setTimeout(resolve, 100));
+	}
+};
+
 export const mine = async (count = 1): Promise<void> => {
 	const addr = await bitcoin<string>('getnewaddress');
 	await bitcoin('generatetoaddress', [count, addr]);
-	// Wait until Electrum has indexed the block before refreshing a wallet.
-	await new Promise<void>((resolve) => setTimeout(resolve, 1500));
+	await waitForElectrum();
 };
 
 export const tapd = async <T = Record<string, unknown>>(
@@ -157,7 +200,12 @@ export const makeWallet = async (
 				net,
 				tls,
 				servers: [
-					{ host: '127.0.0.1', tcp: 60401, ssl: 0, protocol: EProtocol.tcp }
+					{
+						host: '127.0.0.1',
+						tcp: electrumPort,
+						ssl: 0,
+						protocol: EProtocol.tcp
+					}
 				]
 			},
 			gapLimitOptions: {
