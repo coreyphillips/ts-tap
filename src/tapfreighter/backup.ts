@@ -1,3 +1,5 @@
+import { genesisId } from '../asset/genesis';
+import { groupKeyRevealRawKey } from '../asset/group-key';
 import { isGenesisAsset } from '../asset/predicates';
 import { TapError } from '../errors';
 import type { KeyRing } from '../keychain';
@@ -18,7 +20,12 @@ import type {
 import { queryAssets } from '../tapgarden/query';
 import { TapfreighterErrorCode as E } from './errors';
 import type { Freighter } from './freighter';
-import type { FreighterStores, Ownership, ReceiveRecord } from './interface';
+import {
+	ReceiveState,
+	type FreighterStores,
+	type Ownership,
+	type ReceiveRecord
+} from './interface';
 
 export const WALLET_BACKUP_TYPE = 'ts-tap/wallet-backup';
 export const WALLET_BACKUP_VERSION = 1;
@@ -58,7 +65,7 @@ export interface BackupContext {
 }
 
 export interface BackupImportResult {
-	/** The asset records written, spent ones included. */
+	/** The owned asset records written, spent ones included. */
 	assets: OwnedAssetRecord[];
 	groups: number;
 	receives: number;
@@ -115,28 +122,37 @@ export const exportBackup = async (ctx: BackupContext): Promise<Buffer> => {
 		delete record.reservedBy;
 		assets.push({ record, proof: hex(file) });
 	}
+	// Spent and watch-only records too: a restored wallet has no mint
+	// batches, so they are how it finds a group whose assets are all spent.
 	const groupKeys = new Set<string>();
-	for (const { record } of assets)
-		if (record.groupKey) groupKeys.add(record.groupKey);
+	for (const a of await stores.assets.listAssets())
+		if (a.groupKey) groupKeys.add(a.groupKey);
 	for (const b of await stores.batches.listBatches())
 		for (const g of b.genesis?.newGroups ?? []) groupKeys.add(g.groupKey);
+	const receives = await stores.receives.listReceives();
 	const groups: AssetGroupRecord[] = [];
 	const groupProofs: string[] = [];
 	for (const key of groupKeys) {
 		const g = await stores.assets.getGroup(key);
+		if (!g && !assets.some((a) => a.record.groupKey === key)) continue;
 		if (g) groups.push(g);
+		let anchor: string | undefined;
 		for (const a of await queryAssets(stores.assets, { groupKey: key })) {
 			const file = await stores.proofs.getProofFile(
 				a.assetId,
 				a.scriptKey,
 				a.anchorOutPoint
 			);
-			const anchor = file && groupAnchor(file, key);
-			if (anchor) {
-				groupProofs.push(anchor);
-				break;
-			}
+			anchor = file && groupAnchor(file, key);
+			if (anchor) break;
 		}
+		// A received reissuance's file starts at its own issuance. The group
+		// anchor's issuance came with the receipt.
+		anchor ??= receives
+			.flatMap((r) => r.groupProofs ?? [])
+			.map((f) => groupAnchor(unhex(f), key))
+			.find(Boolean);
+		if (anchor) groupProofs.push(anchor);
 	}
 	const backup: WalletBackup = {
 		type: WALLET_BACKUP_TYPE,
@@ -148,7 +164,7 @@ export const exportBackup = async (ctx: BackupContext): Promise<Buffer> => {
 		assets,
 		groups,
 		groupProofs,
-		receives: await stores.receives.listReceives()
+		receives
 	};
 	return Buffer.from(JSON.stringify(backup));
 };
@@ -231,16 +247,37 @@ export const importBackup = async (
 		)
 			invalid(`proof does not match record ${a.record.assetId}`);
 	}
+	const anchors: Buffer[] = [];
 	for (const g of backup.groups) {
 		await local(g.rawKey, 'group');
-		const anchor =
+		const anchor = unhex(
 			backup.groupProofs.find((f) => groupAnchor(unhex(f), g.groupKey)) ??
-			invalid(`no issuance proof reveals group ${g.groupKey}`);
-		await freighter.verifyProof(unhex(anchor));
+				invalid(`no issuance proof reveals group ${g.groupKey}`)
+		);
+		await freighter.verifyProof(anchor);
+		// The record signs reissuances, so it must be the reveal's key and tweaks.
+		const p = decodeProof(decodeFile(anchor).proofs[0].proofBytes);
+		const reveal = p.groupKeyReveal!;
+		if (
+			!groupKeyRevealRawKey(reveal).equals(unhex(g.rawKey.pubKey)) ||
+			reveal.version !== g.version ||
+			hex(genesisId(p.asset.genesis)) !== g.anchorAssetId ||
+			hex(reveal.tapscriptRoot) !== g.tapscriptRoot
+		)
+			invalid(`group ${g.groupKey} does not match its issuance proof`);
+		anchors.push(anchor);
 	}
 	for (const r of backup.receives) {
 		await local(r.scriptKey, 'receive script');
 		await local(r.anchorKey, 'receive anchor');
+		// Resuming a Verified receipt imports its proofs without fetching them
+		// again. Earlier states fetch and verify on resume.
+		if (r.state === ReceiveState.Verified)
+			for (const f of r.proofs ?? [])
+				await freighter.verifyProof(unhex(f.file), undefined, [
+					...groupProofs,
+					...(r.groupProofs ?? []).map(unhex)
+				]);
 	}
 	const next = new Map<number, number>();
 	const raise = (family: number, n: number): void => {
@@ -271,6 +308,10 @@ export const importBackup = async (
 		await stores.assets.putGroup(g);
 		groups++;
 	}
+	// Kept as watch-only records so a later backup can still prove the group
+	// once every asset holding the anchor's issuance is spent or not restored.
+	// Before the owned assets, which take over a record at the same outpoint.
+	for (const f of anchors) await freighter.importProof(f);
 	const assets: OwnedAssetRecord[] = [];
 	for (const a of owned)
 		assets.push(await freighter.importProof(a.file, a.own, groupProofs));

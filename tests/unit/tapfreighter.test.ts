@@ -3078,9 +3078,10 @@ describe('tapfreighter wallet backup', () => {
 		});
 	const fresh = (
 		e: Awaited<ReturnType<typeof env>>,
-		keyIndexes: KeyIndexStore = new MemoryKeyIndexStore()
-	): { freighter: Freighter; ctx: BackupContext } => {
-		const keys = new TestKeys();
+		keyIndexes: KeyIndexStore = new MemoryKeyIndexStore(),
+		seed?: Buffer
+	): { freighter: Freighter; ctx: BackupContext; keys: TestKeys } => {
+		const keys = new TestKeys(seed);
 		const cfg = {
 			...e.cfg,
 			keyRing: keys,
@@ -3090,6 +3091,7 @@ describe('tapfreighter wallet backup', () => {
 		const freighter = new Freighter(cfg);
 		return {
 			freighter,
+			keys,
 			ctx: {
 				freighter,
 				stores: cfg.stores,
@@ -3099,6 +3101,61 @@ describe('tapfreighter wallet backup', () => {
 			}
 		};
 	};
+	const courierAddr = 'universerpc://localhost:10029';
+	/** Mints a group anchor and one reissuance, publishing both. */
+	const mintGroup = async (
+		e: Awaited<ReturnType<typeof env>>
+	): Promise<{ anchor: OwnedAssetRecord; reissue: OwnedAssetRecord }> => {
+		const minter = new Minter({
+			...e.cfg,
+			wallet: e.wallet,
+			proofPublisher: e.cfg.courier!(courierAddr)
+		});
+		const mint = async (name: string, groupKey?: string): Promise<void> => {
+			await minter.queue({
+				name,
+				type: AssetType.Normal,
+				amount: 1000n,
+				...(groupKey
+					? { groupKey: Buffer.from(groupKey, 'hex') }
+					: { newGroup: true })
+			});
+			const m = await minter.finalize({ feeRate: 1 });
+			await minter.waitForConfirmation(m.batchId);
+		};
+		const named = async (name: string): Promise<OwnedAssetRecord> =>
+			(await minter.listAssets()).find((a) => a.name === name)!;
+		await mint('group anchor');
+		const anchor = await named('group anchor');
+		await mint('group reissue', anchor.groupKey);
+		return { anchor, reissue: await named('group reissue') };
+	};
+	const reissueAddress = (
+		e: Awaited<ReturnType<typeof env>>,
+		reissue: OwnedAssetRecord,
+		amount: bigint
+	): Promise<TapAddress> =>
+		e.receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(reissue.asset, 'hex')).genesis,
+			groupKey: Buffer.from(reissue.groupKey!, 'hex'),
+			amount,
+			proofCourierAddr: courierAddr
+		});
+	const receiverBackup = (
+		e: Awaited<ReturnType<typeof env>>
+	): Promise<Buffer> =>
+		exportBackup({
+			freighter: e.receiver,
+			stores: e.receiverCfg.stores,
+			keyRing: e.receiverCfg.keyRing,
+			keyIndexes: new MemoryKeyIndexStore(),
+			keyScheme: { purpose: 1 }
+		});
+	const rejected = (p: Promise<unknown>): Promise<unknown> =>
+		p.then(
+			() => 'accepted',
+			(error) => error
+		);
 
 	it('restores the same spendable balances into empty stores, and the restored wallet sends', async () => {
 		const e = await env(undefined, true);
@@ -3204,6 +3261,108 @@ describe('tapfreighter wallet backup', () => {
 		await importBackup(fresh(e, bare).ctx, blob);
 		expect(await plain.reserveNext(TAPROOT_ASSETS_KEY_FAMILY)).to.equal(
 			used + 1
+		);
+	});
+
+	it('restores a received reissuance, whose group anchor came with the receipt', async () => {
+		const e = await env(1);
+		const { reissue } = await mintGroup(e);
+		const to = await reissueAddress(e, reissue, 20n);
+		const sent = await e.freighter.send({ addresses: [to], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(to);
+		const r = fresh(e, undefined, Buffer.alloc(32, 33));
+		await importBackup(r.ctx, await receiverBackup(e));
+		expect(await r.freighter.listBalances()).deep.equal(
+			await e.receiver.listBalances()
+		);
+	});
+
+	it('keeps a restored group provable after its anchor is burned and its assets are spent', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const { anchor, reissue } = await mintGroup(e);
+		const groupKey = anchor.groupKey!;
+		const burned = await e.freighter.burn({
+			assetId: Buffer.from(anchor.assetId, 'hex'),
+			amount: 1000n,
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(burned.id);
+		const once = fresh(e);
+		await importBackup(once.ctx, await backupOf(e));
+		// Nothing once holds starts at the anchor's issuance.
+		const twice = fresh(e);
+		await importBackup(twice.ctx, await exportBackup(once.ctx));
+		const to = await reissueAddress(e, reissue, 1000n);
+		const sent = await twice.freighter.send({ addresses: [to], feeRate: 1 });
+		await twice.freighter.waitForConfirmation(sent.id);
+		// Every asset of the group is spent now, and twice has no mint batch.
+		const thrice = fresh(e);
+		await importBackup(thrice.ctx, await exportBackup(twice.ctx));
+		expect(await thrice.ctx.stores.assets.getGroup(groupKey)).deep.equal(
+			await e.cfg.stores.assets.getGroup(groupKey)
+		);
+		const minter = new Minter({
+			...e.cfg,
+			keyRing: thrice.keys,
+			signer: thrice.keys,
+			stores: thrice.ctx.stores,
+			wallet: e.wallet
+		});
+		await minter.queue({
+			name: 'after restore',
+			type: AssetType.Normal,
+			amount: 5n,
+			groupKey: Buffer.from(groupKey, 'hex')
+		});
+		const m = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(m.batchId);
+		expect(
+			(await thrice.freighter.listBalances()).find(
+				(b) => b.name === 'after restore'
+			)?.balance
+		).to.equal(5n);
+	});
+
+	it('rejects a Verified receipt holding an invalid proof and writes nothing', async () => {
+		const e = await env();
+		const to = await address(e, 400n);
+		const sent = await e.freighter.send({ addresses: [to], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(to, ReceiveState.Verified);
+		const valid = await receiverBackup(e);
+		const backup = JSON.parse(valid.toString()) as WalletBackup;
+		const proof = backup.receives[0].proofs![0];
+		const file = decodeFile(Buffer.from(proof.file, 'hex'));
+		const last = fileLastProof(file);
+		last.asset.amount += 1n;
+		proof.file = encodeFile(newFile(file.version, [last])).toString('hex');
+		const r = fresh(e, undefined, Buffer.alloc(32, 33));
+		expect(
+			await rejected(importBackup(r.ctx, JSON.stringify(backup)))
+		).not.to.equal('accepted');
+		expect(await r.ctx.stores.receives.listReceives()).deep.equal([]);
+		expect(await r.ctx.keyIndexes.listNext!()).deep.equal([]);
+		await importBackup(r.ctx, valid);
+		await r.freighter.receive(to);
+		expect((await r.freighter.listBalances())[0].balance).equal(400n);
+	});
+
+	it('rejects a group whose signing key is not the one its issuance reveals', async () => {
+		const e = await env(1);
+		await mintGroup(e);
+		const backup = JSON.parse((await backupOf(e)).toString()) as WalletBackup;
+		const other = backup.assets[0].record.scriptKeyDescriptor!;
+		expect(other.pubKey).not.to.equal(backup.groups[0].rawKey.pubKey);
+		backup.groups[0].rawKey = other;
+		const r = fresh(e);
+		const error = await rejected(importBackup(r.ctx, JSON.stringify(backup)));
+		expect(isTapError(error, TapfreighterErrorCode.InvalidBackup)).to.equal(
+			true
+		);
+		expect(await r.ctx.stores.assets.getGroup(backup.groups[0].groupKey)).equal(
+			undefined
 		);
 	});
 });

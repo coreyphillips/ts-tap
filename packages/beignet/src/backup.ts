@@ -118,6 +118,8 @@ export const recoverFromUniverse = async (
 	const limit = options.pageSize ?? 100;
 	if (!Number.isSafeInteger(gap) || gap < 1)
 		throw new TapError(BeignetErrorCode.Key, 'gapLimit must be at least 1');
+	if (!Number.isSafeInteger(limit) || limit < 1)
+		throw new TapError(BeignetErrorCode.Key, 'pageSize must be at least 1');
 	const family = tapgarden.TAPROOT_ASSETS_KEY_FAMILY;
 	const derived: keychain.KeyDescriptor[] = [];
 	const byScript = new Map<string, number>();
