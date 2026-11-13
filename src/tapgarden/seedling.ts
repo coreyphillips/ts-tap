@@ -83,11 +83,16 @@ export const tweakedScriptKey = (rawKey: Buffer, tweak?: Buffer): Buffer => {
 	return Buffer.concat([Buffer.from([0x02]), tweakPubKey(x, t).subarray(1)]);
 };
 
+const inRange = (n: unknown, max: number): boolean =>
+	Number.isInteger(n) && (n as number) >= 0 && (n as number) <= max;
+
+// A spend encodes the locator as a BIP 32 path with a hardened family and a
+// u32 index, so a locator outside those ranges mints an unspendable asset.
 const checkKeyDescriptor = (k: KeyDescriptor, what: string): void => {
 	parseCompressedPubKey(k.pubKey, what);
 	const { family, index } = k.locator ?? {};
-	if (!Number.isSafeInteger(family) || !Number.isSafeInteger(index)) {
-		fail(TapgardenErrorCode.InvalidKey, `${what} has no key locator`);
+	if (!inRange(family, 0x7fffffff) || !inRange(index, 0xffffffff)) {
+		fail(TapgardenErrorCode.InvalidKey, `${what} has no valid key locator`);
 	}
 };
 

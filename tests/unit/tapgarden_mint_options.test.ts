@@ -339,6 +339,24 @@ describe('tapgarden mint options', () => {
 			[
 				{
 					scriptKey: {
+						pubKey: tweakedScriptKey(key.pubKey),
+						rawKey: { ...key, locator: { family: 0x80000000, index: 0 } }
+					}
+				},
+				TapgardenErrorCode.InvalidKey
+			],
+			[
+				{
+					scriptKey: {
+						pubKey: tweakedScriptKey(key.pubKey),
+						rawKey: { ...key, locator: { family: 0, index: 2 ** 32 } }
+					}
+				},
+				TapgardenErrorCode.InvalidKey
+			],
+			[
+				{
+					scriptKey: {
 						pubKey: tweakedScriptKey(other.pubKey),
 						rawKey: key
 					}
