@@ -715,7 +715,8 @@ describe('tapgarden mint flow', () => {
 		await Promise.all([minter().resume(), minter().resume()]);
 		expect(env.wallet.funds).to.equal(1);
 		expect(env.wallet.broadcastTxids().size).to.equal(1);
-		expect(scopes).to.deep.equal([`mint:${id}`, `mint:${id}`]);
+		// The wait runs outside the lock, so each resume takes it again after.
+		expect([...new Set(scopes)]).to.deep.equal([`mint:${id}`]);
 	});
 
 	it('resumes a confirmed batch whose block was reorged out', async () => {

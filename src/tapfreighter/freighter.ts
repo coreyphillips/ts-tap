@@ -56,6 +56,16 @@ import {
 	defaultMinConfirmations,
 	ReorgRepair
 } from '../tapgarden/reorg';
+import {
+	DEFAULT_CONFLICT_CHECK_INTERVAL,
+	displayTxid,
+	findConflict,
+	outPointKey,
+	sharedInputSpent,
+	Wakers,
+	watchVersions,
+	type VersionsOutcome
+} from '../tapgarden/replace';
 import { bip86ScriptKey, keyFromRecord, keyRecord } from '../tapgarden/genesis';
 import {
 	TAPROOT_ASSETS_KEY_FAMILY,
@@ -154,6 +164,8 @@ const compact = (p: SendParcel, files: boolean): void => {
 	delete p.prunedAssets;
 	delete p.template;
 	delete p.psbt;
+	delete p.replaced;
+	delete p.children;
 	if (files) for (const f of p.proofs ?? []) delete f.file;
 };
 const locatorOf = (p: Proof): ProofLocator => ({
@@ -176,6 +188,7 @@ export class Freighter {
 	private readonly lock: FlowLock;
 	private readonly depth: number;
 	private readonly safeDepth: number;
+	private readonly wakers = new Wakers();
 	constructor(private readonly cfg: FreighterConfig) {
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
 		this.depth = checkDepth(
@@ -431,7 +444,7 @@ export class Freighter {
 			try {
 				return await this.step(id, SendState.WaitTxConf);
 			} catch (error) {
-				await this.abandon(id, false);
+				await this.drop(id, false);
 				throw error;
 			}
 		}, `send:${id}`);
@@ -442,7 +455,239 @@ export class Freighter {
 	 * a cancelled parcel repeats only the idempotent releases.
 	 */
 	cancel(id: string): Promise<SendParcel> {
-		return this.locked(() => this.abandon(id, true), `send:${id}`);
+		return this.locked(() => this.drop(id, true), `send:${id}`);
+	}
+	/**
+	 * Gives up on a parcel. One short of Broadcast is cancelled, as by
+	 * cancel(). One at Broadcast or WaitTxConf is abandoned only once a
+	 * transaction that is none of its versions has spent one of its asset
+	 * inputs and is minConfirmations deep, which needs the chain's
+	 * confirmedSpend: until then a version could still confirm and move the
+	 * assets, and NotCancellable is thrown. Abandoning releases the asset
+	 * reservation, the fee inputs and the anchors protected for its outputs.
+	 * A parcel waiting to confirm is abandoned on its own when such a spend
+	 * appears. Abandoning twice repeats only the idempotent releases.
+	 */
+	abandon(id: string): Promise<SendParcel> {
+		return this.locked(async () => {
+			const p = await this.getParcel(id);
+			if (p.state === SendState.Abandoned) return this.release(p);
+			if (p.state < SendState.Broadcast || p.state === SendState.Cancelled)
+				return this.drop(id, true);
+			if (p.state > SendState.WaitTxConf)
+				fail(E.NotCancellable, `${id} state ${p.state}`);
+			const conflict = await findConflict(
+				this.cfg.chain,
+				this.versions(p).map((v) => decodeTx(unhex(v.signedTx))),
+				this.depth,
+				this.inputScripts(p)
+			);
+			if (!conflict)
+				fail(E.NotCancellable, `${id} has no confirmed conflicting spend`);
+			return this.giveUp(p, conflict!);
+		}, `send:${id}`);
+	}
+	/**
+	 * Raises the fee of a send at Broadcast or WaitTxConf to `feeRate`, above
+	 * its current rate, and broadcasts the result.
+	 *
+	 * By default the anchor transaction is replaced (RBF) through the wallet's
+	 * bumpTransfer: the same asset inputs and outputs, new fee inputs and
+	 * change. The virtual packets and commitments do not change, and proofs
+	 * are built only once a version confirms, so nothing stored goes stale.
+	 * Every version is kept, and whichever confirms is the one proven.
+	 *
+	 * With `cpfp`, the wallet's fundChild spends a wallet-owned output of the
+	 * current version instead, and the anchor transaction stays as it is.
+	 */
+	bumpFee(
+		id: string,
+		feeRate: number,
+		opts: { cpfp?: boolean } = {}
+	): Promise<SendParcel> {
+		return this.locked(async () => {
+			const p = await this.getParcel(id);
+			if (!Number.isFinite(feeRate) || feeRate <= p.feeRate)
+				fail(
+					E.InvalidRequest,
+					`${feeRate} sat/vB does not exceed ${p.feeRate} sat/vB`
+				);
+			if (p.state !== SendState.Broadcast && p.state !== SendState.WaitTxConf)
+				fail(E.NotBumpable, `${id} state ${p.state}`);
+			if (opts.cpfp) await this.bumpChild(p, feeRate);
+			else await this.replace(p, feeRate);
+			return p;
+		}, `send:${id}`);
+	}
+	private async replace(p: SendParcel, feeRate: number): Promise<void> {
+		const wallet = this.cfg.wallet;
+		if (!wallet.bumpTransfer) fail(E.NotBumpable, 'wallet has no bumpTransfer');
+		const template = deserialize<AnchorTemplate>(
+			p.template ?? fail(E.InvalidState)
+		);
+		const before = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
+		// Keep an independent snapshot: a wallet may update its template in place.
+		const funded = await wallet.bumpTransfer!(
+			deserialize<AnchorTemplate>(p.template!),
+			feeRate,
+			`send:${p.id}`
+		);
+		const after = funded.template.tx;
+		const packets = this.packets(p);
+		const anchors = new Set(
+			packets.flatMap((pkt) =>
+				pkt.inputs.map((i) => formatOutPoint(i.prevId.outPoint))
+			)
+		);
+		if (
+			after.version !== template.tx.version ||
+			after.lockTime !== template.tx.lockTime ||
+			funded.template.inputs.length !== after.txIn.length ||
+			funded.template.outputs.length !== after.txOut.length
+		)
+			fail(E.InvalidAnchor, 'replacement changed the transaction shape');
+		template.tx.txIn.forEach((input, i) => {
+			if (!anchors.has(formatOutPoint(input.prevOut))) return;
+			const next = after.txIn[i];
+			if (
+				!next ||
+				next.sequence !== input.sequence ||
+				formatOutPoint(next.prevOut) !== formatOutPoint(input.prevOut)
+			)
+				fail(E.InvalidAnchor, 'replacement changed an asset input');
+		});
+		const last = Math.max(
+			...packets.flatMap((pkt) => pkt.outputs.map((o) => o.anchorOutputIndex))
+		);
+		for (let i = 0; i <= last; i++) {
+			const was = template.tx.txOut[i],
+				now = after.txOut[i];
+			if (!now || now.value !== was.value || !now.pkScript.equals(was.pkScript))
+				fail(E.InvalidAnchor, 'replacement changed an asset output');
+		}
+		const signed = await wallet.signTransfer(funded.psbt);
+		if (txid(signed).equals(txid(before)))
+			fail(E.InvalidAnchor, 'replacement is the same transaction');
+		const next: SendParcel = {
+			...p,
+			template: serialize(funded.template),
+			psbt: funded.psbt,
+			signedTx: hex(encodeTx(signed))
+		};
+		// The same checks as before the first broadcast, so the replacement
+		// can never confirm with an output that has no proof.
+		this.checkAnchor(next);
+		await this.outputProofs(next);
+		p.replaced = [
+			...(p.replaced ?? []),
+			{
+				template: p.template!,
+				...(p.psbt ? { psbt: p.psbt } : {}),
+				signedTx: p.signedTx!
+			}
+		];
+		p.template = next.template;
+		p.psbt = next.psbt;
+		p.signedTx = next.signedTx;
+		p.feeRate = feeRate;
+		// Stored before it is broadcast, so a restart knows every version that
+		// may be on the network.
+		await this.save(p);
+		this.wakers.wake(p.id);
+		await this.broadcast(p);
+	}
+	private async bumpChild(p: SendParcel, feeRate: number): Promise<void> {
+		const wallet = this.cfg.wallet;
+		if (!wallet.fundChild) fail(E.NotBumpable, 'wallet has no fundChild');
+		const parent = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
+		const last = Math.max(
+			...this.packets(p).flatMap((pkt) =>
+				pkt.outputs.map((o) => o.anchorOutputIndex)
+			)
+		);
+		const assetOutputs = Array.from({ length: last + 1 }, (_, i) => i);
+		const child = await wallet.fundChild!(
+			parent,
+			assetOutputs,
+			feeRate,
+			`send:${p.id}`
+		);
+		const id = txid(parent);
+		const spends = child.txIn.filter((i) => i.prevOut.hash.equals(id));
+		if (spends.length === 0)
+			fail(E.InvalidAnchor, 'child does not spend the anchor transaction');
+		if (spends.some((i) => i.prevOut.index <= last))
+			fail(E.InvalidAnchor, 'child spends an asset output');
+		p.children = [...(p.children ?? []), hex(encodeTx(child))];
+		p.feeRate = feeRate;
+		await this.save(p);
+		await wallet.broadcast(child);
+	}
+	/** Every broadcast version of the anchor transaction, the current one last. */
+	private versions(
+		p: SendParcel
+	): { template: string; psbt?: string; signedTx: string }[] {
+		return [
+			...(p.replaced ?? []),
+			...(p.signedTx
+				? [
+						{
+							template: p.template ?? fail(E.InvalidState),
+							...(p.psbt ? { psbt: p.psbt } : {}),
+							signedTx: p.signedTx
+						}
+				  ]
+				: [])
+		];
+	}
+	/** The script of every asset input, for the chain's confirmedSpend. */
+	private inputScripts(p: SendParcel): Map<string, Buffer> {
+		const out = new Map<string, Buffer>();
+		for (const pkt of this.packets(p))
+			for (const input of pkt.inputs)
+				out.set(outPointKey(input.prevId.outPoint), input.anchor.pkScript);
+		return out;
+	}
+	/** Stores the parcel abandoned before releasing, as drop() does. */
+	private async giveUp(p: SendParcel, conflict: string): Promise<SendParcel> {
+		p.state = SendState.Abandoned;
+		p.conflict = displayTxid(conflict);
+		await this.save(p);
+		this.wakers.wake(p.id);
+		return this.release(p);
+	}
+	/**
+	 * Releases what an abandoned parcel held. Its asset inputs that the
+	 * conflict spent are marked spentExternally, and the rest are free again.
+	 */
+	private async release(p: SendParcel): Promise<SendParcel> {
+		await this.locked(async () => {
+			await this.reservations().releaseAssets(p.id);
+			const held = await this.heldAnchors(p.id);
+			const checked = new Set<string>();
+			for (const pkt of this.packets(p))
+				for (const input of pkt.inputs) {
+					const op = formatOutPoint(input.prevId.outPoint);
+					if (checked.has(op) || held.has(op)) continue;
+					checked.add(op);
+					if (
+						!(await this.cfg.chain.isAnchorUnspent(
+							input.prevId.outPoint,
+							input.anchor.pkScript
+						))
+					)
+						await this.markSpentExternally(op, true);
+				}
+		});
+		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
+		if (this.cfg.wallet.releaseAnchor)
+			for (const v of this.versions(p))
+				for (const op of await this.ownedOutputs(
+					p,
+					decodeTx(unhex(v.signedTx))
+				))
+					await this.cfg.wallet.releaseAnchor(op);
+		return p;
 	}
 	waitForConfirmation(id: string): Promise<SendParcel> {
 		return this.advance(id, SendState.Complete);
@@ -498,16 +743,93 @@ export class Freighter {
 			})
 		);
 	}
-	advance(
+	/**
+	 * The wait for confirmation runs outside the parcel's lock, so bumpFee()
+	 * and abandon() can reach a waiting parcel. What it finds is applied to
+	 * the parcel as stored by then.
+	 */
+	async advance(
 		id: string,
 		target: SendState = SendState.Complete
 	): Promise<SendParcel> {
-		return this.locked(() => this.step(id, target), `send:${id}`);
+		let rebroadcast = true;
+		for (;;) {
+			const p = await this.locked(
+				() => this.step(id, target, rebroadcast),
+				`send:${id}`
+			);
+			if (p.state !== SendState.WaitTxConf || target <= SendState.WaitTxConf)
+				return p;
+			rebroadcast = false;
+			const outcome = await this.watch(p);
+			await this.locked(() => this.settle(id, outcome), `send:${id}`);
+		}
+	}
+	private async watch(p: SendParcel): Promise<VersionsOutcome> {
+		const sleep = this.wakers.sleep(p.id);
+		try {
+			return await watchVersions(
+				this.cfg.chain,
+				this.versions(p).map((v) => decodeTx(unhex(v.signedTx))),
+				this.depth,
+				{
+					interval:
+						this.cfg.conflictCheckInterval ?? DEFAULT_CONFLICT_CHECK_INTERVAL,
+					woken: sleep.woken,
+					scripts: this.inputScripts(p),
+					// Another coordinator's bump or settlement wakes no wait here.
+					stale: async () => {
+						const now = await this.stores.parcels.getParcel(p.id);
+						return now?.state !== p.state || now.signedTx !== p.signedTx;
+					}
+				}
+			);
+		} finally {
+			sleep.dispose();
+		}
+	}
+	/**
+	 * Runs under the parcel's send lock. A bump made since the wait began,
+	 * here or by another coordinator, may have added the version that
+	 * confirmed or that looked like a conflict.
+	 */
+	private async settle(id: string, outcome: VersionsOutcome): Promise<void> {
+		const p = await this.getParcel(id);
+		if (p.state !== SendState.WaitTxConf || outcome.kind === 'woken') return;
+		const versions = this.versions(p);
+		if (outcome.kind === 'conflict') {
+			// Checked again against every version stored now: an input only
+			// the watched versions shared does not stop a later one confirming.
+			const conflict = await findConflict(
+				this.cfg.chain,
+				versions.map((v) => decodeTx(unhex(v.signedTx))),
+				this.depth,
+				this.inputScripts(p)
+			);
+			if (conflict) await this.giveUp(p, conflict);
+			return;
+		}
+		const match = versions.find(
+			(v) => hex(txid(decodeTx(unhex(v.signedTx)))) === outcome.txid
+		);
+		if (!match) return;
+		const rest = versions.filter((v) => v !== match);
+		if (rest.length) p.replaced = rest;
+		else delete p.replaced;
+		p.template = match.template;
+		p.psbt = match.psbt;
+		p.signedTx = match.signedTx;
+		await this.record(p, outcome.block);
 	}
 	/** Runs under the parcel's send lock. */
-	private async step(id: string, target: SendState): Promise<SendParcel> {
+	private async step(
+		id: string,
+		target: SendState,
+		rebroadcast = true
+	): Promise<SendParcel> {
 		const p = await this.getParcel(id);
 		if (p.state === SendState.Cancelled) fail(E.ParcelCancelled, id);
+		if (p.state === SendState.Abandoned) fail(E.ParcelAbandoned, id);
 		let sent = false;
 		let refunded = false;
 		while (p.state < target) {
@@ -552,7 +874,7 @@ export class Freighter {
 					await this.save(p);
 					break;
 				case SendState.Broadcast:
-					await this.broadcast(p);
+					await this.rebroadcast(p);
 					sent = true;
 					p.state = SendState.WaitTxConf;
 					await this.save(p);
@@ -560,11 +882,11 @@ export class Freighter {
 				case SendState.WaitTxConf:
 					// The transaction may have left the mempool since a
 					// previous call sent it, and nothing else sends it again.
-					if (!sent) await this.broadcast(p);
-					await this.confirm(p);
-					break;
+					if (!sent && rebroadcast) await this.rebroadcast(p);
+					// advance() waits outside the lock.
+					return p;
 				case SendState.StorePostAnchorTxConf:
-					await this.locked(() => this.storeProofs(p));
+					if (!(await this.locked(() => this.storeProofs(p)))) return p;
 					break;
 				case SendState.TransferProofs:
 					await this.deliver(p);
@@ -580,7 +902,7 @@ export class Freighter {
 	 * failed stage left in memory: broadcast only ever runs once Broadcast is
 	 * stored. With strict unset, a parcel at or past Broadcast is kept.
 	 */
-	private async abandon(id: string, strict: boolean): Promise<SendParcel> {
+	private async drop(id: string, strict: boolean): Promise<SendParcel> {
 		const p = await this.getParcel(id);
 		if (p.state !== SendState.Cancelled) {
 			if (p.state >= SendState.Broadcast)
@@ -1034,20 +1356,55 @@ export class Freighter {
 	 *
 	 * A rejected broadcast may still have reached the network, so the
 	 * anchors are protected then too. That attempt can fail for a wallet that
-	 * never saw the transaction, and the broadcast error is the one reported.
+	 * never saw the transaction, and the broadcast error is the one reported
+	 * unless `rejected` returns. Returns whether the wallet accepted it.
 	 */
-	private async broadcast(p: SendParcel): Promise<void> {
+	private async broadcast(
+		p: SendParcel,
+		rejected = (error: unknown): Promise<void> => Promise.reject(error)
+	): Promise<boolean> {
 		const tx = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
 		try {
 			await this.cfg.wallet.broadcast(tx);
 		} catch (err) {
 			await this.protect(p, tx).catch(() => undefined);
-			throw err;
+			await rejected(err);
+			return false;
 		}
 		await this.protect(p, tx);
+		return true;
+	}
+	/**
+	 * Sends the current version again, then its saved CPFP children. A
+	 * rejection is left to the wait once the parcel was bumped, or once a
+	 * confirmed spend of an input every version shares explains it: a version
+	 * may have confirmed, and the wait recognises that and conflicts alike.
+	 */
+	private async rebroadcast(p: SendParcel): Promise<void> {
+		const sent = await this.broadcast(p, async (error) => {
+			if (p.replaced?.length) return;
+			const spent = await sharedInputSpent(
+				this.cfg.chain,
+				this.versions(p).map((v) => decodeTx(unhex(v.signedTx))),
+				this.inputScripts(p)
+			).catch(() => false);
+			if (!spent) throw error;
+		});
+		if (!sent) return;
+		const parent = txid(decodeTx(unhex(p.signedTx!)));
+		for (const child of p.children ?? []) {
+			const tx = decodeTx(unhex(child));
+			if (!tx.txIn.some((i) => i.prevOut.hash.equals(parent))) continue;
+			// A child the network no longer accepts leaves the parent's own fee.
+			await this.cfg.wallet.broadcast(tx).catch(() => undefined);
+		}
 	}
 	private async protect(p: SendParcel, tx: MsgTx): Promise<void> {
 		if (!this.cfg.wallet.protectAnchor) return;
+		for (const op of await this.ownedOutputs(p, tx))
+			await this.cfg.wallet.protectAnchor(op);
+	}
+	private async ownedOutputs(p: SendParcel, tx: MsgTx): Promise<Set<string>> {
 		const owned = new Set<string>();
 		for (const pkt of this.packets(p))
 			for (const o of pkt.outputs) {
@@ -1061,14 +1418,9 @@ export class Freighter {
 						formatOutPoint({ hash: txid(tx), index: o.anchorOutputIndex })
 					);
 			}
-		for (const op of owned) await this.cfg.wallet.protectAnchor(op);
+		return owned;
 	}
-	private async confirm(p: SendParcel): Promise<void> {
-		const block = await buriedBlock(
-			this.cfg.chain,
-			decodeTx(unhex(p.signedTx ?? fail(E.InvalidState))),
-			this.depth
-		);
+	private async record(p: SendParcel, block: AnchorBlock): Promise<void> {
 		p.block = {
 			header: hex(encodeBlockHeader(block.header)),
 			height: block.height,
@@ -1155,9 +1507,18 @@ export class Freighter {
 		}
 		return (await this.cfg.chain.currentHeight()) - b.height + 1 >= this.depth;
 	}
-	private async storeProofs(p: SendParcel): Promise<void> {
-		if (!(await this.buried(p.block ?? fail(E.InvalidState))))
-			await this.confirm(p);
+	/**
+	 * Returns false, with the parcel stored back at WaitTxConf, when its
+	 * block is no longer minConfirmations deep on the best chain. Any version
+	 * may confirm in its place, so advance() waits on all of them again.
+	 */
+	private async storeProofs(p: SendParcel): Promise<boolean> {
+		if (!(await this.buried(p.block ?? fail(E.InvalidState)))) {
+			p.state = SendState.WaitTxConf;
+			delete p.block;
+			await this.save(p);
+			return false;
+		}
 		const stored = p.block!;
 		// p.inputs is a snapshot from selection. Writing it back would undo
 		// anything stored on those records since, such as a later import.
@@ -1239,6 +1600,7 @@ export class Freighter {
 		}
 		// Verify every output before changing any balance. Repeating these
 		// idempotent writes after a crash is safe.
+		await this.dropReplaced(p);
 		for (const f of proofs)
 			await this.stores.proofs.putProofFile(
 				f.locator.assetId,
@@ -1262,6 +1624,28 @@ export class Freighter {
 		p.proofs = proofs;
 		p.state = SendState.TransferProofs;
 		await this.save(p);
+		return true;
+	}
+	/**
+	 * Marks spent the records of every other version's outputs. They exist
+	 * only when a reorg undid that version's confirmation partway through
+	 * storing its proofs, and would otherwise count as a second copy of the
+	 * outputs. Run under the wallet lock.
+	 */
+	private async dropReplaced(p: SendParcel): Promise<void> {
+		for (const v of p.replaced ?? []) {
+			const hash = txid(decodeTx(unhex(v.signedTx)));
+			for (const pkt of this.packets(p))
+				for (const o of pkt.outputs)
+					for (const a of await queryAssets(this.stores.assets, {
+						anchorOutPoint: formatOutPoint({
+							hash,
+							index: o.anchorOutputIndex
+						}),
+						unspentOnly: true
+					}))
+						await this.stores.assets.putAsset({ ...a, spent: true });
+		}
 	}
 	private async deliver(p: SendParcel): Promise<void> {
 		const b = p.block ?? fail(E.InvalidState);

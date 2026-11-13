@@ -19,5 +19,9 @@ export const TapfreighterErrorCode = {
 	/** The parcel was cancelled and will never be sent. */
 	ParcelCancelled: 'tapfreighter.parcel_cancelled',
 	/** The parcel reached Broadcast, so its transaction may be on the network. */
-	NotCancellable: 'tapfreighter.not_cancellable'
+	NotCancellable: 'tapfreighter.not_cancellable',
+	/** A conflicting spend of the parcel's inputs confirmed, so it will never complete. */
+	ParcelAbandoned: 'tapfreighter.parcel_abandoned',
+	/** The wallet cannot bump the fee, or the parcel is not waiting to confirm. */
+	NotBumpable: 'tapfreighter.not_bumpable'
 } as const;

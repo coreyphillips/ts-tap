@@ -24,7 +24,12 @@ export const BatchState = {
 	/** Cancelled while Pending or Frozen, before any asset was built. */
 	SeedlingCancelled: 6,
 	/** Cancelled while Committed, before the genesis transaction was signed. */
-	SproutCancelled: 7
+	SproutCancelled: 7,
+	/**
+	 * A transaction that is none of the batch's broadcast versions spent the
+	 * genesis point and confirmed, so the batch can never mint. Terminal.
+	 */
+	Abandoned: 8
 } as const;
 
 export type BatchState = (typeof BatchState)[keyof typeof BatchState];
@@ -99,6 +104,19 @@ export interface WalletAnchor {
 	 * it confirms, and possibly again later. Must be idempotent.
 	 */
 	protectAnchor?(anchorOutPoint: string): Promise<void>;
+	/**
+	 * Funds a broadcast genesis transaction again at `feeRate`, to replace it.
+	 * `psbt` is the one last signed. Asset IDs commit to the genesis point, so
+	 * the first input must stay the genesis point and the anchor output must
+	 * keep its index, script and value; a replacement that moves either is
+	 * refused. Fee inputs and change may change. Optional: without it the
+	 * minter cannot bump a mint's fee.
+	 */
+	bumpGenesis?(req: {
+		psbt: string;
+		feeRate: number;
+		reservationId: string;
+	}): Promise<FundedGenesis>;
 }
 
 /** Chain access for the mint and for proof verification. */
@@ -116,6 +134,18 @@ export interface ChainBridge extends ChainLookup {
 	): Promise<AnchorBlock>;
 	/** Rejects unless `header` is on the best chain at `height`. */
 	verifyHeader(header: BlockHeader, height: number): Promise<void>;
+	/**
+	 * The confirmed transaction that spent `outPoint`, with its block height,
+	 * or undefined while the output is unspent or spent only in the mempool.
+	 * `txid` is in the byte order of OutPoint.hash. `pkScript` is the spent
+	 * output's script when the flow knows it. Optional: without it a flow
+	 * waiting on an anchor transaction never notices that a conflicting
+	 * transaction confirmed, and abandon() always refuses.
+	 */
+	confirmedSpend?(
+		outPoint: OutPoint,
+		pkScript?: Buffer
+	): Promise<{ txid: Buffer; height: number } | undefined>;
 }
 
 /** A key as stored: hex public key and its locator. */
@@ -159,6 +189,16 @@ export interface GenesisRecord {
 	newGroups: AssetGroupRecord[];
 	/** Encoded signed transaction, set before the first broadcast. */
 	signedTx?: string;
+	/**
+	 * Every version broadcast before the current one, oldest first. bumpFee()
+	 * adds one. Whichever confirms becomes psbt, p2trOutputs and signedTx,
+	 * and the others are left here.
+	 */
+	replaced?: {
+		psbt: string;
+		p2trOutputs: { outputIndex: number; internalKey: string }[];
+		signedTx: string;
+	}[];
 }
 
 /** A mint batch as stored. Every field survives JSON. */
@@ -175,6 +215,8 @@ export interface MintBatch {
 	block?: { header: string; height: number; merkleProof: string };
 	/** Set once the reorg pass sees `block` on the best chain reorgSafeDepth deep. */
 	buried?: boolean;
+	/** Set when Abandoned: the conflicting transaction's ID, as explorers show it. */
+	conflict?: string;
 }
 
 /** A group this wallet can issue into. */

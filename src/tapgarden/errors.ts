@@ -49,7 +49,13 @@ export const TapgardenErrorCode = {
 	 * The chain bridge resolved before the anchor transaction reached the
 	 * configured depth. The flow stays where it was and can be resumed.
 	 */
-	NotBuried: 'ERR_TAPGARDEN_NOT_BURIED'
+	NotBuried: 'ERR_TAPGARDEN_NOT_BURIED',
+	/** A conflicting spend of the genesis point confirmed, so the batch will never mint. */
+	BatchAbandoned: 'ERR_TAPGARDEN_BATCH_ABANDONED',
+	/** The wallet cannot fund a replacement, or the batch is not waiting to confirm. */
+	NotBumpable: 'ERR_TAPGARDEN_NOT_BUMPABLE',
+	/** A replacement moved the genesis point or the anchor output, which would change every asset ID. */
+	GenesisChanged: 'ERR_TAPGARDEN_GENESIS_CHANGED'
 } as const;
 
 export type TapgardenErrorCode =

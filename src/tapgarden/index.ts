@@ -7,3 +7,4 @@ export * from './memory';
 export * from './minter';
 export * from './query';
 export * from './reorg';
+export { DEFAULT_CONFLICT_CHECK_INTERVAL } from './replace';
