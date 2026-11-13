@@ -790,3 +790,201 @@ describe('tapgarden funding reservations', () => {
 		expect(e.wallet.broadcastTxids().size).equal(1);
 	});
 });
+
+describe('tapgarden batch cancellation', () => {
+	const rejectsWith = async (
+		pr: Promise<unknown>,
+		message: string
+	): Promise<void> => {
+		try {
+			await pr;
+		} catch (e) {
+			expect((e as Error).message).to.equal(message);
+			return;
+		}
+		expect.fail(`expected "${message}"`);
+	};
+
+	// Fails the first `failures` fundings, as a wallet without coins would,
+	// and tracks the fee reservations held.
+	const setup = (failures: number): { e: Env; held: Set<string> } => {
+		const e = newEnv();
+		const held = new Set<string>();
+		let left = failures;
+		const fund = e.wallet.fundGenesis.bind(e.wallet);
+		e.config.wallet.fundGenesis = async (req): ReturnType<typeof fund> => {
+			if (left > 0) {
+				left--;
+				throw new Error('insufficient funds');
+			}
+			held.add(req.reservationId!);
+			return fund(req);
+		};
+		e.config.wallet.releaseFunding = async (id): Promise<void> => {
+			held.delete(id);
+		};
+		return { e, held };
+	};
+
+	it('a batch whose funding failed mints nothing once cancelled, after its seedling is minted again', async () => {
+		const { e } = setup(1);
+		const { batchId: first } = await e.minter.queue(normal);
+		await rejectsWith(e.minter.finalize({ feeRate: 1 }), 'insufficient funds');
+
+		const { batchId: second } = await e.minter.queue(normal);
+		expect(second).to.not.equal(first);
+		const res = await e.minter.finalize({ feeRate: 1 });
+		expect(res.batchId).to.equal(second);
+		await e.minter.waitForConfirmation(second);
+
+		const cancelled = await e.minter.cancel(first);
+		expect(cancelled.state).to.equal(BatchState.SeedlingCancelled);
+		expect((await e.minter.getBatch(first)).state).to.equal(
+			BatchState.SeedlingCancelled
+		);
+		expect(await new Minter(e.config).resume()).to.deep.equal([]);
+		expect(e.wallet.funds).to.equal(1);
+		expect(e.wallet.signs).to.equal(1);
+		expect(e.wallet.broadcastTxids().size).to.equal(1);
+		const owned = await e.minter.listAssets();
+		expect(owned.map((a) => [a.name, a.batchId])).to.deep.equal([
+			[normal.name, second]
+		]);
+	});
+
+	it('lists a batch a failed finalize left frozen, which resume() mints unless cancelled', async () => {
+		const { e } = setup(1);
+		const { batchId } = await e.minter.queue(normal);
+		await rejectsWith(e.minter.finalize({ feeRate: 1 }), 'insufficient funds');
+
+		expect(await e.minter.pendingBatch()).to.equal(undefined);
+		const listed = await e.minter.listBatches();
+		expect(listed.map((b) => [b.id, b.state])).to.deep.equal([
+			[batchId, BatchState.Frozen]
+		]);
+		expect(listed[0].seedlings.map((s) => s.name)).to.deep.equal([normal.name]);
+
+		const [b] = await new Minter(e.config).resume();
+		expect(b.batchId).to.equal(batchId);
+		expect(b.state).to.equal(BatchState.Finalized);
+	});
+
+	it('refuses to cancel once the signed genesis transaction is stored', async () => {
+		const { e, held } = setup(0);
+		let down = true;
+		const broadcast = e.wallet.broadcast.bind(e.wallet);
+		e.config.wallet.broadcast = async (tx): Promise<void> => {
+			if (down) throw new Error('node unreachable');
+			await broadcast(tx);
+		};
+		const { batchId } = await e.minter.queue(normal);
+		await rejectsWith(e.minter.finalize({ feeRate: 1 }), 'node unreachable');
+		const before = await e.minter.getBatch(batchId);
+		expect(before.state).to.equal(BatchState.Committed);
+		expect(before.genesis?.signedTx).to.be.a('string');
+
+		await expectCodeAsync(
+			e.minter.cancel(batchId),
+			TapgardenErrorCode.NotCancellable
+		);
+		expect(await e.minter.getBatch(batchId)).to.deep.equal(before);
+		expect([...held]).to.deep.equal([`mint:${batchId}`]);
+
+		down = false;
+		const [b] = await new Minter(e.config).resume();
+		expect(b.state).to.equal(BatchState.Finalized);
+		await expectCodeAsync(
+			e.minter.cancel(batchId),
+			TapgardenErrorCode.NotCancellable
+		);
+	});
+
+	it('cancels a funded batch before it is signed and releases its fee inputs', async () => {
+		const { e, held } = setup(0);
+		let locked = true;
+		const sign = e.wallet.signGenesis.bind(e.wallet);
+		e.config.wallet.signGenesis = async (psbt): ReturnType<typeof sign> => {
+			if (locked) throw new Error('signer locked');
+			return sign(psbt);
+		};
+		const { batchId } = await e.minter.queue(normal);
+		await rejectsWith(e.minter.finalize({ feeRate: 1 }), 'signer locked');
+		expect((await e.minter.getBatch(batchId)).state).to.equal(
+			BatchState.Committed
+		);
+		expect([...held]).to.deep.equal([`mint:${batchId}`]);
+
+		const b = await e.minter.cancel(batchId);
+		expect(b.state).to.equal(BatchState.SproutCancelled);
+		expect(held.size).to.equal(0);
+
+		locked = false;
+		expect(await new Minter(e.config).resume()).to.deep.equal([]);
+		await expectCodeAsync(
+			e.minter.waitForConfirmation(batchId),
+			TapgardenErrorCode.BatchCancelled
+		);
+		expect((await e.minter.cancel(batchId)).state).to.equal(
+			BatchState.SproutCancelled
+		);
+		expect(e.wallet.funds).to.equal(1);
+		expect(e.wallet.signs).to.equal(0);
+		expect(e.wallet.broadcasts).to.have.length(0);
+	});
+
+	it('cancels a pending batch, and a queue() overlapping the cancel cannot revive it', async () => {
+		const { e } = setup(0);
+		const { batchId } = await e.minter.queue(normal);
+		const [cancelled] = await Promise.all([
+			e.minter.cancel(batchId),
+			e.minter.queue(collectible)
+		]);
+		expect(cancelled.state).to.equal(BatchState.SeedlingCancelled);
+		expect((await e.minter.getBatch(batchId)).state).to.equal(
+			BatchState.SeedlingCancelled
+		);
+		const pending = await e.minter.pendingBatch();
+		expect(pending?.id).to.not.equal(batchId);
+
+		const { batchId: next } = await e.minter.queue(normal);
+		expect(next).to.not.equal(batchId);
+		await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(next);
+		expect(await e.minter.resume()).to.deep.equal([]);
+		expect(e.wallet.funds).to.equal(1);
+	});
+
+	it('resume() skips a batch cancelled after it listed the batches', async () => {
+		const { e } = setup(2);
+		const { batchId: a } = await e.minter.queue(normal);
+		await rejectsWith(e.minter.finalize({ feeRate: 1 }), 'insufficient funds');
+		const { batchId: b } = await e.minter.queue(collectible);
+		await rejectsWith(e.minter.finalize({ feeRate: 1 }), 'insufficient funds');
+
+		const inner = e.stores.batches;
+		let listings = 0;
+		const minter: Minter = new Minter({
+			...e.config,
+			stores: {
+				...e.stores,
+				batches: {
+					getBatch: (id) => inner.getBatch(id),
+					putBatch: (x) => inner.putBatch(x),
+					listBatches: async (): Promise<MintBatch[]> => {
+						const listed = await inner.listBatches();
+						if (listings++ === 0) await minter.cancel(a);
+						return listed;
+					}
+				}
+			}
+		});
+		const results = await minter.resume();
+		expect(results.map((r) => [r.batchId, r.state])).to.deep.equal([
+			[b, BatchState.Finalized]
+		]);
+		expect((await e.minter.getBatch(a)).state).to.equal(
+			BatchState.SeedlingCancelled
+		);
+		expect(e.wallet.funds).to.equal(1);
+	});
+});

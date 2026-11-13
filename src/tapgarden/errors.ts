@@ -34,7 +34,11 @@ export const TapgardenErrorCode = {
 	/** No proof file is stored for the asset ID and script key. */
 	ProofNotFound: 'ERR_TAPGARDEN_PROOF_NOT_FOUND',
 	/** The key ring returned a key that already identifies a stored batch. */
-	KeyReused: 'ERR_TAPGARDEN_KEY_REUSED'
+	KeyReused: 'ERR_TAPGARDEN_KEY_REUSED',
+	/** The batch was cancelled and will never be minted. */
+	BatchCancelled: 'ERR_TAPGARDEN_BATCH_CANCELLED',
+	/** The batch's genesis transaction is signed, so it may be on the network. */
+	NotCancellable: 'ERR_TAPGARDEN_NOT_CANCELLABLE'
 } as const;
 
 export type TapgardenErrorCode =
