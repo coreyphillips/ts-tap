@@ -132,9 +132,9 @@ export const runExamples = async (): Promise<void> => {
 		});
 		await confirmMint(b);
 		assert.equal(
-			(await b.minter.listAssets())
-				.filter((item) => item.groupKey === grouped.groupKey)
-				.reduce((sum, item) => sum + BigInt(item.amount), 0n),
+			(await b.minter.listBalances({ groupBy: 'groupKey' })).find(
+				(g) => g.groupKey === grouped.groupKey
+			)?.balance,
 			750n
 		);
 		console.log('2. Group issuance and reissuance passed.');
@@ -239,9 +239,10 @@ export const runExamples = async (): Promise<void> => {
 		b = connectAdapter(wallets[1], durableB.stores, durableB.keyIndexes);
 		await mine();
 		for (const o of await b.minter.resume()) if (o.error) throw o.error;
-		const restartBatch = (await b.stores.batches.getBatch(pendingMint.id))!;
-		assert.equal(restartBatch.state, tapgarden.BatchState.Finalized);
-		assert.equal(restartBatch.genesis!.signedTx, pendingMint.signedTx);
+		const restartBatch = (
+			await b.minter.listBatches({ states: [tapgarden.BatchState.Finalized] })
+		).find((x) => x.id === pendingMint.id);
+		assert.equal(restartBatch?.anchorTxid, pendingMint.anchorTxid);
 		const restart = (await b.minter.listAssets()).find(
 			(item) => item.name === 'Restart asset'
 		)!;
@@ -263,9 +264,11 @@ export const runExamples = async (): Promise<void> => {
 		b = connectAdapter(wallets[1], durableB.stores, durableB.keyIndexes);
 		await mine();
 		for (const o of await b.freighter.resume()) if (o.error) throw o.error;
-		assert.equal(
-			(await b.freighter.getParcel(pendingSend.id)).signedTx,
-			pendingSend.signedTx
+		assert.deepEqual(
+			(
+				await b.freighter.listTransfers({ anchorTxid: pendingSend.anchorTxid })
+			).map((t) => [t.id, t.state]),
+			[[pendingSend.id, tapfreighter.SendState.Complete]]
 		);
 		a = connectAdapter(wallets[0], a.stores, a.keyIndexes);
 		await a.freighter.receive(restartAddress);
@@ -321,6 +324,41 @@ export const runExamples = async (): Promise<void> => {
 		await confirmSend(a, after);
 		console.log('8. Reorg after a transfer repaired and spent passed.');
 		assert.ok((await bitcoin<number>('getblockcount')) > 101);
+
+		// 9. History, read through the query calls rather than the stores.
+		console.log('9. History of wallet B:');
+		for (const batch of await b.minter.listBatches())
+			console.log(
+				`  batch ${batch.id.slice(0, 16)} state ${batch.state}: ${batch.assets
+					.map((x) => `${x.name} ${x.amount}`)
+					.join(', ')}`
+			);
+		for (const t of await b.freighter.listTransfers())
+			console.log(
+				`  ${t.kind} ${t.id.slice(0, 16)} state ${t.state} txid ${t.anchorTxid}`
+			);
+		for (const r of await b.freighter.listReceives())
+			console.log(
+				`  received ${r.outputs.map((o) => o.amount).join(' + ')} at ${r.outputs
+					.map((o) => o.anchorOutPoint)
+					.join(', ')}`
+			);
+		for (const u of await b.freighter.listUtxos())
+			console.log(
+				`  utxo ${u.outPoint}: ${u.assets
+					.map((x) => `${x.name} ${x.amount}`)
+					.join(', ')}`
+			);
+		for (const g of await b.freighter.listGroups())
+			console.log(`  group ${g.groupKey.slice(0, 16)} balance ${g.balance}`);
+		const meta = await b.freighter.fetchMeta(Buffer.from(coin.assetId, 'hex'));
+		console.log(`  ${coin.name} meta ${meta?.data.toString()}`);
+		const burns = await a.freighter.listBurns();
+		assert.deepEqual(
+			burns.map((x) => [x.id, x.amount]),
+			[[burned.id, 50n]]
+		);
+		console.log(`  A burnt ${burns[0].amount} of ${burns[0].assetId}`);
 	} finally {
 		for (const wallet of wallets) await wallet.stop();
 		durableB.close();

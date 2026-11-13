@@ -31,7 +31,7 @@ export const broadcastInChild = async (
 	file: string,
 	mnemonic: string,
 	to?: string
-): Promise<{ id: string; signedTx: string }> => {
+): Promise<{ id: string; anchorTxid: string }> => {
 	const { stdout: out } = await promisify(execFile)(
 		process.execPath,
 		['-r', 'ts-node/register', __filename, step, file, to ?? ''],
@@ -65,7 +65,7 @@ const child = async (
 	);
 	const durable = openDurable(file);
 	const b = connectAdapter(wallet, durable.stores, durable.keyIndexes);
-	let result: { id: string; signedTx: string };
+	let result: { id: string; anchorTxid: string };
 	if (step === 'mint') {
 		await b.minter.queue({
 			name: 'Restart asset',
@@ -73,14 +73,17 @@ const child = async (
 			amount: 10n
 		});
 		const { batchId } = await b.minter.finalize({ feeRate: 1 });
-		const batch = await durable.stores.batches.getBatch(batchId);
-		result = { id: batchId, signedTx: batch!.genesis!.signedTx! };
+		const batch = (await b.minter.listBatches()).find((x) => x.id === batchId);
+		result = { id: batchId, anchorTxid: batch!.anchorTxid! };
 	} else {
 		const parcel = await b.freighter.send({
 			addresses: [address.decodeAddress(to)],
 			feeRate: 1
 		});
-		result = { id: parcel.id, signedTx: parcel.signedTx! };
+		const sent = (await b.freighter.listTransfers()).find(
+			(t) => t.id === parcel.id
+		);
+		result = { id: parcel.id, anchorTxid: sent!.anchorTxid! };
 	}
 	console.log(`${MARKER}${JSON.stringify(result)}`);
 	// Exit at once, as a crash would: no close, no wallet shutdown.

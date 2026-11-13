@@ -74,8 +74,23 @@ import {
 	seedlingDecDisplay,
 	validateSeedling
 } from './seedling';
-import { findAsset, queryAssets } from './query';
+import { findAsset } from './query';
 import type { Seedling } from './seedling';
+import {
+	batchView,
+	fetchMeta,
+	listBalances,
+	listGroups,
+	listUtxos,
+	stamp,
+	type AssetBalance,
+	type BalanceOptions,
+	type BatchQuery,
+	type BatchView,
+	type GroupBalance,
+	type GroupView,
+	type UtxoView
+} from './views';
 
 export interface MinterConfig {
 	keyRing: KeyRing;
@@ -150,14 +165,6 @@ export interface BatchOutcome {
 	error?: unknown;
 }
 
-export interface AssetBalance {
-	assetId: string;
-	name: string;
-	type: number;
-	groupKey?: string;
-	balance: bigint;
-}
-
 const hex = (b: Buffer): string => b.toString('hex');
 const unhex = (s: string): Buffer => Buffer.from(s, 'hex');
 
@@ -224,6 +231,7 @@ export class Minter {
 	}
 
 	private async save(b: MintBatch): Promise<void> {
+		stamp(b);
 		await this.stores.batches.putBatch(b);
 	}
 
@@ -239,9 +247,15 @@ export class Minter {
 		return b;
 	}
 
-	/** Every stored batch, whatever its state, cancelled ones included. */
-	async listBatches(): Promise<MintBatch[]> {
-		return this.stores.batches.listBatches();
+	/**
+	 * Every stored batch matching `query`, whatever its state, cancelled ones
+	 * included, oldest first. getBatch() returns the stored record.
+	 */
+	async listBatches(query: BatchQuery = {}): Promise<BatchView[]> {
+		return (await this.stores.batches.listBatches())
+			.filter((b) => !query.states || query.states.includes(b.state))
+			.map(batchView)
+			.sort((x, y) => (x.createdAt ?? 0) - (y.createdAt ?? 0));
 	}
 
 	/** Validates a seedling and adds it to the pending batch, starting one if needed. */
@@ -414,27 +428,39 @@ export class Minter {
 		return this.stores.assets.listAssets();
 	}
 
-	/** The balance of every asset ID held. */
-	async listBalances(): Promise<AssetBalance[]> {
-		const by = new Map<string, AssetBalance>();
-		for (const a of await queryAssets(this.stores.assets, {
-			unspentOnly: true
-		})) {
-			if (a.spent || a.spentExternally || a.watchOnly) continue;
-			const cur = by.get(a.assetId);
-			if (cur) {
-				cur.balance += BigInt(a.amount);
-				continue;
-			}
-			by.set(a.assetId, {
-				assetId: a.assetId,
-				name: a.name,
-				type: a.type,
-				...(a.groupKey ? { groupKey: a.groupKey } : {}),
-				balance: BigInt(a.amount)
-			});
-		}
-		return [...by.values()];
+	/**
+	 * The balance of every asset ID held, or with `groupBy: 'groupKey'` of
+	 * every group. Watch-only, spent and burnt records never count.
+	 */
+	listBalances(
+		opts?: BalanceOptions & { groupBy?: 'assetId' }
+	): Promise<AssetBalance[]>;
+	listBalances(
+		opts: BalanceOptions & { groupBy: 'groupKey' }
+	): Promise<GroupBalance[]>;
+	listBalances(opts?: BalanceOptions): Promise<AssetBalance[] | GroupBalance[]>;
+	listBalances(
+		opts: BalanceOptions = {}
+	): Promise<AssetBalance[] | GroupBalance[]> {
+		return listBalances(this.stores.assets, opts);
+	}
+
+	/** Every anchor output holding a spendable asset, with the assets in it. */
+	listUtxos(): Promise<UtxoView[]> {
+		return listUtxos(this.stores.assets);
+	}
+
+	/** Every group this wallet holds an asset of or can issue into. */
+	listGroups(): Promise<GroupView[]> {
+		return listGroups(this.stores.assets);
+	}
+
+	/**
+	 * The meta reveal from the asset's issuance proof, undefined when it was
+	 * minted without one. Throws ProofNotFound for an asset with no stored proof.
+	 */
+	fetchMeta(assetId: Buffer): Promise<MetaReveal | undefined> {
+		return fetchMeta(this.stores, assetId);
 	}
 
 	/**

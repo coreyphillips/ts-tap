@@ -5,6 +5,13 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Query calls for history: `freighter.listTransfers`, `listReceives`,
+  `listAddresses`, `listBurns`, and on both coordinators `listUtxos`,
+  `listGroups`, `fetchMeta` and `listBalances({ groupBy: 'groupKey',
+  includeReserved })`. `minter.listBatches(query)` now returns `BatchView`
+  rather than the stored record. Parcels, batches and receives record
+  `createdAt` and `updatedAt`, and a send that fails and is cancelled keeps
+  its `error`.
 - `store.runStoreConformance` checks a host's stores against the store
   contract, and `store.keyValueStores` is a durable reference store over any
   atomic key-value backend. `KeyIndexStore` moved into ts-tap's `store`

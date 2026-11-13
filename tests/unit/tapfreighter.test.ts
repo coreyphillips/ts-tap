@@ -32,6 +32,7 @@ import { AssetType, type OutPoint } from '../../src/asset/types';
 import { decodeAsset } from '../../src/asset/codec';
 import { formatOutPoint, parseOutPoint } from '../../src/asset/genesis';
 import type { AnchorBlock } from '../../src/proof/create';
+import { MetaType } from '../../src/proof/meta';
 import { encodeProof, proofOutPoint } from '../../src/proof/proof';
 import { encodeTx, decodeTx, txid, type MsgTx } from '../../src/proof/tx';
 import {
@@ -57,6 +58,7 @@ import {
 } from '../../src/tapfreighter';
 import {
 	Minter,
+	BatchState,
 	memoryMintStores,
 	bip86ScriptKey,
 	keyFromRecord,
@@ -3056,5 +3058,286 @@ describe('tapfreighter store scale', () => {
 		await e.freighter.waitForConfirmation(second.id);
 		await e.receiver.receive(next);
 		expect((await e.receiver.listBalances())[0].balance).equal(900n);
+	});
+});
+
+describe('tapfreighter history', () => {
+	it('lists batches, transfers, burns, addresses, receives, UTXOs, groups, meta and balances', async function () {
+		this.timeout(30_000);
+		// Batch one mints 'flow asset' and the 'passive' asset beside it.
+		const e = await env(1, true);
+		const minter = new Minter({ ...e.cfg, wallet: e.wallet });
+		const meta = {
+			type: MetaType.Opaque,
+			data: Buffer.from('group meta'),
+			universeCommitments: false,
+			unknownOddTypes: []
+		};
+		await minter.queue({
+			name: 'group anchor',
+			type: AssetType.Normal,
+			amount: 500n,
+			newGroup: true,
+			meta
+		});
+		let m = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(m.batchId);
+		const anchor = (await minter.listAssets()).find(
+			(a) => a.name === 'group anchor'
+		)!;
+		await minter.queue({
+			name: 'group reissue',
+			type: AssetType.Normal,
+			amount: 250n,
+			groupKey: Buffer.from(anchor.groupKey!, 'hex')
+		});
+		m = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(m.batchId);
+		const cancelled = await minter.queue({
+			name: 'never minted',
+			type: AssetType.Normal,
+			amount: 1n
+		});
+		await minter.cancel(cancelled.batchId);
+
+		// A send of 400 out of 1000 leaves 600 in change beside the passive asset.
+		const flow = (await e.freighter.listAssets()).find(
+			(a) => a.name === 'flow asset'
+		)!;
+		const genesis = decodeAsset(Buffer.from(flow.asset, 'hex')).genesis;
+		const out = await address(e, 400n);
+		const sent = await e.freighter.send({ addresses: [out], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(out);
+		// The receiver pays 100 back to an address of the sender.
+		const back = await e.freighter.createAddress({
+			genesis,
+			amount: 100n,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		const returned = await e.receiver.send({ addresses: [back], feeRate: 1 });
+		await e.receiver.waitForConfirmation(returned.id);
+		await e.freighter.receive(back);
+		const burnt = await e.freighter.burn({
+			assetId: Buffer.from(anchor.assetId, 'hex'),
+			amount: 100n,
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(burnt.id);
+		const tooMuch = await address(e, 5000n);
+		const failed = await e.freighter
+			.send({ addresses: [tooMuch], feeRate: 1 })
+			.then(
+				() => expect.fail('sent more than the balance'),
+				(err: unknown) => err as Error
+			);
+
+		const batches = await minter.listBatches();
+		expect(
+			batches.map((b) => [b.state, b.seedlings.map((s) => s.name)])
+		).deep.equal([
+			[BatchState.Finalized, ['flow asset', 'passive']],
+			[BatchState.Finalized, ['group anchor']],
+			[BatchState.Finalized, ['group reissue']],
+			[BatchState.SeedlingCancelled, ['never minted']]
+		]);
+		expect(batches[1].seedlings[0].newGroup).equal(true);
+		expect(batches[2].seedlings[0].groupKey).equal(anchor.groupKey);
+		expect(batches[1].assets).deep.equal([
+			{
+				assetId: anchor.assetId,
+				name: 'group anchor',
+				type: AssetType.Normal,
+				amount: 500n,
+				groupKey: anchor.groupKey
+			}
+		]);
+		expect(batches[1].anchorOutPoint).equal(anchor.anchorOutPoint);
+		expect(batches[1].blockHeight).a('number');
+		expect(batches[3].assets).deep.equal([]);
+		for (const b of batches) {
+			expect(b.createdAt).a('number');
+			expect(b.updatedAt! >= b.createdAt!).equal(true);
+		}
+		expect(
+			(
+				await minter.listBatches({ states: [BatchState.SeedlingCancelled] })
+			).map((b) => b.id)
+		).deep.equal([cancelled.batchId]);
+
+		const transfers = await e.freighter.listTransfers();
+		expect(transfers.map((t) => [t.id, t.kind, t.state])).deep.equal([
+			[sent.id, 'send', SendState.Complete],
+			[burnt.id, 'burn', SendState.Complete],
+			[transfers[2].id, 'send', SendState.Cancelled]
+		]);
+		const [send, burn, cancelledSend] = transfers;
+		expect(send.recipients).deep.equal([
+			{
+				address: encodeAddress(out),
+				assetId: flow.assetId,
+				amount: 400n
+			}
+		]);
+		// The passive asset in the same anchor is an input too.
+		expect(
+			send.inputs.map((i) => i.amount!).sort((x, y) => Number(x - y))
+		).deep.equal([123n, 1000n]);
+		const recipient = send.outputs.find((o) => o.address)!;
+		expect([recipient.amount, recipient.delivered]).deep.equal([400n, true]);
+		const change = send.outputs.find(
+			(o) => !o.address && o.assetId === flow.assetId
+		)!;
+		expect(change.amount).equal(600n);
+		// The passive asset moved into the change anchor.
+		expect(send.outputs.find((o) => o.assetId !== flow.assetId)).to.include({
+			anchorOutPoint: change.anchorOutPoint,
+			amount: 123n
+		});
+		expect(send.anchorTxid).equal(change.anchorOutPoint.split(':')[0]);
+		expect(send.blockHeight).a('number');
+		expect(send.feeRate).equal(1);
+		expect(cancelledSend.error).equal(failed.message);
+		expect(cancelledSend.inputs).deep.equal([]);
+		expect(burn.burn).deep.equal({ assetId: anchor.assetId, amount: 100n });
+		expect(
+			(await e.freighter.listTransfers({ kind: 'burn' })).map((t) => t.id)
+		).deep.equal([burnt.id]);
+		expect(
+			(await e.freighter.listTransfers({ anchorTxid: send.anchorTxid })).map(
+				(t) => t.id
+			)
+		).deep.equal([sent.id]);
+		expect(await e.freighter.listTransfers({ activeOnly: true })).deep.equal(
+			[]
+		);
+		expect(
+			(await e.receiver.listTransfers()).map((t) => [
+				t.id,
+				t.recipients[0].amount
+			])
+		).deep.equal([[returned.id, 100n]]);
+
+		const burns = await e.freighter.listBurns();
+		expect(burns).to.have.length(1);
+		expect(burns[0]).to.include({
+			id: burnt.id,
+			state: SendState.Complete,
+			assetId: anchor.assetId,
+			amount: 100n,
+			anchorTxid: burn.anchorTxid
+		});
+
+		const addresses = await e.freighter.listAddresses();
+		expect(addresses).to.have.length(1);
+		expect(addresses[0]).to.include({
+			address: encodeAddress(back),
+			version: AddressVersion.V1,
+			assetId: flow.assetId,
+			amount: 100n,
+			state: ReceiveState.Complete
+		});
+		const receives = await e.freighter.listReceives();
+		expect(receives.map((r) => [r.address, r.state])).deep.equal([
+			[encodeAddress(back), ReceiveState.Complete]
+		]);
+		expect(receives[0].outputs.map((o) => [o.assetId, o.amount])).deep.equal([
+			[flow.assetId, 100n]
+		]);
+		expect(
+			(
+				await e.receiver.listReceives({ address: encodeAddress(out) })
+			)[0].outputs.map((o) => o.amount)
+		).deep.equal([400n]);
+		// The receiver's address for 5000 never received anything.
+		expect(
+			await e.receiver.listReceives({ address: encodeAddress(tooMuch) })
+		).deep.equal([]);
+		expect(await e.receiver.listAddresses()).to.have.length(2);
+
+		const balances = await e.freighter.listBalances();
+		const byName = new Map(balances.map((b) => [b.name, b.balance]));
+		expect(Object.fromEntries(byName)).deep.equal({
+			'flow asset': 700n,
+			passive: 123n,
+			'group anchor': 400n,
+			'group reissue': 250n
+		});
+		const groups = await e.freighter.listBalances({ groupBy: 'groupKey' });
+		expect(groups.map((g) => [g.groupKey, g.balance])).deep.equal([
+			[anchor.groupKey, 650n]
+		]);
+		expect(groups[0].balance).equal(
+			balances
+				.filter((b) => b.groupKey === anchor.groupKey)
+				.reduce((sum, b) => sum + b.balance, 0n)
+		);
+		expect(await minter.listBalances({ groupBy: 'groupKey' })).deep.equal(
+			groups
+		);
+
+		const utxos = await e.freighter.listUtxos();
+		expect(new Set(utxos.map((u) => u.outPoint)).size).equal(utxos.length);
+		const held = new Map<string, bigint>();
+		for (const u of utxos)
+			for (const a of u.assets)
+				held.set(a.name, (held.get(a.name) ?? 0n) + a.amount);
+		expect(Object.fromEntries(held)).deep.equal(Object.fromEntries(byName));
+		expect(
+			utxos
+				.find((u) => u.outPoint === change.anchorOutPoint)!
+				.assets.map((a) => [a.name, a.amount])
+				.sort()
+		).deep.equal([
+			['flow asset', 600n],
+			['passive', 123n]
+		]);
+
+		const listedGroups = await e.freighter.listGroups();
+		expect(listedGroups).to.have.length(1);
+		expect(listedGroups[0]).to.include({
+			groupKey: anchor.groupKey,
+			canIssue: true,
+			decimalDisplay: 0,
+			balance: 650n
+		});
+		expect(listedGroups[0].assets.map((a) => a.name).sort()).deep.equal([
+			'group anchor',
+			'group reissue'
+		]);
+		// The receiver holds no grouped asset.
+		expect(await e.receiver.listGroups()).deep.equal([]);
+
+		expect(
+			(await e.freighter.fetchMeta(
+				Buffer.from(anchor.assetId, 'hex')
+			))!.data.toString()
+		).equal('group meta');
+		expect(await minter.fetchMeta(Buffer.from(flow.assetId, 'hex'))).equal(
+			undefined
+		);
+		const unknown = await e.freighter
+			.fetchMeta(Buffer.alloc(32, 7))
+			.catch((err: unknown) => err);
+		expect(isTapError(unknown, TapgardenErrorCode.ProofNotFound)).equal(true);
+	});
+
+	it('leaves amounts a pending send reserved out of balances when asked', async () => {
+		const e = await env(1);
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		await e.freighter.advance(p.id, SendState.AnchorSign);
+		expect((await e.freighter.listBalances())[0].balance).equal(1000n);
+		expect(
+			await e.freighter.listBalances({ includeReserved: false })
+		).deep.equal([]);
+		const [utxo] = await e.freighter.listUtxos();
+		expect(utxo.assets[0].reservedBy).equal(p.id);
+		await e.freighter.cancel(p.id);
+		expect(
+			(await e.freighter.listBalances({ includeReserved: false }))[0].balance
+		).equal(1000n);
 	});
 });
