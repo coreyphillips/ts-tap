@@ -33,8 +33,9 @@ in the walkthrough; protocol rules and the test-vector pin are unchanged.
 import { asset } from 'ts-tap';
 import { createBeignetAdapter } from '@ts-tap/beignet';
 
-// wallet is a connected, funded Beignet Wallet.
-const tap = createBeignetAdapter(wallet);
+// wallet is a connected, funded Beignet Wallet. stores and keyIndexes are
+// the host's durable FreighterStores and KeyIndexStore for this wallet.
+const tap = createBeignetAdapter(wallet, { stores, keyIndexes });
 await tap.minter.queue({
   name: 'Credits',
   type: asset.AssetType.Normal,
@@ -45,6 +46,12 @@ const batch = await tap.minter.finalize({ feeRate: 1 });
 await tap.minter.waitForConfirmation(batch.batchId);
 console.log(await tap.freighter.listBalances());
 ```
+
+Pass the same `stores` and `keyIndexes` every time the adapter is rebuilt.
+Parcel and batch ids are derived keys, so the adapter throws if `stores` is
+given without `keyIndexes`. `createBeignetAdapter(wallet)` with no options
+keeps everything in memory and is only for throwaway use: after a restart it
+has forgotten its assets and hands out keys it has already used.
 
 For sends and receives, configure a courier as shown in
 [`examples/helpers.ts`](examples/helpers.ts). The complete workflows are in

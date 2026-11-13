@@ -6,6 +6,7 @@ import {
 } from '../../src/proof/file';
 import { expect } from 'chai';
 import { MemoryCourier } from '../../src/courier';
+import { isTapError } from '../../src/errors';
 import { AddressVersion, type TapAddress } from '../../src/address';
 import { AssetType, type OutPoint } from '../../src/asset/types';
 import { decodeAsset } from '../../src/asset/codec';
@@ -16,6 +17,7 @@ import {
 	memoryFreighterStores,
 	SendState,
 	ReceiveState,
+	TapfreighterErrorCode,
 	type FreighterConfig,
 	type TransferChain,
 	type TransferWallet,
@@ -855,6 +857,52 @@ describe('tapfreighter flows', () => {
 			expect((await e.receiver.listBalances())[0].balance).equal(400n);
 		});
 	}
+});
+
+describe('tapfreighter key reuse', () => {
+	const rejectsReuse = async (pending: Promise<unknown>): Promise<void> => {
+		try {
+			await pending;
+		} catch (error) {
+			expect(isTapError(error, TapfreighterErrorCode.KeyReused)).equal(true);
+			return;
+		}
+		expect.fail('accepted a reused key');
+	};
+	it('refuses to replace a stored parcel or receive when a restarted key ring repeats its keys', async () => {
+		const e = await env();
+		const restarted = (cfg: FreighterConfig, seed: number): Freighter =>
+			new Freighter({ ...cfg, keyRing: new TestKeys(Buffer.alloc(32, seed)) });
+		const addr = await address(e, 400n);
+		const parcel = await restarted(e.cfg, 9).queueSend({
+			addresses: [addr],
+			feeRate: 1
+		});
+		await rejectsReuse(
+			restarted(e.cfg, 9).queueSend({ addresses: [addr], feeRate: 1 })
+		);
+		const [a] = await e.minter.listAssets();
+		await rejectsReuse(
+			restarted(e.cfg, 9).queueBurn({
+				assetId: Buffer.from(a.assetId, 'hex'),
+				amount: 1n,
+				feeRate: 1
+			})
+		);
+		expect(await e.cfg.stores.parcels.listParcels()).deep.equal([parcel]);
+		const receive = await e.receiverCfg.stores.receives.listReceives();
+		await rejectsReuse(
+			restarted(e.receiverCfg, 33).createAddress({
+				genesis: decodeAsset(Buffer.from(a.asset, 'hex')).genesis,
+				amount: 400n,
+				version: AddressVersion.V1,
+				proofCourierAddr: 'universerpc://localhost:10029'
+			})
+		);
+		expect(await e.receiverCfg.stores.receives.listReceives()).deep.equal(
+			receive
+		);
+	});
 });
 
 describe('tapfreighter final review regressions', () => {

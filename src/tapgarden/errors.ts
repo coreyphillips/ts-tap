@@ -32,7 +32,9 @@ export const TapgardenErrorCode = {
 	/** A minted asset's script key matches no seedling of its batch. */
 	MissingSeedling: 'ERR_TAPGARDEN_MISSING_SEEDLING',
 	/** No proof file is stored for the asset ID and script key. */
-	ProofNotFound: 'ERR_TAPGARDEN_PROOF_NOT_FOUND'
+	ProofNotFound: 'ERR_TAPGARDEN_PROOF_NOT_FOUND',
+	/** The key ring returned a key that already identifies a stored batch. */
+	KeyReused: 'ERR_TAPGARDEN_KEY_REUSED'
 } as const;
 
 export type TapgardenErrorCode =

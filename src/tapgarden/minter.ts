@@ -206,6 +206,10 @@ export class Minter {
 		const ring = this.cfg.keyRing;
 		if (!batch) {
 			const k = await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
+			// A stored batch with this fresh key means the key ring's index
+			// counter went backwards. Saving would replace that batch.
+			if (await this.stores.batches.getBatch(hex(k.pubKey)))
+				fail(TapgardenErrorCode.KeyReused, `batch ${hex(k.pubKey)}`);
 			batch = {
 				id: hex(k.pubKey),
 				state: BatchState.Pending,

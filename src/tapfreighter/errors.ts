@@ -11,5 +11,7 @@ export const TapfreighterErrorCode = {
 	CourierRequired: 'tapfreighter.courier_required',
 	AddressNotFound: 'tapfreighter.address_not_found',
 	NotOwned: 'tapfreighter.not_owned',
-	UnsupportedCourier: 'tapfreighter.unsupported_courier'
+	UnsupportedCourier: 'tapfreighter.unsupported_courier',
+	/** The key ring returned a key that already identifies a stored record. */
+	KeyReused: 'tapfreighter.key_reused'
 } as const;
