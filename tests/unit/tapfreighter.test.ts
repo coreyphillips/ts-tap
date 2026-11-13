@@ -53,8 +53,13 @@ import {
 	type SendParcel,
 	type ReceiveStore,
 	type ReceiveRecord,
-	type OwnershipProofRequest
+	type OwnershipProofRequest,
+	exportBackup,
+	importBackup,
+	type BackupContext,
+	type WalletBackup
 } from '../../src/tapfreighter';
+import { MemoryKeyIndexStore, type KeyIndexStore } from '../../src/store';
 import {
 	Minter,
 	memoryMintStores,
@@ -3056,5 +3061,149 @@ describe('tapfreighter store scale', () => {
 		await e.freighter.waitForConfirmation(second.id);
 		await e.receiver.receive(next);
 		expect((await e.receiver.listBalances())[0].balance).equal(900n);
+	});
+});
+
+describe('tapfreighter wallet backup', () => {
+	const backupOf = async (
+		e: Awaited<ReturnType<typeof env>>,
+		keyIndexes = new MemoryKeyIndexStore()
+	): Promise<Buffer> =>
+		exportBackup({
+			freighter: e.freighter,
+			stores: e.cfg.stores,
+			keyRing: e.cfg.keyRing,
+			keyIndexes,
+			keyScheme: { purpose: 1 }
+		});
+	const fresh = (
+		e: Awaited<ReturnType<typeof env>>,
+		keyIndexes: KeyIndexStore = new MemoryKeyIndexStore()
+	): { freighter: Freighter; ctx: BackupContext } => {
+		const keys = new TestKeys();
+		const cfg = {
+			...e.cfg,
+			keyRing: keys,
+			signer: keys,
+			stores: memoryFreighterStores()
+		};
+		const freighter = new Freighter(cfg);
+		return {
+			freighter,
+			ctx: {
+				freighter,
+				stores: cfg.stores,
+				keyRing: keys,
+				keyIndexes,
+				keyScheme: { purpose: 1 }
+			}
+		};
+	};
+
+	it('restores the same spendable balances into empty stores, and the restored wallet sends', async () => {
+		const e = await env(undefined, true);
+		const addr = await e.freighter.createAddress({
+			genesis: decodeAsset(
+				Buffer.from((await e.minter.listAssets())[0].asset, 'hex')
+			).genesis,
+			amount: 1n,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		const counters = new MemoryKeyIndexStore();
+		await counters.advanceTo(TAPROOT_ASSETS_KEY_FAMILY, 9);
+		const blob = await backupOf(e, counters);
+		expect(blob.toString()).not.to.match(/priv/i);
+		const r = fresh(e);
+		const result = await importBackup(r.ctx, blob);
+		expect(result.receives).to.equal(1);
+		expect(await r.freighter.listBalances()).deep.equal(
+			await e.freighter.listBalances()
+		);
+		expect(
+			await r.ctx.stores.receives.getReceive(encodeAddress(addr))
+		).not.to.equal(undefined);
+		expect(
+			await r.ctx.keyIndexes.reserveNext(TAPROOT_ASSETS_KEY_FAMILY)
+		).to.equal(9);
+		const to = await address(e, 250n);
+		const sent = await r.freighter.send({ addresses: [to], feeRate: 1 });
+		await r.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(to);
+		expect((await e.receiver.listBalances())[0].balance).equal(250n);
+		expect(
+			(await r.freighter.listBalances()).find((b) => b.name === 'flow asset')!
+				.balance
+		).equal(750n);
+		// Importing the same backup again keeps the spend.
+		await importBackup(r.ctx, blob);
+		expect(
+			(await r.freighter.listBalances()).find((b) => b.name === 'flow asset')!
+				.balance
+		).equal(750n);
+	});
+
+	it('rejects a backup holding an invalid proof and writes nothing', async () => {
+		const e = await env(undefined, true);
+		await address(e, 1n);
+		const backup = JSON.parse((await backupOf(e)).toString()) as WalletBackup;
+		const file = decodeFile(Buffer.from(backup.assets[1].proof, 'hex'));
+		const last = fileLastProof(file);
+		last.asset.amount += 1n;
+		backup.assets[1].proof = encodeFile(newFile(file.version, [last])).toString(
+			'hex'
+		);
+		const r = fresh(e);
+		let failed = false;
+		try {
+			await importBackup(r.ctx, JSON.stringify(backup));
+		} catch {
+			failed = true;
+		}
+		expect(failed).to.equal(true);
+		expect(await r.ctx.stores.assets.listAssets()).deep.equal([]);
+		expect(await r.ctx.stores.receives.listReceives()).deep.equal([]);
+		expect(await r.ctx.keyIndexes.listNext!()).deep.equal([]);
+	});
+
+	it('refuses a backup for another key scheme', async () => {
+		const e = await env();
+		const r = fresh(e);
+		const outcome = await importBackup(
+			{ ...r.ctx, keyScheme: { purpose: 2 } },
+			await backupOf(e)
+		).then(
+			() => 'accepted',
+			(error) => isTapError(error, TapfreighterErrorCode.InvalidBackup)
+		);
+		expect(outcome).to.equal(true);
+		expect(await r.ctx.stores.assets.listAssets()).deep.equal([]);
+	});
+
+	it('never moves a key index counter backwards', async () => {
+		const e = await env();
+		const low = new MemoryKeyIndexStore();
+		await low.advanceTo(TAPROOT_ASSETS_KEY_FAMILY, 1);
+		const blob = await backupOf(e, low);
+		const ahead = new MemoryKeyIndexStore();
+		await ahead.advanceTo(TAPROOT_ASSETS_KEY_FAMILY, 50);
+		const r = fresh(e, ahead);
+		await importBackup(r.ctx, blob);
+		expect(await ahead.reserveNext(TAPROOT_ASSETS_KEY_FAMILY)).to.equal(50);
+		// A counter below the indexes the backup's own records use is raised
+		// past them, and a store without advanceTo is raised by reserving.
+		const used = Math.max(
+			...(await e.cfg.stores.assets.listAssets()).flatMap((a) => [
+				a.scriptKeyDescriptor!.index,
+				a.anchorKeyDescriptor!.index
+			])
+		);
+		const plain = new MemoryKeyIndexStore();
+		const bare = {
+			reserveNext: (f: number): Promise<number> => plain.reserveNext(f)
+		};
+		await importBackup(fresh(e, bare).ctx, blob);
+		expect(await plain.reserveNext(TAPROOT_ASSETS_KEY_FAMILY)).to.equal(
+			used + 1
+		);
 	});
 });

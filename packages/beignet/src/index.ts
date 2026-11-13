@@ -1,18 +1,25 @@
 import type { Wallet } from 'beignet';
-import { TapError, tapgarden, tapfreighter } from 'ts-tap';
+import { TapError, courier, tapgarden, tapfreighter } from 'ts-tap';
 import {
 	BeignetErrorCode,
 	BeignetKeys,
 	MemoryKeyIndexStore,
+	TAP_KEY_PURPOSE,
 	type KeyIndexStore
 } from './keys';
 import { BeignetWallet, type FeeLimits } from './wallet';
 import { BeignetChain, type ChainOptions } from './chain';
+import {
+	recoverFromUniverse,
+	type RecoveryOptions,
+	type RecoveryResult
+} from './backup';
 
 export * from './keys';
 export * from './wallet';
 export * from './chain';
 export * from './courier';
+export * from './backup';
 
 export interface BeignetAdapterOptions extends ChainOptions, FeeLimits {
 	/**
@@ -44,6 +51,18 @@ export interface BeignetAdapter {
 	keyIndexes: KeyIndexStore;
 	minter: tapgarden.Minter;
 	freighter: tapfreighter.Freighter;
+	/**
+	 * Key counters, owned unspent assets with their proofs, groups and
+	 * receive addresses, as one versioned JSON blob. No private keys.
+	 */
+	exportBackup(): Promise<Buffer>;
+	/** Verifies all of a backup before writing any of it. */
+	importBackup(blob: Buffer | string): Promise<tapfreighter.BackupImportResult>;
+	/** Rediscovers published assets from the seed alone. */
+	recoverFromUniverse(
+		universe: courier.UniverseRpcCourier,
+		options?: RecoveryOptions
+	): Promise<RecoveryResult>;
 }
 
 /**
@@ -91,6 +110,24 @@ export const createBeignetAdapter = (
 		minConfirmations: options.minConfirmations,
 		reorgSafeDepth: options.reorgSafeDepth
 	};
+	const freighter = new tapfreighter.Freighter({
+		...shared,
+		hrp,
+		courier: options.courier,
+		groupProofResolver: options.groupProofResolver
+	});
+	const backup: tapfreighter.BackupContext = {
+		freighter,
+		stores,
+		keyRing: keys,
+		keyIndexes,
+		keyScheme: {
+			network,
+			purpose: TAP_KEY_PURPOSE,
+			coinType: keys.coinType,
+			account: keys.account
+		}
+	};
 	return {
 		keys,
 		anchor,
@@ -101,11 +138,10 @@ export const createBeignetAdapter = (
 			...shared,
 			proofPublisher: options.proofPublisher
 		}),
-		freighter: new tapfreighter.Freighter({
-			...shared,
-			hrp,
-			courier: options.courier,
-			groupProofResolver: options.groupProofResolver
-		})
+		freighter,
+		exportBackup: () => tapfreighter.exportBackup(backup),
+		importBackup: (blob) => tapfreighter.importBackup(backup, blob),
+		recoverFromUniverse: (universe, recovery) =>
+			recoverFromUniverse(keys, keyIndexes, freighter, universe, recovery)
 	};
 };

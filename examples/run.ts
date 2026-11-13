@@ -6,6 +6,7 @@ import {
 	address as tapAddress,
 	asset,
 	proof,
+	store,
 	tapgarden,
 	tapfreighter
 } from 'ts-tap';
@@ -320,6 +321,60 @@ export const runExamples = async (): Promise<void> => {
 		});
 		await confirmSend(a, after);
 		console.log('8. Reorg after a transfer repaired and spent passed.');
+
+		// 9. Back up B, wipe its stores, restore into a fresh wallet of the
+		// same seed, and spend from the restored copy.
+		unwrap(await wallets[1].refreshWallet({}));
+		const blob = await b.exportBackup();
+		const before = await b.freighter.listBalances();
+		const restoredWallet = await makeWallet(
+			'example-restored',
+			mnemonicB,
+			false,
+			EAddressType.p2sh
+		);
+		wallets.push(restoredWallet);
+		const restoredIndexes = new store.MemoryKeyIndexStore();
+		const restored = connectAdapter(
+			restoredWallet,
+			tapfreighter.memoryFreighterStores(),
+			restoredIndexes
+		);
+		await restored.importBackup(blob);
+		assert.deepEqual(await restored.freighter.listBalances(), before);
+		await confirmSend(
+			restored,
+			await restored.freighter.send({
+				addresses: [
+					await a.freighter.createAddress({
+						genesis: restartGenesis,
+						amount: 1n,
+						version: 1,
+						proofCourierAddr: COURIER_URI
+					})
+				],
+				feeRate: 1
+			})
+		);
+		console.log('9. Backup export, wipe, import and spend passed.');
+
+		// 10. From the seed alone: the grouped asset B minted in step 2 was
+		// published to the universe at issuance, and is found again.
+		const seedOnly = connectAdapter(
+			restoredWallet,
+			tapfreighter.memoryFreighterStores(),
+			new store.MemoryKeyIndexStore()
+		);
+		const found = await seedOnly.recoverFromUniverse(
+			seedOnly.courier(COURIER_URI)
+		);
+		assert.ok(
+			found.assets.some(
+				(item) => item.assetId === grouped.assetId && !item.spent
+			)
+		);
+		assert.equal(await balance(seedOnly, grouped.assetId), 500n);
+		console.log('10. Seed-only recovery from the universe passed.');
 		assert.ok((await bitcoin<number>('getblockcount')) > 101);
 	} finally {
 		for (const wallet of wallets) await wallet.stop();
