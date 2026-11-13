@@ -3,7 +3,7 @@ import {
 	uniqueScriptKeyTweak
 } from '../courier/fragment';
 import { taprootOutputKey } from '../proof/taproot';
-import { isTapError, TapError } from '../errors';
+import { isTapError, TapError, WalletErrorCode } from '../errors';
 import {
 	AddressVersion,
 	addressPkScript,
@@ -459,6 +459,7 @@ export class Freighter {
 		const p = await this.getParcel(id);
 		if (p.state === SendState.Cancelled) fail(E.ParcelCancelled, id);
 		let sent = false;
+		let refunded = false;
 		while (p.state < target) {
 			switch (p.state) {
 				case SendState.StartHandleAddrParcel:
@@ -472,7 +473,20 @@ export class Freighter {
 					await this.signVirtual(p);
 					break;
 				case SendState.AnchorSign:
-					await this.signAnchor(p);
+					try {
+						await this.signAnchor(p);
+					} catch (error) {
+						if (
+							!isTapError(error, WalletErrorCode.FundingLost) ||
+							p.signedTx ||
+							!p.unsignedPackets
+						)
+							throw error;
+						await this.unfund(p);
+						// A wallet that loses every funding it makes would loop.
+						if (refunded) throw error;
+						refunded = true;
+					}
 					break;
 				case SendState.VerifyPreBroadcast:
 					this.checkAnchor(p);
@@ -875,10 +889,26 @@ export class Freighter {
 					formatOutPoint(funded.template.tx.txIn[i].prevOut)
 			)
 				fail(E.InvalidAnchor, 'funding changed an asset input');
+		// This stage adds alt leaves to the packets, so it cannot run again on
+		// the ones it stores.
+		p.unsignedPackets = p.packets;
 		p.packets = packets.map((pkt) => hex(encodePacket(pkt)));
 		p.template = serialize(funded.template);
 		p.psbt = funded.psbt;
 		p.state = SendState.AnchorSign;
+		await this.save(p);
+	}
+	/**
+	 * Takes a parcel the wallet cannot sign back to VirtualSign, which
+	 * releases the fee inputs and funds again. With no signed transaction
+	 * stored, nothing can have been broadcast.
+	 */
+	private async unfund(p: SendParcel): Promise<void> {
+		p.packets = p.unsignedPackets;
+		p.unsignedPackets = undefined;
+		p.psbt = undefined;
+		p.template = undefined;
+		p.state = SendState.VirtualSign;
 		await this.save(p);
 	}
 	private async signAnchor(p: SendParcel): Promise<void> {
@@ -888,6 +918,7 @@ export class Freighter {
 					await this.cfg.wallet.signTransfer(p.psbt ?? fail(E.InvalidState))
 				)
 			);
+		p.unsignedPackets = undefined;
 		p.state = SendState.VerifyPreBroadcast;
 		await this.save(p);
 	}

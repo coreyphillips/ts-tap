@@ -10,7 +10,7 @@ import {
 	MemoryCourier,
 	UniverseRpcCourier
 } from '../../src/courier';
-import { isTapError } from '../../src/errors';
+import { isTapError, TapError, WalletErrorCode } from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
 import { ProofErrorCode } from '../../src/proof/errors';
 import { verifyOwnership } from '../../src/proof/verify';
@@ -1268,6 +1268,125 @@ describe('tapfreighter final review regressions', () => {
 });
 
 describe('tapfreighter funding reservations', () => {
+	/**
+	 * Funds each send with a new fee coin held under the send's reservation
+	 * id, and refuses to sign once that coin is no longer held, as Beignet
+	 * does. Returns the held coins.
+	 */
+	const feeCoins = (
+		e: Awaited<ReturnType<typeof env>>
+	): Map<string, string> => {
+		const held = new Map<string, string>();
+		const fund = e.wallet.fundTransfer.bind(e.wallet);
+		e.cfg.wallet.fundTransfer = async (
+			template,
+			_feeRate,
+			id
+		): ReturnType<TransferWallet['fundTransfer']> => {
+			const funded = await fund(template);
+			const prevOut = {
+				hash: Buffer.alloc(32, e.wallet.transferFunds),
+				index: 0
+			};
+			funded.template.tx.txIn.push({
+				prevOut,
+				signatureScript: Buffer.alloc(0),
+				witness: [],
+				sequence: 0xfffffffd
+			});
+			funded.psbt = encodeTx(funded.template.tx).toString('hex');
+			held.set(formatOutPoint(prevOut), id!);
+			return funded;
+		};
+		e.cfg.wallet.releaseFunding = async (id): Promise<void> => {
+			for (const [coin, owner] of held) if (owner === id) held.delete(coin);
+		};
+		const sign = e.wallet.signTransfer.bind(e.wallet);
+		e.cfg.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+			const tx = decodeTx(Buffer.from(psbt, 'hex'));
+			if (!held.has(formatOutPoint(tx.txIn[tx.txIn.length - 1].prevOut)))
+				throw new TapError(
+					WalletErrorCode.FundingLost,
+					'fee input reservation is no longer owned'
+				);
+			return sign(psbt);
+		};
+		return held;
+	};
+
+	it('keeps a funded PSBT through a signer failure, and funds again once its fee input is gone', async () => {
+		const e = await env();
+		const held = feeCoins(e);
+		const sign = e.cfg.wallet.signTransfer;
+		let offline = true;
+		e.cfg.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+			if (offline) throw new TapError('ERR_TEST_SIGNER_OFFLINE');
+			return sign(psbt);
+		};
+		const addr = await address(e, 400n);
+		const p = await e.freighter.queueSend({ addresses: [addr], feeRate: 1 });
+		let error: unknown;
+		try {
+			await e.freighter.advance(p.id);
+		} catch (err) {
+			error = err;
+		}
+		expect(isTapError(error, 'ERR_TEST_SIGNER_OFFLINE')).equal(true);
+		const funded = await e.freighter.getParcel(p.id);
+		expect(funded.state).equal(SendState.AnchorSign);
+		expect(funded.psbt).a('string');
+		expect([...held.values()]).deep.equal([`send:${p.id}`]);
+
+		offline = false;
+		// The fee coin was spent elsewhere, or the wallet was restored from a
+		// snapshot taken before it was reserved.
+		held.clear();
+		const [done] = await new Freighter(e.cfg).resume();
+		expect(done.error).equal(undefined);
+		expect(done.state).equal(SendState.Complete);
+		expect(e.wallet.transferFunds).equal(2);
+		expect(e.wallet.transferSigns).equal(1);
+		const tx = decodeTx(Buffer.from(done.parcel!.signedTx!, 'hex'));
+		expect(tx.txIn[tx.txIn.length - 1].prevOut.hash).deep.equal(
+			Buffer.alloc(32, 2)
+		);
+		expect(held.size).equal(0);
+		await e.receiver.receive(addr);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+		expect((await e.freighter.listBalances())[0].balance).equal(600n);
+	});
+
+	it('funds a send at most twice per attempt while the wallet keeps losing its funding', async () => {
+		const e = await env();
+		const held = feeCoins(e);
+		const fund = e.cfg.wallet.fundTransfer;
+		e.cfg.wallet.fundTransfer = async (
+			...args
+		): ReturnType<TransferWallet['fundTransfer']> => {
+			const funded = await fund(...args);
+			held.clear();
+			return funded;
+		};
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		let error: unknown;
+		try {
+			await e.freighter.advance(p.id);
+		} catch (err) {
+			error = err;
+		}
+		expect(isTapError(error, WalletErrorCode.FundingLost)).equal(true);
+		expect(e.wallet.transferFunds).equal(2);
+		expect(e.wallet.transferSigns).equal(0);
+		const stored = await e.freighter.getParcel(p.id);
+		expect(stored.state).equal(SendState.VirtualSign);
+		expect(stored.psbt).equal(undefined);
+		expect(stored.template).equal(undefined);
+		expect(e.wallet.broadcastTxids().size).equal(1);
+	});
+
 	for (const stop of ['funding', 'saved', 'broadcast', 'release']) {
 		it(`retains or reclaims fee reservations after ${stop} failure`, async () => {
 			const e = await env();

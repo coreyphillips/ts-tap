@@ -31,7 +31,8 @@ import {
 	tapsend,
 	tapfreighter,
 	courier,
-	isTapError
+	isTapError,
+	WalletErrorCode
 } from 'ts-tap';
 import {
 	createBeignetAdapter,
@@ -864,6 +865,7 @@ describe('Beignet adapter with an actual Wallet', function () {
 			await anchor.signGenesis(funded.psbt);
 			throw new Error('accepted');
 		} catch (error) {
+			expect(isTapError(error, WalletErrorCode.FundingLost)).to.equal(true);
 			expect((error as Error).message).to.contain('no longer owned');
 		}
 		await anchor.releaseFunding('mint:takeover');
