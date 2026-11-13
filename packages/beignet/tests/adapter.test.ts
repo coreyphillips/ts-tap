@@ -1152,6 +1152,39 @@ describe('Beignet adapter with an actual Wallet', function () {
 		expect(found.outputIndex).to.equal(0);
 		expect(found.block.height).to.equal(1);
 	});
+	it('skips a history transaction that spends from the script', async () => {
+		const coin = [...previous.values()][0];
+		const script = coin.outs[0].script;
+		const spend = new Transaction();
+		spend.addInput(coin.getHash(), 0);
+		spend.addOutput(Buffer.from([0x6a]), 0);
+		const next = new Transaction();
+		next.addInput(Buffer.alloc(32, 9), 0);
+		next.addOutput(script, 1000);
+		for (const tx of [spend, next]) previous.set(tx.getId(), tx);
+		serveBlock(proof.decodeTx(next.toBuffer()));
+		wallet.electrum.getAddressHistory = async (): ReturnType<
+			Wallet['electrum']['getAddressHistory']
+		> =>
+			ok(
+				[coin, spend, next].map((tx) => ({
+					tx_hash: tx.getId(),
+					height: 1,
+					index: 0,
+					path: '',
+					address: '',
+					scriptHash: '',
+					publicKey: ''
+				}))
+			);
+		const chain = new BeignetChain(wallet, {
+			timeoutMs: 1000,
+			pollIntervalMs: 1
+		});
+		const found = await chain.waitForOutput(script, [`${coin.getId()}:0`]);
+		expect(proof.txid(found.tx).equals(next.getHash())).to.equal(true);
+		expect(found.outputIndex).to.equal(0);
+	});
 	it('times out an output wait with the last Electrum error as its cause', async () => {
 		const coin = [...previous.values()][0];
 		serveBlock(proof.decodeTx(coin.toBuffer()));
