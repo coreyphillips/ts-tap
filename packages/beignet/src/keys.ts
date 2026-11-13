@@ -1,7 +1,7 @@
 import type { Wallet, Result } from 'beignet';
 import type { BIP32Interface } from 'bip32';
 import * as ecc from '@bitcoinerlab/secp256k1';
-import { TapError, encoding, keychain } from 'ts-tap';
+import { TapError, encoding, keychain, store } from 'ts-tap';
 
 export const BeignetErrorCode = {
 	Wallet: 'ERR_BEIGNET_WALLET',
@@ -23,19 +23,10 @@ export const unwrap = <T>(result: Result<T>): T => {
 	return result.value;
 };
 
-/** Persist this counter atomically, separately for each wallet and network. */
-export interface KeyIndexStore {
-	reserveNext(family: number): Promise<number>;
-}
-
-export class MemoryKeyIndexStore implements KeyIndexStore {
-	private readonly next = new Map<number, number>();
-	async reserveNext(family: number): Promise<number> {
-		const index = this.next.get(family) ?? 0;
-		this.next.set(family, index + 1);
-		return index;
-	}
-}
+/** The contract now lives in ts-tap's store module, beside the flow stores. */
+export type KeyIndexStore = store.KeyIndexStore;
+export const MemoryKeyIndexStore = store.MemoryKeyIndexStore;
+export type MemoryKeyIndexStore = store.MemoryKeyIndexStore;
 
 /** A separate hardened purpose avoids beignet's Lightning purpose 1017. */
 export const TAP_KEY_PURPOSE = 2121017;

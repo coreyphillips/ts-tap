@@ -55,8 +55,8 @@ The examples in [`run.ts`](../examples/run.ts) assert:
 4. A partial transfer with change, then a second transfer spending that change.
 5. A burn that reduces the spendable balance and produces valid proofs.
 6. Proof export and verified import into a fresh wallet instance.
-7. Rebuilding mint and send adapters after broadcast and completing the same
-   transactions from the saved stores.
+7. A separate process that broadcasts a mint and a send and exits, then
+   completing both from its SQLite stores reopened in the main process.
 
 [`interop.cjs`](../examples/interop.cjs) checks interoperability with the
 stack's tapd. CI runs this stack only when the workflow is started by hand
@@ -315,12 +315,12 @@ adapter.
 
 ## Persistence and restart
 
-The examples rebuild adapters from the same in-memory stores. This proves
-state-machine restart behavior but does not persist data across an operating
-system process exit. Applications need durable implementations of
-`FreighterStores` and `KeyIndexStore` for that guarantee. ts-tap ships no
-durable store and no store conformance suite yet
-([#47](https://github.com/coreyphillips/ts-tap/issues/47)).
+A store is correct when it passes `store.runStoreConformance`. That suite,
+not the prose below, defines the contract. [stores.md](stores.md) shows how
+to run it against your own store, and describes the reference durable store
+`store.keyValueStores`, its key layout and what it writes atomically. Wallet
+B in the examples keeps its stores in a SQLite file, and example 7 completes
+a mint and a send that another process broadcast before it exited.
 
 Records contain JSON-safe strings and numbers, with byte fields encoded as
 hex and asset amounts as decimal strings. Proof files are binary. Store each
@@ -363,7 +363,10 @@ same scope must run one at a time. Calls with different scopes must not wait
 on each other, because a call holding one scope may take another. The
 stores do not compare and set batch or parcel state, so a writer that
 bypasses the lock is not detected
-([#42](https://github.com/coreyphillips/ts-tap/issues/42)).
+([#42](https://github.com/coreyphillips/ts-tap/issues/42)). The lock does
+not cover `keyIndexes.reserveNext`, so the counter must be atomic in the
+database itself. `store.keyValueStores` makes it atomic only within one
+backend object.
 
 A signed anchor is stored before broadcast. Retrying after a network failure
 rebroadcasts the same transaction rather than funding another one. A wait

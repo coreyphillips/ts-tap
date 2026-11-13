@@ -96,7 +96,7 @@ refer to merged code; a proposed change is not marked as merged evidence.
 | tapsend | Allocation, funding, change, passive assets, burns, signing, commitments | V0/V1/V2 sends, splits, merges and proof verification |
 | tapgarden | Resumable normal/collectible/group minting and reissuance | Mint stage restarts and Beignet examples |
 | tapfreighter | Resumable send/receive/burn, import/export, ownership proofs and balances | Stage restarts, reservation races, proof rejection |
-| stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | Outpoint identity and spent state. Bundled stores are in-memory only ([#47](https://github.com/coreyphillips/ts-tap/issues/47)) |
+| stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | Outpoint identity and spent state. `store.runStoreConformance` defines a correct store; `store.keyValueStores` is a durable reference over any atomic key-value backend ([docs/stores.md](docs/stores.md)) |
 | couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format and ECIES tests. tapd interop runs only when the regtest CI job is started by hand ([#63](https://github.com/coreyphillips/ts-tap/issues/63)); V2 receipt needs the patched tapd ([#46](https://github.com/coreyphillips/ts-tap/issues/46)) |
 | Beignet | Keys, signers, funding, Electrum | Actual Wallet tests and live regtest workflows |
 
@@ -176,10 +176,10 @@ the wallet's UTXO list ([#60](https://github.com/coreyphillips/ts-tap/issues/60)
   `ERR_MAILBOX_NOT_BIDIRECTIONAL`. The fix has not been proposed upstream
   yet, and there is no transport that avoids the proxy
   ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).
-- Store interfaces are async. The bundled stores and examples keep state in
-  memory. A host that must survive process termination must implement durable
-  stores, including atomic reservations and key-index allocation. A durable
-  reference store is tracked in [#47](https://github.com/coreyphillips/ts-tap/issues/47).
+- Store interfaces are async. A host that must survive process termination
+  needs durable stores: use `store.keyValueStores` over an atomic key-value
+  backend, or its own stores, and run `store.runStoreConformance` against
+  them ([docs/stores.md](docs/stores.md)).
 - MS-SMT computation remains synchronous. Trees are reconstructed from stored
   assets and proofs, so there is no hidden database I/O in tree traversal.
 - Asset channels, RFQ, channel-only allocations, operating a universe server,
