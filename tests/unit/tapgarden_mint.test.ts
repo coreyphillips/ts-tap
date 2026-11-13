@@ -25,7 +25,7 @@ import {
 	type MintResult,
 	type Seedling
 } from '../../src/tapgarden';
-import { newEnv, TestKeys, type Env } from './tapgarden_fixtures';
+import { hostLock, newEnv, TestKeys, type Env } from './tapgarden_fixtures';
 
 const expectCode = (fn: () => unknown, code: string): void => {
 	try {
@@ -675,6 +675,47 @@ describe('tapgarden mint flow', () => {
 		expect(env.wallet.broadcastTxids().size).to.equal(1);
 		expect(await minter.listAssets()).to.have.length(2);
 		await verifyAll(env, TransitionVersion.V1);
+	});
+
+	// A frozen batch that no Minter has funded yet, as left by a crash.
+	const frozen = async (env: Env): Promise<string> => {
+		for (const s of seedlings) await env.minter.queue(s);
+		const [b] = await env.stores.batches.listBatches();
+		await env.stores.batches.putBatch({
+			...b,
+			state: BatchState.Frozen,
+			feeRate: 1
+		});
+		return b.id;
+	};
+
+	it('funds a batch once when two minters over the same stores resume it', async () => {
+		const env = newEnv();
+		const id = await frozen(env);
+		const outcomes = await Promise.all([
+			new Minter(env.config).resume(),
+			new Minter({ ...env.config }).resume()
+		]);
+		expect(outcomes.flat().map((o) => [o.batchId, o.state])).to.deep.equal([
+			[id, BatchState.Finalized],
+			[id, BatchState.Finalized]
+		]);
+		expect(env.wallet.funds).to.equal(1);
+		expect(env.wallet.broadcastTxids().size).to.equal(1);
+		expect(await env.minter.listAssets()).to.have.length(2);
+		await verifyAll(env, TransitionVersion.V1);
+	});
+
+	it('funds a batch once across store objects that share a host lock', async () => {
+		const env = newEnv();
+		const id = await frozen(env);
+		const { lock, scopes } = hostLock();
+		const minter = (): Minter =>
+			new Minter({ ...env.config, stores: { ...env.stores }, lock });
+		await Promise.all([minter().resume(), minter().resume()]);
+		expect(env.wallet.funds).to.equal(1);
+		expect(env.wallet.broadcastTxids().size).to.equal(1);
+		expect(scopes).to.deep.equal([`mint:${id}`, `mint:${id}`]);
 	});
 
 	it('resumes a confirmed batch whose block was reorged out', async () => {

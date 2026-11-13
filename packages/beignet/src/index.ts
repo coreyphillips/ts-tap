@@ -21,6 +21,11 @@ export interface BeignetAdapterOptions extends ChainOptions, FeeLimits {
 	 */
 	stores?: tapfreighter.FreighterStores;
 	keyIndexes?: KeyIndexStore;
+	/**
+	 * Shared by the minter and the freighter. Without one, only adapters
+	 * given this same `stores` object exclude each other.
+	 */
+	lock?: tapgarden.FlowLock;
 	activationHeight?: number;
 	courier?: tapfreighter.FreighterConfig['courier'];
 	groupProofResolver?: tapfreighter.FreighterConfig['groupProofResolver'];
@@ -37,7 +42,10 @@ export interface BeignetAdapter {
 	freighter: tapfreighter.Freighter;
 }
 
-/** One adapter for one live wallet. Keep one writer per set of stores. */
+/**
+ * One adapter for one live wallet. Adapters given the same `stores` object
+ * serialize their flows. Stores reachable another way need `lock`.
+ */
 export const createBeignetAdapter = (
 	wallet: Wallet,
 	options: BeignetAdapterOptions = {}
@@ -73,6 +81,7 @@ export const createBeignetAdapter = (
 		wallet: anchor,
 		chain,
 		stores,
+		lock: options.lock,
 		network,
 		activationHeight: options.activationHeight
 	};

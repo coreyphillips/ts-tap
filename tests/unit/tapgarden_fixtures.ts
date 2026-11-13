@@ -17,6 +17,7 @@ import {
 	type AssetSigner,
 	type ChainBridge,
 	type FundedGenesis,
+	type FlowLock,
 	type FundGenesisRequest,
 	type KeyDescriptor,
 	type KeyLocator,
@@ -283,4 +284,23 @@ export const newEnv = (opts: Partial<MinterConfig> = {}): Env => {
 		...opts
 	};
 	return { keys, wallet, chain, stores, config, minter: new Minter(config) };
+};
+
+/**
+ * A host lock written only against the FlowLock contract, standing in for
+ * a database or cross-process mutex. Records every scope it is asked for.
+ */
+export const hostLock = (): { lock: FlowLock; scopes: string[] } => {
+	const tails = new Map<string, Promise<unknown>>();
+	const scopes: string[] = [];
+	const lock: FlowLock = (scope, fn) => {
+		scopes.push(scope);
+		const run = (tails.get(scope) ?? Promise.resolve()).then(() => fn());
+		tails.set(
+			scope,
+			run.catch(() => undefined)
+		);
+		return run;
+	};
+	return { lock, scopes };
 };

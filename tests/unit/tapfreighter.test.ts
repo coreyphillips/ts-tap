@@ -63,7 +63,12 @@ import {
 	TapgardenErrorCode,
 	type OwnedAssetRecord
 } from '../../src/tapgarden';
-import { FakeWallet, FakeChain, TestKeys } from './tapgarden_fixtures';
+import {
+	FakeWallet,
+	FakeChain,
+	hostLock,
+	TestKeys
+} from './tapgarden_fixtures';
 
 class Wallet extends FakeWallet implements TransferWallet {
 	transferFunds = 0;
@@ -553,16 +558,49 @@ describe('tapfreighter flows', () => {
 		expect((await e.cfg.stores.assets.listAssets())[0].spent).equal(true);
 		expect(e.wallet.transferFunds).equal(0);
 	});
-	it('serializes competing sends across coordinators sharing one store', async () => {
-		const e = await env();
+	// Serialized selection fails the loser at selection, so it never stores
+	// inputs. Unserialized, both select the same inputs and the loser fails
+	// only when it tries to reserve them.
+	const raceSends = async (
+		e: Awaited<ReturnType<typeof env>>,
+		a: Freighter,
+		b: Freighter
+	): Promise<void> => {
 		const addr = await address(e, 700n);
-		const other = new Freighter(e.cfg);
 		const outcomes = await Promise.allSettled([
-			e.freighter.send({ addresses: [addr], feeRate: 1 }),
-			other.send({ addresses: [addr], feeRate: 1 })
+			a.send({ addresses: [addr], feeRate: 1 }),
+			b.send({ addresses: [addr], feeRate: 1 })
 		]);
 		expect(outcomes.filter((o) => o.status === 'fulfilled')).length(1);
+		const [lost] = outcomes.filter(
+			(o): o is PromiseRejectedResult => o.status === 'rejected'
+		);
+		expect(
+			isTapError(lost.reason, TapfreighterErrorCode.InsufficientBalance),
+			String(lost.reason)
+		).equal(true);
 		expect(e.wallet.transferFunds).equal(1);
+		const loser = (await e.cfg.stores.parcels.listParcels()).find(
+			(p) => p.state === SendState.Cancelled
+		)!;
+		expect(loser.inputs).equal(undefined);
+	};
+	it('serializes competing sends on one coordinator', async () => {
+		const e = await env();
+		await raceSends(e, e.freighter, e.freighter);
+	});
+	it('serializes competing sends across coordinators sharing one store', async () => {
+		const e = await env();
+		await raceSends(e, e.freighter, new Freighter({ ...e.cfg }));
+	});
+	it('serializes competing sends across store objects that share a host lock', async () => {
+		const e = await env();
+		const { lock, scopes } = hostLock();
+		const freighter = (): Freighter =>
+			new Freighter({ ...e.cfg, stores: { ...e.cfg.stores }, lock });
+		await raceSends(e, freighter(), freighter());
+		expect(scopes).include('wallet');
+		expect(scopes.some((s) => s.startsWith('send:'))).equal(true);
 	});
 	it('rebroadcasts the saved transaction after an uncertain broadcast failure', async () => {
 		const e = await env();
