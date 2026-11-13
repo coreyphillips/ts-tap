@@ -276,6 +276,20 @@ describe('Beignet adapter with an actual Wallet', function () {
 		expect(tx.txOut[0].pkScript.equals(script)).to.equal(true);
 		expect(tx.txIn.every((i) => i.witness.length > 0)).to.equal(true);
 	});
+	it('funds and signs a mint at a fractional fee rate', async () => {
+		for (const feeRate of [1.1, 2.5]) {
+			await wallet.stop();
+			await setupWallet(EAddressType.p2wpkh);
+			const funded = await anchor.fundGenesis({
+				anchorValue: 330n,
+				feeRate,
+				reservationId: `fractional-${feeRate}`
+			});
+			const tx = await anchor.signGenesis(funded.psbt);
+			expect(tx.txOut[0].value).to.equal(330n);
+			expect(tx.txIn.every((i) => i.witness.length > 0)).to.equal(true);
+		}
+	});
 	it('funds a mint when the wallet selects no change and no padding is needed', async () => {
 		const coin = [...previous.values()][0];
 		coin.outs[0].value = 2300;

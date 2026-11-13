@@ -260,7 +260,9 @@ export class BeignetWallet implements AnchorWallet {
 						tags: [],
 						inputs: selection.inputs,
 						outputs: targets,
-						fee: selection.fee,
+						// Selection prices at the raw rate, so a fractional rate gives a
+						// fractional fee and change that is not a whole satoshi.
+						fee: Math.ceil(selection.fee),
 						satsPerByte: feeRate,
 						changeAddress: changeTo.address
 					},

@@ -260,7 +260,9 @@ only applies to an anchor that does appear in the wallet's UTXO list. The
 same gap means the bitcoin held in anchors, 1,000 sats per mint output by
 default, is missing from the wallet's BTC balance. `tap.tapLockedSats()`
 returns that total, read from the stored proofs, so a wallet can show it
-beside the BTC balance.
+beside the BTC balance. It counts only anchors holding a live asset. An
+anchor left holding just a tombstone or a burn after a full send or burn
+still holds wallet bitcoin, but is not counted.
 
 Three chain calls work around Beignet 0.36.1 and are marked in
 `packages/beignet/src/chain.ts`: the tip height comes from

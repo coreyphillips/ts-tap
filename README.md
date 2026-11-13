@@ -159,9 +159,10 @@ titles; `examples/run.ts` and `examples/interop.cjs` run under
 Asset anchors pay to keys on the TAP derivation path, which Beignet's
 address scan does not cover. Beignet therefore never lists them, so ordinary
 sends cannot spend them, and the bitcoin they hold is missing from the
-wallet's BTC balance. `tap.tapLockedSats()` returns that amount. The adapter
-also freezes an anchor that does appear in the wallet's UTXO list, which is
-rare.
+wallet's BTC balance. `tap.tapLockedSats()` returns that amount for anchors
+holding a live asset. It leaves out an anchor holding only a tombstone or a
+burn. The adapter also freezes an anchor that does appear in the wallet's
+UTXO list, which is rare.
 
 ### Boundaries
 

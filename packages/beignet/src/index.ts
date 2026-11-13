@@ -46,7 +46,8 @@ export interface BeignetAdapter {
 	freighter: tapfreighter.Freighter;
 	/**
 	 * Satoshis held in the anchor outputs of live assets. Beignet does not see
-	 * those outputs, so its balance leaves them out.
+	 * those outputs, so its balance leaves them out. An anchor holding only a
+	 * tombstone or a burn is not counted, though its sats are the wallet's.
 	 */
 	tapLockedSats(): Promise<bigint>;
 }
