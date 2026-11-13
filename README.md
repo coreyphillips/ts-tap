@@ -94,7 +94,7 @@ refer to merged code; a proposed change is not marked as merged evidence.
 | tapscript, vm | Virtual transactions, BIP 341/342 signing and execution | VM vectors and invalid-witness tests |
 | tappsbt | Packet codecs and constructors | Byte-exact pinned vectors |
 | tapsend | Allocation, funding, change, passive assets, burns, signing, commitments | V0/V1/V2 sends, splits, merges and proof verification |
-| tapgarden | Resumable normal/collectible/group minting and reissuance | Mint stage restarts and Beignet examples |
+| tapgarden | Resumable normal/collectible/group minting and reissuance; group anchor seedlings, caller group internal keys, group tapscript roots, caller script keys and a batch tapscript sibling | Mint stage restarts, the "tapgarden mint options" suite and Beignet examples |
 | tapfreighter | Resumable send/receive/burn, import/export, ownership proofs and balances | Stage restarts, reservation races, proof rejection |
 | stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | Outpoint identity and spent state. `store.runStoreConformance` defines a correct store; `store.keyValueStores` is a durable reference over any atomic key-value backend ([docs/stores.md](docs/stores.md)) |
 | couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format and ECIES tests. tapd interop runs only when the regtest CI job is started by hand ([#63](https://github.com/coreyphillips/ts-tap/issues/63)); V2 receipt needs the patched tapd ([#46](https://github.com/coreyphillips/ts-tap/issues/46)) |
@@ -200,8 +200,10 @@ the on-chain scope.
   `listBurns`, `listUtxos`, `listGroups`, `fetchMeta`, `minter.listBatches`)
   filter in memory and do not paginate. A transfer reports its fee rate, not
   the fee paid, which only the wallet knows.
-- Mint options missing against tapd: group anchor seedlings, external group
-  keys, custom tapscript roots, custom script keys and a batch sibling
+- Minting with an external group key signer (tapd's `FundBatch` and
+  `SealBatch`, with group virtual transactions exported for signing) is
+  missing. Group witnesses are signed by the injected `AssetSigner` during
+  commit. tapd's interop run does not yet cover the other mint options
   ([#52](https://github.com/coreyphillips/ts-tap/issues/52)).
 - Advanced transfers missing: interactive sends to script keys, the vPSBT
   flow, script-path keys, mixed asset IDs and burn by group key

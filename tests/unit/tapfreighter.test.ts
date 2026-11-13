@@ -66,8 +66,14 @@ import {
 	keyFromRecord,
 	TAPROOT_ASSETS_KEY_FAMILY,
 	TapgardenErrorCode,
+	tweakedScriptKey,
 	type OwnedAssetRecord
 } from '../../src/tapgarden';
+import {
+	BASE_LEAF_VERSION,
+	preimageFromLeaf,
+	tapLeafHash
+} from '../../src/commitment/tapscript';
 import {
 	FakeWallet,
 	FakeChain,
@@ -439,6 +445,81 @@ describe('tapfreighter flows', () => {
 			);
 		});
 	}
+	it('sends assets minted to a caller script key, a caller group key, a group anchor member and a batch sibling', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const minter = new Minter({
+			...e.cfg,
+			wallet: e.wallet,
+			proofPublisher: e.cfg.courier!('universerpc://localhost:10029')
+		});
+		const keys = e.cfg.keyRing;
+		const leafScript = Buffer.concat([
+			Buffer.from([0x20]),
+			Buffer.alloc(32, 9),
+			Buffer.from([0xac])
+		]);
+		const tweak = tapLeafHash(BASE_LEAF_VERSION, leafScript);
+		const raw = await keys.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
+		const internal = await keys.deriveNextKey(301);
+		await minter.queue({
+			name: 'scripted',
+			type: AssetType.Normal,
+			amount: 100n,
+			scriptKey: {
+				pubKey: tweakedScriptKey(raw.pubKey, tweak),
+				rawKey: raw,
+				tweak
+			}
+		});
+		await minter.queue({
+			name: 'own group',
+			type: AssetType.Normal,
+			amount: 100n,
+			newGroup: true,
+			groupKeyVersion: 1,
+			groupInternalKey: internal,
+			groupTapscriptRoot: tweak
+		});
+		await minter.queue({
+			name: 'member',
+			type: AssetType.Normal,
+			amount: 100n,
+			groupAnchor: 'own group'
+		});
+		const m = await minter.finalize({
+			feeRate: 1,
+			tapscriptSibling: preimageFromLeaf(leafScript)
+		});
+		await minter.waitForConfirmation(m.batchId);
+		const names = ['scripted', 'own group', 'member'];
+		for (const name of names) {
+			const a = (await e.freighter.listAssets()).find(
+				(r) => r.name === name && !r.spent
+			)!;
+			const addr = await e.receiver.createAddress({
+				genesis: decodeAsset(Buffer.from(a.asset, 'hex')).genesis,
+				...(a.groupKey ? { groupKey: Buffer.from(a.groupKey, 'hex') } : {}),
+				amount: 40n,
+				proofCourierAddr: 'universerpc://localhost:10029'
+			});
+			const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			await e.freighter.waitForConfirmation(p.id);
+			await e.receiver.receive(addr);
+		}
+		const balances = async (f: Freighter): Promise<Record<string, bigint>> =>
+			Object.fromEntries(
+				(await f.listBalances())
+					.filter((b) => names.includes(b.name))
+					.map((b) => [b.name, b.balance])
+			);
+		expect(await balances(e.freighter)).deep.equal(
+			Object.fromEntries(names.map((n) => [n, 60n]))
+		);
+		expect(await balances(e.receiver)).deep.equal(
+			Object.fromEntries(names.map((n) => [n, 40n]))
+		);
+	});
 	it('reuses a V2 address and merges its distinct outpoint balances', async () => {
 		const e = await env(1);
 		const addr = await address(e, 400n, AddressVersion.V2);

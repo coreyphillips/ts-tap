@@ -138,10 +138,19 @@ export interface SeedlingRecord {
 	/** Set for a group anchor: the key the group key is derived from. */
 	groupInternalKey?: KeyRecord;
 	groupKeyVersion?: number;
+	/** Hex tapscript root the new group key commits to. */
+	groupTapscriptRoot?: string;
 	/** Set for a reissuance: the group's key. */
 	groupKey?: string;
-	/** The raw key the BIP 86 script key is derived from. */
+	/** Set for a member of a group this batch starts: the anchor seedling's name. */
+	groupAnchor?: string;
+	/** The raw key the script key is derived from. */
 	scriptKey: KeyRecord;
+	/**
+	 * Hex tapscript root `scriptKey` is tweaked with. Absent for the BIP 86
+	 * key every seedling gets unless its caller chose another.
+	 */
+	scriptKeyTweak?: string;
 }
 
 /** What the batch holds from Committed on. */
@@ -171,6 +180,11 @@ export interface MintBatch {
 	seedlings: SeedlingRecord[];
 	/** sat/vB, not tapd's sat/kw. Set when the batch is frozen. */
 	feeRate?: number;
+	/**
+	 * Encoded tapscript preimage the anchor output commits to next to the
+	 * assets, tapd's batch sibling. Set when the batch is frozen.
+	 */
+	tapscriptSibling?: string;
 	genesis?: GenesisRecord;
 	/** Set from Confirmed on. */
 	block?: { header: string; height: number; merkleProof: string };

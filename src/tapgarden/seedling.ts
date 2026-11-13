@@ -1,5 +1,7 @@
 import { TapError } from '../errors';
-import { parseCompressedPubKey } from '../crypto/keys';
+import { parseCompressedPubKey, toXOnly, tweakPubKey } from '../crypto/keys';
+import { taggedHash } from '../encoding';
+import type { KeyDescriptor } from '../keychain';
 import { validateAssetName } from '../asset/predicates';
 import { AssetType, AssetVersion } from '../asset/types';
 import {
@@ -20,6 +22,19 @@ export const GroupKeyVersion = {
 	V1: 1
 } as const;
 
+/** A script key the caller chose, tapd's ScriptKey. */
+export interface SeedlingScriptKey {
+	/**
+	 * The 33-byte key the asset is held at. Only its x coordinate is checked:
+	 * the asset holds 0x02 || x, as tapd's BIP 86 keys do.
+	 */
+	pubKey: Buffer;
+	/** The key it is derived from. Recorded so the asset can be spent. */
+	rawKey: KeyDescriptor;
+	/** The tapscript root `rawKey` is tweaked with. Absent or empty for BIP 86. */
+	tweak?: Buffer;
+}
+
 /** An asset to mint, tapd's Seedling. */
 export interface Seedling {
 	name: string;
@@ -35,10 +50,45 @@ export interface Seedling {
 	groupKeyVersion?: number;
 	/** Reissue into this existing group (33-byte group key). */
 	groupKey?: Buffer;
+	/**
+	 * Join the new group that the seedling of this name, queued earlier in
+	 * the same batch, starts. tapd's group_anchor.
+	 */
+	groupAnchor?: string;
+	/** Internal key of a new group. A fresh key ring key when absent. */
+	groupInternalKey?: KeyDescriptor;
+	/**
+	 * A 32-byte tapscript root a new group key commits to, so later issuance
+	 * can be authorized by a script. The tweak of a V0 group key, and the
+	 * custom subtree root of a V1 one.
+	 */
+	groupTapscriptRoot?: Buffer;
+	/** The key the asset is held at. A fresh BIP 86 key when absent. */
+	scriptKey?: SeedlingScriptKey;
 }
 
 const fail = (code: string, msg: string): never => {
 	throw new TapError(code, msg);
+};
+
+/**
+ * The script key `rawKey` tweaked by `tweak`, 0x02 || x as tapd serializes
+ * it, or the BIP 86 key without a tweak.
+ */
+export const tweakedScriptKey = (rawKey: Buffer, tweak?: Buffer): Buffer => {
+	const x = toXOnly(parseCompressedPubKey(rawKey, 'script key'));
+	const t = tweak?.length
+		? taggedHash('TapTweak', x, tweak)
+		: taggedHash('TapTweak', x);
+	return Buffer.concat([Buffer.from([0x02]), tweakPubKey(x, t).subarray(1)]);
+};
+
+const checkKeyDescriptor = (k: KeyDescriptor, what: string): void => {
+	parseCompressedPubKey(k.pubKey, what);
+	const { family, index } = k.locator ?? {};
+	if (!Number.isSafeInteger(family) || !Number.isSafeInteger(index)) {
+		fail(TapgardenErrorCode.InvalidKey, `${what} has no key locator`);
+	}
 };
 
 /**
@@ -94,6 +144,38 @@ export const validateSeedling = (s: Seedling): void => {
 		);
 	}
 	if (s.groupKey) parseCompressedPubKey(s.groupKey, 'group key');
+	if (s.groupAnchor !== undefined && (s.newGroup || s.groupKey)) {
+		fail(
+			TapgardenErrorCode.GroupConflict,
+			'a group member cannot start a group or reissue into one'
+		);
+	}
+	if (!s.newGroup && (s.groupInternalKey || s.groupTapscriptRoot)) {
+		fail(
+			TapgardenErrorCode.GroupConflict,
+			'group key options need a seedling that starts a new group'
+		);
+	}
+	if (s.groupInternalKey) {
+		checkKeyDescriptor(s.groupInternalKey, 'group internal key');
+	}
+	if (s.groupTapscriptRoot && s.groupTapscriptRoot.length !== 32) {
+		fail(
+			TapgardenErrorCode.InvalidTapscriptRoot,
+			`group tapscript root of ${s.groupTapscriptRoot.length} bytes`
+		);
+	}
+	if (s.scriptKey) {
+		checkKeyDescriptor(s.scriptKey.rawKey, 'script key');
+		const want = tweakedScriptKey(s.scriptKey.rawKey.pubKey, s.scriptKey.tweak);
+		const got = parseCompressedPubKey(s.scriptKey.pubKey, 'script key');
+		if (!toXOnly(got).equals(want.subarray(1))) {
+			fail(
+				TapgardenErrorCode.InvalidKey,
+				'script key is not its raw key tweaked by its tweak'
+			);
+		}
+	}
 	if (s.meta) {
 		validateMetaReveal(s.meta);
 		seedlingDecDisplay(s.meta);
