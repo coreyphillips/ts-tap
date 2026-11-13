@@ -44,7 +44,7 @@ export interface FundGenesisRequest {
 	reservationId?: string;
 	/** Value of the P2TR output that will anchor the assets. */
 	anchorValue: bigint;
-	/** sat/vB. */
+	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
 }
 
@@ -146,7 +146,7 @@ export interface MintBatch {
 	state: BatchState;
 	batchKey: KeyRecord;
 	seedlings: SeedlingRecord[];
-	/** sat/vB, set when the batch is frozen. */
+	/** sat/vB, not tapd's sat/kw. Set when the batch is frozen. */
 	feeRate?: number;
 	genesis?: GenesisRecord;
 	/** Set from Confirmed on. */

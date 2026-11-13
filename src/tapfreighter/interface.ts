@@ -30,7 +30,10 @@ export const SendState = {
 export type SendState = (typeof SendState)[keyof typeof SendState];
 
 export interface TransferWallet {
-	/** Preserve all existing inputs and fixed outputs, including their order. */
+	/**
+	 * Preserve all existing inputs and fixed outputs, including their order.
+	 * `feeRate` is in sat/vB, not tapd's sat/kw.
+	 */
 	fundTransfer(
 		template: AnchorTemplate,
 		feeRate: number,
@@ -96,6 +99,7 @@ export interface SendParcel {
 	state: SendState;
 	addresses: string[];
 	amounts?: string[];
+	/** sat/vB, not tapd's sat/kw. */
 	feeRate: number;
 	burn?: { assetId: string; amount: string };
 	/** Serialized packets retain input proofs and public key derivations. */
@@ -198,11 +202,13 @@ export interface SendRequest {
 	addresses: TapAddress[];
 	/** Required for amount-zero V2 addresses, one amount per address. */
 	amounts?: bigint[];
+	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
 }
 export interface BurnRequest {
 	assetId: Buffer;
 	amount: bigint;
+	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
 }
 export interface Ownership {

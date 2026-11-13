@@ -246,6 +246,47 @@ describe('tapgarden seedling validation', () => {
 			TapgardenErrorCode.EmptyBatch
 		);
 	});
+
+	it('refuses a fee rate that is not finite and above zero, and leaves the batch pending', async () => {
+		const env = newEnv();
+		const { batchId } = await env.minter.queue(normal);
+		for (const feeRate of [NaN, Infinity, -Infinity, 0, -0, -1, undefined]) {
+			await expectCodeAsync(
+				env.minter.finalize({ feeRate: feeRate as number }),
+				TapgardenErrorCode.InvalidFeeRate
+			);
+		}
+		expect(env.wallet.funds).to.equal(0);
+		const pending = await env.minter.pendingBatch();
+		expect(pending?.id).to.equal(batchId);
+		expect(pending?.feeRate).to.equal(undefined);
+		const res = await env.minter.finalize({ feeRate: 0.5 });
+		expect(res.batchId).to.equal(batchId);
+		expect((await env.minter.getBatch(batchId)).feeRate).to.equal(0.5);
+	});
+
+	it('refuses to fund a frozen batch whose stored fee rate is invalid, rather than paying 1 sat/vB', async () => {
+		const env = newEnv();
+		const { batchId } = await env.minter.queue(normal);
+		const stored = await env.minter.getBatch(batchId);
+		// As a store that writes JSON keeps a NaN rate.
+		await env.stores.batches.putBatch({
+			...stored,
+			state: BatchState.Frozen,
+			feeRate: null as unknown as number
+		});
+		await expectCodeAsync(
+			new Minter(env.config).resume(),
+			TapgardenErrorCode.InvalidFeeRate
+		);
+		expect(env.wallet.funds).to.equal(0);
+		expect((await env.minter.getBatch(batchId)).state).to.equal(
+			BatchState.Frozen
+		);
+		expect((await env.minter.cancel(batchId)).state).to.equal(
+			BatchState.SeedlingCancelled
+		);
+	});
 });
 
 describe('tapgarden minting', () => {

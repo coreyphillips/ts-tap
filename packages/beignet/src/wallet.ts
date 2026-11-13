@@ -65,19 +65,83 @@ const outpoint = (value: string): { txid: string; vout: number } => {
 	return { txid, vout };
 };
 
+// What an input spends, read from the previous output the PSBT carries for it.
+const spentValue = (psbt: Psbt, i: number): number => {
+	const { witnessUtxo, nonWitnessUtxo } = psbt.data.inputs[i];
+	const value =
+		witnessUtxo?.value ??
+		(nonWitnessUtxo &&
+			Transaction.fromBuffer(nonWitnessUtxo).outs[psbt.txInputs[i].index]
+				?.value);
+	if (value === undefined)
+		throw new TapError(
+			BeignetErrorCode.Funding,
+			'fee input has no previous output value'
+		);
+	return value;
+};
+
+/**
+ * 250 sat/vB is below tapd's 253 sat/kw floor, so a rate copied from tapd's
+ * RPC in sat/kw is refused rather than paid as sat/vB.
+ */
+export const DEFAULT_MAX_FEE_RATE = 250;
+/** 0.005 BTC. */
+export const DEFAULT_MAX_FEE = 500_000;
+
+/** What the adapter agrees to pay for one mint or transfer transaction. */
+export interface FeeLimits {
+	/** Highest fee rate, in sat/vB. {@link DEFAULT_MAX_FEE_RATE} by default. */
+	maxFeeRate?: number;
+	/** Highest absolute fee, in satoshis. {@link DEFAULT_MAX_FEE} by default. */
+	maxFee?: number;
+}
+
+const positive = (value: number, name: string): number => {
+	if (typeof value !== 'number' || !(value > 0))
+		throw new TapError(BeignetErrorCode.Fee, `${name} must be positive`);
+	return value;
+};
+
 /** Adds inputs through buildPsbt, preserving the foreign anchor template. */
 type AnchorWallet = tapgarden.WalletAnchor & tapfreighter.TransferWallet;
 export class BeignetWallet implements AnchorWallet {
 	private readonly network;
+	private readonly maxFeeRate: number;
+	private readonly maxFee: number;
 	constructor(
 		private readonly wallet: Wallet,
-		private readonly keys: BeignetKeys
+		private readonly keys: BeignetKeys,
+		limits: FeeLimits = {}
 	) {
 		this.network = toBitcoinJsNetwork(wallet.network);
+		this.maxFeeRate = positive(
+			limits.maxFeeRate ?? DEFAULT_MAX_FEE_RATE,
+			'maxFeeRate'
+		);
+		this.maxFee = positive(limits.maxFee ?? DEFAULT_MAX_FEE, 'maxFee');
+	}
+	/** Runs before fundingAttempt, so a refused rate leaves any reservation as it was. */
+	private checkFeeRate(feeRate: number): void {
+		if (
+			typeof feeRate !== 'number' ||
+			!Number.isFinite(feeRate) ||
+			feeRate <= 0
+		)
+			throw new TapError(
+				BeignetErrorCode.Fee,
+				`fee rate ${feeRate} is not a positive sat/vB value`
+			);
+		if (feeRate > this.maxFeeRate)
+			throw new TapError(
+				BeignetErrorCode.Fee,
+				`fee rate ${feeRate} sat/vB is above the ${this.maxFeeRate} sat/vB limit`
+			);
 	}
 	async fundGenesis(
 		req: tapgarden.FundGenesisRequest
 	): Promise<tapgarden.FundedGenesis> {
+		this.checkFeeRate(req.feeRate);
 		return this.fundingAttempt(req.reservationId, async () => {
 			const key = await this.keys.deriveNextKey(
 				tapgarden.TAPROOT_ASSETS_KEY_FAMILY
@@ -119,7 +183,8 @@ export class BeignetWallet implements AnchorWallet {
 	): Promise<Psbt> {
 		return this.wallet.withSendLock(async (locked) => {
 			// Beignet rejects fees above half the send amount. Fund a larger
-			// temporary output, then return the excess to wallet change before signing.
+			// temporary output, then return the excess to wallet change before
+			// signing. That bypasses Beignet's check, so maxFee replaces it below.
 			const total = outputs.reduce((sum, output) => sum + sat(output.value), 0);
 			const padding = Math.max(0, Math.ceil(feeRate * 2000) - total);
 			const txs = outputs.map((o, i) => ({
@@ -237,6 +302,16 @@ export class BeignetWallet implements AnchorWallet {
 					} else psbt.addOutput({ script, value: changeValue });
 				}
 			}
+			// anchorValue counts the asset inputs, which are not in this PSBT.
+			const fee =
+				psbt.txInputs.reduce((sum, _, i) => sum + spentValue(psbt, i), 0) +
+				anchorValue -
+				psbt.txOutputs.reduce((sum, o) => sum + o.value, 0);
+			if (fee > this.maxFee)
+				throw new TapError(
+					BeignetErrorCode.Fee,
+					`fee of ${fee} sat is above the ${this.maxFee} sat limit`
+				);
 			const reservation: FundingReservation = {
 				id: reservationId,
 				coins: psbt.txInputs.map(inputPoint)
@@ -307,12 +382,8 @@ export class BeignetWallet implements AnchorWallet {
 		feeRate: number,
 		reservationId?: string
 	): Promise<{ psbt: string; template: tapsend.AnchorTemplate }> {
+		this.checkFeeRate(feeRate);
 		return this.fundingAttempt(reservationId, async () => {
-			if (!Number.isFinite(feeRate) || feeRate <= 0)
-				throw new TapError(
-					BeignetErrorCode.Funding,
-					'fee rate must be positive'
-				);
 			for (const input of template.inputs)
 				await this.protectAnchor(
 					`${Buffer.from(input.prevOut.hash).reverse().toString('hex')}:${

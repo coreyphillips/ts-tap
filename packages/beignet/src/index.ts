@@ -6,7 +6,7 @@ import {
 	MemoryKeyIndexStore,
 	type KeyIndexStore
 } from './keys';
-import { BeignetWallet } from './wallet';
+import { BeignetWallet, type FeeLimits } from './wallet';
 import { BeignetChain, type ChainOptions } from './chain';
 
 export * from './keys';
@@ -14,7 +14,7 @@ export * from './wallet';
 export * from './chain';
 export * from './courier';
 
-export interface BeignetAdapterOptions extends ChainOptions {
+export interface BeignetAdapterOptions extends ChainOptions, FeeLimits {
 	/**
 	 * Durable stores and key indexes travel together: `keyIndexes` is required
 	 * whenever `stores` is given. Leave both out only for throwaway in-memory use.
@@ -53,7 +53,7 @@ export const createBeignetAdapter = (
 	const stores = options.stores ?? tapfreighter.memoryFreighterStores();
 	const keyIndexes = options.keyIndexes ?? new MemoryKeyIndexStore();
 	const keys = new BeignetKeys(wallet, keyIndexes);
-	const anchor = new BeignetWallet(wallet, keys);
+	const anchor = new BeignetWallet(wallet, keys, options);
 	const chain = new BeignetChain(wallet, options);
 	const network =
 		wallet.network === 'bitcoin'

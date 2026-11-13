@@ -124,6 +124,12 @@ const fail = (code: string, msg?: string): never => {
 	throw new TapError(code, msg);
 };
 
+// The same rule the freighter applies to a send's fee rate.
+const checkFeeRate = (feeRate: unknown): number =>
+	typeof feeRate === 'number' && Number.isFinite(feeRate) && feeRate > 0
+		? feeRate
+		: fail(TapgardenErrorCode.InvalidFeeRate, `${feeRate} sat/vB`);
+
 const p2tr = (outputKey: Buffer): Buffer =>
 	computeTaprootScript(outputKey.subarray(1));
 
@@ -259,6 +265,10 @@ export class Minter {
 	 * transaction. A failure leaves the batch frozen, out of reach of queue(),
 	 * and resume() mints it later. A caller that would rather queue its
 	 * seedlings again should cancel() it first; listBatches() shows it.
+	 *
+	 * `feeRate` is in sat/vB, not tapd's sat/kw: 1 sat/vB is 250 sat/kw. A
+	 * rate that is not finite and above zero throws InvalidFeeRate and leaves
+	 * the batch pending.
 	 */
 	async finalize(opts: { feeRate: number }): Promise<MintResult> {
 		const id = await this.locked(PENDING, () => this.freeze(opts.feeRate));
@@ -266,6 +276,7 @@ export class Minter {
 	}
 
 	private async freeze(feeRate: number): Promise<string> {
+		checkFeeRate(feeRate);
 		const batch = await this.pendingBatch();
 		if (!batch || batch.seedlings.length === 0) {
 			return fail(TapgardenErrorCode.EmptyBatch);
@@ -480,7 +491,9 @@ export class Minter {
 		const funded = await wallet.fundGenesis({
 			reservationId: `mint:${b.id}`,
 			anchorValue: this.cfg.anchorValue ?? DUMMY_ANCHOR_VALUE,
-			feeRate: b.feeRate ?? 1
+			// A batch stored before freeze() checked the rate may hold anything.
+			// Failing beats paying a rate the caller never chose.
+			feeRate: checkFeeRate(b.feeRate)
 		});
 		const sprouts = await this.sprouts(
 			b,
