@@ -96,6 +96,13 @@ export const groupKeyRevealRawKey = (r: GroupKeyReveal): Buffer =>
  */
 export const encodeGroupKeyReveal = (r: GroupKeyReveal): Buffer => {
 	if (r.version === 0) {
+		// groupPubKeyV0 takes no other length, and a longer root would push
+		// the encoding past 65 bytes so that it decodes as V1.
+		if (r.tapscriptRoot.length !== 0 && r.tapscriptRoot.length !== HASH_LEN) {
+			throw invalidReveal(
+				`V0 tapscript root must be empty or ${HASH_LEN} bytes, got ${r.tapscriptRoot.length}`
+			);
+		}
 		return Buffer.concat([
 			expectLength(r.rawKey, PUBKEY_LEN, 'group key reveal raw key'),
 			r.tapscriptRoot

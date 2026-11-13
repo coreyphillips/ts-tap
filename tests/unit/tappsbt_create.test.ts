@@ -7,7 +7,9 @@ import {
 	type TapAddress
 } from '../../src/address';
 import { NUMS_KEY } from '../../src/asset/burn';
+import { encodeAsset } from '../../src/asset/codec';
 import { assetId } from '../../src/asset/commitment';
+import { copyAsset } from '../../src/asset/copy';
 import { AssetType, type Asset } from '../../src/asset/types';
 import { TapscriptPreimageType } from '../../src/commitment/tapscript';
 import { ecc } from '../../src/crypto/keys';
@@ -37,6 +39,7 @@ import {
 	fromAddresses,
 	fromProofs,
 	ownershipProofPacket,
+	setInputAsset,
 	TappsbtErrorCode,
 	VOutputType,
 	VPacketVersion,
@@ -262,6 +265,31 @@ describe('tappsbt packet constructors', () => {
 				true
 			);
 			roundTrip(pkt);
+		});
+	});
+
+	describe('setInputAsset', () => {
+		it('stores a copy, so changing the asset leaves the input alone', () => {
+			const pkt = forInteractiveSend(
+				assetId(asset),
+				1_234n,
+				{ pubKey: even(pub(9)) },
+				0n,
+				0n,
+				0,
+				anchorKey(11, 5),
+				1,
+				TapHrp.regtest
+			);
+			const a = copyAsset(asset);
+			setInputAsset(pkt, 0, a);
+			const stored = encodeAsset(pkt.inputs[0].asset!);
+			a.amount = 1n;
+			a.genesis.tag = 'changed';
+			a.genesis.metaHash[0] ^= 1;
+			a.scriptKey[1] ^= 1;
+			a.prevWitnesses.push({ txWitness: [Buffer.from([1])] });
+			expect(encodeAsset(pkt.inputs[0].asset!)).to.deep.equal(stored);
 		});
 	});
 

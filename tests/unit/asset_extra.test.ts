@@ -156,6 +156,28 @@ describe('group key reveals', () => {
 		expect(n).to.equal(14);
 	});
 
+	it('encodes a V0 reveal only with an empty or 32-byte tapscript root', () => {
+		for (const len of [0, 32]) {
+			const r: GroupKeyReveal = {
+				version: 0,
+				rawKey: key(7),
+				tapscriptRoot: Buffer.alloc(len, 1)
+			};
+			expect(decodeGroupKeyReveal(encodeGroupKeyReveal(r))).to.deep.equal(r);
+		}
+		for (const len of [1, 31, 33, 64]) {
+			expectCode(
+				() =>
+					encodeGroupKeyReveal({
+						version: 0,
+						rawKey: key(7),
+						tapscriptRoot: Buffer.alloc(len, 1)
+					}),
+				AssetErrorCode.InvalidGroupKeyReveal
+			);
+		}
+	});
+
 	it('V1 reveals of both leaf versions round-trip and derive a key', () => {
 		const id = sha256(Buffer.from('asset id'));
 		for (const v of [
