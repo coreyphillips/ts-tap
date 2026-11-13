@@ -1119,6 +1119,18 @@ export class Minter {
 		});
 
 		const anchorOutPoint = this.anchorOutPoint(b);
+		// Records at another version's anchor exist only when a reorg undid
+		// that version's confirmation partway through this step, and would
+		// otherwise count as a second copy of the minted assets.
+		for (const v of g.replaced ?? [])
+			for (const a of await queryAssets(this.stores.assets, {
+				anchorOutPoint: formatOutPoint({
+					hash: txid(decodeTx(unhex(v.signedTx))),
+					index: g.anchorOutputIndex
+				}),
+				unspentOnly: true
+			}))
+				await this.stores.assets.putAsset({ ...a, spent: true });
 		for (const grp of g.newGroups) await this.stores.assets.putGroup(grp);
 		for (const { proof, file, scriptKey } of minted) {
 			const a = proof.asset;

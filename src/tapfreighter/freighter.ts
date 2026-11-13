@@ -1600,6 +1600,7 @@ export class Freighter {
 		}
 		// Verify every output before changing any balance. Repeating these
 		// idempotent writes after a crash is safe.
+		await this.dropReplaced(p);
 		for (const f of proofs)
 			await this.stores.proofs.putProofFile(
 				f.locator.assetId,
@@ -1624,6 +1625,27 @@ export class Freighter {
 		p.state = SendState.TransferProofs;
 		await this.save(p);
 		return true;
+	}
+	/**
+	 * Marks spent the records of every other version's outputs. They exist
+	 * only when a reorg undid that version's confirmation partway through
+	 * storing its proofs, and would otherwise count as a second copy of the
+	 * outputs. Run under the wallet lock.
+	 */
+	private async dropReplaced(p: SendParcel): Promise<void> {
+		for (const v of p.replaced ?? []) {
+			const hash = txid(decodeTx(unhex(v.signedTx)));
+			for (const pkt of this.packets(p))
+				for (const o of pkt.outputs)
+					for (const a of await queryAssets(this.stores.assets, {
+						anchorOutPoint: formatOutPoint({
+							hash,
+							index: o.anchorOutputIndex
+						}),
+						unspentOnly: true
+					}))
+						await this.stores.assets.putAsset({ ...a, spent: true });
+		}
 	}
 	private async deliver(p: SendParcel): Promise<void> {
 		const b = p.block ?? fail(E.InvalidState);

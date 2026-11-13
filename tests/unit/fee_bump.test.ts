@@ -335,6 +335,38 @@ describe('fee bumping', () => {
 		await expectProvenIn(e, p, replacement);
 	});
 
+	it('drops the records a reorged original left when the replacement confirms', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		const bumped = await e.freighter.bumpFee(sent.id, 5);
+		const replacement = decodeTx(Buffer.from(bumped.signedTx!, 'hex'));
+		// The original's output records are stored, then storing TransferProofs fails.
+		const parcels = e.cfg.stores.parcels;
+		const put = parcels.putParcel.bind(parcels);
+		parcels.putParcel = async (p): Promise<void> => {
+			if (p.state !== SendState.TransferProofs) return put(p);
+			parcels.putParcel = put;
+			throw new Error('disk full');
+		};
+		e.chain.allow(original);
+		try {
+			await e.freighter.waitForConfirmation(sent.id);
+			expect.fail('completed');
+		} catch (error) {
+			expect((error as Error).message).to.equal('disk full');
+		}
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		e.chain.allow(replacement);
+		const p = await e.freighter.waitForConfirmation(sent.id);
+		await expectProvenIn(e, p, replacement);
+	});
+
 	it('finds a version a restarted freighter did not wait on', async () => {
 		const e = await setup();
 		const { sent, done } = await stuck(e);
@@ -697,6 +729,45 @@ describe('mint fee bumping', () => {
 		const result = await e.minter.waitForConfirmation(batchId);
 		expect(result.state).to.equal(BatchState.Finalized);
 		expect(result.anchorOutPoint.hash.equals(txid(replacement))).to.equal(true);
+	});
+
+	it('drops the records a reorged original left when the replacement finalizes', async () => {
+		const { e, batchId } = await sentMint();
+		const signed = async (): Promise<MsgTx> =>
+			decodeTx(
+				Buffer.from(
+					(await e.minter.getBatch(batchId)).genesis!.signedTx!,
+					'hex'
+				)
+			);
+		const original = await signed();
+		await e.minter.bumpFee(batchId, 4);
+		const replacement = await signed();
+		// Every record is stored on the original, then storing Finalized fails.
+		const batches = e.cfg.stores.batches;
+		const put = batches.putBatch.bind(batches);
+		batches.putBatch = async (b): Promise<void> => {
+			if (b.state !== BatchState.Finalized) return put(b);
+			batches.putBatch = put;
+			throw new Error('disk full');
+		};
+		e.chain.allow(original);
+		try {
+			await e.minter.waitForConfirmation(batchId);
+			expect.fail('minted');
+		} catch (error) {
+			expect((error as Error).message).to.equal('disk full');
+		}
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		e.chain.allow(replacement);
+		await e.minter.waitForConfirmation(batchId);
+		const minted = (await e.minter.listAssets()).filter(
+			(a) => a.batchId === batchId && !a.spent
+		);
+		expect(minted.map((a) => a.anchorOutPoint)).to.deep.equal([
+			formatOutPoint({ hash: txid(replacement), index: 0 })
+		]);
 	});
 
 	it('reports a failure to protect the anchor when a bumped batch resumes', async () => {
