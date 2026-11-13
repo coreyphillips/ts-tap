@@ -13,7 +13,7 @@ import {
 import { isTapError, TapError, WalletErrorCode } from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
 import { ProofErrorCode } from '../../src/proof/errors';
-import { verifyOwnership } from '../../src/proof/verify';
+import { verifyFile, verifyOwnership } from '../../src/proof/verify';
 import { VmErrorCode } from '../../src/vm';
 import { assetId } from '../../src/asset/commitment';
 import { toPsbtKeyDescriptor, type AssetSigner } from '../../src/keychain';
@@ -2495,5 +2495,208 @@ describe('tapfreighter resume', () => {
 		expect(outcomes[0].error).equal(undefined);
 		expect(outcomes[1].error).instanceOf(Error);
 		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+});
+
+describe('tapfreighter reorg safety', () => {
+	const COURIER = 'universerpc://localhost:10029';
+	const sentTx = (p: SendParcel): MsgTx =>
+		decodeTx(Buffer.from(p.signedTx!, 'hex'));
+	const expectCode = async (
+		run: Promise<unknown>,
+		code: string
+	): Promise<void> => {
+		try {
+			await run;
+		} catch (error) {
+			expect(isTapError(error, code), String(error)).equal(true);
+			return;
+		}
+		expect.fail(`expected ${code}`);
+	};
+	const spendable = async (f: Freighter): Promise<OwnedAssetRecord[]> =>
+		(await f.listAssets()).filter((a) => !a.spent && !a.watchOnly);
+	const verifyStored = async (
+		f: Freighter,
+		records: OwnedAssetRecord[]
+	): Promise<void> => {
+		for (const a of records)
+			await verifyFile(
+				decodeFile(
+					await f.exportProof(
+						Buffer.from(a.assetId, 'hex'),
+						Buffer.from(a.scriptKey, 'hex'),
+						a.anchorOutPoint
+					)
+				),
+				f.verifierContext()
+			);
+	};
+
+	it('builds and delivers proofs only once the anchor is minConfirmations deep', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const deep = new Freighter({ ...e.cfg, minConfirmations: 3 });
+		const addr = await address(e, 400n);
+		const p = await deep.send({ addresses: [addr], feeRate: 1 });
+		chain.shallow = true;
+		await expectCode(
+			deep.waitForConfirmation(p.id),
+			TapgardenErrorCode.NotBuried
+		);
+		expect((await deep.getParcel(p.id)).state).equal(SendState.WaitTxConf);
+		// Nothing reached the courier, so the receiver has nothing to import.
+		await expectCode(e.receiver.receive(addr), CourierErrorCode.ProofNotFound);
+		chain.shallow = false;
+		const done = await deep.waitForConfirmation(p.id);
+		expect(done.state).equal(SendState.Complete);
+		expect(chain.depths).to.include(3);
+		expect(
+			(await chain.currentHeight()) - done.block!.height + 1
+		).to.be.at.least(3);
+		expect(() => new Freighter({ ...e.cfg, minConfirmations: 0 })).to.throw(
+			TapError
+		);
+	});
+
+	it('rebuilds, republishes and spends a mint whose block was reorged out', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const courier = e.cfg.courier!(COURIER) as MemoryCourier;
+		const minter = new Minter({
+			...e.cfg,
+			wallet: e.wallet,
+			proofPublisher: courier
+		});
+		await minter.queue({
+			name: 'reorged',
+			type: AssetType.Normal,
+			amount: 50n
+		});
+		const m = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(m.batchId);
+		const before = await minter.getBatch(m.batchId);
+		chain.reorgOut(decodeTx(Buffer.from(before.genesis!.signedTx!, 'hex')));
+		const minted = (await spendable(e.freighter)).filter(
+			(a) => a.name === 'reorged'
+		);
+		const addr = await e.receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(minted[0].asset, 'hex')).genesis,
+			amount: 20n,
+			version: AddressVersion.V1,
+			proofCourierAddr: COURIER
+		});
+		let failed = false;
+		await e.freighter
+			.send({ addresses: [addr], feeRate: 1 })
+			.catch(() => (failed = true));
+		expect(failed).equal(true);
+
+		expect(await minter.repairProofs()).deep.equal([{ batchId: m.batchId }]);
+		const after = await minter.getBatch(m.batchId);
+		expect(after.block!.height).to.be.greaterThan(before.block!.height);
+		await verifyStored(e.freighter, minted);
+		const published = await courier.receiveProof({
+			assetId: minted[0].assetId,
+			scriptKey: minted[0].scriptKey,
+			anchorOutPoint: minted[0].anchorOutPoint
+		});
+		expect(published.toString('hex')).equal(
+			(
+				await e.freighter.exportProof(
+					Buffer.from(minted[0].assetId, 'hex'),
+					Buffer.from(minted[0].scriptKey, 'hex'),
+					minted[0].anchorOutPoint
+				)
+			).toString('hex')
+		);
+		expect(await minter.repairProofs()).deep.equal([]);
+		const sent = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		await e.receiver.receive(addr);
+		expect((await e.receiver.listBalances())[0].balance).equal(20n);
+	});
+
+	it('rebuilds change, passive and recipient proofs after a reorg, delivers them again and spends the change', async () => {
+		const e = await env(1, true);
+		const chain = e.cfg.chain as Chain;
+		const courier = e.cfg.courier!(COURIER) as MemoryCourier;
+		const addr = await address(e, 400n);
+		const p = await e.freighter.waitForConfirmation(
+			(await e.freighter.send({ addresses: [addr], feeRate: 1 })).id
+		);
+		const delivered = p.proofs!.find((f) => f.address)!;
+		const before = await courier.receiveProof(delivered.locator);
+		chain.reorgOut(sentTx(p));
+		const held = await spendable(e.freighter);
+		expect(held.map((a) => a.amount).sort()).deep.equal(['123', '600']);
+
+		const repaired = await e.freighter.repairProofs();
+		expect(repaired.filter((r) => r.error)).deep.equal([]);
+		// The recipient's output is stored too, as watch-only.
+		const unspent = (await e.freighter.listAssets()).filter((a) => !a.spent);
+		expect(unspent).to.have.length(3);
+		expect(repaired.map((r) => r.id).sort()).deep.equal(
+			[
+				p.id,
+				...unspent.map((a) => `${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`)
+			].sort()
+		);
+		await verifyStored(e.freighter, held);
+		const after = await e.freighter.getParcel(p.id);
+		expect(after.state).equal(SendState.Complete);
+		expect(after.block!.height).to.be.greaterThan(p.block!.height);
+		const redelivered = await courier.receiveProof(delivered.locator);
+		expect(redelivered.equals(before)).equal(false);
+		expect(redelivered.toString('hex')).equal(
+			after.proofs!.find((f) => f.address)!.file
+		);
+		expect(await e.freighter.repairProofs()).deep.equal([]);
+
+		await e.receiver.receive(addr);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+		const next = await address(e, 500n);
+		const second = await e.freighter.send({ addresses: [next], feeRate: 1 });
+		await e.freighter.waitForConfirmation(second.id);
+		await e.receiver.receive(next);
+		expect((await e.receiver.listBalances())[0].balance).equal(900n);
+	});
+
+	it('receives a proof delivered before a reorg, then repairs it once imported', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const addr = await address(e, 400n);
+		const p = await e.freighter.waitForConfirmation(
+			(await e.freighter.send({ addresses: [addr], feeRate: 1 })).id
+		);
+		chain.reorgOut(sentTx(p));
+		await e.receiver.receive(addr);
+		const [got] = await spendable(e.receiver);
+		await verifyStored(e.receiver, [got]);
+
+		chain.reorgOut(sentTx(p));
+		chain.mine(10);
+		expect(await e.receiver.repairProofs()).deep.equal([]);
+		const locator = {
+			assetId: got.assetId,
+			scriptKey: got.scriptKey,
+			anchorOutPoint: got.anchorOutPoint
+		};
+		expect(
+			(await e.receiver.repairProof(locator)).map((r) => [r.id, r.error])
+		).deep.equal([
+			[`${got.assetId}:${got.scriptKey}:${got.anchorOutPoint}`, undefined]
+		]);
+		await verifyStored(e.receiver, [got]);
+		const back = await e.freighter.createAddress({
+			genesis: decodeAsset(Buffer.from(got.asset, 'hex')).genesis,
+			amount: 100n,
+			version: AddressVersion.V1,
+			proofCourierAddr: COURIER
+		});
+		const sent = await e.receiver.send({ addresses: [back], feeRate: 1 });
+		await e.receiver.waitForConfirmation(sent.id);
+		await e.freighter.receive(back);
+		expect((await e.receiver.listBalances())[0].balance).equal(300n);
 	});
 });

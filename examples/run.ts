@@ -255,6 +255,52 @@ export const runExamples = async (): Promise<void> => {
 		await a.freighter.receive(restartAddress);
 		assert.equal(await balance(a, restart.assetId), 10n);
 		console.log('7. Mint and send restart after broadcast passed.');
+
+		// 8. Reorg after a transfer: the block holding it is invalidated, the
+		// same transaction confirms in a replacement block, and the repair
+		// pass moves the stored and delivered proofs to it.
+		const restartGenesis = asset.decodeAsset(
+			Buffer.from(restart.asset, 'hex')
+		).genesis;
+		unwrap(await wallets[1].refreshWallet({}));
+		const reorgAddress = await a.freighter.createAddress({
+			genesis: restartGenesis,
+			amount: 5n,
+			version: 1,
+			proofCourierAddr: COURIER_URI
+		});
+		const reorged = await confirmSend(
+			b,
+			await b.freighter.send({ addresses: [reorgAddress], feeRate: 1 })
+		);
+		await bitcoin(
+			'invalidateblock',
+			[await bitcoin<string>('getbestblockhash')],
+			''
+		);
+		await mine();
+		const repairs = await b.freighter.repairProofs();
+		for (const r of repairs) if (r.error) throw r.error;
+		assert.ok(repairs.some((r) => r.id === reorged.id && r.parcel));
+		assert.notEqual(
+			(await b.freighter.getParcel(reorged.id)).block!.header,
+			reorged.block!.header
+		);
+		await a.freighter.receive(reorgAddress);
+		assert.equal(await balance(a, restart.assetId), 15n);
+		const after = await b.freighter.send({
+			addresses: [
+				await a.freighter.createAddress({
+					genesis: restartGenesis,
+					amount: 1n,
+					version: 1,
+					proofCourierAddr: COURIER_URI
+				})
+			],
+			feeRate: 1
+		});
+		await confirmSend(b, after);
+		console.log('8. Reorg after a transfer repaired and spent passed.');
 		assert.ok((await bitcoin<number>('getblockcount')) > 101);
 	} finally {
 		for (const wallet of wallets) await wallet.stop();

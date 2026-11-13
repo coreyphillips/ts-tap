@@ -175,6 +175,18 @@ export interface ParcelOutcome {
 	/** Why the parcel stopped short of Complete. */
 	error?: unknown;
 }
+/** What a reorg repair pass did with one stored proof file or send. */
+export interface ProofRepair {
+	/** `assetId:scriptKey:anchorOutPoint` of a stored file, or a parcel ID. */
+	id: string;
+	/** Set for a send whose proofs were rebuilt and delivered again. */
+	parcel?: boolean;
+	/**
+	 * Why the repair failed. A stored file that failed is left as it was. A
+	 * send that failed to deliver stays at TransferProofs for resume().
+	 */
+	error?: unknown;
+}
 /** What resumeReceives() did with one receive. */
 export interface ReceiveOutcome {
 	id: string;
@@ -224,7 +236,20 @@ export interface FreighterConfig {
 	 * lock that covers them.
 	 */
 	lock?: FlowLock;
+	/** Network name, for its activation height and confirmation depth. */
 	network?: string;
+	/**
+	 * Confirmations a send's anchor transaction needs before its proofs are
+	 * built, stored and delivered, and a received proof's anchor needs before
+	 * it is imported. tapgarden's defaultMinConfirmations by default.
+	 */
+	minConfirmations?: number;
+	/**
+	 * repairProofs() re-checks proofs whose block has fewer confirmations
+	 * than this. DEFAULT_REORG_SAFE_DEPTH (6) by default, and never less
+	 * than minConfirmations.
+	 */
+	reorgSafeDepth?: number;
 	/** Taproot Asset address prefix, defaults to taprt for regtest. */
 	hrp?: string;
 	activationHeight?: number;

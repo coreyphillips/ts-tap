@@ -8,5 +8,8 @@ published yet; both packages are at 0.0.1 and marked private.
 - On-chain asset lifecycle: minting, sending, receiving, burning, proof
   import and export, ownership proofs and proof delivery through universe
   and mailbox couriers. See [Status](README.md#status).
+- Reorg safety: proofs wait for `minConfirmations` before they are built
+  and delivered, and `repairProofs()` moves stored, published and
+  delivered proofs to the replacement block after a reorg.
 - `@ts-tap/beignet`, an adapter for Beignet wallets. `ts-tap` and `beignet`
   are peer dependencies.

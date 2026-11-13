@@ -27,6 +27,10 @@ export interface BeignetAdapterOptions extends ChainOptions, FeeLimits {
 	 */
 	lock?: tapgarden.FlowLock;
 	activationHeight?: number;
+	/** Confirmations before proofs are built and delivered. 1 on regtest, 6 elsewhere. */
+	minConfirmations?: number;
+	/** Depth below which repairProofs() re-checks proofs. 6 by default. */
+	reorgSafeDepth?: number;
 	courier?: tapfreighter.FreighterConfig['courier'];
 	groupProofResolver?: tapfreighter.FreighterConfig['groupProofResolver'];
 	proofPublisher?: tapgarden.MinterConfig['proofPublisher'];
@@ -83,7 +87,9 @@ export const createBeignetAdapter = (
 		stores,
 		lock: options.lock,
 		network,
-		activationHeight: options.activationHeight
+		activationHeight: options.activationHeight,
+		minConfirmations: options.minConfirmations,
+		reorgSafeDepth: options.reorgSafeDepth
 	};
 	return {
 		keys,

@@ -195,6 +195,10 @@ export class FakeChain implements ChainBridge {
 	private readonly headers = new Map<string, number>();
 	private readonly wallet: FakeWallet;
 	private reorgs = 0;
+	/** The depth asked for by each wait, in order. */
+	readonly depths: number[] = [];
+	/** When set, waits resolve at one confirmation whatever depth is asked. */
+	shallow = false;
 	/** Broadcasts before this index have left the mempool. */
 	private mempoolStart = 0;
 
@@ -227,7 +231,35 @@ export class FakeChain implements ChainBridge {
 		return 1_700_000_000;
 	}
 
-	async waitForConfirmation(tx: MsgTx): Promise<AnchorBlock> {
+	/**
+	 * Replaces the block of each given transaction with an empty one and
+	 * moves the tip past it. The transactions confirm again in later blocks
+	 * the next time they are waited on.
+	 */
+	reorgOut(...txs: MsgTx[]): void {
+		this.reorgs++;
+		for (const tx of txs) {
+			const id = txid(tx).toString('hex');
+			const height = this.heights.get(id);
+			for (const [hash, h] of this.headers)
+				if (h === height) this.headers.delete(hash);
+			this.heights.delete(id);
+		}
+		this.tip++;
+		this.mempoolStart = 0;
+	}
+
+	/** Mines `n` empty blocks. */
+	mine(n = 1): void {
+		this.tip += n;
+	}
+
+	/** Every wait mines the transaction and then enough blocks to bury it. */
+	async waitForConfirmation(
+		tx: MsgTx,
+		minConfirmations = 1
+	): Promise<AnchorBlock> {
+		this.depths.push(minConfirmations);
 		const id = txid(tx).toString('hex');
 		let height = this.heights.get(id);
 		if (height === undefined) {
@@ -241,6 +273,8 @@ export class FakeChain implements ChainBridge {
 			height = ++this.tip;
 			this.heights.set(id, height);
 		}
+		if (!this.shallow)
+			this.tip = Math.max(this.tip, height + minConfirmations - 1);
 		const d = (b: Buffer): Buffer => sha256(sha256(b));
 		const header: BlockHeader = {
 			version: 0x20000000,

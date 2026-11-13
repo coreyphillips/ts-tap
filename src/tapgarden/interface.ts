@@ -103,8 +103,17 @@ export interface WalletAnchor {
 
 /** Chain access for the mint and for proof verification. */
 export interface ChainBridge extends ChainLookup {
-	/** Resolves with the block once `tx` has a confirmation. */
-	waitForConfirmation(tx: MsgTx): Promise<AnchorBlock>;
+	/**
+	 * Resolves with the best-chain block holding `tx` once `tx` has at least
+	 * `minConfirmations` confirmations, 1 when omitted. The flows check the
+	 * depth against currentHeight() and fail with NotBuried if it falls short.
+	 * Called again after a reorg, it must answer with the block that holds
+	 * `tx` now.
+	 */
+	waitForConfirmation(
+		tx: MsgTx,
+		minConfirmations?: number
+	): Promise<AnchorBlock>;
 	/** Rejects unless `header` is on the best chain at `height`. */
 	verifyHeader(header: BlockHeader, height: number): Promise<void>;
 }

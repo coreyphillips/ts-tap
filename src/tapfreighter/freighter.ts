@@ -34,11 +34,7 @@ import {
 	newFile,
 	type File
 } from '../proof/file';
-import {
-	decodeTxMerkleProof,
-	encodeTxMerkleProof,
-	newTxMerkleProof
-} from '../proof/merkle';
+import { decodeTxMerkleProof, encodeTxMerkleProof } from '../proof/merkle';
 import { encodeProof, proofOutPoint, type Proof } from '../proof/proof';
 import {
 	decodeBlockHeader,
@@ -52,6 +48,14 @@ import { checkOwnershipChallenge, verifyFile } from '../proof/verify';
 import type { VerifierContext } from '../proof/verifier';
 import { exportAnchors } from '../tapgarden/anchors';
 import { storesLock, type FlowLock } from '../tapgarden/lock';
+import {
+	anchorMerkleProof,
+	buriedBlock,
+	checkDepth,
+	DEFAULT_REORG_SAFE_DEPTH,
+	defaultMinConfirmations,
+	ReorgRepair
+} from '../tapgarden/reorg';
 import { bip86ScriptKey, keyFromRecord, keyRecord } from '../tapgarden/genesis';
 import {
 	TAPROOT_ASSETS_KEY_FAMILY,
@@ -99,6 +103,7 @@ import {
 	type OwnershipProofRequest,
 	type ParcelOutcome,
 	type ProofLocator,
+	type ProofRepair,
 	type ReceiveOutcome,
 	type ReceiveRecord,
 	type SendParcel,
@@ -145,8 +150,21 @@ type ReservingAssetStore = AssetStore &
  */
 export class Freighter {
 	private readonly lock: FlowLock;
+	private readonly depth: number;
+	private readonly safeDepth: number;
 	constructor(private readonly cfg: FreighterConfig) {
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
+		this.depth = checkDepth(
+			cfg.minConfirmations ?? defaultMinConfirmations(cfg.network),
+			'minConfirmations'
+		);
+		this.safeDepth = Math.max(
+			this.depth,
+			checkDepth(
+				cfg.reorgSafeDepth ?? DEFAULT_REORG_SAFE_DEPTH,
+				'reorgSafeDepth'
+			)
+		);
 	}
 	private locked<T>(fn: () => Promise<T>, scope = 'wallet'): Promise<T> {
 		return this.lock(scope, fn);
@@ -1002,18 +1020,15 @@ export class Freighter {
 		for (const op of owned) await this.cfg.wallet.protectAnchor(op);
 	}
 	private async confirm(p: SendParcel): Promise<void> {
-		const block = await this.cfg.chain.waitForConfirmation(
-			decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)))
+		const block = await buriedBlock(
+			this.cfg.chain,
+			decodeTx(unhex(p.signedTx ?? fail(E.InvalidState))),
+			this.depth
 		);
-		const merkle =
-			block.txMerkleProof ??
-			(block.transactions && block.txIndex !== undefined
-				? newTxMerkleProof(block.transactions, block.txIndex)
-				: fail(E.InvalidAnchor, 'missing transaction merkle proof'));
 		p.block = {
 			header: hex(encodeBlockHeader(block.header)),
 			height: block.height,
-			merkleProof: hex(encodeTxMerkleProof(merkle))
+			merkleProof: hex(encodeTxMerkleProof(anchorMerkleProof(block)))
 		};
 		// Released only now: a fee input spent elsewhere before confirmation
 		// would make the stored transaction a double spend.
@@ -1221,6 +1236,126 @@ export class Freighter {
 		}
 		p.state = SendState.Complete;
 		await this.save(p);
+	}
+	/**
+	 * One pass of the reorg watcher, for hosts to run on each new block.
+	 * Checks every proof less than reorgSafeDepth deep in the stored files of
+	 * unspent assets, received ones included, and in the files of sends at
+	 * or past proof delivery. A proof whose block left the best chain moves to
+	 * the block holding its anchor transaction now, once that block is
+	 * minConfirmations deep. Each repaired file is verified before it is
+	 * stored, and a send whose files changed delivers them again. Returns
+	 * what was repaired or failed. Anything that failed is tried again on
+	 * the next pass.
+	 */
+	async repairProofs(): Promise<ProofRepair[]> {
+		const tip = await this.cfg.chain.currentHeight();
+		return this.repair(
+			new ReorgRepair(
+				this.cfg.chain,
+				this.depth,
+				(height) => tip - height + 1 < this.safeDepth
+			)
+		);
+	}
+	/**
+	 * Repairs one stored file as repairProofs() does, checking every proof
+	 * in it whatever its depth, for a host that was offline during a reorg.
+	 * Sends that delivered the file deliver it again.
+	 */
+	repairProof(locator: ProofLocator): Promise<ProofRepair[]> {
+		return this.repair(
+			new ReorgRepair(this.cfg.chain, this.depth),
+			recordKey(locator)
+		);
+	}
+	/**
+	 * Chain waits run outside the wallet lock so sends are not held up. A
+	 * file is written back only if no one replaced it in the meantime.
+	 */
+	private async repair(
+		repair: ReorgRepair,
+		only?: string
+	): Promise<ProofRepair[]> {
+		const out: ProofRepair[] = [];
+		for (const a of await this.stores.assets.listAssets()) {
+			const id = recordKey(a);
+			if (only ? id !== only : a.spent) continue;
+			try {
+				const get = (): Promise<Buffer | undefined> =>
+					this.stores.proofs.getProofFile(
+						a.assetId,
+						a.scriptKey,
+						a.anchorOutPoint
+					);
+				const bytes = await get();
+				if (!bytes) continue;
+				const f = decodeFile(bytes);
+				if (!(await repair.file(f))) continue;
+				await this.verifyFiles([f]);
+				await this.locked(async () => {
+					if ((await get())?.equals(bytes))
+						await this.stores.proofs.putProofFile(
+							a.assetId,
+							a.scriptKey,
+							encodeFile(f),
+							a.anchorOutPoint
+						);
+				});
+				out.push({ id });
+			} catch (error) {
+				out.push({ id, error });
+			}
+		}
+		for (const p of await this.stores.parcels.listParcels()) {
+			if (
+				(p.state !== SendState.TransferProofs &&
+					p.state !== SendState.Complete) ||
+				(only && !p.proofs?.some((f) => recordKey(f.locator) === only))
+			)
+				continue;
+			try {
+				if (
+					await this.locked(
+						() => this.repairParcel(p.id, repair),
+						`send:${p.id}`
+					)
+				)
+					out.push({ id: p.id, parcel: true });
+			} catch (error) {
+				out.push({ id: p.id, parcel: true, error });
+			}
+		}
+		return out;
+	}
+	/** Runs under the parcel's send lock. */
+	private async repairParcel(
+		id: string,
+		repair: ReorgRepair
+	): Promise<boolean> {
+		const p = await this.getParcel(id);
+		let changed = false;
+		for (const f of p.proofs ?? []) {
+			const file = decodeFile(unhex(f.file));
+			if (!(await repair.file(file))) continue;
+			await this.verifyFiles([file]);
+			f.file = hex(encodeFile(file));
+			if (f.address) f.delivered = false;
+			const last = fileLastProof(file);
+			p.block = {
+				header: hex(encodeBlockHeader(last.blockHeader)),
+				height: last.blockHeight,
+				merkleProof: hex(encodeTxMerkleProof(last.txMerkleProof))
+			};
+			changed = true;
+		}
+		if (!changed) return false;
+		// Stored before delivery, so a courier failure leaves the parcel for
+		// resume() to deliver.
+		p.state = SendState.TransferProofs;
+		await this.save(p);
+		await this.deliver(p);
+		return true;
 	}
 	/**
 	 * The encoded proof file of an asset held at `scriptKey`. Without
@@ -1434,6 +1569,14 @@ export class Freighter {
 							file: r.file ?? hex(await courier.receiveProof(r.locator!))
 						}
 					];
+					// Imported only once buried, and moved to the current block if
+					// the one the sender proved against was reorged out since.
+					const repair = new ReorgRepair(this.cfg.chain, this.depth);
+					for (const f of files) {
+						const file = decodeFile(unhex(f.file));
+						await repair.block(fileLastProof(file).anchorTx);
+						if (await repair.file(file)) f.file = hex(encodeFile(file));
+					}
 					const groups = await this.verifyFiles(
 						files.map((f) => decodeFile(unhex(f.file))),
 						[],

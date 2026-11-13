@@ -21,11 +21,7 @@ import {
 	type AnchorOutput
 } from '../proof/create';
 import { decodeFile, encodeFile, FileVersion, newFile } from '../proof/file';
-import {
-	decodeTxMerkleProof,
-	encodeTxMerkleProof,
-	newTxMerkleProof
-} from '../proof/merkle';
+import { decodeTxMerkleProof, encodeTxMerkleProof } from '../proof/merkle';
 import {
 	decodeMetaReveal,
 	encodeMetaReveal,
@@ -46,6 +42,13 @@ import { computeTaprootScript } from '../tapscript/tx';
 import { exportAnchors } from './anchors';
 import { TapgardenErrorCode } from './errors';
 import { storesLock, type FlowLock } from './lock';
+import {
+	anchorMerkleProof,
+	buriedBlock,
+	checkDepth,
+	DEFAULT_REORG_SAFE_DEPTH,
+	defaultMinConfirmations
+} from './reorg';
 import {
 	bip86ScriptKey,
 	DUMMY_ANCHOR_VALUE,
@@ -85,10 +88,21 @@ export interface MinterConfig {
 	 * object or process can also reach should pass a lock that covers them.
 	 */
 	lock?: FlowLock;
-	/** Network name, for its activation height. */
+	/** Network name, for its activation height and confirmation depth. */
 	network?: string;
 	/** Overrides the network's activation height. */
 	activationHeight?: number;
+	/**
+	 * Confirmations the genesis transaction needs before proofs are built,
+	 * stored and published. {@link defaultMinConfirmations} by default.
+	 */
+	minConfirmations?: number;
+	/**
+	 * repairProofs() re-checks batches whose block has fewer confirmations
+	 * than this. {@link DEFAULT_REORG_SAFE_DEPTH} by default, and never less
+	 * than minConfirmations.
+	 */
+	reorgSafeDepth?: number;
 	/** Transition version of the minting proofs. V1 by default. */
 	proofVersion?: number;
 	/** V2 by default, as tapd's new mints. */
@@ -115,6 +129,13 @@ export interface MintResult {
 	/** In seedling order. */
 	assetIds: Buffer[];
 	anchorOutPoint: OutPoint;
+}
+
+/** A finalized batch whose proofs repairProofs() rebuilt, or failed to. */
+export interface BatchRepair {
+	batchId: string;
+	/** Set when the batch could not be repaired. Its stored proofs are unchanged. */
+	error?: unknown;
 }
 
 /** What resume() did with one batch. */
@@ -172,9 +193,23 @@ export class Minter {
 	private readonly cfg: MinterConfig;
 	private readonly lock: FlowLock;
 
+	private readonly depth: number;
+	private readonly safeDepth: number;
+
 	constructor(cfg: MinterConfig) {
 		this.cfg = cfg;
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
+		this.depth = checkDepth(
+			cfg.minConfirmations ?? defaultMinConfirmations(cfg.network),
+			'minConfirmations'
+		);
+		this.safeDepth = Math.max(
+			this.depth,
+			checkDepth(
+				cfg.reorgSafeDepth ?? DEFAULT_REORG_SAFE_DEPTH,
+				'reorgSafeDepth'
+			)
+		);
 	}
 
 	// Each call reads the batch and writes it back, so overlapping ones would
@@ -705,21 +740,15 @@ export class Minter {
 	}
 
 	private async confirm(b: MintBatch): Promise<void> {
-		const block = await this.cfg.chain.waitForConfirmation(this.signedTx(b));
-		let proof = block.txMerkleProof;
-		if (!proof) {
-			if (!block.transactions || block.txIndex === undefined) {
-				return fail(
-					TapgardenErrorCode.InvalidGenesisTx,
-					'confirmation has no merkle proof'
-				);
-			}
-			proof = newTxMerkleProof(block.transactions, block.txIndex);
-		}
+		const block = await buriedBlock(
+			this.cfg.chain,
+			this.signedTx(b),
+			this.depth
+		);
 		b.block = {
 			header: hex(encodeBlockHeader(block.header)),
 			height: block.height,
-			merkleProof: hex(encodeTxMerkleProof(proof))
+			merkleProof: hex(encodeTxMerkleProof(anchorMerkleProof(block)))
 		};
 		// Released only now: a fee input spent elsewhere before confirmation
 		// would make the stored transaction a double spend.
@@ -813,10 +842,7 @@ export class Minter {
 			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
 		});
 
-		const anchorOutPoint = formatOutPoint({
-			hash: txid(anchorTx),
-			index: g.anchorOutputIndex
-		});
+		const anchorOutPoint = this.anchorOutPoint(b);
 		for (const grp of g.newGroups) await this.stores.assets.putGroup(grp);
 		for (const { proof, file, scriptKey } of minted) {
 			const a = proof.asset;
@@ -849,22 +875,106 @@ export class Minter {
 			});
 		}
 		await this.cfg.wallet.protectAnchor?.(anchorOutPoint);
-		if (this.cfg.proofPublisher) {
-			for (const { proof, file } of minted) {
-				const a = proof.asset;
-				await this.cfg.proofPublisher.deliverProof(
-					{
-						assetId: hex(idOf(a)),
-						scriptKey: hex(a.scriptKey),
-						anchorOutPoint,
-						...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {})
-					},
-					file
-				);
-			}
-		}
+		await this.publishProofs(b, minted);
 		b.state = BatchState.Finalized;
 		await this.save(b);
+	}
+
+	private anchorOutPoint(b: MintBatch): string {
+		return formatOutPoint({
+			hash: txid(this.signedTx(b)),
+			index: this.genesisOf(b).anchorOutputIndex
+		});
+	}
+
+	private async publishProofs(
+		b: MintBatch,
+		minted: { proof: Proof; file: Buffer }[]
+	): Promise<void> {
+		if (!this.cfg.proofPublisher) return;
+		const anchorOutPoint = this.anchorOutPoint(b);
+		for (const { proof, file } of minted) {
+			const a = proof.asset;
+			await this.cfg.proofPublisher.deliverProof(
+				{
+					assetId: hex(idOf(a)),
+					scriptKey: hex(a.scriptKey),
+					anchorOutPoint,
+					...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {})
+				},
+				file
+			);
+		}
+	}
+
+	/**
+	 * One pass of the reorg watcher, for hosts to run on each new block.
+	 * Every finalized batch whose block is less than reorgSafeDepth deep has
+	 * its header checked against the best chain. A batch whose block was
+	 * replaced waits for the genesis transaction to reach minConfirmations
+	 * again, then its proofs are rebuilt against the new block, verified,
+	 * stored and published again. Returns the batches it rebuilt or failed
+	 * on. A failed batch keeps its stored proofs and is retried next pass.
+	 */
+	async repairProofs(): Promise<BatchRepair[]> {
+		const tip = await this.cfg.chain.currentHeight();
+		const watched = (await this.stores.batches.listBatches()).filter(
+			(b) =>
+				b.state === BatchState.Finalized &&
+				b.block &&
+				tip - b.block.height + 1 < this.safeDepth
+		);
+		const out = await Promise.all(
+			watched.map((b) =>
+				this.repairBatch(b.id).then(
+					(changed) => (changed ? { batchId: b.id } : undefined),
+					(error: unknown) => ({ batchId: b.id, error })
+				)
+			)
+		);
+		return out.filter((o): o is BatchRepair => o !== undefined);
+	}
+
+	/**
+	 * Checks one finalized batch's block whatever its depth, for a host that
+	 * was offline during a reorg, and rebuilds its proofs as repairProofs()
+	 * does. Returns whether it rebuilt them.
+	 */
+	repairBatch(batchId: string): Promise<boolean> {
+		return this.locked(batchId, async () => {
+			const b = await this.getBatch(batchId);
+			if (b.state !== BatchState.Finalized || !b.block)
+				fail(TapgardenErrorCode.InvalidBatchState, `state ${b.state}`);
+			const stored = b.block!;
+			const onChain = await this.cfg.chain
+				.verifyHeader(decodeBlockHeader(unhex(stored.header)), stored.height)
+				.then(
+					() => true,
+					() => false
+				);
+			if (onChain) return false;
+			const tx = this.signedTx(b);
+			const block = await buriedBlock(this.cfg.chain, tx, this.depth);
+			const minted = await this.mintingProofs(b, tx, block);
+			const anchorOutPoint = this.anchorOutPoint(b);
+			for (const { proof, file } of minted)
+				await this.stores.proofs.putProofFile(
+					hex(idOf(proof.asset)),
+					hex(proof.asset.scriptKey),
+					file,
+					anchorOutPoint
+				);
+			// Published before the new block is saved: a publisher failure
+			// leaves the stale block stored, so the next pass publishes again.
+			await this.publishProofs(b, minted);
+			b.block = {
+				header: hex(encodeBlockHeader(block.header)),
+				height: block.height,
+				merkleProof: hex(encodeTxMerkleProof(anchorMerkleProof(block)))
+			};
+			await this.save(b);
+			return true;
+		});
 	}
 
 	private result(b: MintBatch): MintResult {
