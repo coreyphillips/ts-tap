@@ -554,6 +554,30 @@ describe('tapfreighter flows', () => {
 			})
 		).to.have.length(1);
 	});
+	it('keeps a Channel script key type across a passive move and a reimport', async () => {
+		const e = await env(1, true);
+		const passiveRecord = async (): Promise<OwnedAssetRecord> =>
+			(await e.freighter.listAssets()).find(
+				(a) => a.name === 'passive' && !a.spent
+			)!;
+		await e.cfg.stores.assets.putAsset({
+			...(await passiveRecord()),
+			scriptKeyType: ScriptKeyType.Channel
+		});
+		const addr = await address(e, 1000n);
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(p.id);
+		const moved = await passiveRecord();
+		expect(moved.scriptKeyType).equal(ScriptKeyType.Channel);
+		const reimported = await e.freighter.importProof(
+			await e.freighter.exportProof(
+				Buffer.from(moved.assetId, 'hex'),
+				Buffer.from(moved.scriptKey, 'hex'),
+				moved.anchorOutPoint
+			)
+		);
+		expect(reimported.scriptKeyType).equal(ScriptKeyType.Channel);
+	});
 	it('keeps a tombstone when moving a passive asset after a full send', async () => {
 		const e = await env(1, true);
 		const addr = await address(e, 1000n);

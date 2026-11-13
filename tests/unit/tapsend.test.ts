@@ -478,6 +478,33 @@ describe('tapsend transfers', function () {
 		}
 	});
 
+	it('output assets carry the derivation of their script key', async () => {
+		const env = newEnv();
+		const m = await mint(env);
+		const keyed = (): VPacket['outputs'][number]['scriptKey'] => {
+			const k = freshKey(env.keys);
+			return {
+				pubKey: bip86ScriptKey(k.pubKey),
+				tweakedScriptKey: { rawKey: k, tweak: Buffer.alloc(0) }
+			};
+		};
+		const full = packetFrom(env, m, VPacketVersion.V1);
+		addOutput(full, 1_000n, keyed(), 0, freshKey(env.keys), 0);
+		const split = packetFrom(env, m, VPacketVersion.V1);
+		addOutput(split, 600n, keyed(), 0, freshKey(env.keys), 0);
+		split.outputs[0].type = VOutputType.SplitRoot;
+		addOutput(split, 400n, keyed(), 1, freshKey(env.keys), 0);
+		for (const pkt of [full, split]) {
+			prepareOutputAssets(pkt);
+			for (const o of pkt.outputs) {
+				// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+				expect(o.asset!.tweakedScriptKey).deep.equal(
+					o.scriptKey.tweakedScriptKey
+				);
+			}
+		}
+	});
+
 	it('a bad witness is rejected by the VM before anything is committed', async () => {
 		const env = newEnv();
 		const m = await mint(env);

@@ -103,10 +103,13 @@ export const setInputAsset = (
 	const vIn = pkt.inputs[index];
 	vIn.asset = copyAsset(a);
 	if (!scriptKeyDerivation) return;
-	// Only what the packet encodes, so a decoded copy compares equal.
+	// The packet does not encode the type, so a decoded copy has none.
 	vIn.asset.tweakedScriptKey = {
 		rawKey: { ...scriptKeyDerivation.rawKey },
-		tweak: Buffer.from(scriptKeyDerivation.tweak)
+		tweak: Buffer.from(scriptKeyDerivation.tweak),
+		...(scriptKeyDerivation.type !== undefined
+			? { type: scriptKeyDerivation.type }
+			: {})
 	};
 	const [d, trD] = bip32DerivationFromKeyDesc(
 		scriptKeyDerivation.rawKey,

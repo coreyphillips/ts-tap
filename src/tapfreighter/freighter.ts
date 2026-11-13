@@ -1292,7 +1292,7 @@ export class Freighter {
 					proof.asset,
 					scriptKeyDescriptor,
 					scriptKeyTweak,
-					output.scriptKey.tweakedScriptKey?.type
+					output.scriptKey.tweakedScriptKey?.type ?? existing?.scriptKeyType
 				)
 			});
 		}
@@ -1693,7 +1693,9 @@ export class Freighter {
 			scriptKeyType: recordScriptKeyType(
 				p.asset,
 				scriptKeyDescriptor,
-				scriptKeyTweak
+				scriptKeyTweak,
+				// Same locator, same script key: a Channel type cannot be inferred.
+				prior?.scriptKeyType
 			)
 		};
 		await this.stores.proofs.putProofFile(
