@@ -276,6 +276,20 @@ describe('Beignet adapter with an actual Wallet', function () {
 		expect(tx.txOut[0].pkScript.equals(script)).to.equal(true);
 		expect(tx.txIn.every((i) => i.witness.length > 0)).to.equal(true);
 	});
+	it('funds and signs a mint at a fractional fee rate', async () => {
+		for (const feeRate of [1.1, 2.5]) {
+			await wallet.stop();
+			await setupWallet(EAddressType.p2wpkh);
+			const funded = await anchor.fundGenesis({
+				anchorValue: 330n,
+				feeRate,
+				reservationId: `fractional-${feeRate}`
+			});
+			const tx = await anchor.signGenesis(funded.psbt);
+			expect(tx.txOut[0].value).to.equal(330n);
+			expect(tx.txIn.every((i) => i.witness.length > 0)).to.equal(true);
+		}
+	});
 	it('funds a mint when the wallet selects no change and no padding is needed', async () => {
 		const coin = [...previous.values()][0];
 		coin.outs[0].value = 2300;
@@ -567,6 +581,26 @@ describe('Beignet adapter with an actual Wallet', function () {
 			);
 		});
 	}
+	it('leaves a host send draft untouched through a mint and a transfer', async () => {
+		unwrap(
+			await wallet.transaction.setupTransaction({
+				satsPerByte: 3,
+				outputs: [{ address: await wallet.getAddress(), value: 1234, index: 0 }]
+			})
+		);
+		const draft = JSON.stringify(wallet.transaction.data);
+		expect(wallet.transaction.data.outputs).to.have.length(1);
+		const mint = { anchorValue: 330n, feeRate: 1, reservationId: 'draft-mint' };
+		await anchor.fundGenesis(mint);
+		// A retry funds again from the coins the first attempt reserved.
+		await anchor.fundGenesis(mint);
+		expect(JSON.stringify(wallet.transaction.data)).to.equal(draft);
+		await anchor.releaseFunding('draft-mint');
+		const { tpl } = await foreignAnchor();
+		await anchor.fundTransfer(tpl, 1, 'draft-transfer');
+		await anchor.fundTransfer(tpl, 1, 'draft-transfer');
+		expect(JSON.stringify(wallet.transaction.data)).to.equal(draft);
+	});
 	it('refuses a signing request with a forged previous output amount', async () => {
 		const funded = await anchor.fundGenesis({
 			anchorValue: 330n,

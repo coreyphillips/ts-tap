@@ -3,9 +3,9 @@
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
 uses Beignet 0.36.1 and the public APIs of `ts-tap`. Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core
-library's `src/` imports Node built-ins. The adapter itself loads Node
-modules through `beignet/lightning`
-([#60](https://github.com/coreyphillips/ts-tap/issues/60)).
+library's `src/` imports Node built-ins, and the adapter loads none beyond
+those Beignet's own entry point loads. The adapter never touches the wallet's
+staged send, so a send the user is composing survives a mint or transfer.
 
 ## Run the examples
 
@@ -236,12 +236,12 @@ it and queue its seedlings again, or raise the limit and call `resume`.
 | Core capability                | Beignet implementation                                                                               |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------- |
 | `KeyRing`, `AssetSigner`       | BIP32 derivation and Schnorr signing through `BeignetKeys`                                           |
-| `WalletAnchor`                 | `buildPsbt`, fixed anchor-script replacement, signing and `broadcastTransaction`                     |
+| `WalletAnchor`                 | Coin selection and `createUnsignedPsbt` from explicit data, anchor-script replacement, signing       |
 | `TransferWallet`               | Preserve asset inputs and outputs, add Beignet fee inputs/change, sign the committed Taproot root    |
 | `ChainBridge`, `TransferChain` | Electrum transaction history, unspent anchors, block headers, merkle proofs and confirmation polling |
-| Anchor protection              | Tagged `freezeUtxoIfUnfrozen` for an anchor in the wallet's UTXO list, which is rare; see below      |
+| Anchor protection              | Anchors are outside Beignet's address scan; a tagged freeze covers one it does list; see below       |
 | Mailbox signer and ECDH        | Host key lookup, raw challenge signatures and ECDH within the adapter                                |
-| ECIES AEAD                     | Beignet ChaCha20-Poly1305 with the core HChaCha20 derivation for XChaCha20                           |
+| ECIES AEAD                     | `@noble/ciphers` ChaCha20-Poly1305, loaded on first use, with the core HChaCha20 derivation          |
 | Storage                        | Explicit async stores supplied by the host, with in-memory defaults                                  |
 
 The adapter can fund foreign-anchor templates and sign their Taproot tweaks
@@ -258,9 +258,17 @@ scan does not cover that path, so the wallet does not list anchors as UTXOs.
 That is what keeps ordinary Beignet sends from spending them; the freeze
 only applies to an anchor that does appear in the wallet's UTXO list. The
 same gap means the bitcoin held in anchors, 1,000 sats per mint output by
-default, is missing from the wallet's BTC balance. Replacing these
-workarounds is tracked in
-[#60](https://github.com/coreyphillips/ts-tap/issues/60).
+default, is missing from the wallet's BTC balance. `tap.tapLockedSats()`
+returns that total, read from the stored proofs, so a wallet can show it
+beside the BTC balance. It counts only anchors holding a live asset. An
+anchor left holding just a tombstone or a burn after a full send or burn
+still holds wallet bitcoin, but is not counted.
+
+Three chain calls work around Beignet 0.36.1 and are marked in
+`packages/beignet/src/chain.ts`: the tip height comes from
+`subscribeToHeader()`, which registers a header subscription; script hash
+queries pass placeholder address rows; and the merkle response is accepted in
+both its declared shape and the `{ error, data }` envelope Electrum returns.
 
 ## Chain trust
 

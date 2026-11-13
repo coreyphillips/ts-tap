@@ -1,5 +1,5 @@
 import type { Wallet } from 'beignet';
-import { TapError, tapgarden, tapfreighter } from 'ts-tap';
+import { TapError, proof, tapgarden, tapfreighter } from 'ts-tap';
 import {
 	BeignetErrorCode,
 	BeignetKeys,
@@ -44,7 +44,41 @@ export interface BeignetAdapter {
 	keyIndexes: KeyIndexStore;
 	minter: tapgarden.Minter;
 	freighter: tapfreighter.Freighter;
+	/**
+	 * Satoshis held in the anchor outputs of live assets. Beignet does not see
+	 * those outputs, so its balance leaves them out. An anchor holding only a
+	 * tombstone or a burn is not counted, though its sats are the wallet's.
+	 */
+	tapLockedSats(): Promise<bigint>;
 }
+
+const anchorValue = async (
+	stores: tapfreighter.FreighterStores,
+	utxo: tapgarden.UtxoView
+): Promise<bigint> => {
+	for (const a of utxo.assets) {
+		const file = await stores.proofs.getProofFile(
+			a.assetId,
+			a.scriptKey,
+			utxo.outPoint
+		);
+		if (!file) continue;
+		const { proofs } = proof.decodeFile(file);
+		const last = proof.decodeProof(proofs[proofs.length - 1].proofBytes);
+		const op = proof.proofOutPoint(last);
+		const out = last.anchorTx.txOut[op.index];
+		if (
+			out &&
+			`${Buffer.from(op.hash).reverse().toString('hex')}:${op.index}` ===
+				utxo.outPoint
+		)
+			return out.value;
+	}
+	throw new TapError(
+		BeignetErrorCode.Chain,
+		`no stored proof for anchor ${utxo.outPoint}`
+	);
+};
 
 /**
  * One adapter for one live wallet. Adapters given the same `stores` object
@@ -101,6 +135,12 @@ export const createBeignetAdapter = (
 		minConfirmations: options.minConfirmations,
 		reorgSafeDepth: options.reorgSafeDepth
 	};
+	const freighter = new tapfreighter.Freighter({
+		...shared,
+		hrp,
+		courier: options.courier,
+		groupProofResolver: options.groupProofResolver
+	});
 	return {
 		keys,
 		anchor,
@@ -111,11 +151,12 @@ export const createBeignetAdapter = (
 			...shared,
 			proofPublisher: options.proofPublisher
 		}),
-		freighter: new tapfreighter.Freighter({
-			...shared,
-			hrp,
-			courier: options.courier,
-			groupProofResolver: options.groupProofResolver
-		})
+		freighter,
+		async tapLockedSats(): Promise<bigint> {
+			let total = 0n;
+			for (const utxo of await freighter.listUtxos())
+				total += await anchorValue(stores, utxo);
+			return total;
+		}
 	};
 };

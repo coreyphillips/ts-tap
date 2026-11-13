@@ -159,8 +159,10 @@ titles; `examples/run.ts` and `examples/interop.cjs` run under
 Asset anchors pay to keys on the TAP derivation path, which Beignet's
 address scan does not cover. Beignet therefore never lists them, so ordinary
 sends cannot spend them, and the bitcoin they hold is missing from the
-wallet's BTC balance. The adapter only freezes an anchor that does appear in
-the wallet's UTXO list ([#60](https://github.com/coreyphillips/ts-tap/issues/60)).
+wallet's BTC balance. `tap.tapLockedSats()` returns that amount for anchors
+holding a live asset. It leaves out an anchor holding only a tombstone or a
+burn. The adapter also freezes an anchor that does appear in the wallet's
+UTXO list, which is rare.
 
 ### Boundaries
 
@@ -219,8 +221,7 @@ the on-chain scope.
 - V2 receipt only works through a courier running the patched tapd. See
   [Boundaries](#boundaries) ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).
 - The Beignet adapter trusts its Electrum server for the best chain
-  ([#61](https://github.com/coreyphillips/ts-tap/issues/61)), and imports
-  `beignet/lightning`, which loads Node modules ([#60](https://github.com/coreyphillips/ts-tap/issues/60)).
+  ([#61](https://github.com/coreyphillips/ts-tap/issues/61)).
 
 ## Test vectors
 
@@ -253,9 +254,10 @@ ECIES takes an `EcdhProvider`, which supplies `randomBytes`, and a
 ChaCha20-Poly1305 implementation.
 No test runs the library on React Native.
 
-The Beignet adapter is not covered by these checks. It imports
-`beignet/lightning` for its cipher, which loads Node modules
-([#60](https://github.com/coreyphillips/ts-tap/issues/60)).
+The Beignet adapter's sources import no Node built-in either, and loading it
+asks for none that Beignet's own entry point does not already load
+(`packages/beignet/tests/runtime.test.ts`). Its V2 mailbox cipher,
+`@noble/ciphers`, loads on first use.
 
 ## Development
 

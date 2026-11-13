@@ -1,5 +1,5 @@
-import type { Wallet } from 'beignet';
-import { toBitcoinJsNetwork } from 'beignet';
+import type { ISendTransaction, Wallet } from 'beignet';
+import { EBoostType, EFeeId, toBitcoinJsNetwork } from 'beignet';
 import {
 	Psbt,
 	Transaction,
@@ -26,6 +26,23 @@ import {
 } from './keys';
 
 initEccLib(ecc);
+// Beignet 0.36.1 keeps its defaults in a module its root entry does not export.
+const STAGED_SEND_DEFAULTS: Omit<
+	ISendTransaction,
+	'inputs' | 'outputs' | 'tags'
+> = {
+	changeAddress: '',
+	fiatAmount: 0,
+	fee: 0,
+	satsPerByte: 1,
+	selectedFeeId: EFeeId.none,
+	message: '',
+	label: '',
+	rbf: false,
+	boostType: EBoostType.cpfp,
+	minFee: 1,
+	max: false
+};
 const TAG = 'ts-tap-anchor';
 const FEE_TAG = 'ts-tap-fee:';
 const FUNDING_KEY = Buffer.concat([
@@ -182,7 +199,9 @@ export class BeignetWallet implements AnchorWallet {
 		extraFee: number,
 		reservationId: string
 	): Promise<Psbt> {
-		return this.wallet.withSendLock(async (locked) => {
+		// The lock still matters: it keeps an ordinary send from selecting the
+		// same coins before they are frozen below.
+		return this.wallet.withSendLock(async () => {
 			// Beignet rejects fees above half the send amount. Fund a larger
 			// temporary output, then return the excess to wallet change before
 			// signing. That bypasses Beignet's check, so maxFee replaces it below.
@@ -193,62 +212,65 @@ export class BeignetWallet implements AnchorWallet {
 				amount: sat(o.value) + (i === 0 ? padding : 0)
 			}));
 			const tag = fundingTag(reservationId);
-			const owned = this.wallet
-				.listFrozenUtxos()
-				.filter((u) => u.freezeTag === tag);
-			let original: Psbt;
-			if (owned.length) {
-				const coins = new Set(owned.map((u) => `${u.tx_hash}:${u.tx_pos}`));
-				const inputs = this.wallet
-					.listUtxos()
-					.filter((u) => coins.has(`${u.tx_hash}:${u.tx_pos}`));
-				if (inputs.length !== coins.size)
-					throw new TapError(
-						BeignetErrorCode.Funding,
-						'reserved fee input is no longer available'
-					);
-				const change = unwrap(await this.wallet.getChangeAddress());
-				const targets = txs.map((o, index) => ({
-					address: o.address,
-					value: o.amount,
-					index
-				}));
-				const selection = unwrap(
-					this.wallet.transaction.autoCoinSelect({
-						inputs,
+			const key = (u: { tx_hash: string; tx_pos: number }): string =>
+				`${u.tx_hash}:${u.tx_pos}`;
+			const frozen = this.wallet.listFrozenUtxos();
+			const reserved = new Set(
+				frozen.filter((u) => u.freezeTag === tag).map(key)
+			);
+			const blocked = new Set(frozen.map(key));
+			// A retry reuses its own reserved coins, and only those.
+			const inputs = this.wallet
+				.listUtxos()
+				.filter((u) =>
+					reserved.size ? reserved.has(key(u)) : !blocked.has(key(u))
+				);
+			if (reserved.size && inputs.length !== reserved.size)
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'reserved fee input is no longer available'
+				);
+			if (!inputs.length)
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'wallet has no spendable fee input'
+				);
+			const changeTo = unwrap(await this.wallet.getChangeAddress());
+			const targets = txs.map((o, index) => ({
+				address: o.address,
+				value: o.amount,
+				index
+			}));
+			const selection = unwrap(
+				this.wallet.transaction.autoCoinSelect({
+					inputs,
+					outputs: targets,
+					changeAddress: changeTo.address,
+					satsPerByte: feeRate,
+					coinSelectPreference: this.wallet.coinSelectPreference
+				})
+			);
+			// Built from explicit data rather than through buildPsbt, which resets
+			// the wallet's one shared staged send and so wipes a send the host is
+			// still composing.
+			const original = unwrap(
+				await this.wallet.transaction.createUnsignedPsbt({
+					transactionData: {
+						...STAGED_SEND_DEFAULTS,
+						tags: [],
+						inputs: selection.inputs,
 						outputs: targets,
-						changeAddress: change.address,
+						// Selection prices at the raw rate, so a fractional rate gives a
+						// fractional fee and change that is not a whole satoshi.
+						fee: Math.ceil(selection.fee),
 						satsPerByte: feeRate,
-						coinSelectPreference: this.wallet.coinSelectPreference
-					})
-				);
-				unwrap(await this.wallet.transaction.resetSendTransaction());
-				original = unwrap(
-					await this.wallet.transaction.createUnsignedPsbt({
-						transactionData: {
-							...this.wallet.transaction.data,
-							inputs: selection.inputs,
-							outputs: targets,
-							fee: selection.fee,
-							satsPerByte: feeRate,
-							changeAddress: change.address
-						},
-						shuffleOutputs: false,
-						spendFrozen: true
-					})
-				);
-			} else {
-				const funded = unwrap(
-					await locked.buildPsbt({
-						txs,
-						satsPerByte: feeRate,
-						shuffleOutputs: false
-					})
-				);
-				original = Psbt.fromBase64(funded.psbtBase64, {
-					network: this.network
-				});
-			}
+						changeAddress: changeTo.address
+					},
+					shuffleOutputs: false,
+					// Unreserved coins are checked again for a freeze made meanwhile.
+					spendFrozen: reserved.size > 0
+				})
+			);
 			const psbt = new Psbt({ network: this.network });
 			psbt.setVersion(original.version);
 			psbt.setLocktime(original.locktime);
@@ -630,9 +652,13 @@ export class BeignetWallet implements AnchorWallet {
 			);
 		}
 	}
+	/**
+	 * Anchors pay to keys on the TAP derivation path, which Beignet's address
+	 * scan does not cover, so the wallet normally never lists them and cannot
+	 * spend them. The freeze only matters for a wallet that does see one.
+	 */
 	async protectAnchor(anchorOutPoint: string): Promise<void> {
 		const point = outpoint(anchorOutPoint);
-		// Custom TAP paths are not ordinarily part of Beignet's address scan.
 		if (
 			this.wallet
 				.listUtxos()
