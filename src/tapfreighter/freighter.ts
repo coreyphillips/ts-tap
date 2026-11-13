@@ -1,7 +1,8 @@
 import {
 	deriveUniqueScriptKey,
+	isUnspendableScriptKeyType,
 	uniqueScriptKeyTweak
-} from '../courier/fragment';
+} from '../asset/script-key';
 import { taprootOutputKey } from '../proof/taproot';
 import { isTapError, TapError, WalletErrorCode } from '../errors';
 import {
@@ -56,7 +57,12 @@ import {
 	defaultMinConfirmations,
 	ReorgRepair
 } from '../tapgarden/reorg';
-import { bip86ScriptKey, keyFromRecord, keyRecord } from '../tapgarden/genesis';
+import {
+	bip86ScriptKey,
+	keyFromRecord,
+	keyRecord,
+	recordScriptKeyType
+} from '../tapgarden/genesis';
 import {
 	TAPROOT_ASSETS_KEY_FAMILY,
 	type AssetStore,
@@ -765,7 +771,9 @@ export class Freighter {
 					!a.spent &&
 					!a.watchOnly &&
 					(!a.reservedBy || a.reservedBy === p.id) &&
-					!isPrunable(decodeAsset(unhex(a.asset)))
+					(a.scriptKeyType !== undefined
+						? !isUnspendableScriptKeyType(a.scriptKeyType)
+						: !isPrunable(decodeAsset(unhex(a.asset))))
 			)
 			// An anchor marked spentExternally is checked again only when the
 			// others fall short, in case its spend has left the mempool.
@@ -1262,6 +1270,13 @@ export class Freighter {
 				? keyRecord(fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor)))
 				: received?.anchorKey;
 			const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
+			const scriptKeyTweak = output.scriptKey.tweakedScriptKey?.tweak.length
+				? hex(output.scriptKey.tweakedScriptKey.tweak)
+				: existing?.scriptKeyTweak ??
+				  (received &&
+				  decodeAddress(received.address).version === AddressVersion.V2
+						? hex(uniqueScriptKeyTweak(assetId(proof.asset)))
+						: undefined);
 			records.push({
 				...locator,
 				name: proof.asset.genesis.tag,
@@ -1272,16 +1287,13 @@ export class Freighter {
 				anchorKeyDescriptor,
 				watchOnly: !owned,
 				spent: isBurn(proof.asset) || isUnSpendable(proof.asset),
-				...(output.scriptKey.tweakedScriptKey?.tweak.length
-					? { scriptKeyTweak: hex(output.scriptKey.tweakedScriptKey.tweak) }
-					: existing?.scriptKeyTweak
-					? { scriptKeyTweak: existing.scriptKeyTweak }
-					: received &&
-					  decodeAddress(received.address).version === AddressVersion.V2
-					? {
-							scriptKeyTweak: hex(uniqueScriptKeyTweak(assetId(proof.asset)))
-					  }
-					: {})
+				...(scriptKeyTweak ? { scriptKeyTweak } : {}),
+				scriptKeyType: recordScriptKeyType(
+					proof.asset,
+					scriptKeyDescriptor,
+					scriptKeyTweak,
+					output.scriptKey.tweakedScriptKey?.type ?? existing?.scriptKeyType
+				)
 			});
 		}
 		// Verify every output before changing any balance. Repeating these
@@ -1653,6 +1665,12 @@ export class Freighter {
 		}
 		const unspent = await this.anchorUnspent(p);
 		const prior = await this.asset(locator);
+		const scriptKeyDescriptor = ownership
+			? keyRecord(ownership.scriptKey)
+			: prior?.scriptKeyDescriptor;
+		const scriptKeyTweak = ownership
+			? ownership.scriptKeyTweak && hex(ownership.scriptKeyTweak)
+			: prior?.scriptKeyTweak;
 		const record: OwnedAssetRecord = {
 			...prior,
 			...locator,
@@ -1671,7 +1689,14 @@ export class Freighter {
 							? { scriptKeyTweak: hex(ownership.scriptKeyTweak) }
 							: {})
 				  }
-				: {})
+				: {}),
+			scriptKeyType: recordScriptKeyType(
+				p.asset,
+				scriptKeyDescriptor,
+				scriptKeyTweak,
+				// Same locator, same script key: a Channel type cannot be inferred.
+				prior?.scriptKeyType
+			)
 		};
 		await this.stores.proofs.putProofFile(
 			locator.assetId,

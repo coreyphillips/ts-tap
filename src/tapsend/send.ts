@@ -200,6 +200,7 @@ export const prepareOutputAssets = (vPkt: VPacket): void => {
 			...copyAsset(inputAsset(inputs[0])),
 			amount: total,
 			scriptKey: vOut.scriptKey.pubKey,
+			tweakedScriptKey: vOut.scriptKey.tweakedScriptKey,
 			lockTime: vOut.lockTime,
 			relativeLockTime: vOut.relativeLockTime,
 			splitCommitmentRoot: undefined,
@@ -236,6 +237,7 @@ export const prepareOutputAssets = (vPkt: VPacket): void => {
 		const withLocks = (a: Asset): Asset => ({
 			...a,
 			scriptKey,
+			tweakedScriptKey: vOut.scriptKey.tweakedScriptKey,
 			lockTime: vOut.lockTime,
 			relativeLockTime: vOut.relativeLockTime
 		});

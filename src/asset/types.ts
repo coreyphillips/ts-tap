@@ -1,5 +1,6 @@
 import type { TlvRecord } from '../encoding';
 import type { Proof } from '../mssmt';
+import type { TweakedScriptKey } from './script-key';
 
 /** Asset serialization version. V1 leaves the witness out of commitments. */
 export const AssetVersion = {
@@ -90,6 +91,18 @@ export interface Witness {
 export interface GroupKey {
 	/** 33-byte compressed tweaked group key. */
 	groupPubKey: Buffer;
+	/*
+	 * How the group key was derived, when known, as on Go's GroupKey. None of
+	 * it is encoded; the group witness stays in the genesis prevWitnesses.
+	 */
+	/** Group key reveal version, 0 or 1. */
+	version?: number;
+	/** 33-byte key the reveal tweaks into the group key. */
+	rawKey?: Buffer;
+	/** Empty or 32 bytes. */
+	tapscriptRoot?: Buffer;
+	/** 32-byte root of a V1 group's custom script subtree. */
+	customSubtreeRoot?: Buffer;
 }
 
 export interface Asset {
@@ -104,6 +117,8 @@ export interface Asset {
 	scriptVersion: number;
 	/** 33-byte compressed script key. */
 	scriptKey: Buffer;
+	/** The script key's derivation, when known. Never encoded. */
+	tweakedScriptKey?: TweakedScriptKey;
 	groupKey?: GroupKey;
 	/** Unknown odd TLV records, in type order, kept for re-encoding. */
 	unknownOddTypes: TlvRecord[];

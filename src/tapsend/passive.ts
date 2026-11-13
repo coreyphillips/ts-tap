@@ -159,7 +159,13 @@ export const createPassivePacket = (
 		type: VOutputType.Simple,
 		interactive: true,
 		anchorOutputIndex: anchor.anchorOutputIndex,
-		scriptKey: { pubKey: Buffer.from(a.scriptKey) },
+		// Go reuses the input asset's ScriptKey, derivation included.
+		scriptKey: {
+			pubKey: Buffer.from(a.scriptKey),
+			...(vIn.asset?.tweakedScriptKey
+				? { tweakedScriptKey: vIn.asset.tweakedScriptKey }
+				: {})
+		},
 		anchorOutputInternalKey: anchor.internalKey,
 		anchorOutputBip32Derivation: [],
 		anchorOutputTaprootBip32Derivation: [],

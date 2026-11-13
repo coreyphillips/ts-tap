@@ -9,3 +9,4 @@ export * from './predicates';
 export * from './alt-leaf';
 export * from './spender';
 export * from './group-key';
+export * from './script-key';

@@ -1,3 +1,4 @@
+import type { ScriptKeyType } from '../asset/script-key';
 import type { OutPoint } from '../asset/types';
 import type { ChainLookup } from '../proof/activation';
 import type { AnchorBlock } from '../proof/create';
@@ -191,6 +192,8 @@ export interface AssetGroupRecord {
 	anchorAssetId: string;
 	/** Hex; empty for a V0 group. */
 	tapscriptRoot: string;
+	/** Hex root of a V1 group's custom script subtree, when it has one. */
+	customSubtreeRoot?: string;
 	anchorType: number;
 	decimalDisplay: number;
 }
@@ -209,6 +212,11 @@ export interface OwnedAssetRecord {
 	/** Public derivations needed to spend, never signing material. */
 	scriptKeyDescriptor?: KeyRecord;
 	scriptKeyTweak?: string;
+	/**
+	 * What kind of key scriptKey is. Every flow sets it; records stored
+	 * before it existed lack it.
+	 */
+	scriptKeyType?: ScriptKeyType;
 	anchorKeyDescriptor?: KeyRecord;
 	spent?: boolean;
 	/**
@@ -239,6 +247,8 @@ export interface AssetFilter {
 	anchorOutPoint?: string;
 	/** Leaves out spent records. Watch-only and spentExternally ones stay. */
 	unspentOnly?: boolean;
+	/** Only records of this script key type, as tapd's script_key_type filter. */
+	scriptKeyType?: ScriptKeyType;
 }
 
 export interface AssetStore {

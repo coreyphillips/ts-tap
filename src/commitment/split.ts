@@ -95,6 +95,8 @@ const ZERO_PREV_ID: PrevId = {
  */
 const spendTemplate = (a: Asset): Asset => ({
 	...copyAsset(a),
+	// Each split gets its own script key, so the input's derivation goes.
+	tweakedScriptKey: undefined,
 	splitCommitmentRoot: undefined,
 	lockTime: 0n,
 	relativeLockTime: 0n

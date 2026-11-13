@@ -7,7 +7,8 @@ export const assetMatches = (
 	(f.assetId === undefined || a.assetId === f.assetId) &&
 	(f.groupKey === undefined || a.groupKey === f.groupKey) &&
 	(f.anchorOutPoint === undefined || a.anchorOutPoint === f.anchorOutPoint) &&
-	(!f.unspentOnly || !a.spent);
+	(!f.unspentOnly || !a.spent) &&
+	(f.scriptKeyType === undefined || a.scriptKeyType === f.scriptKeyType);
 
 /** listAssets with the filter applied here too, for stores that ignore it. */
 export const queryAssets = async (

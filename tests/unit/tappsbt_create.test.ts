@@ -269,6 +269,50 @@ describe('tappsbt packet constructors', () => {
 	});
 
 	describe('setInputAsset', () => {
+		const derived = (): VPacket => {
+			const pkt = forInteractiveSend(
+				assetId(asset),
+				1_234n,
+				{ pubKey: even(pub(9)) },
+				0n,
+				0n,
+				0,
+				anchorKey(11, 5),
+				1,
+				TapHrp.regtest
+			);
+			setInputAsset(pkt, 0, copyAsset(asset), {
+				rawKey: anchorKey(12, 7),
+				tweak: Buffer.alloc(32, 4)
+			});
+			return pkt;
+		};
+		it('carries the input derivation on the decoded asset', () => {
+			const pkt = derived();
+			const decoded = decodePacket(encodePacket(pkt));
+			expect(decoded.inputs[0].asset!.tweakedScriptKey).deep.equal({
+				rawKey: anchorKey(12, 7),
+				tweak: Buffer.alloc(32, 4)
+			});
+			// The asset alone is enough to set the input up again.
+			const again = derived();
+			setInputAsset(again, 0, decoded.inputs[0].asset!);
+			expect(again.inputs[0]).deep.equal(pkt.inputs[0]);
+		});
+		it('rejects an input derivation off the Taproot Assets path on decode', () => {
+			const pkt = derived();
+			pkt.inputs[0].bip32Derivation[0].bip32Path[0] = 0x80000000 + 86;
+			expectCode(
+				() => decodePacket(encodePacket(pkt)),
+				TappsbtErrorCode.InvalidDerivation
+			);
+			const short = derived();
+			short.inputs[0].bip32Derivation[0].bip32Path.pop();
+			expectCode(
+				() => decodePacket(encodePacket(short)),
+				TappsbtErrorCode.InvalidDerivation
+			);
+		});
 		it('stores a copy, so changing the asset leaves the input alone', () => {
 			const pkt = forInteractiveSend(
 				assetId(asset),

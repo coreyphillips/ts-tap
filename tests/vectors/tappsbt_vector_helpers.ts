@@ -75,6 +75,14 @@ export const vInputFromVector = (v: any): VInput => {
 	};
 	if (v.asset) vi.asset = assetFromVector(v.asset);
 	if (v.proof) vi.proof = proofFromVector(v.proof);
+	// Decoding attaches the input derivation to the asset, as Go's
+	// deserializeScriptKey does.
+	if (vi.asset && vi.taprootInternalKey.length > 0 && vi.bip32Derivation[0]) {
+		vi.asset.tweakedScriptKey = {
+			rawKey: keyDescFromBip32Derivation(vi.bip32Derivation[0]),
+			tweak: vi.taprootMerkleRoot
+		};
+	}
 	return vi;
 };
 
@@ -135,6 +143,12 @@ export const vOutputFromVector = (v: any): VOutput => {
 			tweak: hexBytes(v.tr_merkle_root)
 		};
 	}
+	// Decoding attaches the output derivation to the asset with the same key.
+	if (
+		o.asset?.scriptKey.subarray(1).equals(xOnly) &&
+		o.scriptKey.tweakedScriptKey
+	)
+		o.asset.tweakedScriptKey = o.scriptKey.tweakedScriptKey;
 	if (v.address) o.address = toAddress(v.address);
 	return o;
 };
