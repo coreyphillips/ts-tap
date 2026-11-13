@@ -70,7 +70,11 @@ export interface FundedGenesis {
 
 /** The on-chain wallet that funds and signs the genesis transaction. */
 export interface WalletAnchor {
-	/** Funds a transaction with one placeholder P2TR output of `anchorValue`. */
+	/**
+	 * Funds a transaction with one placeholder P2TR output of `anchorValue`.
+	 * resume() funds batches concurrently, so overlapping calls must not
+	 * choose the same fee inputs.
+	 */
 	fundGenesis(req: FundGenesisRequest): Promise<FundedGenesis>;
 	/** Replaces the anchor output's script; the value and size stay the same. */
 	setAnchorScript(

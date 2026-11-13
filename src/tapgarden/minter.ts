@@ -110,6 +110,17 @@ export interface MintResult {
 	anchorOutPoint: OutPoint;
 }
 
+/** What resume() did with one batch. */
+export interface BatchOutcome {
+	batchId: string;
+	/** The stored state once the attempt ended. */
+	state: BatchState;
+	/** The finalized batch. Absent when the attempt failed. */
+	result?: MintResult;
+	/** Why the batch stopped short of Finalized. */
+	error?: unknown;
+}
+
 export interface AssetBalance {
 	assetId: string;
 	name: string;
@@ -329,23 +340,36 @@ export class Minter {
 
 	/**
 	 * Carries every frozen batch that is neither finalized nor cancelled to
-	 * the end. A batch stored after broadcast is never funded again: its
-	 * stored transaction is broadcast again before the wait.
+	 * the end, all at once, so no batch waits on another's confirmation. A
+	 * batch stored after broadcast is never funded again: its stored
+	 * transaction is broadcast again before the wait. Returns one outcome per
+	 * batch in store order. A batch that fails carries its error and stored
+	 * state there, and does not stop the others.
 	 */
-	async resume(): Promise<MintResult[]> {
-		const out: MintResult[] = [];
-		for (const b of await this.stores.batches.listBatches()) {
-			if (b.state < BatchState.Frozen || b.state >= BatchState.Finalized) {
-				continue;
-			}
-			try {
-				out.push(this.result(await this.advance(b.id, BatchState.Finalized)));
-			} catch (error) {
-				// cancel() may have run since the listing.
-				if (!isTapError(error, TapgardenErrorCode.BatchCancelled)) throw error;
-			}
-		}
-		return out;
+	async resume(): Promise<BatchOutcome[]> {
+		const live = (await this.stores.batches.listBatches()).filter(
+			(b) => b.state >= BatchState.Frozen && b.state < BatchState.Finalized
+		);
+		const out = await Promise.all(
+			live.map(async (b): Promise<BatchOutcome | undefined> => {
+				try {
+					const result = this.result(
+						await this.advance(b.id, BatchState.Finalized)
+					);
+					return { batchId: b.id, state: result.state, result };
+				} catch (error) {
+					// cancel() may have run since the listing.
+					if (isTapError(error, TapgardenErrorCode.BatchCancelled)) {
+						return undefined;
+					}
+					const stored = await this.stores.batches
+						.getBatch(b.id)
+						.catch(() => undefined);
+					return { batchId: b.id, state: (stored ?? b).state, error };
+				}
+			})
+		);
+		return out.filter((o): o is BatchOutcome => o !== undefined);
 	}
 
 	async listAssets(): Promise<OwnedAssetRecord[]> {

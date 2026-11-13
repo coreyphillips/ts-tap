@@ -196,8 +196,6 @@ the on-chain scope.
   flow, script-path keys, mixed asset IDs and burn by group key
   ([#53](https://github.com/coreyphillips/ts-tap/issues/53)).
 - No events, logger hook or `AbortSignal` cancellation ([#50](https://github.com/coreyphillips/ts-tap/issues/50)).
-- `resume()` stops at the first parcel or batch that fails, and does not
-  resume receives ([#23](https://github.com/coreyphillips/ts-tap/issues/23)).
 - A send or mint whose funded transaction can no longer be signed cannot go
   back to funding ([#31](https://github.com/coreyphillips/ts-tap/issues/31)).
 - The flow locks do not exclude a second `Minter` or `Freighter` over the
