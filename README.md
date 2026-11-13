@@ -82,7 +82,7 @@ refer to merged code; a proposed change is not marked as merged evidence.
 | tappsbt | Packet codecs and constructors | Byte-exact pinned vectors |
 | tapsend | Allocation, funding, change, passive assets, burns, signing, commitments | V0/V1/V2 sends, splits, merges and proof verification |
 | tapgarden | Resumable normal/collectible/group minting and reissuance | Mint stage restarts and Beignet examples |
-| tapfreighter | Resumable send/receive/burn, import/export and balances | Stage restarts, reservation races, proof rejection |
+| tapfreighter | Resumable send/receive/burn, import/export, ownership proofs and balances | Stage restarts, reservation races, proof rejection |
 | stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | In-memory implementations; outpoint identity and spent state |
 | couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format tests, ECIES tests and tapd interoperability |
 | Beignet | Keys, signers, funding, Electrum, anchor protection | Actual Wallet tests and live regtest workflows |
@@ -100,6 +100,9 @@ refer to merged code; a proposed change is not marked as merged evidence.
   it confirms. Proof import
   verifies provenance before recording an asset. Proof locators include
   asset ID, script key and anchor outpoint.
+- Ownership proofs, as tapd's ProveAssetOwnership and VerifyAssetOwnership:
+  `Freighter.proveOwnership` signs a challenge over a held asset without
+  moving it, and `proof.verifyOwnership` checks one.
 - Universe proof publication and retrieval, authenticated mailbox challenge
   signing, V2 send fragments and XChaCha20-Poly1305 ECIES using an injected
   AEAD. The adapter supplies Beignet's cryptography.

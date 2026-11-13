@@ -13,15 +13,28 @@ import {
 import { isTapError } from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
 import { ProofErrorCode } from '../../src/proof/errors';
-import { computeTaprootScript } from '../../src/tapscript/tx';
+import { verifyOwnership } from '../../src/proof/verify';
+import { VmErrorCode } from '../../src/vm';
+import { assetId } from '../../src/asset/commitment';
+import { toPsbtKeyDescriptor, type AssetSigner } from '../../src/keychain';
+import { ownershipProofPacket } from '../../src/tappsbt';
+import {
+	computeTaprootScript,
+	newInputSet,
+	virtualTx
+} from '../../src/tapscript/tx';
 import { AddressVersion, type TapAddress } from '../../src/address';
 import { AssetType, type OutPoint } from '../../src/asset/types';
 import { decodeAsset } from '../../src/asset/codec';
 import { formatOutPoint, parseOutPoint } from '../../src/asset/genesis';
 import type { AnchorBlock } from '../../src/proof/create';
-import { proofOutPoint } from '../../src/proof/proof';
+import { encodeProof, proofOutPoint } from '../../src/proof/proof';
 import { encodeTx, decodeTx, txid, type MsgTx } from '../../src/proof/tx';
-import { TapsendErrorCode, type AnchorTemplate } from '../../src/tapsend';
+import {
+	createTaprootSignature,
+	TapsendErrorCode,
+	type AnchorTemplate
+} from '../../src/tapsend';
 import {
 	Freighter,
 	memoryFreighterStores,
@@ -34,13 +47,15 @@ import {
 	type SendParcelStore,
 	type SendParcel,
 	type ReceiveStore,
-	type ReceiveRecord
+	type ReceiveRecord,
+	type OwnershipProofRequest
 } from '../../src/tapfreighter';
 import {
 	Minter,
 	memoryMintStores,
 	bip86ScriptKey,
 	keyFromRecord,
+	TAPROOT_ASSETS_KEY_FAMILY,
 	TapgardenErrorCode,
 	type OwnedAssetRecord
 } from '../../src/tapgarden';
@@ -1977,5 +1992,190 @@ describe('tapfreighter flow state', () => {
 
 		const [mint] = await e.minter.resume();
 		expect(atMint).deep.equal([formatOutPoint(mint.anchorOutPoint)]);
+	});
+});
+
+describe('tapfreighter ownership proofs', () => {
+	const challenge = Buffer.alloc(32, 0x5a);
+	const unhex = (s: string): Buffer => Buffer.from(s, 'hex');
+	const rejection = async (pending: Promise<unknown>): Promise<unknown> => {
+		try {
+			await pending;
+		} catch (error) {
+			return error;
+		}
+		return expect.fail('resolved');
+	};
+	const expectCode = async (
+		pending: Promise<unknown>,
+		code: string
+	): Promise<void> => {
+		const error = await rejection(pending);
+		expect(isTapError(error, code), String(error)).equal(true);
+	};
+	const requestFor = (
+		a: OwnedAssetRecord,
+		withChallenge: Buffer | null = challenge
+	): OwnershipProofRequest => ({
+		assetId: unhex(a.assetId),
+		scriptKey: unhex(a.scriptKey),
+		anchorOutPoint: a.anchorOutPoint,
+		...(withChallenge ? { challenge: withChallenge } : {})
+	});
+	/** Signs with a key of another wallet, whatever key it is asked for. */
+	const foreignSigner = async (): Promise<AssetSigner> => {
+		const other = new TestKeys(Buffer.alloc(32, 99));
+		const key = await other.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
+		return {
+			signVirtualTx: (req) => other.signVirtualTx({ ...req, key })
+		};
+	};
+
+	it('proves a minted asset for one challenge only, without changing state', async () => {
+		const e = await env(1);
+		const [a] = await e.freighter.listAssets();
+		const broadcasts = e.wallet.broadcasts.length;
+		const ctx = e.freighter.verifierContext();
+		const bytes = await e.freighter.proveOwnership(requestFor(a));
+		const snapshot = await verifyOwnership(bytes, { ...ctx, challenge });
+		expect(assetId(snapshot.asset).toString('hex')).equal(a.assetId);
+		expect(formatOutPoint(snapshot.outPoint)).equal(a.anchorOutPoint);
+		await expectCode(
+			verifyOwnership(bytes, { ...ctx, challenge: Buffer.alloc(32, 0x5b) }),
+			ProofErrorCode.InvalidChallengeWitness
+		);
+		await expectCode(
+			verifyOwnership(bytes, ctx),
+			ProofErrorCode.InvalidChallengeWitness
+		);
+		// Without a challenge the proof pays to the bare NUMS key.
+		const open = await e.freighter.proveOwnership(requestFor(a, null));
+		await verifyOwnership(open, ctx);
+		await expectCode(
+			verifyOwnership(open, { ...ctx, challenge }),
+			ProofErrorCode.InvalidChallengeWitness
+		);
+		expect(await e.freighter.listAssets()).deep.equal([a]);
+		expect(e.wallet.broadcasts.length).equal(broadcasts);
+	});
+
+	it('proves a received V2 output and the change of a send, and refuses the spent input', async () => {
+		const e = await env(1);
+		const [minted] = await e.freighter.listAssets();
+		const addr = await address(e, 400n, AddressVersion.V2);
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(p.id);
+		await e.receiver.receive(addr);
+		const [received] = await e.receiver.listAssets();
+		expect(received.scriptKeyTweak).to.not.equal(undefined);
+		const change = (await e.freighter.listAssets()).find((a) => !a.spent)!;
+		for (const [freighter, a] of [
+			[e.receiver, received],
+			[e.freighter, change]
+		] as const) {
+			const bytes = await freighter.proveOwnership({
+				...requestFor(a),
+				anchorOutPoint: undefined
+			});
+			const snapshot = await verifyOwnership(bytes, {
+				...freighter.verifierContext(),
+				challenge
+			});
+			expect(formatOutPoint(snapshot.outPoint)).equal(a.anchorOutPoint);
+			expect(snapshot.asset.amount).equal(BigInt(a.amount));
+		}
+		await expectCode(
+			e.freighter.proveOwnership(requestFor(minted)),
+			TapfreighterErrorCode.AnchorSpent
+		);
+	});
+
+	it('rejects a proof without a challenge witness and a challenge that is not 32 bytes', async () => {
+		const e = await env(1);
+		const [a] = await e.freighter.listAssets();
+		const ctx = e.freighter.verifierContext();
+		const plain = encodeProof(
+			fileLastProof(
+				decodeFile(
+					await e.freighter.exportProof(
+						unhex(a.assetId),
+						unhex(a.scriptKey),
+						a.anchorOutPoint
+					)
+				)
+			)
+		);
+		for (const opts of [ctx, { ...ctx, challenge }])
+			await expectCode(
+				verifyOwnership(plain, opts),
+				ProofErrorCode.MissingChallengeWitness
+			);
+		const short = Buffer.alloc(31, 1);
+		await expectCode(
+			e.freighter.proveOwnership(requestFor(a, short)),
+			ProofErrorCode.InvalidChallenge
+		);
+		const bytes = await e.freighter.proveOwnership(requestFor(a));
+		await expectCode(
+			verifyOwnership(bytes, { ...ctx, challenge: short }),
+			ProofErrorCode.InvalidChallenge
+		);
+	});
+
+	it('cannot produce a verifying proof without the script key', async () => {
+		const e = await env(1);
+		const [a] = await e.freighter.listAssets();
+		const req = requestFor(a);
+		const file = await e.freighter.exportProof(
+			req.assetId,
+			req.scriptKey,
+			a.anchorOutPoint
+		);
+		// A wallet holding the proof but not the key imports it watch-only.
+		await e.receiver.importProof(file);
+		await expectCode(
+			e.receiver.proveOwnership(req),
+			TapfreighterErrorCode.NotOwned
+		);
+		// The same records behind a key ring that did not derive the key.
+		const strangerKeys = new TestKeys(Buffer.alloc(32, 99));
+		await expectCode(
+			new Freighter({
+				...e.cfg,
+				keyRing: strangerKeys,
+				signer: strangerKeys
+			}).proveOwnership(req),
+			TapfreighterErrorCode.NotOwned
+		);
+		// A signer holding some other key produces a witness the VM rejects.
+		const signer = await foreignSigner();
+		await expectCode(
+			new Freighter({ ...e.cfg, signer }).proveOwnership(req),
+			VmErrorCode.InvalidTransferWitness
+		);
+		// The same witness attached by hand fails verification.
+		const proof = fileLastProof(decodeFile(file));
+		const record = (await e.freighter.listAssets())[0];
+		const pkt = ownershipProofPacket(proof.asset, challenge, 'taprt', {
+			rawKey: toPsbtKeyDescriptor(keyFromRecord(record.scriptKeyDescriptor!)),
+			tweak: Buffer.alloc(0)
+		});
+		const [vIn] = pkt.inputs;
+		const out = pkt.outputs[0].asset!;
+		const { tx } = virtualTx(
+			out,
+			newInputSet([{ prevId: vIn.prevId, asset: vIn.asset! }])
+		);
+		const forged = encodeProof({
+			...proof,
+			challengeWitness: await createTaprootSignature(vIn, tx, out, 0, signer)
+		});
+		await expectCode(
+			verifyOwnership(forged, {
+				...e.freighter.verifierContext(),
+				challenge
+			}),
+			ProofErrorCode.InvalidChallengeWitness
+		);
 	});
 });

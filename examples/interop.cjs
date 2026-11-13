@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /* Live protocol interoperability against the isolated pinned tapd regtest. */
 const assert = require('assert/strict');
+const { randomBytes } = require('crypto');
 const { asset, address, proof, tapgarden, tapfreighter } = require('ts-tap');
 const { unwrap } = require('@ts-tap/beignet');
 const {
@@ -122,6 +123,51 @@ async function runInterop() {
 			.asset.genesis;
 		const nativeId = asset.genesisId(nativeGenesis).toString('hex');
 		console.log('Interop: ts-tap verified a tapd mint.');
+
+		// Ownership proofs in both directions, each bound to a fresh challenge
+		// and rejected under another.
+		const challenge = randomBytes(32);
+		const otherChallenge = randomBytes(32);
+		const owned = await adapter.freighter.proveOwnership({
+			assetId: bytes(minted.assetId),
+			scriptKey: bytes(minted.scriptKey),
+			anchorOutPoint: minted.anchorOutPoint,
+			challenge
+		});
+		const verdict = await tapd('/v1/taproot-assets/wallet/ownership/verify', {
+			proof_with_witness: owned.toString('hex'),
+			challenge: challenge.toString('hex')
+		});
+		assert.equal(verdict.valid_proof, true);
+		assert.equal(verdict.outpoint_str, minted.anchorOutPoint);
+		await assert.rejects(
+			tapd('/v1/taproot-assets/wallet/ownership/verify', {
+				proof_with_witness: owned.toString('hex'),
+				challenge: otherChallenge.toString('hex')
+			})
+		);
+		console.log('Interop: tapd verified a ts-tap ownership proof.');
+		const tapdOwned = await tapd('/v1/taproot-assets/wallet/ownership/proof', {
+			asset_id: native.asset_genesis.asset_id,
+			script_key: native.script_key,
+			challenge: challenge.toString('hex')
+		});
+		const ownedBytes = bytes(tapdOwned.proof_with_witness);
+		const ownedSnapshot = await proof.verifyOwnership(ownedBytes, {
+			...adapter.freighter.verifierContext(),
+			challenge
+		});
+		assert.equal(
+			asset.genesisId(ownedSnapshot.asset.genesis).toString('hex'),
+			nativeId
+		);
+		await assert.rejects(
+			proof.verifyOwnership(ownedBytes, {
+				...adapter.freighter.verifierContext(),
+				challenge: otherChallenge
+			})
+		);
+		console.log('Interop: ts-tap verified a tapd ownership proof.');
 
 		// V1 and V2 in both directions. V2 uses the real authenticated mailbox,
 		// including XChaCha20Poly1305 fragments and the WebSocket handshake.
