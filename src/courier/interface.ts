@@ -93,6 +93,11 @@ export interface ChaCha20Poly1305 {
 	): Buffer | Promise<Buffer>;
 }
 
+/** Receives conditions that do not fail the call. `console` satisfies it. */
+export interface CourierLogger {
+	warn(message: string, error?: unknown): void;
+}
+
 export interface RetryOptions {
 	/** Defaults match tapd's proof courier backoff settings. */
 	attempts?: number;

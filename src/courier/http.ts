@@ -6,11 +6,21 @@ import type { CourierFetch, RetryOptions } from './interface';
 export class CourierHttpError extends TapError {
 	constructor(
 		readonly status: number,
-		message: string
+		message: string,
+		/** The gRPC status in a grpc-gateway error body, when the server sent one. */
+		readonly grpc?: { code: number; message: string }
 	) {
 		super(CourierErrorCode.Http, message);
 	}
 }
+
+/** Retries failures that a later attempt can fix: transport errors and transient HTTP statuses. */
+export const isRetryable = (error: unknown, notFound = false): boolean =>
+	error instanceof CourierHttpError
+		? [408, 429, 500, 502, 503, 504, ...(notFound ? [404] : [])].includes(
+				error.status
+		  )
+		: !(error instanceof TapError);
 
 export interface CourierHttpOptions {
 	fetch: CourierFetch;
@@ -81,23 +91,26 @@ export class CourierHttp {
 			...(body === undefined ? {} : { body: JSON.stringify(body) })
 		});
 		if (!response.ok) {
+			let grpc: { code: number; message: string } | undefined;
 			let detail = '';
 			try {
-				const error = await response.json();
-				if (
-					error &&
-					typeof error === 'object' &&
-					typeof (error as Record<string, unknown>).message === 'string'
-				)
-					detail =
-						': ' +
-						String((error as Record<string, unknown>).message).slice(0, 1000);
+				const error = (await response.json()) as Record<string, unknown>;
+				if (error && typeof error === 'object') {
+					const message =
+						typeof error.message === 'string'
+							? error.message.slice(0, 1000)
+							: undefined;
+					if (message !== undefined) detail = ': ' + message;
+					if (Number.isSafeInteger(error.code))
+						grpc = { code: error.code as number, message: message ?? '' };
+				}
 			} catch {
 				/* The HTTP status still identifies a non-JSON error. */
 			}
 			throw new CourierHttpError(
 				response.status,
-				`courier returned HTTP ${response.status}${detail}`
+				`courier returned HTTP ${response.status}${detail}`,
+				grpc
 			);
 		}
 		let result: unknown;
@@ -121,7 +134,14 @@ export class CourierHttp {
 		return result as Record<string, unknown>;
 	}
 
-	async retry<T>(operation: () => Promise<T>, notFound = false): Promise<T> {
+	async retry<T>(
+		operation: () => Promise<T>,
+		retryable: boolean | ((error: unknown) => boolean) = false
+	): Promise<T> {
+		const shouldRetry =
+			typeof retryable === 'function'
+				? retryable
+				: (error: unknown): boolean => isRetryable(error, retryable);
 		const opts = this.options.retry ?? {};
 		const attempts = opts.attempts ?? 2000;
 		let delay = opts.initialDelayMs ?? 30_000;
@@ -146,19 +166,7 @@ export class CourierHttp {
 			try {
 				return await operation();
 			} catch (error) {
-				const retryable =
-					error instanceof CourierHttpError
-						? [
-								408,
-								429,
-								500,
-								502,
-								503,
-								504,
-								...(notFound ? [404] : [])
-						  ].includes(error.status)
-						: !(error instanceof TapError);
-				if (!retryable || i + 1 >= attempts) throw error;
+				if (!shouldRetry(error) || i + 1 >= attempts) throw error;
 				await sleep(Math.min(delay, max));
 				delay = Math.min(delay * 2, max);
 			}
