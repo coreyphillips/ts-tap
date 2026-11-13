@@ -131,6 +131,12 @@ describe('Beignet adapter with an actual Wallet', function () {
 		expect(
 			a.pubKey.equals(root.derivePath("m/1017'/1'/212'/0/0").publicKey)
 		).to.equal(false);
+		expect(
+			await first.isLocalKey({
+				pubKey: a.pubKey,
+				locator: { family: 212, index: 0x80000000 }
+			})
+		).to.equal(false);
 	});
 	it('refuses durable stores without their key index store', () => {
 		const stores = tapfreighter.memoryFreighterStores();

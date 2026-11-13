@@ -51,7 +51,8 @@ export interface TransferView {
 	kind: 'send' | 'burn';
 	/** Empty for a burn. */
 	recipients: TransferRecipient[];
-	burn?: { assetId: string; amount: bigint };
+	burn?: { assetId?: string; groupKey?: string; amount: bigint; note?: string };
+	label?: string;
 	/** sat/vB. The wallet funds the fee, so the amount paid is not known here. */
 	feeRate: number;
 	/** Set once inputs are selected. */
@@ -80,8 +81,12 @@ export interface BurnView {
 	/** The parcel that burnt. */
 	id: string;
 	state: SendState;
-	assetId: string;
+	/** Set for a burn of one asset ID. */
+	assetId?: string;
+	/** Set for a burn across the tranches of a group. */
+	groupKey?: string;
 	amount: bigint;
+	note?: string;
 	anchorTxid?: string;
 	blockHeight?: number;
 	createdAt?: number;
@@ -206,9 +211,10 @@ export const transferView = async (
 		}),
 		...(p.burn
 			? {
-					burn: { assetId: p.burn.assetId, amount: BigInt(p.burn.amount) }
+					burn: { ...p.burn, amount: BigInt(p.burn.amount) }
 			  }
 			: {}),
+		...(p.label !== undefined ? { label: p.label } : {}),
 		feeRate: p.feeRate,
 		inputs,
 		outputs,
@@ -222,7 +228,7 @@ export const transferView = async (
 export const burnView = (p: SendParcel): BurnView => ({
 	id: p.id,
 	state: p.state,
-	assetId: p.burn!.assetId,
+	...p.burn!,
 	amount: BigInt(p.burn!.amount),
 	...anchor(p),
 	...times(p)

@@ -19,7 +19,13 @@ import { assetId } from '../../src/asset/commitment';
 import { ScriptKeyType } from '../../src/asset/script-key';
 import { queryAssets } from '../../src/tapgarden/query';
 import { toPsbtKeyDescriptor, type AssetSigner } from '../../src/keychain';
-import { ownershipProofPacket } from '../../src/tappsbt';
+import {
+	decodePacket,
+	encodePacket,
+	forInteractiveSend,
+	ownershipProofPacket,
+	type VPacket
+} from '../../src/tappsbt';
 import {
 	computeTaprootScript,
 	newInputSet,
@@ -32,6 +38,7 @@ import {
 } from '../../src/address';
 import { AssetType, type OutPoint } from '../../src/asset/types';
 import { decodeAsset } from '../../src/asset/codec';
+import { isBurn } from '../../src/asset/predicates';
 import { formatOutPoint, parseOutPoint } from '../../src/asset/genesis';
 import type { AnchorBlock } from '../../src/proof/create';
 import { MetaType } from '../../src/proof/meta';
@@ -39,6 +46,7 @@ import { encodeProof, proofOutPoint } from '../../src/proof/proof';
 import { encodeTx, decodeTx, txid, type MsgTx } from '../../src/proof/tx';
 import {
 	createTaprootSignature,
+	signVirtualTransaction,
 	TapsendErrorCode,
 	type AnchorTemplate
 } from '../../src/tapsend';
@@ -3495,5 +3503,535 @@ describe('tapfreighter history', () => {
 		expect(
 			(await e.freighter.listBalances({ includeReserved: false }))[0].balance
 		).equal(1000n);
+	});
+});
+
+describe('tapfreighter packet transfers', () => {
+	type E = Awaited<ReturnType<typeof env>>;
+	const held = async (f: Freighter, name: string): Promise<OwnedAssetRecord> =>
+		(await f.listAssets()).find((r) => r.name === name && !r.spent)!;
+	/** A template paying `amount` to a raw BIP 86 script key of the receiver. */
+	const toReceiver = async (
+		e: E,
+		name: string,
+		amount: bigint,
+		anchorKey?: Awaited<ReturnType<TestKeys['deriveNextKey']>>,
+		outputIndex = 0
+	): Promise<{
+		template: VPacket;
+		scriptKey: Awaited<ReturnType<TestKeys['deriveNextKey']>>;
+		anchorKey: Awaited<ReturnType<TestKeys['deriveNextKey']>>;
+	}> => {
+		const a = await held(e.freighter, name);
+		const scriptKey = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const anchor =
+			anchorKey ??
+			(await e.receiverCfg.keyRing.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY));
+		return {
+			template: forInteractiveSend(
+				Buffer.from(a.assetId, 'hex'),
+				amount,
+				{ pubKey: bip86ScriptKey(scriptKey.pubKey) },
+				0n,
+				0n,
+				outputIndex,
+				toPsbtKeyDescriptor(anchor),
+				decodeAsset(Buffer.from(a.asset, 'hex')).version,
+				'taprt'
+			),
+			scriptKey,
+			anchorKey: anchor
+		};
+	};
+	/** Imports the receiver's proof from a completed parcel, as an out of band handover. */
+	const handOver = async (
+		e: E,
+		parcel: SendParcel,
+		scriptKey: Awaited<ReturnType<TestKeys['deriveNextKey']>>,
+		anchorKey: Awaited<ReturnType<TestKeys['deriveNextKey']>>
+	): Promise<void> => {
+		const key = bip86ScriptKey(scriptKey.pubKey).toString('hex');
+		const files = parcel.proofs!.filter((f) => f.locator.scriptKey === key);
+		expect(files).to.have.length.greaterThan(0);
+		for (const f of files)
+			await e.receiver.importProof(Buffer.from(f.file!, 'hex'), {
+				scriptKey,
+				anchorKey
+			});
+	};
+	const balance = async (f: Freighter, name: string): Promise<bigint> =>
+		(await f.listBalances()).find((b) => b.name === name)?.balance ?? 0n;
+
+	it('sends to a raw script key with change and a passive asset, and the receiver spends it', async function () {
+		this.timeout(20_000);
+		const e = await env(1, true);
+		const { template, scriptKey, anchorKey } = await toReceiver(
+			e,
+			'flow asset',
+			400n
+		);
+		const p = await e.freighter.sendPackets({
+			packets: [template],
+			feeRate: 1,
+			label: 'interactive'
+		});
+		expect(p.state).equal(SendState.WaitTxConf);
+		const done = await e.freighter.waitForConfirmation(p.id);
+		// Recipient, change and passive proofs were each verified before storing.
+		for (const f of done.proofs!)
+			await verifyFile(
+				decodeFile(Buffer.from(f.file!, 'hex')),
+				e.freighter.verifierContext()
+			);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+		expect(await balance(e.freighter, 'passive')).equal(123n);
+		await handOver(e, done, scriptKey, anchorKey);
+		expect(await balance(e.receiver, 'flow asset')).equal(400n);
+		const [view] = await e.freighter.listTransfers();
+		expect(view.label).equal('interactive');
+
+		const back = await e.freighter.createAddress({
+			genesis: decodeAsset(
+				Buffer.from((await held(e.freighter, 'flow asset')).asset, 'hex')
+			).genesis,
+			amount: 150n,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		const sent = await e.receiver.send({ addresses: [back], feeRate: 1 });
+		await e.receiver.waitForConfirmation(sent.id);
+		await e.freighter.receive(back);
+		expect(await balance(e.receiver, 'flow asset')).equal(250n);
+		expect(await balance(e.freighter, 'flow asset')).equal(750n);
+	});
+
+	it('anchors packets signed outside the library, and refuses ones changed beyond their witnesses', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		// This Freighter cannot sign, so every witness must come from outside.
+		const freighter = new Freighter({
+			...e.cfg,
+			signer: {
+				signVirtualTx: (): Promise<Buffer> =>
+					Promise.reject(new Error('no signer'))
+			}
+		});
+		const { template, scriptKey, anchorKey } = await toReceiver(
+			e,
+			'flow asset',
+			300n
+		);
+		const { parcel, packets } = await freighter.fundPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		expect(parcel.state).equal(SendState.VirtualSign);
+		const external = new TestKeys();
+		for (const pkt of packets) await signVirtualTransaction(pkt, external);
+
+		const tampered = packets.map((pkt) => decodePacket(encodePacket(pkt)));
+		const out = tampered[0].outputs.find((o) => o.amount === 300n)!;
+		out.asset = { ...out.asset!, amount: 299n };
+		try {
+			await freighter.anchorSignedPackets(parcel.id, tampered);
+			expect.fail('tampered packet anchored');
+		} catch (err) {
+			expect(isTapError(err, TapfreighterErrorCode.InvalidRequest)).equal(true);
+		}
+		expect((await freighter.getParcel(parcel.id)).state).equal(
+			SendState.VirtualSign
+		);
+
+		const sent = await freighter.anchorSignedPackets(parcel.id, packets);
+		expect(sent.state).equal(SendState.WaitTxConf);
+		const done = await freighter.waitForConfirmation(parcel.id);
+		await handOver(e, done, scriptKey, anchorKey);
+		expect(await balance(freighter, 'flow asset')).equal(700n);
+		expect(await balance(e.receiver, 'flow asset')).equal(300n);
+	});
+
+	it('moves two unrelated asset IDs from different anchors in one anchor transaction', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		await e.minter.queue({
+			name: 'other',
+			type: AssetType.Normal,
+			amount: 50n
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const first = await toReceiver(e, 'flow asset', 400n);
+		const second = await toReceiver(e, 'other', 20n, first.anchorKey);
+		expect((await held(e.freighter, 'flow asset')).anchorOutPoint).not.equal(
+			(await held(e.freighter, 'other')).anchorOutPoint
+		);
+		const p = await e.freighter.sendPackets({
+			packets: [first.template, second.template],
+			feeRate: 1
+		});
+		const tx = decodeTx(Buffer.from(p.signedTx!, 'hex'));
+		expect(tx.txIn.length).equal(2);
+		const done = await e.freighter.waitForConfirmation(p.id);
+		const outPoints = new Set(
+			done.proofs!.map((f) => f.locator.anchorOutPoint.split(':')[0])
+		);
+		expect(outPoints.size).equal(1);
+		await handOver(e, done, first.scriptKey, first.anchorKey);
+		await handOver(e, done, second.scriptKey, second.anchorKey);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+		expect(await balance(e.freighter, 'other')).equal(30n);
+		expect(await balance(e.receiver, 'flow asset')).equal(400n);
+		expect(await balance(e.receiver, 'other')).equal(20n);
+	});
+
+	it('rejects templates that pay addresses or repeat an asset ID', async () => {
+		const e = await env(1);
+		const { template } = await toReceiver(e, 'flow asset', 10n);
+		for (const packets of [[], [template, template]])
+			try {
+				await e.freighter.queueTransfer({ packets, feeRate: 1 });
+				expect.fail('queued');
+			} catch (err) {
+				expect(isTapError(err, TapfreighterErrorCode.InvalidRequest)).equal(
+					true
+				);
+			}
+	});
+
+	it('burns by group key across two tranches with a note', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		await e.minter.queue({
+			name: 'tranche a',
+			type: AssetType.Normal,
+			amount: 100n,
+			newGroup: true
+		});
+		await e.minter.queue({
+			name: 'tranche b',
+			type: AssetType.Normal,
+			amount: 100n,
+			groupAnchor: 'tranche a'
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const groupKey = (await held(e.freighter, 'tranche a')).groupKey!;
+		const group = async (): Promise<bigint> =>
+			(await e.freighter.listBalances({ groupBy: 'groupKey' })).find(
+				(g) => g.groupKey === groupKey
+			)!.balance;
+		expect(await group()).equal(200n);
+		const burn = await e.freighter.burn({
+			groupKey: Buffer.from(groupKey, 'hex'),
+			amount: 150n,
+			feeRate: 1,
+			note: 'supply cut'
+		});
+		await e.freighter.waitForConfirmation(burn.id);
+		expect(await group()).equal(50n);
+		const [view] = await e.freighter.listBurns();
+		expect(view).to.include({ groupKey, amount: 150n, note: 'supply cut' });
+		const burnt = (await e.freighter.listAssets()).filter(
+			(a) =>
+				a.groupKey === groupKey &&
+				isBurn(decodeAsset(Buffer.from(a.asset, 'hex')))
+		);
+		expect(new Set(burnt.map((a) => a.assetId)).size).equal(2);
+		expect(burnt.reduce((s, a) => s + BigInt(a.amount), 0n)).equal(150n);
+	});
+
+	it('burns only the requested amount when selection takes a tranche it does not need', async function () {
+		this.timeout(30_000);
+		const e = await env(1);
+		await e.minter.queue({
+			name: 'tranche a',
+			type: AssetType.Normal,
+			amount: 100n,
+			newGroup: true
+		});
+		await e.minter.queue({
+			name: 'tranche b',
+			type: AssetType.Normal,
+			amount: 100n,
+			groupAnchor: 'tranche a'
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const groupKey = (await held(e.freighter, 'tranche a')).groupKey!;
+		// Received in this order, A40, B20 and A60 are selected together for
+		// 100, which A alone covers.
+		for (const [name, amount] of [
+			['tranche a', 40n],
+			['tranche b', 20n],
+			['tranche a', 60n]
+		] as const) {
+			const addr = await e.receiver.createAddress({
+				genesis: decodeAsset(
+					Buffer.from((await held(e.freighter, name)).asset, 'hex')
+				).genesis,
+				groupKey: Buffer.from(groupKey, 'hex'),
+				amount,
+				proofCourierAddr: 'universerpc://localhost:10029'
+			});
+			const sent = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			await e.freighter.waitForConfirmation(sent.id);
+			await e.receiver.receive(addr);
+		}
+		const burn = await e.receiver.burn({
+			groupKey: Buffer.from(groupKey, 'hex'),
+			amount: 100n,
+			feeRate: 1
+		});
+		await e.receiver.waitForConfirmation(burn.id);
+		const group = (await e.receiver.listBalances({ groupBy: 'groupKey' })).find(
+			(g) => g.groupKey === groupKey
+		)!;
+		expect(group.balance).equal(20n);
+		const burnt = (await e.receiver.listAssets()).filter((a) =>
+			isBurn(decodeAsset(Buffer.from(a.asset, 'hex')))
+		);
+		expect(burnt.reduce((s, a) => s + BigInt(a.amount), 0n)).equal(100n);
+	});
+
+	it('cancels a transfer whose signed packets fail to save', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const inner = e.cfg.stores.parcels;
+		let failing = false;
+		const parcels: SendParcelStore = {
+			getParcel: (id) => inner.getParcel(id),
+			listParcels: () => inner.listParcels(),
+			putParcel: async (p: SendParcel): Promise<void> => {
+				await inner.putParcel(p);
+				if (failing) {
+					failing = false;
+					throw new Error('disk');
+				}
+			}
+		};
+		const freighter = new Freighter({
+			...e.cfg,
+			stores: { ...e.cfg.stores, parcels }
+		});
+		const { template } = await toReceiver(e, 'flow asset', 300n);
+		const { parcel, packets } = await freighter.fundPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		for (const pkt of packets) await signVirtualTransaction(pkt, e.cfg.signer);
+		failing = true;
+		try {
+			await freighter.anchorSignedPackets(parcel.id, packets);
+			expect.fail('anchored');
+		} catch (err) {
+			expect((err as Error).message).equal('disk');
+		}
+		expect((await freighter.getParcel(parcel.id)).state).equal(
+			SendState.Cancelled
+		);
+		expect(await freighter.resume()).deep.equal([]);
+		expect(await balance(freighter, 'flow asset')).equal(1000n);
+	});
+
+	it('does not count an output paid to the recipient descriptors as its own', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const a = await held(e.freighter, 'flow asset');
+		const scriptKey = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const anchorKey = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const template = forInteractiveSend(
+			Buffer.from(a.assetId, 'hex'),
+			400n,
+			{
+				pubKey: bip86ScriptKey(scriptKey.pubKey),
+				tweakedScriptKey: {
+					rawKey: toPsbtKeyDescriptor(scriptKey),
+					tweak: Buffer.alloc(0)
+				}
+			},
+			0n,
+			0n,
+			0,
+			toPsbtKeyDescriptor(anchorKey),
+			decodeAsset(Buffer.from(a.asset, 'hex')).version,
+			'taprt'
+		);
+		const p = await e.freighter.sendPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		const done = await e.freighter.waitForConfirmation(p.id);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+		await handOver(e, done, scriptKey, anchorKey);
+		expect(await balance(e.receiver, 'flow asset')).equal(400n);
+	});
+
+	it('finishes a send whose recipient anchor uses a BIP 86 derivation path', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const { template } = await toReceiver(e, 'flow asset', 400n);
+		const [out] = template.outputs;
+		const bip86 = [86, 1, 0].map((i) => i + 0x80000000).concat([0, 0]);
+		out.anchorOutputBip32Derivation[0].bip32Path = bip86;
+		out.anchorOutputTaprootBip32Derivation[0].bip32Path = [...bip86];
+		const p = await e.freighter.sendPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		const done = await e.freighter.waitForConfirmation(p.id);
+		expect(done.state).equal(SendState.Complete);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+	});
+
+	it('puts change after every template output when templates pay separate outputs', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		await e.minter.queue({
+			name: 'other',
+			type: AssetType.Normal,
+			amount: 50n
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const first = await toReceiver(e, 'flow asset', 400n);
+		const second = await toReceiver(e, 'other', 20n, undefined, 1);
+		const p = await e.freighter.sendPackets({
+			packets: [first.template, second.template],
+			feeRate: 1
+		});
+		const done = await e.freighter.waitForConfirmation(p.id);
+		await handOver(e, done, first.scriptKey, first.anchorKey);
+		await handOver(e, done, second.scriptKey, second.anchorKey);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+		expect(await balance(e.freighter, 'other')).equal(30n);
+		expect(await balance(e.receiver, 'flow asset')).equal(400n);
+		expect(await balance(e.receiver, 'other')).equal(20n);
+	});
+
+	it('refuses templates that share an anchor output but differ on its tapscript sibling', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		await e.minter.queue({
+			name: 'other',
+			type: AssetType.Normal,
+			amount: 50n
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const first = await toReceiver(e, 'flow asset', 400n);
+		const second = await toReceiver(e, 'other', 20n);
+		for (const { template } of [first, second]) {
+			const [out] = template.outputs;
+			out.anchorOutputInternalKey = undefined;
+			out.anchorOutputBip32Derivation = [];
+			out.anchorOutputTaprootBip32Derivation = [];
+		}
+		second.template.outputs[0].anchorOutputTapscriptSibling = preimageFromLeaf(
+			Buffer.from([0x51])
+		);
+		try {
+			await e.freighter.sendPackets({
+				packets: [first.template, second.template],
+				feeRate: 1
+			});
+			expect.fail('sent');
+		} catch (err) {
+			expect(isTapError(err, TapfreighterErrorCode.InvalidRequest)).equal(true);
+		}
+		expect(await balance(e.freighter, 'flow asset')).equal(1000n);
+	});
+
+	it('refuses a template whose outputs share an anchor output but differ on its tapscript sibling', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const { template } = await toReceiver(e, 'flow asset', 400n);
+		const other = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		template.outputs.push({
+			...template.outputs[0],
+			amount: 600n,
+			scriptKey: { pubKey: bip86ScriptKey(other.pubKey) },
+			anchorOutputTapscriptSibling: preimageFromLeaf(Buffer.from([0x51]))
+		});
+		for (const out of template.outputs) {
+			out.anchorOutputInternalKey = undefined;
+			out.anchorOutputBip32Derivation = [];
+			out.anchorOutputTaprootBip32Derivation = [];
+		}
+		try {
+			await e.freighter.sendPackets({ packets: [template], feeRate: 1 });
+			expect.fail('sent');
+		} catch (err) {
+			expect(isTapError(err, TapfreighterErrorCode.InvalidRequest)).equal(true);
+		}
+		expect(await balance(e.freighter, 'flow asset')).equal(1000n);
+	});
+
+	it('does not count an output as its own when its local descriptors do not derive its keys', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const a = await held(e.freighter, 'flow asset');
+		const foreign = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const stale = await e.cfg.keyRing.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
+		const anchorKey = await e.cfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const template = forInteractiveSend(
+			Buffer.from(a.assetId, 'hex'),
+			400n,
+			{
+				pubKey: bip86ScriptKey(foreign.pubKey),
+				tweakedScriptKey: {
+					rawKey: toPsbtKeyDescriptor(stale),
+					tweak: Buffer.alloc(0)
+				}
+			},
+			0n,
+			0n,
+			0,
+			toPsbtKeyDescriptor(anchorKey),
+			decodeAsset(Buffer.from(a.asset, 'hex')).version,
+			'taprt'
+		);
+		const p = await e.freighter.sendPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(p.id);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+		const out = (await e.freighter.listAssets()).find(
+			(r) => r.scriptKey === bip86ScriptKey(foreign.pubKey).toString('hex')
+		)!;
+		expect(out.watchOnly).equal(true);
+	});
+
+	it('refuses a burn naming both or neither of an asset ID and a group key', async () => {
+		const e = await env(1);
+		const a = await held(e.freighter, 'flow asset');
+		for (const req of [
+			{ amount: 1n, feeRate: 1 },
+			{
+				assetId: Buffer.from(a.assetId, 'hex'),
+				groupKey: Buffer.alloc(33, 2),
+				amount: 1n,
+				feeRate: 1
+			}
+		])
+			try {
+				await e.freighter.queueBurn(req);
+				expect.fail('queued');
+			} catch (err) {
+				expect(isTapError(err, TapfreighterErrorCode.InvalidRequest)).equal(
+					true
+				);
+			}
 	});
 });

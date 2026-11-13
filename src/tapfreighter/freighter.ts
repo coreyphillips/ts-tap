@@ -17,12 +17,15 @@ import {
 	decodeAsset,
 	decodeGenesis,
 	encodeAsset,
-	encodeGenesis
+	encodeGenesis,
+	encodePrevId
 } from '../asset/codec';
+import type { Asset } from '../asset/types';
 import { assetId } from '../asset/commitment';
 import { formatOutPoint, parseOutPoint } from '../asset/genesis';
 import { isBurn, isUnSpendable } from '../asset/predicates';
 import { TapCommitment } from '../commitment/tap-commitment';
+import { encodeTapscriptPreimage } from '../commitment/tapscript';
 import { fromPsbtKeyDescriptor, toPsbtKeyDescriptor } from '../keychain';
 import { networkActivationHeight } from '../proof/activation';
 import { placeholderBlock, type AnchorBlock } from '../proof/create';
@@ -66,6 +69,7 @@ import {
 import {
 	TAPROOT_ASSETS_KEY_FAMILY,
 	type AssetStore,
+	type KeyRecord,
 	type OwnedAssetRecord
 } from '../tapgarden/interface';
 import { findAsset, queryAssets } from '../tapgarden/query';
@@ -89,6 +93,7 @@ import {
 	fromAddresses,
 	keyDescFromBip32Derivation,
 	ownershipProofPacket,
+	VOutputType,
 	type TweakedScriptKey,
 	type VOutput,
 	type VPacket
@@ -99,11 +104,13 @@ import {
 	createOutputCommitments,
 	createPassiveAssets,
 	createProofSuffix,
+	hasSplitCommitment,
 	isPrunable,
 	prepareAnchoringTemplate,
 	prepareBurnPacket,
 	prepareOutputAssets,
 	signVirtualTransaction,
+	splitRootOutput,
 	updateTaprootOutputKeys,
 	validateAnchorInputs,
 	validateAnchorOutputs,
@@ -142,7 +149,8 @@ import {
 	type ReceiveRecord,
 	type ReceiveStore,
 	type SendParcel,
-	type SendRequest
+	type SendRequest,
+	type TransferRequest
 } from './interface';
 
 const hex = (b: Buffer): string => b.toString('hex');
@@ -193,6 +201,102 @@ const locatorOf = (p: Proof): ProofLocator => ({
 	anchorOutPoint: formatOutPoint(proofOutPoint(p)),
 	...(p.asset.groupKey ? { groupKey: hex(p.asset.groupKey.groupPubKey) } : {})
 });
+
+const signingOutput = (pkt: VPacket): VOutput | undefined =>
+	hasSplitCommitment(pkt) ? splitRootOutput(pkt) : pkt.outputs[0];
+const isSigned = (pkt: VPacket): boolean => {
+	const w = signingOutput(pkt)?.asset?.prevWitnesses ?? [];
+	return w.length > 0 && w.every((x) => x.txWitness.length > 0);
+};
+const withoutWitnesses = (a: Asset): Asset => ({
+	...a,
+	prevWitnesses: a.prevWitnesses.map((w) => ({
+		...w,
+		txWitness: [],
+		...(w.splitCommitment
+			? {
+					splitCommitment: {
+						...w.splitCommitment,
+						rootAsset: withoutWitnesses(w.splitCommitment.rootAsset)
+					}
+			  }
+			: {})
+	}))
+});
+const unsignedBytes = (a?: Asset): string =>
+	a ? hex(encodeAsset(withoutWitnesses(a))) : '';
+/**
+ * Copies the signed output assets of `signed` into `funded`, refusing any
+ * change beyond witnesses. Inputs, proofs and derivations stay the funded ones.
+ */
+const adoptWitnesses = (funded: VPacket, signed: VPacket): void => {
+	const same =
+		signed.inputs.length === funded.inputs.length &&
+		signed.inputs.every((input, i) =>
+			encodePrevId(input.prevId).equals(encodePrevId(funded.inputs[i].prevId))
+		) &&
+		signed.outputs.length === funded.outputs.length &&
+		signed.outputs.every(
+			(o, i) =>
+				unsignedBytes(o.asset) === unsignedBytes(funded.outputs[i].asset) &&
+				unsignedBytes(o.splitAsset) ===
+					unsignedBytes(funded.outputs[i].splitAsset)
+		);
+	if (!same)
+		fail(E.InvalidRequest, 'signed packet differs from the funded packet');
+	funded.outputs.forEach((o, i) => {
+		o.asset = signed.outputs[i].asset;
+		o.splitAsset = signed.outputs[i].splitAsset;
+	});
+};
+const sibling = (o: VOutput): string =>
+	o.anchorOutputTapscriptSibling
+		? hex(encodeTapscriptPreimage(o.anchorOutputTapscriptSibling))
+		: '';
+/**
+ * Funding gives an output with no anchor key the key and sibling of another
+ * output at its index, so a sibling that disagrees would be dropped silently.
+ */
+const checkSiblings = (templates: VPacket[]): void => {
+	const seen = new Map<number, string>();
+	for (const t of templates)
+		for (const o of t.outputs) {
+			const prior = seen.get(o.anchorOutputIndex);
+			if (prior === undefined) seen.set(o.anchorOutputIndex, sibling(o));
+			else if (prior !== sibling(o))
+				fail(E.InvalidRequest, 'outputs differ on an anchor tapscript sibling');
+		}
+};
+/**
+ * Funding derives an anchor key for each output its template left without
+ * one, such as change, separately for each template. The packets of one
+ * transfer share their anchor outputs, so the first key derived for an
+ * output index serves every packet.
+ */
+const shareAnchors = (packets: VPacket[], templates: VPacket[]): void => {
+	const named = new Set(
+		templates.flatMap((t) =>
+			t.outputs
+				.filter((o) => o.anchorOutputInternalKey)
+				.map((o) => o.anchorOutputIndex)
+		)
+	);
+	const first = new Map<number, VOutput>();
+	for (const pkt of packets)
+		for (const o of pkt.outputs) {
+			if (named.has(o.anchorOutputIndex)) continue;
+			const prior = first.get(o.anchorOutputIndex);
+			if (!prior) {
+				first.set(o.anchorOutputIndex, o);
+				continue;
+			}
+			o.anchorOutputInternalKey = prior.anchorOutputInternalKey;
+			o.anchorOutputBip32Derivation = prior.anchorOutputBip32Derivation;
+			o.anchorOutputTaprootBip32Derivation =
+				prior.anchorOutputTaprootBip32Derivation;
+			o.anchorOutputTapscriptSibling = prior.anchorOutputTapscriptSibling;
+		}
+};
 
 const byCreation = (
 	x: { createdAt?: number },
@@ -418,10 +522,115 @@ export class Freighter {
 				state: SendState.StartHandleAddrParcel,
 				addresses: req.addresses.map(encodeAddress),
 				...(req.amounts ? { amounts: req.amounts.map(String) } : {}),
-				feeRate: req.feeRate
+				feeRate: req.feeRate,
+				...(req.label !== undefined ? { label: req.label } : {})
 			};
 			return this.enqueue(p);
 		});
+	}
+	/** Enqueues a packet transfer without funding, signing or broadcasting it. */
+	queueTransfer(req: TransferRequest): Promise<SendParcel> {
+		return this.locked(async () => {
+			if (
+				req.packets.length === 0 ||
+				!Number.isFinite(req.feeRate) ||
+				req.feeRate <= 0
+			)
+				fail(E.InvalidRequest);
+			const ids = new Set<string>();
+			for (const t of req.packets) {
+				const id = t.inputs[0]?.prevId.id;
+				if (
+					t.inputs.length !== 1 ||
+					id?.length !== 32 ||
+					id.equals(Buffer.alloc(32)) ||
+					ids.has(hex(id))
+				)
+					fail(
+						E.InvalidRequest,
+						'each template must name one asset ID no other template names'
+					);
+				ids.add(hex(id));
+				if (t.chainParamsHrp !== this.hrp)
+					fail(E.InvalidRequest, 'template network');
+				const paid = t.outputs.filter((o) => o.type !== VOutputType.SplitRoot);
+				if (
+					!paid.length ||
+					paid.some((o) => o.amount <= 0n) ||
+					t.outputs.some((o) => !o.interactive || o.address)
+				)
+					fail(
+						E.InvalidRequest,
+						'templates pay interactive outputs to script keys, send() pays addresses'
+					);
+			}
+			return this.enqueue({
+				id: await this.newParcelId(),
+				state: SendState.StartHandleAddrParcel,
+				addresses: [],
+				feeRate: req.feeRate,
+				templates: req.packets.map((t) => hex(encodePacket(t))),
+				...(req.label !== undefined ? { label: req.label } : {})
+			});
+		});
+	}
+	/**
+	 * Funds, signs and broadcasts packet templates, as tapd's
+	 * FundVirtualPsbt, SignVirtualPsbt and AnchorVirtualPsbts. Call
+	 * waitForConfirmation to store the proofs. The recipients' proofs are in
+	 * the parcel and the proof store, for the caller to hand over. A transfer
+	 * that fails before Broadcast is cancelled before it throws.
+	 */
+	async sendPackets(req: TransferRequest): Promise<SendParcel> {
+		return this.dispatch((await this.queueTransfer(req)).id);
+	}
+	/**
+	 * Funds packet templates and stops before signing, as tapd's
+	 * FundVirtualPsbt. The returned packets are the active ones followed by
+	 * the passive ones. Sign any of them outside the library and pass them all
+	 * to anchorSignedPackets. Until then the parcel holds its inputs, and
+	 * resume() would sign it with the configured signer; cancel() abandons it.
+	 */
+	async fundPackets(
+		req: TransferRequest
+	): Promise<{ parcel: SendParcel; packets: VPacket[] }> {
+		const parcel = await this.dispatch(
+			(await this.queueTransfer(req)).id,
+			SendState.VirtualSign
+		);
+		return { parcel, packets: this.packets(parcel) };
+	}
+	/**
+	 * Anchors and broadcasts the packets fundPackets() returned, as tapd's
+	 * AnchorVirtualPsbts. Only their signed output assets are used, and those
+	 * must differ from the funded ones in witnesses alone. Packets still
+	 * unsigned are signed with the configured signer, and every witness is
+	 * verified before broadcast. A mismatch is rejected and leaves the parcel
+	 * as it was. A failure after that cancels it, as for send().
+	 */
+	async anchorSignedPackets(
+		id: string,
+		signed: readonly VPacket[]
+	): Promise<SendParcel> {
+		await this.locked(async () => {
+			const p = await this.getParcel(id);
+			if (p.state !== SendState.VirtualSign)
+				fail(E.InvalidState, `${id} is not waiting for signed packets`);
+			const funded = this.packets(p);
+			if (signed.length !== funded.length)
+				fail(E.InvalidRequest, 'one signed packet per funded packet');
+			funded.forEach((pkt, i) => adoptWitnesses(pkt, signed[i]));
+			p.packets = funded.map((pkt) => hex(encodePacket(pkt)));
+			// The write may have stored the signed packets before failing, and
+			// resume() would then broadcast a transfer the caller saw fail.
+			try {
+				await this.save(p);
+			} catch (error) {
+				await this.abandon(id, false, error);
+				throw error;
+			}
+		}, `send:${id}`);
+		return this.dispatch(id);
 	}
 	/**
 	 * A write that stores the parcel and then rejects leaves the caller no id
@@ -448,7 +657,9 @@ export class Freighter {
 	async queueBurn(req: BurnRequest): Promise<SendParcel> {
 		return this.locked(async () => {
 			if (
-				req.assetId.length !== 32 ||
+				(req.assetId === undefined) === (req.groupKey === undefined) ||
+				(req.assetId && req.assetId.length !== 32) ||
+				(req.groupKey && req.groupKey.length !== 33) ||
 				req.amount <= 0n ||
 				!Number.isFinite(req.feeRate) ||
 				req.feeRate <= 0
@@ -459,7 +670,13 @@ export class Freighter {
 				state: SendState.StartHandleAddrParcel,
 				addresses: [],
 				feeRate: req.feeRate,
-				burn: { assetId: hex(req.assetId), amount: req.amount.toString() }
+				burn: {
+					...(req.assetId
+						? { assetId: hex(req.assetId) }
+						: { groupKey: hex(req.groupKey!) }),
+					amount: req.amount.toString(),
+					...(req.note !== undefined ? { note: req.note } : {})
+				}
 			};
 			return this.enqueue(p);
 		});
@@ -473,10 +690,13 @@ export class Freighter {
 	 * queued would let resume() pay twice. Failing and cancelling share one
 	 * lock so nothing advances the parcel in between.
 	 */
-	private dispatch(id: string): Promise<SendParcel> {
+	private dispatch(
+		id: string,
+		target: SendState = SendState.WaitTxConf
+	): Promise<SendParcel> {
 		return this.locked(async () => {
 			try {
-				return await this.step(id, SendState.WaitTxConf);
+				return await this.step(id, target);
 			} catch (error) {
 				await this.abandon(id, false, error);
 				throw error;
@@ -743,7 +963,19 @@ export class Freighter {
 	private async select(p: SendParcel): Promise<void> {
 		const addrs = p.addresses.map((a) => decodeAddress(a));
 		const needs = new Map<string, bigint>();
-		if (p.burn) needs.set(p.burn.assetId, BigInt(p.burn.amount));
+		if (p.burn)
+			needs.set(
+				p.burn.groupKey ? `group:${p.burn.groupKey}` : p.burn.assetId!,
+				BigInt(p.burn.amount)
+			);
+		const templates = (p.templates ?? []).map((t) => decodePacket(unhex(t)));
+		for (const t of templates)
+			needs.set(
+				hex(t.inputs[0].prevId.id),
+				t.outputs
+					.filter((o) => o.type !== VOutputType.SplitRoot)
+					.reduce((sum, o) => sum + o.amount, 0n)
+			);
 		for (const [index, a] of addrs.entries()) {
 			const k =
 				a.groupKey && a.assetId.equals(Buffer.alloc(32))
@@ -822,24 +1054,48 @@ export class Freighter {
 				? { anchorKey: keyFromRecord(a.anchorKeyDescriptor) }
 				: {})
 		}));
-		let template: VPacket;
+		const byId = new Map<string, typeof chosen>();
+		for (const c of chosen) {
+			const id = hex(assetId(c.proof.asset));
+			byId.set(id, [...(byId.get(id) ?? []), c]);
+		}
+		let funding: { template: VPacket; inputs: typeof chosen }[];
 		if (p.burn) {
 			const key = await this.cfg.keyRing.deriveNextKey(
 				TAPROOT_ASSETS_KEY_FAMILY
 			);
-			template = forInteractiveSend(
-				unhex(p.burn.assetId),
-				BigInt(p.burn.amount),
-				{ pubKey: bip86ScriptKey(key.pubKey) },
-				0n,
-				0n,
-				0,
-				toPsbtKeyDescriptor(key),
-				chosen[0].proof.asset.version,
-				this.hrp
-			);
+			// One burn per asset ID, in selection order, so a group burn takes
+			// the whole of each tranche but the last. A tranche selection
+			// overshot into is left nothing to burn, and is not spent: funding
+			// would make its coins a lone output that the burn then takes.
+			let left = BigInt(p.burn.amount);
+			funding = [...byId].flatMap(([id, inputs]) => {
+				const held = inputs.reduce((s, c) => s + c.proof.asset.amount, 0n);
+				const amount = held < left ? held : left;
+				left -= amount;
+				if (amount === 0n) return [];
+				return {
+					template: forInteractiveSend(
+						unhex(id),
+						amount,
+						{ pubKey: bip86ScriptKey(key.pubKey) },
+						0n,
+						0n,
+						0,
+						toPsbtKeyDescriptor(key),
+						inputs[0].proof.asset.version,
+						this.hrp
+					),
+					inputs
+				};
+			});
+		} else if (templates.length) {
+			funding = templates.map((template) => ({
+				template,
+				inputs: byId.get(hex(template.inputs[0].prevId.id)) ?? []
+			}));
 		} else {
-			template = fromAddresses(addrs, 1);
+			const template = fromAddresses(addrs, 1);
 			if (p.amounts)
 				for (const out of template.outputs) {
 					if (out.address) {
@@ -847,17 +1103,41 @@ export class Freighter {
 						out.amount = BigInt(p.amounts[index]);
 					}
 				}
+			funding = [{ template, inputs: chosen }];
 		}
-		const active = await createFundedPacketWithInputs(
-			template,
-			chosen,
-			this.cfg.keyRing
+		// Funding puts change after its own template's outputs, which can be
+		// another template's recipient output. Change goes after all of them.
+		const last = (t: VPacket): number =>
+			Math.max(...t.outputs.map((o) => o.anchorOutputIndex));
+		const change = Math.max(...funding.map((f) => last(f.template))) + 1;
+		checkSiblings(funding.map((f) => f.template));
+		const active: VPacket[] = [];
+		for (const f of funding) {
+			const funded = await createFundedPacketWithInputs(
+				f.template,
+				f.inputs,
+				this.cfg.keyRing
+			);
+			if (!f.template.outputs.some((o) => o.type === VOutputType.SplitRoot))
+				for (const pkt of funded)
+					for (const o of pkt.outputs)
+						if (o.anchorOutputIndex === last(f.template) + 1)
+							o.anchorOutputIndex = change;
+			active.push(...funded);
+		}
+		shareAnchors(
+			active,
+			funding.map((f) => f.template)
 		);
 		for (const pkt of active) {
 			if (p.burn) prepareBurnPacket(pkt);
 			else prepareOutputAssets(pkt);
 		}
-		const anchorIds = new Set(selected.map((a) => a.anchorOutPoint));
+		const anchorIds = new Set(
+			funding.flatMap((f) =>
+				f.inputs.map((c) => formatOutPoint(proofOutPoint(c.proof)))
+			)
+		);
 		// Spent records stay: a tombstone or burn is still in its anchor's
 		// commitment.
 		const anchored: OwnedAssetRecord[] = [];
@@ -950,8 +1230,10 @@ export class Freighter {
 		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
 		await this.reserve(p);
 		const packets = this.packets(p);
+		// anchorSignedPackets() stores packets signed elsewhere. outputProofs()
+		// runs their witnesses through the VM before broadcast.
 		for (const pkt of packets)
-			await signVirtualTransaction(pkt, this.cfg.signer);
+			if (!isSigned(pkt)) await signVirtualTransaction(pkt, this.cfg.signer);
 		const commitments = createOutputCommitments(packets, {
 			spenderLeaves: true
 		});
@@ -1220,6 +1502,20 @@ export class Freighter {
 		for (const a of p.inputs ?? []) inputs.push((await this.asset(a)) ?? a);
 		const records: OwnedAssetRecord[] = [];
 		const proofs: NonNullable<SendParcel['proofs']> = [];
+		// A caller's template can carry the recipient's descriptors, or this
+		// wallet's descriptors for keys the output does not use.
+		const local = async (
+			d: TweakedScriptKey['rawKey'] | undefined,
+			want: Buffer,
+			derive = (k: Buffer): Buffer => k
+		): Promise<KeyRecord | undefined> => {
+			if (!d || !derive(d.pubKey).subarray(1).equals(want.subarray(1)))
+				return undefined;
+			const key = fromPsbtKeyDescriptor(d);
+			return (await this.cfg.keyRing.isLocalKey(key))
+				? keyRecord(key)
+				: undefined;
+		};
 		const built = await this.outputProofs(p, {
 			header: decodeBlockHeader(unhex(stored.header)),
 			height: stored.height,
@@ -1261,14 +1557,24 @@ export class Freighter {
 				(a) =>
 					a.assetId === locator.assetId && a.scriptKey === locator.scriptKey
 			);
-			const script = output.scriptKey.tweakedScriptKey?.rawKey;
-			const anchor = output.anchorOutputBip32Derivation[0];
-			const scriptKeyDescriptor = script
-				? keyRecord(fromPsbtKeyDescriptor(script))
-				: received?.scriptKey ?? existing?.scriptKeyDescriptor;
-			const anchorKeyDescriptor = anchor
-				? keyRecord(fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor)))
-				: received?.anchorKey;
+			const derivation = output.anchorOutputBip32Derivation[0];
+			let anchor: TweakedScriptKey['rawKey'] | undefined;
+			try {
+				anchor = derivation && keyDescFromBip32Derivation(derivation);
+			} catch {
+				// A recipient's path need not follow this wallet's scheme, so the
+				// anchor is not ours. Throwing here would strand a confirmed send.
+			}
+			const tweaked = output.scriptKey.tweakedScriptKey;
+			const scriptKeyDescriptor =
+				(await local(tweaked?.rawKey, proof.asset.scriptKey, (k) =>
+					taprootOutputKey(k, tweaked!.tweak)
+				)) ??
+				received?.scriptKey ??
+				existing?.scriptKeyDescriptor;
+			const anchorKeyDescriptor =
+				(await local(anchor, proof.inclusionProof.internalKey)) ??
+				received?.anchorKey;
 			const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
 			const scriptKeyTweak = output.scriptKey.tweakedScriptKey?.tweak.length
 				? hex(output.scriptKey.tweakedScriptKey.tweak)
