@@ -24,6 +24,32 @@ export const outPointKey = (op: OutPoint): string =>
 const samePoint = (a: OutPoint, b: OutPoint): boolean =>
 	a.index === b.index && a.hash.equals(b.hash);
 
+const sharedInputs = (versions: readonly MsgTx[]): OutPoint[] =>
+	versions.length === 0
+		? []
+		: versions[0].txIn
+				.map((i) => i.prevOut)
+				.filter((op) =>
+					versions.every((v) => v.txIn.some((i) => samePoint(i.prevOut, op)))
+				);
+
+/**
+ * Whether any confirmed transaction, one of `versions` or not, spent an
+ * input every version spends. Then a rejected broadcast is explained, and
+ * watchVersions settles it. Always false for a chain without confirmedSpend.
+ */
+export const sharedInputSpent = async (
+	chain: ChainBridge,
+	versions: readonly MsgTx[],
+	scripts: ReadonlyMap<string, Buffer> = new Map()
+): Promise<boolean> => {
+	if (!chain.confirmedSpend) return false;
+	for (const op of sharedInputs(versions))
+		if (await chain.confirmedSpend(op, scripts.get(outPointKey(op))))
+			return true;
+	return false;
+};
+
 /**
  * The txid (hash byte order, hex) of a transaction that is none of
  * `versions`, spent an input every version spends, and is `depth` deep.
@@ -38,13 +64,8 @@ export const findConflict = async (
 ): Promise<string | undefined> => {
 	if (!chain.confirmedSpend || versions.length === 0) return undefined;
 	const ours = new Set(versions.map((v) => txid(v).toString('hex')));
-	const shared = versions[0].txIn
-		.map((i) => i.prevOut)
-		.filter((op) =>
-			versions.every((v) => v.txIn.some((i) => samePoint(i.prevOut, op)))
-		);
 	let tip: number | undefined;
-	for (const op of shared) {
+	for (const op of sharedInputs(versions)) {
 		const spend = await chain.confirmedSpend(op, scripts.get(outPointKey(op)));
 		if (!spend) continue;
 		const id = spend.txid.toString('hex');

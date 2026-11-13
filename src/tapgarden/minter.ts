@@ -53,6 +53,7 @@ import {
 	DEFAULT_CONFLICT_CHECK_INTERVAL,
 	displayTxid,
 	findConflict,
+	sharedInputSpent,
 	Wakers,
 	watchVersions,
 	type VersionsOutcome
@@ -693,13 +694,20 @@ export class Minter {
 		const b = await this.getBatch(id);
 		if (b.state !== BatchState.Broadcast || outcome.kind === 'woken') return;
 		const versions = this.versions(b);
+		if (outcome.kind === 'conflict') {
+			// Checked again against every version stored now: an input only
+			// the watched versions shared does not stop a later one confirming.
+			const conflict = await findConflict(
+				this.cfg.chain,
+				versions.map((v) => decodeTx(unhex(v.signedTx))),
+				this.depth
+			);
+			if (conflict) await this.giveUp(b, conflict);
+			return;
+		}
 		const match = versions.find(
 			(v) => hex(txid(decodeTx(unhex(v.signedTx)))) === outcome.txid
 		);
-		if (outcome.kind === 'conflict') {
-			if (!match) await this.giveUp(b, outcome.txid);
-			return;
-		}
 		if (!match) return;
 		const g = this.genesisOf(b);
 		const rest = versions.filter((v) => v !== match);
@@ -745,12 +753,19 @@ export class Minter {
 					break;
 				case BatchState.Broadcast:
 					// The transaction may have left the mempool since a previous
-					// call sent it, and nothing else sends it again. Once bumped,
-					// an earlier version may have confirmed and the current one
-					// be rejected, so the wait decides.
+					// call sent it, and nothing else sends it again. A rejection
+					// is left to the wait once bumped, or once a confirmed spend
+					// of an input every version shares explains it: a version
+					// may have confirmed, and the wait recognises that and
+					// conflicts alike.
 					if (!sent && rebroadcast)
-						await this.publish(b).catch((error) => {
-							if (!this.genesisOf(b).replaced?.length) throw error;
+						await this.publish(b).catch(async (error) => {
+							if (this.genesisOf(b).replaced?.length) return;
+							const spent = await sharedInputSpent(
+								this.cfg.chain,
+								this.versions(b).map((v) => decodeTx(unhex(v.signedTx)))
+							).catch(() => false);
+							if (!spent) throw error;
 						});
 					// advance() waits outside the lock.
 					return;

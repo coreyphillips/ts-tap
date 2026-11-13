@@ -36,10 +36,37 @@ const hexId = (tx: MsgTx): string => txid(tx).toString('hex');
 class Wallet extends FakeWallet implements TransferWallet {
 	released: string[] = [];
 	moveGenesis = false;
+	/** Funds with one fee input, and has each bump replace it. */
+	feeInput = false;
+	reject?: Error;
+	async broadcast(tx: MsgTx): Promise<void> {
+		if (this.reject) throw this.reject;
+		return super.broadcast(tx);
+	}
 	async fundTransfer(
 		template: AnchorTemplate
 	): Promise<{ psbt: string; template: AnchorTemplate }> {
-		return { psbt: encodeTx(template.tx).toString('hex'), template };
+		if (!this.feeInput)
+			return { psbt: encodeTx(template.tx).toString('hex'), template };
+		return this.bumpTransfer(template, 1);
+	}
+	async fundChild(
+		parent: MsgTx,
+		assetOutputs: readonly number[]
+	): Promise<MsgTx> {
+		return {
+			version: 2,
+			lockTime: 0,
+			txIn: [
+				{
+					prevOut: { hash: txid(parent), index: assetOutputs.length },
+					signatureScript: Buffer.alloc(0),
+					witness: [],
+					sequence: 0xffffffff
+				}
+			],
+			txOut: [{ value: 1000n, pkScript: Buffer.alloc(34, 1) }]
+		};
 	}
 	async signTransfer(psbt: string): Promise<MsgTx> {
 		const tx = decodeTx(Buffer.from(psbt, 'hex'));
@@ -52,18 +79,21 @@ class Wallet extends FakeWallet implements TransferWallet {
 	): Promise<{ psbt: string; template: AnchorTemplate }> {
 		const prevOut = { hash: hash(`fee ${feeRate}`), index: 0 };
 		const tx = decodeTx(encodeTx(template.tx));
+		const funded = this.feeInput && feeRate > 1;
+		if (funded) tx.txIn.pop();
 		tx.txIn.push({
 			prevOut,
 			signatureScript: Buffer.alloc(0),
 			witness: [],
 			sequence: 0xfffffffd
 		});
+		const inputs = funded ? template.inputs.slice(0, -1) : template.inputs;
 		return {
 			psbt: encodeTx(tx).toString('hex'),
 			template: {
 				...template,
 				tx,
-				inputs: [...template.inputs, { ...template.inputs[0], prevOut }]
+				inputs: [...inputs, { ...template.inputs[0], prevOut }]
 			}
 		};
 	}
@@ -363,6 +393,97 @@ describe('fee bumping', () => {
 		expect((await e.freighter.abandon(sent.id)).state).to.equal(
 			SendState.Abandoned
 		);
+	});
+
+	it('keeps waiting when a conflict spent only a fee input a later bump replaced', async () => {
+		const e = await setup();
+		e.wallet.feeInput = true;
+		const { sent, done } = await stuck(e);
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		const fee = formatOutPoint(original.txIn[original.txIn.length - 1].prevOut);
+		// Another coordinator's bump does not wake this wait, which still
+		// counts the original fee input as shared by every version.
+		const bumped = await new Freighter(e.cfg).bumpFee(sent.id, 3);
+		const replacement = decodeTx(Buffer.from(bumped.signedTx!, 'hex'));
+		expect(
+			replacement.txIn.map((i) => formatOutPoint(i.prevOut))
+		).to.not.include(fee);
+		e.chain.spends.set(fee, {
+			txid: hash('unrelated'),
+			height: await e.chain.currentHeight()
+		});
+		await new Promise((r) => setTimeout(r, 30));
+		expect((await e.freighter.getParcel(sent.id)).state).to.equal(
+			SendState.WaitTxConf
+		);
+		e.chain.allow(replacement);
+		await expectProvenIn(e, await done, replacement);
+	});
+
+	it('abandons a send whose rebroadcast a confirmed conflict rejects', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		e.chain.spends.set(formatOutPoint(original.txIn[0].prevOut), {
+			txid: hash('conflict'),
+			height: await e.chain.currentHeight()
+		});
+		e.wallet.reject = new Error('bad-txns-inputs-missingorspent');
+		try {
+			await new Freighter(e.cfg).waitForConfirmation(sent.id);
+			expect.fail('completed');
+		} catch (error) {
+			expect(isTapError(error, TapfreighterErrorCode.ParcelAbandoned)).to.equal(
+				true
+			);
+		}
+		const assets = await e.minter.listAssets();
+		expect(assets.every((a) => a.reservedBy === undefined)).to.equal(true);
+	});
+
+	it('completes on the original when a bumped parcel at Broadcast cannot rebroadcast', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		await e.freighter.bumpFee(sent.id, 5);
+		const stored = await e.cfg.stores.parcels.getParcel(sent.id);
+		await e.cfg.stores.parcels.putParcel({
+			...stored!,
+			state: SendState.Broadcast
+		});
+		e.chain.allow(original);
+		e.wallet.reject = new Error('bad-txns-inputs-missingorspent');
+		const p = await new Freighter(e.cfg).waitForConfirmation(sent.id);
+		await expectProvenIn(e, p, original);
+	});
+
+	it('broadcasts a saved CPFP child again when the send resumes', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const bumped = await e.freighter.bumpFee(sent.id, 5, { cpfp: true });
+		const child = hexId(decodeTx(Buffer.from(bumped.children![0], 'hex')));
+		const sends = (): number =>
+			e.wallet.broadcasts.filter((tx) => hexId(tx) === child).length;
+		expect(sends()).to.equal(1);
+		e.chain.evictMempool();
+		const done = new Freighter(e.cfg).waitForConfirmation(sent.id);
+		done.catch(() => undefined);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(sends()).to.equal(2);
+		e.chain.allow(decodeTx(Buffer.from(sent.signedTx!, 'hex')));
+		expect((await done).state).to.equal(SendState.Complete);
 	});
 });
 

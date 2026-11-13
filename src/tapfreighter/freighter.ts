@@ -61,6 +61,7 @@ import {
 	displayTxid,
 	findConflict,
 	outPointKey,
+	sharedInputSpent,
 	Wakers,
 	watchVersions,
 	type VersionsOutcome
@@ -791,13 +792,21 @@ export class Freighter {
 		const p = await this.getParcel(id);
 		if (p.state !== SendState.WaitTxConf || outcome.kind === 'woken') return;
 		const versions = this.versions(p);
+		if (outcome.kind === 'conflict') {
+			// Checked again against every version stored now: an input only
+			// the watched versions shared does not stop a later one confirming.
+			const conflict = await findConflict(
+				this.cfg.chain,
+				versions.map((v) => decodeTx(unhex(v.signedTx))),
+				this.depth,
+				this.inputScripts(p)
+			);
+			if (conflict) await this.giveUp(p, conflict);
+			return;
+		}
 		const match = versions.find(
 			(v) => hex(txid(decodeTx(unhex(v.signedTx)))) === outcome.txid
 		);
-		if (outcome.kind === 'conflict') {
-			if (!match) await this.giveUp(p, outcome.txid);
-			return;
-		}
 		if (!match) return;
 		const rest = versions.filter((v) => v !== match);
 		if (rest.length) p.replaced = rest;
@@ -860,7 +869,7 @@ export class Freighter {
 					await this.save(p);
 					break;
 				case SendState.Broadcast:
-					await this.broadcast(p);
+					await this.rebroadcast(p);
 					sent = true;
 					p.state = SendState.WaitTxConf;
 					await this.save(p);
@@ -868,12 +877,7 @@ export class Freighter {
 				case SendState.WaitTxConf:
 					// The transaction may have left the mempool since a
 					// previous call sent it, and nothing else sends it again.
-					// Once bumped, an earlier version may have confirmed and the
-					// current one be rejected, so the wait decides.
-					if (!sent && rebroadcast)
-						await this.broadcast(p).catch((error) => {
-							if (!p.replaced?.length) throw error;
-						});
+					if (!sent && rebroadcast) await this.rebroadcast(p);
 					// advance() waits outside the lock.
 					return p;
 				case SendState.StorePostAnchorTxConf:
@@ -1358,6 +1362,33 @@ export class Freighter {
 			throw err;
 		}
 		await this.protect(p, tx);
+	}
+	/**
+	 * Sends the current version again, then its saved CPFP children. A
+	 * rejection is left to the wait once the parcel was bumped, or once a
+	 * confirmed spend of an input every version shares explains it: a version
+	 * may have confirmed, and the wait recognises that and conflicts alike.
+	 */
+	private async rebroadcast(p: SendParcel): Promise<void> {
+		try {
+			await this.broadcast(p);
+		} catch (error) {
+			if (p.replaced?.length) return;
+			const spent = await sharedInputSpent(
+				this.cfg.chain,
+				this.versions(p).map((v) => decodeTx(unhex(v.signedTx))),
+				this.inputScripts(p)
+			).catch(() => false);
+			if (!spent) throw error;
+			return;
+		}
+		const parent = txid(decodeTx(unhex(p.signedTx!)));
+		for (const child of p.children ?? []) {
+			const tx = decodeTx(unhex(child));
+			if (!tx.txIn.some((i) => i.prevOut.hash.equals(parent))) continue;
+			// A child the network no longer accepts leaves the parent's own fee.
+			await this.cfg.wallet.broadcast(tx).catch(() => undefined);
+		}
 	}
 	private async protect(p: SendParcel, tx: MsgTx): Promise<void> {
 		if (!this.cfg.wallet.protectAnchor) return;
