@@ -7,9 +7,10 @@ export interface ChainOptions {
 	/** Default 10 minutes; a timeout leaves resumable flow state intact. */
 	timeoutMs?: number;
 	/**
-	 * A header fetched with at least this many confirmations is reused
-	 * instead of fetched again. Default 6, or `reorgSafeDepth` when set
-	 * through `createBeignetAdapter`. Shallower headers are always fetched.
+	 * A header fetched for meanBlockTimestamp() with at least this many
+	 * confirmations is reused instead of fetched again. Default 6. Through
+	 * `createBeignetAdapter`, the larger of the flows' minConfirmations and
+	 * reorgSafeDepth. Shallower headers are always fetched.
 	 */
 	headerCacheDepth?: number;
 }
@@ -19,7 +20,7 @@ export class BeignetChain implements tapfreighter.TransferChain {
 	private readonly pollIntervalMs: number;
 	private readonly timeoutMs: number;
 	private readonly headerCacheDepth: number;
-	/** Header hex by height, for headers already `headerCacheDepth` deep when fetched. */
+	/** Header hex by height for median times, kept once `headerCacheDepth` deep when fetched. */
 	private readonly headers = new Map<number, string>();
 	private tip = 0;
 	constructor(
@@ -88,7 +89,9 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		return tx.txOut[outPoint.index]?.pkScript.equals(pkScript) ?? false;
 	}
 	async verifyHeader(header: proof.BlockHeader, height: number): Promise<void> {
-		const actual = await this.header(height);
+		// Never cached: repairProof() and repairBatch() rely on this to see a
+		// reorg at any depth.
+		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
 		if (!proof.encodeBlockHeader(header).equals(Buffer.from(actual, 'hex'))) {
 			throw new TapError(
 				BeignetErrorCode.Chain,

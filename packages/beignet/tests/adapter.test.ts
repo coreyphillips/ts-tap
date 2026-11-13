@@ -1114,7 +1114,7 @@ describe('Beignet adapter with an actual Wallet', function () {
 			);
 		}
 	});
-	it('reuses only headers that were buried when fetched', async () => {
+	it("caches median-time headers only past the flows' safe depth and checks headers fresh", async () => {
 		const at = (height: number, nonce = 0): proof.BlockHeader => ({
 			version: 1,
 			prevBlock: Buffer.alloc(32, height),
@@ -1123,35 +1123,34 @@ describe('Beignet adapter with an actual Wallet', function () {
 			bits: 0x207fffff,
 			nonce
 		});
-		let tip = 100;
-		let best = at(100);
+		const replaced = new Map<number, proof.BlockHeader>();
 		let fetched = 0;
 		wallet.electrum.subscribeToHeader = async (): ReturnType<
 			Wallet['electrum']['subscribeToHeader']
-		> => ok({ height: tip, hash: '', hex: '' });
-		wallet.electrum.getBlockHex = async (): ReturnType<
-			Wallet['electrum']['getBlockHex']
-		> => {
+		> => ok({ height: 100, hash: '', hex: '' });
+		wallet.electrum.getBlockHex = async ({
+			height = 0
+		}): ReturnType<Wallet['electrum']['getBlockHex']> => {
 			fetched++;
-			return ok(proof.encodeBlockHeader(best).toString('hex'));
+			const header = replaced.get(height) ?? at(height);
+			return ok(proof.encodeBlockHeader(header).toString('hex'));
 		};
-		const chain = new BeignetChain(wallet);
+		const { chain } = createBeignetAdapter(wallet, { minConfirmations: 12 });
 		await chain.currentHeight();
-		const orphan = best;
-		await chain.verifyHeader(orphan, 100);
-		// Replaced at one confirmation, then buried past the cache depth.
-		best = at(100, 1);
-		tip = 106;
-		await chain.currentHeight();
+		// Heights 80 to 90 are 21 to 11 deep, so only 90 is fetched again.
+		await chain.meanBlockTimestamp(90);
+		const before = fetched;
+		await chain.meanBlockTimestamp(90);
+		expect(fetched - before).to.equal(1);
+		// A cached header replaced deep is still caught, as explicit repair needs.
+		replaced.set(85, at(85, 1));
 		try {
-			await chain.verifyHeader(orphan, 100);
+			await chain.verifyHeader(at(85), 85);
 			throw new Error('accepted');
 		} catch (error) {
 			expect(isTapError(error, BeignetErrorCode.Chain)).to.equal(true);
 		}
-		const before = fetched;
-		await chain.verifyHeader(best, 100);
-		expect(fetched).to.equal(before);
+		await chain.verifyHeader(at(85, 1), 85);
 	});
 	it('keeps waiting for a confirmation through failed Electrum calls', async () => {
 		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
