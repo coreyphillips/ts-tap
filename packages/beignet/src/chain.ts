@@ -164,16 +164,34 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			);
 		return { header, height, txMerkleProof: merkleProof };
 	}
+	/**
+	 * Every Electrum failure and every answer that fails a check surfaces here
+	 * as a TapError, and is retried until the deadline: a dropped connection,
+	 * or a block replaced between the merkle and header requests, usually
+	 * clears by the next tick. Any other error is a bug and is rethrown.
+	 */
 	private async poll<T>(read: () => Promise<T | undefined>): Promise<T> {
 		const deadline = Date.now() + this.timeoutMs;
+		let last: TapError | undefined;
 		do {
-			const result = await read();
-			if (result !== undefined) return result;
+			try {
+				const result = await read();
+				if (result !== undefined) return result;
+			} catch (error) {
+				if (!(error instanceof TapError)) throw error;
+				last = error;
+			}
 			await new Promise<void>((resolve) =>
 				setTimeout(resolve, this.pollIntervalMs)
 			);
 		} while (Date.now() < deadline);
-		throw new TapError(BeignetErrorCode.Timeout, 'confirmation wait timed out');
+		const timeout = new TapError(
+			BeignetErrorCode.Timeout,
+			last
+				? `confirmation wait timed out, last error: ${last.message}`
+				: 'confirmation wait timed out'
+		);
+		throw Object.assign(timeout, { cause: last });
 	}
 	async waitForConfirmation(tx: proof.MsgTx): Promise<proof.AnchorBlock> {
 		const id = Buffer.from(proof.txid(tx)).reverse().toString('hex');

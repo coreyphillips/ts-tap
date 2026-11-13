@@ -28,7 +28,8 @@ import {
 	tappsbt,
 	tapsend,
 	tapfreighter,
-	courier
+	courier,
+	isTapError
 } from 'ts-tap';
 import {
 	createBeignetMailbox,
@@ -37,6 +38,7 @@ import {
 	BeignetKeys,
 	BeignetWallet,
 	BeignetChain,
+	BeignetErrorCode,
 	MemoryKeyIndexStore,
 	tapKeyPath,
 	unwrap
@@ -762,8 +764,8 @@ describe('Beignet adapter with an actual Wallet', function () {
 			expect((error as Error).message).to.contain('timed out');
 		}
 	});
-	it('checks Electrum merkle paths and header heights', async () => {
-		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
+	/** Serves a block at height 1 holding only `tx` through the wallet's Electrum. */
+	const serveBlock = (tx: proof.MsgTx): proof.BlockHeader => {
 		const header: proof.BlockHeader = {
 			version: 1,
 			prevBlock: Buffer.alloc(32),
@@ -796,6 +798,32 @@ describe('Beignet adapter with an actual Wallet', function () {
 			block_height: 1,
 			pos: 0
 		});
+		return header;
+	};
+	/** Answers the first call with `failure` and every later one with `real`. */
+	const failOnce = <A extends unknown[], R>(
+		real: (...args: A) => Promise<R>,
+		failure: R,
+		failed: string[],
+		name: string
+	): ((...args: A) => Promise<R>) => {
+		let done = false;
+		return async (...args) => {
+			if (done) return real(...args);
+			done = true;
+			failed.push(name);
+			return failure;
+		};
+	};
+	const merkleRequestFailed = {
+		error: true,
+		data: 'connection dropped'
+	} as unknown as Awaited<
+		ReturnType<Wallet['electrum']['getTransactionMerkle']>
+	>;
+	it('checks Electrum merkle paths and header heights', async () => {
+		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
+		const header = serveBlock(tx);
 		const chain = new BeignetChain(wallet, {
 			timeoutMs: 10,
 			pollIntervalMs: 1
@@ -823,7 +851,138 @@ describe('Beignet adapter with an actual Wallet', function () {
 			await chain.waitForConfirmation(tx);
 			throw new Error('accepted');
 		} catch (error) {
-			expect((error as Error).message).to.contain('merkle');
+			expect(isTapError(error, BeignetErrorCode.Timeout)).to.equal(true);
+			expect((error as Error).message).to.contain(
+				'invalid transaction merkle proof'
+			);
+			const cause = (error as { cause?: unknown }).cause;
+			expect(isTapError(cause, BeignetErrorCode.Chain)).to.equal(true);
+			expect((cause as Error).message).to.contain(
+				'invalid transaction merkle proof'
+			);
+		}
+	});
+	it('keeps waiting for a confirmation through failed Electrum calls', async () => {
+		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
+		serveBlock(tx);
+		const failed: string[] = [];
+		const { electrum } = wallet;
+		electrum.getAddressHistory = failOnce(
+			electrum.getAddressHistory,
+			err('connection dropped'),
+			failed,
+			'history'
+		);
+		electrum.getTransactionMerkle = failOnce(
+			electrum.getTransactionMerkle,
+			merkleRequestFailed,
+			failed,
+			'merkle'
+		);
+		electrum.getBlockHex = failOnce(
+			electrum.getBlockHex,
+			err('connection dropped'),
+			failed,
+			'header'
+		);
+		const chain = new BeignetChain(wallet, {
+			timeoutMs: 10000,
+			pollIntervalMs: 1
+		});
+		const block = await chain.waitForConfirmation(tx);
+		expect(failed).to.deep.equal(['history', 'merkle', 'header']);
+		expect(block.height).to.equal(1);
+		expect(block.header.merkleRoot.equals(proof.txid(tx))).to.equal(true);
+	});
+	it('polls again when the header does not match the merkle branch', async () => {
+		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
+		const header = serveBlock(tx);
+		const replaced = { ...header, merkleRoot: Buffer.alloc(32, 1) };
+		const failed: string[] = [];
+		wallet.electrum.getBlockHex = failOnce(
+			wallet.electrum.getBlockHex,
+			ok(proof.encodeBlockHeader(replaced).toString('hex')),
+			failed,
+			'replaced header'
+		);
+		const chain = new BeignetChain(wallet, {
+			timeoutMs: 10000,
+			pollIntervalMs: 1
+		});
+		const block = await chain.waitForConfirmation(tx);
+		expect(failed).to.deep.equal(['replaced header']);
+		expect(block.header.merkleRoot.equals(proof.txid(tx))).to.equal(true);
+	});
+	it('keeps waiting for an output through failed Electrum calls', async () => {
+		const coin = [...previous.values()][0];
+		const tx = proof.decodeTx(coin.toBuffer());
+		serveBlock(tx);
+		const failed: string[] = [];
+		wallet.electrum.getAddressHistory = failOnce(
+			wallet.electrum.getAddressHistory,
+			err('connection dropped'),
+			failed,
+			'history'
+		);
+		wallet.fetchTransactionDetails = failOnce(
+			wallet.fetchTransactionDetails,
+			err('connection dropped'),
+			failed,
+			'transaction'
+		);
+		wallet.electrum.getTransactionMerkle = failOnce(
+			wallet.electrum.getTransactionMerkle,
+			merkleRequestFailed,
+			failed,
+			'merkle'
+		);
+		const chain = new BeignetChain(wallet, {
+			timeoutMs: 10000,
+			pollIntervalMs: 1
+		});
+		const found = await chain.waitForOutput(coin.outs[0].script);
+		expect(failed).to.deep.equal(['history', 'transaction', 'merkle']);
+		expect(proof.txid(found.tx).equals(proof.txid(tx))).to.equal(true);
+		expect(found.outputIndex).to.equal(0);
+		expect(found.block.height).to.equal(1);
+	});
+	it('times out an output wait with the last Electrum error as its cause', async () => {
+		const coin = [...previous.values()][0];
+		serveBlock(proof.decodeTx(coin.toBuffer()));
+		wallet.electrum.getAddressHistory = async (): ReturnType<
+			Wallet['electrum']['getAddressHistory']
+		> => err('server busy');
+		const chain = new BeignetChain(wallet, {
+			timeoutMs: 10,
+			pollIntervalMs: 1
+		});
+		try {
+			await chain.waitForOutput(coin.outs[0].script);
+			throw new Error('accepted');
+		} catch (error) {
+			expect(isTapError(error, BeignetErrorCode.Timeout)).to.equal(true);
+			const cause = (error as { cause?: unknown }).cause;
+			expect(isTapError(cause, BeignetErrorCode.Wallet)).to.equal(true);
+			expect((cause as Error).message).to.contain('server busy');
+		}
+	});
+	it('rethrows an error that did not come from Electrum without waiting', async () => {
+		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
+		serveBlock(tx);
+		wallet.electrum.getTransactionMerkle = async (): ReturnType<
+			Wallet['electrum']['getTransactionMerkle']
+		> => {
+			throw new TypeError('not an Electrum failure');
+		};
+		const chain = new BeignetChain(wallet, {
+			timeoutMs: 600000,
+			pollIntervalMs: 1
+		});
+		try {
+			await chain.waitForConfirmation(tx);
+			throw new Error('accepted');
+		} catch (error) {
+			expect(error).to.be.instanceOf(TypeError);
 		}
 	});
 	it('checks unspent anchors by outpoint and script without treating lookup errors as spent', async () => {
