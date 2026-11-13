@@ -25,6 +25,7 @@ import { assetId } from '../asset/commitment';
 import { formatOutPoint, parseOutPoint } from '../asset/genesis';
 import { isBurn, isUnSpendable } from '../asset/predicates';
 import { TapCommitment } from '../commitment/tap-commitment';
+import { encodeTapscriptPreimage } from '../commitment/tapscript';
 import { fromPsbtKeyDescriptor, toPsbtKeyDescriptor } from '../keychain';
 import { networkActivationHeight } from '../proof/activation';
 import { placeholderBlock, type AnchorBlock } from '../proof/create';
@@ -248,6 +249,10 @@ const adoptWitnesses = (funded: VPacket, signed: VPacket): void => {
 		o.splitAsset = signed.outputs[i].splitAsset;
 	});
 };
+const sibling = (o: VOutput): string =>
+	o.anchorOutputTapscriptSibling
+		? hex(encodeTapscriptPreimage(o.anchorOutputTapscriptSibling))
+		: '';
 /**
  * Funding derives an anchor key for each output its template left without
  * one, such as change, separately for each template. The packets of one
@@ -271,6 +276,11 @@ const shareAnchors = (packets: VPacket[], templates: VPacket[]): void => {
 				first.set(o.anchorOutputIndex, o);
 				continue;
 			}
+			if (sibling(o) !== sibling(prior))
+				fail(
+					E.InvalidRequest,
+					'templates differ on an anchor tapscript sibling'
+				);
 			o.anchorOutputInternalKey = prior.anchorOutputInternalKey;
 			o.anchorOutputBip32Derivation = prior.anchorOutputBip32Derivation;
 			o.anchorOutputTaprootBip32Derivation =
@@ -1533,14 +1543,19 @@ export class Freighter {
 				(a) =>
 					a.assetId === locator.assetId && a.scriptKey === locator.scriptKey
 			);
-			const anchor = output.anchorOutputBip32Derivation[0];
+			const derivation = output.anchorOutputBip32Derivation[0];
+			let anchor: TweakedScriptKey['rawKey'] | undefined;
+			try {
+				anchor = derivation && keyDescFromBip32Derivation(derivation);
+			} catch {
+				// A recipient's path need not follow this wallet's scheme, so the
+				// anchor is not ours. Throwing here would strand a confirmed send.
+			}
 			const scriptKeyDescriptor =
 				(await local(output.scriptKey.tweakedScriptKey?.rawKey)) ??
 				received?.scriptKey ??
 				existing?.scriptKeyDescriptor;
-			const anchorKeyDescriptor =
-				(await local(anchor && keyDescFromBip32Derivation(anchor))) ??
-				received?.anchorKey;
+			const anchorKeyDescriptor = (await local(anchor)) ?? received?.anchorKey;
 			const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
 			const scriptKeyTweak = output.scriptKey.tweakedScriptKey?.tweak.length
 				? hex(output.scriptKey.tweakedScriptKey.tweak)

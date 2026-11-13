@@ -3871,6 +3871,23 @@ describe('tapfreighter packet transfers', () => {
 		expect(await balance(e.receiver, 'flow asset')).equal(400n);
 	});
 
+	it('finishes a send whose recipient anchor uses a BIP 86 derivation path', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const { template } = await toReceiver(e, 'flow asset', 400n);
+		const [out] = template.outputs;
+		const bip86 = [86, 1, 0].map((i) => i + 0x80000000).concat([0, 0]);
+		out.anchorOutputBip32Derivation[0].bip32Path = bip86;
+		out.anchorOutputTaprootBip32Derivation[0].bip32Path = [...bip86];
+		const p = await e.freighter.sendPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		const done = await e.freighter.waitForConfirmation(p.id);
+		expect(done.state).equal(SendState.Complete);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+	});
+
 	it('puts change after every template output when templates pay separate outputs', async function () {
 		this.timeout(20_000);
 		const e = await env(1);
@@ -3894,6 +3911,39 @@ describe('tapfreighter packet transfers', () => {
 		expect(await balance(e.freighter, 'other')).equal(30n);
 		expect(await balance(e.receiver, 'flow asset')).equal(400n);
 		expect(await balance(e.receiver, 'other')).equal(20n);
+	});
+
+	it('refuses templates that share an anchor output but differ on its tapscript sibling', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		await e.minter.queue({
+			name: 'other',
+			type: AssetType.Normal,
+			amount: 50n
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const first = await toReceiver(e, 'flow asset', 400n);
+		const second = await toReceiver(e, 'other', 20n);
+		for (const { template } of [first, second]) {
+			const [out] = template.outputs;
+			out.anchorOutputInternalKey = undefined;
+			out.anchorOutputBip32Derivation = [];
+			out.anchorOutputTaprootBip32Derivation = [];
+		}
+		second.template.outputs[0].anchorOutputTapscriptSibling = preimageFromLeaf(
+			Buffer.from([0x51])
+		);
+		try {
+			await e.freighter.sendPackets({
+				packets: [first.template, second.template],
+				feeRate: 1
+			});
+			expect.fail('sent');
+		} catch (err) {
+			expect(isTapError(err, TapfreighterErrorCode.InvalidRequest)).equal(true);
+		}
+		expect(await balance(e.freighter, 'flow asset')).equal(1000n);
 	});
 
 	it('refuses a burn naming both or neither of an asset ID and a group key', async () => {
