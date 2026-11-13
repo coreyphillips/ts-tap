@@ -102,8 +102,9 @@ describe(`Bitcoin Core taproot script corpus (qa-assets ${corpus.commit.slice(
 						wrong.push(`${c.comment} success: ${got}`);
 				}
 				if (c.failure) {
-					if (run(c, c.failure) === undefined)
-						wrong.push(`${c.comment} failure: accepted`);
+					const got = run(c, c.failure);
+					if (got === undefined || got.startsWith('not a TapError'))
+						wrong.push(`${c.comment} failure: ${got ?? 'accepted'}`);
 				}
 			}
 			expect(wrong).deep.equal([]);

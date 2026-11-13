@@ -270,7 +270,9 @@ const reencode = async <T>(
 		throw new Error(`cannot re-encode what ${where} accepted: ${String(e)}`);
 	}
 	if (c.canonical) {
-		expect(show(bytes), `re-encoding ${where}`).equal(show(input));
+		expect(bytes.toString('hex'), `re-encoding ${where}`).equal(
+			input.toString('hex')
+		);
 		return;
 	}
 	const again = await attempt(c, bytes, `the re-encoding of ${what}`);
@@ -280,9 +282,10 @@ const reencode = async <T>(
 			`rejects its own re-encoding (${again.error.code}), ${where}`
 		);
 	}
-	expect(show(c.encode(again.value)), `re-encoding twice, ${where}`).equal(
-		show(bytes)
-	);
+	expect(
+		c.encode(again.value).toString('hex'),
+		`re-encoding twice, ${where}`
+	).equal(bytes.toString('hex'));
 };
 
 const checkCodec = async <T>(c: Codec<T>): Promise<void> => {
