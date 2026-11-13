@@ -3946,6 +3946,73 @@ describe('tapfreighter packet transfers', () => {
 		expect(await balance(e.freighter, 'flow asset')).equal(1000n);
 	});
 
+	it('refuses a template whose outputs share an anchor output but differ on its tapscript sibling', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const { template } = await toReceiver(e, 'flow asset', 400n);
+		const other = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		template.outputs.push({
+			...template.outputs[0],
+			amount: 600n,
+			scriptKey: { pubKey: bip86ScriptKey(other.pubKey) },
+			anchorOutputTapscriptSibling: preimageFromLeaf(Buffer.from([0x51]))
+		});
+		for (const out of template.outputs) {
+			out.anchorOutputInternalKey = undefined;
+			out.anchorOutputBip32Derivation = [];
+			out.anchorOutputTaprootBip32Derivation = [];
+		}
+		try {
+			await e.freighter.sendPackets({ packets: [template], feeRate: 1 });
+			expect.fail('sent');
+		} catch (err) {
+			expect(isTapError(err, TapfreighterErrorCode.InvalidRequest)).equal(true);
+		}
+		expect(await balance(e.freighter, 'flow asset')).equal(1000n);
+	});
+
+	it('does not count an output as its own when its local descriptors do not derive its keys', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const a = await held(e.freighter, 'flow asset');
+		const foreign = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const stale = await e.cfg.keyRing.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
+		const anchorKey = await e.cfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const template = forInteractiveSend(
+			Buffer.from(a.assetId, 'hex'),
+			400n,
+			{
+				pubKey: bip86ScriptKey(foreign.pubKey),
+				tweakedScriptKey: {
+					rawKey: toPsbtKeyDescriptor(stale),
+					tweak: Buffer.alloc(0)
+				}
+			},
+			0n,
+			0n,
+			0,
+			toPsbtKeyDescriptor(anchorKey),
+			decodeAsset(Buffer.from(a.asset, 'hex')).version,
+			'taprt'
+		);
+		const p = await e.freighter.sendPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(p.id);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+		const out = (await e.freighter.listAssets()).find(
+			(r) => r.scriptKey === bip86ScriptKey(foreign.pubKey).toString('hex')
+		)!;
+		expect(out.watchOnly).equal(true);
+	});
+
 	it('refuses a burn naming both or neither of an asset ID and a group key', async () => {
 		const e = await env(1);
 		const a = await held(e.freighter, 'flow asset');

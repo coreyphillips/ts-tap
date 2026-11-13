@@ -254,6 +254,20 @@ const sibling = (o: VOutput): string =>
 		? hex(encodeTapscriptPreimage(o.anchorOutputTapscriptSibling))
 		: '';
 /**
+ * Funding gives an output with no anchor key the key and sibling of another
+ * output at its index, so a sibling that disagrees would be dropped silently.
+ */
+const checkSiblings = (templates: VPacket[]): void => {
+	const seen = new Map<number, string>();
+	for (const t of templates)
+		for (const o of t.outputs) {
+			const prior = seen.get(o.anchorOutputIndex);
+			if (prior === undefined) seen.set(o.anchorOutputIndex, sibling(o));
+			else if (prior !== sibling(o))
+				fail(E.InvalidRequest, 'outputs differ on an anchor tapscript sibling');
+		}
+};
+/**
  * Funding derives an anchor key for each output its template left without
  * one, such as change, separately for each template. The packets of one
  * transfer share their anchor outputs, so the first key derived for an
@@ -276,11 +290,6 @@ const shareAnchors = (packets: VPacket[], templates: VPacket[]): void => {
 				first.set(o.anchorOutputIndex, o);
 				continue;
 			}
-			if (sibling(o) !== sibling(prior))
-				fail(
-					E.InvalidRequest,
-					'templates differ on an anchor tapscript sibling'
-				);
 			o.anchorOutputInternalKey = prior.anchorOutputInternalKey;
 			o.anchorOutputBip32Derivation = prior.anchorOutputBip32Derivation;
 			o.anchorOutputTaprootBip32Derivation =
@@ -1101,6 +1110,7 @@ export class Freighter {
 		const last = (t: VPacket): number =>
 			Math.max(...t.outputs.map((o) => o.anchorOutputIndex));
 		const change = Math.max(...funding.map((f) => last(f.template))) + 1;
+		checkSiblings(funding.map((f) => f.template));
 		const active: VPacket[] = [];
 		for (const f of funding) {
 			const funded = await createFundedPacketWithInputs(
@@ -1492,11 +1502,15 @@ export class Freighter {
 		for (const a of p.inputs ?? []) inputs.push((await this.asset(a)) ?? a);
 		const records: OwnedAssetRecord[] = [];
 		const proofs: NonNullable<SendParcel['proofs']> = [];
-		// A caller's template can carry the recipient's descriptors.
+		// A caller's template can carry the recipient's descriptors, or this
+		// wallet's descriptors for keys the output does not use.
 		const local = async (
-			d?: TweakedScriptKey['rawKey']
+			d: TweakedScriptKey['rawKey'] | undefined,
+			want: Buffer,
+			derive = (k: Buffer): Buffer => k
 		): Promise<KeyRecord | undefined> => {
-			if (!d) return undefined;
+			if (!d || !derive(d.pubKey).subarray(1).equals(want.subarray(1)))
+				return undefined;
 			const key = fromPsbtKeyDescriptor(d);
 			return (await this.cfg.keyRing.isLocalKey(key))
 				? keyRecord(key)
@@ -1551,11 +1565,16 @@ export class Freighter {
 				// A recipient's path need not follow this wallet's scheme, so the
 				// anchor is not ours. Throwing here would strand a confirmed send.
 			}
+			const tweaked = output.scriptKey.tweakedScriptKey;
 			const scriptKeyDescriptor =
-				(await local(output.scriptKey.tweakedScriptKey?.rawKey)) ??
+				(await local(tweaked?.rawKey, proof.asset.scriptKey, (k) =>
+					taprootOutputKey(k, tweaked!.tweak)
+				)) ??
 				received?.scriptKey ??
 				existing?.scriptKeyDescriptor;
-			const anchorKeyDescriptor = (await local(anchor)) ?? received?.anchorKey;
+			const anchorKeyDescriptor =
+				(await local(anchor, proof.inclusionProof.internalKey)) ??
+				received?.anchorKey;
 			const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
 			const scriptKeyTweak = output.scriptKey.tweakedScriptKey?.tweak.length
 				? hex(output.scriptKey.tweakedScriptKey.tweak)
