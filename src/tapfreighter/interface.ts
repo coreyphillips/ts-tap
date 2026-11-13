@@ -23,7 +23,9 @@ export const SendState = {
 	WaitTxConf: 7,
 	StorePostAnchorTxConf: 8,
 	TransferProofs: 9,
-	Complete: 10
+	Complete: 10,
+	/** Abandoned before Broadcast. Terminal, and ordered after Complete like it. */
+	Cancelled: 11
 } as const;
 export type SendState = (typeof SendState)[keyof typeof SendState];
 

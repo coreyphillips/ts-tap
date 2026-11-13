@@ -209,15 +209,32 @@ reservation while the asset remains unspent, even when a receipt is replayed.
 Implement the asset store's `reserveAssets` as one atomic compare-and-set over
 all expected records. Reject spent or watch-only assets and reservations
 owned by another parcel. A per-record loop is not an atomic reservation.
+Implement `releaseAssets(parcelId)` atomically as well. It clears the
+reservation on every record that parcel holds, and it is the only call that
+may clear the reservation of an unspent record.
 
 Use one active writer for each wallet's flow stores. A signed anchor is
 stored before broadcast. Retrying after a network failure rebroadcasts the
 same transaction rather than funding another one. A wait for confirmation
 started by `resume` or a later `waitForConfirmation` call broadcasts it again
-first, in case it left the mempool. Keep failed or timed-out parcels and call
-`resume` after restoring their dependencies. Proof delivery
+first, in case it left the mempool. Proof delivery
 occurs after confirmation and can be retried independently of the Bitcoin
 transaction.
+
+A `send` or `burn` that fails before broadcast is cancelled before the error
+reaches the caller. Its asset reservation and fee inputs are released, and
+`resume` never sends it, so sending again cannot pay twice. A failure at or
+after broadcast keeps the parcel, because its transaction may already be on
+the network. Call `resume` or `waitForConfirmation` for it once its
+dependencies are back.
+
+A parcel driven with `queueSend` and `advance`, or one interrupted by a
+process exit, stays queued whatever stage it stopped at. `resume` finishes
+it. `cancel(id)` abandons it instead, as long as it has not reached the
+`Broadcast` stage. A cancelled parcel keeps its record with the `Cancelled`
+state, and `advance` on it throws `tapfreighter.parcel_cancelled`. Cancelling
+at or after `Broadcast` throws `tapfreighter.not_cancellable`. Cancelling twice
+is harmless, and repeats the releases if a crash interrupted the first call.
 
 The Beignet adapter reserves Bitcoin fee inputs with tagged freezes under
 the wallet's public send lock. Mint and send flows supply a stable operation

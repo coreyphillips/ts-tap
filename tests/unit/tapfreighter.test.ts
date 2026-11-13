@@ -1302,3 +1302,189 @@ describe('tapfreighter funding reservations', () => {
 		expect((await e.receiver.listBalances())[0].balance).equal(400n);
 	});
 });
+
+describe('tapfreighter cancellation', () => {
+	type Env = Awaited<ReturnType<typeof env>>;
+	const E = TapfreighterErrorCode;
+	const rejection = async (pending: Promise<unknown>): Promise<unknown> => {
+		try {
+			await pending;
+		} catch (error) {
+			return error;
+		}
+		return expect.fail('resolved');
+	};
+	const reserved = async (e: Env): Promise<string[]> =>
+		(await e.cfg.stores.assets.listAssets())
+			.filter((a) => a.reservedBy !== undefined)
+			.map((a) => a.reservedBy!);
+	/** Fee reservations the wallet holds, by reservation id. */
+	const trackFunding = (e: Env): Set<string> => {
+		const held = new Set<string>();
+		const fund = e.wallet.fundTransfer.bind(e.wallet);
+		e.cfg.wallet.fundTransfer = async (
+			template,
+			_feeRate,
+			id
+		): ReturnType<TransferWallet['fundTransfer']> => {
+			held.add(id!);
+			return fund(template);
+		};
+		e.cfg.wallet.releaseFunding = async (id): Promise<void> => {
+			held.delete(id);
+		};
+		return held;
+	};
+
+	it('cancels a send that fails at funding, so resume cannot pay it after a second send', async () => {
+		const e = await env();
+		const held = trackFunding(e);
+		const fund = e.cfg.wallet.fundTransfer;
+		let hasBtc = false;
+		e.cfg.wallet.fundTransfer = async (
+			template,
+			feeRate,
+			id
+		): ReturnType<TransferWallet['fundTransfer']> => {
+			const funded = await fund(template, feeRate, id);
+			if (!hasBtc) throw new Error('insufficient BTC');
+			return funded;
+		};
+		const first = await rejection(
+			e.freighter.send({ addresses: [await address(e, 400n)], feeRate: 1 })
+		);
+		expect((first as Error).message).equal('insufficient BTC');
+		const [cancelled] = await e.cfg.stores.parcels.listParcels();
+		expect(cancelled.state).equal(SendState.Cancelled);
+		expect(held.size).equal(0);
+		expect(await reserved(e)).deep.equal([]);
+
+		hasBtc = true;
+		const addr = await address(e, 400n);
+		const second = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		expect(second.inputs!.map((a) => a.anchorOutPoint)).deep.equal(
+			cancelled.inputs!.map((a) => a.anchorOutPoint)
+		);
+		const sent = e.wallet.broadcastTxids();
+		const resumed = await new Freighter(e.cfg).resume();
+		expect(resumed.map((p) => [p.id, p.state])).deep.equal([
+			[second.id, SendState.Complete]
+		]);
+		expect(e.wallet.broadcastTxids()).deep.equal(sent);
+		expect((await e.freighter.getParcel(cancelled.id)).state).equal(
+			SendState.Cancelled
+		);
+		expect(held.size).equal(0);
+		await e.receiver.receive(addr);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+		expect((await e.freighter.listBalances())[0].balance).equal(600n);
+	});
+
+	it('releases every reservation of a parcel that failed after reserving once it is cancelled', async () => {
+		const e = await env(undefined, true);
+		const held = trackFunding(e);
+		const sign = e.wallet.signTransfer.bind(e.wallet);
+		e.cfg.wallet.signTransfer = async (): Promise<MsgTx> => {
+			throw new Error('unsignable PSBT');
+		};
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		await rejection(e.freighter.advance(p.id));
+		// The explicit advance path keeps a failed parcel for resume.
+		expect((await e.freighter.getParcel(p.id)).state).equal(
+			SendState.AnchorSign
+		);
+		expect(await reserved(e)).deep.equal([p.id, p.id]);
+		expect([...held]).deep.equal([`send:${p.id}`]);
+
+		expect((await e.freighter.cancel(p.id)).state).equal(SendState.Cancelled);
+		expect(await reserved(e)).deep.equal([]);
+		expect(held.size).equal(0);
+		expect((await e.freighter.cancel(p.id)).state).equal(SendState.Cancelled);
+		expect(await new Freighter(e.cfg).resume()).deep.equal([]);
+		expect(
+			isTapError(await rejection(e.freighter.advance(p.id)), E.ParcelCancelled)
+		).equal(true);
+
+		e.cfg.wallet.signTransfer = sign;
+		const next = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(next.id);
+		expect(e.wallet.transferSigns).equal(1);
+		expect(e.wallet.broadcastTxids().size).equal(2);
+	});
+
+	it('refuses to cancel a parcel at or after Broadcast', async () => {
+		const e = await env();
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		await e.freighter.advance(p.id, SendState.Broadcast);
+		expect(
+			isTapError(await rejection(e.freighter.cancel(p.id)), E.NotCancellable)
+		).equal(true);
+		expect((await e.freighter.getParcel(p.id)).state).equal(
+			SendState.Broadcast
+		);
+		expect(await reserved(e)).deep.equal([p.id]);
+		expect((await e.freighter.advance(p.id)).state).equal(SendState.Complete);
+		expect(
+			isTapError(await rejection(e.freighter.cancel(p.id)), E.NotCancellable)
+		).equal(true);
+	});
+
+	it('keeps a send whose broadcast failed, for resume to finish', async () => {
+		const e = await env();
+		const base = e.wallet.broadcast.bind(e.wallet);
+		let failed = false;
+		e.cfg.wallet.broadcast = async (tx): Promise<void> => {
+			await base(tx);
+			if (!failed) {
+				failed = true;
+				throw new Error('connection lost after broadcast');
+			}
+		};
+		await rejection(
+			e.freighter.send({ addresses: [await address(e, 400n)], feeRate: 1 })
+		);
+		const [p] = await e.cfg.stores.parcels.listParcels();
+		expect(p.state).equal(SendState.Broadcast);
+		const [done] = await new Freighter(e.cfg).resume();
+		expect(done.state).equal(SendState.Complete);
+		expect(e.wallet.transferFunds).equal(1);
+	});
+
+	it('cancels a burn that fails selection', async () => {
+		const e = await env();
+		const [a] = await e.minter.listAssets();
+		const error = await rejection(
+			e.freighter.burn({
+				assetId: Buffer.from(a.assetId, 'hex'),
+				amount: 5000n,
+				feeRate: 1
+			})
+		);
+		expect(isTapError(error, E.InsufficientBalance)).equal(true);
+		const [p] = await e.cfg.stores.parcels.listParcels();
+		expect(p.state).equal(SendState.Cancelled);
+		expect(await e.freighter.resume()).deep.equal([]);
+	});
+
+	it('clears a reservation only through releaseAssets for its own parcel', async () => {
+		const e = await env();
+		const store = e.cfg.stores.assets;
+		const [owned] = await store.listAssets();
+		expect(await store.reserveAssets!('one', [owned])).equal(true);
+		await store.putAsset({ ...owned, reservedBy: undefined });
+		await store.releaseAssets!('two');
+		expect(await reserved(e)).deep.equal(['one']);
+		await store.releaseAssets!('one');
+		await store.releaseAssets!('one');
+		expect(await store.listAssets()).deep.equal([owned]);
+	});
+});

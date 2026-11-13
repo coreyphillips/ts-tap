@@ -201,7 +201,8 @@ export interface AssetStore {
 	getGroup(groupKey: string): Promise<AssetGroupRecord | undefined>;
 	/**
 	 * Upsert by full outpoint identity. A replay must never clear spent=true,
-	 * or clear an existing reservedBy while the record remains unspent.
+	 * or clear an existing reservedBy while the record remains unspent. Only
+	 * releaseAssets clears the reservation of an unspent record.
 	 */
 	putAsset(a: OwnedAssetRecord): Promise<void>;
 	listAssets(): Promise<OwnedAssetRecord[]>;
@@ -214,6 +215,13 @@ export interface AssetStore {
 		parcelId: string,
 		expected: readonly OwnedAssetRecord[]
 	): Promise<boolean>;
+	/**
+	 * Atomically clears reservedBy on every record this parcel reserved,
+	 * spent or not, and leaves every other field alone. Idempotent. Freighter
+	 * calls it when a parcel is cancelled. Required by Freighter; mint-only
+	 * stores may omit it.
+	 */
+	releaseAssets?(parcelId: string): Promise<void>;
 }
 
 export interface ProofStore {

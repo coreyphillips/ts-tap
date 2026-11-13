@@ -75,6 +75,13 @@ export class MemoryAssetStore implements AssetStore {
 		return true;
 	}
 
+	async releaseAssets(parcelId: string): Promise<void> {
+		for (const [key, s] of this.assets) {
+			const { reservedBy, ...rest } = JSON.parse(s) as OwnedAssetRecord;
+			if (reservedBy === parcelId) this.assets.set(key, JSON.stringify(rest));
+		}
+	}
+
 	async listAssets(): Promise<OwnedAssetRecord[]> {
 		return [...this.assets.values()].map(
 			(s) => JSON.parse(s) as OwnedAssetRecord
