@@ -4,6 +4,17 @@ import { bigSizeLength, decodeBigSize, encodeBigSize } from './bigsize';
 
 export const U64_MAX = (1n << 64n) - 1n;
 
+// Node's writeUInt* would store 1.5 as 1 and NaN as 0, and throws its own
+// RangeError for out-of-range values.
+const checkUint = (v: number, max: number, name: string): void => {
+	if (!Number.isInteger(v) || v < 0 || v > max) {
+		throw new TapError(
+			EncodingErrorCode.IntegerOverflow,
+			`${v} is not a ${name}`
+		);
+	}
+};
+
 const checkU64 = (v: bigint): void => {
 	if (v < 0n || v > U64_MAX) {
 		throw new TapError(
@@ -124,13 +135,7 @@ export class ByteWriter {
 	private readonly parts: Buffer[] = [];
 
 	writeU8(v: number): this {
-		// writeUInt8 would store 1.5 as 1 and NaN as 0.
-		if (!Number.isInteger(v) || v < 0 || v > 0xff) {
-			throw new TapError(
-				EncodingErrorCode.IntegerOverflow,
-				`${v} is not a uint8`
-			);
-		}
+		checkUint(v, 0xff, 'uint8');
 		const b = Buffer.alloc(1);
 		b.writeUInt8(v);
 		this.parts.push(b);
@@ -138,6 +143,7 @@ export class ByteWriter {
 	}
 
 	writeU16(v: number): this {
+		checkUint(v, 0xffff, 'uint16');
 		const b = Buffer.alloc(2);
 		b.writeUInt16BE(v);
 		this.parts.push(b);
@@ -145,6 +151,7 @@ export class ByteWriter {
 	}
 
 	writeU32(v: number): this {
+		checkUint(v, 0xffffffff, 'uint32');
 		const b = Buffer.alloc(4);
 		b.writeUInt32BE(v);
 		this.parts.push(b);
@@ -152,6 +159,7 @@ export class ByteWriter {
 	}
 
 	writeU32LE(v: number): this {
+		checkUint(v, 0xffffffff, 'uint32');
 		const b = Buffer.alloc(4);
 		b.writeUInt32LE(v);
 		this.parts.push(b);

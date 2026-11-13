@@ -6,7 +6,8 @@ import {
 	encodeTlvStream,
 	EncodingErrorCode,
 	partitionTlv,
-	ByteReader
+	ByteReader,
+	ByteWriter
 } from '../../src/encoding';
 import type { TlvRecord } from '../../src/encoding';
 import { TapError } from '../../src/errors';
@@ -176,5 +177,70 @@ describe('ByteReader', () => {
 		const r = new ByteReader(hex('aabb'));
 		r.readU8();
 		throwsCode(() => r.end(), EncodingErrorCode.TrailingBytes);
+	});
+});
+
+describe('ByteWriter', () => {
+	const writers: {
+		name: string;
+		max: number;
+		write: (w: ByteWriter, v: number) => ByteWriter;
+		maxHex: string;
+	}[] = [
+		{ name: 'writeU8', max: 0xff, write: (w, v) => w.writeU8(v), maxHex: 'ff' },
+		{
+			name: 'writeU16',
+			max: 0xffff,
+			write: (w, v) => w.writeU16(v),
+			maxHex: 'ffff'
+		},
+		{
+			name: 'writeU32',
+			max: 0xffffffff,
+			write: (w, v) => w.writeU32(v),
+			maxHex: 'ffffffff'
+		},
+		{
+			name: 'writeU32LE',
+			max: 0xffffffff,
+			write: (w, v) => w.writeU32LE(v),
+			maxHex: 'ffffffff'
+		}
+	];
+
+	for (const { name, max, write, maxHex } of writers) {
+		it(`${name} writes 0 and its maximum`, () => {
+			const w = new ByteWriter();
+			write(w, 0);
+			write(w, max);
+			const zero = '00'.repeat(maxHex.length / 2);
+			expect(w.toBuffer().toString('hex')).to.equal(zero + maxHex);
+		});
+
+		const bad: [string, number][] = [
+			['NaN', NaN],
+			['a fraction', 1.5],
+			['a negative', -1],
+			['a value above its range', max + 1],
+			['Infinity', Infinity]
+		];
+		for (const [label, v] of bad) {
+			it(`${name} rejects ${label}`, () => {
+				throwsCode(
+					() => write(new ByteWriter(), v),
+					EncodingErrorCode.IntegerOverflow
+				);
+			});
+		}
+	}
+
+	it('writes the byte order each writer names', () => {
+		const w = new ByteWriter()
+			.writeU16(0x0102)
+			.writeU32(0x03040506)
+			.writeU32LE(0x0708090a);
+		expect(w.toBuffer().toString('hex')).to.equal(
+			'0102' + '03040506' + '0a090807'
+		);
 	});
 });
