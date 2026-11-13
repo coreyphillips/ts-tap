@@ -1,7 +1,16 @@
 import { expect } from 'chai';
 import { TapError, isTapError } from '../../src/errors';
+import { ecc } from '../../src/crypto';
 import { encodeAsset, type Asset } from '../../src/asset';
 import type { ChainLookup } from '../../src/proof';
+import {
+	inputKeySpendSigHash,
+	inputSetKey,
+	newInputSet,
+	SigHashType,
+	virtualTx,
+	type InputSet
+} from '../../src/tapscript';
 import { Engine, VmErrorCode, type EngineOptions } from '../../src/vm';
 import { assetFromVector } from '../vectors/asset_vector_helpers';
 import {
@@ -156,6 +165,111 @@ describe('vm lock times', () => {
 			VmErrorCode.NoChainLookup
 		);
 	});
+});
+
+const KEY = Buffer.alloc(32, 7);
+const KEY_PUB = Buffer.from(ecc.pointFromScalar(KEY, true) as Uint8Array);
+
+/**
+ * The plain case cut down to its first input, moved to a known key and signed
+ * with the given lock time, so only the lock check can reject it.
+ */
+const lockedTransition = (
+	lockTime: bigint
+): { newAsset: Asset; inputs: InputSet } => {
+	const tc = byComment(PLAIN);
+	const base = assetFromVector(tc.asset);
+	// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+	const vectorPrevId = base.prevWitnesses[0].prevId!;
+	const input: Asset = {
+		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+		...inputSetFromVector(tc.input_set).get(inputSetKey(vectorPrevId))!.asset,
+		scriptKey: KEY_PUB
+	};
+	const prevId = { ...vectorPrevId, scriptKey: KEY_PUB };
+	const inputs = newInputSet([{ prevId, asset: input }]);
+	const unsigned: Asset = {
+		...base,
+		amount: input.amount,
+		lockTime,
+		prevWitnesses: [{ prevId, txWitness: [] }]
+	};
+	const { tx } = virtualTx(unsigned, inputs);
+	const sigHash = inputKeySpendSigHash(
+		tx,
+		input,
+		unsigned,
+		0,
+		SigHashType.Default
+	);
+	const sig = Buffer.from(ecc.signSchnorr(sigHash, KEY, Buffer.alloc(32)));
+	return {
+		newAsset: { ...unsigned, prevWitnesses: [{ prevId, txWitness: [sig] }] },
+		inputs
+	};
+};
+
+const runLocked = (
+	lockTime: bigint,
+	blockHeight: number,
+	meanTime: number
+): Promise<void> => {
+	const { newAsset, inputs } = lockedTransition(lockTime);
+	return new Engine(newAsset, [], inputs, {
+		chainLookup: chain({ meanBlockTimestamp: async () => meanTime }),
+		blockHeight
+	}).execute();
+};
+
+// 2^63 less Go's unixToInternal. From here up, tapd's
+// time.Unix(int64(lockTime), 0) overflows to a time before any block.
+const WRAP = (1n << 63n) - 62_135_596_800n;
+
+describe('vm absolute lock time bounds', () => {
+	const NOW = 1_717_955_203;
+
+	it('the signed transition is valid without a lock', async () => {
+		await runLocked(0n, 6, NOW);
+	});
+
+	it('the threshold itself is a block height', async () => {
+		await runLocked(500_000_000n, 500_000_000, NOW);
+		await expectCode(
+			runLocked(500_000_000n, 499_999_999, 2_000_000_000),
+			VmErrorCode.UnfinalizedAsset
+		);
+	});
+
+	it('threshold + 1 is a time the mean block time must reach', async () => {
+		await runLocked(500_000_001n, 6, 500_000_001);
+		await expectCode(
+			runLocked(500_000_001n, 6, 500_000_000),
+			VmErrorCode.UnfinalizedAsset
+		);
+	});
+
+	it('the last lock time below the wrap still holds the asset', async () => {
+		await expectCode(
+			runLocked(WRAP - 1n, 6, NOW),
+			VmErrorCode.UnfinalizedAsset
+		);
+		await expectCode(
+			runLocked(WRAP - 1n, 6, Number.MAX_SAFE_INTEGER),
+			VmErrorCode.UnfinalizedAsset
+		);
+	});
+
+	for (const [name, lockTime] of [
+		['the wrap', WRAP],
+		['2^63 - 1', (1n << 63n) - 1n],
+		['2^63', 1n << 63n],
+		['2^64 - 1', (1n << 64n) - 1n]
+	] as const) {
+		it(`a lock time of ${name} is already final, as in tapd`, async () => {
+			await runLocked(lockTime, 6, NOW);
+			await runLocked(lockTime, 6, 0);
+		});
+	}
 });
 
 describe('vm inputs', () => {

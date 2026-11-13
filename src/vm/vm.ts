@@ -33,6 +33,19 @@ const SEQUENCE_LOCK_TIME_IS_SECONDS = 1n << 22n;
 const SEQUENCE_LOCK_TIME_MASK = 0xffffn;
 const SEQUENCE_LOCK_TIME_GRANULARITY = 9n;
 
+/** Go's unixToInternal: seconds from year 1 to the Unix epoch. */
+const UNIX_TO_INTERNAL = 62_135_596_800n;
+
+/**
+ * The seconds Go's Time.Before compares for time.Unix(int64(sec), 0). tapd
+ * casts the asset's uint64 lock time to int64, and time.Unix adds the year 1
+ * offset with int64 wraparound. A lock time from 2^63 - UNIX_TO_INTERNAL up
+ * therefore lands before any block time and never holds the asset back. This
+ * looks wrong but is tapd's consensus behaviour, so keep it.
+ */
+const goUnixSeconds = (sec: bigint): bigint =>
+	BigInt.asIntN(64, BigInt.asIntN(64, sec) + UNIX_TO_INTERNAL);
+
 export interface EngineOptions {
 	/** Height the transition is checked at; defaults to the chain tip. */
 	blockHeight?: number;
@@ -131,7 +144,7 @@ const checkLockTime = async (
 	if (lockTime !== 0n) {
 		if (lockTime > LOCK_TIME_THRESHOLD) {
 			const meanTime = await chain.meanBlockTimestamp(blockHeight);
-			if (BigInt(meanTime) < lockTime) {
+			if (goUnixSeconds(BigInt(meanTime)) < goUnixSeconds(lockTime)) {
 				throw new VmError(
 					VmErrorCode.UnfinalizedAsset,
 					`block_time=${meanTime}, min_time=${lockTime}`
