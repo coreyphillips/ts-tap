@@ -50,6 +50,14 @@ import {
 	defaultMinConfirmations
 } from './reorg';
 import {
+	DEFAULT_CONFLICT_CHECK_INTERVAL,
+	displayTxid,
+	findConflict,
+	Wakers,
+	watchVersions,
+	type VersionsOutcome
+} from './replace';
+import {
 	bip86ScriptKey,
 	DUMMY_ANCHOR_VALUE,
 	keyFromRecord,
@@ -62,6 +70,7 @@ import {
 	TAPROOT_ASSETS_KEY_FAMILY,
 	type AssetSigner,
 	type ChainBridge,
+	type GenesisRecord,
 	type KeyRecord,
 	type KeyRing,
 	type MintBatch,
@@ -110,6 +119,12 @@ export interface MinterConfig {
 	tapCommitmentVersion?: number;
 	/** {@link DUMMY_ANCHOR_VALUE} by default. */
 	anchorValue?: bigint;
+	/**
+	 * Milliseconds between checks, while a genesis transaction waits to
+	 * confirm, for a conflicting spend of its genesis point. Needs the chain's
+	 * confirmedSpend. {@link DEFAULT_CONFLICT_CHECK_INTERVAL} by default.
+	 */
+	conflictCheckInterval?: number;
 	/** Optional issuance proof publisher, retried until successful. */
 	proofPublisher?: {
 		deliverProof(
@@ -196,6 +211,7 @@ export class Minter {
 
 	private readonly depth: number;
 	private readonly safeDepth: number;
+	private readonly wakers = new Wakers();
 
 	constructor(cfg: MinterConfig) {
 		this.cfg = cfg;
@@ -352,11 +368,159 @@ export class Minter {
 		// The pending lock keeps a queue() that read the batch as Pending from
 		// storing it again over the cancellation.
 		return this.locked(batchId, () =>
-			this.locked(PENDING, () => this.abandon(batchId))
+			this.locked(PENDING, () => this.drop(batchId))
 		);
 	}
 
-	private async abandon(id: string): Promise<MintBatch> {
+	/**
+	 * Gives up on a batch. One whose genesis transaction is not yet signed is
+	 * cancelled, as by cancel(). A signed one is abandoned only once a
+	 * transaction that is none of its versions has spent the genesis point
+	 * and is minConfirmations deep, which needs the chain's confirmedSpend:
+	 * until then a version could still confirm, and NotCancellable is thrown.
+	 * An abandoned batch's fee inputs are released. A batch waiting to confirm
+	 * is abandoned on its own when such a spend appears. Abandoning twice
+	 * repeats only the release.
+	 */
+	abandon(batchId: string): Promise<MintBatch> {
+		return this.locked(batchId, async () => {
+			const b = await this.getBatch(batchId);
+			if (
+				b.state !== BatchState.Abandoned &&
+				b.state < BatchState.Broadcast &&
+				!b.genesis?.signedTx
+			)
+				return this.locked(PENDING, () => this.drop(batchId));
+			if (b.state !== BatchState.Abandoned) {
+				if (b.state >= BatchState.Confirmed && !isCancelled(b))
+					fail(
+						TapgardenErrorCode.NotCancellable,
+						`${batchId} state ${b.state}`
+					);
+				if (isCancelled(b)) return this.drop(batchId);
+				const conflict = await findConflict(
+					this.cfg.chain,
+					this.versions(b).map((v) => decodeTx(unhex(v.signedTx))),
+					this.depth
+				);
+				if (!conflict)
+					fail(
+						TapgardenErrorCode.NotCancellable,
+						`${batchId} has no confirmed conflicting spend`
+					);
+				return this.giveUp(b, conflict!);
+			}
+			await this.cfg.wallet.releaseFunding?.(`mint:${batchId}`);
+			return b;
+		});
+	}
+
+	/** Stores the batch abandoned before releasing, as drop() does. */
+	private async giveUp(b: MintBatch, conflict: string): Promise<MintBatch> {
+		b.state = BatchState.Abandoned;
+		b.conflict = displayTxid(conflict);
+		await this.save(b);
+		this.wakers.wake(b.id);
+		await this.cfg.wallet.releaseFunding?.(`mint:${b.id}`);
+		return b;
+	}
+
+	/**
+	 * Replaces a broadcast genesis transaction with one paying `feeRate`, above
+	 * the batch's current rate, and broadcasts it. Allowed only while the batch
+	 * waits at Broadcast, and only with the wallet's bumpGenesis. The genesis
+	 * point is the first input of every version and the anchor output stays
+	 * where it was, so the asset IDs do not change; a replacement that moves
+	 * either throws GenesisChanged and nothing is stored. Every version is
+	 * kept, and whichever confirms is the one the proofs are built from.
+	 */
+	bumpFee(batchId: string, feeRate: number): Promise<MintResult> {
+		return this.locked(batchId, async () => {
+			checkFeeRate(feeRate);
+			const b = await this.getBatch(batchId);
+			if (b.state !== BatchState.Broadcast)
+				fail(TapgardenErrorCode.NotBumpable, `${batchId} state ${b.state}`);
+			if (feeRate <= (b.feeRate ?? 0))
+				fail(
+					TapgardenErrorCode.InvalidFeeRate,
+					`${feeRate} sat/vB does not exceed ${b.feeRate} sat/vB`
+				);
+			const bump =
+				this.cfg.wallet.bumpGenesis?.bind(this.cfg.wallet) ??
+				fail(TapgardenErrorCode.NotBumpable, 'wallet has no bumpGenesis');
+			const g = this.genesisOf(b);
+			const before = this.signedTx(b);
+			const funded = await bump({
+				psbt: g.psbt,
+				feeRate,
+				reservationId: `mint:${b.id}`
+			});
+			if (
+				formatOutPoint(funded.genesisPoint) !== g.genesisPoint ||
+				funded.anchorOutputIndex !== g.anchorOutputIndex
+			)
+				fail(
+					TapgardenErrorCode.GenesisChanged,
+					'replacement moved the genesis point or anchor output'
+				);
+			const next: MintBatch = {
+				...b,
+				genesis: {
+					...g,
+					psbt: funded.psbt,
+					p2trOutputs: funded.p2trOutputs.map((o) => ({
+						outputIndex: o.outputIndex,
+						internalKey: hex(o.internalKey)
+					})),
+					signedTx: undefined
+				}
+			};
+			const tx = await this.cfg.wallet.signGenesis(funded.psbt);
+			try {
+				this.checkGenesisTx(next, tx);
+			} catch (error) {
+				throw new TapError(
+					TapgardenErrorCode.GenesisChanged,
+					(error as Error).message
+				);
+			}
+			if (
+				tx.txOut[g.anchorOutputIndex].value !==
+				before.txOut[g.anchorOutputIndex].value
+			)
+				fail(TapgardenErrorCode.GenesisChanged, 'anchor output value changed');
+			if (txid(tx).equals(txid(before)))
+				fail(TapgardenErrorCode.InvalidGenesisTx, 'replacement is the same');
+			await this.mintingProofs(next, tx);
+			g.replaced = [
+				...(g.replaced ?? []),
+				{ psbt: g.psbt, p2trOutputs: g.p2trOutputs, signedTx: g.signedTx! }
+			];
+			g.psbt = next.genesis!.psbt;
+			g.p2trOutputs = next.genesis!.p2trOutputs;
+			g.signedTx = hex(encodeTx(tx));
+			b.feeRate = feeRate;
+			// Stored before it is broadcast, so a restart knows every version
+			// that may be on the network.
+			await this.save(b);
+			this.wakers.wake(b.id);
+			await this.publish(b);
+			return this.result(b);
+		});
+	}
+
+	/** Every broadcast version of the genesis transaction, the current one last. */
+	private versions(b: MintBatch): NonNullable<GenesisRecord['replaced']> {
+		const g = this.genesisOf(b);
+		return [
+			...(g.replaced ?? []),
+			...(g.signedTx
+				? [{ psbt: g.psbt, p2trOutputs: g.p2trOutputs, signedTx: g.signedTx }]
+				: [])
+		];
+	}
+
+	private async drop(id: string): Promise<MintBatch> {
 		const b = await this.getBatch(id);
 		if (!isCancelled(b)) {
 			// A stored signed transaction may have been broadcast even though
@@ -485,17 +649,76 @@ export class Minter {
 	}
 
 	// The batch is read under its lock, so a caller that waited carries on
-	// from what the one before it stored.
-	private advance(id: string, target: BatchState): Promise<MintBatch> {
-		return this.locked(id, async () => {
-			const b = await this.getBatch(id);
-			await this.advanceTo(b, target);
-			return b;
-		});
+	// from what the one before it stored. The wait for confirmation runs
+	// outside the lock, so bumpFee() and abandon() can reach a waiting batch.
+	private async advance(id: string, target: BatchState): Promise<MintBatch> {
+		let rebroadcast = true;
+		for (;;) {
+			const b = await this.locked(id, async () => {
+				const stored = await this.getBatch(id);
+				await this.advanceTo(stored, target, rebroadcast);
+				return stored;
+			});
+			if (b.state !== BatchState.Broadcast || target <= BatchState.Broadcast)
+				return b;
+			rebroadcast = false;
+			const outcome = await this.watch(b);
+			await this.locked(id, () => this.settle(id, outcome));
+		}
 	}
 
-	private async advanceTo(b: MintBatch, target: BatchState): Promise<void> {
+	private async watch(b: MintBatch): Promise<VersionsOutcome> {
+		const sleep = this.wakers.sleep(b.id);
+		try {
+			return await watchVersions(
+				this.cfg.chain,
+				this.versions(b).map((v) => decodeTx(unhex(v.signedTx))),
+				this.depth,
+				{
+					interval:
+						this.cfg.conflictCheckInterval ?? DEFAULT_CONFLICT_CHECK_INTERVAL,
+					woken: sleep.woken
+				}
+			);
+		} finally {
+			sleep.dispose();
+		}
+	}
+
+	/**
+	 * Applies what a wait found, to the batch as stored now. A bump made
+	 * since may have added the version that confirmed or "conflicted".
+	 */
+	private async settle(id: string, outcome: VersionsOutcome): Promise<void> {
+		const b = await this.getBatch(id);
+		if (b.state !== BatchState.Broadcast || outcome.kind === 'woken') return;
+		const versions = this.versions(b);
+		const match = versions.find(
+			(v) => hex(txid(decodeTx(unhex(v.signedTx)))) === outcome.txid
+		);
+		if (outcome.kind === 'conflict') {
+			if (!match) await this.giveUp(b, outcome.txid);
+			return;
+		}
+		if (!match) return;
+		const g = this.genesisOf(b);
+		const rest = versions.filter((v) => v !== match);
+		if (rest.length) g.replaced = rest;
+		else delete g.replaced;
+		g.psbt = match.psbt;
+		g.p2trOutputs = match.p2trOutputs;
+		g.signedTx = match.signedTx;
+		await this.record(b, outcome.block);
+	}
+
+	private async advanceTo(
+		b: MintBatch,
+		target: BatchState,
+		rebroadcast = true
+	): Promise<void> {
 		if (isCancelled(b)) fail(TapgardenErrorCode.BatchCancelled, b.id);
+		if (b.state === BatchState.Abandoned)
+			fail(TapgardenErrorCode.BatchAbandoned, b.id);
 		let sent = false;
 		let refunded = false;
 		while (b.state < target) {
@@ -522,10 +745,15 @@ export class Minter {
 					break;
 				case BatchState.Broadcast:
 					// The transaction may have left the mempool since a previous
-					// call sent it, and nothing else sends it again.
-					if (!sent) await this.publish(b);
-					await this.confirm(b);
-					break;
+					// call sent it, and nothing else sends it again. Once bumped,
+					// an earlier version may have confirmed and the current one
+					// be rejected, so the wait decides.
+					if (!sent && rebroadcast)
+						await this.publish(b).catch((error) => {
+							if (!this.genesisOf(b).replaced?.length) throw error;
+						});
+					// advance() waits outside the lock.
+					return;
 				case BatchState.Confirmed:
 					await this.finalizeProofs(b);
 					break;
@@ -743,11 +971,13 @@ export class Minter {
 	}
 
 	private async confirm(b: MintBatch): Promise<void> {
-		const block = await buriedBlock(
-			this.cfg.chain,
-			this.signedTx(b),
-			this.depth
+		await this.record(
+			b,
+			await buriedBlock(this.cfg.chain, this.signedTx(b), this.depth)
 		);
+	}
+
+	private async record(b: MintBatch, block: AnchorBlock): Promise<void> {
 		b.block = {
 			header: hex(encodeBlockHeader(block.header)),
 			height: block.height,

@@ -26,7 +26,12 @@ export const SendState = {
 	TransferProofs: 9,
 	Complete: 10,
 	/** Abandoned before Broadcast. Terminal, and ordered after Complete like it. */
-	Cancelled: 11
+	Cancelled: 11,
+	/**
+	 * Abandoned after Broadcast, once a transaction that is none of the
+	 * parcel's versions spent one of its asset inputs and confirmed. Terminal.
+	 */
+	Abandoned: 12
 } as const;
 export type SendState = (typeof SendState)[keyof typeof SendState];
 
@@ -58,6 +63,33 @@ export interface TransferWallet {
 	 */
 	protectAnchor?(anchorOutPoint: string): Promise<void>;
 	releaseAnchor?(anchorOutPoint: string): Promise<void>;
+	/**
+	 * Funds a broadcast transfer again at `feeRate`, to replace it. `template`
+	 * is the funded template last signed. Keep every asset input (the ones
+	 * the virtual packets spend) and every asset output (up to the highest
+	 * anchor output index the packets use) where they are, with their
+	 * sequences, values and scripts. Fee inputs and change may change. The
+	 * result is signed with signTransfer. The asset inputs already signal
+	 * replaceability (sequence 0). Optional: without it bumpFee() cannot
+	 * replace a send.
+	 */
+	bumpTransfer?(
+		template: AnchorTemplate,
+		feeRate: number,
+		reservationId: string
+	): Promise<{ psbt: string; template: AnchorTemplate }>;
+	/**
+	 * Builds and signs a child of `parent` that spends one of its wallet-owned
+	 * outputs, never one listed in `assetOutputs`, so that parent and child
+	 * together pay `feeRate`. Extra fee inputs belong to `reservationId`.
+	 * Optional: without it bumpFee() cannot use child-pays-for-parent.
+	 */
+	fundChild?(
+		parent: MsgTx,
+		assetOutputs: readonly number[],
+		feeRate: number,
+		reservationId: string
+	): Promise<MsgTx>;
 }
 
 export interface TransferChain extends ChainBridge {
@@ -129,6 +161,16 @@ export interface SendParcel {
 	template?: string;
 	psbt?: string;
 	signedTx?: string;
+	/**
+	 * Every version broadcast before the current one, oldest first, with what
+	 * it was signed from. bumpFee() adds one. Whichever confirms becomes
+	 * template, psbt and signedTx, and the others are left here.
+	 */
+	replaced?: { template: string; psbt?: string; signedTx: string }[];
+	/** Encoded child transactions bumpFee() broadcast for child-pays-for-parent. */
+	children?: string[];
+	/** Set when Abandoned: the conflicting transaction's ID, as explorers show it. */
+	conflict?: string;
 	block?: { header: string; height: number; merkleProof: string };
 	/** Set once the reorg pass sees `block` on the best chain reorgSafeDepth deep. */
 	buried?: boolean;
@@ -198,7 +240,7 @@ export interface ReceiveOutcome {
 }
 /** Narrows listParcels. A parcel must match every field that is set. */
 export interface ParcelFilter {
-	/** Only parcels short of Complete and not cancelled. */
+	/** Only parcels short of Complete, so neither cancelled nor abandoned. */
 	activeOnly?: boolean;
 	/** Only parcels at TransferProofs or Complete that are not yet buried. */
 	unburiedOnly?: boolean;
@@ -262,6 +304,12 @@ export interface FreighterConfig {
 	 * than minConfirmations.
 	 */
 	reorgSafeDepth?: number;
+	/**
+	 * Milliseconds between checks, while a send's anchor transaction waits to
+	 * confirm, for a conflicting spend of its asset inputs. Needs the chain's
+	 * confirmedSpend. DEFAULT_CONFLICT_CHECK_INTERVAL by default.
+	 */
+	conflictCheckInterval?: number;
 	/** Taproot Asset address prefix, defaults to taprt for regtest. */
 	hrp?: string;
 	activationHeight?: number;
