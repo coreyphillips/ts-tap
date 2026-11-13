@@ -5,6 +5,10 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- `store.runStoreConformance` checks a host's stores against the store
+  contract, and `store.keyValueStores` is a durable reference store over any
+  atomic key-value backend. `KeyIndexStore` moved into ts-tap's `store`
+  module; `@ts-tap/beignet` still exports it. See [docs/stores.md](docs/stores.md).
 - On-chain asset lifecycle: minting, sending, receiving, burning, proof
   import and export, ownership proofs and proof delivery through universe
   and mailbox couriers. See [Status](README.md#status).

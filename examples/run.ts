@@ -1,5 +1,14 @@
 import assert from 'assert/strict';
-import { asset, proof, tapgarden, tapfreighter } from 'ts-tap';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import {
+	address as tapAddress,
+	asset,
+	proof,
+	tapgarden,
+	tapfreighter
+} from 'ts-tap';
 import { EAddressType, generateMnemonic } from 'beignet';
 import { unwrap } from '@ts-tap/beignet';
 import {
@@ -12,6 +21,7 @@ import {
 	mine,
 	tapd
 } from './helpers';
+import { broadcastInChild, openDurable } from './restart';
 
 type Adapter = ReturnType<typeof connectAdapter>;
 const balance = async (adapter: Adapter, id: string): Promise<bigint> =>
@@ -36,14 +46,20 @@ const confirmSend = async (
 
 export const runExamples = async (): Promise<void> => {
 	const mnemonicA = generateMnemonic();
+	const mnemonicB = generateMnemonic();
 	// A uses legacy P2PKH fee inputs; B uses wrapped SegWit. Both finalize a
 	// scriptSig that changes the unsigned transaction ID before broadcasting.
 	const wallets = [
 		await makeWallet('example-A', mnemonicA, true, EAddressType.p2pkh),
-		await makeWallet('example-B', undefined, true, EAddressType.p2sh)
+		await makeWallet('example-B', mnemonicB, true, EAddressType.p2sh)
 	];
+	// B keeps its stores in a SQLite file, which example 7 reopens after
+	// another process has written to it.
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-tap-example-'));
+	const fileB = path.join(dir, 'example-B.sqlite');
+	let durableB = openDurable(fileB);
 	let a = connectAdapter(wallets[0]);
-	let b = connectAdapter(wallets[1]);
+	let b = connectAdapter(wallets[1], durableB.stores, durableB.keyIndexes);
 	try {
 		// 1. Normal asset with metadata and decimal display, plus collectible.
 		await b.minter.queue({
@@ -213,23 +229,19 @@ export const runExamples = async (): Promise<void> => {
 		assert.equal(await balance(recovered, coin.assetId), 450n);
 		console.log('6. Proof export and fresh-wallet import passed.');
 
-		// 7. Rebuild adapters after broadcasting, then resume from the same stores.
+		// 7. A separate process broadcasts B's mint, then B's send, and exits
+		// before either confirms. Stores reopened from the SQLite file it
+		// wrote complete the same transactions here.
 		unwrap(await wallets[1].refreshWallet({}));
-		await b.minter.queue({
-			name: 'Restart asset',
-			type: asset.AssetType.Normal,
-			amount: 10n
-		});
-		const pendingMint = await b.minter.finalize({ feeRate: 1 });
-		const beforeMint = (await b.stores.batches.getBatch(pendingMint.batchId))!
-			.genesis!.signedTx;
-		b = connectAdapter(wallets[1], b.stores, b.keyIndexes);
+		durableB.close();
+		const pendingMint = await broadcastInChild('mint', fileB, mnemonicB);
+		durableB = openDurable(fileB);
+		b = connectAdapter(wallets[1], durableB.stores, durableB.keyIndexes);
 		await mine();
 		for (const o of await b.minter.resume()) if (o.error) throw o.error;
-		assert.equal(
-			(await b.stores.batches.getBatch(pendingMint.batchId))!.genesis!.signedTx,
-			beforeMint
-		);
+		const restartBatch = (await b.stores.batches.getBatch(pendingMint.id))!;
+		assert.equal(restartBatch.state, tapgarden.BatchState.Finalized);
+		assert.equal(restartBatch.genesis!.signedTx, pendingMint.signedTx);
 		const restart = (await b.minter.listAssets()).find(
 			(item) => item.name === 'Restart asset'
 		)!;
@@ -240,11 +252,15 @@ export const runExamples = async (): Promise<void> => {
 			proofCourierAddr: COURIER_URI
 		});
 		unwrap(await wallets[1].refreshWallet({}));
-		const pendingSend = await b.freighter.send({
-			addresses: [restartAddress],
-			feeRate: 1
-		});
-		b = connectAdapter(wallets[1], b.stores, b.keyIndexes);
+		durableB.close();
+		const pendingSend = await broadcastInChild(
+			'send',
+			fileB,
+			mnemonicB,
+			tapAddress.encodeAddress(restartAddress)
+		);
+		durableB = openDurable(fileB);
+		b = connectAdapter(wallets[1], durableB.stores, durableB.keyIndexes);
 		await mine();
 		for (const o of await b.freighter.resume()) if (o.error) throw o.error;
 		assert.equal(
@@ -307,6 +323,8 @@ export const runExamples = async (): Promise<void> => {
 		assert.ok((await bitcoin<number>('getblockcount')) > 101);
 	} finally {
 		for (const wallet of wallets) await wallet.stop();
+		durableB.close();
+		fs.rmSync(dir, { recursive: true, force: true });
 	}
 };
 

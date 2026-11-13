@@ -1,211 +1,208 @@
 import { expect } from 'chai';
-import {
-	memoryFreighterStores,
-	SendState,
-	type FreighterStores,
-	type ReceiveRecord,
-	type SendParcel
-} from '../../src/tapfreighter';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { memoryFreighterStores } from '../../src/tapfreighter';
 import type { OwnedAssetRecord } from '../../src/tapgarden';
+import {
+	JOURNAL_KEY,
+	MemoryKeyIndexStore,
+	keyValueStores,
+	memoryKeyValueBackend,
+	openJournaledBackend,
+	runStoreConformance,
+	storeConformanceChecks,
+	type SimpleKeyValue,
+	type StoreHarness,
+	type StoreSet
+} from '../../src/store';
+import { openSqliteBackend } from '../../examples/sqlite';
 
-/**
- * The query contract every store must meet. A store may return extra
- * records for a filter, since callers filter again, but must never leave
- * out one that matches, so these check the exact sets.
- */
-const conformance = (
-	name: string,
-	make: () => FreighterStores | Promise<FreighterStores>
-): Mocha.Suite =>
-	describe(`${name} store queries`, () => {
-		const id = (n: number): string => n.toString(16).padStart(64, '0');
-		const asset = (
-			n: number,
-			op: number,
-			extra: Partial<OwnedAssetRecord> = {}
-		): OwnedAssetRecord => ({
-			assetId: id(n),
-			scriptKey: `02${id(100 + n)}`,
-			name: `a${n}`,
-			type: 0,
-			amount: '10',
-			anchorOutPoint: `${id(200 + op)}:${op}`,
-			asset: '00',
-			...extra
-		});
-		const key = (a: OwnedAssetRecord): string =>
-			`${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
-		const keys = (rows: OwnedAssetRecord[]): string[] => rows.map(key).sort();
-
-		const seeded = async (): Promise<{
-			stores: FreighterStores;
-			rows: OwnedAssetRecord[];
-		}> => {
-			const stores = await make();
-			const rows = [
-				asset(1, 1, { groupKey: `02${id(9)}` }),
-				asset(1, 2, { groupKey: `02${id(9)}`, spent: true }),
-				asset(2, 2, { groupKey: `02${id(9)}`, watchOnly: true }),
-				asset(3, 2, { spentExternally: true }),
-				// Same asset and script key as the first, at another anchor.
-				{
-					...asset(1, 3, { groupKey: `02${id(9)}` }),
-					scriptKey: asset(1, 1).scriptKey
-				}
-			];
-			for (const a of rows) await stores.assets.putAsset(a);
-			return { stores, rows };
-		};
-
-		it('lists assets by asset ID, group key, anchor and spent state', async () => {
-			const { stores, rows } = await seeded();
-			const expectQuery = async (
-				filter: Parameters<FreighterStores['assets']['listAssets']>[0],
-				want: OwnedAssetRecord[]
-			): Promise<void> => {
-				expect(
-					keys(await stores.assets.listAssets(filter)),
-					JSON.stringify(filter)
-				).deep.equal(keys(want));
-			};
-			await expectQuery(undefined, rows);
-			await expectQuery({}, rows);
-			await expectQuery({ assetId: id(1) }, [rows[0], rows[1], rows[4]]);
-			await expectQuery({ groupKey: `02${id(9)}` }, [
-				rows[0],
-				rows[1],
-				rows[2],
-				rows[4]
-			]);
-			await expectQuery({ anchorOutPoint: rows[1].anchorOutPoint }, [
-				rows[1],
-				rows[2],
-				rows[3]
-			]);
-			await expectQuery({ unspentOnly: true }, [
-				rows[0],
-				rows[2],
-				rows[3],
-				rows[4]
-			]);
-			await expectQuery({ assetId: id(1), unspentOnly: true }, [
-				rows[0],
-				rows[4]
-			]);
-			await expectQuery(
-				{ groupKey: `02${id(9)}`, anchorOutPoint: rows[1].anchorOutPoint },
-				[rows[1], rows[2]]
-			);
-			await expectQuery({ assetId: id(7) }, []);
-		});
-
-		it('gets one asset by its full identity, as a copy', async () => {
-			const { stores, rows } = await seeded();
-			const get = stores.assets.getAsset!.bind(stores.assets);
-			for (const a of rows)
-				expect(await get(a.assetId, a.scriptKey, a.anchorOutPoint)).deep.equal(
-					a
-				);
-			expect(
-				await get(rows[0].assetId, rows[0].scriptKey, `${id(250)}:0`)
-			).equal(undefined);
-			const copy = (await get(
-				rows[0].assetId,
-				rows[0].scriptKey,
-				rows[0].anchorOutPoint
-			))!;
-			copy.amount = '99';
-			expect(
-				(await get(rows[0].assetId, rows[0].scriptKey, rows[0].anchorOutPoint))!
-					.amount
-			).equal('10');
-		});
-
-		it('keeps spent and reservations through a replayed put, as every lookup sees them', async () => {
-			const { stores, rows } = await seeded();
-			await stores.assets.putAsset({ ...rows[1], spent: false });
-			expect(
-				keys(await stores.assets.listAssets({ unspentOnly: true }))
-			).not.include(key(rows[1]));
-			expect(await stores.assets.reserveAssets!('p', [rows[0]])).equal(true);
-			await stores.assets.putAsset({ ...rows[0], reservedBy: undefined });
-			expect(
-				(
-					await stores.assets.getAsset!(
-						rows[0].assetId,
-						rows[0].scriptKey,
-						rows[0].anchorOutPoint
-					)
-				)?.reservedBy
-			).equal('p');
-			const [listed] = await stores.assets.listAssets({
-				anchorOutPoint: rows[0].anchorOutPoint
-			});
-			expect(listed.reservedBy).equal('p');
-		});
-
-		it('lists active and unburied parcels', async () => {
-			const stores = await make();
-			const parcel = (
-				state: SendState,
-				extra: Partial<SendParcel> = {}
-			): SendParcel => ({
-				id: `${state}${extra.buried ? 'b' : ''}`,
-				state,
-				addresses: [],
-				feeRate: 1,
-				...extra
-			});
-			const all = [
-				...Object.values(SendState).map((s) => parcel(s)),
-				parcel(SendState.TransferProofs, { buried: true }),
-				parcel(SendState.Complete, { buried: true })
-			];
-			for (const p of all) await stores.parcels.putParcel(p);
-			const ids = async (
-				filter?: Parameters<FreighterStores['parcels']['listParcels']>[0]
-			): Promise<string[]> =>
-				(await stores.parcels.listParcels(filter)).map((p) => p.id).sort();
-			expect(await ids()).deep.equal(all.map((p) => p.id).sort());
-			expect(await ids({ activeOnly: true })).deep.equal(
-				all
-					.filter((p) => p.state < SendState.Complete)
-					.map((p) => p.id)
-					.sort()
-			);
-			expect(await ids({ unburiedOnly: true })).deep.equal(
-				[`${SendState.TransferProofs}`, `${SendState.Complete}`].sort()
-			);
-			expect(await ids({ activeOnly: true, unburiedOnly: true })).deep.equal([
-				`${SendState.TransferProofs}`
-			]);
-		});
-
-		it('lists receives by the x-only internal key of their address', async () => {
-			const stores = await make();
-			const receive = (n: number, prefix: string): ReceiveRecord => ({
-				id: `addr${n}`,
-				address: `addr${n}`,
-				genesis: '00',
-				scriptKey: { pubKey: `02${id(300 + n)}`, family: 212, index: n },
-				anchorKey: { pubKey: `${prefix}${id(400 + n)}`, family: 212, index: n },
-				state: 0
-			});
-			const rows = [receive(1, '02'), receive(2, '03'), receive(3, '02')];
-			for (const r of rows) await stores.receives.putReceive(r);
-			const ids = async (internalKey?: string): Promise<string[]> =>
-				(
-					await stores.receives.listReceives(
-						internalKey === undefined ? undefined : { internalKey }
-					)
-				)
-					.map((r) => r.id)
-					.sort();
-			expect(await ids()).deep.equal(['addr1', 'addr2', 'addr3']);
-			expect(await ids(id(401))).deep.equal(['addr1']);
-			expect(await ids(id(402))).deep.equal(['addr2']);
-			expect(await ids(id(499))).deep.equal([]);
-		});
+const conformance = (name: string, harness: StoreHarness): Mocha.Suite =>
+	describe(`${name} store conformance`, () => {
+		for (const c of storeConformanceChecks(harness))
+			(c.skip ? it.skip : it)(c.name, () => c.run());
 	});
 
-conformance('in-memory', () => memoryFreighterStores());
+/** A harness that reopens a set by connecting again to the data it was opened over. */
+const reopenable = <D>(
+	fresh: () => D,
+	connect: (data: D) => Promise<{ set: StoreSet; close(): void }>
+): StoreHarness => {
+	const opened = new WeakMap<StoreSet, { data: D; close(): void }>();
+	const open = async (data: D): Promise<StoreSet> => {
+		const { set, close } = await connect(data);
+		opened.set(set, { data, close });
+		return set;
+	};
+	return {
+		open: () => open(fresh()),
+		reopen: (set) => {
+			const o = opened.get(set)!;
+			o.close();
+			return open(o.data);
+		}
+	};
+};
+
+const simpleMap = (
+	data: Map<string, string>,
+	crashAfterSets = Infinity
+): SimpleKeyValue => {
+	let sets = 0;
+	return {
+		get: async (k) => data.get(k),
+		set: async (k, v) => {
+			if (sets++ >= crashAfterSets) throw new Error('crashed');
+			data.set(k, v);
+		},
+		delete: async (k) => {
+			data.delete(k);
+		},
+		keys: async (p) => [...data.keys()].filter((k) => k.startsWith(p))
+	};
+};
+
+conformance('in-memory', {
+	open: () => ({
+		stores: memoryFreighterStores(),
+		keyIndexes: new MemoryKeyIndexStore()
+	})
+});
+
+conformance(
+	'key-value over a Map',
+	reopenable(
+		() => new Map<string, string>(),
+		async (data) => ({
+			set: keyValueStores(memoryKeyValueBackend(data)),
+			close: (): void => undefined
+		})
+	)
+);
+
+conformance(
+	'key-value journaled over single-key writes',
+	reopenable(
+		() => new Map<string, string>(),
+		async (data) => ({
+			set: keyValueStores(await openJournaledBackend(simpleMap(data))),
+			close: (): void => undefined
+		})
+	)
+);
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-tap-store-'));
+let files = 0;
+conformance(
+	'key-value over a SQLite file',
+	reopenable(
+		() => path.join(dir, `${files++}.sqlite`),
+		async (file) => {
+			const backend = openSqliteBackend(file);
+			return { set: keyValueStores(backend), close: () => backend.close() };
+		}
+	)
+);
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+describe('store conformance runner', () => {
+	it('resolves with every result for a conforming store', async () => {
+		const results = await runStoreConformance(() => ({
+			stores: memoryFreighterStores(),
+			keyIndexes: new MemoryKeyIndexStore()
+		}));
+		expect(results.every((r) => r.passed)).equal(true);
+		expect(results.filter((r) => r.skipped)).length(2);
+	});
+
+	it('names each rule a broken store breaks', async () => {
+		const stores = (): StoreSet => {
+			const set = keyValueStores(memoryKeyValueBackend());
+			const records = new Map<string, OwnedAssetRecord>();
+			const id = (a: OwnedAssetRecord): string =>
+				`${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
+			// A blind upsert and a per-record reservation loop: the two
+			// mistakes the contract exists to rule out.
+			Object.assign(set.stores.assets, {
+				putAsset: async (a: OwnedAssetRecord) => {
+					records.set(id(a), JSON.parse(JSON.stringify(a)));
+				},
+				getAsset: async (assetId: string, scriptKey: string, op: string) =>
+					records.get(`${assetId}:${scriptKey}:${op}`),
+				listAssets: async () => [...records.values()],
+				reserveAssets: async (
+					parcelId: string,
+					expected: readonly OwnedAssetRecord[]
+				) => {
+					for (const e of expected) {
+						const r = records.get(id(e));
+						if (!r || r.spent || r.reservedBy) return false;
+						await new Promise((resolve) => setImmediate(resolve));
+						r.reservedBy = parcelId;
+					}
+					return true;
+				}
+			});
+			return set;
+		};
+		const error = await runStoreConformance(stores).then(
+			() => undefined,
+			(e) => e
+		);
+		expect(error?.code).equal('ERR_STORE_CONFORMANCE');
+		for (const rule of [
+			'putAsset never clears spent',
+			'putAsset keeps the stored reservation of an unspent record',
+			'reserveAssets reserves every record or none',
+			'concurrent reserveAssets calls never share a record',
+			'records are copies, never live references'
+		])
+			expect(error.message).include(rule);
+	});
+});
+
+describe('journaled key-value backend', () => {
+	it('applies a write cut short by a crash when it is next opened', async () => {
+		const data = new Map<string, string>();
+		const { stores } = keyValueStores(
+			await openJournaledBackend(simpleMap(data))
+		);
+		const rows = [1, 2, 3].map(
+			(n): OwnedAssetRecord => ({
+				assetId: n.toString(16).padStart(64, '0'),
+				scriptKey: `02${'11'.repeat(32)}`,
+				name: `a${n}`,
+				type: 0,
+				amount: '1',
+				anchorOutPoint: `${'22'.repeat(32)}:0`,
+				asset: '00'
+			})
+		);
+		for (const a of rows) await stores.assets.putAsset(a);
+
+		// The journal entry and one record land, then the process dies.
+		const crashing = keyValueStores(
+			await openJournaledBackend(simpleMap(data, 2))
+		);
+		await crashing.stores.assets.reserveAssets!('p', rows).then(
+			() => expect.fail('the write should have crashed'),
+			(e) => expect(e.message).equal('crashed')
+		);
+		expect(data.has(JOURNAL_KEY)).equal(true);
+		const reserved = (): number =>
+			[...data.entries()].filter(
+				([k, v]) => k.startsWith('asset/') && JSON.parse(v).reservedBy === 'p'
+			).length;
+		expect(reserved()).equal(1);
+
+		const reopened = keyValueStores(
+			await openJournaledBackend(simpleMap(data))
+		);
+		expect(data.has(JOURNAL_KEY)).equal(false);
+		expect(reserved()).equal(3);
+		const listed = await reopened.stores.assets.listAssets();
+		expect(listed.map((a) => a.reservedBy)).deep.equal(['p', 'p', 'p']);
+		expect(await reopened.stores.assets.reserveAssets!('q', rows)).equal(false);
+	});
+});
