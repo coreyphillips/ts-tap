@@ -1,5 +1,5 @@
 import type { Wallet } from 'beignet';
-import { TapError, tapgarden, tapfreighter } from 'ts-tap';
+import { TapError, tapgarden, tapfreighter, type Logger } from 'ts-tap';
 import {
 	BeignetErrorCode,
 	BeignetKeys,
@@ -34,6 +34,10 @@ export interface BeignetAdapterOptions extends ChainOptions, FeeLimits {
 	courier?: tapfreighter.FreighterConfig['courier'];
 	groupProofResolver?: tapfreighter.FreighterConfig['groupProofResolver'];
 	proofPublisher?: tapgarden.MinterConfig['proofPublisher'];
+	/** Given to the minter and the freighter, so one listener sees every flow. */
+	onEvent?: (event: tapfreighter.FlowEvent) => void;
+	/** Given to the minter and the freighter. Silent by default. */
+	logger?: Logger;
 }
 
 export interface BeignetAdapter {
@@ -89,7 +93,9 @@ export const createBeignetAdapter = (
 		network,
 		activationHeight: options.activationHeight,
 		minConfirmations: options.minConfirmations,
-		reorgSafeDepth: options.reorgSafeDepth
+		reorgSafeDepth: options.reorgSafeDepth,
+		onEvent: options.onEvent,
+		logger: options.logger
 	};
 	return {
 		keys,

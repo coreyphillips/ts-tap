@@ -32,6 +32,7 @@ import {
 	tapfreighter,
 	courier,
 	isTapError,
+	FlowErrorCode,
 	WalletErrorCode
 } from 'ts-tap';
 import {
@@ -1217,6 +1218,27 @@ describe('Beignet adapter with an actual Wallet', function () {
 			expect(isTapError(cause, BeignetErrorCode.Wallet)).to.equal(true);
 			expect((cause as Error).message).to.contain('server busy');
 		}
+	});
+	it('stops a confirmation wait as soon as its signal aborts', async () => {
+		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
+		serveBlock(tx);
+		wallet.electrum.getAddressHistory = async (): ReturnType<
+			Wallet['electrum']['getAddressHistory']
+		> => ok([]);
+		const chain = new BeignetChain(wallet, {
+			timeoutMs: 600000,
+			pollIntervalMs: 60000
+		});
+		const controller = new AbortController();
+		setTimeout(() => controller.abort(), 10);
+		const started = Date.now();
+		try {
+			await chain.waitForConfirmation(tx, 1, controller.signal);
+			throw new Error('accepted');
+		} catch (error) {
+			expect(isTapError(error, FlowErrorCode.Aborted)).to.equal(true);
+		}
+		expect(Date.now() - started).to.be.below(1000);
 	});
 	it('rethrows an error that did not come from Electrum without waiting', async () => {
 		const tx = proof.decodeTx([...previous.values()][0].toBuffer());

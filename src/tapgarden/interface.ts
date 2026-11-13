@@ -1,4 +1,5 @@
 import type { OutPoint } from '../asset/types';
+import type { AbortSignalLike } from '../flow';
 import type { ChainLookup } from '../proof/activation';
 import type { AnchorBlock } from '../proof/create';
 import type { BlockHeader, MsgTx } from '../proof/tx';
@@ -108,14 +109,29 @@ export interface ChainBridge extends ChainLookup {
 	 * `minConfirmations` confirmations, 1 when omitted. The flows check the
 	 * depth against currentHeight() and fail with NotBuried if it falls short.
 	 * Called again after a reorg, it must answer with the block that holds
-	 * `tx` now.
+	 * `tx` now. Stop waiting once `signal` aborts. The flows stop waiting on
+	 * it then anyway, so a bridge that ignores it only wastes the poll.
 	 */
 	waitForConfirmation(
 		tx: MsgTx,
-		minConfirmations?: number
+		minConfirmations?: number,
+		signal?: AbortSignalLike
 	): Promise<AnchorBlock>;
 	/** Rejects unless `header` is on the best chain at `height`. */
 	verifyHeader(header: BlockHeader, height: number): Promise<void>;
+}
+
+/**
+ * A batch moved from `from` to `to` and stored it. `from` is absent when the
+ * batch was created. With `error`, a stage failed and the batch stayed at
+ * `to`, which equals `from`.
+ */
+export interface MintEvent {
+	flow: 'mint';
+	id: string;
+	from?: BatchState;
+	to: BatchState;
+	error?: unknown;
 }
 
 /** A key as stored: hex public key and its locator. */

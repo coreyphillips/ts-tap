@@ -1,6 +1,7 @@
 import { parseCompressedPubKey, ecc, toXOnly } from '../crypto';
 import { ByteWriter, sha256 } from '../encoding';
 import { isTapError, TapError } from '../errors';
+import { abortError, throwIfAborted, type AbortSignalLike } from '../flow';
 import { encodeBlockHeader, encodeTx, txid, type Proof } from '../proof';
 import { CourierErrorCode } from './errors';
 import { rpcBytes, type CourierHttp, jsonObject } from './http';
@@ -34,6 +35,8 @@ export interface MailboxReceiveOptions {
 	startMessageIdExclusive?: bigint;
 	startBlockHeightInclusive?: number;
 	startTimestampExclusive?: bigint;
+	/** Aborting rejects with ERR_ABORTED and closes the stream. */
+	signal?: AbortSignalLike;
 }
 
 export const removeMessageChallenge = (
@@ -70,11 +73,20 @@ export class AuthMailbox {
 		if (!http.authMailbox) throw new TapError(CourierErrorCode.MailboxRequired);
 	}
 
-	async info(): Promise<Record<string, unknown>> {
-		return this.http.request('/v1/taproot-assets/mailbox/info');
+	async info(signal?: AbortSignalLike): Promise<Record<string, unknown>> {
+		return this.http.request(
+			'/v1/taproot-assets/mailbox/info',
+			undefined,
+			signal
+		);
 	}
 
-	async send(receiver: Buffer, payload: Buffer, proof: Proof): Promise<bigint> {
+	async send(
+		receiver: Buffer,
+		payload: Buffer,
+		proof: Proof,
+		signal?: AbortSignalLike
+	): Promise<bigint> {
 		parseCompressedPubKey(receiver);
 		const response = await this.http.request(
 			'/v1/taproot-assets/mailbox/send',
@@ -82,7 +94,8 @@ export class AuthMailbox {
 				receiver_id: hexBytes(receiver),
 				encrypted_payload: hexBytes(payload),
 				tx_proof: mailboxTxProof(proof)
-			}
+			},
+			signal
 		);
 		return uint64(response.message_id ?? response.messageId);
 	}
@@ -108,7 +121,12 @@ export class AuthMailbox {
 		return sig;
 	}
 
-	async remove(receiver: Buffer, ids: readonly bigint[]): Promise<bigint> {
+	async remove(
+		receiver: Buffer,
+		ids: readonly bigint[],
+		signal?: AbortSignalLike
+	): Promise<bigint> {
+		throwIfAborted(signal);
 		const signature = await this.signature(
 			receiver,
 			removeMessageChallenge(receiver, ids)
@@ -119,7 +137,8 @@ export class AuthMailbox {
 				receiver_id: hexBytes(receiver),
 				message_ids: ids.map(String),
 				signature: hexBytes(signature)
-			}
+			},
+			signal
 		);
 		return uint64(response.num_removed ?? response.numRemoved ?? '0');
 	}
@@ -130,6 +149,8 @@ export class AuthMailbox {
 		options: MailboxReceiveOptions = {}
 	): Promise<MailboxMessage[]> {
 		parseCompressedPubKey(receiver);
+		const { signal } = options;
+		throwIfAborted(signal);
 		const url =
 			this.http.endpoint.replace(/^http/, 'ws') +
 			'/v1/taproot-assets/mailbox/receive?method=POST';
@@ -139,24 +160,36 @@ export class AuthMailbox {
 		const deadline = Date.now() + timeout;
 		const bounded = <T>(operation: Promise<T>): Promise<T> =>
 			new Promise((resolve, reject) => {
+				const onAbort = (): void => {
+					clearTimeout(timer);
+					reject(abortError());
+				};
+				const done = (): void => {
+					clearTimeout(timer);
+					signal?.removeEventListener('abort', onAbort);
+				};
 				const timer = setTimeout(
-					() =>
+					() => {
+						signal?.removeEventListener('abort', onAbort);
 						reject(
 							new TapError(
 								CourierErrorCode.MailboxTimeout,
 								'mailbox receive timed out'
 							)
-						),
+						);
+					},
 					Math.max(0, deadline - Date.now())
 				);
+				if (signal?.aborted) onAbort();
+				else signal?.addEventListener('abort', onAbort, { once: true });
 				operation.then(
 					(value) => {
-						clearTimeout(timer);
+						done();
 						resolve(value);
 					},
 					(error) => {
-						clearTimeout(timer);
-						reject(error);
+						done();
+						reject(signal?.aborted ? abortError() : error);
 					}
 				);
 			});
@@ -173,7 +206,7 @@ export class AuthMailbox {
 		let challenged = false;
 		try {
 			const stream = await bounded(
-				this.transport.connect(url, this.http.headers).then((value) => {
+				this.transport.connect(url, this.http.headers, signal).then((value) => {
 					// The transport may finish connecting after our deadline.
 					if (finished) void close(value);
 					return value;

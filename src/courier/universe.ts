@@ -7,6 +7,7 @@ import {
 } from '../asset';
 import { parseCompressedPubKey } from '../crypto';
 import { isTapError, TapError } from '../errors';
+import { isAbortError, throwIfAborted, type AbortSignalLike } from '../flow';
 import {
 	decodeFile,
 	decodeProof,
@@ -39,7 +40,6 @@ import {
 import type {
 	ChaCha20Poly1305,
 	Courier,
-	CourierLogger,
 	EcdhProvider,
 	MailboxSigner,
 	MailboxTransport,
@@ -151,8 +151,6 @@ export interface UniverseCourierOptions extends CourierHttpOptions {
 	};
 	/** Bound work on untrusted remote proof chains. Defaults to 420000, tapd's limit. */
 	maxProofs?: number;
-	/** Told when a group universe refuses a grouped proof that the asset ID universe accepted. */
-	logger?: CourierLogger;
 }
 
 /**
@@ -176,15 +174,21 @@ export class UniverseRpcCourier implements Courier {
 			);
 	}
 
-	async info(): Promise<Record<string, unknown>> {
-		return this.http.request('/v1/taproot-assets/universe/info');
+	async info(signal?: AbortSignalLike): Promise<Record<string, unknown>> {
+		return this.http.request(
+			'/v1/taproot-assets/universe/info',
+			undefined,
+			signal
+		);
 	}
 
 	async deliverProof(
 		locator: ProofLocator,
 		bytes: Buffer,
-		address?: TapAddress
+		address?: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<void> {
+		throwIfAborted(signal);
 		const file = decodeFile(bytes);
 		validateFile(file);
 		if (!matches(fileLastProof(file), locator))
@@ -227,9 +231,11 @@ export class UniverseRpcCourier implements Courier {
 			leaf: (typeof leaves)[number],
 			group: boolean
 		): Promise<void> => {
-			const response = await this.http.request(pathFor(leaf.loc, group), {
-				asset_leaf: { proof: leaf.bytes.toString('hex') }
-			});
+			const response = await this.http.request(
+				pathFor(leaf.loc, group),
+				{ asset_leaf: { proof: leaf.bytes.toString('hex') } },
+				signal
+			);
 			const returned = decodeRemoteProof(
 				rpcBytes(jsonObject(response.asset_leaf ?? response.assetLeaf).proof)
 			);
@@ -240,14 +246,18 @@ export class UniverseRpcCourier implements Courier {
 				);
 		};
 		for (const leaf of leaves) {
-			await this.http.retry(() => insert(leaf, false));
+			await this.http.retry(() => insert(leaf, false), false, signal);
 			if (!leaf.loc.groupKey) continue;
 			// Receivers can always fetch from the asset ID universe. The group
 			// copy is for discovery, so tapd only warns when it is refused.
 			try {
-				await this.http.retry(() => insert(leaf, true), retryableGroupInsert);
+				await this.http.retry(
+					() => insert(leaf, true),
+					retryableGroupInsert,
+					signal
+				);
 			} catch (error) {
-				if (retryableGroupInsert(error)) throw error;
+				if (isAbortError(error) || retryableGroupInsert(error)) throw error;
 				this.options.logger?.warn(
 					`group universe refused the proof for asset ${leaf.loc.assetId}`,
 					error
@@ -255,20 +265,24 @@ export class UniverseRpcCourier implements Courier {
 			}
 		}
 		if (address?.version === 2)
-			await this.deliverFragment([{ locator, file: bytes }], address);
+			await this.deliverFragment([{ locator, file: bytes }], address, signal);
 	}
 
 	async deliverProofs(
 		proofs: ReceivedProof[],
-		address: TapAddress
+		address: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<void> {
-		for (const item of proofs) await this.deliverProof(item.locator, item.file);
-		if (address.version === 2) await this.deliverFragment(proofs, address);
+		for (const item of proofs)
+			await this.deliverProof(item.locator, item.file, undefined, signal);
+		if (address.version === 2)
+			await this.deliverFragment(proofs, address, signal);
 	}
 
 	private async deliverFragment(
 		proofs: ReceivedProof[],
-		address: TapAddress
+		address: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<void> {
 		const config = this.options.mailbox;
 		if (!config || !this.mailbox)
@@ -301,47 +315,65 @@ export class UniverseRpcCourier implements Courier {
 		);
 		// tapd returns the existing message ID for the same receiver and outpoint,
 		// including after removal. This makes post-broadcast resume idempotent.
-		await this.http.retry(() =>
-			this.mailbox!.send(address.scriptKey, sealed, p)
+		await this.http.retry(
+			() => this.mailbox!.send(address.scriptKey, sealed, p, signal),
+			false,
+			signal
 		);
 	}
 
 	private async fetchOne(
 		loc: ProofLocator,
-		retryMissing: boolean
+		retryMissing: boolean,
+		signal?: AbortSignalLike
 	): Promise<Buffer> {
 		locatorKey(loc);
-		return this.http.retry(async () => {
-			if (loc.groupKey) {
-				try {
-					const response = await this.http.request(pathFor(loc, true));
-					const bytes = rpcBytes(
-						jsonObject(response.asset_leaf ?? response.assetLeaf).proof
-					);
-					if (matches(decodeRemoteProof(bytes), loc)) return bytes;
-				} catch (error) {
-					if (
-						!(error instanceof CourierHttpError) ||
-						![404, 500].includes(error.status)
-					)
-						throw error;
+		return this.http.retry(
+			async () => {
+				if (loc.groupKey) {
+					try {
+						const response = await this.http.request(
+							pathFor(loc, true),
+							undefined,
+							signal
+						);
+						const bytes = rpcBytes(
+							jsonObject(response.asset_leaf ?? response.assetLeaf).proof
+						);
+						if (matches(decodeRemoteProof(bytes), loc)) return bytes;
+					} catch (error) {
+						if (
+							!(error instanceof CourierHttpError) ||
+							![404, 500].includes(error.status)
+						)
+							throw error;
+					}
 				}
-			}
-			const response = await this.http.request(pathFor(loc));
-			const bytes = rpcBytes(
-				jsonObject(response.asset_leaf ?? response.assetLeaf).proof
-			);
-			if (!matches(decodeRemoteProof(bytes), loc))
-				throw new TapError(
-					CourierErrorCode.LocatorMismatch,
-					'universe returned a different proof'
+				const response = await this.http.request(
+					pathFor(loc),
+					undefined,
+					signal
 				);
-			return bytes;
-		}, retryMissing);
+				const bytes = rpcBytes(
+					jsonObject(response.asset_leaf ?? response.assetLeaf).proof
+				);
+				if (!matches(decodeRemoteProof(bytes), loc))
+					throw new TapError(
+						CourierErrorCode.LocatorMismatch,
+						'universe returned a different proof'
+					);
+				return bytes;
+			},
+			retryMissing,
+			signal
+		);
 	}
 
 	/** Fetches the group anchor issuance; the caller must verify it before trusting the group. */
-	async receiveGroupProof(groupKey: string): Promise<Buffer> {
+	async receiveGroupProof(
+		groupKey: string,
+		signal?: AbortSignalLike
+	): Promise<Buffer> {
 		parseCompressedPubKey(Buffer.from(groupKey, 'hex'));
 		const key = groupKey.toLowerCase();
 		for (
@@ -351,10 +383,15 @@ export class UniverseRpcCourier implements Courier {
 		) {
 			let response: Record<string, unknown>;
 			try {
-				response = await this.http.retry(() =>
-					this.http.request(
-						`/v1/taproot-assets/universe/leaves/group-key/${key}?id.proof_type=PROOF_TYPE_ISSUANCE&offset=${offset}&limit=100`
-					)
+				response = await this.http.retry(
+					() =>
+						this.http.request(
+							`/v1/taproot-assets/universe/leaves/group-key/${key}?id.proof_type=PROOF_TYPE_ISSUANCE&offset=${offset}&limit=100`,
+							undefined,
+							signal
+						),
+					false,
+					signal
 				);
 			} catch (error) {
 				if (error instanceof CourierHttpError && error.status === 404)
@@ -384,13 +421,17 @@ export class UniverseRpcCourier implements Courier {
 		);
 	}
 
-	async receiveProof(locator: ProofLocator): Promise<Buffer> {
-		return this.receiveProofFile(locator, true);
+	async receiveProof(
+		locator: ProofLocator,
+		signal?: AbortSignalLike
+	): Promise<Buffer> {
+		return this.receiveProofFile(locator, true, signal);
 	}
 
 	private async receiveProofFile(
 		locator: ProofLocator,
-		retryMissing: boolean
+		retryMissing: boolean,
+		signal?: AbortSignalLike
 	): Promise<Buffer> {
 		const reversed: Buffer[] = [];
 		const visited = new Set<string>();
@@ -403,7 +444,7 @@ export class UniverseRpcCourier implements Courier {
 			)
 				throw new TapError(CourierErrorCode.ProvenanceCycle);
 			visited.add(key);
-			const bytes = await this.fetchOne(loc, retryMissing);
+			const bytes = await this.fetchOne(loc, retryMissing, signal);
 			const p = decodeProof(bytes);
 			reversed.push(bytes);
 			if (isGenesisAsset(p.asset)) break;
@@ -425,8 +466,11 @@ export class UniverseRpcCourier implements Courier {
 		return encodeFile(newFileRaw(0, reversed.reverse()));
 	}
 
-	async receiveAddress(address: TapAddress): Promise<ReceivedProof> {
-		const proofs = await this.receiveAddressProofs(address);
+	async receiveAddress(
+		address: TapAddress,
+		signal?: AbortSignalLike
+	): Promise<ReceivedProof> {
+		const proofs = await this.receiveAddressProofs(address, [], signal);
 		if (proofs.length !== 1)
 			throw new TapError(
 				CourierErrorCode.InvalidFragment,
@@ -437,15 +481,22 @@ export class UniverseRpcCourier implements Courier {
 
 	async receiveAddressProofs(
 		address: TapAddress,
-		excludeLocators: readonly ProofLocator[] = []
+		excludeLocators: readonly ProofLocator[] = [],
+		signal?: AbortSignalLike
 	): Promise<ReceivedProof[]> {
 		const config = this.options.mailbox;
 		if (address.version !== 2 || !config || !this.mailbox)
 			throw new TapError(CourierErrorCode.MailboxRequired);
 		const excluded = new Set(excludeLocators.map(locatorKey));
-		const messages = await this.mailbox.receive(address.scriptKey);
+		const messages = await this.mailbox.receive(address.scriptKey, { signal });
+		const reject = (id: bigint, reason: string, error?: unknown): void =>
+			this.options.logger?.warn(
+				`mailbox message ${id} rejected: ${reason}`,
+				error
+			);
 		let candidateError: unknown;
 		for (const message of messages) {
+			throwIfAborted(signal);
 			let plaintext: Buffer;
 			try {
 				plaintext = await openFragment(
@@ -460,15 +511,20 @@ export class UniverseRpcCourier implements Courier {
 				if (
 					isTapError(error, CourierErrorCode.InvalidCiphertext) ||
 					isTapError(error, CourierErrorCode.Decryption)
-				)
+				) {
+					reject(message.id, 'cannot be decrypted', error);
 					continue;
+				}
 				throw error;
 			}
 			let fragment: SendFragment;
 			try {
 				fragment = decodeSendFragment(plaintext);
 			} catch (error) {
-				if (isTapError(error)) continue;
+				if (isTapError(error)) {
+					reject(message.id, 'invalid send fragment', error);
+					continue;
+				}
 				throw error;
 			}
 			const outputs = fragment.outputs.filter(
@@ -476,13 +532,18 @@ export class UniverseRpcCourier implements Courier {
 					address.assetId.equals(Buffer.alloc(32)) ||
 					output.assetId.equals(address.assetId)
 			);
-			if (!outputs.length) continue;
+			if (!outputs.length) {
+				reject(message.id, 'no output for the address asset');
+				continue;
+			}
 			if (
 				address.amount !== 0n &&
 				outputs.reduce((sum, output) => sum + output.amount, 0n) !==
 					address.amount
-			)
+			) {
+				reject(message.id, 'amount differs from the address');
 				continue;
+			}
 			try {
 				const results: ReceivedProof[] = [];
 				for (const output of outputs) {
@@ -503,7 +564,7 @@ export class UniverseRpcCourier implements Courier {
 					};
 					if (excluded.has(locatorKey(loc))) continue;
 					// A missing candidate must not monopolize the inbox retry budget.
-					const file = await this.receiveProofFile(loc, false);
+					const file = await this.receiveProofFile(loc, false, signal);
 					const p = fileLastProof(decodeFile(file));
 					// The block is not compared. The mailbox keeps the first fragment
 					// for an outpoint, so after a reorg it names a block the repaired
@@ -539,6 +600,11 @@ export class UniverseRpcCourier implements Courier {
 						CourierErrorCode.ProvenanceCycle
 					].some((code) => error.code === code);
 				if (!missing && !rejected) throw error;
+				reject(
+					message.id,
+					missing ? 'proof not found in the universe' : 'proof does not match',
+					error
+				);
 				candidateError ??= error;
 			}
 		}
@@ -551,7 +617,8 @@ export class UniverseRpcCourier implements Courier {
 
 	async acknowledgeAddress(
 		address: TapAddress,
-		proofs: ReceivedProof[]
+		proofs: ReceivedProof[],
+		signal?: AbortSignalLike
 	): Promise<void> {
 		if (!this.mailbox) throw new TapError(CourierErrorCode.MailboxRequired);
 		const ids = [
@@ -562,7 +629,7 @@ export class UniverseRpcCourier implements Courier {
 			)
 		];
 		if (ids.length)
-			await this.mailbox.remove(address.scriptKey, ids.map(BigInt));
+			await this.mailbox.remove(address.scriptKey, ids.map(BigInt), signal);
 	}
 }
 
@@ -573,8 +640,10 @@ export class MemoryCourier implements Courier {
 	async deliverProof(
 		locator: ProofLocator,
 		file: Buffer,
-		address?: TapAddress
+		address?: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<void> {
+		throwIfAborted(signal);
 		if (!matches(fileLastProof(decodeFile(file)), locator))
 			throw new TapError(CourierErrorCode.LocatorMismatch);
 		this.files.set(locatorKey(locator), Buffer.from(file));
@@ -588,12 +657,17 @@ export class MemoryCourier implements Courier {
 	}
 	async deliverProofs(
 		proofs: ReceivedProof[],
-		address: TapAddress
+		address: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<void> {
 		for (const item of proofs)
-			await this.deliverProof(item.locator, item.file, address);
+			await this.deliverProof(item.locator, item.file, address, signal);
 	}
-	async receiveGroupProof(groupKey: string): Promise<Buffer> {
+	async receiveGroupProof(
+		groupKey: string,
+		signal?: AbortSignalLike
+	): Promise<Buffer> {
+		throwIfAborted(signal);
 		for (const file of this.files.values()) {
 			for (const item of decodeFile(file).proofs) {
 				const p = decodeProof(item.proofBytes);
@@ -612,13 +686,20 @@ export class MemoryCourier implements Courier {
 		);
 	}
 
-	async receiveProof(locator: ProofLocator): Promise<Buffer> {
+	async receiveProof(
+		locator: ProofLocator,
+		signal?: AbortSignalLike
+	): Promise<Buffer> {
+		throwIfAborted(signal);
 		const file = this.files.get(locatorKey(locator));
 		if (!file) throw new TapError(CourierErrorCode.ProofNotFound);
 		return Buffer.from(file);
 	}
-	async receiveAddress(address: TapAddress): Promise<ReceivedProof> {
-		const proofs = await this.receiveAddressProofs(address);
+	async receiveAddress(
+		address: TapAddress,
+		signal?: AbortSignalLike
+	): Promise<ReceivedProof> {
+		const proofs = await this.receiveAddressProofs(address, [], signal);
 		if (proofs.length !== 1)
 			throw new TapError(
 				CourierErrorCode.InvalidFragment,
@@ -628,8 +709,10 @@ export class MemoryCourier implements Courier {
 	}
 	async receiveAddressProofs(
 		address: TapAddress,
-		excludeLocators: readonly ProofLocator[] = []
+		excludeLocators: readonly ProofLocator[] = [],
+		signal?: AbortSignalLike
 	): Promise<ReceivedProof[]> {
+		throwIfAborted(signal);
 		const excluded = new Set(excludeLocators.map(locatorKey));
 		const list = (
 			this.addresses.get(address.scriptKey.toString('hex')) ?? []
@@ -653,8 +736,10 @@ export class MemoryCourier implements Courier {
 	}
 	async acknowledgeAddress(
 		address: TapAddress,
-		proofs: ReceivedProof[]
+		proofs: ReceivedProof[],
+		signal?: AbortSignalLike
 	): Promise<void> {
+		throwIfAborted(signal);
 		const removed = new Set(proofs.map((p) => locatorKey(p.locator)));
 		const key = address.scriptKey.toString('hex');
 		this.addresses.set(

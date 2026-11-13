@@ -7,9 +7,13 @@ import {
 import { expect } from 'chai';
 import {
 	CourierErrorCode,
+	CourierHttp,
 	MemoryCourier,
-	UniverseRpcCourier
+	UniverseRpcCourier,
+	type FetchResponse,
+	type ProofLocator
 } from '../../src/courier';
+import { FlowErrorCode } from '../../src/flow';
 import { isTapError, TapError, WalletErrorCode } from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
 import { ProofErrorCode } from '../../src/proof/errors';
@@ -53,7 +57,8 @@ import {
 	type SendParcel,
 	type ReceiveStore,
 	type ReceiveRecord,
-	type OwnershipProofRequest
+	type OwnershipProofRequest,
+	type FlowEvent
 } from '../../src/tapfreighter';
 import {
 	Minter,
@@ -62,6 +67,7 @@ import {
 	keyFromRecord,
 	TAPROOT_ASSETS_KEY_FAMILY,
 	TapgardenErrorCode,
+	BatchState,
 	type OwnedAssetRecord
 } from '../../src/tapgarden';
 import {
@@ -3056,5 +3062,301 @@ describe('tapfreighter store scale', () => {
 		await e.freighter.waitForConfirmation(second.id);
 		await e.receiver.receive(next);
 		expect((await e.receiver.listBalances())[0].balance).equal(900n);
+	});
+});
+
+describe('tapfreighter events and cancellation', () => {
+	/** Each consecutive pair of `states` as one transition event. */
+	const moves = (
+		flow: FlowEvent['flow'],
+		id: string,
+		states: number[]
+	): FlowEvent[] =>
+		states
+			.slice(1)
+			.map((to, i) => ({ flow, id, from: states[i], to }) as FlowEvent);
+	/** Makes the chain's confirmation waits hang, ignoring any signal, until released. */
+	const holdConfirmations = (chain: TransferChain): { release(): void } => {
+		const real = chain.waitForConfirmation.bind(chain);
+		let held = true;
+		chain.waitForConfirmation = (tx, depth, signal): Promise<AnchorBlock> =>
+			held ? new Promise(() => undefined) : real(tx, depth, signal);
+		return {
+			release: (): void => {
+				held = false;
+			}
+		};
+	};
+	const abortSoon = (): AbortSignal => {
+		const controller = new AbortController();
+		setTimeout(() => controller.abort(), 10);
+		return controller.signal;
+	};
+
+	it('reports the exact event sequence of one mint, one send and one receive', async () => {
+		const events: FlowEvent[] = [];
+		const onEvent = (event: FlowEvent): void => {
+			events.push(event);
+		};
+		const wallet = new Wallet();
+		const chain = new Chain(wallet);
+		const keys = new TestKeys();
+		const stores = memoryFreighterStores();
+		const courier = new MemoryCourier();
+		const minter = new Minter({
+			keyRing: keys,
+			signer: keys,
+			wallet,
+			chain,
+			stores,
+			onEvent
+		});
+		await minter.queue({
+			name: 'evented',
+			type: AssetType.Normal,
+			amount: 10n
+		});
+		const m = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(m.batchId);
+		expect(events).deep.equal([
+			{ flow: 'mint', id: m.batchId, to: BatchState.Pending },
+			...moves('mint', m.batchId, [
+				BatchState.Pending,
+				BatchState.Frozen,
+				BatchState.Committed,
+				BatchState.Broadcast,
+				BatchState.Confirmed,
+				BatchState.Finalized
+			])
+		]);
+
+		events.length = 0;
+		const sender = new Freighter({
+			keyRing: keys,
+			signer: keys,
+			wallet,
+			chain,
+			stores,
+			courier: (): MemoryCourier => courier,
+			onEvent
+		});
+		const receiverKeys = new TestKeys(Buffer.alloc(32, 33));
+		const receiver = new Freighter({
+			keyRing: receiverKeys,
+			signer: receiverKeys,
+			wallet,
+			chain,
+			stores: memoryFreighterStores(),
+			courier: (): MemoryCourier => courier,
+			onEvent
+		});
+		const [minted] = await minter.listAssets();
+		const addr = await receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(minted.asset, 'hex')).genesis,
+			amount: 4n,
+			version: AddressVersion.V1,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		const parcel = await sender.send({ addresses: [addr], feeRate: 1 });
+		await sender.waitForConfirmation(parcel.id);
+		await receiver.receive(addr);
+		const id = encodeAddress(addr);
+		expect(events).deep.equal([
+			{ flow: 'receive', id, to: ReceiveState.Registered },
+			{ flow: 'send', id: parcel.id, to: SendState.StartHandleAddrParcel },
+			...moves('send', parcel.id, [
+				SendState.StartHandleAddrParcel,
+				SendState.VirtualCommitmentSelect,
+				SendState.VirtualSign,
+				SendState.AnchorSign,
+				SendState.VerifyPreBroadcast,
+				SendState.StorePreBroadcast,
+				SendState.Broadcast,
+				SendState.WaitTxConf,
+				SendState.StorePostAnchorTxConf,
+				SendState.TransferProofs,
+				SendState.Complete
+			]),
+			...moves('receive', id, [
+				ReceiveState.Registered,
+				ReceiveState.Located,
+				ReceiveState.Verified,
+				ReceiveState.Complete
+			])
+		]);
+	});
+
+	it('reports a failed stage with its error, and a throwing listener does not stop the flow', async () => {
+		const e = await env();
+		const events: FlowEvent[] = [];
+		const logged: string[] = [];
+		const freighter = new Freighter({
+			...e.cfg,
+			onEvent: (event): void => {
+				events.push(event);
+				throw new Error('listener bug');
+			},
+			logger: {
+				debug: (): void => undefined,
+				info: (): void => undefined,
+				warn: (message): void => {
+					logged.push(`warn ${message}`);
+				},
+				error: (message): void => {
+					logged.push(`error ${message}`);
+				}
+			}
+		});
+		const parcel = await freighter.queueSend({
+			addresses: [await address(e, 5000n)],
+			feeRate: 1
+		});
+		const error = await freighter.advance(parcel.id).catch((x) => x);
+		expect(isTapError(error, TapfreighterErrorCode.InsufficientBalance)).true;
+		expect(events.at(-1)).deep.equal({
+			flow: 'send',
+			id: parcel.id,
+			from: SendState.VirtualCommitmentSelect,
+			to: SendState.VirtualCommitmentSelect,
+			error
+		});
+		expect(logged).include('error event listener threw');
+	});
+
+	it('aborts a send waiting for confirmation, and resume() completes it', async () => {
+		const e = await env();
+		const chain = holdConfirmations(e.cfg.chain);
+		const parcel = await e.freighter.send({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		const started = Date.now();
+		const error = await e.freighter
+			.waitForConfirmation(parcel.id, { signal: abortSoon() })
+			.catch((x) => x);
+		expect(isTapError(error, FlowErrorCode.Aborted)).true;
+		expect(Date.now() - started).below(1000);
+		expect((await e.freighter.getParcel(parcel.id)).state).equal(
+			SendState.WaitTxConf
+		);
+		chain.release();
+		const [outcome] = await e.freighter.resume();
+		expect(outcome.error).equal(undefined);
+		expect(outcome.state).equal(SendState.Complete);
+	});
+
+	it('aborts a mint waiting for confirmation, and resume() finalizes it', async () => {
+		const e = await env();
+		const chain = holdConfirmations(e.cfg.chain);
+		await e.minter.queue({ name: 'held', type: AssetType.Normal, amount: 1n });
+		const m = await e.minter.finalize({ feeRate: 1 });
+		const error = await e.minter
+			.waitForConfirmation(m.batchId, { signal: abortSoon() })
+			.catch((x) => x);
+		expect(isTapError(error, FlowErrorCode.Aborted)).true;
+		expect((await e.minter.getBatch(m.batchId)).state).equal(
+			BatchState.Broadcast
+		);
+		chain.release();
+		const [outcome] = await e.minter.resume();
+		expect(outcome.state).equal(BatchState.Finalized);
+	});
+
+	it('aborts a courier retry backoff during delivery, and resume() delivers', async () => {
+		const e = await env();
+		let up = false;
+		const signals: unknown[] = [];
+		const controller = new AbortController();
+		const http = new CourierHttp('universerpc://localhost:10029', {
+			endpoint: 'http://127.0.0.1:1',
+			fetch: async (_url, init): Promise<FetchResponse> => {
+				signals.push(init.signal);
+				return up
+					? { ok: true, status: 200, json: async (): Promise<unknown> => ({}) }
+					: {
+							ok: false,
+							status: 503,
+							json: async (): Promise<unknown> => ({})
+					  };
+			},
+			retry: { initialDelayMs: 60_000 },
+			// Warned just before the first backoff, so the abort lands in it.
+			logger: { warn: (): void => controller.abort() }
+		});
+		// A courier that must reach its universe before handing the proof on.
+		class FlakyCourier extends MemoryCourier {
+			async deliverProof(
+				locator: ProofLocator,
+				file: Buffer,
+				addr?: TapAddress,
+				signal?: AbortSignal
+			): Promise<void> {
+				await http.retry(
+					() => http.request('/v1/ping', undefined, signal),
+					false,
+					signal
+				);
+				return super.deliverProof(locator, file, addr, signal);
+			}
+		}
+		const courier = new FlakyCourier();
+		const freighter = new Freighter({
+			...e.cfg,
+			courier: (): MemoryCourier => courier
+		});
+		const parcel = await freighter.send({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		const { signal } = controller;
+		const started = Date.now();
+		const error = await freighter
+			.waitForConfirmation(parcel.id, { signal })
+			.catch((x) => x);
+		expect(isTapError(error, FlowErrorCode.Aborted)).true;
+		expect(Date.now() - started).below(1000);
+		expect(signals).deep.equal([signal]);
+		expect((await freighter.getParcel(parcel.id)).state).equal(
+			SendState.TransferProofs
+		);
+		up = true;
+		const [outcome] = await freighter.resume();
+		expect(outcome.state).equal(SendState.Complete);
+	});
+
+	it('watches every registered address and reports each arrival', async () => {
+		const e = await env();
+		const events: FlowEvent[] = [];
+		const receiver = new Freighter({
+			...e.receiverCfg,
+			onEvent: (event): void => {
+				events.push(event);
+			}
+		});
+		const first = await address(e, 100n);
+		const second = await address(e, 200n);
+		const controller = new AbortController();
+		const watching = receiver.watchReceives({
+			signal: controller.signal,
+			intervalMs: 5
+		});
+		const parcel = await e.freighter.send({
+			addresses: [first, second],
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(parcel.id);
+		const completed = (): string[] =>
+			events
+				.filter((x) => x.flow === 'receive' && x.to === ReceiveState.Complete)
+				.map((x) => x.id);
+		for (let i = 0; i < 400 && completed().length < 2; i++)
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		expect(completed()).have.members([
+			encodeAddress(first),
+			encodeAddress(second)
+		]);
+		controller.abort();
+		await watching;
+		expect((await receiver.listBalances())[0].balance).equal(300n);
 	});
 });

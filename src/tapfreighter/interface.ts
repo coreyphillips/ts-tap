@@ -1,5 +1,6 @@
 import type { TapAddress, NewAddressParams } from '../address';
 import type { OutPoint } from '../asset/types';
+import type { AbortSignalLike, Logger } from '../flow';
 import type { KeyDescriptor, KeyRing, AssetSigner } from '../keychain';
 import type { AnchorBlock } from '../proof/create';
 import type { MsgTx } from '../proof/tx';
@@ -8,6 +9,7 @@ import type { FlowLock } from '../tapgarden/lock';
 import type {
 	ChainBridge,
 	KeyRecord,
+	MintEvent,
 	MintStores,
 	OwnedAssetRecord
 } from '../tapgarden/interface';
@@ -63,8 +65,10 @@ export interface TransferWallet {
 export interface TransferChain extends ChainBridge {
 	/** Check current UTXO state, binding the requested outpoint to its script. Network errors reject. */
 	isAnchorUnspent(outPoint: OutPoint, pkScript: Buffer): Promise<boolean>;
+	/** Stop waiting once `signal` aborts, as for waitForConfirmation. */
 	waitForOutput(
-		pkScript: Buffer
+		pkScript: Buffer,
+		signal?: AbortSignalLike
 	): Promise<{ tx: MsgTx; outputIndex: number; block: AnchorBlock }>;
 }
 
@@ -75,31 +79,47 @@ export interface ProofLocator {
 	groupKey?: string;
 }
 
+/** Each call should stop once `signal` aborts, and pass it to its transport. */
 export interface FlowCourier {
 	deliverProof(
 		locator: ProofLocator,
 		file: Buffer,
-		address?: TapAddress
+		address?: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<void>;
-	receiveProof(locator: ProofLocator): Promise<Buffer>;
-	receiveGroupProof?(groupKey: string): Promise<Buffer>;
+	receiveProof(
+		locator: ProofLocator,
+		signal?: AbortSignalLike
+	): Promise<Buffer>;
+	receiveGroupProof?(
+		groupKey: string,
+		signal?: AbortSignalLike
+	): Promise<Buffer>;
 	deliverProofs?(
 		proofs: { locator: ProofLocator; file: Buffer }[],
-		address: TapAddress
+		address: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<void>;
 	receiveAddressProofs?(
 		address: TapAddress,
-		excludeLocators?: readonly ProofLocator[]
+		excludeLocators?: readonly ProofLocator[],
+		signal?: AbortSignalLike
 	): Promise<
 		{ locator: ProofLocator; file: Buffer; mailboxMessageId?: string }[]
 	>;
 	acknowledgeAddress?(
 		address: TapAddress,
-		proofs: { locator: ProofLocator; file: Buffer; mailboxMessageId?: string }[]
+		proofs: {
+			locator: ProofLocator;
+			file: Buffer;
+			mailboxMessageId?: string;
+		}[],
+		signal?: AbortSignalLike
 	): Promise<void>;
 	/** V2 learns the anchor locator through its authenticated mailbox. */
 	receiveAddress?(
-		address: TapAddress
+		address: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<{ locator: ProofLocator; file: Buffer }>;
 }
 
@@ -163,6 +183,38 @@ export interface ReceiveRecord {
 	proofs?: { locator: ProofLocator; file: string; mailboxMessageId?: string }[];
 	previousLocators?: ProofLocator[];
 	groupProofs?: string[];
+}
+/**
+ * A parcel moved from `from` to `to` and stored it. `from` is absent when
+ * the parcel was queued. With `error`, a stage failed and the parcel is
+ * stored at `to`. Aborted waits report no error event.
+ */
+export interface SendEvent {
+	flow: 'send';
+	id: string;
+	from?: SendState;
+	to: SendState;
+	error?: unknown;
+}
+/** As SendEvent, for a receive. `id` is the encoded address. */
+export interface ReceiveEvent {
+	flow: 'receive';
+	id: string;
+	from?: ReceiveState;
+	to: ReceiveState;
+	error?: unknown;
+}
+/** Every event a Minter or Freighter emits, for a host with one listener for both. */
+export type FlowEvent = MintEvent | SendEvent | ReceiveEvent;
+/** Lets a caller stop a wait. Aborting rejects with ERR_ABORTED and leaves the flow resumable. */
+export interface WaitOptions {
+	signal?: AbortSignalLike;
+}
+export interface WatchOptions {
+	/** Ends the watch. watchReceives() resolves once it aborts. */
+	signal: AbortSignalLike;
+	/** Pause between checks of an address that has nothing yet. 30 seconds by default. */
+	intervalMs?: number;
 }
 /** What resume() did with one parcel. */
 export interface ParcelOutcome {
@@ -273,6 +325,14 @@ export interface FreighterConfig {
 	courier?: (uri: string) => FlowCourier;
 	/** Resolves group anchors when importing a reissuance into a fresh store. */
 	groupProofResolver?: (groupKey: string) => Promise<Buffer>;
+	/**
+	 * Told of every parcel and receive state change once it is stored, and
+	 * of every stage that fails. A listener that throws is reported to
+	 * `logger`.
+	 */
+	onEvent?(event: FlowEvent): void;
+	/** Silent by default. */
+	logger?: Logger;
 }
 export type CreateAddressRequest = Omit<
 	NewAddressParams,

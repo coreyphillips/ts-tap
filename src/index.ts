@@ -1,4 +1,5 @@
 export * from './errors';
+export * from './flow';
 export * as encoding from './encoding';
 export * as keys from './crypto';
 export * as mssmt from './mssmt';

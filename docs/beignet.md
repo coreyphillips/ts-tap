@@ -402,7 +402,7 @@ state. One that failed carries the error in `error` and does not stop the
 others, so check every outcome rather than relying on a rejection.
 `freighter.resumeReceives()` does the same for receives that located their
 transfer but have not imported it. A receive still waiting for its payment is
-not resumed; call `receive(address)` for it.
+not resumed; call `receive(address)` for it, or run `watchReceives()`.
 
 Coin selection checks each candidate anchor against the chain before it
 counts. An anchor spent by a transaction these stores never recorded, such
@@ -466,6 +466,32 @@ computations rebuilt from stored assets and proofs. Database reads and writes
 belong to the async stores at state-machine boundaries, not to each of the
 256 tree levels. This also keeps proof verification and the pinned codecs
 compatible with React Native.
+
+## Events, logging and cancellation
+
+`onEvent` in the adapter options is given to the minter and the freighter.
+It is called with `{ flow, id, from, to }` each time a batch, parcel or
+receive is stored at a new state, `flow` being `mint`, `send` or `receive`.
+`from` is absent when the record is created. A stage that fails reports
+`error`, with `to` the state still stored. A receive that has found nothing
+yet reports no error.
+
+`logger` takes `debug`, `info`, `warn` and `error`, and is silent by
+default. `console` works. Give it to `UniverseRpcCourier` too: it warns
+before each retry, for each mailbox message it rejects and when a group
+universe refuses a proof.
+
+`waitForConfirmation`, `advance`, `resume`, `resumeReceives`, `receive` and
+`receiveNext` take `{ signal }`. Aborting rejects with `ERR_ABORTED` and
+leaves the record at the last stage it stored, so `resume()` finishes it
+later. The signal reaches the chain waits, the courier's `fetch` and its
+mailbox WebSocket.
+
+```ts
+const watch = new AbortController();
+// Advances every address short of Complete as its payment arrives.
+void tap.freighter.watchReceives({ signal: watch.signal, intervalMs: 30_000 });
+```
 
 ## Scope
 

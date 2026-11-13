@@ -205,7 +205,6 @@ the on-chain scope.
 - Advanced transfers missing: interactive sends to script keys, the vPSBT
   flow, script-path keys, mixed asset IDs and burn by group key
   ([#53](https://github.com/coreyphillips/ts-tap/issues/53)).
-- No events, logger hook or `AbortSignal` cancellation ([#50](https://github.com/coreyphillips/ts-tap/issues/50)).
 - A send or mint whose funded transaction can no longer be signed cannot go
   back to funding ([#31](https://github.com/coreyphillips/ts-tap/issues/31)).
 - The default flow lock only excludes coordinators given the same `stores`
