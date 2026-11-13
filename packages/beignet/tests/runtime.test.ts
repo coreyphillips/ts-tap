@@ -29,14 +29,18 @@ const load = (
 	`;
 	const run = spawnSync(
 		process.execPath,
-		['-r', 'ts-node/register', '-e', script],
+		[
+			'--require',
+			path.join(PACKAGE, '..', '..', 'scripts', 'register-ts.cjs'),
+			'-e',
+			script
+		],
 		{
 			cwd: PACKAGE,
 			encoding: 'utf8',
 			env: {
 				...process.env,
-				TS_NODE_TRANSPILE_ONLY: 'true',
-				TS_NODE_PROJECT: path.join(PACKAGE, 'tsconfig.json')
+				TS_REGISTER_PROJECT: path.join(PACKAGE, 'tsconfig.json')
 			}
 		}
 	);

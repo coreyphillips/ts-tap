@@ -1,6 +1,6 @@
 /*
  * Live protocol interoperability against the isolated pinned tapd regtest.
- * It requires ./helpers.ts, so run it through ts-node as scripts/regtest.sh does.
+ * It requires ./helpers.ts, so run it with scripts/register-ts.cjs as scripts/regtest.sh does.
  */
 const assert = require('assert/strict');
 const { randomBytes } = require('crypto');

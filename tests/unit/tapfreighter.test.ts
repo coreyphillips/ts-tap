@@ -4031,7 +4031,6 @@ describe('tapfreighter verification cost', function () {
 		await grow(e, e.freighter, hops);
 		const long = await measure(e, e.freighter, counts);
 		const cold = await measure(e, new Freighter(e.cfg), counts);
-		// eslint-disable-next-line no-console
 		console.log(
 			`      history ${hops + 2} proofs: ${JSON.stringify(short)}\n` +
 				`      history ${2 * hops + 3} proofs: ${JSON.stringify(long)}\n` +

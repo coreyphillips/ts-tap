@@ -125,7 +125,6 @@ export const verifySplitCommitmentProof = (
 		!verifyMerkleProof(
 			key,
 			assetLeaf(leafAsset),
-			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			splitWitness.splitCommitment!.proof,
 			rootNode
 		)
@@ -160,7 +159,6 @@ const checkLockTime = async (
 
 	const sequence = newAsset.relativeLockTime;
 	if (sequence === 0n) return;
-	// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 	const inputHeight = await chain.txBlockHeight(witness.prevId!.outPoint.hash);
 	const relativeLock = sequence & SEQUENCE_LOCK_TIME_MASK;
 	if ((sequence & SEQUENCE_LOCK_TIME_DISABLED) !== 0n) return;

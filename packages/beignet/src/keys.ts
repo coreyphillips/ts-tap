@@ -69,7 +69,7 @@ export const tweakedKey = (
 } => {
 	if (!key.privateKey)
 		throw new TapError(BeignetErrorCode.Key, 'watch-only key');
-	let secret = Buffer.from(key.privateKey);
+	let secret: Buffer = Buffer.from(key.privateKey);
 	if (key.publicKey[0] === 3) secret = Buffer.from(ecc.privateNegate(secret));
 	secret = add(
 		secret,
@@ -124,7 +124,7 @@ export class BeignetKeys implements keychain.KeyRing, keychain.AssetSigner {
 		if (!derived.publicKey.equals(req.key.pubKey) || !derived.privateKey) {
 			throw new TapError(BeignetErrorCode.Key, 'key does not match locator');
 		}
-		let secret = Buffer.from(derived.privateKey);
+		let secret: Buffer = Buffer.from(derived.privateKey);
 		if (req.singleTweak) {
 			const order =
 				0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;

@@ -117,7 +117,6 @@ describe('full proof verification (step 8)', () => {
 
 	it('a tampered challenge witness fails', async () => {
 		const p = decodeProof(hexFile('ownership-proof.hex'));
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		const w = p.challengeWitness!;
 		const tampered: Proof = {
 			...p,
@@ -140,7 +139,6 @@ describe('full proof verification (step 8)', () => {
 	// the witness, so the integrity checks see the flip before the VM does.
 	const tamperRootWitness = (p: Proof): Proof => {
 		const [w0] = p.asset.prevWitnesses;
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		const sc = w0.splitCommitment!;
 		const [rw0, ...rws] = sc.rootAsset.prevWitnesses;
 		const rootAsset: Asset = {
@@ -188,7 +186,6 @@ describe('full proof verification (step 8)', () => {
 	it('a flipped byte in a transfer witness fails in the VM', async () => {
 		const [p0, p1] = fileProofs();
 		const tampered = tamperRootWitness(p1);
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		const root = tampered.asset.prevWitnesses[0].splitCommitment!.rootAsset;
 		const inputs = newInputSet([
 			{
@@ -209,7 +206,6 @@ describe('full proof verification (step 8)', () => {
 			blockHeight: p1.blockHeight
 		};
 		const original = p1.asset.prevWitnesses[0].splitCommitment?.rootAsset;
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		await new Engine(original!, [split], inputs, opts).execute();
 		await expectCode(
 			new Engine(root, [], inputs, opts).execute(),

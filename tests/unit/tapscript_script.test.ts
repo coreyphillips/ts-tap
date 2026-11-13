@@ -108,7 +108,7 @@ const leafSpend = (leaf: Buffer, opts: SpendOptions = {}): Spend => {
 	const path = opts.sibling ? [tapLeafHash(opts.sibling)] : [];
 	const root = path.length ? tapBranchHash(leafHash, path[0]) : leafHash;
 	const out = outputKey(INTERNAL, root);
-	let cb = Buffer.concat([
+	let cb: Buffer = Buffer.concat([
 		Buffer.from([leafVersion | out.parity]),
 		INTERNAL,
 		...path

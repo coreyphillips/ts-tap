@@ -87,7 +87,6 @@ describe('error codes', () => {
 			for (const [, name] of text.matchAll(
 				/^export const (\w+ErrorCode)\b/gm
 			)) {
-				// eslint-disable-next-line @typescript-eslint/no-var-requires
 				const value: unknown = require(file)[name];
 				const ok =
 					typeof value === 'string' ? codes.has(value) : registered.has(value);

@@ -395,7 +395,6 @@ describe('tapsend transfers', function () {
 					0
 				);
 				prepareBurnPacket(pkt);
-				// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 				expect(isBurn(pkt.outputs[0].asset!)).to.equal(true);
 				const { proofs } = await send(env, pkt, mode.opts);
 				expect(isBurn(proofs[0].asset)).to.equal(true);
@@ -498,7 +497,6 @@ describe('tapsend transfers', function () {
 			prepareOutputAssets(built);
 			const pkt = decodePacket(encodePacket(built));
 			for (const o of pkt.outputs) {
-				// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 				expect(o.asset!.tweakedScriptKey).deep.equal(
 					o.scriptKey.tweakedScriptKey
 				);
@@ -533,7 +531,6 @@ describe('tapsend transfers', function () {
 		} catch (e) {
 			expect((e as TapError).code).to.equal(VmErrorCode.InvalidTransferWitness);
 		}
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		expect(pkt.outputs[0].asset!.prevWitnesses[0].txWitness).to.have.length(0);
 	});
 
@@ -657,7 +654,6 @@ describe('tapsend transfers', function () {
 				TapsendErrorCode.InvalidAnchorOutputScript
 			);
 			tpl.outputs[0].tapscriptSibling = sibling;
-			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			pkt.outputs[0].asset!.amount = 1_001n;
 			expectCode(
 				() => validateAnchorOutputs(tpl, [pkt]),
@@ -892,7 +888,6 @@ describe('tapsend transfers', function () {
 					0
 				);
 				prepareOutputAssets(pkt);
-				// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 				expect(pkt.outputs[0].asset!.prevWitnesses).to.have.length(2);
 				const { proofs } = await send(env, pkt, mode.opts, {
 					additionalInputs: [b.file]
@@ -1251,7 +1246,6 @@ describe('tapsend transfers', function () {
 			);
 			prepareOutputAssets(pkt);
 			const { proofs } = await send(env, pkt, { spenderLeaves: true });
-			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			expect(pkt.outputs[0].asset!.prevWitnesses[0].txWitness).to.have.length(
 				1
 			);
@@ -1266,7 +1260,6 @@ describe('tapsend transfers', function () {
 			);
 			const pkt = spendFrom(env, held, internal, root);
 			const { proofs } = await send(env, pkt, { spenderLeaves: true });
-			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			expect(pkt.outputs[0].asset!.prevWitnesses[0].txWitness).to.have.length(
 				1
 			);
@@ -1293,7 +1286,6 @@ describe('tapsend transfers', function () {
 				}
 			];
 			const { proofs } = await send(env, pkt, { spenderLeaves: true });
-			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			expect(pkt.outputs[0].asset!.prevWitnesses[0].txWitness).to.have.length(
 				3
 			);
@@ -1436,7 +1428,6 @@ describe('tapsend transfers', function () {
 				TapsendErrorCode.MissingInputAsset
 			);
 			const mixed = clone(pkt);
-			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			const a = mixed.inputs[0].asset!;
 			mixed.inputs.push({
 				...mixed.inputs[0],
@@ -1463,7 +1454,6 @@ describe('tapsend transfers', function () {
 				TapsendErrorCode.NoRootLocator
 			);
 			const collectible = clone(pkt);
-			// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 			const a = collectible.inputs[0].asset!;
 			collectible.inputs[0].asset = {
 				...a,
@@ -1538,7 +1528,6 @@ describe('tapsend transfers', function () {
 					createTaprootSignature(
 						noDeriv.inputs[0],
 						{ version: 2, txIn: [], txOut: [], lockTime: 0 },
-						// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 						pkt.outputs[0].asset!,
 						0,
 						env.keys
