@@ -205,7 +205,8 @@ export const connectAdapter = (
 					restEndpoints.get(host),
 				fetch,
 				retry: { attempts: 30, initialDelayMs: 100, maxDelayMs: 1000 },
-				mailbox
+				mailbox,
+				logger: console
 			});
 			instances.set(uri, instance);
 		}

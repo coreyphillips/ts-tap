@@ -33,12 +33,14 @@ import {
 	rpcBytes,
 	CourierHttp,
 	CourierHttpError,
+	isRetryable,
 	jsonObject,
 	type CourierHttpOptions
 } from './http';
 import type {
 	ChaCha20Poly1305,
 	Courier,
+	CourierLogger,
 	EcdhProvider,
 	MailboxSigner,
 	MailboxTransport,
@@ -96,6 +98,43 @@ const decodeRemoteProof = (bytes: Buffer): Proof => {
 	}
 };
 
+/**
+ * tapd retries a failed group universe insert only for these gRPC statuses:
+ * Canceled, DeadlineExceeded, ResourceExhausted, Unavailable and a rate
+ * limited Unknown. grpc-gateway reports every Unknown as HTTP 500, so the
+ * status alone would retry a universe that rejects the leaf for good.
+ */
+const retryableGroupInsert = (error: unknown): boolean => {
+	if (error instanceof CourierHttpError && error.grpc)
+		return (
+			[1, 4, 8, 14].includes(error.grpc.code) ||
+			(error.grpc.code === 2 && error.grpc.message.startsWith('rate limiter: '))
+		);
+	return isRetryable(error);
+};
+
+/** The leaf's proof bytes if it is the issuance that reveals `groupKey`. */
+const groupAnchorLeaf = (
+	item: unknown,
+	groupKey: string
+): Buffer | undefined => {
+	let bytes: Buffer;
+	let p: Proof;
+	try {
+		bytes = rpcBytes(jsonObject(item).proof);
+		p = decodeRemoteProof(bytes);
+	} catch (error) {
+		// One malformed leaf must not hide a valid anchor later in the list.
+		if (isTapError(error)) return undefined;
+		throw error;
+	}
+	return p.groupKeyReveal &&
+		isGenesisAsset(p.asset) &&
+		p.asset.groupKey?.groupPubKey.toString('hex') === groupKey
+		? bytes
+		: undefined;
+};
+
 const pathFor = (loc: ProofLocator, group = false): string => {
 	const point = parseOutPoint(loc.anchorOutPoint);
 	const [hash] = formatOutPoint(point).split(':');
@@ -113,6 +152,8 @@ export interface UniverseCourierOptions extends CourierHttpOptions {
 	};
 	/** Bound work on untrusted remote proof chains. Defaults to 420000, tapd's limit. */
 	maxProofs?: number;
+	/** Told when a group universe refuses a grouped proof that the asset ID universe accepted. */
+	logger?: CourierLogger;
 }
 
 /**
@@ -183,23 +224,35 @@ export class UniverseRpcCourier implements Courier {
 			}
 		};
 		walk(file, 0);
+		const insert = async (
+			leaf: (typeof leaves)[number],
+			group: boolean
+		): Promise<void> => {
+			const response = await this.http.request(pathFor(leaf.loc, group), {
+				asset_leaf: { proof: leaf.bytes.toString('hex') }
+			});
+			const returned = decodeRemoteProof(
+				rpcBytes(jsonObject(response.asset_leaf ?? response.assetLeaf).proof)
+			);
+			if (!matches(returned, leaf.loc))
+				throw new TapError(
+					CourierErrorCode.LocatorMismatch,
+					'universe acknowledged a different asset proof'
+				);
+		};
 		for (const leaf of leaves) {
-			for (const group of leaf.loc.groupKey ? [false, true] : [false]) {
-				await this.http.retry(async () => {
-					const response = await this.http.request(pathFor(leaf.loc, group), {
-						asset_leaf: { proof: leaf.bytes.toString('hex') }
-					});
-					const returned = decodeProof(
-						rpcBytes(
-							jsonObject(response.asset_leaf ?? response.assetLeaf).proof
-						)
-					);
-					if (!matches(returned, leaf.loc))
-						throw new TapError(
-							CourierErrorCode.LocatorMismatch,
-							'universe acknowledged a different asset proof'
-						);
-				});
+			await this.http.retry(() => insert(leaf, false));
+			if (!leaf.loc.groupKey) continue;
+			// Receivers can always fetch from the asset ID universe. The group
+			// copy is for discovery, so tapd only warns when it is refused.
+			try {
+				await this.http.retry(() => insert(leaf, true), retryableGroupInsert);
+			} catch (error) {
+				if (retryableGroupInsert(error)) throw error;
+				this.options.logger?.warn(
+					`group universe refused the proof for asset ${leaf.loc.assetId}`,
+					error
+				);
 			}
 		}
 		if (address?.version === 2)
@@ -291,35 +344,40 @@ export class UniverseRpcCourier implements Courier {
 	/** Fetches the group anchor issuance; the caller must verify it before trusting the group. */
 	async receiveGroupProof(groupKey: string): Promise<Buffer> {
 		parseCompressedPubKey(Buffer.from(groupKey, 'hex'));
+		const key = groupKey.toLowerCase();
 		for (
 			let offset = 0;
 			offset < (this.options.maxProofs ?? 420_000);
 			offset += 100
 		) {
-			const response = await this.http.retry(
-				() =>
+			let response: Record<string, unknown>;
+			try {
+				response = await this.http.retry(() =>
 					this.http.request(
-						`/v1/taproot-assets/universe/leaves/group-key/${groupKey}?id.proof_type=PROOF_TYPE_ISSUANCE&offset=${offset}&limit=100`
-					),
-				true
-			);
-			if (!Array.isArray(response.leaves))
+						`/v1/taproot-assets/universe/leaves/group-key/${key}?id.proof_type=PROOF_TYPE_ISSUANCE&offset=${offset}&limit=100`
+					)
+				);
+			} catch (error) {
+				if (error instanceof CourierHttpError && error.status === 404)
+					throw new TapError(
+						CourierErrorCode.ProofNotFound,
+						'universe has no issuance leaves for the group'
+					);
+				throw error;
+			}
+			const page = response.leaves;
+			if (!Array.isArray(page))
 				throw new TapError(
 					CourierErrorCode.InvalidResponse,
 					'missing group leaves'
 				);
-			for (const item of response.leaves) {
-				const bytes = rpcBytes(jsonObject(item).proof);
-				const p = decodeProof(bytes);
-				if (
-					p.groupKeyReveal &&
-					isGenesisAsset(p.asset) &&
-					p.asset.groupKey?.groupPubKey.toString('hex') ===
-						groupKey.toLowerCase()
-				)
-					return encodeFile(newFileRaw(0, [bytes]));
+			for (const item of page) {
+				const bytes = groupAnchorLeaf(item, key);
+				if (bytes) return encodeFile(newFileRaw(0, [bytes]));
 			}
-			if (!(response.has_more ?? response.hasMore)) break;
+			// An empty page that claims more would otherwise cost a request per
+			// 100 leaves up to maxProofs.
+			if (!page.length || !(response.has_more ?? response.hasMore)) break;
 		}
 		throw new TapError(
 			CourierErrorCode.ProofNotFound,

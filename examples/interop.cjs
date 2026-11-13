@@ -187,6 +187,111 @@ async function runInterop() {
 				`Interop: tapd sent to Beignet/ts-tap V${version}, proof verified and imported.`
 			);
 		}
+
+		// Grouped assets. The ts-tap mint and send upload under both the asset
+		// ID and the group key.
+		const groupTag = `ts-group-${Date.now()}`;
+		await adapter.minter.queue({
+			name: groupTag,
+			type: asset.AssetType.Normal,
+			amount: 1000n,
+			newGroup: true
+		});
+		const groupBatch = await adapter.minter.finalize({ feeRate: 1 });
+		await mine();
+		assert.equal(
+			(await adapter.minter.waitForConfirmation(groupBatch.batchId)).state,
+			tapgarden.BatchState.Finalized
+		);
+		const groupMint = (await adapter.minter.listAssets()).find(
+			(a) => a.batchId === groupBatch.batchId
+		);
+		assert.ok(groupMint?.groupKey);
+		const groupTarget = await tapd('/v1/taproot-assets/addrs', {
+			asset_id: groupMint.assetId,
+			amt: '100',
+			asset_version: 'ASSET_VERSION_V0',
+			address_version: 'ADDR_VERSION_V1',
+			proof_courier_addr: COURIER_URI
+		});
+		unwrap(await wallet.refreshWallet({}));
+		const groupSend = await adapter.freighter.send({
+			addresses: [address.decodeAddress(groupTarget.encoded)],
+			feeRate: 1
+		});
+		await mine(6);
+		assert.equal(
+			(await adapter.freighter.advance(groupSend.id)).state,
+			tapfreighter.SendState.Complete
+		);
+		await tapReceived(groupTarget.encoded);
+		console.log(
+			'Interop: Beignet/ts-tap sent a grouped asset to tapd, receive completed.'
+		);
+
+		// tapd sends a reissued tranche of a group the wallet has never seen, so
+		// the receive must fetch the group anchor with receiveGroupProof.
+		const tapdMint = async (label, fields) => {
+			const name = `${label}-${Date.now()}`;
+			await tapd('/v1/taproot-assets/assets', {
+				asset: {
+					asset_version: 'ASSET_VERSION_V0',
+					asset_type: 'NORMAL',
+					name,
+					amount: '1000',
+					...fields
+				}
+			});
+			// sat/kw, as above.
+			await tapd('/v1/taproot-assets/assets/mint/finalize', { fee_rate: 500 });
+			await mine(6);
+			return until(`tapd ${label} mint`, async () => {
+				const response = await tapd('/v1/taproot-assets/assets');
+				return (response.assets ?? []).find(
+					(a) => a.asset_genesis.name === name
+				);
+			});
+		};
+		const groupAnchor = await tapdMint('tapd-group', {
+			new_grouped_asset: true
+		});
+		const tapdGroupKey = groupAnchor.asset_group.tweaked_group_key;
+		const reissued = await tapdMint('tapd-reissue', {
+			grouped_asset: true,
+			group_key: tapdGroupKey
+		});
+		const reissuedGenesis = proof.fileLastProof(
+			proof.decodeFile(await tapProof(reissued))
+		).asset.genesis;
+		const groupIncoming = await adapter.freighter.createAddress({
+			genesis: reissuedGenesis,
+			groupKey: bytes(tapdGroupKey),
+			amount: 100n,
+			version: 1,
+			proofCourierAddr: COURIER_URI
+		});
+		await tapd('/v1/taproot-assets/send', {
+			tap_addrs: [address.encodeAddress(groupIncoming)],
+			fee_rate: 500
+		});
+		await mine(6);
+		const groupReceived = await until('ts-tap grouped receive', () =>
+			adapter.freighter.receive(groupIncoming)
+		);
+		assert.equal(groupReceived.state, tapfreighter.ReceiveState.Complete);
+		assert.deepEqual(
+			(groupReceived.groupProofs ?? []).map((file) =>
+				asset
+					.genesisId(
+						proof.fileLastProof(proof.decodeFile(bytes(file))).asset.genesis
+					)
+					.toString('hex')
+			),
+			[groupAnchor.asset_genesis.asset_id]
+		);
+		console.log(
+			'Interop: tapd sent a reissued grouped asset to Beignet/ts-tap, group anchor fetched and imported.'
+		);
 	} finally {
 		await wallet.stop();
 	}

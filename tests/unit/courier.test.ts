@@ -124,11 +124,15 @@ class MockUniverse {
 	}[] = [];
 	readonly proofs = new Map<string, string>();
 	failures: number[] = [];
+	/** Answers a request before the default store does, when it returns a response. */
+	route?: (url: string, method: string) => FetchResponse | undefined;
 	readonly fetch: CourierFetch = async (url, init) => {
 		const body = init.body ? JSON.parse(init.body) : undefined;
 		this.calls.push({ url, method: init.method, body });
 		const status = this.failures.shift();
 		if (status) return { ok: false, status, json: async () => ({}) };
+		const routed = this.route?.(url, init.method);
+		if (routed) return routed;
 		if (url.endsWith('/info'))
 			return {
 				ok: true,
@@ -398,6 +402,208 @@ describe('universe courier', () => {
 			.that.satisfies((error: unknown) =>
 				isTapError(error, CourierErrorCode.UnsupportedCourier)
 			);
+	});
+});
+
+describe('grouped asset proofs', () => {
+	const keyFor = (n: number): Buffer =>
+		Buffer.from(ecc.pointFromScalar(Buffer.alloc(32, n), true)!);
+	const groupKey = keyFor(5);
+	const groupHex = groupKey.toString('hex');
+	/** The sample genesis proof, made into the anchor issuance of a group. */
+	const anchor = (key = groupKey): Proof => {
+		const p = decodeProof(decodeFile(loadFile()).proofs[0].proofBytes);
+		p.asset.groupKey = { groupPubKey: key };
+		p.groupKeyReveal = {
+			version: 0,
+			rawKey: key,
+			tapscriptRoot: Buffer.alloc(0)
+		};
+		return p;
+	};
+	const reply = (status: number, body: unknown): FetchResponse => ({
+		ok: status === 200,
+		status,
+		json: async (): Promise<unknown> => body
+	});
+	const service = (
+		server: MockUniverse,
+		warnings: unknown[] = []
+	): UniverseRpcCourier =>
+		new UniverseRpcCourier('universerpc://localhost:10029', {
+			fetch: server.fetch,
+			endpoint: 'http://localhost:8089',
+			retry: { attempts: 4, sleep: async (): Promise<void> => {} },
+			logger: { warn: (message, error): number => warnings.push(error) }
+		});
+	const groupInserts = (server: MockUniverse): number =>
+		server.calls.filter(
+			(c) => c.method === 'POST' && c.url.includes('/group-key/')
+		).length;
+
+	describe('delivery', () => {
+		const p = anchor();
+		const bytes = encodeFile(newFile(0, [p]));
+		const loc = proofLocator(p);
+		const refuseGroup =
+			(status: number, body: unknown) =>
+			(url: string, method: string): FetchResponse | undefined =>
+				method === 'POST' && url.includes('/group-key/')
+					? reply(status, body)
+					: undefined;
+
+		it('completes when the group universe refuses the proof for good', async () => {
+			for (const [status, body] of [
+				[400, { code: 3, message: 'unknown group' }],
+				// grpc-gateway reports tapd's plain errors as Unknown over HTTP 500.
+				[500, { code: 2, message: 'group key mismatch' }],
+				[409, {}]
+			] as const) {
+				const server = new MockUniverse();
+				server.route = refuseGroup(status, body);
+				const warnings: unknown[] = [];
+				const client = service(server, warnings);
+				await client.deliverProof(loc, bytes);
+				expect(groupInserts(server)).to.equal(1);
+				expect(warnings).to.have.length(1);
+				expect(warnings[0]).to.be.instanceOf(Error);
+				expect(await client.receiveProof(loc)).to.deep.equal(bytes);
+			}
+		});
+		it('completes when the group universe acknowledges a different proof', async () => {
+			const server = new MockUniverse();
+			server.route = (url, method): FetchResponse | undefined =>
+				method === 'POST' && url.includes('/group-key/')
+					? reply(200, {
+							asset_leaf: { proof: encodeProof(sampleProof()).toString('hex') }
+					  })
+					: undefined;
+			const warnings: unknown[] = [];
+			await service(server, warnings).deliverProof(loc, bytes);
+			expect(warnings).to.have.length(1);
+			expect(
+				isTapError(warnings[0], CourierErrorCode.LocatorMismatch)
+			).to.equal(true);
+		});
+		it('retries a transient group failure and fails once the budget is spent', async () => {
+			const server = new MockUniverse();
+			let refusals = 2;
+			server.route = (url, method): FetchResponse | undefined =>
+				method === 'POST' && url.includes('/group-key/') && refusals-- > 0
+					? reply(503, { code: 14, message: 'unavailable' })
+					: undefined;
+			const warnings: unknown[] = [];
+			await service(server, warnings).deliverProof(loc, bytes);
+			expect(groupInserts(server)).to.equal(3);
+			expect(warnings).to.have.length(0);
+
+			for (const body of [
+				{ code: 2, message: 'rate limiter: too many requests' },
+				{}
+			]) {
+				const limited = new MockUniverse();
+				limited.route = refuseGroup(500, body);
+				await assertCode(
+					() => service(limited).deliverProof(loc, bytes),
+					CourierErrorCode.Http
+				);
+				expect(groupInserts(limited)).to.equal(4);
+			}
+		});
+		it('still fails when the asset ID universe refuses the proof', async () => {
+			const server = new MockUniverse();
+			server.route = (url, method): FetchResponse | undefined =>
+				method === 'POST' && url.includes('/asset-id/')
+					? reply(400, { code: 3, message: 'invalid proof' })
+					: undefined;
+			await assertCode(
+				() => service(server).deliverProof(loc, bytes),
+				CourierErrorCode.Http
+			);
+			expect(groupInserts(server)).to.equal(0);
+		});
+	});
+
+	describe('receiveGroupProof', () => {
+		const leavesPath = `/v1/taproot-assets/universe/leaves/group-key/${groupHex}`;
+		const leaf = (p: Proof): { proof: string } => ({
+			proof: encodeProof(p).toString('hex')
+		});
+		const offsetOf = (url: string): number =>
+			Number(new URL(url).searchParams.get('offset'));
+		const serve = (
+			server: MockUniverse,
+			pages: Record<number, { leaves: unknown[]; has_more?: boolean }>
+		): void => {
+			server.route = (url): FetchResponse | undefined => {
+				if (!url.includes(leavesPath)) return undefined;
+				const page = pages[offsetOf(url)];
+				return page ? reply(200, page) : reply(404, { code: 5 });
+			};
+		};
+
+		it('pages past malformed and mismatched leaves to the group anchor', async () => {
+			const server = new MockUniverse();
+			const wanted = encodeProof(anchor());
+			serve(server, {
+				0: {
+					leaves: [
+						leaf(sampleProof()),
+						leaf(anchor(keyFor(6))),
+						{ proof: '00ff' }
+					],
+					has_more: true
+				},
+				100: {
+					leaves: [null, { proof: 'zz' }, { proof: wanted.toString('hex') }]
+				}
+			});
+			const file = decodeFile(
+				await service(server).receiveGroupProof(groupHex.toUpperCase())
+			);
+			expect(file.proofs).to.have.length(1);
+			expect(file.proofs[0].proofBytes).to.deep.equal(wanted);
+			expect(server.calls.map((c) => offsetOf(c.url))).to.deep.equal([0, 100]);
+			const query = new URL(server.calls[0].url).searchParams;
+			expect(query.get('id.proof_type')).to.equal('PROOF_TYPE_ISSUANCE');
+			expect(query.get('limit')).to.equal('100');
+		});
+		it('fails fast with ProofNotFound when the universe has no leaves', async () => {
+			const server = new MockUniverse();
+			serve(server, {});
+			await assertCode(
+				() => service(server).receiveGroupProof(groupHex),
+				CourierErrorCode.ProofNotFound
+			);
+			expect(server.calls).to.have.length(1);
+		});
+		it('reports ProofNotFound when no page holds the anchor', async () => {
+			const server = new MockUniverse();
+			serve(server, {
+				0: { leaves: [leaf(anchor(keyFor(6)))], has_more: true },
+				100: { leaves: [{ proof: '00' }] }
+			});
+			await assertCode(
+				() => service(server).receiveGroupProof(groupHex),
+				CourierErrorCode.ProofNotFound
+			);
+			expect(server.calls).to.have.length(2);
+
+			const empty = new MockUniverse();
+			serve(empty, { 0: { leaves: [], has_more: true } });
+			await assertCode(
+				() => service(empty).receiveGroupProof(groupHex),
+				CourierErrorCode.ProofNotFound
+			);
+			expect(empty.calls).to.have.length(1);
+		});
+		it('retries a transient failure on the leaves endpoint', async () => {
+			const server = new MockUniverse();
+			server.failures = [503];
+			serve(server, { 0: { leaves: [leaf(anchor())] } });
+			await service(server).receiveGroupProof(groupHex);
+			expect(server.calls).to.have.length(2);
+		});
 	});
 });
 
