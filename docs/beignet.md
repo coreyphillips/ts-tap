@@ -59,10 +59,9 @@ The examples in [`run.ts`](../examples/run.ts) assert:
    completing both from its SQLite stores reopened in the main process.
 
 [`interop.cjs`](../examples/interop.cjs) checks interoperability with the
-stack's tapd. CI runs this stack only when the workflow is started by hand
-([#63](https://github.com/coreyphillips/ts-tap/issues/63)); pull requests run
-the unit and adapter tests. All examples import the public packages and are independent
-of the unit-test fixtures. A failed assertion produces a nonzero exit code.
+stack's tapd. CI runs this stack nightly and on pull requests that change
+`src/`, the adapter, the examples or the regtest stack. All examples import
+the public packages and are independent of the unit-test fixtures. A failed assertion produces a nonzero exit code.
 The seven scenarios use a P2PKH wallet and a wrapped SegWit wallet, so signed
 fee inputs also exercise changes to the transaction ID. The interoperability
 wallet uses native SegWit. Adapter tests additionally cover P2TR fee inputs

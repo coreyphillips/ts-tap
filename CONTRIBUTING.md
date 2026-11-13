@@ -3,8 +3,25 @@
 ## Checks
 
 Run the commands under [Development](README.md#development) before opening a
-pull request. CI runs the same ones. `npm test` and `npm run test:beignet`
-need no network; `npm run regtest` needs Docker and is run by hand.
+pull request. CI runs the same ones on every Node major that `engines`
+allows. `npm test` and `npm run test:beignet` need no network.
+
+`npm run regtest` needs Docker. CI runs it nightly and on pull requests that
+change `src/`, the adapter, the examples, the regtest stack or the
+dependencies.
+
+`npm run coverage` fails below the floor in `.c8rc.json`. Raise the floor when
+coverage improves; do not lower it. Coverage makes the tests several times
+slower, so `tests/coverage-timeouts.cjs` stretches every mocha timeout tenfold
+for that run.
+
+`npm run check:audit` fails on any advisory against a runtime dependency and on
+critical advisories against dev dependencies. CI runs it nightly and on changes
+to the dependencies. An advisory that cannot be fixed yet goes in the
+allowlist in `scripts/audit.cjs` with the reason it does not apply.
+Dependabot proposes dev dependency updates weekly. Runtime dependencies must
+stay a subset of Beignet's, so it opens pull requests for them only for
+security updates.
 
 ## Test data
 
@@ -16,7 +33,8 @@ Every checked-in test file can be rebuilt:
 | `tests/fixtures/allocation-tapscript-go.json` | `npm run fixtures:allocation` | Docker, or `TAP_GO` set to Go 1.27.3 |
 
 Both pin taproot-assets commit `0ab6c01c0885b7ffb850efd142b17a1eabe39439`,
-and both should leave `git status` clean. Do not edit these files by hand.
+and both should leave `git status` clean. CI regenerates the allocation fixture
+with Go and fails if it changes. Do not edit these files by hand.
 
 `fixtures:testdata` copies the vendored vectors from the commit named in
 [`tests/testdata/README.md`](tests/testdata/README.md). To move the pin, pass
