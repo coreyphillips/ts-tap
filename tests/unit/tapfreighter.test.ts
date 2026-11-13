@@ -2373,6 +2373,17 @@ describe('tapfreighter receive candidates', () => {
 		proofs[proofs.length - 1].asset.amount += 1n;
 		return { ...c, file: encodeFile(newFile(file.version, proofs)) };
 	};
+	/** Claims a group no courier knows, so it fails without a verdict. */
+	const unknownGroup = (c: Candidate): Candidate => {
+		const file = decodeFile(c.file);
+		const proofs = file.proofs.map((_, i) => fileProofAt(file, i));
+		proofs[proofs.length - 1].asset.groupKey = {
+			groupPubKey: Buffer.from(
+				ecc.pointFromScalar(Buffer.alloc(32, 9), true) as Uint8Array
+			)
+		};
+		return { ...c, file: encodeFile(newFile(file.version, proofs)) };
+	};
 	/** A courier answering from a fixed list, honouring exclusions. */
 	const serve = (
 		e: Env,
@@ -2448,7 +2459,7 @@ describe('tapfreighter receive candidates', () => {
 		}
 		expect((failed as Error).message).equal('electrum unavailable');
 		const r = await stored(e, addr);
-		expect(r.state).equal(ReceiveState.Located);
+		expect(r.state).equal(ReceiveState.Registered);
 		expect(r.rejectedLocators).equal(undefined);
 		down = false;
 		await e.receiver.receive(addr);
@@ -2460,23 +2471,36 @@ describe('tapfreighter receive candidates', () => {
 		const addr = await address(e, 400n, AddressVersion.V2);
 		const p = await paid(e, addr);
 		const valid = candidate(p.proofs!.find((f) => f.address)!);
-		const change = candidate(p.proofs!.find((f) => !f.address)!);
-		const file = decodeFile(change.file);
-		const proofs = file.proofs.map((_, i) => fileProofAt(file, i));
-		proofs[proofs.length - 1].asset.groupKey = {
-			groupPubKey: Buffer.from(
-				ecc.pointFromScalar(Buffer.alloc(32, 9), true) as Uint8Array
-			)
-		};
-		const unknown = {
-			...change,
-			file: encodeFile(newFile(file.version, proofs))
-		};
+		const unknown = unknownGroup(candidate(p.proofs!.find((f) => !f.address)!));
 		serve(e, addr, [unknown, valid]);
 		const r = await e.receiver.receive(addr);
 		expect(r.state).equal(ReceiveState.Complete);
 		expect(r.proofs!.map((f) => f.locator)).deep.equal([valid.locator]);
 		expect(r.rejectedLocators).equal(undefined);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('reads the courier again after a candidate whose group is unknown, and takes its valid replacement', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		const p = await paid(e, addr);
+		const valid = candidate(p.proofs!.find((f) => f.address)!);
+		const list = [unknownGroup(valid)];
+		serve(e, addr, list, 2);
+		let failed: unknown;
+		try {
+			await e.receiver.receive(addr);
+		} catch (error) {
+			failed = error;
+		}
+		expect(failed).instanceOf(Error);
+		const r = await stored(e, addr);
+		expect(r.state).equal(ReceiveState.Registered);
+		expect(r.rejectedLocators).equal(undefined);
+		// The bad file and its valid original now share one locator.
+		list.push(valid);
+		const done = await e.receiver.receive(addr);
+		expect(done.state).equal(ReceiveState.Complete);
 		expect((await e.receiver.listBalances())[0].balance).equal(400n);
 	});
 

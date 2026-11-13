@@ -1518,9 +1518,9 @@ export class Freighter {
 	 * the first anchor outpoint whose amount fits the address. Each outpoint
 	 * is a separate transfer, so amounts are never summed across outpoints.
 	 * Valid candidates at later outpoints are left for receiveNext. An
-	 * outpoint with a candidate that failed for a chain, store or courier
-	 * error is passed over without rejecting anything. Returns the receipt,
-	 * the locators to reject and the last such error.
+	 * outpoint with a locator whose candidates all failed for a chain, store
+	 * or courier error is passed over without rejecting anything. Returns the
+	 * receipt, the locators to reject and the last such error.
 	 */
 	private async chooseReceipt(
 		r: ReceiveRecord,
@@ -1559,7 +1559,9 @@ export class Freighter {
 		for (const files of byAnchor.values()) {
 			const receipt: { f: ReceivedFile; groups: File[] }[] = [];
 			let amount = 0n;
-			let pending = false;
+			// Locators whose candidates so far failed for a non-verdict error. A
+			// valid candidate for the same locator later in the batch settles it.
+			const pending = new Map<string, unknown>();
 			for (const f of files) {
 				const key = recordKey(f.locator);
 				if (seen.has(key)) continue;
@@ -1571,12 +1573,12 @@ export class Freighter {
 						courier
 					);
 					seen.add(key);
+					pending.delete(key);
 					receipt.push({ f, groups: checked.groups });
 					amount += checked.amount;
 				} catch (error) {
 					if (!isVerdict(error)) {
-						unresolved = error;
-						pending = true;
+						pending.set(key, error);
 						continue;
 					}
 					if (!rejected.some((l) => recordKey(l) === key))
@@ -1584,7 +1586,11 @@ export class Freighter {
 					rejection = error;
 				}
 			}
-			if (pending || !receipt.length) continue;
+			if (pending.size) {
+				unresolved = [...pending.values()].pop();
+				continue;
+			}
+			if (!receipt.length) continue;
 			if (
 				amount <= 0n ||
 				(address.amount !== 0n && amount !== address.amount)
@@ -1664,8 +1670,9 @@ export class Freighter {
 						];
 					rejection = chosen.rejection ?? rejection;
 					if (!chosen.receipt && chosen.unresolved) {
-						// Kept at Located so the same candidates are retried.
-						await this.stores.receives.putReceive(r);
+						// Nothing was rejected, so the next call reads the courier
+						// again and gets these candidates back along with any new one.
+						await fallBack();
 						throw chosen.unresolved;
 					}
 					if (!chosen.receipt) {
