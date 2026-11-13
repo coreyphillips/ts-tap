@@ -198,7 +198,7 @@ export class CourierHttp {
 		for (let i = 0; ; i++) {
 			throwIfAborted(signal);
 			try {
-				return await operation();
+				return await abortable(operation(), signal);
 			} catch (error) {
 				// An operation that honours the signal rejects with its own error.
 				if (signal?.aborted) throw abortError();

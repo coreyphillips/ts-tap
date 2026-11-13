@@ -607,10 +607,10 @@ export class Freighter {
 				await this.move(p, SendState.VirtualCommitmentSelect);
 				break;
 			case SendState.VirtualCommitmentSelect:
-				await this.locked(() => this.select(p));
+				await this.locked(() => this.select(p, signal));
 				break;
 			case SendState.VirtualSign:
-				await this.signVirtual(p);
+				await this.signVirtual(p, signal);
 				break;
 			case SendState.AnchorSign:
 				try {
@@ -633,7 +633,8 @@ export class Freighter {
 				this.checkAnchor(p);
 				// Once broadcast, a proof that cannot be built strands the
 				// spent inputs with no output proven, so build them all now.
-				await this.outputProofs(p);
+				// outputProofs() stores nothing, so it can be left running.
+				await abortable(this.outputProofs(p), signal);
 				await this.move(p, SendState.StorePreBroadcast);
 				break;
 			case SendState.StorePreBroadcast:
@@ -690,7 +691,10 @@ export class Freighter {
 			);
 		return store as ReservingAssetStore;
 	}
-	private async proofFile(a: OwnedAssetRecord): Promise<File> {
+	private async proofFile(
+		a: OwnedAssetRecord,
+		signal?: AbortSignalLike
+	): Promise<File> {
 		const bytes = await this.stores.proofs.getProofFile(
 			a.assetId,
 			a.scriptKey,
@@ -698,7 +702,7 @@ export class Freighter {
 		);
 		if (!bytes) return fail(E.ProofNotFound, recordKey(a));
 		const f = decodeFile(bytes);
-		await this.verifyFiles([f]);
+		await abortable(this.verifyFiles([f]), signal);
 		if (recordKey(locatorOf(fileLastProof(f))) !== recordKey(a))
 			fail(E.InvalidProof, 'proof locator mismatch');
 		return f;
@@ -718,11 +722,17 @@ export class Freighter {
 				.flatMap((x) => (x.inputs ?? []).map((a) => a.anchorOutPoint))
 		);
 	}
-	private anchorUnspent(proof: Proof): Promise<boolean> {
+	private anchorUnspent(
+		proof: Proof,
+		signal?: AbortSignalLike
+	): Promise<boolean> {
 		const outPoint = proofOutPoint(proof);
-		return this.cfg.chain.isAnchorUnspent(
-			outPoint,
-			proof.anchorTx.txOut[outPoint.index].pkScript
+		return abortable(
+			this.cfg.chain.isAnchorUnspent(
+				outPoint,
+				proof.anchorTx.txOut[outPoint.index].pkScript
+			),
+			signal
 		);
 	}
 	/**
@@ -772,7 +782,7 @@ export class Freighter {
 			return changed;
 		});
 	}
-	private async select(p: SendParcel): Promise<void> {
+	private async select(p: SendParcel, signal?: AbortSignalLike): Promise<void> {
 		const addrs = p.addresses.map((a) => decodeAddress(a));
 		const needs = new Map<string, bigint>();
 		if (p.burn) needs.set(p.burn.assetId, BigInt(p.burn.amount));
@@ -817,9 +827,9 @@ export class Freighter {
 		const usable = async (a: OwnedAssetRecord): Promise<boolean> => {
 			const op = a.anchorOutPoint;
 			if (live.get(op) === false) return false;
-			const proof = fileLastProof(await this.proofFile(a));
+			const proof = fileLastProof(await this.proofFile(a, signal));
 			if (!live.has(op)) {
-				const unspent = await this.anchorUnspent(proof);
+				const unspent = await this.anchorUnspent(proof, signal);
 				live.set(op, unspent);
 				await this.markSpentExternally(op, !unspent);
 				if (!unspent) return false;
@@ -923,7 +933,7 @@ export class Freighter {
 						r.scriptKey === hex(asset.scriptKey)
 				);
 				if (!a) return fail(E.ProofNotFound, 'passive asset');
-				const proof = fileLastProof(await this.proofFile(a));
+				const proof = fileLastProof(await this.proofFile(a, signal));
 				return {
 					proof,
 					...(isPrunable(proof.asset) ? {} : { scriptKey: this.derivation(a) })
@@ -947,16 +957,22 @@ export class Freighter {
 			decodePacket(unhex(x))
 		);
 	}
-	private async reserve(p: SendParcel): Promise<void> {
+	private async reserve(
+		p: SendParcel,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		const checked = new Set<string>();
 		for (const packet of this.packets(p))
 			for (const input of packet.inputs) {
 				const key = formatOutPoint(input.prevId.outPoint);
 				if (checked.has(key)) continue;
 				if (
-					!(await this.cfg.chain.isAnchorUnspent(
-						input.prevId.outPoint,
-						input.anchor.pkScript
+					!(await abortable(
+						this.cfg.chain.isAnchorUnspent(
+							input.prevId.outPoint,
+							input.anchor.pkScript
+						),
+						signal
 					))
 				)
 					fail(E.AnchorSpent, key);
@@ -973,11 +989,14 @@ export class Freighter {
 				'selected assets changed or were reserved by another send'
 			);
 	}
-	private async signVirtual(p: SendParcel): Promise<void> {
+	private async signVirtual(
+		p: SendParcel,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		// This persisted stage has no authoritative funded PSBT. Reclaim any
 		// fee reservation left by a failed attempt before funding again.
 		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
-		await this.reserve(p);
+		await this.reserve(p, signal);
 		const packets = this.packets(p);
 		for (const pkt of packets)
 			await signVirtualTransaction(pkt, this.cfg.signer);
@@ -1689,10 +1708,14 @@ export class Freighter {
 	private async importChecked(
 		bytes: Buffer,
 		ownership?: Ownership,
-		groupProofs: readonly Buffer[] = []
+		groupProofs: readonly Buffer[] = [],
+		signal?: AbortSignalLike
 	): Promise<OwnedAssetRecord> {
 		const file = decodeFile(bytes);
-		await this.verifyFiles([file], groupProofs.map(decodeFile));
+		await abortable(
+			this.verifyFiles([file], groupProofs.map(decodeFile)),
+			signal
+		);
 		const p = fileLastProof(file);
 		const locator = locatorOf(p);
 		if (ownership) {
@@ -1715,7 +1738,7 @@ export class Freighter {
 			)
 				fail(E.NotOwned);
 		}
-		const unspent = await this.anchorUnspent(p);
+		const unspent = await this.anchorUnspent(p, signal);
 		const prior = await this.asset(locator);
 		const record: OwnedAssetRecord = {
 			...prior,
@@ -1926,15 +1949,18 @@ export class Freighter {
 				? (key: string): Promise<Buffer> =>
 						abortable(courier.receiveGroupProof!(key, signal), signal)
 				: this.cfg.groupProofResolver;
-			const groups = await this.verifyFiles(
-				files.map((f) => decodeFile(unhex(f.file))),
-				[],
-				fetchGroup &&
-					(async (key): Promise<Buffer> => {
-						const g = decodeFile(await fetchGroup(key));
-						await repair.file(g);
-						return encodeFile(g);
-					})
+			const groups = await abortable(
+				this.verifyFiles(
+					files.map((f) => decodeFile(unhex(f.file))),
+					[],
+					fetchGroup &&
+						(async (key): Promise<Buffer> => {
+							const g = decodeFile(await fetchGroup(key));
+							await repair.file(g);
+							return encodeFile(g);
+						})
+				),
+				signal
 			);
 			r.groupProofs = groups.map((f) => hex(encodeFile(f)));
 			const seen = new Set((r.previousLocators ?? []).map(recordKey));
@@ -2002,7 +2028,8 @@ export class Freighter {
 								  }
 								: {})
 						},
-						(r.groupProofs ?? []).map(unhex)
+						(r.groupProofs ?? []).map(unhex),
+						signal
 					)
 				);
 			if (address.version === AddressVersion.V2) {

@@ -212,12 +212,14 @@ export class AuthMailbox {
 		try {
 			const stream = await bounded(
 				this.transport.connect(url, this.http.headers, signal).then((value) => {
-					// The transport may finish connecting after our deadline.
+					// The transport may finish connecting after our deadline. Kept
+					// here rather than after bounded(), so an abort landing in
+					// between still closes the stream.
 					if (finished) void close(value);
+					else connected = value;
 					return value;
 				})
 			);
-			connected = stream;
 			await bounded(
 				stream.send({
 					init: {

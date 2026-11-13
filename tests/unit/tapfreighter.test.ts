@@ -3428,6 +3428,75 @@ describe('tapfreighter events and cancellation', () => {
 		expect(sent.state).equal(SendState.Complete);
 	});
 
+	it('frees the flow and wallet locks when a chain read before broadcast or import is aborted', async () => {
+		const e = await env();
+		const chain = e.cfg.chain;
+		const realHeader = chain.verifyHeader.bind(chain);
+		const realUnspent = chain.isAnchorUnspent.bind(chain);
+		const [minted] = await e.minter.listAssets();
+		const mintHeight = fileLastProof(
+			decodeFile(
+				(await e.cfg.stores.proofs.getProofFile(
+					minted.assetId,
+					minted.scriptKey,
+					minted.anchorOutPoint
+				))!
+			)
+		).blockHeight;
+		// Aborts and hangs on any UTXO read, and on the second read of the
+		// mint block's header. The reorg check reads that header once per
+		// call, so the second read comes from verifying a proof file.
+		const hold = (): AbortSignal => {
+			const controller = new AbortController();
+			const held = (): Promise<never> => {
+				controller.abort();
+				return new Promise(() => undefined);
+			};
+			let reads = 0;
+			chain.isAnchorUnspent = held;
+			chain.verifyHeader = (header, height): Promise<void> =>
+				height === mintHeight && ++reads > 1
+					? held()
+					: realHeader(header, height);
+			return controller.signal;
+		};
+		const restore = (): void => {
+			chain.verifyHeader = realHeader;
+			chain.isAnchorUnspent = realUnspent;
+		};
+
+		const addr = await address(e, 100n);
+		const parcel = await e.freighter.queueSend({
+			addresses: [addr],
+			feeRate: 1
+		});
+		for (const stage of [
+			SendState.VirtualCommitmentSelect,
+			SendState.VirtualSign,
+			SendState.VerifyPreBroadcast
+		]) {
+			await e.freighter.advance(parcel.id, stage);
+			const error = await e.freighter
+				.advance(parcel.id, SendState.Complete, { signal: hold() })
+				.catch((x) => x);
+			restore();
+			expect(isTapError(error, FlowErrorCode.Aborted)).true;
+			expect((await e.freighter.getParcel(parcel.id)).state).equal(stage);
+		}
+		await e.freighter.waitForConfirmation(parcel.id);
+
+		for (const stage of [ReceiveState.Located, ReceiveState.Verified]) {
+			await e.receiver.receive(addr, stage);
+			const error = await e.receiver
+				.receive(addr, ReceiveState.Complete, { signal: hold() })
+				.catch((x) => x);
+			restore();
+			expect(isTapError(error, FlowErrorCode.Aborted)).true;
+		}
+		const [received] = await e.receiver.resumeReceives();
+		expect(received.state).equal(ReceiveState.Complete);
+	});
+
 	it('aborts a receiveNext() queued behind a receive, and leaves the receipt Complete', async () => {
 		const e = await env(1);
 		const addr = await address(e, 400n, AddressVersion.V2);
