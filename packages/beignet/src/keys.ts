@@ -30,6 +30,8 @@ export type MemoryKeyIndexStore = store.MemoryKeyIndexStore;
 
 /** A separate hardened purpose avoids beignet's Lightning purpose 1017. */
 export const TAP_KEY_PURPOSE = 2121017;
+const unhardened = (n: number): boolean =>
+	Number.isInteger(n) && n >= 0 && n < 0x80000000;
 export const tapKeyPath = (
 	coinType: number,
 	family: number,
@@ -37,7 +39,7 @@ export const tapKeyPath = (
 	account = 0
 ): string => {
 	for (const n of [coinType, family, index, account]) {
-		if (!Number.isInteger(n) || n < 0 || n >= 0x80000000) {
+		if (!unhardened(n)) {
 			throw new TapError(BeignetErrorCode.Key, 'invalid TAP key locator');
 		}
 	}
@@ -108,6 +110,10 @@ export class BeignetKeys implements keychain.KeyRing, keychain.AssetSigner {
 		};
 	}
 	async isLocalKey(key: keychain.KeyDescriptor): Promise<boolean> {
+		// Another wallet's descriptor can carry a locator this ring never
+		// derives, such as a hardened index.
+		if (!unhardened(key.locator.family) || !unhardened(key.locator.index))
+			return false;
 		return (await this.derive(key.locator)).publicKey.equals(key.pubKey);
 	}
 	async signVirtualTx(req: keychain.SignVirtualTxRequest): Promise<Buffer> {
