@@ -66,13 +66,23 @@ export const createBeignetAdapter = (
 	const keyIndexes = options.keyIndexes ?? new MemoryKeyIndexStore();
 	const keys = new BeignetKeys(wallet, keyIndexes);
 	const anchor = new BeignetWallet(wallet, keys, options);
-	const chain = new BeignetChain(wallet, options);
 	const network =
 		wallet.network === 'bitcoin'
 			? 'mainnet'
 			: wallet.network === 'testnet'
 			? 'testnet3'
 			: wallet.network;
+	// The flows treat a block as safe from reorgs only at the larger of the
+	// two depths, so no shallower header is cached.
+	const chain = new BeignetChain(wallet, {
+		...options,
+		headerCacheDepth:
+			options.headerCacheDepth ??
+			Math.max(
+				options.minConfirmations ?? tapgarden.defaultMinConfirmations(network),
+				options.reorgSafeDepth ?? tapgarden.DEFAULT_REORG_SAFE_DEPTH
+			)
+	});
 	const hrp =
 		wallet.network === 'bitcoin'
 			? 'tapbc'

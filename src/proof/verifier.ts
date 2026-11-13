@@ -43,6 +43,7 @@ import {
 	type TaprootProof
 } from './taproot';
 import { verifyActivation, type ChainLookup } from './activation';
+import type { AssetSnapshot } from './verify';
 
 /**
  * The chain and group checks verification delegates to its caller. They
@@ -70,6 +71,12 @@ export interface VerifierContext {
 	 * {@link ACTIVATION_HEIGHTS} for the network values.
 	 */
 	activationHeight?: number;
+	/**
+	 * Verifies the proof file of an additional input, resolving to its last
+	 * snapshot. Defaults to a full verifyFile under this context. Supply it
+	 * only for files whose earlier full verification the caller can vouch for.
+	 */
+	fileVerifier?(f: File): Promise<AssetSnapshot>;
 }
 
 export interface IntegrityOptions {
