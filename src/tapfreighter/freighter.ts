@@ -3,7 +3,7 @@ import {
 	uniqueScriptKeyTweak
 } from '../courier/fragment';
 import { taprootOutputKey } from '../proof/taproot';
-import { TapError } from '../errors';
+import { isTapError, TapError } from '../errors';
 import {
 	AddressVersion,
 	addressPkScript,
@@ -313,9 +313,23 @@ export class Freighter {
 				...(req.amounts ? { amounts: req.amounts.map(String) } : {}),
 				feeRate: req.feeRate
 			};
-			await this.save(p);
-			return p;
+			return this.enqueue(p);
 		});
+	}
+	/**
+	 * A write that stores the parcel and then rejects leaves the caller no id
+	 * to cancel, so resume() would run a send the caller saw fail.
+	 */
+	private enqueue(p: SendParcel): Promise<SendParcel> {
+		return this.locked(async () => {
+			try {
+				await this.save(p);
+			} catch (error) {
+				await this.save({ ...p, state: SendState.Cancelled });
+				throw error;
+			}
+			return p;
+		}, `send:${p.id}`);
 	}
 	/**
 	 * Sends through broadcast. Call waitForConfirmation to finish proof
@@ -340,8 +354,7 @@ export class Freighter {
 				feeRate: req.feeRate,
 				burn: { assetId: hex(req.assetId), amount: req.amount.toString() }
 			};
-			await this.save(p);
-			return p;
+			return this.enqueue(p);
 		});
 	}
 	/** Burns through broadcast, cancelling a burn that fails before Broadcast. */
@@ -377,8 +390,15 @@ export class Freighter {
 	/** Advances every parcel that is neither complete nor cancelled. */
 	async resume(): Promise<SendParcel[]> {
 		const out: SendParcel[] = [];
-		for (const p of await this.stores.parcels.listParcels())
-			if (p.state < SendState.Complete) out.push(await this.advance(p.id));
+		for (const p of await this.stores.parcels.listParcels()) {
+			if (p.state >= SendState.Complete) continue;
+			try {
+				out.push(await this.advance(p.id));
+			} catch (error) {
+				// cancel() may have run since the listing.
+				if (!isTapError(error, E.ParcelCancelled)) throw error;
+			}
+		}
 		return out;
 	}
 	advance(

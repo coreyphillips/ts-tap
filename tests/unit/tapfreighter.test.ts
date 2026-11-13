@@ -1475,6 +1475,53 @@ describe('tapfreighter cancellation', () => {
 		expect(await e.freighter.resume()).deep.equal([]);
 	});
 
+	it('cancels a send whose first parcel write stored it and then failed', async () => {
+		const e = await env();
+		const parcels = e.cfg.stores.parcels;
+		const put = parcels.putParcel.bind(parcels);
+		let rejectNext = true;
+		parcels.putParcel = async (p): Promise<void> => {
+			await put(p);
+			if (rejectNext) {
+				rejectNext = false;
+				throw new Error('write timed out');
+			}
+		};
+		const sent = e.wallet.broadcastTxids().size;
+		const error = await rejection(
+			e.freighter.send({ addresses: [await address(e, 400n)], feeRate: 1 })
+		);
+		expect((error as Error).message).equal('write timed out');
+		const [p] = await parcels.listParcels();
+		expect(p.state).equal(SendState.Cancelled);
+		expect(await new Freighter(e.cfg).resume()).deep.equal([]);
+		expect(e.wallet.broadcastTxids().size).equal(sent);
+	});
+
+	it('skips a parcel cancelled after resume listed it', async () => {
+		const e = await env();
+		const first = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const second = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const parcels = e.cfg.stores.parcels;
+		const list = parcels.listParcels.bind(parcels);
+		parcels.listParcels = async (): Promise<SendParcel[]> => {
+			parcels.listParcels = list;
+			const snapshot = await list();
+			await e.freighter.cancel(first.id);
+			return snapshot;
+		};
+		const resumed = await e.freighter.resume();
+		expect(resumed.map((p) => [p.id, p.state])).deep.equal([
+			[second.id, SendState.Complete]
+		]);
+	});
+
 	it('clears a reservation only through releaseAssets for its own parcel', async () => {
 		const e = await env();
 		const store = e.cfg.stores.assets;
