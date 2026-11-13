@@ -1417,15 +1417,16 @@ export class Freighter {
 		const proven = p.block?.header;
 		let changed = false;
 		for (const f of p.proofs ?? []) {
-			const file = decodeFile(
-				f.file
-					? unhex(f.file)
-					: (await this.stores.proofs.getProofFile(
-							f.locator.assetId,
-							f.locator.scriptKey,
-							f.locator.anchorOutPoint
-					  )) ?? fail(E.ProofNotFound, recordKey(f.locator))
-			);
+			const get = (): Promise<Buffer | undefined> =>
+				this.stores.proofs.getProofFile(
+					f.locator.assetId,
+					f.locator.scriptKey,
+					f.locator.anchorOutPoint
+				);
+			const bytes = f.file
+				? unhex(f.file)
+				: (await get()) ?? fail(E.ProofNotFound, recordKey(f.locator));
+			const file = decodeFile(bytes);
 			const moved = await repair.file(file);
 			// A dropped file is read back from the proof store, where the pass
 			// over stored files may already have moved it off the send's block.
@@ -1436,7 +1437,17 @@ export class Freighter {
 			)
 				continue;
 			await this.verifyFiles([file]);
-			f.file = hex(encodeFile(file));
+			const repaired = encodeFile(file);
+			await this.locked(async () => {
+				if ((await get())?.equals(bytes))
+					await this.stores.proofs.putProofFile(
+						f.locator.assetId,
+						f.locator.scriptKey,
+						repaired,
+						f.locator.anchorOutPoint
+					);
+			});
+			f.file = hex(repaired);
 			if (f.address) f.delivered = false;
 			const last = fileLastProof(file);
 			p.block = {

@@ -2696,6 +2696,49 @@ describe('tapfreighter reorg safety', () => {
 		expect((await e.receiver.listBalances())[0].balance).equal(900n);
 	});
 
+	for (const cleanup of ['burial', 'pruning']) {
+		it(`keeps a repaired burn proof after ${cleanup}`, async () => {
+			const e = await env(1);
+			const chain = e.cfg.chain as Chain;
+			const [minted] = await e.minter.listAssets();
+			const p = await e.freighter.waitForConfirmation(
+				(
+					await e.freighter.burn({
+						assetId: Buffer.from(minted.assetId, 'hex'),
+						amount: 50n,
+						feeRate: 1
+					})
+				).id
+			);
+			const burned = (await e.freighter.listAssets()).find(
+				(a) => a.amount === '50'
+			)!;
+			expect(burned.spent).equal(true);
+			await verifyStored(e.freighter, [burned]);
+			if (cleanup === 'pruning')
+				expect(await e.freighter.pruneCompleted()).deep.equal([p.id]);
+			chain.reorgOut(sentTx(p));
+			const repaired = await e.freighter.repairProofs();
+			expect(repaired.filter((r) => r.error)).deep.equal([]);
+			expect(repaired.filter((r) => r.parcel)).deep.equal([
+				{ id: p.id, parcel: true }
+			]);
+			await verifyStored(e.freighter, [burned]);
+
+			if (cleanup === 'burial') {
+				chain.mine(10);
+				expect(await e.freighter.repairProofs()).deep.equal([]);
+			} else {
+				expect(await e.freighter.pruneCompleted()).deep.equal([p.id]);
+			}
+			const after = await e.freighter.getParcel(p.id);
+			expect(!!after.buried).equal(cleanup === 'burial');
+			expect(after.proofs!.some((f) => f.file)).equal(false);
+			await verifyStored(e.freighter, [burned]);
+			expect(await e.freighter.repairProofs()).deep.equal([]);
+		});
+	}
+
 	it('delivers a repaired send again on the next pass after a courier failure', async () => {
 		const e = await env(1);
 		const chain = e.cfg.chain as Chain;
