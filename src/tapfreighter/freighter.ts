@@ -39,7 +39,7 @@ import {
 	encodeTxMerkleProof,
 	newTxMerkleProof
 } from '../proof/merkle';
-import { proofOutPoint, type Proof } from '../proof/proof';
+import { encodeProof, proofOutPoint, type Proof } from '../proof/proof';
 import {
 	decodeBlockHeader,
 	decodeTx,
@@ -48,7 +48,7 @@ import {
 	txid,
 	type MsgTx
 } from '../proof/tx';
-import { verifyFile } from '../proof/verify';
+import { checkOwnershipChallenge, verifyFile } from '../proof/verify';
 import type { VerifierContext } from '../proof/verifier';
 import { exportAnchors } from '../tapgarden/anchors';
 import { bip86ScriptKey, keyFromRecord, keyRecord } from '../tapgarden/genesis';
@@ -64,6 +64,7 @@ import {
 	forInteractiveSend,
 	fromAddresses,
 	keyDescFromBip32Derivation,
+	ownershipProofPacket,
 	type TweakedScriptKey,
 	type VOutput,
 	type VPacket
@@ -94,6 +95,7 @@ import {
 	type FlowCourier,
 	type FreighterConfig,
 	type Ownership,
+	type OwnershipProofRequest,
 	type ProofLocator,
 	type ReceiveRecord,
 	type SendParcel,
@@ -1166,16 +1168,9 @@ export class Freighter {
 		anchorOutPoint?: string
 	): Promise<Buffer> {
 		const key = `${hex(assetIdBytes)}:${hex(scriptKey)}`;
-		let op = anchorOutPoint;
-		if (op === undefined) {
-			const ops = await exportAnchors(
-				this.stores.assets,
-				hex(assetIdBytes),
-				hex(scriptKey)
-			);
-			if (ops.length > 1) fail(E.AmbiguousProof, key);
-			op = ops[0] ?? fail(E.ProofNotFound, key);
-		}
+		const op =
+			anchorOutPoint ??
+			(await this.soleAnchor(hex(assetIdBytes), hex(scriptKey)));
 		return (
 			(await this.stores.proofs.getProofFile(
 				hex(assetIdBytes),
@@ -1183,6 +1178,54 @@ export class Freighter {
 				op
 			)) ?? fail(E.ProofNotFound, `${key}:${op}`)
 		);
+	}
+	private async soleAnchor(
+		assetIdHex: string,
+		scriptKey: string
+	): Promise<string> {
+		const key = `${assetIdHex}:${scriptKey}`;
+		const ops = await exportAnchors(this.stores.assets, assetIdHex, scriptKey);
+		if (ops.length > 1) fail(E.AmbiguousProof, key);
+		return ops[0] ?? fail(E.ProofNotFound, key);
+	}
+	/**
+	 * An encoded ownership proof, as tapd's ProveAssetOwnership: the asset's
+	 * last proof with a challenge witness signed by its script key, for
+	 * verifyOwnership. Nothing is broadcast and no state changes.
+	 */
+	async proveOwnership(req: OwnershipProofRequest): Promise<Buffer> {
+		checkOwnershipChallenge(req.challenge);
+		const locator = {
+			assetId: hex(req.assetId),
+			scriptKey: hex(req.scriptKey),
+			anchorOutPoint:
+				req.anchorOutPoint ??
+				(await this.soleAnchor(hex(req.assetId), hex(req.scriptKey)))
+		};
+		const a =
+			(await this.stores.assets.listAssets()).find(
+				(r) => recordKey(r) === recordKey(locator)
+			) ?? fail(E.ProofNotFound, recordKey(locator));
+		if (a.spent || a.spentExternally) fail(E.AnchorSpent, recordKey(a));
+		if (
+			a.watchOnly ||
+			!a.scriptKeyDescriptor ||
+			!(await this.cfg.keyRing.isLocalKey(keyFromRecord(a.scriptKeyDescriptor)))
+		)
+			fail(E.NotOwned, recordKey(a));
+		const proof = fileLastProof(await this.proofFile(a));
+		const pkt = ownershipProofPacket(
+			proof.asset,
+			req.challenge,
+			this.hrp,
+			this.derivation(a)
+		);
+		await signVirtualTransaction(pkt, this.cfg.signer);
+		const signed = pkt.outputs[0].asset ?? fail(E.InvalidState);
+		return encodeProof({
+			...proof,
+			challengeWitness: signed.prevWitnesses[0].txWitness
+		});
 	}
 	importProof(
 		bytes: Buffer,

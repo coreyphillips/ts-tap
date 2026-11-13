@@ -117,6 +117,10 @@ export const ProofErrorCode = {
 	FileNotFromGenesis: 'ERR_PROOF_FILE_NOT_FROM_GENESIS',
 	/** A proof in a file carries a challenge witness. */
 	FileHasChallengeWitness: 'ERR_PROOF_FILE_HAS_CHALLENGE_WITNESS',
+	/** An ownership proof carries no challenge witness. */
+	MissingChallengeWitness: 'ERR_PROOF_MISSING_CHALLENGE_WITNESS',
+	/** An ownership challenge is not 32 bytes. */
+	InvalidChallenge: 'ERR_PROOF_INVALID_CHALLENGE',
 	/** A canonical universe URL in a meta reveal does not parse as Go's url.ParseRequestURI. */
 	InvalidCanonicalUniverseUrl: 'ERR_PROOF_INVALID_CANONICAL_UNIVERSE_URL',
 	/** Proof creation was given an anchor output that does not match the transaction. */

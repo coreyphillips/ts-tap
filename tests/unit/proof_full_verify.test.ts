@@ -1,7 +1,8 @@
 import { expect } from 'chai';
 import { TapError, isTapError } from '../../src/errors';
 import { ProofErrorCode } from '../../src/proof/errors';
-import { decodeProof, type Proof } from '../../src/proof/proof';
+import { decodeProof, encodeProof, type Proof } from '../../src/proof/proof';
+import { txid } from '../../src/proof/tx';
 import { decodeFile } from '../../src/proof/file';
 import {
 	verifyFileIntegrity,
@@ -11,6 +12,7 @@ import {
 import {
 	createOwnershipProofAsset,
 	verifyFile,
+	verifyOwnership,
 	verifyProof
 } from '../../src/proof/verify';
 import { Engine, VmErrorCode } from '../../src/vm';
@@ -83,6 +85,24 @@ describe('full proof verification (step 8)', () => {
 			skipChainVerification: p.blockHeight === 0
 		});
 		expect(snap.asset).to.equal(p.asset);
+	});
+
+	it('verifyOwnership accepts tapd ownership-proof.hex and returns what it proves', async () => {
+		const bytes = hexFile('ownership-proof.hex');
+		const p = decodeProof(bytes);
+		const snap = await verifyOwnership(bytes, acceptAll);
+		expect(snap.asset).to.deep.equal(p.asset);
+		expect(snap.outPoint.hash.equals(txid(p.anchorTx))).to.equal(true);
+		expect(snap.outPoint.index).to.equal(p.inclusionProof.outputIndex);
+		await expectCode(
+			verifyOwnership(bytes, { ...acceptAll, challenge: Buffer.alloc(32, 1) }),
+			ProofErrorCode.InvalidChallengeWitness
+		);
+		const { challengeWitness: _w, ...plain } = p;
+		await expectCode(
+			verifyOwnership(encodeProof(plain), acceptAll),
+			ProofErrorCode.MissingChallengeWitness
+		);
 	});
 
 	it('normalizes an odd challenge key in the ownership asset', () => {

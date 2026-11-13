@@ -244,6 +244,39 @@ export const verifyProof = async (
 	};
 };
 
+export interface OwnershipVerifyOptions extends VerifierContext {
+	/** The 32-byte challenge the prover was given, if one was. */
+	challenge?: Buffer;
+}
+
+/** Throws unless `challenge` is absent or 32 bytes, as tapd requires. */
+export const checkOwnershipChallenge = (challenge?: Buffer): void => {
+	if (challenge !== undefined && challenge.length !== 32) {
+		throw new TapError(
+			ProofErrorCode.InvalidChallenge,
+			`challenge is ${challenge.length} bytes, not 32`
+		);
+	}
+};
+
+/**
+ * Verifies an ownership proof, as tapd's VerifyAssetOwnership: one encoded
+ * proof whose challenge witness spends its asset to the NUMS key of
+ * `challenge`. A proof with no challenge witness is rejected rather than
+ * verified as an ordinary transition. Returns the proven asset and outpoint.
+ */
+export const verifyOwnership = async (
+	proofBytes: Buffer,
+	opts: OwnershipVerifyOptions
+): Promise<AssetSnapshot> => {
+	checkOwnershipChallenge(opts.challenge);
+	const p = decodeProof(proofBytes);
+	if (!p.challengeWitness?.length) {
+		throw new TapError(ProofErrorCode.MissingChallengeWitness);
+	}
+	return verifyProof(p, undefined, opts, { challengeBytes: opts.challenge });
+};
+
 const assetUsesTimeLock = (a: Asset): boolean =>
 	a.lockTime !== 0n ||
 	(a.relativeLockTime !== 0n &&

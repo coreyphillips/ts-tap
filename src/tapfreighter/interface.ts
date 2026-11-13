@@ -220,3 +220,11 @@ export interface Ownership {
 	anchorKey: KeyDescriptor;
 	scriptKeyTweak?: Buffer;
 }
+export interface OwnershipProofRequest {
+	assetId: Buffer;
+	scriptKey: Buffer;
+	/** Needed only when several unspent anchors hold the asset at `scriptKey`. */
+	anchorOutPoint?: string;
+	/** 32 bytes chosen by the verifier, so the proof cannot be replayed to them. */
+	challenge?: Buffer;
+}
