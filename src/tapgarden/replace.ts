@@ -82,7 +82,8 @@ export const findConflict = async (
  * a conflicting spend, `stale` reports that the stored record moved on, or
  * `woken` resolves. Conflicts and staleness are checked at the start and
  * then every `interval` ms. A version whose wait rejects drops out, and the
- * wait rejects only once every version has. Waits that lose the race are
+ * wait rejects only once every version has and findConflict finds nothing.
+ * Waits that lose the race are
  * left to settle on their own: a chain bridge cannot cancel them.
  */
 export const watchVersions = (
@@ -118,7 +119,18 @@ export const watchVersions = (
 						})
 					),
 				(error: unknown) => {
-					if (++failed === versions.length) finish(() => reject(error));
+					if (++failed < versions.length) return;
+					// A bridge may reject at once for a transaction a confirmed
+					// conflict replaced, before the first conflict check answers.
+					void findConflict(chain, versions, depth, opts.scripts).then(
+						(conflict) =>
+							finish(() =>
+								conflict
+									? resolve({ kind: 'conflict', txid: conflict })
+									: reject(error)
+							),
+						() => finish(() => reject(error))
+					);
 				}
 			);
 		void opts.woken.then(() => finish(() => resolve({ kind: 'woken' })));

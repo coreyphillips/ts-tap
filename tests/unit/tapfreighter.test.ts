@@ -2570,9 +2570,8 @@ describe('tapfreighter reorg safety', () => {
 		await e.freighter.advance(p.id, SendState.StorePostAnchorTxConf);
 		chain.shallow = true;
 		await expectCode(deep.advance(p.id), TapgardenErrorCode.NotBuried);
-		expect((await deep.getParcel(p.id)).state).equal(
-			SendState.StorePostAnchorTxConf
-		);
+		// Back to waiting: a block short of the depth no longer counts.
+		expect((await deep.getParcel(p.id)).state).equal(SendState.WaitTxConf);
 		await e.freighter.advance(p.id, SendState.TransferProofs);
 		await expectCode(deep.advance(p.id), TapgardenErrorCode.NotBuried);
 		expect((await deep.getParcel(p.id)).state).equal(SendState.TransferProofs);

@@ -768,7 +768,7 @@ export class Minter {
 					// advance() waits outside the lock.
 					return;
 				case BatchState.Confirmed:
-					await this.finalizeProofs(b);
+					if (!(await this.finalizeProofs(b))) return;
 					break;
 				default:
 					fail(TapgardenErrorCode.InvalidBatchState, `state ${b.state}`);
@@ -1007,13 +1007,6 @@ export class Minter {
 		return decodeTx(unhex(g.signedTx));
 	}
 
-	private async confirm(b: MintBatch): Promise<void> {
-		await this.record(
-			b,
-			await buriedBlock(this.cfg.chain, this.signedTx(b), this.depth)
-		);
-	}
-
 	private async record(b: MintBatch, block: AnchorBlock): Promise<void> {
 		b.block = {
 			header: hex(encodeBlockHeader(block.header)),
@@ -1094,14 +1087,15 @@ export class Minter {
 
 	// Confirmed -> Finalized. Every proof file is verified before anything
 	// is stored, and storing is idempotent, so a restart here repeats it.
-	private async finalizeProofs(b: MintBatch): Promise<void> {
+	private async finalizeProofs(b: MintBatch): Promise<boolean> {
 		const g = this.genesisOf(b);
 		if (!b.block) {
 			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not confirmed');
 		}
 		// The stored block may have been reorged out since, or the chain may
-		// have shortened below the configured depth. The signed tx is the
-		// same, so wait for the block that holds it now.
+		// have shortened below the configured depth. Any version may confirm
+		// in its place, so the batch goes back to Broadcast and advance()
+		// waits on all of them again, outside the lock.
 		const buried =
 			(await this.cfg.chain.currentHeight()) - b.block.height + 1 >= this.depth;
 		const onChain = await this.cfg.chain
@@ -1110,7 +1104,12 @@ export class Minter {
 				() => true,
 				() => false
 			);
-		if (!buried || !onChain) await this.confirm(b);
+		if (!buried || !onChain) {
+			b.state = BatchState.Broadcast;
+			delete b.block;
+			await this.save(b);
+			return false;
+		}
 		const stored = b.block;
 		const anchorTx = this.signedTx(b);
 		const minted = await this.mintingProofs(b, anchorTx, {
@@ -1155,6 +1154,7 @@ export class Minter {
 		await this.publishProofs(b, minted);
 		b.state = BatchState.Finalized;
 		await this.save(b);
+		return true;
 	}
 
 	private anchorOutPoint(b: MintBatch): string {

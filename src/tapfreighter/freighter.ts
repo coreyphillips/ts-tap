@@ -886,7 +886,7 @@ export class Freighter {
 					// advance() waits outside the lock.
 					return p;
 				case SendState.StorePostAnchorTxConf:
-					await this.locked(() => this.storeProofs(p));
+					if (!(await this.locked(() => this.storeProofs(p)))) return p;
 					break;
 				case SendState.TransferProofs:
 					await this.deliver(p);
@@ -1420,16 +1420,6 @@ export class Freighter {
 			}
 		return owned;
 	}
-	private async confirm(p: SendParcel): Promise<void> {
-		await this.record(
-			p,
-			await buriedBlock(
-				this.cfg.chain,
-				decodeTx(unhex(p.signedTx ?? fail(E.InvalidState))),
-				this.depth
-			)
-		);
-	}
 	private async record(p: SendParcel, block: AnchorBlock): Promise<void> {
 		p.block = {
 			header: hex(encodeBlockHeader(block.header)),
@@ -1517,9 +1507,18 @@ export class Freighter {
 		}
 		return (await this.cfg.chain.currentHeight()) - b.height + 1 >= this.depth;
 	}
-	private async storeProofs(p: SendParcel): Promise<void> {
-		if (!(await this.buried(p.block ?? fail(E.InvalidState))))
-			await this.confirm(p);
+	/**
+	 * Returns false, with the parcel stored back at WaitTxConf, when its
+	 * block is no longer minConfirmations deep on the best chain. Any version
+	 * may confirm in its place, so advance() waits on all of them again.
+	 */
+	private async storeProofs(p: SendParcel): Promise<boolean> {
+		if (!(await this.buried(p.block ?? fail(E.InvalidState)))) {
+			p.state = SendState.WaitTxConf;
+			delete p.block;
+			await this.save(p);
+			return false;
+		}
 		const stored = p.block!;
 		// p.inputs is a snapshot from selection. Writing it back would undo
 		// anything stored on those records since, such as a later import.
@@ -1624,6 +1623,7 @@ export class Freighter {
 		p.proofs = proofs;
 		p.state = SendState.TransferProofs;
 		await this.save(p);
+		return true;
 	}
 	private async deliver(p: SendParcel): Promise<void> {
 		const b = p.block ?? fail(E.InvalidState);

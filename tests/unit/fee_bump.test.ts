@@ -145,6 +145,10 @@ class Chain extends FakeChain implements TransferChain {
 		this.allowed.add(hexId(tx));
 		for (const w of this.waiters.splice(0)) w();
 	}
+	/** Holds a transaction back again, as after a reorg it does not confirm in. */
+	forbid(tx: MsgTx): void {
+		this.allowed.delete(hexId(tx));
+	}
 	async waitForConfirmation(
 		tx: MsgTx,
 		minConfirmations?: number
@@ -308,6 +312,29 @@ describe('fee bumping', () => {
 		expect(p.feeRate).to.equal(5);
 	});
 
+	it('completes on the replacement when the original is reorged out before the proofs are stored', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		const bumped = await e.freighter.bumpFee(sent.id, 5);
+		const replacement = decodeTx(Buffer.from(bumped.signedTx!, 'hex'));
+		e.chain.allow(original);
+		const confirmed = await e.freighter.advance(
+			sent.id,
+			SendState.StorePostAnchorTxConf
+		);
+		expect(confirmed.state).to.equal(SendState.StorePostAnchorTxConf);
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		e.chain.allow(replacement);
+		const p = await e.freighter.waitForConfirmation(sent.id);
+		await expectProvenIn(e, p, replacement);
+	});
+
 	it('finds a version a restarted freighter did not wait on', async () => {
 		const e = await setup();
 		const { sent, done } = await stuck(e);
@@ -443,6 +470,38 @@ describe('fee bumping', () => {
 		}
 		const assets = await e.minter.listAssets();
 		expect(assets.every((a) => a.reservedBy === undefined)).to.equal(true);
+	});
+
+	it('abandons a send whose wait rejects before the conflict check answers', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		e.chain.spends.set(formatOutPoint(original.txIn[0].prevOut), {
+			txid: hash('conflict'),
+			height: await e.chain.currentHeight()
+		});
+		const spent = e.chain.confirmedSpend.bind(e.chain);
+		Object.assign(e.chain, {
+			waitForConfirmation: async (): Promise<never> => {
+				throw new Error('transaction not found');
+			},
+			confirmedSpend: async (op: OutPoint) => {
+				await new Promise((r) => setTimeout(r, 10));
+				return spent(op);
+			}
+		});
+		try {
+			await e.freighter.waitForConfirmation(sent.id);
+			expect.fail('completed');
+		} catch (error) {
+			expect(isTapError(error, TapfreighterErrorCode.ParcelAbandoned)).to.equal(
+				true
+			);
+		}
 	});
 
 	it('completes on the original when a bumped parcel at Broadcast cannot rebroadcast', async () => {
@@ -599,6 +658,43 @@ describe('mint fee bumping', () => {
 		const replacement = decodeTx(Buffer.from(after.genesis!.signedTx!, 'hex'));
 		e.chain.allow(replacement);
 		const result = await done;
+		expect(result.state).to.equal(BatchState.Finalized);
+		expect(result.anchorOutPoint.hash.equals(txid(replacement))).to.equal(true);
+	});
+
+	it('finalizes on the replacement when the original is reorged out before the proofs are stored', async () => {
+		const { e, batchId } = await sentMint();
+		const signed = async (): Promise<MsgTx> =>
+			decodeTx(
+				Buffer.from(
+					(await e.minter.getBatch(batchId)).genesis!.signedTx!,
+					'hex'
+				)
+			);
+		const original = await signed();
+		await e.minter.bumpFee(batchId, 4);
+		const replacement = await signed();
+		// The first proof write fails, leaving the batch Confirmed on the original.
+		const proofs = e.cfg.stores.proofs;
+		const put = proofs.putProofFile.bind(proofs);
+		proofs.putProofFile = async (): Promise<never> => {
+			proofs.putProofFile = put;
+			throw new Error('disk full');
+		};
+		e.chain.allow(original);
+		try {
+			await e.minter.waitForConfirmation(batchId);
+			expect.fail('minted');
+		} catch (error) {
+			expect((error as Error).message).to.equal('disk full');
+		}
+		expect((await e.minter.getBatch(batchId)).state).to.equal(
+			BatchState.Confirmed
+		);
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		e.chain.allow(replacement);
+		const result = await e.minter.waitForConfirmation(batchId);
 		expect(result.state).to.equal(BatchState.Finalized);
 		expect(result.anchorOutPoint.hash.equals(txid(replacement))).to.equal(true);
 	});
