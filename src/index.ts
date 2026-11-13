@@ -5,6 +5,7 @@ export * as mssmt from './mssmt';
 export * as asset from './asset';
 export * as commitment from './commitment';
 export * as address from './address';
+export * as tx from './tx';
 export * as proof from './proof';
 export * as tapscript from './tapscript';
 export * as vm from './vm';

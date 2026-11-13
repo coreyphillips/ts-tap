@@ -12,8 +12,8 @@ import {
 import { splitLocatorHash, type SplitAsset } from '../commitment/split';
 import { ComputedNode } from '../mssmt/node';
 import { verifyMerkleProof } from '../mssmt/proof';
-import type { ChainLookup } from '../proof/activation';
-import type { MsgTx, TxOut } from '../proof/tx';
+import type { ChainLookup } from '../asset/chain';
+import type { MsgTx, TxOut } from '../tx';
 import {
 	inputAssetPrevOut,
 	inputGenesisAssetPrevOut,

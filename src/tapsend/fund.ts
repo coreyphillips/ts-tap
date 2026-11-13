@@ -2,17 +2,17 @@ import { encodeTapscriptPreimage } from '../commitment/tapscript';
 import { NUMS_KEY } from '../asset/burn';
 import { assetId } from '../asset/commitment';
 import { newAltLeaf } from '../asset/alt-leaf';
-import { deriveUniqueScriptKey } from '../courier/fragment';
+import { bip86ScriptKey, deriveUniqueScriptKey } from '../asset/script-key';
 import { proofOutPoint } from '../proof/proof';
 import { encodePrevId } from '../asset/codec';
 import { TapError } from '../errors';
+import { ecc } from '../crypto/keys';
 import {
 	toPsbtKeyDescriptor,
 	type KeyDescriptor,
 	type KeyRing
 } from '../keychain';
 import type { Proof } from '../proof/proof';
-import { bip86ScriptKey } from '../tapgarden/genesis';
 import {
 	bip32DerivationFromKeyDesc,
 	hdCoinType,
@@ -22,12 +22,49 @@ import {
 	type VPacket
 } from '../tappsbt/interface';
 import { setAnchorInternalKey, setInputAsset } from '../tappsbt/create';
+import { TAPROOT_ASSETS_KEY_FAMILY } from '../tapgarden/interface';
 import {
 	AllocationErrorCode,
 	allocationsFromTemplate,
 	distributeCoins
 } from './allocation';
 import { assertOutputAnchorsEqual } from './send';
+import { TapsendErrorCode } from './errors';
+
+/** A source of uniformly random bytes. */
+export type RandomBytes = (length: number) => Uint8Array | Promise<Uint8Array>;
+
+const defaultRandomBytes: RandomBytes = (length) => {
+	const webCrypto = (
+		globalThis as {
+			crypto?: { getRandomValues?: (b: Uint8Array) => Uint8Array };
+		}
+	).crypto;
+	if (!webCrypto?.getRandomValues)
+		throw new TapError(
+			TapsendErrorCode.InvalidAltLeaves,
+			'no randomBytes configured and no global crypto.getRandomValues'
+		);
+	return webCrypto.getRandomValues(new Uint8Array(length));
+};
+
+/**
+ * A compressed public key whose secret is discarded. Alt leaves only need a
+ * key no other leaf uses, so drawing one at random leaves the key ring alone.
+ */
+export const randomAltLeafKey = async (
+	randomBytes: RandomBytes = defaultRandomBytes
+): Promise<Buffer> => {
+	for (let i = 0; i < 8; i++) {
+		const scalar = await randomBytes(32);
+		if (scalar.length === 32 && ecc.isPrivate(scalar))
+			return Buffer.from(ecc.pointFromScalar(scalar, true)!);
+	}
+	throw new TapError(
+		TapsendErrorCode.InvalidAltLeaves,
+		'randomBytes returned no valid scalar'
+	);
+};
 
 export interface FundingInput {
 	proof: Proof;
@@ -135,7 +172,8 @@ const validateFundingIdentity = (
 export const createFundedPacketWithInputs = async (
 	template: VPacket,
 	inputs: readonly FundingInput[],
-	keyRing: KeyRing
+	keyRing: KeyRing,
+	randomBytes?: RandomBytes
 ): Promise<VPacket[]> => {
 	validateFundingIdentity(template, inputs);
 	const inputSum = inputs.reduce(
@@ -206,11 +244,11 @@ export const createFundedPacketWithInputs = async (
 			if (out.address?.version === 2) {
 				out.altLeaves = [
 					...out.altLeaves,
-					newAltLeaf((await keyRing.deriveNextKey(212)).pubKey)
+					newAltLeaf(await randomAltLeafKey(randomBytes))
 				];
 			}
 			if (out.amount > 0n && out.scriptKey.pubKey.equals(NUMS_KEY)) {
-				const key = await keyRing.deriveNextKey(212);
+				const key = await keyRing.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
 				out.scriptKey = {
 					pubKey: bip86ScriptKey(key.pubKey),
 					tweakedScriptKey: {
@@ -239,7 +277,9 @@ export const createFundedPacketWithInputs = async (
 			} else {
 				setAnchorInternalKey(
 					out,
-					toPsbtKeyDescriptor(await keyRing.deriveNextKey(212)),
+					toPsbtKeyDescriptor(
+						await keyRing.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY)
+					),
 					coinType
 				);
 				anchors.set(out.anchorOutputIndex, out);

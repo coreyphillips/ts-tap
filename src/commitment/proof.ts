@@ -4,6 +4,7 @@ import {
 	decodeTlvStream,
 	encodeTlvStreamSorted,
 	expectLength,
+	MAX_RECORD_SIZE,
 	partitionTlv,
 	readU8Exact,
 	u8
@@ -23,9 +24,6 @@ import type { Asset } from '../asset/types';
 import { AssetCommitment } from './asset-commitment';
 import { CommitmentErrorCode } from './errors';
 import { TapCommitment, validateTapCommitmentVersion } from './tap-commitment';
-
-/** lnd's tlv.MaxRecordSize, which Go applies to every nested proof record. */
-const MAX_RECORD_SIZE = 65535;
 
 /** Commitment proof TLV types (Go `commitment/records.go`). */
 export const CommitmentProofType = {

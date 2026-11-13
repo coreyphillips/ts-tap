@@ -1,5 +1,5 @@
 import { TapError, isTapError } from '../errors';
-import { ecc } from '../crypto/keys';
+import { ecc, SECP256K1_N } from '../crypto/keys';
 import type { Asset, OutPoint, PrevId } from '../asset/types';
 import { NUMS_KEY } from '../asset/burn';
 import { assetId } from '../asset/commitment';
@@ -52,9 +52,6 @@ export interface FileVerifyOptions {
 }
 
 const SEQUENCE_LOCK_TIME_DISABLED = 1n << 31n;
-const SECP256K1_N = BigInt(
-	'0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141'
-);
 
 const sameOutPoint = (a: OutPoint, b: OutPoint): boolean =>
 	a.index === b.index && a.hash.equals(b.hash);

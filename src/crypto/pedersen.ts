@@ -3,12 +3,7 @@ import { ripemd160 } from '@noble/hashes/ripemd160';
 import { sha256 } from '@noble/hashes/sha256';
 import { sha512 } from '@noble/hashes/sha512';
 import { TapError } from '../errors';
-import { ecc, KeyErrorCode } from './keys';
-
-/** secp256k1 group order. */
-const CURVE_N = BigInt(
-	'0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141'
-);
+import { ecc, KeyErrorCode, scalarModN } from './keys';
 
 /**
  * lnd's TaprootNUMSKey, the default second generator for Pedersen
@@ -18,12 +13,6 @@ export const TAPROOT_NUMS_KEY = Buffer.from(
 	'02dca094751109d0bd055d03565874e8276dd53e926b44e3bd1bb6bf4bc130a279',
 	'hex'
 );
-
-/** Reduces 32 big-endian bytes modulo n, as btcec's SetByteSlice does. */
-const scalarModN = (b: Uint8Array): Buffer => {
-	const v = BigInt('0x' + (Buffer.from(b).toString('hex') || '0')) % CURVE_N;
-	return Buffer.from(v.toString(16).padStart(64, '0'), 'hex');
-};
 
 const isZero = (b: Uint8Array): boolean => b.every((x) => x === 0);
 

@@ -20,7 +20,6 @@ import {
 	hdCoinType,
 	VOutputType,
 	VPacketVersion,
-	type Anchor,
 	type KeyDescriptor,
 	type TweakedScriptKey,
 	type VInput,
@@ -28,16 +27,7 @@ import {
 	type VOutputScriptKey,
 	type VPacket
 } from './interface';
-
-const emptyAnchor = (): Anchor => ({
-	value: 0n,
-	pkScript: Buffer.alloc(0),
-	sigHashType: 0,
-	merkleRoot: Buffer.alloc(0),
-	tapscriptSibling: Buffer.alloc(0),
-	bip32Derivation: [],
-	trBip32Derivation: []
-});
+import { emptyAnchor } from './interface';
 
 /** A virtual input that names only the asset ID, as Go's VInput{PrevID: {ID: id}}. */
 const inputForId = (id: Buffer): VInput => ({

@@ -1,12 +1,23 @@
 import { TapError } from '../errors';
-import { ByteReader, EncodingErrorCode, sha256, taggedHash } from '../encoding';
+import {
+	ByteReader,
+	compactSize,
+	EncodingErrorCode,
+	MAX_RECORD_SIZE,
+	sha256
+} from '../encoding';
+import {
+	BASE_LEAF_VERSION,
+	tapBranchHash,
+	tapLeafHash
+} from '../crypto/taproot';
 import { CommitmentErrorCode } from './errors';
 
-/** BIP 342 tapscript leaf version. */
-export const BASE_LEAF_VERSION = 0xc0;
-
-/** lnd's tlv.MaxRecordSize, which Go applies to tapscript preimage records. */
-const MAX_RECORD_SIZE = 65535;
+export {
+	BASE_LEAF_VERSION,
+	tapBranchHash,
+	tapLeafHash
+} from '../crypto/taproot';
 
 /** btcd's blockchain.MaxBlockWeight, the upper bound on a leaf script. */
 const MAX_BLOCK_WEIGHT = 4_000_000;
@@ -47,20 +58,6 @@ export interface TapscriptPreimage {
 	preimage: Buffer;
 }
 
-const compactSize = (n: number): Buffer => {
-	if (n < 0xfd) return Buffer.from([n]);
-	if (n <= 0xffff) {
-		const b = Buffer.alloc(3);
-		b[0] = 0xfd;
-		b.writeUInt16LE(n, 1);
-		return b;
-	}
-	const b = Buffer.alloc(5);
-	b[0] = 0xfe;
-	b.writeUInt32LE(n, 1);
-	return b;
-};
-
 /** Reads a canonical Bitcoin CompactSize length prefixed byte string. */
 const readCompactVarBytes = (r: ByteReader): Buffer => {
 	const d = r.readU8();
@@ -86,21 +83,6 @@ const nonCanonical = (): TapError =>
 		EncodingErrorCode.NonMinimalCompactSize,
 		'non-canonical compact size'
 	);
-
-/** BIP 341 leaf hash. */
-export const tapLeafHash = (leafVersion: number, script: Uint8Array): Buffer =>
-	taggedHash(
-		'TapLeaf',
-		Buffer.from([leafVersion]),
-		compactSize(script.length),
-		script
-	);
-
-/** BIP 341 branch hash; children are sorted before hashing. */
-export const tapBranchHash = (a: Uint8Array, b: Uint8Array): Buffer =>
-	Buffer.compare(Buffer.from(a), Buffer.from(b)) > 0
-		? taggedHash('TapBranch', b, a)
-		: taggedHash('TapBranch', a, b);
 
 /** Whether `script` is a Taproot Asset commitment leaf script (any version). */
 export const isTaprootAssetCommitmentScript = (script: Uint8Array): boolean => {

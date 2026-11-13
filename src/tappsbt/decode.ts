@@ -1,9 +1,14 @@
 import { checkProofCourierAddr, decodeAddressRecords } from '../address';
 import { decodeAltLeaves } from '../asset/alt-leaf';
 import { decodeAsset, decodePrevId } from '../asset/codec';
-import type { PrevId } from '../asset/types';
+import { zeroPrevId } from '../asset/predicates';
 import { decodeTapscriptPreimage } from '../commitment/tapscript';
-import { ecc, parseCompressedPubKey, parseXOnlyPubKey } from '../crypto/keys';
+import {
+	ecc,
+	parseCompressedPubKey,
+	parseXOnlyPubKey,
+	SECP256K1_N
+} from '../crypto/keys';
 import { TapError } from '../errors';
 import { decodeProof } from '../proof/proof';
 import { PSBT_MAGIC, PsbtInputType, PsbtOutputType } from './encode';
@@ -15,7 +20,6 @@ import {
 	PsbtKeyTypeInput,
 	PsbtKeyTypeOutput,
 	VPacketVersion,
-	type Anchor,
 	type Bip32Derivation,
 	type PsbtInputField,
 	type TaprootBip32Derivation,
@@ -24,6 +28,7 @@ import {
 	type VOutput,
 	type VPacket
 } from './interface';
+import { emptyAnchor } from './interface';
 
 // btcd's psbt.MaxPsbtKeyLength and MaxPsbtValueLength.
 const MAX_KEY_LENGTH = 10_000;
@@ -223,19 +228,10 @@ const readU8 = (v: Buffer, what: string): number => {
 const readPubKey = (v: Buffer, what: string): Buffer =>
 	parseCompressedPubKey(v, what);
 
-const ZERO_PREV_ID = (): PrevId => ({
-	outPoint: { hash: Buffer.alloc(32), index: 0 },
-	id: Buffer.alloc(32),
-	scriptKey: Buffer.alloc(33)
-});
-
 const UNSUPPORTED_OUTPUT_TYPES = new Set([0x00, 0x01, 0x06]);
 
 const SECP256K1_P = BigInt(
 	'0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f'
-);
-const SECP256K1_N = BigInt(
-	'0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141'
 );
 
 // schnorr.ParseSignature, with btcd's optional sighash byte.
@@ -325,7 +321,7 @@ const decodeInput = (pairs: Pair[]): VInput => {
 		taprootBip32Derivation: [],
 		taprootInternalKey: Buffer.alloc(0),
 		taprootMerkleRoot: Buffer.alloc(0),
-		prevId: ZERO_PREV_ID(),
+		prevId: zeroPrevId(),
 		anchor: emptyAnchor()
 	};
 	const unknowns: Pair[] = [];
@@ -408,16 +404,6 @@ const decodeInput = (pairs: Pair[]): VInput => {
 	}
 	return vIn;
 };
-
-const emptyAnchor = (): Anchor => ({
-	value: 0n,
-	pkScript: Buffer.alloc(0),
-	sigHashType: 0,
-	merkleRoot: Buffer.alloc(0),
-	tapscriptSibling: Buffer.alloc(0),
-	bip32Derivation: [],
-	trBip32Derivation: []
-});
 
 interface TxOutLite {
 	value: bigint;

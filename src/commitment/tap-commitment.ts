@@ -5,7 +5,8 @@ import { CompactedTree, EMPTY_TREE_ROOT_HASH, MemoryTreeStore } from '../mssmt';
 import { assetCommitmentKey, tapCommitmentKey } from '../asset/commitment';
 import { genesisId } from '../asset/genesis';
 import { validateAltLeaf } from '../asset/alt-leaf';
-import type { Asset, Genesis } from '../asset/types';
+import { EMPTY_GENESIS, isZeroPrevId } from '../asset/predicates';
+import type { Asset } from '../asset/types';
 import { AssetCommitment } from './asset-commitment';
 import { CommitmentErrorCode } from './errors';
 import type { CommitmentProof } from './proof';
@@ -59,14 +60,6 @@ export const isSimilarTapCommitmentVersion = (
 		return a === b;
 	}
 	return legacy(a) && legacy(b);
-};
-
-const EMPTY_GENESIS: Genesis = {
-	firstPrevOut: { hash: Buffer.alloc(32), index: 0 },
-	tag: '',
-	metaHash: Buffer.alloc(32),
-	outputIndex: 0,
-	type: 0
 };
 
 /** The asset ID of the all-zero genesis, the tap key of the alt leaf commitment. */
@@ -404,11 +397,3 @@ export const trimSplitWitnesses = (
 			return a;
 		})
 	);
-
-const isZeroPrevId = (
-	p: NonNullable<Asset['prevWitnesses'][0]['prevId']>
-): boolean =>
-	p.outPoint.hash.equals(Buffer.alloc(32)) &&
-	p.outPoint.index === 0 &&
-	p.id.equals(Buffer.alloc(32)) &&
-	p.scriptKey.equals(Buffer.alloc(33));

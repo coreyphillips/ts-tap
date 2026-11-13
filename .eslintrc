@@ -122,6 +122,67 @@
       }
     },
     {
+      "files": ["src/{address,asset,commitment,crypto,encoding,mssmt,tapscript,tx,vm}/**/*.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              "assert",
+              "async_hooks",
+              "buffer",
+              "child_process",
+              "cluster",
+              "console",
+              "constants",
+              "crypto",
+              "dgram",
+              "diagnostics_channel",
+              "dns",
+              "domain",
+              "events",
+              "fs",
+              "http",
+              "http2",
+              "https",
+              "inspector",
+              "module",
+              "net",
+              "os",
+              "path",
+              "perf_hooks",
+              "process",
+              "punycode",
+              "querystring",
+              "readline",
+              "repl",
+              "stream",
+              "string_decoder",
+              "sys",
+              "timers",
+              "tls",
+              "trace_events",
+              "tty",
+              "url",
+              "util",
+              "v8",
+              "vm",
+              "wasi",
+              "worker_threads",
+              "zlib"
+            ],
+            "patterns": [
+              { "group": ["node:*", "fs/*", "stream/*", "util/*", "path/*", "dns/*", "timers/*"] },
+              {
+                "group": ["../proof", "../proof/*", "../courier", "../courier/*", "../tapgarden", "../tapgarden/*", "../tapfreighter", "../tapfreighter/*"],
+                "message": "Protocol layers must not import proof or the wallet flows. Move the shared piece down a layer."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "files": ["tests/**/*.ts"],
       "rules": {
         "@typescript-eslint/no-var-requires": "off",

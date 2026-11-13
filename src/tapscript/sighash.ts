@@ -1,6 +1,7 @@
 import { TapError } from '../errors';
-import { sha256, taggedHash } from '../encoding';
-import type { MsgTx, TxOut } from '../proof/tx';
+import { compactSize, sha256, taggedHash } from '../encoding';
+import { BASE_LEAF_VERSION } from '../crypto/taproot';
+import type { MsgTx, TxOut } from '../tx';
 import { ScriptErrorCode } from './script-errors';
 
 export const SigHashType = {
@@ -12,7 +13,7 @@ export const SigHashType = {
 } as const;
 
 /** The leaf version of BIP 342 tapscript. */
-export const TAPSCRIPT_LEAF_VERSION = 0xc0;
+export const TAPSCRIPT_LEAF_VERSION = BASE_LEAF_VERSION;
 
 /** The code separator position signed when none has run. */
 export const NO_CODE_SEPARATOR = 0xffffffff;
@@ -26,26 +27,8 @@ export interface TaprootSigHashOptions {
 	codeSepPos?: number;
 }
 
-/** Bitcoin CompactSize. */
-export const compactSize = (n: number): Buffer => {
-	if (n < 0xfd) return Buffer.from([n]);
-	if (n <= 0xffff) {
-		const b = Buffer.alloc(3);
-		b[0] = 0xfd;
-		b.writeUInt16LE(n, 1);
-		return b;
-	}
-	if (n <= 0xffffffff) {
-		const b = Buffer.alloc(5);
-		b[0] = 0xfe;
-		b.writeUInt32LE(n, 1);
-		return b;
-	}
-	const b = Buffer.alloc(9);
-	b[0] = 0xff;
-	b.writeBigUInt64LE(BigInt(n), 1);
-	return b;
-};
+export { compactSize } from '../encoding';
+export { tapBranchHash, tapLeafHash } from '../crypto/taproot';
 
 const u32le = (n: number): Buffer => {
 	const b = Buffer.alloc(4);
@@ -67,24 +50,6 @@ const u64le = (n: bigint): Buffer => {
 
 const serializeTxOut = (o: TxOut): Buffer =>
 	Buffer.concat([u64le(o.value), compactSize(o.pkScript.length), o.pkScript]);
-
-/** BIP 341 TapLeaf hash of a script. */
-export const tapLeafHash = (
-	script: Buffer,
-	leafVersion = TAPSCRIPT_LEAF_VERSION
-): Buffer =>
-	taggedHash(
-		'TapLeaf',
-		Buffer.from([leafVersion]),
-		compactSize(script.length),
-		script
-	);
-
-/** BIP 341 TapBranch hash; the children are sorted first. */
-export const tapBranchHash = (a: Buffer, b: Buffer): Buffer =>
-	Buffer.compare(a, b) < 0
-		? taggedHash('TapBranch', a, b)
-		: taggedHash('TapBranch', b, a);
 
 /** Whether `hashType` is one of the six BIP 341 types. */
 export const isValidTaprootSigHash = (hashType: number): boolean =>

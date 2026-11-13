@@ -64,4 +64,16 @@ export const tweakPubKey = (
 	]);
 };
 
+/** secp256k1 group order. */
+export const SECP256K1_N = BigInt(
+	'0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141'
+);
+
+/** Reduces big-endian bytes modulo n, as btcec's SetByteSlice does. */
+export const scalarModN = (b: Uint8Array): Buffer => {
+	const v =
+		BigInt('0x' + (Buffer.from(b).toString('hex') || '0')) % SECP256K1_N;
+	return Buffer.from(v.toString(16).padStart(64, '0'), 'hex');
+};
+
 export { ecc };

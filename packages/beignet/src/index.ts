@@ -33,6 +33,8 @@ export interface BeignetAdapterOptions extends ChainOptions, FeeLimits {
 	reorgSafeDepth?: number;
 	courier?: tapfreighter.FreighterConfig['courier'];
 	groupProofResolver?: tapfreighter.FreighterConfig['groupProofResolver'];
+	/** Randomness for V2 alt leaf keys. Defaults to crypto.getRandomValues. */
+	randomBytes?: tapfreighter.FreighterConfig['randomBytes'];
 	proofPublisher?: tapgarden.MinterConfig['proofPublisher'];
 }
 
@@ -139,7 +141,8 @@ export const createBeignetAdapter = (
 		...shared,
 		hrp,
 		courier: options.courier,
-		groupProofResolver: options.groupProofResolver
+		groupProofResolver: options.groupProofResolver,
+		randomBytes: options.randomBytes
 	});
 	return {
 		keys,

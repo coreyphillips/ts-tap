@@ -5,6 +5,7 @@ import {
 	decodeTlvStream,
 	encodeTlvStreamSorted,
 	expectLength,
+	MAX_RECORD_SIZE,
 	readU16Exact,
 	readU8Exact,
 	u16,
@@ -29,8 +30,6 @@ import {
 } from './types';
 
 const MAX_U16 = 0xffff;
-/** lnd's tlv.MaxRecordSize, which Go applies to split commitments. */
-const MAX_RECORD_SIZE = 65535;
 
 const KNOWN_ASSET_LEAF_TYPES: ReadonlySet<bigint> = new Set(
 	Object.values(AssetLeafType)

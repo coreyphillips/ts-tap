@@ -2,6 +2,9 @@ import { TapError } from '../errors';
 import { EncodingErrorCode } from './errors';
 import { ByteReader, ByteWriter } from './bytes';
 
+/** lnd's tlv.MaxRecordSize. */
+export const MAX_RECORD_SIZE = 65535;
+
 /** One TLV record with its value still encoded. */
 export interface TlvRecord {
 	type: bigint;

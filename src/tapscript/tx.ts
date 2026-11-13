@@ -11,7 +11,7 @@ import {
 	needsGenesisWitnessForGroup,
 	ZERO_PREV_ID
 } from '../asset/predicates';
-import type { MsgTx, TxIn, TxOut } from '../proof/tx';
+import type { MsgTx, TxIn, TxOut } from '../tx';
 import { TapscriptErrorCode } from './errors';
 import { tapLeafHash, taprootSigHash } from './sighash';
 

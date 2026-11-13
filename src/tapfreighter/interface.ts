@@ -4,6 +4,7 @@ import type { KeyDescriptor, KeyRing, AssetSigner } from '../keychain';
 import type { AnchorBlock } from '../proof/create';
 import type { MsgTx } from '../proof/tx';
 import type { AnchorTemplate } from '../tapsend/send';
+import type { RandomBytes } from '../tapsend/fund';
 import type { FlowLock } from '../tapgarden/lock';
 import type { ScriptKeyType } from '../asset/script-key';
 import type { SelectionStrategy } from './selection';
@@ -296,6 +297,11 @@ export interface FreighterConfig {
 	 * frees them.
 	 */
 	reservationLeaseMs?: number;
+	/**
+	 * Source of randomness for values that only need to be unique, such as
+	 * V2 alt leaf script keys. Defaults to globalThis.crypto.getRandomValues.
+	 */
+	randomBytes?: RandomBytes;
 }
 /**
  * One input a caller names: an anchor outpoint (`txid:index`), meaning every

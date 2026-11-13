@@ -7,6 +7,7 @@ import { parseCompressedPubKey } from '../crypto/keys';
 import { NUMS_KEY } from '../asset/burn';
 import { assetId, assetLeaf } from '../asset/commitment';
 import { copyAsset, copyPrevId } from '../asset/copy';
+import { zeroPrevId } from '../asset/predicates';
 import type { Asset, OutPoint, PrevId } from '../asset/types';
 import { AssetType } from '../asset/types';
 import { CommitmentErrorCode } from './errors';
@@ -83,12 +84,6 @@ export interface SplitCommitment {
 	tree: Tree;
 }
 
-const ZERO_PREV_ID: PrevId = {
-	outPoint: { hash: Buffer.alloc(32), index: 0 },
-	id: Buffer.alloc(32),
-	scriptKey: Buffer.alloc(33)
-};
-
 /**
  * Go's CopySpendTemplate: a deep copy of the asset without split root or
  * lock times, so no split asset shares state with the input.
@@ -162,7 +157,7 @@ export const newSplitCommitment = (
 			amount: l.amount,
 			version: l.assetVersion ?? 0,
 			scriptKey: Buffer.concat([Buffer.from([0x02]), scriptKey.subarray(1)]),
-			prevWitnesses: [{ prevId: copyPrevId(ZERO_PREV_ID), txWitness: [] }]
+			prevWitnesses: [{ prevId: zeroPrevId(), txWitness: [] }]
 		};
 		const key = splitLocatorHash(l);
 		tree.insert(key, assetLeaf(split));
@@ -216,7 +211,7 @@ export const newSplitCommitment = (
 			...s.asset,
 			prevWitnesses: [
 				{
-					prevId: copyPrevId(ZERO_PREV_ID),
+					prevId: zeroPrevId(),
 					txWitness: [],
 					splitCommitment: {
 						proof: tree.merkleProof(key),

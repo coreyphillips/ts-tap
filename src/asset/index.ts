@@ -1,5 +1,6 @@
 export * from './errors';
 export * from './types';
+export * from './chain';
 export * from './genesis';
 export * from './codec';
 export * from './copy';
