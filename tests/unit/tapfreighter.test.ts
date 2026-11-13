@@ -2455,6 +2455,84 @@ describe('tapfreighter receive candidates', () => {
 		expect((await e.receiver.listBalances())[0].balance).equal(400n);
 	});
 
+	it('imports a valid proof past a candidate whose group the courier cannot find', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		const p = await paid(e, addr);
+		const valid = candidate(p.proofs!.find((f) => f.address)!);
+		const change = candidate(p.proofs!.find((f) => !f.address)!);
+		const file = decodeFile(change.file);
+		const proofs = file.proofs.map((_, i) => fileProofAt(file, i));
+		proofs[proofs.length - 1].asset.groupKey = {
+			groupPubKey: Buffer.from(
+				ecc.pointFromScalar(Buffer.alloc(32, 9), true) as Uint8Array
+			)
+		};
+		const unknown = {
+			...change,
+			file: encodeFile(newFile(file.version, proofs))
+		};
+		serve(e, addr, [unknown, valid]);
+		const r = await e.receiver.receive(addr);
+		expect(r.state).equal(ReceiveState.Complete);
+		expect(r.proofs!.map((f) => f.locator)).deep.equal([valid.locator]);
+		expect(r.rejectedLocators).equal(undefined);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('receives a grouped transfer whose reissue proof comes before its group reveal', async () => {
+		const e = await env(1);
+		const courier = e.cfg.courier!('universerpc://localhost:10029');
+		const minter = new Minter({
+			...e.cfg,
+			wallet: e.wallet,
+			proofPublisher: courier
+		});
+		await minter.queue({
+			name: 'group anchor',
+			type: AssetType.Normal,
+			amount: 1000n,
+			newGroup: true
+		});
+		let m = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(m.batchId);
+		const group = (await minter.listAssets()).find(
+			(a) => a.name === 'group anchor'
+		)!;
+		await minter.queue({
+			name: 'group reissue',
+			type: AssetType.Normal,
+			amount: 1000n,
+			groupKey: Buffer.from(group.groupKey!, 'hex')
+		});
+		m = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(m.batchId);
+		const addr = await e.receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(group.asset, 'hex')).genesis,
+			groupKey: Buffer.from(group.groupKey!, 'hex'),
+			amount: 1500n,
+			version: AddressVersion.V2,
+			proofCourierAddr: 'authmailbox+universerpc://localhost:10029'
+		});
+		const files = (await paid(e, addr))
+			.proofs!.filter((f) => f.address)
+			.map(candidate);
+		const anchor = (c: Candidate): boolean =>
+			c.locator.assetId === group.assetId;
+		serve(e, addr, [
+			...files.filter((c) => !anchor(c)),
+			...files.filter(anchor)
+		]);
+		courier.receiveGroupProof = undefined;
+		const r = await e.receiver.receive(addr);
+		expect(r.state).equal(ReceiveState.Complete);
+		expect(r.proofs).length(2);
+		expect(r.rejectedLocators).equal(undefined);
+		expect(
+			(await e.receiver.listBalances()).reduce((sum, b) => sum + b.balance, 0n)
+		).equal(1500n);
+	});
+
 	it('handles two payments to a fixed-amount V2 address as two receipts', async () => {
 		const e = await env(1);
 		const addr = await address(e, 400n, AddressVersion.V2);

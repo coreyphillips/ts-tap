@@ -221,18 +221,12 @@ export class BeignetChain implements tapfreighter.TransferChain {
 					await this.wallet.fetchTransactionDetails(entry.tx_hash)
 				);
 				const tx = proof.decodeTx(Buffer.from(details.hex, 'hex'));
-				const paying = tx.txOut.flatMap((o, i) =>
-					o.pkScript.equals(pkScript) ? [i] : []
+				// History also lists the transactions that spend from the script.
+				const outputIndex = tx.txOut.findIndex(
+					(o, i) =>
+						o.pkScript.equals(pkScript) && !skip.has(`${entry.tx_hash}:${i}`)
 				);
-				if (!paying.length)
-					throw new TapError(
-						BeignetErrorCode.Chain,
-						'history transaction does not pay script'
-					);
-				const outputIndex = paying.find(
-					(i) => !skip.has(`${entry.tx_hash}:${i}`)
-				);
-				if (outputIndex === undefined) continue;
+				if (outputIndex < 0) continue;
 				return { tx, outputIndex, block: await this.block(tx, entry.height) };
 			}
 			return undefined;

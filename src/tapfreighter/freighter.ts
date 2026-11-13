@@ -1517,8 +1517,10 @@ export class Freighter {
 	 * Picks one receipt from the stored candidates: the verified candidates at
 	 * the first anchor outpoint whose amount fits the address. Each outpoint
 	 * is a separate transfer, so amounts are never summed across outpoints.
-	 * Valid candidates at later outpoints are left for receiveNext. Returns
-	 * the receipt and the locators to reject.
+	 * Valid candidates at later outpoints are left for receiveNext. An
+	 * outpoint with a candidate that failed for a chain, store or courier
+	 * error is passed over without rejecting anything. Returns the receipt,
+	 * the locators to reject and the last such error.
 	 */
 	private async chooseReceipt(
 		r: ReceiveRecord,
@@ -1529,21 +1531,35 @@ export class Freighter {
 		receipt?: { f: ReceivedFile; groups: File[] }[];
 		rejected: ProofLocator[];
 		rejection?: unknown;
+		unresolved?: unknown;
 	}> {
 		// A key is skipped once accepted, not once rejected: a bad file must not
 		// hide a good one for the same locator later in the batch.
 		const seen = new Set(Freighter.settled(r).map(recordKey));
+		// A reissue may come before the proof that reveals its group, so every
+		// group reveal in the batch is verified on its own and offered to all
+		// candidates. A reveal that fails is left to its own candidate's check.
+		const reveals: File[] = [];
+		for (const f of candidates)
+			try {
+				reveals.push(
+					...(await this.verifyFiles([], [decodeFile(unhex(f.file))]))
+				);
+			} catch {
+				/* judged with its own candidate */
+			}
 		const byAnchor = new Map<string, ReceivedFile[]>();
 		for (const f of candidates) {
 			const op = f.locator.anchorOutPoint;
 			byAnchor.set(op, [...(byAnchor.get(op) ?? []), f]);
 		}
 		const rejected: ProofLocator[] = [];
-		const verified: File[] = [];
 		let rejection: unknown;
+		let unresolved: unknown;
 		for (const files of byAnchor.values()) {
 			const receipt: { f: ReceivedFile; groups: File[] }[] = [];
 			let amount = 0n;
+			let pending = false;
 			for (const f of files) {
 				const key = recordKey(f.locator);
 				if (seen.has(key)) continue;
@@ -1551,21 +1567,24 @@ export class Freighter {
 					const checked = await this.checkCandidate(
 						address,
 						f,
-						verified,
+						reveals,
 						courier
 					);
 					seen.add(key);
 					receipt.push({ f, groups: checked.groups });
-					verified.push(checked.file);
 					amount += checked.amount;
 				} catch (error) {
-					if (!isVerdict(error)) throw error;
+					if (!isVerdict(error)) {
+						unresolved = error;
+						pending = true;
+						continue;
+					}
 					if (!rejected.some((l) => recordKey(l) === key))
 						rejected.push(f.locator);
 					rejection = error;
 				}
 			}
-			if (!receipt.length) continue;
+			if (pending || !receipt.length) continue;
 			if (
 				amount <= 0n ||
 				(address.amount !== 0n && amount !== address.amount)
@@ -1579,7 +1598,7 @@ export class Freighter {
 			}
 			return { receipt, rejected, rejection };
 		}
-		return { rejected, rejection };
+		return { rejected, rejection, unresolved };
 	}
 	/** Advances one registered address through chain detection, verification and import. */
 	receive(
@@ -1644,6 +1663,11 @@ export class Freighter {
 							...chosen.rejected
 						];
 					rejection = chosen.rejection ?? rejection;
+					if (!chosen.receipt && chosen.unresolved) {
+						// Kept at Located so the same candidates are retried.
+						await this.stores.receives.putReceive(r);
+						throw chosen.unresolved;
+					}
 					if (!chosen.receipt) {
 						await fallBack();
 						continue;
