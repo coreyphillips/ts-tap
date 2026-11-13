@@ -2,8 +2,19 @@ import {
 	deriveUniqueScriptKey,
 	uniqueScriptKeyTweak
 } from '../courier/fragment';
+import { CourierErrorCode } from '../courier/errors';
+import { CourierHttpError } from '../courier/http';
 import { taprootOutputKey } from '../proof/taproot';
 import { isTapError, TapError } from '../errors';
+import { AssetErrorCode } from '../asset/errors';
+import { CommitmentErrorCode } from '../commitment/errors';
+import { KeyErrorCode } from '../crypto/keys';
+import { EncodingErrorCode } from '../encoding/errors';
+import { MssmtErrorCode } from '../mssmt/errors';
+import { ProofErrorCode } from '../proof/errors';
+import { TapscriptErrorCode } from '../tapscript/errors';
+import { ScriptErrorCode } from '../tapscript/script-errors';
+import { VmErrorCode } from '../vm/errors';
 import {
 	AddressVersion,
 	addressPkScript,
@@ -132,6 +143,33 @@ const locatorOf = (p: Proof): ProofLocator => ({
 	anchorOutPoint: formatOutPoint(proofOutPoint(p)),
 	...(p.asset.groupKey ? { groupKey: hex(p.asset.groupKey.groupPubKey) } : {})
 });
+
+/**
+ * Codes raised by the library's codecs and proof verifier: a verdict on the
+ * proof itself. A chain, store or courier failure carries some other code,
+ * or none, and may clear on retry, so it must not reject a candidate.
+ */
+const verdictCodes = new Set<string>([
+	...[
+		AssetErrorCode,
+		CommitmentErrorCode,
+		EncodingErrorCode,
+		KeyErrorCode,
+		MssmtErrorCode,
+		ProofErrorCode,
+		ScriptErrorCode,
+		TapscriptErrorCode,
+		VmErrorCode
+	].flatMap((codes) => Object.values(codes) as string[]),
+	E.InvalidProof
+]);
+const isVerdict = (error: unknown): boolean =>
+	error instanceof TapError && verdictCodes.has(error.code);
+const isMissingProof = (error: unknown): boolean =>
+	isTapError(error, CourierErrorCode.ProofNotFound) ||
+	(error instanceof CourierHttpError && error.status === 404);
+
+type ReceivedFile = NonNullable<ReceiveRecord['proofs']>[number];
 
 type ReservingAssetStore = AssetStore &
 	Required<Pick<AssetStore, 'reserveAssets' | 'releaseAssets'>>;
@@ -1340,10 +1378,8 @@ export class Freighter {
 			await this.cfg.wallet.protectAnchor?.(record.anchorOutPoint);
 		return record;
 	}
-	/** Starts a new receipt for a reusable V2 address after its previous receipt completed. */
+	/** Starts a further receipt for an address after its previous receipt completed. */
 	async receiveNext(address: TapAddress): Promise<ReceiveRecord> {
-		if (address.version !== AddressVersion.V2)
-			return fail(E.InvalidRequest, 'only V2 addresses can be reused');
 		const id = encodeAddress(address);
 		await this.locked(async () => {
 			const r =
@@ -1361,6 +1397,190 @@ export class Freighter {
 		}, `receive:${id}`);
 		return this.receive(address);
 	}
+	/** Locators a further receipt of `r` must not use again. */
+	private static settled(r: ReceiveRecord): ProofLocator[] {
+		return [...(r.previousLocators ?? []), ...(r.rejectedLocators ?? [])];
+	}
+	/**
+	 * Fetches the mailbox candidates not already received or rejected. A
+	 * courier may ignore the exclusions or repeat itself, so they are also
+	 * filtered here.
+	 */
+	private async fetchMailbox(
+		r: ReceiveRecord,
+		address: TapAddress,
+		courier: FlowCourier,
+		rejection: unknown
+	): Promise<void> {
+		if (!courier.receiveAddress && !courier.receiveAddressProofs)
+			fail(E.CourierRequired, 'V2 mailbox receiver');
+		const settled = Freighter.settled(r);
+		const results = courier.receiveAddressProofs
+			? await courier.receiveAddressProofs(address, settled)
+			: [await courier.receiveAddress!(address)];
+		const done = new Set(settled.map(recordKey));
+		const seen = new Set<string>();
+		const fresh = results.filter((f) => {
+			const key = recordKey(f.locator);
+			const copy = `${key}:${hex(f.file)}`;
+			if (done.has(key) || seen.has(copy)) return false;
+			seen.add(copy);
+			return true;
+		});
+		if (!fresh.length) {
+			if (rejection) throw rejection;
+			fail(E.ProofNotFound, 'no new proof at the courier');
+		}
+		r.proofs = fresh.map((f) => ({ ...f, file: hex(f.file) }));
+		r.locator = fresh[0].locator;
+		r.file = r.proofs[0].file;
+		await this.stores.mailboxes.putMailbox({
+			id: r.id,
+			data: JSON.stringify(r.proofs)
+		});
+	}
+	/**
+	 * Locates a V0 or V1 receipt on the earliest confirmed output paying the
+	 * address script that has not been received, rejected or found unproven.
+	 * When the chain has none, an unproven output not yet tried in this call
+	 * is looked at again, since its proof may have arrived late.
+	 */
+	private async locateOutput(
+		r: ReceiveRecord,
+		address: TapAddress,
+		tried: ReadonlySet<string>
+	): Promise<void> {
+		const exclude = [
+			...Freighter.settled(r).map((l) => l.anchorOutPoint),
+			...(r.unprovenOutPoints ?? [])
+		];
+		let anchorOutPoint: string;
+		try {
+			const found = await this.cfg.chain.waitForOutput(
+				addressPkScript(address, decodeGenesis(unhex(r.genesis))),
+				exclude
+			);
+			anchorOutPoint = formatOutPoint({
+				hash: txid(found.tx),
+				index: found.outputIndex
+			});
+			if (exclude.includes(anchorOutPoint))
+				fail(E.ProofNotFound, 'chain returned an excluded output');
+		} catch (error) {
+			const retry = r.unprovenOutPoints?.find((op) => !tried.has(op));
+			if (!retry) throw error;
+			anchorOutPoint = retry;
+		}
+		r.unprovenOutPoints = r.unprovenOutPoints?.filter(
+			(op) => op !== anchorOutPoint
+		);
+		r.locator = {
+			assetId: hex(address.assetId),
+			scriptKey: hex(address.scriptKey),
+			anchorOutPoint,
+			...(address.groupKey ? { groupKey: hex(address.groupKey) } : {})
+		};
+	}
+	/** Verifies one candidate on its own and checks it pays this address. */
+	private async checkCandidate(
+		address: TapAddress,
+		f: ReceivedFile,
+		supporting: File[],
+		courier: FlowCourier
+	): Promise<{ file: File; amount: bigint; groups: File[] }> {
+		const file = decodeFile(unhex(f.file));
+		const groups = await this.verifyFiles(
+			[file],
+			supporting,
+			courier.receiveGroupProof?.bind(courier)
+		);
+		const proof = fileLastProof(file);
+		const script =
+			address.version === AddressVersion.V2
+				? deriveUniqueScriptKey(address.scriptKey, assetId(proof.asset))
+				: address.scriptKey;
+		if (
+			recordKey(locatorOf(proof)) !== recordKey(f.locator) ||
+			!proof.asset.scriptKey.subarray(1).equals(script.subarray(1)) ||
+			(!address.assetId.equals(Buffer.alloc(32)) &&
+				!assetId(proof.asset).equals(address.assetId)) ||
+			(address.groupKey &&
+				!proof.asset.groupKey?.groupPubKey.equals(address.groupKey)) ||
+			!proof.inclusionProof.internalKey
+				.subarray(1)
+				.equals(address.internalKey.subarray(1))
+		)
+			fail(E.InvalidProof, 'proof does not match receive address');
+		return { file, amount: proof.asset.amount, groups };
+	}
+	/**
+	 * Picks one receipt from the stored candidates: the verified candidates at
+	 * the first anchor outpoint whose amount fits the address. Each outpoint
+	 * is a separate transfer, so amounts are never summed across outpoints.
+	 * Valid candidates at later outpoints are left for receiveNext. Returns
+	 * the receipt and the locators to reject.
+	 */
+	private async chooseReceipt(
+		r: ReceiveRecord,
+		address: TapAddress,
+		candidates: ReceivedFile[],
+		courier: FlowCourier
+	): Promise<{
+		receipt?: { f: ReceivedFile; groups: File[] }[];
+		rejected: ProofLocator[];
+		rejection?: unknown;
+	}> {
+		// A key is skipped once accepted, not once rejected: a bad file must not
+		// hide a good one for the same locator later in the batch.
+		const seen = new Set(Freighter.settled(r).map(recordKey));
+		const byAnchor = new Map<string, ReceivedFile[]>();
+		for (const f of candidates) {
+			const op = f.locator.anchorOutPoint;
+			byAnchor.set(op, [...(byAnchor.get(op) ?? []), f]);
+		}
+		const rejected: ProofLocator[] = [];
+		const verified: File[] = [];
+		let rejection: unknown;
+		for (const files of byAnchor.values()) {
+			const receipt: { f: ReceivedFile; groups: File[] }[] = [];
+			let amount = 0n;
+			for (const f of files) {
+				const key = recordKey(f.locator);
+				if (seen.has(key)) continue;
+				try {
+					const checked = await this.checkCandidate(
+						address,
+						f,
+						verified,
+						courier
+					);
+					seen.add(key);
+					receipt.push({ f, groups: checked.groups });
+					verified.push(checked.file);
+					amount += checked.amount;
+				} catch (error) {
+					if (!isVerdict(error)) throw error;
+					if (!rejected.some((l) => recordKey(l) === key))
+						rejected.push(f.locator);
+					rejection = error;
+				}
+			}
+			if (!receipt.length) continue;
+			if (
+				amount <= 0n ||
+				(address.amount !== 0n && amount !== address.amount)
+			) {
+				rejected.push(...receipt.map(({ f }) => f.locator));
+				rejection = new TapError(
+					E.InvalidProof,
+					'received amount differs from address'
+				);
+				continue;
+			}
+			return { receipt, rejected, rejection };
+		}
+		return { rejected, rejection };
+	}
 	/** Advances one registered address through chain detection, verification and import. */
 	receive(
 		address: TapAddress,
@@ -1371,84 +1591,69 @@ export class Freighter {
 			const r =
 				(await this.stores.receives.getReceive(id)) ?? fail(E.AddressNotFound);
 			const courier = this.courier(address.proofCourierAddr);
+			// Outputs found unproven during this call, and the latest reason a
+			// candidate was dropped. Every return to Registered adds to the
+			// settled or unproven locators, so the loop ends.
+			const tried = new Set<string>();
+			let rejection: unknown;
+			const fallBack = async (): Promise<void> => {
+				r.proofs = undefined;
+				r.locator = undefined;
+				r.file = undefined;
+				r.state = ReceiveState.Registered;
+				await this.stores.receives.putReceive(r);
+			};
 			while (r.state < target) {
 				if (r.state === ReceiveState.Registered) {
-					if (address.version === AddressVersion.V2) {
-						if (!courier.receiveAddress && !courier.receiveAddressProofs)
-							fail(E.CourierRequired, 'V2 mailbox receiver');
-						const results = courier.receiveAddressProofs
-							? await courier.receiveAddressProofs(address, r.previousLocators)
-							: [await courier.receiveAddress!(address)];
-						if (!results.length) fail(E.ProofNotFound);
-						r.proofs = results.map((f) => ({ ...f, file: hex(f.file) }));
-						r.locator = results[0].locator;
-						r.file = hex(results[0].file);
-						await this.stores.mailboxes.putMailbox({
-							id,
-							data: JSON.stringify(r.proofs)
-						});
-					} else {
-						const found = await this.cfg.chain.waitForOutput(
-							addressPkScript(address, decodeGenesis(unhex(r.genesis)))
-						);
-						r.locator = {
-							assetId: hex(address.assetId),
-							scriptKey: hex(address.scriptKey),
-							anchorOutPoint: formatOutPoint({
-								hash: txid(found.tx),
-								index: found.outputIndex
-							}),
-							...(address.groupKey ? { groupKey: hex(address.groupKey) } : {})
-						};
-					}
+					if (address.version === AddressVersion.V2)
+						await this.fetchMailbox(r, address, courier, rejection);
+					else await this.locateOutput(r, address, tried);
 					r.state = ReceiveState.Located;
 					await this.stores.receives.putReceive(r);
 				} else if (r.state === ReceiveState.Located) {
-					const files = r.proofs ?? [
-						{
-							locator: r.locator!,
-							file: r.file ?? hex(await courier.receiveProof(r.locator!))
+					let candidates = r.proofs;
+					if (!candidates) {
+						const op = r.locator!.anchorOutPoint;
+						try {
+							candidates = [
+								{
+									locator: r.locator!,
+									file: hex(await courier.receiveProof(r.locator!))
+								}
+							];
+						} catch (error) {
+							if (!isMissingProof(error)) throw error;
+							// Anyone can pay the address script, so an output without
+							// a proof must not hold back the outputs after it.
+							tried.add(op);
+							r.unprovenOutPoints = [...(r.unprovenOutPoints ?? []), op];
+							rejection = error;
+							await fallBack();
+							continue;
 						}
-					];
-					const groups = await this.verifyFiles(
-						files.map((f) => decodeFile(unhex(f.file))),
-						[],
-						courier.receiveGroupProof?.bind(courier)
-					);
-					r.groupProofs = groups.map((f) => hex(encodeFile(f)));
-					const seen = new Set((r.previousLocators ?? []).map(recordKey));
-					let amount = 0n;
-					for (const f of files) {
-						const key = recordKey(f.locator);
-						if (seen.has(key)) fail(E.InvalidProof, 'duplicate receive proof');
-						seen.add(key);
-						const file = decodeFile(unhex(f.file));
-						const proof = fileLastProof(file);
-						const script =
-							address.version === AddressVersion.V2
-								? deriveUniqueScriptKey(address.scriptKey, assetId(proof.asset))
-								: address.scriptKey;
-						if (
-							recordKey(locatorOf(proof)) !== recordKey(f.locator) ||
-							!proof.asset.scriptKey.subarray(1).equals(script.subarray(1)) ||
-							(!address.assetId.equals(Buffer.alloc(32)) &&
-								!assetId(proof.asset).equals(address.assetId)) ||
-							(address.groupKey &&
-								!proof.asset.groupKey?.groupPubKey.equals(address.groupKey)) ||
-							!proof.inclusionProof.internalKey
-								.subarray(1)
-								.equals(address.internalKey.subarray(1))
-						)
-							fail(E.InvalidProof, 'proof does not match receive address');
-						amount += proof.asset.amount;
 					}
-					if (
-						amount <= 0n ||
-						(address.amount !== 0n && amount !== address.amount)
-					)
-						fail(E.InvalidProof, 'received amount differs from address');
-					r.proofs = files;
-					r.file = files[0].file;
+					const chosen = await this.chooseReceipt(
+						r,
+						address,
+						candidates,
+						courier
+					);
+					if (chosen.rejected.length)
+						r.rejectedLocators = [
+							...(r.rejectedLocators ?? []),
+							...chosen.rejected
+						];
+					rejection = chosen.rejection ?? rejection;
+					if (!chosen.receipt) {
+						await fallBack();
+						continue;
+					}
+					r.proofs = chosen.receipt.map(({ f }) => f);
+					r.locator = r.proofs[0].locator;
+					r.file = r.proofs[0].file;
+					r.groupProofs = chosen.receipt.flatMap(({ groups }) =>
+						groups.map((g) => hex(encodeFile(g)))
+					);
 					r.state = ReceiveState.Verified;
 					await this.stores.receives.putReceive(r);
 				} else if (r.state === ReceiveState.Verified) {

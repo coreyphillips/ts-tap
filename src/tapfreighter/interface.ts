@@ -58,8 +58,14 @@ export interface TransferWallet {
 export interface TransferChain extends ChainBridge {
 	/** Check current UTXO state, binding the requested outpoint to its script. Network errors reject. */
 	isAnchorUnspent(outPoint: OutPoint, pkScript: Buffer): Promise<boolean>;
+	/**
+	 * The earliest confirmed output paying `pkScript` whose `txid:index` is
+	 * not in `exclude`. Anyone can pay an address script, so the receiver
+	 * excludes outputs it has received or found to carry no valid proof.
+	 */
 	waitForOutput(
-		pkScript: Buffer
+		pkScript: Buffer,
+		exclude?: readonly string[]
 	): Promise<{ tx: MsgTx; outputIndex: number; block: AnchorBlock }>;
 }
 
@@ -151,7 +157,15 @@ export interface ReceiveRecord {
 	locator?: ProofLocator;
 	file?: string;
 	proofs?: { locator: ProofLocator; file: string; mailboxMessageId?: string }[];
+	/** Proofs imported by earlier receipts of this address. */
 	previousLocators?: ProofLocator[];
+	/** Candidates that failed verification or did not match the address. Never fetched again. */
+	rejectedLocators?: ProofLocator[];
+	/**
+	 * V0 and V1 outputs paying the address script whose proof the courier did
+	 * not have. Retried, oldest first, when the chain has no newer output.
+	 */
+	unprovenOutPoints?: string[];
 	groupProofs?: string[];
 }
 /** What resume() did with one parcel. */

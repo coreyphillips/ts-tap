@@ -205,11 +205,15 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			return undefined;
 		});
 	}
-	async waitForOutput(pkScript: Buffer): Promise<{
+	async waitForOutput(
+		pkScript: Buffer,
+		exclude: readonly string[] = []
+	): Promise<{
 		tx: proof.MsgTx;
 		outputIndex: number;
 		block: proof.AnchorBlock;
 	}> {
+		const skip = new Set(exclude);
 		return this.poll(async () => {
 			for (const entry of await this.history(pkScript)) {
 				if (entry.height <= 0) continue;
@@ -217,14 +221,18 @@ export class BeignetChain implements tapfreighter.TransferChain {
 					await this.wallet.fetchTransactionDetails(entry.tx_hash)
 				);
 				const tx = proof.decodeTx(Buffer.from(details.hex, 'hex'));
-				const outputIndex = tx.txOut.findIndex((o) =>
-					o.pkScript.equals(pkScript)
+				const paying = tx.txOut.flatMap((o, i) =>
+					o.pkScript.equals(pkScript) ? [i] : []
 				);
-				if (outputIndex < 0)
+				if (!paying.length)
 					throw new TapError(
 						BeignetErrorCode.Chain,
 						'history transaction does not pay script'
 					);
+				const outputIndex = paying.find(
+					(i) => !skip.has(`${entry.tx_hash}:${i}`)
+				);
+				if (outputIndex === undefined) continue;
 				return { tx, outputIndex, block: await this.block(tx, entry.height) };
 			}
 			return undefined;

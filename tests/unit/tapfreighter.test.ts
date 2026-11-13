@@ -1,6 +1,7 @@
 import {
 	decodeFile,
 	fileLastProof,
+	fileProofAt,
 	encodeFile,
 	newFile
 } from '../../src/proof/file';
@@ -25,6 +26,7 @@ import {
 } from '../../src/tapscript/tx';
 import {
 	AddressVersion,
+	addressPkScript,
 	encodeAddress,
 	type TapAddress
 } from '../../src/address';
@@ -52,7 +54,8 @@ import {
 	type SendParcel,
 	type ReceiveStore,
 	type ReceiveRecord,
-	type OwnershipProofRequest
+	type OwnershipProofRequest,
+	type ProofLocator
 } from '../../src/tapfreighter';
 import {
 	Minter,
@@ -102,11 +105,14 @@ class Chain extends FakeChain implements TransferChain {
 		);
 	}
 	async waitForOutput(
-		pkScript: Buffer
+		pkScript: Buffer,
+		exclude: readonly string[] = []
 	): ReturnType<TransferChain['waitForOutput']> {
 		for (const tx of this.walletRef.broadcasts) {
-			const outputIndex = tx.txOut.findIndex((o) =>
-				o.pkScript.equals(pkScript)
+			const outputIndex = tx.txOut.findIndex(
+				(o, index) =>
+					o.pkScript.equals(pkScript) &&
+					!exclude.includes(formatOutPoint({ hash: txid(tx), index }))
 			);
 			if (outputIndex >= 0)
 				return { tx, outputIndex, block: await this.waitForConfirmation(tx) };
@@ -1433,7 +1439,11 @@ describe('tapfreighter funding reservations', () => {
 		} catch (error) {
 			code = (error as { code: string }).code;
 		}
-		expect(code).equal('tapfreighter.invalid_proof');
+		expect(code).equal('tapfreighter.proof_not_found');
+		expect(
+			(await e.receiverCfg.stores.receives.getReceive(encodeAddress(addr)))!
+				.state
+		).equal(ReceiveState.Registered);
 		expect((await e.receiver.listBalances())[0].balance).equal(400n);
 	});
 });
@@ -2319,7 +2329,8 @@ describe('tapfreighter resume', () => {
 		await e.receiver.receive(good, ReceiveState.Located);
 		const receives = e.receiverCfg.stores.receives;
 		const record = (await receives.getReceive(encodeAddress(bad)))!;
-		// Located on an anchor whose proof the courier never had.
+		// Located on an anchor whose proof the courier never had. It falls back
+		// to Registered, and the chain has no other output for it.
 		await receives.putReceive({
 			...record,
 			state: ReceiveState.Located,
@@ -2333,10 +2344,221 @@ describe('tapfreighter resume', () => {
 		const outcomes = await new Freighter(e.receiverCfg).resumeReceives();
 		expect(outcomes.map((o) => [o.id, o.state])).deep.equal([
 			[encodeAddress(good), ReceiveState.Complete],
-			[encodeAddress(bad), ReceiveState.Located]
+			[encodeAddress(bad), ReceiveState.Registered]
 		]);
 		expect(outcomes[0].error).equal(undefined);
 		expect(outcomes[1].error).instanceOf(Error);
 		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+});
+
+describe('tapfreighter receive candidates', () => {
+	type Env = Awaited<ReturnType<typeof env>>;
+	type Candidate = { locator: ProofLocator; file: Buffer };
+	const key = (l: ProofLocator): string =>
+		`${l.assetId}:${l.scriptKey}:${l.anchorOutPoint}`;
+	const stored = async (e: Env, addr: TapAddress): Promise<ReceiveRecord> =>
+		(await e.receiverCfg.stores.receives.getReceive(encodeAddress(addr)))!;
+	const paid = async (e: Env, addr: TapAddress): Promise<SendParcel> => {
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		return e.freighter.waitForConfirmation(p.id);
+	};
+	const candidate = (
+		f: NonNullable<SendParcel['proofs']>[number]
+	): Candidate => ({ locator: f.locator, file: Buffer.from(f.file, 'hex') });
+	/** Decodes and frames like the original, but its last proof fails verification. */
+	const corrupt = (c: Candidate): Candidate => {
+		const file = decodeFile(c.file);
+		const proofs = file.proofs.map((_, i) => fileProofAt(file, i));
+		proofs[proofs.length - 1].asset.amount += 1n;
+		return { ...c, file: encodeFile(newFile(file.version, proofs)) };
+	};
+	/** A courier answering from a fixed list, honouring exclusions. */
+	const serve = (
+		e: Env,
+		addr: TapAddress,
+		list: Candidate[],
+		perCall = list.length
+	): ProofLocator[][] => {
+		const asked: ProofLocator[][] = [];
+		const courier = e.cfg.courier!(addr.proofCourierAddr);
+		courier.receiveAddressProofs = async (
+			_a,
+			exclude = []
+		): Promise<Candidate[]> => {
+			asked.push([...exclude]);
+			const skip = new Set(exclude.map(key));
+			return list.filter((c) => !skip.has(key(c.locator))).slice(0, perCall);
+		};
+		return asked;
+	};
+
+	it('imports the valid proof of a mailbox batch and rejects the invalid one', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		const p = await paid(e, addr);
+		const valid = candidate(p.proofs!.find((f) => f.address)!);
+		// The sender's change proof, altered so it no longer verifies.
+		const invalid = corrupt(candidate(p.proofs!.find((f) => !f.address)!));
+		serve(e, addr, [invalid, valid]);
+		const r = await e.receiver.receive(addr);
+		expect(r.state).equal(ReceiveState.Complete);
+		expect(r.proofs!.map((f) => f.locator)).deep.equal([valid.locator]);
+		expect(r.rejectedLocators).deep.equal([invalid.locator]);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('falls back to fetch again when every candidate fails, and never asks for it again', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		const p = await paid(e, addr);
+		const valid = candidate(p.proofs!.find((f) => f.address)!);
+		const invalid = corrupt(valid);
+		const forged = {
+			...invalid,
+			locator: { ...invalid.locator, anchorOutPoint: `${'22'.repeat(32)}:0` }
+		};
+		// One message per fetch, the bad one first.
+		const asked = serve(e, addr, [forged, valid], 1);
+		const r = await e.receiver.receive(addr);
+		expect(r.state).equal(ReceiveState.Complete);
+		expect(asked.map((x) => x.map(key))).deep.equal([
+			[],
+			[key(forged.locator)]
+		]);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('leaves a candidate in place when its verification fails for a chain error', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		await paid(e, addr);
+		const chain = e.receiverCfg.chain;
+		const verifyHeader = chain.verifyHeader.bind(chain);
+		let down = true;
+		chain.verifyHeader = async (header, height): Promise<void> => {
+			if (down) throw new Error('electrum unavailable');
+			return verifyHeader(header, height);
+		};
+		let failed: unknown;
+		try {
+			await e.receiver.receive(addr);
+		} catch (error) {
+			failed = error;
+		}
+		expect((failed as Error).message).equal('electrum unavailable');
+		const r = await stored(e, addr);
+		expect(r.state).equal(ReceiveState.Located);
+		expect(r.rejectedLocators).equal(undefined);
+		down = false;
+		await e.receiver.receive(addr);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('handles two payments to a fixed-amount V2 address as two receipts', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		const files = [];
+		for (let i = 0; i < 2; i++)
+			files.push(
+				candidate((await paid(e, addr)).proofs!.find((f) => f.address)!)
+			);
+		expect(files[0].locator.anchorOutPoint).not.equal(
+			files[1].locator.anchorOutPoint
+		);
+		// Both are in the mailbox before the receiver looks.
+		serve(e, addr, files);
+		const first = await e.receiver.receive(addr);
+		expect(first.proofs!.map((f) => f.locator)).deep.equal([files[0].locator]);
+		expect(first.rejectedLocators).equal(undefined);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+		const second = await e.receiver.receiveNext(addr);
+		expect(second.proofs!.map((f) => f.locator)).deep.equal([files[1].locator]);
+		expect((await e.receiver.listBalances())[0].balance).equal(800n);
+	});
+
+	it('receives a V1 transfer after a dust output to its script confirmed first', async () => {
+		const e = await env();
+		const addr = await address(e, 400n);
+		const [a] = await e.minter.listAssets();
+		const dust: MsgTx = {
+			version: 2,
+			txIn: [
+				{
+					prevOut: { hash: Buffer.alloc(32, 7), index: 0 },
+					signatureScript: Buffer.alloc(0),
+					witness: [],
+					sequence: 0xffffffff
+				}
+			],
+			txOut: [
+				{
+					value: 330n,
+					pkScript: addressPkScript(
+						addr,
+						decodeAsset(Buffer.from(a.asset, 'hex')).genesis
+					)
+				}
+			],
+			lockTime: 0
+		};
+		await e.wallet.broadcast(dust);
+		await e.cfg.chain.waitForConfirmation(dust);
+		const p = await paid(e, addr);
+		const r = await e.receiver.receive(addr);
+		const dustOutPoint = formatOutPoint({ hash: txid(dust), index: 0 });
+		expect(r.state).equal(ReceiveState.Complete);
+		expect(r.locator!.anchorOutPoint).equal(
+			p.proofs!.find((f) => f.address)!.locator.anchorOutPoint
+		);
+		expect(r.unprovenOutPoints).deep.equal([dustOutPoint]);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('looks again at a V1 output whose proof arrived after the first look', async () => {
+		const e = await env();
+		const addr = await address(e, 400n);
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		// Confirmed, but the proof is not at the courier yet.
+		await e.freighter.advance(p.id, SendState.TransferProofs);
+		let failed = false;
+		try {
+			await e.receiver.receive(addr);
+		} catch {
+			failed = true;
+		}
+		expect(failed).equal(true);
+		const waiting = await stored(e, addr);
+		expect(waiting.state).equal(ReceiveState.Registered);
+		expect(waiting.unprovenOutPoints).length(1);
+		await e.freighter.waitForConfirmation(p.id);
+		const r = await e.receiver.receive(addr);
+		expect(r.state).equal(ReceiveState.Complete);
+		expect(r.unprovenOutPoints).deep.equal([]);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('receives a second transfer to a V1 address', async () => {
+		const e = await env();
+		const addr = await address(e, 400n);
+		const anchors = [];
+		for (const next of [false, true]) {
+			const p = await paid(e, addr);
+			const r = await (next
+				? e.receiver.receiveNext(addr)
+				: e.receiver.receive(addr));
+			expect(r.state).equal(ReceiveState.Complete);
+			expect(r.locator!.anchorOutPoint).equal(
+				p.proofs!.find((f) => f.address)!.locator.anchorOutPoint
+			);
+			anchors.push(r.locator!.anchorOutPoint);
+		}
+		expect(new Set(anchors).size).equal(2);
+		expect((await e.receiver.listBalances())[0].balance).equal(800n);
+		expect(
+			(await e.receiver.listAssets())
+				.filter((x) => !x.spent)
+				.map((x) => x.amount)
+		).deep.equal(['400', '400']);
 	});
 });
