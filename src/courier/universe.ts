@@ -10,7 +10,6 @@ import { isTapError, TapError } from '../errors';
 import {
 	decodeFile,
 	decodeProof,
-	encodeBlockHeader,
 	encodeFile,
 	fileLastProof,
 	newFileRaw,
@@ -506,16 +505,15 @@ export class UniverseRpcCourier implements Courier {
 					// A missing candidate must not monopolize the inbox retry budget.
 					const file = await this.receiveProofFile(loc, false);
 					const p = fileLastProof(decodeFile(file));
+					// The block is not compared. The mailbox keeps the first fragment
+					// for an outpoint, so after a reorg it names a block the repaired
+					// proof has left. The receiver checks the proof's block itself.
 					if (
 						p.asset.amount !== output.amount ||
 						p.asset.version !== output.assetVersion ||
-						p.blockHeight !== fragment.blockHeight ||
 						!p.inclusionProof.internalKey
 							.subarray(1)
 							.equals(address.internalKey.subarray(1)) ||
-						!encodeBlockHeader(p.blockHeader).equals(
-							encodeBlockHeader(fragment.blockHeader)
-						) ||
 						!proofCommitment(p).assetRoot.equals(fragment.taprootAssetRoot)
 					)
 						throw new TapError(

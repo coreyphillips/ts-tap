@@ -829,11 +829,18 @@ export class Minter {
 		if (!b.block) {
 			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not confirmed');
 		}
-		// The stored block may have been reorged out since. The signed tx is
-		// the same, so wait for the block that holds it now.
-		await this.cfg.chain
+		// The stored block may have been reorged out since, or the chain may
+		// have shortened below the configured depth. The signed tx is the
+		// same, so wait for the block that holds it now.
+		const buried =
+			(await this.cfg.chain.currentHeight()) - b.block.height + 1 >= this.depth;
+		const onChain = await this.cfg.chain
 			.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
-			.catch(() => this.confirm(b));
+			.then(
+				() => true,
+				() => false
+			);
+		if (!buried || !onChain) await this.confirm(b);
 		const stored = b.block;
 		const anchorTx = this.signedTx(b);
 		const minted = await this.mintingProofs(b, anchorTx, {

@@ -748,6 +748,33 @@ describe('tapgarden mint flow', () => {
 		expect(env.wallet.broadcastTxids().size).to.equal(1);
 		await verifyAll(env, TransitionVersion.V1);
 	});
+
+	it('waits for the configured depth before finalizing a resumed confirmed batch', async () => {
+		const env = newEnv();
+		const stopping = new Minter({
+			...env.config,
+			stores: {
+				...env.stores,
+				batches: new StoppingStore(env.stores.batches, 7)
+			}
+		});
+		try {
+			for (const s of seedlings) await stopping.queue(s);
+			const res = await stopping.finalize({ feeRate: 1 });
+			await stopping.waitForConfirmation(res.batchId);
+			expect.fail('the store should have stopped the run');
+		} catch (e) {
+			if (!(e instanceof StopError)) throw e;
+		}
+		const asked = env.chain.depths.length;
+		await new Minter({ ...env.config, minConfirmations: 3 }).resume();
+		const [b] = await env.stores.batches.listBatches();
+		expect(b.state).to.equal(BatchState.Finalized);
+		expect(env.chain.depths.slice(asked)).to.deep.equal([3]);
+		expect(
+			(await env.chain.currentHeight()) - b.block!.height + 1
+		).to.be.at.least(3);
+	});
 });
 
 describe('tapgarden key reuse', () => {

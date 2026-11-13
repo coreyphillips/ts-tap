@@ -1589,10 +1589,18 @@ export class Freighter {
 						await repair.block(fileLastProof(file).anchorTx);
 						if (await repair.file(file)) f.file = hex(encodeFile(file));
 					}
+					const fetchGroup =
+						courier.receiveGroupProof?.bind(courier) ??
+						this.cfg.groupProofResolver;
 					const groups = await this.verifyFiles(
 						files.map((f) => decodeFile(unhex(f.file))),
 						[],
-						courier.receiveGroupProof?.bind(courier)
+						fetchGroup &&
+							(async (key): Promise<Buffer> => {
+								const g = decodeFile(await fetchGroup(key));
+								await repair.file(g);
+								return encodeFile(g);
+							})
 					);
 					r.groupProofs = groups.map((f) => hex(encodeFile(f)));
 					const seen = new Set((r.previousLocators ?? []).map(recordKey));

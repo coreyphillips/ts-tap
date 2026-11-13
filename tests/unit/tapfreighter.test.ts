@@ -2782,4 +2782,50 @@ describe('tapfreighter reorg safety', () => {
 		expect((await e.receiver.receive(addr)).state).equal(ReceiveState.Complete);
 		await verifyStored(e.receiver, await spendable(e.receiver));
 	});
+
+	it('receives a reissued group asset after the group anchor was reorged out', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const courier = e.cfg.courier!(COURIER) as MemoryCourier;
+		const minter = new Minter({
+			...e.cfg,
+			wallet: e.wallet,
+			proofPublisher: courier
+		});
+		const mint = async (name: string, groupKey?: string): Promise<MsgTx> => {
+			await minter.queue({
+				name,
+				type: AssetType.Normal,
+				amount: 50n,
+				...(groupKey
+					? { groupKey: Buffer.from(groupKey, 'hex') }
+					: { newGroup: true })
+			});
+			const m = await minter.finalize({ feeRate: 1 });
+			await minter.waitForConfirmation(m.batchId);
+			const b = await minter.getBatch(m.batchId);
+			return decodeTx(Buffer.from(b.genesis!.signedTx!, 'hex'));
+		};
+		const anchorTx = await mint('anchor');
+		const anchor = (await spendable(e.freighter)).find(
+			(a) => a.name === 'anchor'
+		)!;
+		const reissueTx = await mint('reissue', anchor.groupKey);
+		const reissued = (await spendable(e.freighter)).find(
+			(a) => a.name === 'reissue'
+		)!;
+		const addr = await e.receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(reissued.asset, 'hex')).genesis,
+			groupKey: Buffer.from(reissued.groupKey!, 'hex'),
+			amount: 20n,
+			version: AddressVersion.V1,
+			proofCourierAddr: COURIER
+		});
+		const p = await e.freighter.waitForConfirmation(
+			(await e.freighter.send({ addresses: [addr], feeRate: 1 })).id
+		);
+		chain.reorgOut(anchorTx, reissueTx, sentTx(p));
+		expect((await e.receiver.receive(addr)).state).equal(ReceiveState.Complete);
+		await verifyStored(e.receiver, await spendable(e.receiver));
+	});
 });

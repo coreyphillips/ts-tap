@@ -1034,6 +1034,26 @@ describe('V2 send fragment', () => {
 			CourierErrorCode.InvalidFragment
 		);
 	});
+	it('accepts a fragment naming the block a reorg replaced', async () => {
+		const { service, destination, file } = await receiveFixture();
+		const stale = fragmentFromProof(fileLastProof(file), destination);
+		stale.blockHeader = {
+			...stale.blockHeader,
+			timestamp: stale.blockHeader.timestamp + 1
+		};
+		stale.blockHeight -= 1;
+		const payload = await sealFragment(
+			receiver,
+			encodeSendFragment(stale),
+			ecdh,
+			aead
+		);
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> => [
+			{ id: 1n, payload, arrivalTimestamp: 1n }
+		];
+		const received = await service.receiveAddress(destination);
+		expect(received.file).to.deep.equal(encodeFile(file));
+	});
 	it('skips malformed inbox payloads without deleting them or blocking a valid delivery', async () => {
 		const { service, destination, payload, file } = await receiveFixture();
 		const invalidKey = Buffer.from(payload);
