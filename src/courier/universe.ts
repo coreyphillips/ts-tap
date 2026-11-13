@@ -7,7 +7,12 @@ import {
 } from '../asset';
 import { parseCompressedPubKey } from '../crypto';
 import { isTapError, TapError } from '../errors';
-import { isAbortError, throwIfAborted, type AbortSignalLike } from '../flow';
+import {
+	abortable,
+	isAbortError,
+	throwIfAborted,
+	type AbortSignalLike
+} from '../flow';
 import {
 	decodeFile,
 	decodeProof,
@@ -307,11 +312,14 @@ export class UniverseRpcCourier implements Courier {
 				);
 			fragment.outputs.push(...part.outputs);
 		}
-		const sealed = await sealFragment(
-			address.scriptKey,
-			encodeSendFragment(fragment),
-			config.ecdh,
-			config.aead
+		const sealed = await abortable(
+			sealFragment(
+				address.scriptKey,
+				encodeSendFragment(fragment),
+				config.ecdh,
+				config.aead
+			),
+			signal
 		);
 		// tapd returns the existing message ID for the same receiver and outpoint,
 		// including after removal. This makes post-broadcast resume idempotent.
@@ -499,11 +507,14 @@ export class UniverseRpcCourier implements Courier {
 			throwIfAborted(signal);
 			let plaintext: Buffer;
 			try {
-				plaintext = await openFragment(
-					address.scriptKey,
-					message.payload,
-					config.ecdh,
-					config.aead
+				plaintext = await abortable(
+					openFragment(
+						address.scriptKey,
+						message.payload,
+						config.ecdh,
+						config.aead
+					),
+					signal
 				);
 			} catch (error) {
 				// A malformed public inbox message must not block later deliveries.

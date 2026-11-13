@@ -942,11 +942,16 @@ export class Minter {
 		if (!buried || !onChain) await this.confirm(b, signal);
 		const stored = b.block;
 		const anchorTx = this.signedTx(b);
-		const minted = await this.mintingProofs(b, anchorTx, {
-			header: decodeBlockHeader(unhex(stored.header)),
-			height: stored.height,
-			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
-		});
+		// Verifying the files reads the chain again. mintingProofs() stores
+		// nothing, so leaving it running after an abort is harmless.
+		const minted = await abortable(
+			this.mintingProofs(b, anchorTx, {
+				header: decodeBlockHeader(unhex(stored.header)),
+				height: stored.height,
+				txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+			}),
+			signal
+		);
 
 		const anchorOutPoint = this.anchorOutPoint(b);
 		for (const grp of g.newGroups) await this.stores.assets.putGroup(grp);

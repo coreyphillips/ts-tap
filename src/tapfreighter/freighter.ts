@@ -1262,11 +1262,16 @@ export class Freighter {
 		for (const a of p.inputs ?? []) inputs.push((await this.asset(a)) ?? a);
 		const records: OwnedAssetRecord[] = [];
 		const proofs: NonNullable<SendParcel['proofs']> = [];
-		const built = await this.outputProofs(p, {
-			header: decodeBlockHeader(unhex(stored.header)),
-			height: stored.height,
-			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
-		});
+		// Verifying the files reads the chain again. outputProofs() stores
+		// nothing, so leaving it running after an abort is harmless.
+		const built = await abortable(
+			this.outputProofs(p, {
+				header: decodeBlockHeader(unhex(stored.header)),
+				height: stored.height,
+				txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+			}),
+			signal
+		);
 		for (const { output, proof, file } of built) {
 			const locator = locatorOf(proof);
 			const address = p.addresses.find((str) => {

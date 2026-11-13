@@ -3375,6 +3375,59 @@ describe('tapfreighter events and cancellation', () => {
 		expect(sent.state).equal(SendState.Complete);
 	});
 
+	it('frees the flow lock when a header read during proof verification is aborted', async () => {
+		const e = await env();
+		const chain = e.cfg.chain;
+		const realHeader = chain.verifyHeader.bind(chain);
+		// Lets the depth check's header read through, then aborts and hangs
+		// on the next one, which comes from verifying the proof files.
+		const holdSecond = (controller: AbortController): void => {
+			let reads = 0;
+			chain.verifyHeader = (header, height): Promise<void> => {
+				if (++reads === 1) return realHeader(header, height);
+				controller.abort();
+				return new Promise(() => undefined);
+			};
+		};
+
+		const mintAbort = new AbortController();
+		const minter = new Minter({
+			...e.cfg,
+			wallet: e.wallet,
+			onEvent: (event): void => {
+				if (event.to === BatchState.Confirmed) holdSecond(mintAbort);
+			}
+		});
+		await minter.queue({ name: 'held', type: AssetType.Normal, amount: 1n });
+		const m = await minter.finalize({ feeRate: 1 });
+		const mintError = await minter
+			.waitForConfirmation(m.batchId, { signal: mintAbort.signal })
+			.catch((x) => x);
+		expect(isTapError(mintError, FlowErrorCode.Aborted)).true;
+		chain.verifyHeader = realHeader;
+		const [minted] = await minter.resume();
+		expect(minted.state).equal(BatchState.Finalized);
+
+		const sendAbort = new AbortController();
+		const freighter = new Freighter({
+			...e.cfg,
+			onEvent: (event): void => {
+				if (event.to === SendState.StorePostAnchorTxConf) holdSecond(sendAbort);
+			}
+		});
+		const parcel = await freighter.send({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		const sendError = await freighter
+			.waitForConfirmation(parcel.id, { signal: sendAbort.signal })
+			.catch((x) => x);
+		expect(isTapError(sendError, FlowErrorCode.Aborted)).true;
+		chain.verifyHeader = realHeader;
+		const [sent] = await freighter.resume();
+		expect(sent.state).equal(SendState.Complete);
+	});
+
 	it('aborts a receiveNext() queued behind a receive, and leaves the receipt Complete', async () => {
 		const e = await env(1);
 		const addr = await address(e, 400n, AddressVersion.V2);
