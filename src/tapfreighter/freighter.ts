@@ -51,6 +51,7 @@ import {
 import { checkOwnershipChallenge, verifyFile } from '../proof/verify';
 import type { VerifierContext } from '../proof/verifier';
 import { exportAnchors } from '../tapgarden/anchors';
+import { storesLock, type FlowLock } from '../tapgarden/lock';
 import { bip86ScriptKey, keyFromRecord, keyRecord } from '../tapgarden/genesis';
 import {
 	TAPROOT_ASSETS_KEY_FAMILY,
@@ -136,27 +137,19 @@ const locatorOf = (p: Proof): ProofLocator => ({
 type ReservingAssetStore = AssetStore &
 	Required<Pick<AssetStore, 'reserveAssets' | 'releaseAssets'>>;
 
-const storeLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
-
 /**
- * Resumable on-chain sends and receives. Run one active Freighter per set of
- * stores. Production stores must durably persist a write before resolving.
+ * Resumable on-chain sends and receives. Selection, proof storage and each
+ * parcel are serialized through the config's lock, which by default covers
+ * every Freighter given the same `stores` object. Production stores must
+ * durably persist a write before resolving.
  */
 export class Freighter {
-	constructor(private readonly cfg: FreighterConfig) {}
+	private readonly lock: FlowLock;
+	constructor(private readonly cfg: FreighterConfig) {
+		this.lock = cfg.lock ?? storesLock(cfg.stores);
+	}
 	private locked<T>(fn: () => Promise<T>, scope = 'wallet'): Promise<T> {
-		let locks = storeLocks.get(this.cfg.stores.parcels);
-		if (!locks) {
-			locks = new Map();
-			storeLocks.set(this.cfg.stores.parcels, locks);
-		}
-		const run = (locks.get(scope) ?? Promise.resolve()).then(fn);
-		const tail = run.catch(() => undefined);
-		locks.set(scope, tail);
-		void tail.then(() => {
-			if (locks!.get(scope) === tail) locks!.delete(scope);
-		});
-		return run;
+		return this.lock(scope, fn);
 	}
 	private get stores(): FreighterConfig['stores'] {
 		return this.cfg.stores;

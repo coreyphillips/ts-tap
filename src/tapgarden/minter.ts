@@ -45,6 +45,7 @@ import { verifyFile } from '../proof/verify';
 import { computeTaprootScript } from '../tapscript/tx';
 import { exportAnchors } from './anchors';
 import { TapgardenErrorCode } from './errors';
+import { storesLock, type FlowLock } from './lock';
 import {
 	bip86ScriptKey,
 	DUMMY_ANCHOR_VALUE,
@@ -78,6 +79,12 @@ export interface MinterConfig {
 	wallet: WalletAnchor;
 	chain: ChainBridge;
 	stores: MintStores;
+	/**
+	 * Serializes work on one batch. By default only coordinators given this
+	 * same `stores` object exclude each other. A host whose stores another
+	 * object or process can also reach should pass a lock that covers them.
+	 */
+	lock?: FlowLock;
 	/** Network name, for its activation height. */
 	network?: string;
 	/** Overrides the network's activation height. */
@@ -157,28 +164,23 @@ const isCancelled = (b: MintBatch): boolean =>
  * queued into a pending batch; finalizing it funds, signs and broadcasts the
  * genesis transaction, and confirmation turns it into verified proof files.
  * The batch is stored after every stage, and a new Minter over the same
- * stores picks it up where it stopped. Calls on one Minter are serialized
- * per batch, so only one Minter may run over a set of stores at a time.
+ * stores picks it up where it stopped. Calls are serialized per batch
+ * through the config's lock, which by default covers every Minter given
+ * the same `stores` object.
  */
 export class Minter {
 	private readonly cfg: MinterConfig;
-	private readonly locks = new Map<string, Promise<unknown>>();
+	private readonly lock: FlowLock;
 
 	constructor(cfg: MinterConfig) {
 		this.cfg = cfg;
+		this.lock = cfg.lock ?? storesLock(cfg.stores);
 	}
 
-	// Runs `fn` after every earlier call on `key` has settled. Each call reads
-	// the batch and writes it back, so overlapping ones would fund it twice.
-	private async locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
-		const run = (this.locks.get(key) ?? Promise.resolve()).then(fn);
-		const tail = run.catch(() => undefined);
-		this.locks.set(key, tail);
-		try {
-			return await run;
-		} finally {
-			if (this.locks.get(key) === tail) this.locks.delete(key);
-		}
+	// Each call reads the batch and writes it back, so overlapping ones would
+	// fund it twice.
+	private locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
+		return this.lock(`mint:${key}`, fn);
 	}
 
 	private get stores(): MintStores {

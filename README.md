@@ -198,8 +198,9 @@ the on-chain scope.
 - No events, logger hook or `AbortSignal` cancellation ([#50](https://github.com/coreyphillips/ts-tap/issues/50)).
 - A send or mint whose funded transaction can no longer be signed cannot go
   back to funding ([#31](https://github.com/coreyphillips/ts-tap/issues/31)).
-- The flow locks do not exclude a second `Minter` or `Freighter` over the
-  same stores, so keep one writer per wallet ([#42](https://github.com/coreyphillips/ts-tap/issues/42)).
+- The default flow lock only excludes coordinators given the same `stores`
+  object. Writers that reach one database another way need a host `lock`,
+  and the stores do not detect one that bypasses it ([#42](https://github.com/coreyphillips/ts-tap/issues/42)).
 - Activation rules follow the configured network and are off when none is
   set ([#36](https://github.com/coreyphillips/ts-tap/issues/36)).
 - V2 receipt needs a courier running the patched tapd ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).

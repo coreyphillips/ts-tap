@@ -326,14 +326,28 @@ Implement `releaseAssets(parcelId)` atomically as well. It clears the
 reservation on every record that parcel holds, and it is the only call that
 may clear the reservation of an unspent record.
 
-Use one active writer for each wallet's flow stores. The flow locks only
-work within one `Minter` or `Freighter`, so a second instance over the same
-stores is not excluded
-([#42](https://github.com/coreyphillips/ts-tap/issues/42)). A signed anchor is
-stored before broadcast. Retrying after a network failure rebroadcasts the
-same transaction rather than funding another one. A wait for confirmation
-started by `resume` or a later `waitForConfirmation` call broadcasts it again
-first, in case it left the mempool. Proof delivery
+The minter and freighter run every step that reads a batch or parcel and
+writes it back, and the freighter's coin selection, under a lock. By
+default that lock lives in the process and is shared by every `Minter` and
+`Freighter` given the same `stores` object. Two adapters built over one
+`stores` object therefore exclude each other, and that is all the default
+enforces.
+
+Two store objects over one database, or two processes over it, each get
+their own lock. Both can then fund the same batch or select the same coins.
+A host in that position passes `lock` to `createBeignetAdapter`, or to each
+`Minter` and `Freighter`, with one that covers every writer, such as a
+database advisory lock. It is called as `lock(scope, fn)`. Calls with the
+same scope must run one at a time. Calls with different scopes must not wait
+on each other, because a call holding one scope may take another. The
+stores do not compare and set batch or parcel state, so a writer that
+bypasses the lock is not detected
+([#42](https://github.com/coreyphillips/ts-tap/issues/42)).
+
+A signed anchor is stored before broadcast. Retrying after a network failure
+rebroadcasts the same transaction rather than funding another one. A wait
+for confirmation started by `resume` or a later `waitForConfirmation` call
+broadcasts it again first, in case it left the mempool. Proof delivery
 occurs after confirmation and can be retried independently of the Bitcoin
 transaction.
 

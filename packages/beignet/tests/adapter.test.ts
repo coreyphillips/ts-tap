@@ -145,6 +145,21 @@ describe('Beignet adapter with an actual Wallet', function () {
 		expect(tap.stores).to.equal(stores);
 		expect(tap.keyIndexes).to.equal(keyIndexes);
 	});
+	it('runs the minter and freighter under a host lock', async () => {
+		const scopes: string[] = [];
+		const lock: tapgarden.FlowLock = (scope, fn) => {
+			scopes.push(scope);
+			return fn();
+		};
+		const tap = createBeignetAdapter(wallet, { lock });
+		await tap.minter.queue({
+			name: 'locked',
+			type: asset.AssetType.Normal,
+			amount: 1n
+		});
+		await tap.freighter.reconcile();
+		expect(scopes).to.deep.equal(['mint:pending', 'wallet']);
+	});
 	it('does not overwrite a parcel or batch when rebuilt over the same stores with a fresh counter', async () => {
 		const stores = tapfreighter.memoryFreighterStores();
 		const rebuild = (): BeignetAdapter =>

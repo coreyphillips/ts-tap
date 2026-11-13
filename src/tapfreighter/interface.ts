@@ -4,6 +4,7 @@ import type { KeyDescriptor, KeyRing, AssetSigner } from '../keychain';
 import type { AnchorBlock } from '../proof/create';
 import type { MsgTx } from '../proof/tx';
 import type { AnchorTemplate } from '../tapsend/send';
+import type { FlowLock } from '../tapgarden/lock';
 import type {
 	ChainBridge,
 	KeyRecord,
@@ -216,6 +217,13 @@ export interface FreighterConfig {
 	wallet: TransferWallet;
 	chain: TransferChain;
 	stores: FreighterStores;
+	/**
+	 * Serializes selection, proof storage and each parcel. By default only
+	 * coordinators given this same `stores` object exclude each other. A host
+	 * whose stores another object or process can also reach should pass a
+	 * lock that covers them.
+	 */
+	lock?: FlowLock;
 	network?: string;
 	/** Taproot Asset address prefix, defaults to taprt for regtest. */
 	hrp?: string;
