@@ -29,6 +29,12 @@ import {
 } from '../proof/meta';
 import type { Proof } from '../proof/proof';
 import {
+	decodeTapscriptPreimage,
+	encodeTapscriptPreimage,
+	tapscriptPreimageTapHash,
+	type TapscriptPreimage
+} from '../commitment/tapscript';
+import {
 	decodeBlockHeader,
 	decodeTx,
 	encodeBlockHeader,
@@ -50,7 +56,6 @@ import {
 	defaultMinConfirmations
 } from './reorg';
 import {
-	bip86ScriptKey,
 	recordScriptKeyType,
 	DUMMY_ANCHOR_VALUE,
 	keyFromRecord,
@@ -61,18 +66,20 @@ import {
 import {
 	BatchState,
 	TAPROOT_ASSETS_KEY_FAMILY,
+	type AssetGroupRecord,
 	type AssetSigner,
 	type ChainBridge,
-	type KeyRecord,
 	type KeyRing,
 	type MintBatch,
 	type MintStores,
 	type OwnedAssetRecord,
+	type SeedlingRecord,
 	type WalletAnchor
 } from './interface';
 import {
 	GroupKeyVersion,
 	seedlingDecDisplay,
+	tweakedScriptKey,
 	validateSeedling
 } from './seedling';
 import { findAsset } from './query';
@@ -182,8 +189,46 @@ const checkFeeRate = (feeRate: unknown): number =>
 const p2tr = (outputKey: Buffer): Buffer =>
 	computeTaprootScript(outputKey.subarray(1));
 
+// Hashing is what checks a preimage, and it refuses a leaf that is itself a
+// Taproot Asset commitment. Decoding catches one too large to read back
+// once the batch is frozen.
+const checkSibling = (p: TapscriptPreimage): Buffer => {
+	try {
+		tapscriptPreimageTapHash(p);
+		const enc = encodeTapscriptPreimage(p);
+		decodeTapscriptPreimage(enc);
+		return enc;
+	} catch (e) {
+		return fail(TapgardenErrorCode.InvalidTapscriptSibling, String(e));
+	}
+};
+
+/** Options of {@link Minter.finalize}. */
+export interface FinalizeOptions {
+	/** sat/vB, not tapd's sat/kw. */
+	feeRate: number;
+	/**
+	 * A tapscript leaf or branch the anchor output commits to next to the
+	 * assets, tapd's batch sibling. Build one with `preimageFromLeaf` or
+	 * `preimageFromBranch`.
+	 */
+	tapscriptSibling?: TapscriptPreimage;
+}
+
 /** Lock key of the pending batch; batch IDs are hex and cannot clash. */
 const PENDING = 'pending';
+
+/** The key a seedling's asset is held at. */
+const seedlingScriptKey = (s: SeedlingRecord): Buffer =>
+	tweakedScriptKey(
+		unhex(s.scriptKey.pubKey),
+		s.scriptKeyTweak ? unhex(s.scriptKeyTweak) : undefined
+	);
+
+const batchSibling = (b: MintBatch): TapscriptPreimage | undefined =>
+	b.tapscriptSibling
+		? decodeTapscriptPreimage(unhex(b.tapscriptSibling))
+		: undefined;
 
 const isCancelled = (b: MintBatch): boolean =>
 	b.state === BatchState.SeedlingCancelled ||
@@ -271,21 +316,27 @@ export class Minter {
 		if (batch?.seedlings.some((x) => x.name === s.name)) {
 			fail(TapgardenErrorCode.DuplicateSeedling, s.name);
 		}
+		let group: { type: number; decimalDisplay: number } | undefined;
 		if (s.groupKey) {
 			const g = await this.stores.assets.getGroup(hex(s.groupKey));
 			if (!g) return fail(TapgardenErrorCode.UnknownGroup, hex(s.groupKey));
-			if (g.anchorType !== s.type) {
-				fail(
-					TapgardenErrorCode.GroupTypeMismatch,
-					`group is type ${g.anchorType}`
-				);
+			group = { type: g.anchorType, decimalDisplay: g.decimalDisplay };
+		}
+		if (s.groupAnchor !== undefined) {
+			const a = batch?.seedlings.find((x) => x.name === s.groupAnchor);
+			if (!a?.groupInternalKey) {
+				return fail(TapgardenErrorCode.UnknownGroupAnchor, s.groupAnchor);
 			}
-			if (g.decimalDisplay !== decimalDisplay) {
-				fail(
-					TapgardenErrorCode.DecDisplayMismatch,
-					`group has decimal display ${g.decimalDisplay}`
-				);
-			}
+			group = a;
+		}
+		if (group && group.type !== s.type) {
+			fail(TapgardenErrorCode.GroupTypeMismatch, `group is type ${group.type}`);
+		}
+		if (group && group.decimalDisplay !== decimalDisplay) {
+			fail(
+				TapgardenErrorCode.DecDisplayMismatch,
+				`group has decimal display ${group.decimalDisplay}`
+			);
 		}
 		const ring = this.cfg.keyRing;
 		if (!batch) {
@@ -301,9 +352,12 @@ export class Minter {
 				seedlings: []
 			};
 		}
-		const scriptKey = await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
+		const scriptKey =
+			s.scriptKey?.rawKey ??
+			(await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY));
 		const groupKey = s.newGroup
-			? await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY)
+			? s.groupInternalKey ??
+			  (await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY))
 			: undefined;
 		batch.seedlings.push({
 			name: s.name,
@@ -318,8 +372,15 @@ export class Minter {
 						groupKeyVersion: s.groupKeyVersion ?? GroupKeyVersion.V0
 				  }
 				: {}),
+			...(s.groupTapscriptRoot
+				? { groupTapscriptRoot: hex(s.groupTapscriptRoot) }
+				: {}),
 			...(s.groupKey ? { groupKey: hex(s.groupKey) } : {}),
-			scriptKey: keyRecord(scriptKey)
+			...(s.groupAnchor !== undefined ? { groupAnchor: s.groupAnchor } : {}),
+			scriptKey: keyRecord(scriptKey),
+			...(s.scriptKey?.tweak?.length
+				? { scriptKeyTweak: hex(s.scriptKey.tweak) }
+				: {})
 		});
 		await this.save(batch);
 		return { batchId: batch.id };
@@ -332,22 +393,27 @@ export class Minter {
 	 * seedlings again should cancel() it first; listBatches() shows it.
 	 *
 	 * `feeRate` is in sat/vB, not tapd's sat/kw: 1 sat/vB is 250 sat/kw. A
-	 * rate that is not finite and above zero throws InvalidFeeRate and leaves
-	 * the batch pending.
+	 * rate that is not finite and above zero throws InvalidFeeRate, and a
+	 * sibling that cannot be hashed InvalidTapscriptSibling. Both leave the
+	 * batch pending.
 	 */
-	async finalize(opts: { feeRate: number }): Promise<MintResult> {
-		const id = await this.locked(PENDING, () => this.freeze(opts.feeRate));
+	async finalize(opts: FinalizeOptions): Promise<MintResult> {
+		const id = await this.locked(PENDING, () => this.freeze(opts));
 		return this.result(await this.advance(id, BatchState.Broadcast));
 	}
 
-	private async freeze(feeRate: number): Promise<string> {
-		checkFeeRate(feeRate);
+	private async freeze(opts: FinalizeOptions): Promise<string> {
+		checkFeeRate(opts.feeRate);
+		const sibling = opts.tapscriptSibling
+			? checkSibling(opts.tapscriptSibling)
+			: undefined;
 		const batch = await this.pendingBatch();
 		if (!batch || batch.seedlings.length === 0) {
 			return fail(TapgardenErrorCode.EmptyBatch);
 		}
 		batch.state = BatchState.Frozen;
-		batch.feeRate = feeRate;
+		batch.feeRate = opts.feeRate;
+		if (sibling) batch.tapscriptSibling = hex(sibling);
 		await this.save(batch);
 		return batch.id;
 	}
@@ -568,34 +634,44 @@ export class Minter {
 		anchorOutputIndex: number
 	): Promise<ReturnType<typeof sproutAsset>[]> {
 		const out = [];
+		// Groups this batch starts, by the name of their anchor seedling.
+		const started = new Map<string, AssetGroupRecord>();
 		for (const s of b.seedlings) {
-			const group = s.groupKey
+			let group = s.groupKey
 				? await this.stores.assets.getGroup(s.groupKey)
 				: undefined;
 			if (s.groupKey && !group)
 				fail(TapgardenErrorCode.UnknownGroup, s.groupKey);
-			out.push(
-				sproutAsset({
-					name: s.name,
-					type: s.type,
-					amount: BigInt(s.amount),
-					assetVersion: s.assetVersion,
-					...(s.meta ? { meta: decodeMetaReveal(unhex(s.meta)) } : {}),
-					decimalDisplay: s.decimalDisplay,
-					genesisPoint,
-					anchorOutputIndex,
-					scriptKey: unhex(s.scriptKey.pubKey),
-					...(s.groupInternalKey
-						? {
-								newGroup: {
-									key: keyFromRecord(s.groupInternalKey),
-									version: s.groupKeyVersion ?? GroupKeyVersion.V0
-								}
-						  }
-						: {}),
-					...(group ? { group } : {})
-				})
-			);
+			if (s.groupAnchor !== undefined) {
+				group =
+					started.get(s.groupAnchor) ??
+					fail(TapgardenErrorCode.UnknownGroupAnchor, s.groupAnchor);
+			}
+			const sprout = sproutAsset({
+				name: s.name,
+				type: s.type,
+				amount: BigInt(s.amount),
+				assetVersion: s.assetVersion,
+				...(s.meta ? { meta: decodeMetaReveal(unhex(s.meta)) } : {}),
+				decimalDisplay: s.decimalDisplay,
+				genesisPoint,
+				anchorOutputIndex,
+				scriptKey: seedlingScriptKey(s),
+				...(s.groupInternalKey
+					? {
+							newGroup: {
+								key: keyFromRecord(s.groupInternalKey),
+								version: s.groupKeyVersion ?? GroupKeyVersion.V0,
+								...(s.groupTapscriptRoot
+									? { tapscriptRoot: unhex(s.groupTapscriptRoot) }
+									: {})
+							}
+					  }
+					: {}),
+				...(group ? { group } : {})
+			});
+			if (sprout.newGroup) started.set(s.name, sprout.newGroup);
+			out.push(sprout);
 		}
 		return out;
 	}
@@ -629,10 +705,12 @@ export class Minter {
 			);
 		}
 		const version = this.cfg.tapCommitmentVersion ?? TapCommitmentVersion.V2;
+		const sibling = batchSibling(b);
 		const anchor: AnchorOutput = {
 			outputIndex: funded.anchorOutputIndex,
 			internalKey: unhex(b.batchKey.pubKey),
-			commitment: TapCommitment.fromAssets(version, assets)
+			commitment: TapCommitment.fromAssets(version, assets),
+			...(sibling ? { tapscriptSibling: sibling } : {})
 		};
 		const psbt = await wallet.setAnchorScript(
 			funded.psbt,
@@ -688,11 +766,13 @@ export class Minter {
 	private anchorOutputs(b: MintBatch): AnchorOutput[] {
 		const g = this.genesisOf(b);
 		const assets = g.assets.map((a) => decodeAsset(unhex(a)));
+		const sibling = batchSibling(b);
 		return [
 			{
 				outputIndex: g.anchorOutputIndex,
 				internalKey: unhex(b.batchKey.pubKey),
-				commitment: TapCommitment.fromAssets(g.tapCommitmentVersion, assets)
+				commitment: TapCommitment.fromAssets(g.tapCommitmentVersion, assets),
+				...(sibling ? { tapscriptSibling: sibling } : {})
 			},
 			...g.p2trOutputs.map((o) => ({
 				outputIndex: o.outputIndex,
@@ -797,7 +877,7 @@ export class Minter {
 		b: MintBatch,
 		anchorTx: MsgTx,
 		block?: AnchorBlock
-	): Promise<{ proof: Proof; file: Buffer; scriptKey: KeyRecord }[]> {
+	): Promise<{ proof: Proof; file: Buffer; seedling: SeedlingRecord }[]> {
 		const g = this.genesisOf(b);
 		const assets = g.assets.map((a) => decodeAsset(unhex(a)));
 		const metaReveals = new Map<string, MetaReveal>();
@@ -827,13 +907,20 @@ export class Minter {
 		// Proofs come back in commitment order, which groups assets by tap
 		// commitment key, so each asset finds its seedling by script key.
 		const seedlingKeys = new Map(
-			b.seedlings.map((s) => [
-				hex(bip86ScriptKey(unhex(s.scriptKey.pubKey))),
-				s.scriptKey
-			])
+			b.seedlings.map((s) => [hex(seedlingScriptKey(s)), s])
 		);
-		const ctx = this.verifierContext();
-		const out: { proof: Proof; file: Buffer; scriptKey: KeyRecord }[] = [];
+		// A member of a group this batch starts carries no reveal, so its
+		// group must be known before the groups are stored.
+		const base = this.verifierContext();
+		const started = new Set(g.newGroups.map((x) => x.groupKey));
+		const ctx: VerifierContext = {
+			...base,
+			groupVerifier: (groupKey) =>
+				started.has(hex(groupKey))
+					? Promise.resolve()
+					: base.groupVerifier(groupKey)
+		};
+		const out: { proof: Proof; file: Buffer; seedling: SeedlingRecord }[] = [];
 		for (const proof of proofs) {
 			const file = encodeFile(newFile(FileVersion.V0, [proof]));
 			await verifyFile(
@@ -844,7 +931,7 @@ export class Minter {
 			out.push({
 				proof,
 				file,
-				scriptKey:
+				seedling:
 					seedlingKeys.get(hex(proof.asset.scriptKey)) ??
 					fail(TapgardenErrorCode.MissingSeedling, hex(proof.asset.scriptKey))
 			});
@@ -881,7 +968,8 @@ export class Minter {
 
 		const anchorOutPoint = this.anchorOutPoint(b);
 		for (const grp of g.newGroups) await this.stores.assets.putGroup(grp);
-		for (const { proof, file, scriptKey } of minted) {
+		for (const { proof, file, seedling } of minted) {
+			const { scriptKey, scriptKeyTweak } = seedling;
 			const a = proof.asset;
 			const id = hex(idOf(a));
 			await this.stores.proofs.putProofFile(
@@ -907,7 +995,8 @@ export class Minter {
 				anchorOutPoint,
 				batchId: b.id,
 				scriptKeyDescriptor: scriptKey,
-				scriptKeyType: recordScriptKeyType(a, scriptKey),
+				...(scriptKeyTweak ? { scriptKeyTweak } : {}),
+				scriptKeyType: recordScriptKeyType(a, scriptKey, scriptKeyTweak),
 				anchorKeyDescriptor: b.batchKey,
 				asset: hex(encodeAsset(a))
 			});

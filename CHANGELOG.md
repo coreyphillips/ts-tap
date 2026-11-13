@@ -5,6 +5,11 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Mint options from tapd: a seedling can join a group another seedling of
+  the same batch starts (`groupAnchor`), choose a new group's internal key
+  (`groupInternalKey`) and tapscript root (`groupTapscriptRoot`), and choose
+  its script key (`scriptKey`). `minter.finalize({ tapscriptSibling })`
+  commits the anchor output to a tapscript leaf or branch next to the assets.
 - Query calls for history: `freighter.listTransfers`, `listReceives`,
   `listAddresses`, `listBurns`, and on both coordinators `listUtxos`,
   `listGroups`, `fetchMeta` and `listBalances({ groupBy: 'groupKey',

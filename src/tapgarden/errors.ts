@@ -11,6 +11,14 @@ export const TapgardenErrorCode = {
 	InvalidGroupKeyVersion: 'ERR_TAPGARDEN_INVALID_GROUP_KEY_VERSION',
 	/** A seedling asks for a new group and names an existing one. */
 	GroupConflict: 'ERR_TAPGARDEN_GROUP_CONFLICT',
+	/** A key the caller supplied is malformed or does not match its derivation. */
+	InvalidKey: 'ERR_TAPGARDEN_INVALID_KEY',
+	/** A group tapscript root is not 32 bytes. */
+	InvalidTapscriptRoot: 'ERR_TAPGARDEN_INVALID_TAPSCRIPT_ROOT',
+	/** A group member names no seedling of the batch that starts a new group. */
+	UnknownGroupAnchor: 'ERR_TAPGARDEN_UNKNOWN_GROUP_ANCHOR',
+	/** A batch tapscript sibling is malformed or is a Taproot Asset commitment. */
+	InvalidTapscriptSibling: 'ERR_TAPGARDEN_INVALID_TAPSCRIPT_SIBLING',
 	/** The batch already holds a seedling of the same name. */
 	DuplicateSeedling: 'ERR_TAPGARDEN_DUPLICATE_SEEDLING',
 	/** A reissuance names a group this minter does not hold. */

@@ -1,9 +1,5 @@
 import { TapError } from '../errors';
-import {
-	bip86ScriptKey,
-	determineScriptKeyType,
-	ScriptKeyType
-} from '../asset/script-key';
+import { determineScriptKeyType, ScriptKeyType } from '../asset/script-key';
 import { genesisId } from '../asset/genesis';
 import {
 	groupPubKeyFromReveal,
@@ -108,11 +104,11 @@ export interface SproutParams {
 	decimalDisplay: number;
 	genesisPoint: OutPoint;
 	anchorOutputIndex: number;
-	/** Raw key the BIP 86 script key is derived from. */
+	/** The script key the asset is held at. */
 	scriptKey: Buffer;
-	/** Starts a new group from this key. */
-	newGroup?: { key: KeyDescriptor; version: number };
-	/** Reissues into this group. */
+	/** Starts a new group from this key, committing to `tapscriptRoot` if set. */
+	newGroup?: { key: KeyDescriptor; version: number; tapscriptRoot?: Buffer };
+	/** Joins this group: an existing one, or one an earlier sprout started. */
 	group?: AssetGroupRecord;
 }
 
@@ -126,19 +122,29 @@ export interface Sprout {
 	newGroup?: AssetGroupRecord;
 }
 
+// A caller's root is the whole tweak of a V0 key. A V1 key always commits
+// to the anchor's asset ID, so the caller's root becomes its custom subtree.
 const newGroupReveal = (
-	key: KeyDescriptor,
-	version: number,
+	g: NonNullable<SproutParams['newGroup']>,
 	assetId: Buffer
 ): GroupKeyReveal =>
-	version === GroupKeyVersion.V0
-		? { version: 0, rawKey: key.pubKey, tapscriptRoot: Buffer.alloc(0) }
-		: newGroupKeyRevealV1(NonSpendLeafVersion.Pedersen, key.pubKey, assetId);
+	g.version === GroupKeyVersion.V0
+		? {
+				version: 0,
+				rawKey: g.key.pubKey,
+				tapscriptRoot: g.tapscriptRoot ?? Buffer.alloc(0)
+		  }
+		: newGroupKeyRevealV1(
+				NonSpendLeafVersion.Pedersen,
+				g.key.pubKey,
+				assetId,
+				g.tapscriptRoot
+		  );
 
 /**
  * The genesis asset of a seedling: its genesis at the batch's genesis point
- * and anchor output, a BIP 86 script key, the zero prev ID witness and, for
- * a grouped asset, the group key.
+ * and anchor output, its script key, the zero prev ID witness and, for a
+ * grouped asset, the group key.
  */
 export const sproutAsset = (p: SproutParams): Sprout => {
 	const genesis = {
@@ -152,14 +158,13 @@ export const sproutAsset = (p: SproutParams): Sprout => {
 	let group = p.group;
 	let reveal: GroupKeyReveal | undefined;
 	if (p.newGroup) {
-		reveal = newGroupReveal(p.newGroup.key, p.newGroup.version, id);
+		reveal = newGroupReveal(p.newGroup, id);
 		group = {
 			groupKey: groupPubKeyFromReveal(reveal, id).toString('hex'),
 			version: p.newGroup.version,
 			rawKey: keyRecord(p.newGroup.key),
 			anchorAssetId: id.toString('hex'),
-			tapscriptRoot:
-				reveal.version === 0 ? '' : reveal.tapscriptRoot.toString('hex'),
+			tapscriptRoot: reveal.tapscriptRoot.toString('hex'),
 			...(reveal.version === 1 && reveal.customSubtreeRoot
 				? { customSubtreeRoot: reveal.customSubtreeRoot.toString('hex') }
 				: {}),
@@ -184,7 +189,7 @@ export const sproutAsset = (p: SproutParams): Sprout => {
 			}
 		],
 		scriptVersion: ScriptVersionV0,
-		scriptKey: bip86ScriptKey(p.scriptKey),
+		scriptKey: p.scriptKey,
 		...(group
 			? { groupKey: { groupPubKey: Buffer.from(group.groupKey, 'hex') } }
 			: {}),
