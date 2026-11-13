@@ -193,14 +193,21 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		);
 		throw Object.assign(timeout, { cause: last });
 	}
-	async waitForConfirmation(tx: proof.MsgTx): Promise<proof.AnchorBlock> {
+	/** Polls until `tx` is `minConfirmations` deep, the block it is in now. */
+	async waitForConfirmation(
+		tx: proof.MsgTx,
+		minConfirmations = 1
+	): Promise<proof.AnchorBlock> {
 		const id = Buffer.from(proof.txid(tx)).reverse().toString('hex');
 		return this.poll(async () => {
 			for (const output of tx.txOut) {
 				const match = (await this.history(output.pkScript)).find(
 					(h) => h.tx_hash === id && h.height > 0
 				);
-				if (match) return this.block(tx, match.height);
+				if (!match) continue;
+				if ((await this.currentHeight()) - match.height + 1 < minConfirmations)
+					return undefined;
+				return this.block(tx, match.height);
 			}
 			return undefined;
 		});

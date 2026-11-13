@@ -11,9 +11,9 @@ built to be consumed by [beignet](https://github.com/coreyphillips/beignet).
 > it to hold or move real assets.
 >
 > Proofs are built, stored and delivered once the anchor transaction has
-> one confirmation. A reorg after that is not detected, and the stored and
-> delivered proofs are not repaired
-> ([#45](https://github.com/coreyphillips/ts-tap/issues/45)). The Beignet
+> `minConfirmations` confirmations (1 on regtest, 6 elsewhere). A reorg
+> after that is repaired only when the host calls `repairProofs()` on the
+> minter and freighter, for example on each new block. The Beignet
 > adapter trusts its Electrum server for the best chain; see
 > [chain trust](docs/beignet.md#chain-trust).
 
@@ -182,7 +182,8 @@ the wallet's UTXO list ([#60](https://github.com/coreyphillips/ts-tap/issues/60)
 These are gaps against tapd, or behaviour a host has to work around, within
 the on-chain scope.
 
-- No reorg handling after the first confirmation ([#45](https://github.com/coreyphillips/ts-tap/issues/45)).
+- Reorg repair runs only when the host calls `repairProofs()`. A
+  transaction that never confirms again after a reorg is not handled.
 - No backup or restore API, and a seed alone recovers no assets ([#49](https://github.com/coreyphillips/ts-tap/issues/49)).
 - No fee bumping (RBF or CPFP) and no abandon on conflict for a stuck anchor
   transaction ([#48](https://github.com/coreyphillips/ts-tap/issues/48)).

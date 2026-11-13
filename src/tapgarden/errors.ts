@@ -42,7 +42,14 @@ export const TapgardenErrorCode = {
 	/** The batch was cancelled and will never be minted. */
 	BatchCancelled: 'ERR_TAPGARDEN_BATCH_CANCELLED',
 	/** The batch's genesis transaction is signed, so it may be on the network. */
-	NotCancellable: 'ERR_TAPGARDEN_NOT_CANCELLABLE'
+	NotCancellable: 'ERR_TAPGARDEN_NOT_CANCELLABLE',
+	/** A confirmation depth that is not a whole number of at least 1. */
+	InvalidConfirmations: 'ERR_TAPGARDEN_INVALID_CONFIRMATIONS',
+	/**
+	 * The chain bridge resolved before the anchor transaction reached the
+	 * configured depth. The flow stays where it was and can be resumed.
+	 */
+	NotBuried: 'ERR_TAPGARDEN_NOT_BURIED'
 } as const;
 
 export type TapgardenErrorCode =

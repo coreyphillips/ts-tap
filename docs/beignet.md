@@ -275,12 +275,16 @@ together with a sender, make the wallet accept a proof anchored in a
 fabricated header. Connect to a server you run or trust. Header checks are
 tracked in [#61](https://github.com/coreyphillips/ts-tap/issues/61).
 
-A flow treats its transaction as final at one confirmation. Proofs are then
-built, stored, published and delivered. A reorg after that is not detected,
-and the stored and delivered proofs are not repaired; an asset whose anchor
-block was replaced cannot be selected for a send again
-([#45](https://github.com/coreyphillips/ts-tap/issues/45)). A mint whose
-block is replaced before its proofs are stored waits for the new block.
+A flow waits for `minConfirmations` (1 on regtest, 6 elsewhere) before
+proofs are built, stored, published and delivered, and a receive waits for
+the same depth before it imports. Call `minter.repairProofs()` and
+`freighter.repairProofs()` on each new block: any proof less than
+`reorgSafeDepth` (6) deep whose block was replaced is moved to the block
+holding the same transaction now, verified, stored, and published or
+delivered again. `freighter.repairProof(locator)` and
+`minter.repairBatch(id)` check one file or batch at any depth, for a host
+that was offline during a reorg. A transaction that does not confirm again
+is not handled.
 
 ## Key paths and recovery
 

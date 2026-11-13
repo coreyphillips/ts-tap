@@ -255,6 +255,55 @@ export const runExamples = async (): Promise<void> => {
 		await a.freighter.receive(restartAddress);
 		assert.equal(await balance(a, restart.assetId), 10n);
 		console.log('7. Mint and send restart after broadcast passed.');
+
+		// 8. Reorg after a transfer: the block holding it is invalidated, the
+		// same transaction confirms in a replacement block, and the repair
+		// pass moves the stored and delivered proofs to it.
+		const restartGenesis = asset.decodeAsset(
+			Buffer.from(restart.asset, 'hex')
+		).genesis;
+		unwrap(await wallets[0].refreshWallet({}));
+		const reorgAddress = await b.freighter.createAddress({
+			genesis: restartGenesis,
+			amount: 5n,
+			version: 1,
+			proofCourierAddr: COURIER_URI
+		});
+		const reorged = await confirmSend(
+			a,
+			await a.freighter.send({ addresses: [reorgAddress], feeRate: 1 })
+		);
+		await bitcoin(
+			'invalidateblock',
+			[await bitcoin<string>('getbestblockhash')],
+			''
+		);
+		// Two blocks, so the new tip is above the orphaned one. mine() waits
+		// for Electrum by height only, which the orphaned tip would satisfy.
+		await mine(2);
+		const repairs = await a.freighter.repairProofs();
+		for (const r of repairs) if (r.error) throw r.error;
+		assert.ok(repairs.some((r) => r.id === reorged.id && r.parcel));
+		assert.notEqual(
+			(await a.freighter.getParcel(reorged.id)).block!.header,
+			reorged.block!.header
+		);
+		await b.freighter.receive(reorgAddress);
+		assert.equal(await balance(b, restart.assetId), 5n);
+		unwrap(await wallets[0].refreshWallet({}));
+		const after = await a.freighter.send({
+			addresses: [
+				await b.freighter.createAddress({
+					genesis: restartGenesis,
+					amount: 1n,
+					version: 1,
+					proofCourierAddr: COURIER_URI
+				})
+			],
+			feeRate: 1
+		});
+		await confirmSend(a, after);
+		console.log('8. Reorg after a transfer repaired and spent passed.');
 		assert.ok((await bitcoin<number>('getblockcount')) > 101);
 	} finally {
 		for (const wallet of wallets) await wallet.stop();

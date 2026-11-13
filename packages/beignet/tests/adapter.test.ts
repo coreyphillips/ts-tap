@@ -1021,6 +1021,9 @@ describe('Beignet adapter with an actual Wallet', function () {
 			block_height: 1,
 			pos: 0
 		});
+		wallet.electrum.subscribeToHeader = async (): ReturnType<
+			Wallet['electrum']['subscribeToHeader']
+		> => ok({ height: 1, hash: '', hex: '' });
 		return header;
 	};
 	/** Answers the first call with `failure` and every later one with `real`. */
