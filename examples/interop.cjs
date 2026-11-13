@@ -147,7 +147,7 @@ async function runInterop() {
 			})
 		);
 		console.log('Interop: tapd verified a ts-tap ownership proof.');
-		const tapdOwned = await tapd('/v1/taproot-assets/wallet/ownership/proof', {
+		const tapdOwned = await tapd('/v1/taproot-assets/wallet/ownership/prove', {
 			asset_id: native.asset_genesis.asset_id,
 			script_key: native.script_key,
 			challenge: challenge.toString('hex')

@@ -269,13 +269,12 @@ export const verifyOwnership = async (
 	proofBytes: Buffer,
 	opts: OwnershipVerifyOptions
 ): Promise<AssetSnapshot> => {
-	const { challenge, ...ctx } = opts;
-	checkOwnershipChallenge(challenge);
+	checkOwnershipChallenge(opts.challenge);
 	const p = decodeProof(proofBytes);
 	if (!p.challengeWitness?.length) {
 		throw new TapError(ProofErrorCode.MissingChallengeWitness);
 	}
-	return verifyProof(p, undefined, ctx, { challengeBytes: challenge });
+	return verifyProof(p, undefined, opts, { challengeBytes: opts.challenge });
 };
 
 const assetUsesTimeLock = (a: Asset): boolean =>
