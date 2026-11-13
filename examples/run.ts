@@ -278,7 +278,9 @@ export const runExamples = async (): Promise<void> => {
 			[await bitcoin<string>('getbestblockhash')],
 			''
 		);
-		await mine();
+		// Two blocks, so the new tip is above the orphaned one. mine() waits
+		// for Electrum by height only, which the orphaned tip would satisfy.
+		await mine(2);
 		const repairs = await a.freighter.repairProofs();
 		for (const r of repairs) if (r.error) throw r.error;
 		assert.ok(repairs.some((r) => r.id === reorged.id && r.parcel));

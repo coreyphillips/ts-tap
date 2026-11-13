@@ -1352,7 +1352,9 @@ export class Freighter {
 			};
 			changed = true;
 		}
-		if (!changed) {
+		// A parcel still at TransferProofs has a delivery that failed, so it
+		// falls through and is delivered again on this pass.
+		if (!changed && p.state !== SendState.TransferProofs) {
 			if (p.block && !repair.watched(p.block.height)) {
 				p.buried = true;
 				await this.save(p);
@@ -1634,6 +1636,11 @@ export class Freighter {
 					for (const f of r.proofs!) {
 						const file = decodeFile(unhex(f.file));
 						if (await repair.file(file)) f.file = hex(encodeFile(file));
+					}
+					for (const [i, g] of (r.groupProofs ?? []).entries()) {
+						const file = decodeFile(unhex(g));
+						if (await repair.file(file))
+							r.groupProofs![i] = hex(encodeFile(file));
 					}
 					r.file = r.proofs![0].file;
 					for (const f of r.proofs!)

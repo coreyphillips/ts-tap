@@ -2664,6 +2664,33 @@ describe('tapfreighter reorg safety', () => {
 		expect((await e.receiver.listBalances())[0].balance).equal(900n);
 	});
 
+	it('delivers a repaired send again on the next pass after a courier failure', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const courier = e.cfg.courier!(COURIER) as MemoryCourier;
+		const addr = await address(e, 400n);
+		const p = await e.freighter.waitForConfirmation(
+			(await e.freighter.send({ addresses: [addr], feeRate: 1 })).id
+		);
+		chain.reorgOut(sentTx(p));
+		const deliver = courier.deliverProofs;
+		courier.deliverProofs = async (): Promise<void> => {
+			throw new Error('courier down');
+		};
+		const failed = (await e.freighter.repairProofs()).find((r) => r.parcel);
+		expect(failed?.error).to.be.an('error');
+		courier.deliverProofs = deliver;
+		expect(
+			(await e.freighter.repairProofs()).filter((r) => r.parcel)
+		).deep.equal([{ id: p.id, parcel: true }]);
+		const after = await e.freighter.getParcel(p.id);
+		expect(after.state).equal(SendState.Complete);
+		const sent = after.proofs!.find((f) => f.address)!;
+		expect((await courier.receiveProof(sent.locator)).toString('hex')).equal(
+			sent.file
+		);
+	});
+
 	it('receives a proof delivered before a reorg, then repairs it once imported', async () => {
 		const e = await env(1);
 		const chain = e.cfg.chain as Chain;
@@ -2719,5 +2746,40 @@ describe('tapfreighter reorg safety', () => {
 		expect((await e.receiver.receive(addr)).state).equal(ReceiveState.Complete);
 		const [got] = await spendable(e.receiver);
 		await verifyStored(e.receiver, [got]);
+	});
+
+	it('imports a grouped receive stopped at Verified after the group anchor was reorged out', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const minter = new Minter({ ...e.cfg, wallet: e.wallet });
+		await minter.queue({
+			name: 'grouped',
+			type: AssetType.Normal,
+			amount: 50n,
+			newGroup: true
+		});
+		const m = await minter.finalize({ feeRate: 1 });
+		await minter.waitForConfirmation(m.batchId);
+		const mint = await minter.getBatch(m.batchId);
+		const minted = (await spendable(e.freighter)).find(
+			(a) => a.name === 'grouped'
+		)!;
+		const addr = await e.receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(minted.asset, 'hex')).genesis,
+			groupKey: Buffer.from(minted.groupKey!, 'hex'),
+			amount: 20n,
+			version: AddressVersion.V1,
+			proofCourierAddr: COURIER
+		});
+		const p = await e.freighter.waitForConfirmation(
+			(await e.freighter.send({ addresses: [addr], feeRate: 1 })).id
+		);
+		await e.receiver.receive(addr, ReceiveState.Verified);
+		chain.reorgOut(
+			decodeTx(Buffer.from(mint.genesis!.signedTx!, 'hex')),
+			sentTx(p)
+		);
+		expect((await e.receiver.receive(addr)).state).equal(ReceiveState.Complete);
+		await verifyStored(e.receiver, await spendable(e.receiver));
 	});
 });
