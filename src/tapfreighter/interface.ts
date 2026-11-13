@@ -4,6 +4,7 @@ import type { KeyDescriptor, KeyRing, AssetSigner } from '../keychain';
 import type { AnchorBlock } from '../proof/create';
 import type { MsgTx } from '../proof/tx';
 import type { AnchorTemplate } from '../tapsend/send';
+import type { VPacket } from '../tappsbt/interface';
 import type { FlowLock } from '../tapgarden/lock';
 import type {
 	ChainBridge,
@@ -111,7 +112,11 @@ export interface SendParcel {
 	amounts?: string[];
 	/** sat/vB, not tapd's sat/kw. */
 	feeRate: number;
-	burn?: { assetId: string; amount: string };
+	/** Exactly one of assetId and groupKey is set. */
+	burn?: { assetId?: string; groupKey?: string; amount: string; note?: string };
+	/** Unfunded vPSBT templates of a packet transfer, one per asset ID. */
+	templates?: string[];
+	label?: string;
 	/** Serialized packets retain input proofs and public key derivations. */
 	packets?: string[];
 	/**
@@ -292,12 +297,30 @@ export interface SendRequest {
 	amounts?: bigint[];
 	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
+	label?: string;
 }
+/**
+ * A transfer of vPSBT templates, as tapd's FundVirtualPsbt with a template.
+ * Each template names one asset ID in its first input and pays interactive
+ * outputs to raw script keys. Funding selects coins for each, adds change,
+ * and carries the passive assets of every spent anchor, all in one anchor
+ * transaction.
+ */
+export interface TransferRequest {
+	packets: VPacket[];
+	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
+	feeRate: number;
+	label?: string;
+}
+/** Burns from one asset ID, or across every tranche of one group. */
 export interface BurnRequest {
-	assetId: Buffer;
+	assetId?: Buffer;
+	/** 33-byte group key. Set instead of assetId. */
+	groupKey?: Buffer;
 	amount: bigint;
 	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
+	note?: string;
 }
 export interface Ownership {
 	scriptKey: KeyDescriptor;

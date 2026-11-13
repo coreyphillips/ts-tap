@@ -5,6 +5,13 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Packet transfers through the Freighter: `sendPackets` funds, signs and
+  anchors vPSBT templates that pay raw script keys, one template per asset
+  ID, all in one anchor transaction with change and passive assets.
+  `fundPackets` stops before signing, and `anchorSignedPackets` anchors
+  packets signed elsewhere. `burn({ groupKey, note })` burns across the
+  tranches of a group, and sends and transfers take a `label`.
+  `BurnView.assetId` is now optional.
 - Mint options from tapd: a seedling can join a group another seedling of
   the same batch starts (`groupAnchor`), choose a new group's internal key
   (`groupInternalKey`) and tapscript root (`groupTapscriptRoot`), and choose
