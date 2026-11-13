@@ -3,7 +3,9 @@
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
 uses Beignet 0.36.1 and the public APIs of `ts-tap`. Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core
-library's `src/` imports Node built-ins.
+library's `src/` imports Node built-ins. The adapter itself loads Node
+modules through `beignet/lightning`
+([#60](https://github.com/coreyphillips/ts-tap/issues/60)).
 
 ## Run the examples
 
@@ -27,7 +29,10 @@ image applies [`tapd-mailbox-websocket.patch`](../docker/tapd-mailbox-websocket.
 to register that one streaming route. It does not change asset rules,
 cryptography, RPC messages or proof encodings. V2 interop evidence therefore
 uses the pinned protocol with this explicit transport fix. A separately
-hosted tapd needs this fix or an equivalent working bidirectional transport.
+hosted tapd needs this fix or an equivalent working bidirectional transport,
+so receiving to a V2 address does not work against stock tapd today.
+Upstreaming the fix is tracked in
+[#46](https://github.com/coreyphillips/ts-tap/issues/46).
 
 Only loopback ports are published: Bitcoin RPC 18443, Electrum 60401,
 tapd REST 18089 and tapd gRPC 10029. `TAP_BITCOIND_PORT`,
@@ -50,7 +55,9 @@ The examples in [`run.ts`](../examples/run.ts) assert:
    transactions from the saved stores.
 
 [`interop.cjs`](../examples/interop.cjs) checks interoperability with the
-stack's tapd. All examples import the public packages and are independent
+stack's tapd. CI runs this stack only when the workflow is started by hand
+([#63](https://github.com/coreyphillips/ts-tap/issues/63)); pull requests run
+the unit and adapter tests. All examples import the public packages and are independent
 of the unit-test fixtures. A failed assertion produces a nonzero exit code.
 The seven scenarios use a P2PKH wallet and a wrapped SegWit wallet, so signed
 fee inputs also exercise changes to the transaction ID. The interoperability
@@ -96,6 +103,33 @@ instead of replacing the stored parcel, batch or address.
 `tapfreighter.memoryFreighterStores()` with `MemoryKeyIndexStore`, keeps
 everything in memory. Use it only for tests and throwaway wallets: after a
 restart it has forgotten its assets and reuses keys.
+
+### Networks
+
+The adapter reads `wallet.network` and sets the minter's and freighter's
+`network` and the freighter's address prefix (`hrp`) from it.
+
+| `wallet.network` | `network`  | `hrp`   | Activation height |
+| ---------------- | ---------- | ------- | ----------------- |
+| `bitcoin`        | `mainnet`  | `tapbc` | 971,750           |
+| `testnet`        | `testnet3` | `taptb` | 5,183,000         |
+| `signet`         | `signet`   | `taptb` | 326,200           |
+| `regtest`        | `regtest`  | `taprt` | none              |
+
+The activation height is where tapd's stricter transfer proof rules start
+(`proof.ACTIVATION_HEIGHTS`). The `activationHeight` option overrides it for
+both the minter and the freighter. Beignet has a single `testnet`, which the
+adapter treats as testnet3. A testnet4 wallet must pass
+`activationHeight: proof.ACTIVATION_HEIGHTS.testnet4` (157,000). Otherwise it
+accepts transfer proofs that tapd on testnet4 rejects. Regtest has no
+height, so the rules are off there unless `activationHeight` is set.
+
+A host that builds `Minter` and `Freighter` itself must set these fields. With
+neither `network` nor `activationHeight`, the activation rules are never
+applied. Without `hrp`, the freighter uses regtest's `taprt`, so it creates
+regtest addresses and refuses to send to any other network. Making these
+fields required is tracked in
+[#36](https://github.com/coreyphillips/ts-tap/issues/36).
 
 For transfers, configure `courier(uri)` and optionally `proofPublisher`.
 [`connectAdapter`](../examples/helpers.ts) is a complete runnable example:
@@ -200,7 +234,7 @@ it and queue its seedlings again, or raise the limit and call `resume`.
 | `WalletAnchor`                 | `buildPsbt`, fixed anchor-script replacement, signing and `broadcastTransaction`                     |
 | `TransferWallet`               | Preserve asset inputs and outputs, add Beignet fee inputs/change, sign the committed Taproot root    |
 | `ChainBridge`, `TransferChain` | Electrum transaction history, unspent anchors, block headers, merkle proofs and confirmation polling |
-| Anchor protection              | Tagged `freezeUtxoIfUnfrozen` and `unfreezeUtxoIfTagged`                                             |
+| Anchor protection              | Tagged `freezeUtxoIfUnfrozen` for an anchor in the wallet's UTXO list, which is rare; see below      |
 | Mailbox signer and ECDH        | Host key lookup, raw challenge signatures and ECDH within the adapter                                |
 | ECIES AEAD                     | Beignet ChaCha20-Poly1305 with the core HChaCha20 derivation for XChaCha20                           |
 | Storage                        | Explicit async stores supplied by the host, with in-memory defaults                                  |
@@ -208,8 +242,45 @@ it and queue its seedlings again, or raise the limit and call `resume`.
 The adapter can fund foreign-anchor templates and sign their Taproot tweaks
 using existing public Beignet and bitcoinjs APIs. It therefore does not need
 an upstream Beignet release or patch for these operations. Adapter tests
-exercise real Beignet Wallet instances, including ordinary coin selection
-excluding protected anchors and rejection of forged previous-output values.
+exercise real Beignet Wallet instances, including rejection of forged
+previous-output values. They also add an anchor to the wallet's UTXO list
+by hand and check that ordinary coin selection skips it once frozen.
+
+### Asset anchors and the BTC balance
+
+Asset anchors pay to keys on the TAP derivation path below. Beignet's address
+scan does not cover that path, so the wallet does not list anchors as UTXOs.
+That is what keeps ordinary Beignet sends from spending them; the freeze
+only applies to an anchor that does appear in the wallet's UTXO list. The
+same gap means the bitcoin held in anchors, 1,000 sats per mint output by
+default, is missing from the wallet's BTC balance. Replacing these
+workarounds is tracked in
+[#60](https://github.com/coreyphillips/ts-tap/issues/60).
+
+## Chain trust
+
+`BeignetChain` gets the chain from the wallet's Electrum server. It checks
+each anchor's merkle path against the block header, and compares a proof's
+header with the header the server returns at that height. It does not
+check proof of work or that headers link to each other. The server is
+therefore trusted for:
+
+- which block is on the best chain at each height, and the tip height;
+- whether an anchor output is still unspent;
+- confirmations, and relaying broadcast transactions.
+
+A dishonest server can delay or hide confirmations, report an anchor as
+spent so that it leaves the balance until `reconcile()` sees it unspent, and,
+together with a sender, make the wallet accept a proof anchored in a
+fabricated header. Connect to a server you run or trust. Header checks are
+tracked in [#61](https://github.com/coreyphillips/ts-tap/issues/61).
+
+A flow treats its transaction as final at one confirmation. Proofs are then
+built, stored, published and delivered. A reorg after that is not detected,
+and the stored and delivered proofs are not repaired; an asset whose anchor
+block was replaced cannot be selected for a send again
+([#45](https://github.com/coreyphillips/ts-tap/issues/45)). A mint whose
+block is replaced before its proofs are stored waits for the new block.
 
 ## Key paths and recovery
 
@@ -219,18 +290,28 @@ asset keys. The separate hardened purpose avoids Beignet Lightning's
 The virtual packet carries the protocol's logical family/index descriptor;
 the adapter maps that descriptor to its own physical derivation path.
 
-Back up the wallet seed, this derivation path, the next key indexes, asset
-records and proofs. A seed alone does not reconstruct off-chain asset provenance. Do not
-restore an old key-index counter over a newer wallet. `reserveNext` must be
-atomic and durable before it returns. Use the same `KeyIndexStore` when
-rebuilding an adapter.
+A seed alone recovers nothing asset-related. The proofs that make an output
+an asset exist only off chain, and nothing scans the TAP key path to find
+anchors again. The path is this adapter's own: tapd and lnd derive asset
+keys under `m/1017'`, so a seed restored into either does not find these
+keys, and a tapd seed restored here does not find tapd's.
+
+There is no backup or restore API yet
+([#49](https://github.com/coreyphillips/ts-tap/issues/49)). Until there is,
+the host must copy the key index counters, every store record and every
+proof file, and restore them together with the seed. Do not restore an old
+key-index counter over a newer wallet. `reserveNext` must be atomic and
+durable before it returns. Use the same `KeyIndexStore` when rebuilding an
+adapter.
 
 ## Persistence and restart
 
 The examples rebuild adapters from the same in-memory stores. This proves
 state-machine restart behavior but does not persist data across an operating
 system process exit. Applications need durable implementations of
-`FreighterStores` and `KeyIndexStore` for that guarantee.
+`FreighterStores` and `KeyIndexStore` for that guarantee. ts-tap ships no
+durable store and no store conformance suite yet
+([#47](https://github.com/coreyphillips/ts-tap/issues/47)).
 
 Records contain JSON-safe strings and numbers, with byte fields encoded as
 hex and asset amounts as decimal strings. Proof files are binary. Store each
@@ -245,7 +326,10 @@ Implement `releaseAssets(parcelId)` atomically as well. It clears the
 reservation on every record that parcel holds, and it is the only call that
 may clear the reservation of an unspent record.
 
-Use one active writer for each wallet's flow stores. A signed anchor is
+Use one active writer for each wallet's flow stores. The flow locks only
+work within one `Minter` or `Freighter`, so a second instance over the same
+stores is not excluded
+([#42](https://github.com/coreyphillips/ts-tap/issues/42)). A signed anchor is
 stored before broadcast. Retrying after a network failure rebroadcasts the
 same transaction rather than funding another one. A wait for confirmation
 started by `resume` or a later `waitForConfirmation` call broadcasts it again
@@ -267,7 +351,9 @@ dependencies are back.
 
 A parcel driven with `queueSend` and `advance`, or one interrupted by a
 process exit, stays queued whatever stage it stopped at. `resume` finishes
-it. `cancel(id)` abandons it instead, as long as it has not reached the
+it. `resume` throws at the first parcel or batch that fails, leaving the
+rest unfinished, and does not resume receives
+([#23](https://github.com/coreyphillips/ts-tap/issues/23)). `cancel(id)` abandons it instead, as long as it has not reached the
 `Broadcast` stage. A cancelled parcel keeps its record with the `Cancelled`
 state, and `advance` on it throws `tapfreighter.parcel_cancelled`. Cancelling
 at or after `Broadcast` throws `tapfreighter.not_cancellable`. Cancelling twice
@@ -304,8 +390,9 @@ Persist Beignet's coin-control state together with the flow stores; an
 in-memory Beignet wallet cannot preserve these reservations across process
 exit. Applications calling `fundGenesis` or `fundTransfer` directly must
 supply a stable `reservationId` and manage `releaseFunding` at the same safe
-boundaries. Ordinary Beignet sends skip reserved fee coins as well as protected
-asset anchors.
+boundaries. Ordinary Beignet sends skip reserved fee coins. They do not see
+asset anchors at all; see
+[asset anchors](#asset-anchors-and-the-btc-balance).
 
 Waiting receives and confirmed sends use separate operation locks, so a
 background receive can run while another transfer is funded. Coin selection
@@ -335,5 +422,8 @@ compatible with React Native.
 
 The implementation covers the on-chain lifecycle. Channels, RFQ, channel-only
 allocations, operating a universe server, federation synchronization and npm
-publication are separate projects. This code has not had the independent
-security review required for real-value deployment.
+publication are separate projects
+([#57](https://github.com/coreyphillips/ts-tap/issues/57)). The README lists
+the [known limitations](../README.md#known-limitations) within the on-chain
+scope. This code has not had the independent security review required for
+real-value deployment.
