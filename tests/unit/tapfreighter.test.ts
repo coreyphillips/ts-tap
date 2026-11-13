@@ -295,6 +295,87 @@ describe('tapfreighter flows', () => {
 			await e.receiver.waitForConfirmation(burned.id);
 		});
 	}
+	// Proofs of a batch come back grouped by tap commitment key, so the
+	// reissuances below are stored out of seedling order.
+	const layouts: [string, string[], [string, string?][]][] = [
+		[
+			'a group split by an ungrouped asset',
+			['g'],
+			[['g 1', 'g'], ['ungrouped'], ['g 2', 'g']]
+		],
+		[
+			'two interleaved groups and an ungrouped asset',
+			['g1', 'g2'],
+			[
+				['g1 1', 'g1'],
+				['g2 1', 'g2'],
+				['ungrouped'],
+				['g1 2', 'g1'],
+				['g2 2', 'g2']
+			]
+		]
+	];
+	for (const [label, groups, seedlings] of layouts) {
+		it(`sends every asset of a batch reissuing into ${label}`, async function () {
+			this.timeout(20_000);
+			const e = await env(1);
+			// The receiver learns each group from its published issuance.
+			const minter = new Minter({
+				...e.cfg,
+				wallet: e.wallet,
+				proofPublisher: e.cfg.courier!('universerpc://localhost:10029')
+			});
+			const groupKeys = new Map<string, Buffer>();
+			for (const g of groups) {
+				await minter.queue({
+					name: g,
+					type: AssetType.Normal,
+					amount: 1000n,
+					newGroup: true
+				});
+				const m = await minter.finalize({ feeRate: 1 });
+				await minter.waitForConfirmation(m.batchId);
+				const anchor = (await minter.listAssets()).find((a) => a.name === g)!;
+				groupKeys.set(g, Buffer.from(anchor.groupKey!, 'hex'));
+			}
+			for (const [name, g] of seedlings)
+				await minter.queue({
+					name,
+					type: AssetType.Normal,
+					amount: 100n,
+					...(g ? { groupKey: groupKeys.get(g)! } : {})
+				});
+			const m = await minter.finalize({ feeRate: 1 });
+			await minter.waitForConfirmation(m.batchId);
+			for (const [name] of seedlings) {
+				const a = (await e.freighter.listAssets()).find(
+					(r) => r.name === name && !r.spent
+				)!;
+				const addr = await e.receiver.createAddress({
+					genesis: decodeAsset(Buffer.from(a.asset, 'hex')).genesis,
+					...(a.groupKey ? { groupKey: Buffer.from(a.groupKey, 'hex') } : {}),
+					amount: 40n,
+					proofCourierAddr: 'universerpc://localhost:10029'
+				});
+				const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+				await e.freighter.waitForConfirmation(p.id);
+				await e.receiver.receive(addr);
+			}
+			const balanceOf = async (f: Freighter): Promise<Record<string, bigint>> =>
+				Object.fromEntries(
+					(await f.listBalances())
+						.filter((b) => seedlings.some(([name]) => name === b.name))
+						.map((b) => [b.name, b.balance])
+				);
+			const names = seedlings.map(([name]) => name);
+			expect(await balanceOf(e.freighter)).deep.equal(
+				Object.fromEntries(names.map((n) => [n, 60n]))
+			);
+			expect(await balanceOf(e.receiver)).deep.equal(
+				Object.fromEntries(names.map((n) => [n, 40n]))
+			);
+		});
+	}
 	it('reuses a V2 address and merges its distinct outpoint balances', async () => {
 		const e = await env(1);
 		const addr = await address(e, 400n, AddressVersion.V2);

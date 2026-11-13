@@ -13,6 +13,8 @@ import { verifyFile } from '../../src/proof/verify';
 import { VmErrorCode } from '../../src/vm/errors';
 import {
 	BatchState,
+	bip86ScriptKey,
+	keyFromRecord,
 	Minter,
 	TapgardenErrorCode,
 	validateSeedling,
@@ -407,6 +409,93 @@ describe('tapgarden minting', () => {
 		for (const f of files) {
 			expect(forbidden.test(fs.readFileSync(f, 'utf8')), f).to.equal(false);
 		}
+	});
+});
+
+describe('tapgarden reissuances into existing groups', () => {
+	const plain: Seedling = { name: 'plain', type: AssetType.Normal, amount: 7n };
+	const reissue = (name: string, groupKey: Buffer): Seedling => ({
+		...normal,
+		name,
+		amount: 5n,
+		groupKey
+	});
+
+	const newGroup = async (env: Env, name: string): Promise<Buffer> => {
+		const res = await mint(env, [{ ...normal, name, newGroup: true }]);
+		const anchor = (await env.minter.listAssets()).find(
+			(a) => a.assetId === res.assetIds[0].toString('hex')
+		)!;
+		return Buffer.from(anchor.groupKey!, 'hex');
+	};
+
+	// Every record of the batch holds the key its own seedling queued, and
+	// that key derives the record's script key.
+	const expectOwnDescriptors = async (
+		env: Env,
+		res: MintResult
+	): Promise<void> => {
+		const b = await env.minter.getBatch(res.batchId);
+		const records = (await env.minter.listAssets()).filter(
+			(a) => a.batchId === res.batchId
+		);
+		expect(records).to.have.length(b.seedlings.length);
+		for (const r of records) {
+			const seedling = b.seedlings.find((s) => s.name === r.name)!;
+			expect(r.scriptKeyDescriptor, r.name).to.deep.equal(seedling.scriptKey);
+			const desc = keyFromRecord(r.scriptKeyDescriptor!);
+			expect(await env.keys.isLocalKey(desc), r.name).to.equal(true);
+			expect(bip86ScriptKey(desc.pubKey).toString('hex'), r.name).to.equal(
+				r.scriptKey
+			);
+		}
+	};
+
+	it('stores each asset with its own script key when same-group seedlings are apart', async () => {
+		const env = newEnv();
+		const g = await newGroup(env, 'group');
+		const res = await mint(env, [reissue('g-1', g), plain, reissue('g-2', g)]);
+		expect(res.state).to.equal(BatchState.Finalized);
+		await expectOwnDescriptors(env, res);
+		await verifyAll(env, TransitionVersion.V1);
+	});
+
+	it('stores each asset with its own script key across two interleaved groups', async () => {
+		const env = newEnv();
+		const g1 = await newGroup(env, 'group-1');
+		const g2 = await newGroup(env, 'group-2');
+		const res = await mint(env, [
+			reissue('g1-1', g1),
+			reissue('g2-1', g2),
+			plain,
+			reissue('g1-2', g1),
+			reissue('g2-2', g2)
+		]);
+		expect(res.state).to.equal(BatchState.Finalized);
+		await expectOwnDescriptors(env, res);
+		await verifyAll(env, TransitionVersion.V1);
+	});
+
+	it('refuses to store a minted asset that matches no seedling', async () => {
+		const env = newEnv();
+		const g = await newGroup(env, 'group');
+		for (const s of [reissue('g-1', g), plain, reissue('g-2', g)]) {
+			await env.minter.queue(s);
+		}
+		const { batchId } = await env.minter.finalize({ feeRate: 1 });
+		const before = (await env.minter.listAssets()).length;
+		// Leaves the ungrouped asset's script key with no seedling.
+		const b = await env.minter.getBatch(batchId);
+		b.seedlings[1].scriptKey = b.seedlings[0].scriptKey;
+		await env.stores.batches.putBatch(b);
+		await expectCodeAsync(
+			env.minter.waitForConfirmation(batchId),
+			TapgardenErrorCode.MissingSeedling
+		);
+		expect(await env.minter.listAssets()).to.have.length(before);
+		expect((await env.minter.getBatch(batchId)).state).to.equal(
+			BatchState.Confirmed
+		);
 	});
 });
 
