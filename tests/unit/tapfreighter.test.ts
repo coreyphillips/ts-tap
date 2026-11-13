@@ -11,11 +11,14 @@ import {
 	UniverseRpcCourier
 } from '../../src/courier';
 import { isTapError } from '../../src/errors';
+import { ecc } from '../../src/crypto/keys';
+import { ProofErrorCode } from '../../src/proof/errors';
+import { computeTaprootScript } from '../../src/tapscript/tx';
 import { AddressVersion, type TapAddress } from '../../src/address';
 import { AssetType, type OutPoint } from '../../src/asset/types';
 import { decodeAsset } from '../../src/asset/codec';
 import { encodeTx, decodeTx, txid, type MsgTx } from '../../src/proof/tx';
-import type { AnchorTemplate } from '../../src/tapsend';
+import { TapsendErrorCode, type AnchorTemplate } from '../../src/tapsend';
 import {
 	Freighter,
 	memoryFreighterStores,
@@ -1538,6 +1541,74 @@ describe('tapfreighter cancellation', () => {
 		await store.putAsset(stale);
 		expect(await store.listAssets()).deep.equal([owned]);
 	});
+
+	const key = (n: number): Buffer =>
+		Buffer.from(ecc.pointFromScalar(Buffer.alloc(32, n), true) as Uint8Array);
+	for (const [name, internalKey, code] of [
+		['pays to another key', key(0x52), ProofErrorCode.InvalidAnchorOutput],
+		['has no internal key', undefined, TapsendErrorCode.MissingInternalKey]
+	] as const) {
+		it(`fails a send at VerifyPreBroadcast, never broadcast, when a funded P2TR output ${name}`, async () => {
+			const e = await env();
+			const held = trackFunding(e);
+			const fund = e.cfg.wallet.fundTransfer;
+			let faulty = true;
+			// A BTC change output the template describes wrongly. Only the
+			// output proofs look at it.
+			e.cfg.wallet.fundTransfer = async (
+				template,
+				feeRate,
+				id
+			): ReturnType<TransferWallet['fundTransfer']> => {
+				const funded = await fund(template, feeRate, id);
+				if (!faulty) return funded;
+				funded.template.tx.txOut.push({
+					value: 10_000n,
+					pkScript: computeTaprootScript(key(0x51).subarray(1))
+				});
+				funded.template.outputs.push({
+					...(internalKey ? { internalKey } : {}),
+					bip32Derivation: [],
+					trBip32Derivation: []
+				});
+				funded.psbt = encodeTx(funded.template.tx).toString('hex');
+				return funded;
+			};
+			const broadcast = e.cfg.wallet.broadcast.bind(e.wallet);
+			let broadcasts = 0;
+			e.cfg.wallet.broadcast = async (tx): Promise<void> => {
+				broadcasts++;
+				await broadcast(tx);
+			};
+			const p = await e.freighter.queueSend({
+				addresses: [await address(e, 400n)],
+				feeRate: 1
+			});
+			const error = await rejection(e.freighter.advance(p.id));
+			expect(isTapError(error, code), String(error)).equal(true);
+			expect((await e.freighter.getParcel(p.id)).state).equal(
+				SendState.VerifyPreBroadcast
+			);
+			expect(e.wallet.transferSigns).equal(1);
+			expect(broadcasts).equal(0);
+
+			expect((await e.freighter.cancel(p.id)).state).equal(SendState.Cancelled);
+			expect(await reserved(e)).deep.equal([]);
+			expect(held.size).equal(0);
+
+			faulty = false;
+			const addr = await address(e, 400n);
+			const next = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			expect(next.inputs!.map((a) => a.anchorOutPoint)).deep.equal(
+				(await e.freighter.getParcel(p.id)).inputs!.map((a) => a.anchorOutPoint)
+			);
+			await e.freighter.waitForConfirmation(next.id);
+			expect(e.wallet.broadcastTxids().size).equal(2);
+			await e.receiver.receive(addr);
+			expect((await e.receiver.listBalances())[0].balance).equal(400n);
+			expect((await e.freighter.listBalances())[0].balance).equal(600n);
+		});
+	}
 
 	it('cancels a failed send even when the asset store cannot release', async () => {
 		const e = await env();

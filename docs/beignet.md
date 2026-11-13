@@ -221,6 +221,11 @@ first, in case it left the mempool. Proof delivery
 occurs after confirmation and can be retried independently of the Bitcoin
 transaction.
 
+Every output proof of a send, and every minting proof of a batch, is built
+and verified before its transaction is broadcast. Proofs that cannot be
+built, such as when the funded template describes a P2TR output with the
+wrong internal key, fail the send or mint while it can still be cancelled.
+
 A `send` or `burn` that fails before broadcast is cancelled before the error
 reaches the caller. Its asset reservation and fee inputs are released, and
 `resume` never sends it, so sending again cannot pay twice. A failure at or

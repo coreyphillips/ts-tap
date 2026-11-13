@@ -32,7 +32,7 @@ import {
 	type TaprootProof,
 	type TapscriptProof
 } from './taproot';
-import type { BlockHeader, MsgTx } from './tx';
+import { txid, type BlockHeader, type MsgTx } from './tx';
 
 /**
  * One P2TR output of an anchor transaction as its creator knows it. An output
@@ -59,6 +59,24 @@ export interface AnchorBlock {
 	/** Index of the anchor transaction in `transactions`. */
 	txIndex?: number;
 }
+
+/**
+ * A block holding `tx` alone, for building its proofs before it confirms.
+ * The header is on no chain, so the proofs only verify with chain checks
+ * skipped.
+ */
+export const placeholderBlock = (tx: MsgTx): AnchorBlock => ({
+	header: {
+		version: 0,
+		prevBlock: Buffer.alloc(32),
+		merkleRoot: txid(tx),
+		timestamp: 0,
+		bits: 0,
+		nonce: 0
+	},
+	height: 0,
+	txMerkleProof: { nodes: [], bits: [] }
+});
 
 const invalidAnchor = (msg: string): TapError =>
 	new TapError(ProofErrorCode.InvalidAnchorOutput, msg);
