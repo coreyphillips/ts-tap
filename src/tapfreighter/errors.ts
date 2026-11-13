@@ -5,6 +5,8 @@ export const TapfreighterErrorCode = {
 	InsufficientBalance: 'tapfreighter.insufficient_balance',
 	MissingDerivation: 'tapfreighter.missing_derivation',
 	ProofNotFound: 'tapfreighter.proof_not_found',
+	/** More than one anchor holds the asset ID and script key, so an export must name one. */
+	AmbiguousProof: 'tapfreighter.ambiguous_proof',
 	InvalidProof: 'tapfreighter.invalid_proof',
 	InvalidRequest: 'tapfreighter.invalid_request',
 	InvalidAnchor: 'tapfreighter.invalid_anchor',

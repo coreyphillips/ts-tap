@@ -45,7 +45,11 @@ export interface TransferWallet {
 	broadcast(tx: MsgTx): Promise<void>;
 	/** Idempotently release fee inputs owned by this flow, without releasing asset anchors. */
 	releaseFunding?(reservationId: string): Promise<void>;
-	/** Optional wallet coin-selection protection for a confirmed asset anchor. */
+	/**
+	 * Exclude an asset anchor from ordinary wallet coin selection. Called
+	 * right after each broadcast of the transfer that creates it, before it
+	 * confirms, and possibly again later. Must be idempotent.
+	 */
 	protectAnchor?(anchorOutPoint: string): Promise<void>;
 	releaseAnchor?(anchorOutPoint: string): Promise<void>;
 }

@@ -84,7 +84,11 @@ export interface WalletAnchor {
 	broadcast(tx: MsgTx): Promise<void>;
 	/** Idempotently release fee inputs owned by this flow, without releasing asset anchors. */
 	releaseFunding?(reservationId: string): Promise<void>;
-	/** Exclude a confirmed asset anchor from ordinary wallet coin selection. */
+	/**
+	 * Exclude an asset anchor from ordinary wallet coin selection. Called
+	 * right after each broadcast of the transaction that creates it, before
+	 * it confirms, and possibly again later. Must be idempotent.
+	 */
 	protectAnchor?(anchorOutPoint: string): Promise<void>;
 }
 
@@ -233,17 +237,22 @@ export interface AssetStore {
 	releaseAssets?(parcelId: string): Promise<void>;
 }
 
+/**
+ * One proof file per asset ID, script key and anchor outpoint (`txid:index`).
+ * A passive asset keeps its asset ID and script key when it moves, so the
+ * outpoint is needed to tell its files apart.
+ */
 export interface ProofStore {
 	putProofFile(
 		assetId: string,
 		scriptKey: string,
 		file: Buffer,
-		anchorOutPoint?: string
+		anchorOutPoint: string
 	): Promise<void>;
 	getProofFile(
 		assetId: string,
 		scriptKey: string,
-		anchorOutPoint?: string
+		anchorOutPoint: string
 	): Promise<Buffer | undefined>;
 }
 

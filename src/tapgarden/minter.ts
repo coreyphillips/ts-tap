@@ -43,6 +43,7 @@ import {
 import type { VerifierContext } from '../proof/verifier';
 import { verifyFile } from '../proof/verify';
 import { computeTaprootScript } from '../tapscript/tx';
+import { exportAnchors } from './anchors';
 import { TapgardenErrorCode } from './errors';
 import {
 	bip86ScriptKey,
@@ -372,19 +373,33 @@ export class Minter {
 		return [...by.values()];
 	}
 
-	/** The encoded proof file of an asset held at `scriptKey`. */
-	async exportProof(assetId: Buffer, scriptKey: Buffer): Promise<Buffer> {
+	/**
+	 * The encoded proof file of an asset held at `scriptKey`. Without
+	 * `anchorOutPoint` it is the file of the one unspent record, and
+	 * AmbiguousProof is thrown when several records could be meant.
+	 */
+	async exportProof(
+		assetId: Buffer,
+		scriptKey: Buffer,
+		anchorOutPoint?: string
+	): Promise<Buffer> {
+		const key = `${hex(assetId)}:${hex(scriptKey)}`;
+		let op = anchorOutPoint;
+		if (op === undefined) {
+			const ops = await exportAnchors(
+				this.stores.assets,
+				hex(assetId),
+				hex(scriptKey)
+			);
+			if (ops.length > 1) fail(TapgardenErrorCode.AmbiguousProof, key);
+			op = ops[0] ?? fail(TapgardenErrorCode.ProofNotFound, key);
+		}
 		const f = await this.stores.proofs.getProofFile(
 			hex(assetId),
-			hex(scriptKey)
+			hex(scriptKey),
+			op
 		);
-		if (!f) {
-			return fail(
-				TapgardenErrorCode.ProofNotFound,
-				`${hex(assetId)}:${hex(scriptKey)}`
-			);
-		}
-		return f;
+		return f ?? fail(TapgardenErrorCode.ProofNotFound, `${key}:${op}`);
 	}
 
 	/** What {@link verifyFile} needs, backed by the chain bridge and the asset store. */
@@ -430,7 +445,7 @@ export class Minter {
 				case BatchState.Broadcast:
 					// The transaction may have left the mempool since a previous
 					// call sent it, and nothing else sends it again.
-					if (!sent) await this.cfg.wallet.broadcast(this.signedTx(b));
+					if (!sent) await this.publish(b);
 					await this.confirm(b);
 					break;
 				case BatchState.Confirmed:
@@ -601,9 +616,23 @@ export class Minter {
 			g.signedTx = hex(encodeTx(tx));
 			await this.save(b);
 		}
-		await this.cfg.wallet.broadcast(decodeTx(unhex(g.signedTx)));
+		await this.publish(b);
 		b.state = BatchState.Broadcast;
 		await this.save(b);
+	}
+
+	// A wallet that sees the new anchor could spend it before its proofs are
+	// stored, so it is protected as soon as it is broadcast. A batch with a
+	// signed transaction cannot be cancelled, so there is no abandon to undo.
+	private async publish(b: MintBatch): Promise<void> {
+		const tx = this.signedTx(b);
+		await this.cfg.wallet.broadcast(tx);
+		await this.cfg.wallet.protectAnchor?.(
+			formatOutPoint({
+				hash: txid(tx),
+				index: this.genesisOf(b).anchorOutputIndex
+			})
+		);
 	}
 
 	private signedTx(b: MintBatch): MsgTx {

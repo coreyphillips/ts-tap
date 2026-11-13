@@ -95,10 +95,10 @@ export class MemoryProofStore implements ProofStore {
 		assetId: string,
 		scriptKey: string,
 		file: Buffer,
-		anchorOutPoint?: string
+		anchorOutPoint: string
 	): Promise<void> {
 		this.files.set(
-			`${assetId}:${scriptKey}:${anchorOutPoint ?? ''}`,
+			`${assetId}:${scriptKey}:${anchorOutPoint}`,
 			Buffer.from(file)
 		);
 	}
@@ -106,15 +106,9 @@ export class MemoryProofStore implements ProofStore {
 	async getProofFile(
 		assetId: string,
 		scriptKey: string,
-		anchorOutPoint?: string
+		anchorOutPoint: string
 	): Promise<Buffer | undefined> {
-		const prefix = `${assetId}:${scriptKey}:`;
-		const f =
-			anchorOutPoint === undefined
-				? [...this.files.entries()]
-						.filter(([k]) => k.startsWith(prefix))
-						.pop()?.[1]
-				: this.files.get(`${prefix}${anchorOutPoint}`);
+		const f = this.files.get(`${assetId}:${scriptKey}:${anchorOutPoint}`);
 		return f && Buffer.from(f);
 	}
 }
