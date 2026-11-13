@@ -101,13 +101,14 @@ Each of these is one `write` call, so after a crash either all of it is
 there or none of it:
 
 - `putAsset`: the record and every index entry it gains or loses. An
-  upsert keeps `spent` once set, and keeps the stored `reservedBy` while the
-  record is unspent.
-- `reserveAssets`: every expected record with `reservedBy` set, and their
-  index entries. Nothing is written if any record is missing, spent,
+  upsert keeps `spent` once set, and keeps the stored `reservedBy` and
+  `reservedAt` while the record is unspent.
+- `reserveAssets`: every expected record with `reservedBy` and `reservedAt`
+  set, and their index entries. A record the parcel already holds keeps its
+  first `reservedAt`. Nothing is written if any record is missing, spent,
   watch-only, changed, or held by another parcel.
-- `releaseAssets`: every record the parcel holds, with `reservedBy` cleared,
-  and their index entries.
+- `releaseAssets`: every record the parcel holds, with `reservedBy` and
+  `reservedAt` cleared, and their index entries.
 - `putParcel` and `putReceive`: the record and the index entries it gains
   or loses.
 - `reserveNext`: the counter, before the index is returned.

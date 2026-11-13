@@ -19,5 +19,9 @@ export const TapfreighterErrorCode = {
 	/** The parcel was cancelled and will never be sent. */
 	ParcelCancelled: 'tapfreighter.parcel_cancelled',
 	/** The parcel reached Broadcast, so its transaction may be on the network. */
-	NotCancellable: 'tapfreighter.not_cancellable'
+	NotCancellable: 'tapfreighter.not_cancellable',
+	/** An input the caller named cannot be spent. The detail says which and why. */
+	InputUnavailable: 'tapfreighter.input_unavailable',
+	/** Another send took the inputs after this parcel's reservation expired. */
+	LeaseExpired: 'tapfreighter.lease_expired'
 } as const;

@@ -104,10 +104,11 @@ const getAsset = async (
 const reserve = (
 	s: FreighterStores,
 	parcelId: string,
-	rows: readonly OwnedAssetRecord[]
+	rows: readonly OwnedAssetRecord[],
+	reservedAt?: number
 ): Promise<boolean> => {
 	if (!s.assets.reserveAssets) return fail('reserveAssets is missing');
-	return s.assets.reserveAssets(parcelId, rows);
+	return s.assets.reserveAssets(parcelId, rows, reservedAt);
 };
 const release = async (s: FreighterStores, parcelId: string): Promise<void> => {
 	if (!s.assets.releaseAssets) fail('releaseAssets is missing');
@@ -607,6 +608,36 @@ export const storeConformanceChecks = (
 						owners.get(assetKey(a)),
 						`owner of ${a.name}`
 					);
+			}
+		),
+		c(
+			'reserveAssets records when it reserved, until releaseAssets clears it',
+			async ({ stores }) => {
+				const a = asset(1, 1);
+				await stores.assets.putAsset(a);
+				check(await reserve(stores, 'p', [a], 1000), 'refused a valid set');
+				same((await getAsset(stores, a))?.reservedAt, 1000, 'reservedAt');
+				check(
+					await reserve(stores, 'p', [a], 2000),
+					'refused the same set again for the same parcel'
+				);
+				same(
+					(await getAsset(stores, a))?.reservedAt,
+					1000,
+					'reservedAt after reserving again for the same parcel'
+				);
+				await stores.assets.putAsset({ ...a, reservedAt: 5 });
+				same(
+					(await getAsset(stores, a))?.reservedAt,
+					1000,
+					'reservedAt after a put naming another time'
+				);
+				await release(stores, 'p');
+				same(
+					await getAsset(stores, a),
+					a,
+					'record released, reservedAt cleared'
+				);
 			}
 		),
 		c(

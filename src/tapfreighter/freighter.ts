@@ -113,6 +113,12 @@ import {
 import { TapfreighterErrorCode as E } from './errors';
 import { parcelMatches, receiveMatches } from './query';
 import {
+	consolidationOrder,
+	isSelectionStrategy,
+	orderCandidates,
+	SelectionStrategy
+} from './selection';
+import {
 	addressView,
 	burnView,
 	receiveView,
@@ -128,6 +134,8 @@ import {
 	ReceiveState,
 	SendState,
 	type BurnRequest,
+	type CoinSelection,
+	type ConsolidateRequest,
 	type CreateAddressRequest,
 	type FlowCourier,
 	type FreighterConfig,
@@ -199,6 +207,23 @@ const byCreation = (
 	y: { createdAt?: number }
 ): number => (x.createdAt ?? 0) - (y.createdAt ?? 0);
 
+/** A JSON copy of a valid selection, so the parcel stores what was checked. */
+const checkSelection = (
+	s: CoinSelection | undefined
+): { selection?: CoinSelection } => {
+	if (!s) return {};
+	if (s.strategy !== undefined && !isSelectionStrategy(s.strategy))
+		fail(E.InvalidRequest, `unknown selection strategy ${String(s.strategy)}`);
+	if (s.inputs && s.inputs.length === 0)
+		fail(E.InvalidRequest, 'an empty input list names nothing to spend');
+	for (const ref of s.inputs ?? []) {
+		const op = typeof ref === 'string' ? ref : ref.anchorOutPoint;
+		if (!/^[0-9a-f]{64}:\d+$/.test(op))
+			fail(E.InvalidRequest, `input ${op} is not a txid:index outpoint`);
+	}
+	return { selection: JSON.parse(JSON.stringify(s)) as CoinSelection };
+};
+
 type ReservingAssetStore = AssetStore &
 	Required<Pick<AssetStore, 'reserveAssets' | 'releaseAssets'>>;
 
@@ -214,6 +239,11 @@ export class Freighter {
 	private readonly safeDepth: number;
 	constructor(private readonly cfg: FreighterConfig) {
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
+		if (
+			cfg.reservationLeaseMs !== undefined &&
+			!(Number.isFinite(cfg.reservationLeaseMs) && cfg.reservationLeaseMs >= 0)
+		)
+			fail(E.InvalidRequest, 'reservationLeaseMs');
 		this.depth = checkDepth(
 			cfg.minConfirmations ?? defaultMinConfirmations(cfg.network),
 			'minConfirmations'
@@ -418,7 +448,8 @@ export class Freighter {
 				state: SendState.StartHandleAddrParcel,
 				addresses: req.addresses.map(encodeAddress),
 				...(req.amounts ? { amounts: req.amounts.map(String) } : {}),
-				feeRate: req.feeRate
+				feeRate: req.feeRate,
+				...checkSelection(req.selection)
 			};
 			return this.enqueue(p);
 		});
@@ -459,10 +490,82 @@ export class Freighter {
 				state: SendState.StartHandleAddrParcel,
 				addresses: [],
 				feeRate: req.feeRate,
-				burn: { assetId: hex(req.assetId), amount: req.amount.toString() }
+				burn: { assetId: hex(req.assetId), amount: req.amount.toString() },
+				...checkSelection(req.selection)
 			};
 			return this.enqueue(p);
 		});
+	}
+	/**
+	 * Enqueues a consolidation: a send to this wallet that merges the
+	 * smallest unspent UTXOs of one asset, up to maxInputs, into one output.
+	 * Each merged UTXO's proof history rides along as an additional input of
+	 * the new proof file, so its size is about the sum of the merged files.
+	 */
+	queueConsolidate(req: ConsolidateRequest): Promise<SendParcel> {
+		return this.locked(async () => {
+			if (
+				req.assetId.length !== 32 ||
+				!Number.isFinite(req.feeRate) ||
+				req.feeRate <= 0
+			)
+				fail(E.InvalidRequest);
+			if (
+				req.maxInputs !== undefined &&
+				(!Number.isInteger(req.maxInputs) || req.maxInputs < 2)
+			)
+				fail(E.InvalidRequest, 'maxInputs must be an integer of at least 2');
+			const p: SendParcel = {
+				id: await this.newParcelId(),
+				state: SendState.StartHandleAddrParcel,
+				addresses: [],
+				feeRate: req.feeRate,
+				consolidate: {
+					assetId: hex(req.assetId),
+					...(req.maxInputs !== undefined ? { maxInputs: req.maxInputs } : {})
+				}
+			};
+			return this.enqueue(p);
+		});
+	}
+	/** Consolidates through broadcast, cancelling one that fails before Broadcast. */
+	async consolidate(req: ConsolidateRequest): Promise<SendParcel> {
+		return this.dispatch((await this.queueConsolidate(req)).id);
+	}
+	/**
+	 * Frees the anchor at `anchorOutPoint` from every send that holds it, for
+	 * manual recovery. A parcel short of Broadcast is cancelled. A reservation
+	 * naming a parcel that no longer exists is cleared. Refuses, changing
+	 * nothing, when a holder has reached Broadcast. Returns the parcel IDs it
+	 * released.
+	 */
+	async releaseLease(anchorOutPoint: string): Promise<string[]> {
+		const holders = new Set<string>();
+		for (const a of await queryAssets(this.stores.assets, {
+			anchorOutPoint,
+			unspentOnly: true
+		}))
+			if (a.reservedBy) holders.add(a.reservedBy);
+		for (const x of await this.parcelsWhere({ activeOnly: true }))
+			if (x.inputs?.some((a) => a.anchorOutPoint === anchorOutPoint))
+				holders.add(x.id);
+		const ids = [...holders].sort();
+		const parcels = new Map<string, SendParcel | undefined>();
+		for (const id of ids) {
+			const x = await this.stores.parcels.getParcel(id);
+			if (
+				x &&
+				x.state !== SendState.Cancelled &&
+				x.state >= SendState.Broadcast
+			)
+				fail(E.NotCancellable, `${id} state ${x.state}`);
+			parcels.set(id, x);
+		}
+		for (const id of ids) {
+			if (parcels.get(id)) await this.cancel(id);
+			else await this.locked(() => this.reservations().releaseAssets(id));
+		}
+		return ids;
 	}
 	/** Burns through broadcast, cancelling a burn that fails before Broadcast. */
 	async burn(req: BurnRequest): Promise<SendParcel> {
@@ -564,6 +667,10 @@ export class Freighter {
 					await this.save(p);
 					break;
 				case SendState.VirtualCommitmentSelect:
+					// Under this parcel's lock and not the wallet's, since it takes
+					// other parcels' locks. A parcel at this stage holds no
+					// reservation, so no parcel expiring leases waits on this one.
+					await this.expireLeases(p);
 					await this.locked(() => this.select(p));
 					break;
 				case SendState.VirtualSign:
@@ -740,11 +847,14 @@ export class Freighter {
 			return changed;
 		});
 	}
-	private async select(p: SendParcel): Promise<void> {
-		const addrs = p.addresses.map((a) => decodeAddress(a));
+	/** What the parcel must spend, by asset ID or `group:<key>`. */
+	private needs(p: SendParcel): Map<string, bigint> {
 		const needs = new Map<string, bigint>();
 		if (p.burn) needs.set(p.burn.assetId, BigInt(p.burn.amount));
-		for (const [index, a] of addrs.entries()) {
+		if (p.consolidate) needs.set(p.consolidate.assetId, 0n);
+		for (const [index, a] of p.addresses
+			.map((x) => decodeAddress(x))
+			.entries()) {
 			const k =
 				a.groupKey && a.assetId.equals(Buffer.alloc(32))
 					? `group:${hex(a.groupKey)}`
@@ -754,6 +864,11 @@ export class Freighter {
 				(needs.get(k) ?? 0n) + (p.amounts ? BigInt(p.amounts[index]) : a.amount)
 			);
 		}
+		return needs;
+	}
+	private async candidates(
+		needs: Map<string, bigint>
+	): Promise<OwnedAssetRecord[]> {
 		const candidates = new Map<string, OwnedAssetRecord>();
 		for (const id of needs.keys())
 			for (const a of await queryAssets(
@@ -763,23 +878,75 @@ export class Freighter {
 					: { assetId: id, unspentOnly: true }
 			))
 				candidates.set(recordKey(a), a);
-		const reserved = await this.heldAnchors(p.id);
-		const eligible = [...candidates.values()]
-			.filter(
-				(a) =>
-					!reserved.has(a.anchorOutPoint) &&
-					!a.spent &&
-					!a.watchOnly &&
-					(!a.reservedBy || a.reservedBy === p.id) &&
-					(a.scriptKeyType !== undefined
-						? !isUnspendableScriptKeyType(a.scriptKeyType)
-						: !isPrunable(decodeAsset(unhex(a.asset))))
+		// Store order must not decide anything that follows.
+		return [...candidates.values()].sort((a, b) =>
+			recordKey(a) < recordKey(b) ? -1 : recordKey(a) > recordKey(b) ? 1 : 0
+		);
+	}
+	/**
+	 * Cancels every other parcel short of Broadcast whose lease on an anchor
+	 * this parcel could spend has expired, so selection can take it. Runs
+	 * under this parcel's lock.
+	 */
+	private async expireLeases(p: SendParcel): Promise<void> {
+		const lease = this.cfg.reservationLeaseMs;
+		if (lease === undefined) return;
+		const wanted = new Set(
+			(await this.candidates(this.needs(p))).map((a) => a.anchorOutPoint)
+		);
+		const now = Date.now();
+		for (const x of await this.parcelsWhere({ activeOnly: true })) {
+			if (
+				x.id === p.id ||
+				x.state >= SendState.Broadcast ||
+				!x.inputs?.some((a) => wanted.has(a.anchorOutPoint))
 			)
-			// An anchor marked spentExternally is checked again only when the
-			// others fall short, in case its spend has left the mempool.
-			.sort(
-				(a, b) => Number(!!a.spentExternally) - Number(!!b.spentExternally)
+				continue;
+			// A selection saved but never reserved leases from its last write.
+			let since = x.updatedAt ?? x.createdAt ?? now;
+			for (const input of x.inputs) {
+				const a = await this.asset(input);
+				if (a?.reservedBy === x.id && a.reservedAt !== undefined)
+					since = Math.min(since, a.reservedAt);
+			}
+			if (now - since < lease) continue;
+			await this.locked(
+				() =>
+					this.abandon(
+						x.id,
+						false,
+						new TapError(E.LeaseExpired, `reserved since ${since}`)
+					),
+				`send:${x.id}`
 			);
+		}
+	}
+	private async select(p: SendParcel): Promise<void> {
+		const addrs = p.addresses.map((a) => decodeAddress(a));
+		const needs = this.needs(p);
+		const candidates = await this.candidates(needs);
+		const reserved = await this.heldAnchors(p.id);
+		const excluded = new Set(p.selection?.excludeScriptKeyTypes ?? []);
+		/** Why a record cannot be spent, or undefined when it can. */
+		const unavailable = (a: OwnedAssetRecord): string | undefined => {
+			if (reserved.has(a.anchorOutPoint)) return 'held by another send';
+			if (a.spent) return 'spent';
+			if (a.watchOnly) return 'watch-only';
+			if (a.reservedBy && a.reservedBy !== p.id)
+				return `reserved by send ${a.reservedBy}`;
+			if (
+				a.scriptKeyType !== undefined
+					? isUnspendableScriptKeyType(a.scriptKeyType)
+					: isPrunable(decodeAsset(unhex(a.asset)))
+			)
+				return 'unspendable script key';
+			if (a.scriptKeyType !== undefined && excluded.has(a.scriptKeyType))
+				return `script key type ${a.scriptKeyType} is excluded`;
+			return undefined;
+		};
+		const eligible = candidates.filter((a) => !unavailable(a));
+		const matches = (id: string, a: OwnedAssetRecord): boolean =>
+			id.startsWith('group:') ? a.groupKey === id.slice(6) : a.assetId === id;
 		// Each candidate's anchor is checked before it counts, so one spent
 		// outside this wallet is skipped and marked instead of failing the send.
 		const live = new Map<string, boolean>();
@@ -798,22 +965,82 @@ export class Freighter {
 			return true;
 		};
 		const selected: OwnedAssetRecord[] = [];
-		for (const [id, need] of needs) {
-			let total = 0n;
-			for (const a of eligible) {
-				if (
-					id.startsWith('group:')
-						? a.groupKey !== id.slice(6)
-						: a.assetId !== id
-				)
-					continue;
-				if (selected.some((s) => recordKey(s) === recordKey(a))) continue;
-				if (!(await usable(a))) continue;
-				selected.push(a);
-				total += BigInt(a.amount);
-				if (total >= need) break;
+		const has = (a: OwnedAssetRecord): boolean =>
+			selected.some((s) => recordKey(s) === recordKey(a));
+		const named = p.selection?.inputs;
+		if (named) {
+			for (const ref of named) {
+				const label = typeof ref === 'string' ? ref : recordKey(ref);
+				const at = candidates.filter((a) =>
+					typeof ref === 'string'
+						? a.anchorOutPoint === ref
+						: recordKey(a) === recordKey(ref)
+				);
+				if (at.length === 0)
+					fail(
+						E.InputUnavailable,
+						`${label}: holds no unspent record of the asset being sent`
+					);
+				for (const a of at) {
+					const why =
+						unavailable(a) ??
+						(has(a) || (await usable(a)) ? undefined : 'anchor spent on chain');
+					if (why) fail(E.InputUnavailable, `${recordKey(a)}: ${why}`);
+					if (!has(a)) selected.push(a);
+				}
 			}
-			if (total < need) fail(E.InsufficientBalance, id);
+			for (const [id, need] of needs) {
+				const total = selected
+					.filter((a) => matches(id, a))
+					.reduce((t, a) => t + BigInt(a.amount), 0n);
+				if (total < need)
+					fail(
+						E.InsufficientBalance,
+						`named inputs hold ${total} of the ${need} needed of ${id}`
+					);
+			}
+		} else if (p.consolidate) {
+			const max = p.consolidate.maxInputs ?? Infinity;
+			for (const a of consolidationOrder(eligible)) {
+				if (selected.length >= max) break;
+				if (await usable(a)) selected.push(a);
+			}
+			if (selected.length < 2)
+				fail(
+					E.InvalidRequest,
+					`${selected.length} spendable UTXO of ${p.consolidate.assetId}, nothing to consolidate`
+				);
+		} else {
+			const strategy =
+				p.selection?.strategy ?? SelectionStrategy.SmallestSufficient;
+			const passive = new Map<string, number>();
+			if (strategy === SelectionStrategy.FewestPassive)
+				for (const op of new Set(eligible.map((a) => a.anchorOutPoint)))
+					passive.set(
+						op,
+						(
+							await queryAssets(this.stores.assets, {
+								anchorOutPoint: op,
+								unspentOnly: true
+							})
+						).length - 1
+					);
+			for (const [id, need] of needs) {
+				let total = 0n;
+				const pool = eligible.filter((a) => matches(id, a) && !has(a));
+				for (const a of orderCandidates(
+					pool,
+					need,
+					strategy,
+					(r) => passive.get(r.anchorOutPoint) ?? 0
+				)) {
+					if (!(await usable(a))) continue;
+					selected.push(a);
+					total += BigInt(a.amount);
+					if (total >= need) break;
+				}
+				if (total < need) fail(E.InsufficientBalance, id);
+			}
 		}
 		const chosen = selected.map((a) => ({
 			proof: proofs.get(recordKey(a))!,
@@ -823,18 +1050,37 @@ export class Freighter {
 				: {})
 		}));
 		let template: VPacket;
-		if (p.burn) {
+		if (p.burn || p.consolidate) {
 			const key = await this.cfg.keyRing.deriveNextKey(
 				TAPROOT_ASSETS_KEY_FAMILY
 			);
+			const id = (p.burn ?? p.consolidate)!.assetId;
+			const amount = p.burn
+				? BigInt(p.burn.amount)
+				: selected.reduce((t, a) => t + BigInt(a.amount), 0n);
+			// A consolidated output is this wallet's, so it carries the key's
+			// derivation for storeProofs to record it as owned.
+			const scriptKey = p.burn
+				? { pubKey: bip86ScriptKey(key.pubKey) }
+				: {
+						pubKey: bip86ScriptKey(key.pubKey),
+						tweakedScriptKey: {
+							rawKey: toPsbtKeyDescriptor(key),
+							tweak: Buffer.alloc(0)
+						}
+				  };
 			template = forInteractiveSend(
-				unhex(p.burn.assetId),
-				BigInt(p.burn.amount),
-				{ pubKey: bip86ScriptKey(key.pubKey) },
+				unhex(id),
+				amount,
+				scriptKey,
 				0n,
 				0n,
 				0,
-				toPsbtKeyDescriptor(key),
+				toPsbtKeyDescriptor(
+					p.burn
+						? key
+						: await this.cfg.keyRing.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY)
+				),
 				chosen[0].proof.asset.version,
 				this.hrp
 			);
@@ -936,7 +1182,10 @@ export class Freighter {
 		if (
 			!(await this.reservations().reserveAssets(
 				p.id,
-				(p.inputs ?? []).filter((a) => !isPrunable(decodeAsset(unhex(a.asset))))
+				(p.inputs ?? []).filter(
+					(a) => !isPrunable(decodeAsset(unhex(a.asset)))
+				),
+				Date.now()
 			))
 		)
 			fail(
@@ -1309,7 +1558,8 @@ export class Freighter {
 			await this.stores.assets.putAsset({
 				...a,
 				spent: true,
-				reservedBy: undefined
+				reservedBy: undefined,
+				reservedAt: undefined
 			});
 		for (const a of records) {
 			await this.stores.assets.putAsset(a);

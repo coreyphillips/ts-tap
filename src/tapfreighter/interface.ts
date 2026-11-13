@@ -5,6 +5,8 @@ import type { AnchorBlock } from '../proof/create';
 import type { MsgTx } from '../proof/tx';
 import type { AnchorTemplate } from '../tapsend/send';
 import type { FlowLock } from '../tapgarden/lock';
+import type { ScriptKeyType } from '../asset/script-key';
+import type { SelectionStrategy } from './selection';
 import type {
 	ChainBridge,
 	KeyRecord,
@@ -112,6 +114,10 @@ export interface SendParcel {
 	/** sat/vB, not tapd's sat/kw. */
 	feeRate: number;
 	burn?: { assetId: string; amount: string };
+	/** Set for a consolidation: a self-send merging UTXOs of one asset. */
+	consolidate?: { assetId: string; maxInputs?: number };
+	/** How the send chooses its inputs, as requested. */
+	selection?: CoinSelection;
 	/** Serialized packets retain input proofs and public key derivations. */
 	packets?: string[];
 	/**
@@ -281,6 +287,35 @@ export interface FreighterConfig {
 	courier?: (uri: string) => FlowCourier;
 	/** Resolves group anchors when importing a reissuance into a fresh store. */
 	groupProofResolver?: (groupKey: string) => Promise<Buffer>;
+	/**
+	 * Milliseconds a send's reservation holds its inputs. Before selecting,
+	 * a send cancels every other parcel short of Broadcast whose lease has
+	 * expired and holds an anchor with the asset being sent. A parcel being
+	 * advanced is waited for first, and one that reaches Broadcast is kept.
+	 * Unset, reservations never expire and only cancel() or releaseLease()
+	 * frees them.
+	 */
+	reservationLeaseMs?: number;
+}
+/**
+ * One input a caller names: an anchor outpoint (`txid:index`), meaning every
+ * record of the asset being sent at that anchor, or one record.
+ */
+export type InputRef =
+	| string
+	| { assetId: string; scriptKey: string; anchorOutPoint: string };
+/** Every field survives JSON, as the parcel stores it. */
+export interface CoinSelection {
+	/** SelectionStrategy.SmallestSufficient by default. */
+	strategy?: SelectionStrategy;
+	/**
+	 * Spend exactly these and nothing else. A named input that cannot be
+	 * spent, or names too little, fails the send rather than being replaced.
+	 * Other assets on their anchors still move with them as passive assets.
+	 */
+	inputs?: InputRef[];
+	/** Never spend records of these script key types. */
+	excludeScriptKeyTypes?: ScriptKeyType[];
 }
 export type CreateAddressRequest = Omit<
 	NewAddressParams,
@@ -292,10 +327,19 @@ export interface SendRequest {
 	amounts?: bigint[];
 	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
+	selection?: CoinSelection;
 }
 export interface BurnRequest {
 	assetId: Buffer;
 	amount: bigint;
+	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
+	feeRate: number;
+	selection?: CoinSelection;
+}
+export interface ConsolidateRequest {
+	assetId: Buffer;
+	/** Merge at most this many UTXOs, smallest first. All of them by default. */
+	maxInputs?: number;
 	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
 }
