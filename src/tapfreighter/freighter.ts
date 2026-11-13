@@ -2030,6 +2030,7 @@ export class Freighter {
 		groupProofs: readonly Buffer[] = []
 	): Promise<OwnedAssetRecord> {
 		const file = decodeFile(bytes);
+		const tip = await this.cfg.chain.currentHeight();
 		const {
 			snapshots: [snapshot]
 		} = await this.verifyFiles([file], groupProofs.map(decodeFile));
@@ -2060,7 +2061,7 @@ export class Freighter {
 		);
 		this.verified.set(this.cacheKey(bytes), {
 			snapshot,
-			anchors: fileAnchors(file)
+			anchors: markBuried(fileAnchors(file), tip, this.safeDepth)
 		});
 		return record;
 	}

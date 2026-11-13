@@ -8,8 +8,8 @@ export interface ChainOptions {
 	timeoutMs?: number;
 	/**
 	 * A header fetched with at least this many confirmations is reused
-	 * instead of fetched again. Default 6. Shallower headers are always
-	 * fetched.
+	 * instead of fetched again. Default 6, or `reorgSafeDepth` when set
+	 * through `createBeignetAdapter`. Shallower headers are always fetched.
 	 */
 	headerCacheDepth?: number;
 }

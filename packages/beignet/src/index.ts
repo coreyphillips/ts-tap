@@ -66,7 +66,11 @@ export const createBeignetAdapter = (
 	const keyIndexes = options.keyIndexes ?? new MemoryKeyIndexStore();
 	const keys = new BeignetKeys(wallet, keyIndexes);
 	const anchor = new BeignetWallet(wallet, keys, options);
-	const chain = new BeignetChain(wallet, options);
+	// A header cached shallower than reorgSafeDepth hides a reorg from repairProofs().
+	const chain = new BeignetChain(wallet, {
+		...options,
+		headerCacheDepth: options.headerCacheDepth ?? options.reorgSafeDepth
+	});
 	const network =
 		wallet.network === 'bitcoin'
 			? 'mainnet'
