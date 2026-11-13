@@ -35,8 +35,8 @@ interoperability checks. It fails if an assertion fails. It leaves the stack
 running; `npm run regtest:stop` stops it without deleting its volumes.
 The tapd image includes a small mailbox WebSocket routing fix, documented
 in the walkthrough; protocol rules and the test-vector pin are unchanged.
-Stock tapd lacks that fix, so receiving to a V2 address needs a courier
-running the patched tapd ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).
+Stock tapd lacks that fix, so receiving to a V2 address only works through a
+courier running the patched tapd ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).
 
 ```ts
 import { asset } from 'ts-tap';
@@ -167,6 +167,15 @@ the wallet's UTXO list ([#60](https://github.com/coreyphillips/ts-tap/issues/60)
 - `hashmail` addresses still decode for protocol compatibility, but attempts
   to deliver or fetch their proofs fail with a stable error. Configure tapd
   and new addresses with `universerpc` or `authmailbox+universerpc`.
+- Receiving to a V2 address does not work through a courier running stock
+  tapd, including upstream `main`. Its REST WebSocket proxy ends the mailbox
+  request after the first message, so the receiver can never answer the
+  authentication challenge. The courier's tapd must carry
+  [`tapd-mailbox-websocket.patch`](docker/tapd-mailbox-websocket.patch), as
+  the regtest image does. Against stock tapd, receipt fails with
+  `ERR_MAILBOX_NOT_BIDIRECTIONAL`. The fix has not been proposed upstream
+  yet, and there is no transport that avoids the proxy
+  ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).
 - Store interfaces are async. The bundled stores and examples keep state in
   memory. A host that must survive process termination must implement durable
   stores, including atomic reservations and key-index allocation. A durable
@@ -204,7 +213,8 @@ the on-chain scope.
   and the stores do not detect one that bypasses it ([#42](https://github.com/coreyphillips/ts-tap/issues/42)).
 - Activation rules follow the configured network and are off when none is
   set ([#36](https://github.com/coreyphillips/ts-tap/issues/36)).
-- V2 receipt needs a courier running the patched tapd ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).
+- V2 receipt only works through a courier running the patched tapd. See
+  [Boundaries](#boundaries) ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).
 - The Beignet adapter trusts its Electrum server for the best chain
   ([#61](https://github.com/coreyphillips/ts-tap/issues/61)), and imports
   `beignet/lightning`, which loads Node modules ([#60](https://github.com/coreyphillips/ts-tap/issues/60)).

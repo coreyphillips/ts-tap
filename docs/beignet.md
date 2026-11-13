@@ -22,16 +22,20 @@ executes the examples and interoperability assertions. The stack builds
 tapd from `0ab6c01c0885b7ffb850efd142b17a1eabe39439`, the exact vector pin.
 It uses Bitcoin Core 31.0, Electrs 0.10.10 and lnd v0.20.0-beta.
 
-The pinned tapd has a WebSocket routing defect: its proxy is not told that
-mailbox receipt is bidirectional, so it closes the request after the initial
-message, before the client can answer the authentication challenge. The
-image applies [`tapd-mailbox-websocket.patch`](../docker/tapd-mailbox-websocket.patch)
+tapd has a WebSocket routing defect, at the pinned commit and on upstream
+`main`. Its REST proxy is not told that mailbox receipt is bidirectional, so
+it closes the request after the initial message, before the client can
+answer the authentication challenge. The image applies
+[`tapd-mailbox-websocket.patch`](../docker/tapd-mailbox-websocket.patch)
 to register that one streaming route. It does not change asset rules,
 cryptography, RPC messages or proof encodings. V2 interop evidence therefore
-uses the pinned protocol with this explicit transport fix. A separately
-hosted tapd needs this fix or an equivalent working bidirectional transport,
-so receiving to a V2 address does not work against stock tapd today.
-Upstreaming the fix is tracked in
+uses the pinned protocol with this explicit transport fix.
+
+Receiving to a V2 address does not work through a courier running stock
+tapd. There, receipt fails with `ERR_MAILBOX_NOT_BIDIRECTIONAL`: the stream
+closed before authentication without a server error. A dropped connection
+can cause it once, but against stock tapd every retry fails the same way. The fix has not been proposed upstream yet, and
+there is no transport that avoids the proxy. Both are tracked in
 [#46](https://github.com/coreyphillips/ts-tap/issues/46).
 
 Only loopback ports are published: Bitcoin RPC 18443, Electrum 60401,
@@ -193,7 +197,8 @@ await receiver.freighter.receive(recipient);
 V0/V1 receipt watches the predicted script. V2 receipt uses the authenticated
 mailbox to discover the anchor and per-asset script key. Use an
 `authmailbox+universerpc` courier and the mailbox configuration in the helper
-for V2. `hashmail` delivery is intentionally unsupported and fails with a
+for V2. That courier must run the patched tapd described in
+[Run the examples](#run-the-examples). `hashmail` delivery is intentionally unsupported and fails with a
 stable `TapError` code. A decodable address is not evidence that its courier
 can be used.
 

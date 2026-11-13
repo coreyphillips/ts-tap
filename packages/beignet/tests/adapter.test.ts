@@ -974,7 +974,33 @@ describe('Beignet adapter with an actual Wallet', function () {
 			await pending;
 			throw new Error('accepted');
 		} catch (error) {
-			expect((error as Error).message).to.contain('closed');
+			expect((error as { code?: string }).code).to.equal(
+				courier.CourierErrorCode.MailboxClosed
+			);
+		}
+		try {
+			await stream.send({ auth_sig: {} });
+			throw new Error('accepted');
+		} catch (error) {
+			expect((error as { code?: string }).code).to.equal(
+				courier.CourierErrorCode.MailboxClosed
+			);
+		}
+		handlers.clear();
+		const garbled = webSocketMailboxTransport(() => socket, 100).connect(
+			'ws://localhost',
+			{}
+		);
+		fire('open');
+		const second = await garbled;
+		fire('message', { data: 'not json' });
+		try {
+			await second.receive();
+			throw new Error('accepted');
+		} catch (error) {
+			expect((error as { code?: string }).code).to.equal(
+				courier.CourierErrorCode.MailboxProtocol
+			);
 		}
 		handlers.clear();
 		try {

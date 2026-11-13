@@ -1,6 +1,6 @@
 import { parseCompressedPubKey, ecc, toXOnly } from '../crypto';
 import { ByteWriter, sha256 } from '../encoding';
-import { TapError } from '../errors';
+import { isTapError, TapError } from '../errors';
 import { encodeBlockHeader, encodeTx, txid, type Proof } from '../proof';
 import { CourierErrorCode } from './errors';
 import { rpcBytes, type CourierHttp, jsonObject } from './http';
@@ -267,6 +267,21 @@ export class AuthMailbox {
 						'unknown stream message'
 					);
 			}
+		} catch (error) {
+			// A server that rejects the handshake sends an error first. A bare
+			// close here is the proxy ending a stream it treats as one-way.
+			if (
+				connected &&
+				!authenticated &&
+				isTapError(error, CourierErrorCode.MailboxClosed)
+			)
+				throw new TapError(
+					CourierErrorCode.MailboxNotBidirectional,
+					challenged
+						? 'mailbox stream closed after the challenge, before authentication; the server does not support bidirectional mailbox streams'
+						: 'mailbox stream closed before the challenge; the server does not support bidirectional mailbox streams'
+				);
+			throw error;
 		} finally {
 			finished = true;
 			if (connected) await close(connected);
