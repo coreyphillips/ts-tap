@@ -351,13 +351,20 @@ dependencies are back.
 
 A parcel driven with `queueSend` and `advance`, or one interrupted by a
 process exit, stays queued whatever stage it stopped at. `resume` finishes
-it. `resume` throws at the first parcel or batch that fails, leaving the
-rest unfinished, and does not resume receives
-([#23](https://github.com/coreyphillips/ts-tap/issues/23)). `cancel(id)` abandons it instead, as long as it has not reached the
+it, and `cancel(id)` abandons it instead, as long as it has not reached the
 `Broadcast` stage. A cancelled parcel keeps its record with the `Cancelled`
 state, and `advance` on it throws `tapfreighter.parcel_cancelled`. Cancelling
 at or after `Broadcast` throws `tapfreighter.not_cancellable`. Cancelling twice
 is harmless, and repeats the releases if a crash interrupted the first call.
+
+`freighter.resume()` and `minter.resume()` advance every unfinished parcel or
+batch at the same time, so one confirmation wait does not hold up another.
+Each returns one outcome per item, in store order, with its id and stored
+state. One that failed carries the error in `error` and does not stop the
+others, so check every outcome rather than relying on a rejection.
+`freighter.resumeReceives()` does the same for receives that located their
+transfer but have not imported it. A receive still waiting for its payment is
+not resumed; call `receive(address)` for it.
 
 Coin selection checks each candidate anchor against the chain before it
 counts. An anchor spent by a transaction these stores never recorded, such

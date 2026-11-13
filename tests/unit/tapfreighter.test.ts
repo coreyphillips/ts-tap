@@ -23,7 +23,11 @@ import {
 	newInputSet,
 	virtualTx
 } from '../../src/tapscript/tx';
-import { AddressVersion, type TapAddress } from '../../src/address';
+import {
+	AddressVersion,
+	encodeAddress,
+	type TapAddress
+} from '../../src/address';
 import { AssetType, type OutPoint } from '../../src/asset/types';
 import { decodeAsset } from '../../src/asset/codec';
 import { formatOutPoint, parseOutPoint } from '../../src/asset/genesis';
@@ -1991,7 +1995,7 @@ describe('tapfreighter flow state', () => {
 		expect(atSend).deep.equal(owned);
 
 		const [mint] = await e.minter.resume();
-		expect(atMint).deep.equal([formatOutPoint(mint.anchorOutPoint)]);
+		expect(atMint).deep.equal([formatOutPoint(mint.result!.anchorOutPoint)]);
 	});
 });
 
@@ -2177,5 +2181,162 @@ describe('tapfreighter ownership proofs', () => {
 			}),
 			ProofErrorCode.InvalidChallengeWitness
 		);
+	});
+});
+
+describe('tapfreighter resume', () => {
+	/**
+	 * Holds each confirmation wait until a second one has started, or until
+	 * a second has passed, and reports the most waits seen at once.
+	 */
+	const overlapWaits = (chain: TransferChain): (() => number) => {
+		const wait = chain.waitForConfirmation.bind(chain);
+		let waiting = 0;
+		let peak = 0;
+		let open!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			open = resolve;
+			setTimeout(resolve, 1000);
+		});
+		chain.waitForConfirmation = async (tx): Promise<AnchorBlock> => {
+			peak = Math.max(peak, ++waiting);
+			if (waiting === 2) open();
+			await gate;
+			waiting--;
+			return wait(tx);
+		};
+		return () => peak;
+	};
+
+	it('finishes a broadcast parcel when an earlier parcel fails', async () => {
+		const e = await env();
+		const failing = await e.freighter.queueSend({
+			addresses: [await address(e, 5000n)],
+			feeRate: 1
+		});
+		const addr = await address(e, 400n);
+		const healthy = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		expect(healthy.state).equal(SendState.WaitTxConf);
+
+		const outcomes = await new Freighter(e.cfg).resume();
+		expect(outcomes.map((o) => [o.id, o.state])).deep.equal([
+			[failing.id, SendState.VirtualCommitmentSelect],
+			[healthy.id, SendState.Complete]
+		]);
+		expect(
+			isTapError(outcomes[0].error, TapfreighterErrorCode.InsufficientBalance)
+		).equal(true);
+		expect(outcomes[0].parcel).equal(undefined);
+		expect(outcomes[1].error).equal(undefined);
+		expect(outcomes[1].parcel!.state).equal(SendState.Complete);
+		expect((await e.freighter.listBalances())[0].balance).equal(600n);
+		await e.receiver.receive(addr);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('waits for the confirmation of every broadcast parcel at once', async () => {
+		const e = await env();
+		await e.minter.queue({
+			name: 'second asset',
+			type: AssetType.Normal,
+			amount: 500n
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const sent: SendParcel[] = [];
+		for (const a of await e.minter.listAssets()) {
+			const addr = await e.receiver.createAddress({
+				genesis: decodeAsset(Buffer.from(a.asset, 'hex')).genesis,
+				amount: 100n,
+				version: AddressVersion.V1,
+				proofCourierAddr: 'universerpc://localhost:10029'
+			});
+			sent.push(await e.freighter.send({ addresses: [addr], feeRate: 1 }));
+		}
+		expect(sent.map((p) => p.state)).deep.equal([
+			SendState.WaitTxConf,
+			SendState.WaitTxConf
+		]);
+		const peak = overlapWaits(e.cfg.chain);
+
+		const outcomes = await new Freighter(e.cfg).resume();
+		expect(outcomes.map((o) => [o.id, o.state, o.error])).deep.equal(
+			sent.map((p) => [p.id, SendState.Complete, undefined])
+		);
+		expect(peak()).equal(2);
+	});
+
+	for (const state of [ReceiveState.Located, ReceiveState.Verified]) {
+		it(`resumes a receive stopped at stage ${state} from its stored address`, async () => {
+			const e = await env();
+			const addr = await address(e, 400n);
+			const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			await e.freighter.waitForConfirmation(p.id);
+			const inner = e.receiverCfg.stores.receives;
+			let stopped = false;
+			const stopping: ReceiveStore = {
+				getReceive: (id) => inner.getReceive(id),
+				listReceives: () => inner.listReceives(),
+				putReceive: async (r: ReceiveRecord): Promise<void> => {
+					await inner.putReceive(r);
+					if (!stopped && r.state === state) {
+						stopped = true;
+						throw new Error('stop');
+					}
+				}
+			};
+			try {
+				await new Freighter({
+					...e.receiverCfg,
+					stores: { ...e.receiverCfg.stores, receives: stopping }
+				}).receive(addr);
+			} catch {}
+			expect(stopped).equal(true);
+			// Never paid, so it stays Registered and is not polled.
+			const unpaid = await address(e, 100n);
+
+			const outcomes = await new Freighter(e.receiverCfg).resumeReceives();
+			expect(outcomes.map((o) => [o.id, o.state, o.error])).deep.equal([
+				[encodeAddress(addr), ReceiveState.Complete, undefined]
+			]);
+			expect(outcomes[0].receive!.state).equal(ReceiveState.Complete);
+			expect((await e.receiver.listBalances())[0].balance).equal(400n);
+			expect((await inner.getReceive(encodeAddress(unpaid)))!.state).equal(
+				ReceiveState.Registered
+			);
+			expect(await new Freighter(e.receiverCfg).resumeReceives()).deep.equal(
+				[]
+			);
+		});
+	}
+
+	it('reports a receive that cannot finish without stopping the others', async () => {
+		const e = await env();
+		const good = await address(e, 400n);
+		const bad = await address(e, 300n);
+		const p = await e.freighter.send({ addresses: [good], feeRate: 1 });
+		await e.freighter.waitForConfirmation(p.id);
+		await e.receiver.receive(good, ReceiveState.Located);
+		const receives = e.receiverCfg.stores.receives;
+		const record = (await receives.getReceive(encodeAddress(bad)))!;
+		// Located on an anchor whose proof the courier never had.
+		await receives.putReceive({
+			...record,
+			state: ReceiveState.Located,
+			locator: {
+				assetId: '00'.repeat(32),
+				scriptKey: '02'.repeat(33),
+				anchorOutPoint: `${'11'.repeat(32)}:0`
+			}
+		});
+
+		const outcomes = await new Freighter(e.receiverCfg).resumeReceives();
+		expect(outcomes.map((o) => [o.id, o.state])).deep.equal([
+			[encodeAddress(good), ReceiveState.Complete],
+			[encodeAddress(bad), ReceiveState.Located]
+		]);
+		expect(outcomes[0].error).equal(undefined);
+		expect(outcomes[1].error).instanceOf(Error);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
 	});
 });

@@ -275,10 +275,12 @@ describe('tapgarden seedling validation', () => {
 			state: BatchState.Frozen,
 			feeRate: null as unknown as number
 		});
-		await expectCodeAsync(
-			new Minter(env.config).resume(),
-			TapgardenErrorCode.InvalidFeeRate
-		);
+		const [outcome] = await new Minter(env.config).resume();
+		expect(outcome.batchId).to.equal(batchId);
+		expect(outcome.state).to.equal(BatchState.Frozen);
+		expect(
+			isTapError(outcome.error, TapgardenErrorCode.InvalidFeeRate)
+		).to.equal(true);
 		expect(env.wallet.funds).to.equal(0);
 		expect((await env.minter.getBatch(batchId)).state).to.equal(
 			BatchState.Frozen
@@ -1069,5 +1071,72 @@ describe('tapgarden batch cancellation', () => {
 			BatchState.SeedlingCancelled
 		);
 		expect(e.wallet.funds).to.equal(1);
+	});
+});
+
+describe('tapgarden resume', () => {
+	it('finishes a broadcast batch when an earlier batch fails', async () => {
+		const e = newEnv();
+		const fund = e.wallet.fundGenesis.bind(e.wallet);
+		let broken = '';
+		e.config.wallet.fundGenesis = async (req): ReturnType<typeof fund> => {
+			if (req.reservationId === `mint:${broken}`)
+				throw new Error('insufficient funds');
+			return fund(req);
+		};
+		const { batchId: failing } = await e.minter.queue(normal);
+		broken = failing;
+		try {
+			await e.minter.finalize({ feeRate: 1 });
+			expect.fail('funding should have failed');
+		} catch (err) {
+			expect((err as Error).message).to.equal('insufficient funds');
+		}
+		const { batchId: healthy } = await e.minter.queue(collectible);
+		await e.minter.finalize({ feeRate: 1 });
+
+		const outcomes = await new Minter(e.config).resume();
+		expect(outcomes.map((o) => [o.batchId, o.state])).to.deep.equal([
+			[failing, BatchState.Frozen],
+			[healthy, BatchState.Finalized]
+		]);
+		expect((outcomes[0].error as Error).message).to.equal('insufficient funds');
+		expect(outcomes[0].result).to.equal(undefined);
+		expect(outcomes[1].error).to.equal(undefined);
+		expect(outcomes[1].result!.state).to.equal(BatchState.Finalized);
+		expect((await e.minter.listAssets()).map((a) => a.name)).to.deep.equal([
+			collectible.name
+		]);
+	});
+
+	it('waits for the confirmation of every broadcast batch at once', async () => {
+		const e = newEnv();
+		const ids: string[] = [];
+		for (const s of [normal, collectible]) {
+			await e.minter.queue(s);
+			ids.push((await e.minter.finalize({ feeRate: 1 })).batchId);
+		}
+		// Each wait is held until a second one starts, or for a second.
+		const wait = e.chain.waitForConfirmation.bind(e.chain);
+		let waiting = 0;
+		let peak = 0;
+		let open!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			open = resolve;
+			setTimeout(resolve, 1000);
+		});
+		e.chain.waitForConfirmation = async (tx): ReturnType<typeof wait> => {
+			peak = Math.max(peak, ++waiting);
+			if (waiting === 2) open();
+			await gate;
+			waiting--;
+			return wait(tx);
+		};
+
+		const outcomes = await new Minter(e.config).resume();
+		expect(outcomes.map((o) => [o.batchId, o.state, o.error])).to.deep.equal(
+			ids.map((id) => [id, BatchState.Finalized, undefined])
+		);
+		expect(peak).to.equal(2);
 	});
 });

@@ -32,7 +32,8 @@ export type SendState = (typeof SendState)[keyof typeof SendState];
 export interface TransferWallet {
 	/**
 	 * Preserve all existing inputs and fixed outputs, including their order.
-	 * `feeRate` is in sat/vB, not tapd's sat/kw.
+	 * `feeRate` is in sat/vB, not tapd's sat/kw. resume() funds parcels
+	 * concurrently, so overlapping calls must not choose the same fee inputs.
 	 */
 	fundTransfer(
 		template: AnchorTemplate,
@@ -152,6 +153,26 @@ export interface ReceiveRecord {
 	proofs?: { locator: ProofLocator; file: string; mailboxMessageId?: string }[];
 	previousLocators?: ProofLocator[];
 	groupProofs?: string[];
+}
+/** What resume() did with one parcel. */
+export interface ParcelOutcome {
+	id: string;
+	/** The stored state once the attempt ended. */
+	state: SendState;
+	/** The completed parcel. Absent when the attempt failed. */
+	parcel?: SendParcel;
+	/** Why the parcel stopped short of Complete. */
+	error?: unknown;
+}
+/** What resumeReceives() did with one receive. */
+export interface ReceiveOutcome {
+	id: string;
+	/** The stored state once the attempt ended. */
+	state: ReceiveState;
+	/** The completed receive. Absent when the attempt failed. */
+	receive?: ReceiveRecord;
+	/** Why the receive stopped short of Complete. */
+	error?: unknown;
 }
 export interface SendParcelStore {
 	putParcel(parcel: SendParcel): Promise<void>;

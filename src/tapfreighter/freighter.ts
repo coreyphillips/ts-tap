@@ -96,7 +96,9 @@ import {
 	type FreighterConfig,
 	type Ownership,
 	type OwnershipProofRequest,
+	type ParcelOutcome,
 	type ProofLocator,
+	type ReceiveOutcome,
 	type ReceiveRecord,
 	type SendParcel,
 	type SendRequest
@@ -393,19 +395,58 @@ export class Freighter {
 	waitForConfirmation(id: string): Promise<SendParcel> {
 		return this.advance(id, SendState.Complete);
 	}
-	/** Advances every parcel that is neither complete nor cancelled. */
-	async resume(): Promise<SendParcel[]> {
-		const out: SendParcel[] = [];
-		for (const p of await this.stores.parcels.listParcels()) {
-			if (p.state >= SendState.Complete) continue;
-			try {
-				out.push(await this.advance(p.id));
-			} catch (error) {
-				// cancel() may have run since the listing.
-				if (!isTapError(error, E.ParcelCancelled)) throw error;
-			}
-		}
-		return out;
+	/**
+	 * Advances every parcel that is neither complete nor cancelled, all at
+	 * once, so no parcel waits on another's confirmation. Returns one outcome
+	 * per parcel in store order. A parcel that fails carries its error and
+	 * stored state there, and does not stop the others.
+	 */
+	async resume(): Promise<ParcelOutcome[]> {
+		const live = (await this.stores.parcels.listParcels()).filter(
+			(p) => p.state < SendState.Complete
+		);
+		const out = await Promise.all(
+			live.map(async (p): Promise<ParcelOutcome | undefined> => {
+				try {
+					const parcel = await this.advance(p.id);
+					return { id: p.id, state: parcel.state, parcel };
+				} catch (error) {
+					// cancel() may have run since the listing.
+					if (isTapError(error, E.ParcelCancelled)) return undefined;
+					const stored = await this.stores.parcels
+						.getParcel(p.id)
+						.catch(() => undefined);
+					return { id: p.id, state: (stored ?? p).state, error };
+				}
+			})
+		);
+		return out.filter((o): o is ParcelOutcome => o !== undefined);
+	}
+	/**
+	 * Finishes every receive that located its transfer but has not imported
+	 * it, from the address stored with it, all at once. Returns one outcome
+	 * per receive in store order, as resume() does. A Registered receive is
+	 * left alone: it waits for a payment that may never come, so the host
+	 * starts it with receive().
+	 */
+	async resumeReceives(): Promise<ReceiveOutcome[]> {
+		const started = (await this.stores.receives.listReceives()).filter(
+			(r) =>
+				r.state > ReceiveState.Registered && r.state < ReceiveState.Complete
+		);
+		return Promise.all(
+			started.map(async (r): Promise<ReceiveOutcome> => {
+				try {
+					const receive = await this.receive(decodeAddress(r.address));
+					return { id: r.id, state: receive.state, receive };
+				} catch (error) {
+					const stored = await this.stores.receives
+						.getReceive(r.id)
+						.catch(() => undefined);
+					return { id: r.id, state: (stored ?? r).state, error };
+				}
+			})
+		);
 	}
 	advance(
 		id: string,

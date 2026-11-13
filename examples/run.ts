@@ -225,7 +225,7 @@ export const runExamples = async (): Promise<void> => {
 			.genesis!.signedTx;
 		b = connectAdapter(wallets[1], b.stores, b.keyIndexes);
 		await mine();
-		await b.minter.resume();
+		for (const o of await b.minter.resume()) if (o.error) throw o.error;
 		assert.equal(
 			(await b.stores.batches.getBatch(pendingMint.batchId))!.genesis!.signedTx,
 			beforeMint
@@ -246,7 +246,7 @@ export const runExamples = async (): Promise<void> => {
 		});
 		b = connectAdapter(wallets[1], b.stores, b.keyIndexes);
 		await mine();
-		await b.freighter.resume();
+		for (const o of await b.freighter.resume()) if (o.error) throw o.error;
 		assert.equal(
 			(await b.freighter.getParcel(pendingSend.id)).signedTx,
 			pendingSend.signedTx
