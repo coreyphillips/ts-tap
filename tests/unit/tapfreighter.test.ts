@@ -2751,6 +2751,29 @@ describe('tapfreighter reorg safety', () => {
 		expect((await deeper.listBalances())[0].balance).equal(400n);
 	});
 
+	it('rejects spending a verified file whose block was orphaned before it was buried', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const p = await e.freighter.waitForConfirmation(
+			(
+				await e.freighter.send({
+					addresses: [await address(e, 400n)],
+					feeRate: 1
+				})
+			).id
+		);
+		// The change's block is replaced at one confirmation, then would be
+		// past the safe depth.
+		chain.reorgOut(sentTx(p));
+		chain.mine(6);
+		const addr = await address(e, 1n);
+		let error: unknown;
+		await e.freighter
+			.send({ addresses: [addr], feeRate: 1 })
+			.catch((x: unknown) => (error = x));
+		expect(String(error)).include('header not on the best chain');
+	});
+
 	it('rebuilds, republishes and spends a mint whose block was reorged out', async () => {
 		const e = await env(1);
 		const chain = e.cfg.chain as Chain;

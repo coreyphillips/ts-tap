@@ -1114,6 +1114,45 @@ describe('Beignet adapter with an actual Wallet', function () {
 			);
 		}
 	});
+	it('reuses only headers that were buried when fetched', async () => {
+		const at = (height: number, nonce = 0): proof.BlockHeader => ({
+			version: 1,
+			prevBlock: Buffer.alloc(32, height),
+			merkleRoot: Buffer.alloc(32),
+			timestamp: height,
+			bits: 0x207fffff,
+			nonce
+		});
+		let tip = 100;
+		let best = at(100);
+		let fetched = 0;
+		wallet.electrum.subscribeToHeader = async (): ReturnType<
+			Wallet['electrum']['subscribeToHeader']
+		> => ok({ height: tip, hash: '', hex: '' });
+		wallet.electrum.getBlockHex = async (): ReturnType<
+			Wallet['electrum']['getBlockHex']
+		> => {
+			fetched++;
+			return ok(proof.encodeBlockHeader(best).toString('hex'));
+		};
+		const chain = new BeignetChain(wallet);
+		await chain.currentHeight();
+		const orphan = best;
+		await chain.verifyHeader(orphan, 100);
+		// Replaced at one confirmation, then buried past the cache depth.
+		best = at(100, 1);
+		tip = 106;
+		await chain.currentHeight();
+		try {
+			await chain.verifyHeader(orphan, 100);
+			throw new Error('accepted');
+		} catch (error) {
+			expect(isTapError(error, BeignetErrorCode.Chain)).to.equal(true);
+		}
+		const before = fetched;
+		await chain.verifyHeader(best, 100);
+		expect(fetched).to.equal(before);
+	});
 	it('keeps waiting for a confirmation through failed Electrum calls', async () => {
 		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
 		serveBlock(tx);

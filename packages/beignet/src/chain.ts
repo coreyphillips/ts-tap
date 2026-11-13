@@ -7,8 +7,9 @@ export interface ChainOptions {
 	/** Default 10 minutes; a timeout leaves resumable flow state intact. */
 	timeoutMs?: number;
 	/**
-	 * Confirmations after which a fetched header is reused instead of fetched
-	 * again. Default 6. Shallower headers are always fetched.
+	 * A header fetched with at least this many confirmations is reused
+	 * instead of fetched again. Default 6. Shallower headers are always
+	 * fetched.
 	 */
 	headerCacheDepth?: number;
 }
@@ -18,7 +19,7 @@ export class BeignetChain implements tapfreighter.TransferChain {
 	private readonly pollIntervalMs: number;
 	private readonly timeoutMs: number;
 	private readonly headerCacheDepth: number;
-	/** Header hex by height, reused once `headerCacheDepth` deep under the last tip seen. */
+	/** Header hex by height, for headers already `headerCacheDepth` deep when fetched. */
 	private readonly headers = new Map<number, string>();
 	private tip = 0;
 	constructor(
@@ -42,13 +43,13 @@ export class BeignetChain implements tapfreighter.TransferChain {
 	}
 	private async header(height: number): Promise<string> {
 		const cached = this.headers.get(height);
-		if (cached && this.tip - height + 1 >= this.headerCacheDepth) return cached;
+		if (cached) return cached;
+		// Read before fetching: a header fetched while shallow can be orphaned
+		// and still age past the depth, so only one buried when fetched is kept.
+		const tip = this.tip;
 		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
-		// A header that changed under a cached one is a reorg from that height.
-		if (cached && cached !== actual)
-			for (const h of this.headers.keys())
-				if (h >= height) this.headers.delete(h);
-		this.headers.set(height, actual);
+		if (tip - height + 1 >= this.headerCacheDepth)
+			this.headers.set(height, actual);
 		return actual;
 	}
 	async isAnchorUnspent(

@@ -7,6 +7,12 @@ import type { AssetSnapshot } from '../proof/verify';
 export interface AnchorBlockRef {
 	header: BlockHeader;
 	height: number;
+	/**
+	 * Set once the header was seen on the best chain at the reorg-safe depth.
+	 * A block that was replaced while shallow also ages, so depth alone
+	 * does not show it is still on the best chain.
+	 */
+	buried?: boolean;
 }
 
 /** What a full verification of one proof file established. */
@@ -17,10 +23,10 @@ export interface VerifiedFile {
 }
 
 const addProof = (p: Proof, out: Map<string, AnchorBlockRef>): void => {
-	out.set(`${p.blockHeight}:${blockHash(p.blockHeader).toString('hex')}`, {
-		header: p.blockHeader,
-		height: p.blockHeight
-	});
+	const key = `${p.blockHeight}:${blockHash(p.blockHeader).toString('hex')}`;
+	// A known block keeps its ref, so whether it is buried carries over.
+	if (!out.has(key))
+		out.set(key, { header: p.blockHeader, height: p.blockHeight });
 	for (const f of p.additionalInputs) addFile(f, out);
 };
 
@@ -40,6 +46,19 @@ export const fileAnchors = (
 	if (f) addFile(f, out);
 	if (appended) addProof(appended, out);
 	return [...out.values()];
+};
+
+/**
+ * Marks the anchors at least `depth` deep under `tip`. Only for headers
+ * checked on the best chain after `tip` was read.
+ */
+export const markBuried = (
+	anchors: AnchorBlockRef[],
+	tip: number,
+	depth: number
+): AnchorBlockRef[] => {
+	for (const a of anchors) if (tip - a.height + 1 >= depth) a.buried = true;
+	return anchors;
 };
 
 /**

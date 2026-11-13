@@ -117,7 +117,13 @@ import {
 } from '../tapsend';
 import { TapfreighterErrorCode as E } from './errors';
 import { parcelMatches, receiveMatches } from './query';
-import { fileAnchors, VerifiedFiles, type VerifiedFile } from './verified';
+import {
+	fileAnchors,
+	markBuried,
+	VerifiedFiles,
+	type AnchorBlockRef,
+	type VerifiedFile
+} from './verified';
 import {
 	consolidationOrder,
 	isSelectionStrategy,
@@ -405,8 +411,9 @@ export class Freighter {
 	/**
 	 * Verifies a file the wallet stored or built. One this Freighter verified
 	 * in full before is checked again only where the chain can still change:
-	 * the headers of its blocks short of the reorg-safe depth. With
-	 * `cachedOnly`, a file not verified before resolves to undefined.
+	 * the headers of its blocks not yet seen on the best chain at the
+	 * reorg-safe depth. With `cachedOnly`, a file not verified before
+	 * resolves to undefined.
 	 */
 	private async verifyOwned(
 		bytes: Buffer,
@@ -418,9 +425,10 @@ export class Freighter {
 		if (known) {
 			try {
 				const tip = await this.cfg.chain.currentHeight();
-				for (const a of known.anchors)
-					if (tip - a.height + 1 < this.safeDepth)
-						await this.cfg.chain.verifyHeader(a.header, a.height);
+				const pending = known.anchors.filter((a) => !a.buried);
+				for (const a of pending)
+					await this.cfg.chain.verifyHeader(a.header, a.height);
+				markBuried(pending, tip, this.safeDepth);
 			} catch (error) {
 				this.verified.delete(key);
 				throw error;
@@ -428,10 +436,14 @@ export class Freighter {
 			return known;
 		}
 		if (cachedOnly) return undefined;
+		const tip = await this.cfg.chain.currentHeight();
 		const {
 			snapshots: [snapshot]
 		} = await this.verifyFiles([file]);
-		const entry = { snapshot, anchors: fileAnchors(file) };
+		const entry = {
+			snapshot,
+			anchors: markBuried(fileAnchors(file), tip, this.safeDepth)
+		};
 		this.verified.set(key, entry);
 		return entry;
 	}
@@ -1511,6 +1523,7 @@ export class Freighter {
 		const out: BuiltProof[] = [];
 		for (const pkt of packets) {
 			const files: File[] = [];
+			const known: AnchorBlockRef[] = [];
 			let first: VerifiedFile | undefined;
 			for (const input of pkt.inputs) {
 				const a =
@@ -1522,6 +1535,7 @@ export class Freighter {
 					) ?? fail(E.ProofNotFound);
 				const got = (await this.storedFile(a))!;
 				files.push(got.file);
+				known.push(...got.verified.anchors);
 				first ??= got.verified;
 			}
 			if (!first) return fail(E.ProofNotFound);
@@ -1556,7 +1570,7 @@ export class Freighter {
 					file,
 					verified: {
 						snapshot,
-						anchors: fileAnchors(undefined, first.anchors, proof)
+						anchors: fileAnchors(undefined, known, proof)
 					}
 				});
 			}
