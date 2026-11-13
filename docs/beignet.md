@@ -241,6 +241,20 @@ state, and `advance` on it throws `tapfreighter.parcel_cancelled`. Cancelling
 at or after `Broadcast` throws `tapfreighter.not_cancellable`. Cancelling twice
 is harmless, and repeats the releases if a crash interrupted the first call.
 
+Coin selection checks each candidate anchor against the chain before it
+counts. An anchor spent by a transaction these stores never recorded, such
+as one from another copy of the wallet, is skipped. Its records are marked
+`spentExternally`, so they leave `listBalances()`. A send fails with
+`tapfreighter.insufficient_balance` only when the unspent anchors cannot
+cover it. `freighter.reconcile()` runs the same check over every unspent
+owned anchor and returns the records it changed, for hosts to run at
+startup. Anchors held by an unfinished parcel are skipped.
+
+The mark is not `spent`, because the spending transaction may be evicted
+from the mempool. `reconcile()` clears it when the anchor is unspent again.
+A send that the other anchors cannot cover checks the marked ones again and
+clears the mark on any that are live.
+
 A mint batch whose `finalize` fails stays frozen, and the next `queue` starts
 a new batch. `resume` still mints the frozen one, so queuing the same
 seedlings again would mint them twice. `minter.listBatches()` shows every

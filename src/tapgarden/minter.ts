@@ -344,7 +344,7 @@ export class Minter {
 	async listBalances(): Promise<AssetBalance[]> {
 		const by = new Map<string, AssetBalance>();
 		for (const a of await this.listAssets()) {
-			if (a.spent || a.watchOnly) continue;
+			if (a.spent || a.spentExternally || a.watchOnly) continue;
 			const cur = by.get(a.assetId);
 			if (cur) {
 				cur.balance += BigInt(a.amount);

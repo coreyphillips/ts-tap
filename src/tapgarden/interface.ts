@@ -184,6 +184,14 @@ export interface OwnedAssetRecord {
 	scriptKeyTweak?: string;
 	anchorKeyDescriptor?: KeyRecord;
 	spent?: boolean;
+	/**
+	 * Set when the anchor was found spent on chain by a transaction this
+	 * wallet has no record of, such as one made by another copy of the wallet.
+	 * The record leaves balances but spent stays false, because a spend still
+	 * in the mempool can be evicted and the store never clears spent. The
+	 * freighter clears this when it finds the anchor unspent again.
+	 */
+	spentExternally?: boolean;
 	reservedBy?: string;
 	watchOnly?: boolean;
 	/** Encoded asset. */
