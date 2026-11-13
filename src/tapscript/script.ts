@@ -4,6 +4,7 @@ import { TapError } from '../errors';
 import { sha256, taggedHash } from '../encoding';
 import { ecc } from '../crypto/keys';
 import type { MsgTx, TxOut } from '../proof/tx';
+import { ConditionStack } from './condition-stack';
 import { ScriptErrorCode } from './script-errors';
 import {
 	NO_CODE_SEPARATOR,
@@ -364,8 +365,7 @@ const executeTapscript = (
 	stack: Buffer[]
 ): void => {
 	const alt: Buffer[] = [];
-	const cond: boolean[] = [];
-	const executing = (): boolean => cond.every((c) => c);
+	const cond = new ConditionStack();
 
 	const need = (n: number, op: number): void => {
 		if (stack.length < n) {
@@ -411,7 +411,7 @@ const executeTapscript = (
 			);
 		}
 
-		const exec = executing();
+		const exec = cond.allTrue();
 		const isConditional =
 			op === Op.OP_IF ||
 			op === Op.OP_NOTIF ||
@@ -455,7 +455,7 @@ const executeTapscript = (
 							'encountered opcode OP_ELSE with no matching opcode to begin conditional execution'
 						);
 					}
-					cond[cond.length - 1] = !cond[cond.length - 1];
+					cond.toggleTop();
 					break;
 				case Op.OP_ENDIF:
 					if (cond.length === 0) {

@@ -11,6 +11,7 @@ import {
 	taprootSigHash,
 	type TaprootSigHashOptions
 } from '../../src/tapscript/sighash';
+import { ConditionStack } from '../../src/tapscript/condition-stack';
 import {
 	Op,
 	encodeScriptNum,
@@ -307,6 +308,162 @@ describe('tapscript interpreter', () => {
 				() => leafSpend(script(Op.OP_1, Op.OP_IF, Op.OP_1)).run([]),
 				ScriptErrorCode.UnbalancedConditional
 			);
+		});
+	});
+
+	describe('nested conditionals', () => {
+		const { OP_IF: IF, OP_NOTIF: NOTIF, OP_ELSE: ELSE, OP_ENDIF: ENDIF } = Op;
+		const T = Op.OP_1;
+		const F = Op.OP_0;
+		// Each branch pushes a marker. The leaf then checks that exactly the
+		// expected markers were pushed, in order, and nothing else.
+		const ran = (body: (number | Buffer)[], markers: number[]): void => {
+			const checks = [...markers]
+				.reverse()
+				.flatMap((n) => [num(n), Op.OP_EQUALVERIFY]);
+			leafSpend(script(...body, ...checks, Op.OP_1)).run([]);
+		};
+		const m = num;
+
+		it('skips true inner branches inside a false outer branch', () => {
+			ran([F, IF, T, IF, m(10), ELSE, m(11), ENDIF, ELSE, m(12), ENDIF], [12]);
+			ran(
+				[
+					...[F, IF, T, IF, m(10), ENDIF],
+					...[T, NOTIF, m(11), ELSE, m(12), ENDIF, ENDIF]
+				],
+				[]
+			);
+			ran(
+				[F, NOTIF, F, IF, m(10), ELSE, m(11), ENDIF, m(12), ENDIF, m(13)],
+				[11, 12, 13]
+			);
+		});
+
+		it('ignores OP_ELSE in an inner branch while the outer is false', () => {
+			ran(
+				[
+					...[F, IF, m(10), T, IF, m(11), ELSE, m(12), ELSE, m(13), ENDIF],
+					...[m(14), ELSE, m(15), ENDIF]
+				],
+				[15]
+			);
+		});
+
+		it('runs an inner OP_ELSE when the outer branch is true', () => {
+			ran(
+				[
+					...[T, IF, F, IF, m(10), ELSE, m(11), T, IF, m(12), ELSE, m(13)],
+					...[ENDIF, ENDIF, m(14), ENDIF]
+				],
+				[11, 12, 14]
+			);
+			ran(
+				[T, NOTIF, m(10), ELSE, F, NOTIF, m(11), ELSE, m(12), ENDIF, ENDIF],
+				[11]
+			);
+		});
+
+		it('toggles on every OP_ELSE', () => {
+			ran(
+				[F, IF, m(10), ELSE, m(11), ELSE, m(12), ELSE, m(13), ENDIF],
+				[11, 13]
+			);
+		});
+
+		it('resumes execution once a false branch closes', () => {
+			ran(
+				[
+					...[T, IF, T, IF, F, IF, T, IF, m(10), ENDIF, m(11), ENDIF],
+					...[m(12), ENDIF, m(13), ENDIF]
+				],
+				[12, 13]
+			);
+			ran(
+				[F, IF, m(10), ENDIF, T, IF, m(11), ENDIF, F, NOTIF, m(12), ENDIF],
+				[11, 12]
+			);
+		});
+
+		it('pops the condition only in an executed branch', () => {
+			// The skipped OP_IF must leave the witness item for the second one.
+			leafSpend(
+				script(F, IF, IF, ENDIF, ENDIF, IF, m(10), ENDIF, m(10), Op.OP_EQUAL)
+			).run([Buffer.from([1])]);
+		});
+
+		it('rejects unbalanced conditionals, including in a skipped branch', () => {
+			for (const body of [
+				[ELSE],
+				[ENDIF],
+				[T, IF, ENDIF, ELSE],
+				[F, IF, T, IF, ENDIF],
+				[F, IF, ENDIF, ENDIF]
+			]) {
+				expectCode(
+					() => leafSpend(script(...body, Op.OP_1)).run([]),
+					ScriptErrorCode.UnbalancedConditional
+				);
+			}
+		});
+
+		it('tracks the same execution state as a stack of booleans', () => {
+			let seed = 1;
+			const rand = (n: number): number => {
+				seed = (seed * 1103515245 + 12345) % 2 ** 31;
+				return seed % n;
+			};
+			const cond = new ConditionStack();
+			const model: boolean[] = [];
+			for (let i = 0; i < 20_000; i++) {
+				const action = model.length === 0 ? 0 : rand(3);
+				if (action === 0) {
+					const v = rand(4) !== 0;
+					cond.push(v);
+					model.push(v);
+				} else if (action === 1) {
+					cond.pop();
+					model.pop();
+				} else {
+					cond.toggleTop();
+					model[model.length - 1] = !model[model.length - 1];
+				}
+				expect(cond.length).to.equal(model.length);
+				expect(cond.allTrue()).to.equal(model.every((v) => v));
+			}
+		});
+
+		it('runs 64 KB of deeply nested OP_IF in linear time', function () {
+			this.timeout(20_000);
+			const depth = 10_000;
+			const size = 65_535;
+			const nested = Buffer.concat([
+				Buffer.from(Array(depth).fill([Op.OP_1, Op.OP_IF]).flat()),
+				Buffer.alloc(size - 3 * depth - 1, Op.OP_NOP),
+				Buffer.alloc(depth, Op.OP_ENDIF),
+				Buffer.from([Op.OP_1])
+			]);
+			const flat = Buffer.concat([
+				Buffer.alloc(size - 1, Op.OP_NOP),
+				Buffer.from([Op.OP_1])
+			]);
+			const fastest = (leaf: Buffer): number => {
+				const spend = leafSpend(leaf);
+				let best = Infinity;
+				for (let i = 0; i < 3; i++) {
+					const start = process.hrtime.bigint();
+					spend.run([]);
+					const ms = Number(process.hrtime.bigint() - start) / 1e6;
+					best = Math.min(best, ms);
+				}
+				return best;
+			};
+			// Timed against a flat script of the same size, so the bound scales
+			// with the machine. Scanning the condition stack on every opcode made
+			// the nested run over 100 times slower than the flat one.
+			const flatMs = fastest(flat);
+			const nestedMs = fastest(nested);
+			expect(nestedMs).to.be.below(Math.max(10 * flatMs, 50));
 		});
 	});
 
