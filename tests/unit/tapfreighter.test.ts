@@ -730,9 +730,43 @@ describe('tapfreighter flows', () => {
 		}
 		expect(e.wallet.transferFunds).equal(0);
 		const [record] = await e.freighter.listAssets();
-		expect(record.spent).equal(true);
+		expect(record.spent).not.equal(true);
 		expect(record.spentExternally).equal(true);
 		expect(await e.freighter.listBalances()).deep.equal([]);
+	});
+	it('unmarks an anchor once its external spend leaves the mempool', async () => {
+		const e = await env();
+		const [a] = await e.minter.listAssets();
+		const balance = [{ ...(await e.freighter.listBalances())[0] }];
+		await spendExternally(e, a.anchorOutPoint);
+		expect(
+			(await e.freighter.reconcile()).map((r) => r.spentExternally)
+		).deep.equal([true]);
+		expect(await e.freighter.listBalances()).deep.equal([]);
+		// Eviction of the external spend.
+		e.wallet.broadcasts.pop();
+		expect(
+			(await e.freighter.reconcile()).map((r) => r.spentExternally)
+		).deep.equal([undefined]);
+		expect(await e.freighter.listBalances()).deep.equal(balance);
+		// A send finds the anchor live again without reconcile().
+		await spendExternally(e, a.anchorOutPoint);
+		const addr = await address(e, 100n);
+		let code = '';
+		try {
+			await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		} catch (error) {
+			code = (error as { code: string }).code;
+		}
+		expect(code).equal(TapfreighterErrorCode.InsufficientBalance);
+		e.wallet.broadcasts.pop();
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(p.id);
+		const input = (await e.freighter.listAssets()).find(
+			(r) => r.anchorOutPoint === a.anchorOutPoint
+		)!;
+		expect(input.spent).equal(true);
+		expect(input.spentExternally).equal(undefined);
 	});
 	it('skips an externally spent anchor and sends from the live ones', async function () {
 		this.timeout(20_000);
@@ -774,7 +808,7 @@ describe('tapfreighter flows', () => {
 		const dead = (await e.receiver.listAssets()).find(
 			(r) => r.anchorOutPoint === held[0].anchorOutPoint
 		)!;
-		expect(dead.spent).equal(true);
+		expect(dead.spent).not.equal(true);
 		expect(dead.spentExternally).equal(true);
 		const spent = (await e.receiver.listAssets()).filter(
 			(r) => r.spent && !r.spentExternally

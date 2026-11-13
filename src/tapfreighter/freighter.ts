@@ -535,50 +535,73 @@ export class Freighter {
 			proof.anchorTx.txOut[outPoint.index].pkScript
 		);
 	}
-	/** Callers must hold the wallet lock and have checked the anchor is not held. */
+	/**
+	 * Sets or clears spentExternally on the anchor's unspent records, in the
+	 * store and in `all`, whose records a send later writes back. Returns the
+	 * records it changed. Callers must hold the wallet lock and have checked
+	 * the anchor is not held.
+	 */
 	private async markSpentExternally(
 		anchorOutPoint: string,
-		all: OwnedAssetRecord[]
+		all: OwnedAssetRecord[],
+		spent: boolean
 	): Promise<OwnedAssetRecord[]> {
-		const marked = all
-			.filter((a) => a.anchorOutPoint === anchorOutPoint && !a.spent)
-			.map((a) => ({ ...a, spent: true, spentExternally: true }));
-		for (const a of marked) await this.stores.assets.putAsset(a);
-		return marked;
+		const changed: OwnedAssetRecord[] = [];
+		for (const [i, a] of all.entries()) {
+			if (
+				a.anchorOutPoint !== anchorOutPoint ||
+				a.spent ||
+				!!a.spentExternally === spent
+			)
+				continue;
+			all[i] = { ...a, spentExternally: spent || undefined };
+			await this.stores.assets.putAsset(all[i]);
+			changed.push(all[i]);
+		}
+		return changed;
 	}
 	/**
-	 * Checks the anchor of every unspent owned record against the chain and
-	 * marks the records on a spent one as spent and spentExternally. Anchors
-	 * held by a parcel short of Complete are left alone. Hosts can run this at
-	 * startup. Returns the records it marked.
+	 * Checks the anchor of every unspent owned record against the chain. Marks
+	 * the records on a spent anchor spentExternally, and clears the mark when
+	 * the anchor is unspent again, as after its spend leaves the mempool.
+	 * Anchors held by a parcel short of Complete are left alone. Hosts can run
+	 * this at startup. Returns the records it changed.
 	 */
 	reconcile(): Promise<OwnedAssetRecord[]> {
 		return this.locked(async () => {
 			const all = await this.stores.assets.listAssets();
 			const skip = await this.heldAnchors();
-			const marked: OwnedAssetRecord[] = [];
+			const changed: OwnedAssetRecord[] = [];
 			for (const a of all) {
 				if (a.spent || a.watchOnly || skip.has(a.anchorOutPoint)) continue;
 				skip.add(a.anchorOutPoint);
-				if (!(await this.anchorUnspent(fileLastProof(await this.proofFile(a)))))
-					marked.push(
-						...(await this.markSpentExternally(a.anchorOutPoint, all))
-					);
+				const unspent = await this.anchorUnspent(
+					fileLastProof(await this.proofFile(a))
+				);
+				changed.push(
+					...(await this.markSpentExternally(a.anchorOutPoint, all, !unspent))
+				);
 			}
-			return marked;
+			return changed;
 		});
 	}
 	private async select(p: SendParcel): Promise<void> {
 		const all = await this.stores.assets.listAssets();
 		const reserved = await this.heldAnchors(p.id);
-		const eligible = all.filter(
-			(a) =>
-				!reserved.has(a.anchorOutPoint) &&
-				!a.spent &&
-				!a.watchOnly &&
-				(!a.reservedBy || a.reservedBy === p.id) &&
-				!isPrunable(decodeAsset(unhex(a.asset)))
-		);
+		const eligible = all
+			.filter(
+				(a) =>
+					!reserved.has(a.anchorOutPoint) &&
+					!a.spent &&
+					!a.watchOnly &&
+					(!a.reservedBy || a.reservedBy === p.id) &&
+					!isPrunable(decodeAsset(unhex(a.asset)))
+			)
+			// An anchor marked spentExternally is checked again only when the
+			// others fall short, in case its spend has left the mempool.
+			.sort(
+				(a, b) => Number(!!a.spentExternally) - Number(!!b.spentExternally)
+			);
 		const addrs = p.addresses.map((a) => decodeAddress(a));
 		const needs = new Map<string, bigint>();
 		if (p.burn) needs.set(p.burn.assetId, BigInt(p.burn.amount));
@@ -603,10 +626,8 @@ export class Freighter {
 			if (!live.has(op)) {
 				const unspent = await this.anchorUnspent(proof);
 				live.set(op, unspent);
-				if (!unspent) {
-					await this.markSpentExternally(op, all);
-					return false;
-				}
+				await this.markSpentExternally(op, all, !unspent);
+				if (!unspent) return false;
 			}
 			proofs.set(recordKey(a), proof);
 			return true;
@@ -1325,7 +1346,12 @@ export class Freighter {
 	async listBalances(): Promise<AssetBalance[]> {
 		const by = new Map<string, AssetBalance>();
 		for (const a of await this.stores.assets.listAssets()) {
-			if (a.spent || a.watchOnly || isPrunable(decodeAsset(unhex(a.asset))))
+			if (
+				a.spent ||
+				a.spentExternally ||
+				a.watchOnly ||
+				isPrunable(decodeAsset(unhex(a.asset)))
+			)
 				continue;
 			const b = by.get(a.assetId) ?? {
 				assetId: a.assetId,
