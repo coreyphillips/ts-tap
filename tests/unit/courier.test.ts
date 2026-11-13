@@ -4,6 +4,7 @@ import {
 	AuthMailbox,
 	CourierErrorCode,
 	CourierHttp,
+	CourierHttpError,
 	MemoryCourier,
 	UniverseRpcCourier,
 	decodeSendFragment,
@@ -20,6 +21,7 @@ import {
 	sealFragment,
 	type ChaCha20Poly1305,
 	type CourierFetch,
+	type CourierLogger,
 	type EcdhProvider,
 	type FetchResponse,
 	type MailboxMessage,
@@ -45,6 +47,7 @@ import {
 	type File
 } from '../../src/proof';
 import { isTapError, TapError } from '../../src/errors';
+import { FlowErrorCode } from '../../src/flow';
 import {
 	formatOutPoint,
 	genesisId,
@@ -327,6 +330,60 @@ describe('universe courier', () => {
 		);
 		expect(count).to.equal(1);
 	});
+	it('warns through the logger before each retry backoff', async () => {
+		const server = new MockUniverse();
+		server.failures = [503, 503];
+		const warnings: { message: string; error: unknown }[] = [];
+		const http = new CourierHttp('universerpc://h:1', {
+			endpoint: 'https://h:8089',
+			fetch: server.fetch,
+			retry: {
+				attempts: 3,
+				initialDelayMs: 2,
+				sleep: async (): Promise<void> => {}
+			},
+			logger: {
+				warn: (message, error): number => warnings.push({ message, error })
+			}
+		});
+		await http.retry(() => http.request('/info'));
+		expect(warnings.map((w) => w.message)).to.deep.equal([
+			'courier request failed, retrying in 2 ms (attempt 1 of 3)',
+			'courier request failed, retrying in 4 ms (attempt 2 of 3)'
+		]);
+		expect((warnings[0].error as CourierHttpError).status).to.equal(503);
+	});
+	it('aborts a retry backoff promptly and passes the signal to fetch', async () => {
+		const server = new MockUniverse();
+		server.failures = [503];
+		const signals: unknown[] = [];
+		const http = new CourierHttp('universerpc://h:1', {
+			endpoint: 'https://h:8089',
+			fetch: (url, init): Promise<FetchResponse> => {
+				signals.push(init.signal);
+				return server.fetch(url, init);
+			},
+			retry: { initialDelayMs: 60_000 }
+		});
+		const controller = new AbortController();
+		const started = Date.now();
+		const pending = http.retry(
+			() => http.request('/info', undefined, controller.signal),
+			false,
+			controller.signal
+		);
+		setTimeout(() => controller.abort(), 10);
+		await assertCode(() => pending, FlowErrorCode.Aborted);
+		expect(Date.now() - started).to.be.below(1000);
+		expect(server.calls).to.have.length(1);
+		expect(signals).to.deep.equal([controller.signal]);
+		// An aborted signal stops the next call before any request.
+		await assertCode(
+			() => http.retry(() => http.request('/info'), false, controller.signal),
+			FlowErrorCode.Aborted
+		);
+		expect(server.calls).to.have.length(1);
+	});
 	it('does not retry malformed JSON in an HTTP success response', async () => {
 		let calls = 0;
 		const http = new CourierHttp('universerpc://h:1', {
@@ -495,7 +552,10 @@ describe('grouped asset proofs', () => {
 			const warnings: unknown[] = [];
 			await service(server, warnings).deliverProof(loc, bytes);
 			expect(groupInserts(server)).to.equal(3);
-			expect(warnings).to.have.length(0);
+			// One warning per retry, and none for a refusal.
+			expect(warnings).to.have.length(2);
+			for (const w of warnings)
+				expect((w as CourierHttpError).status).to.equal(503);
 
 			for (const body of [
 				{ code: 2, message: 'rate limiter: too many requests' },
@@ -801,6 +861,36 @@ describe('authenticated mailbox', () => {
 		);
 		expect(stream.closed).to.equal(true);
 	});
+	it('aborts a silent mailbox stream and closes it', async () => {
+		const stream = new FakeStream([]);
+		stream.receive = (): Promise<unknown> => new Promise(() => {});
+		const signals: unknown[] = [];
+		const mailbox = new AuthMailbox(
+			new CourierHttp('authmailbox+universerpc://h:1', {
+				fetch: new MockUniverse().fetch,
+				endpoint: 'https://h:8089'
+			}),
+			{
+				async connect(_url, _headers, signal): Promise<MailboxStream> {
+					signals.push(signal);
+					return stream;
+				}
+			},
+			{
+				async signChallenge(_r, h): Promise<Buffer> {
+					return signature(h);
+				}
+			}
+		);
+		const controller = new AbortController();
+		setTimeout(() => controller.abort(), 5);
+		await assertCode(
+			() => mailbox.receive(receiver, { signal: controller.signal }),
+			FlowErrorCode.Aborted
+		);
+		expect(stream.closed).to.equal(true);
+		expect(signals).to.deep.equal([controller.signal]);
+	});
 	it('closes a connection that finishes after the receive deadline', async () => {
 		const stream = new FakeStream([]);
 		let connect!: (stream: MailboxStream) => void;
@@ -1036,7 +1126,8 @@ describe('V2 send fragment', () => {
 	});
 	const receiveFixture = async (
 		provider: EcdhProvider = ecdh,
-		retry: RetryOptions = { attempts: 1 }
+		retry: RetryOptions = { attempts: 1 },
+		logger?: CourierLogger
 	): Promise<{
 		service: UniverseRpcCourier;
 		server: MockUniverse;
@@ -1094,6 +1185,7 @@ describe('V2 send fragment', () => {
 			fetch: server.fetch,
 			endpoint: 'http://localhost:8089',
 			retry,
+			logger,
 			mailbox: {
 				transport: {
 					async connect(): Promise<MailboxStream> {
@@ -1184,6 +1276,40 @@ describe('V2 send fragment', () => {
 		await assertCode(
 			() => service.receiveAddress(destination),
 			CourierErrorCode.ProofNotFound
+		);
+	});
+	it('warns about each rejected mailbox message by its ID', async () => {
+		const warnings: string[] = [];
+		const { service, destination, payload } = await receiveFixture(
+			ecdh,
+			{ attempts: 1 },
+			{ warn: (message): number => warnings.push(message) }
+		);
+		const invalidFragment = await sealFragment(
+			receiver,
+			Buffer.from([255]),
+			ecdh,
+			aead
+		);
+		service.mailbox!.receive = async (): Promise<MailboxMessage[]> =>
+			[Buffer.alloc(0), invalidFragment, payload].map((data, i) => ({
+				id: BigInt(i + 7),
+				payload: data,
+				arrivalTimestamp: 1n
+			}));
+		const received = await service.receiveAddress(destination);
+		expect(received.mailboxMessageId).to.equal('9');
+		expect(warnings).to.deep.equal([
+			'mailbox message 7 rejected: cannot be decrypted',
+			'mailbox message 8 rejected: invalid send fragment'
+		]);
+		warnings.length = 0;
+		await assertCode(
+			() => service.receiveAddress({ ...destination, amount: 1n }),
+			CourierErrorCode.ProofNotFound
+		);
+		expect(warnings).to.include(
+			'mailbox message 9 rejected: amount differs from the address'
 		);
 	});
 	it('tries later mailbox fragments before retrying a missing proof', async () => {

@@ -1,6 +1,13 @@
 import { crypto as lightningCrypto } from 'beignet/lightning';
 import * as ecc from '@bitcoinerlab/secp256k1';
-import { TapError, courier, encoding, keychain, tapfreighter } from 'ts-tap';
+import {
+	TapError,
+	abortError,
+	courier,
+	encoding,
+	keychain,
+	tapfreighter
+} from 'ts-tap';
 import { BeignetKeys, BeignetErrorCode } from './keys';
 
 /** Supplies V2 cryptography without passing private keys into ts-tap. */
@@ -84,7 +91,8 @@ export const webSocketMailboxTransport = (
 	open: (url: string, headers: Record<string, string>) => MailboxSocket,
 	connectTimeoutMs = 30000
 ): courier.MailboxTransport => ({
-	async connect(url, headers): Promise<courier.MailboxStream> {
+	async connect(url, headers, signal): Promise<courier.MailboxStream> {
+		if (signal?.aborted) throw abortError();
 		const socket = open(url, headers);
 		const queue: unknown[] = [];
 		const waiters: {
@@ -122,14 +130,22 @@ export const webSocketMailboxTransport = (
 		socket.addEventListener('close', closed);
 		socket.addEventListener('error', closed);
 		await new Promise<void>((resolve, reject) => {
+			const onAbort = (): void => {
+				clearTimeout(timer);
+				reject(abortError());
+				socket.close();
+			};
 			const timer = setTimeout(() => {
+				signal?.removeEventListener('abort', onAbort);
 				reject(
 					new TapError(BeignetErrorCode.Timeout, 'mailbox connection timed out')
 				);
 				socket.close();
 			}, connectTimeoutMs);
+			signal?.addEventListener('abort', onAbort, { once: true });
 			const rejectConnection = (): void => {
 				clearTimeout(timer);
+				signal?.removeEventListener('abort', onAbort);
 				reject(
 					new TapError(
 						courier.CourierErrorCode.MailboxAuthentication,
@@ -139,6 +155,7 @@ export const webSocketMailboxTransport = (
 			};
 			socket.addEventListener('open', () => {
 				clearTimeout(timer);
+				signal?.removeEventListener('abort', onAbort);
 				resolve();
 			});
 			socket.addEventListener('error', rejectConnection);

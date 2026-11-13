@@ -1,10 +1,24 @@
 import type { Wallet } from 'beignet';
-import { TapError, asset, encoding, proof, tapfreighter } from 'ts-tap';
+import {
+	TapError,
+	abortable,
+	asset,
+	encoding,
+	isAbortError,
+	proof,
+	sleep,
+	tapfreighter,
+	throwIfAborted,
+	type AbortSignalLike
+} from 'ts-tap';
 import { BeignetErrorCode, unwrap } from './keys';
 
 export interface ChainOptions {
 	pollIntervalMs?: number;
-	/** Default 10 minutes; a timeout leaves resumable flow state intact. */
+	/**
+	 * Default 10 minutes; a timeout leaves resumable flow state intact. A
+	 * caller's AbortSignal stops a wait sooner, with ERR_ABORTED.
+	 */
 	timeoutMs?: number;
 }
 
@@ -170,20 +184,22 @@ export class BeignetChain implements tapfreighter.TransferChain {
 	 * or a block replaced between the merkle and header requests, usually
 	 * clears by the next tick. Any other error is a bug and is rethrown.
 	 */
-	private async poll<T>(read: () => Promise<T | undefined>): Promise<T> {
+	private async poll<T>(
+		read: () => Promise<T | undefined>,
+		signal?: AbortSignalLike
+	): Promise<T> {
 		const deadline = Date.now() + this.timeoutMs;
 		let last: TapError | undefined;
 		do {
+			throwIfAborted(signal);
 			try {
-				const result = await read();
+				const result = await abortable(read(), signal);
 				if (result !== undefined) return result;
 			} catch (error) {
-				if (!(error instanceof TapError)) throw error;
+				if (!(error instanceof TapError) || isAbortError(error)) throw error;
 				last = error;
 			}
-			await new Promise<void>((resolve) =>
-				setTimeout(resolve, this.pollIntervalMs)
-			);
+			await sleep(this.pollIntervalMs, signal);
 		} while (Date.now() < deadline);
 		const timeout = new TapError(
 			BeignetErrorCode.Timeout,
@@ -196,7 +212,8 @@ export class BeignetChain implements tapfreighter.TransferChain {
 	/** Polls until `tx` is `minConfirmations` deep, the block it is in now. */
 	async waitForConfirmation(
 		tx: proof.MsgTx,
-		minConfirmations = 1
+		minConfirmations = 1,
+		signal?: AbortSignalLike
 	): Promise<proof.AnchorBlock> {
 		const id = Buffer.from(proof.txid(tx)).reverse().toString('hex');
 		return this.poll(async () => {
@@ -210,9 +227,12 @@ export class BeignetChain implements tapfreighter.TransferChain {
 				return this.block(tx, match.height);
 			}
 			return undefined;
-		});
+		}, signal);
 	}
-	async waitForOutput(pkScript: Buffer): Promise<{
+	async waitForOutput(
+		pkScript: Buffer,
+		signal?: AbortSignalLike
+	): Promise<{
 		tx: proof.MsgTx;
 		outputIndex: number;
 		block: proof.AnchorBlock;
@@ -235,6 +255,6 @@ export class BeignetChain implements tapfreighter.TransferChain {
 				return { tx, outputIndex, block: await this.block(tx, entry.height) };
 			}
 			return undefined;
-		});
+		}, signal);
 	}
 }

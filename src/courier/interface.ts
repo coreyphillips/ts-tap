@@ -1,4 +1,5 @@
 import type { TapAddress } from '../address';
+import type { AbortSignalLike } from '../flow';
 import type { KeyDescriptor } from '../keychain';
 
 /** Hex asset/script keys and the conventional display txid:index outpoint. */
@@ -16,24 +17,45 @@ export interface ReceivedProof {
 	mailboxMessageId?: string;
 }
 
+/**
+ * Every method takes an optional AbortSignal last. Aborting rejects with
+ * ERR_ABORTED, including during a retry backoff, and is passed on to the
+ * injected fetch and mailbox transport.
+ */
 export interface Courier {
 	deliverProof(
 		locator: ProofLocator,
 		file: Buffer,
-		address?: TapAddress
+		address?: TapAddress,
+		signal?: AbortSignalLike
 	): Promise<void>;
-	receiveProof(locator: ProofLocator): Promise<Buffer>;
-	receiveGroupProof?(groupKey: string): Promise<Buffer>;
-	deliverProofs?(proofs: ReceivedProof[], address: TapAddress): Promise<void>;
+	receiveProof(
+		locator: ProofLocator,
+		signal?: AbortSignalLike
+	): Promise<Buffer>;
+	receiveGroupProof?(
+		groupKey: string,
+		signal?: AbortSignalLike
+	): Promise<Buffer>;
+	deliverProofs?(
+		proofs: ReceivedProof[],
+		address: TapAddress,
+		signal?: AbortSignalLike
+	): Promise<void>;
 	/** V2 addresses discover the anchor and derived script key in the mailbox. */
-	receiveAddress?(address: TapAddress): Promise<ReceivedProof>;
+	receiveAddress?(
+		address: TapAddress,
+		signal?: AbortSignalLike
+	): Promise<ReceivedProof>;
 	receiveAddressProofs?(
 		address: TapAddress,
-		excludeLocators?: readonly ProofLocator[]
+		excludeLocators?: readonly ProofLocator[],
+		signal?: AbortSignalLike
 	): Promise<ReceivedProof[]>;
 	acknowledgeAddress?(
 		address: TapAddress,
-		proofs: ReceivedProof[]
+		proofs: ReceivedProof[],
+		signal?: AbortSignalLike
 	): Promise<void>;
 }
 
@@ -46,7 +68,12 @@ export interface FetchResponse {
 /** Subset of fetch usable in Node, React Native and browsers. */
 export type CourierFetch = (
 	url: string,
-	init: { method: string; headers: Record<string, string>; body?: string }
+	init: {
+		method: string;
+		headers: Record<string, string>;
+		body?: string;
+		signal?: AbortSignalLike;
+	}
 ) => Promise<FetchResponse>;
 
 /**
@@ -62,7 +89,12 @@ export interface MailboxStream {
 }
 
 export interface MailboxTransport {
-	connect(url: string, headers: Record<string, string>): Promise<MailboxStream>;
+	/** Aborting `signal` should stop a connection still in progress. */
+	connect(
+		url: string,
+		headers: Record<string, string>,
+		signal?: AbortSignalLike
+	): Promise<MailboxStream>;
 }
 
 /** Raw BIP 340 signing with the receiver key, without a Taproot tweak.
@@ -98,7 +130,11 @@ export interface ChaCha20Poly1305 {
 	): Buffer | Promise<Buffer>;
 }
 
-/** Receives conditions that do not fail the call. `console` satisfies it. */
+/**
+ * Receives conditions that do not fail the call: a retried request, a
+ * rejected mailbox message, a refused group universe insert. `console` and
+ * the flows' Logger satisfy it.
+ */
 export interface CourierLogger {
 	warn(message: string, error?: unknown): void;
 }
@@ -108,5 +144,6 @@ export interface RetryOptions {
 	attempts?: number;
 	initialDelayMs?: number;
 	maxDelayMs?: number;
-	sleep?: (milliseconds: number) => Promise<void>;
+	/** Aborting rejects the backoff promptly even if this ignores `signal`. */
+	sleep?: (milliseconds: number, signal?: AbortSignalLike) => Promise<void>;
 }

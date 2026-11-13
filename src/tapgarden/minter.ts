@@ -1,4 +1,13 @@
 import { isTapError, TapError, WalletErrorCode } from '../errors';
+import {
+	abortable,
+	emitter,
+	isAbortError,
+	silentLogger,
+	throwIfAborted,
+	type AbortSignalLike,
+	type Logger
+} from '../flow';
 import { assetId as idOf } from '../asset/commitment';
 import { decodeAsset, encodeAsset } from '../asset/codec';
 import { formatOutPoint, parseOutPoint } from '../asset/genesis';
@@ -65,6 +74,7 @@ import {
 	type KeyRecord,
 	type KeyRing,
 	type MintBatch,
+	type MintEvent,
 	type MintStores,
 	type OwnedAssetRecord,
 	type WalletAnchor
@@ -119,9 +129,23 @@ export interface MinterConfig {
 				anchorOutPoint: string;
 				groupKey?: string;
 			},
-			file: Buffer
+			file: Buffer,
+			address?: undefined,
+			signal?: AbortSignalLike
 		): Promise<void>;
 	};
+	/**
+	 * Told of every batch state change once it is stored, and of every
+	 * stage that fails. A listener that throws is reported to `logger`.
+	 */
+	onEvent?(event: MintEvent): void;
+	/** Silent by default. */
+	logger?: Logger;
+}
+
+/** Lets a caller stop a wait. Aborting rejects with ERR_ABORTED and leaves the flow resumable. */
+export interface FlowOptions {
+	signal?: AbortSignalLike;
 }
 
 export interface MintResult {
@@ -196,10 +220,17 @@ export class Minter {
 
 	private readonly depth: number;
 	private readonly safeDepth: number;
+	private readonly log: Logger;
+	private readonly emit: (event: MintEvent) => void;
 
 	constructor(cfg: MinterConfig) {
 		this.cfg = cfg;
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
+		this.log = cfg.logger ?? silentLogger;
+		this.emit = emitter(
+			cfg.onEvent && ((event: MintEvent): void => cfg.onEvent!(event)),
+			this.log
+		);
 		this.depth = checkDepth(
 			cfg.minConfirmations ?? defaultMinConfirmations(cfg.network),
 			'minConfirmations'
@@ -225,6 +256,19 @@ export class Minter {
 
 	private async save(b: MintBatch): Promise<void> {
 		await this.stores.batches.putBatch(b);
+	}
+
+	/** Stores `b` at `to` and reports the move. A failed write leaves `b.state` as stored. */
+	private async move(b: MintBatch, to: BatchState): Promise<void> {
+		const from = b.state;
+		b.state = to;
+		try {
+			await this.save(b);
+		} catch (error) {
+			b.state = from;
+			throw error;
+		}
+		if (from !== to) this.emit({ flow: 'mint', id: b.id, from, to });
 	}
 
 	/** The batch still accepting seedlings, if any. */
@@ -273,6 +317,7 @@ export class Minter {
 			}
 		}
 		const ring = this.cfg.keyRing;
+		const created = !batch;
 		if (!batch) {
 			const k = await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY);
 			// A stored batch with this fresh key means the key ring's index
@@ -307,6 +352,8 @@ export class Minter {
 			scriptKey: keyRecord(scriptKey)
 		});
 		await this.save(batch);
+		if (created)
+			this.emit({ flow: 'mint', id: batch.id, to: BatchState.Pending });
 		return { batchId: batch.id };
 	}
 
@@ -331,15 +378,23 @@ export class Minter {
 		if (!batch || batch.seedlings.length === 0) {
 			return fail(TapgardenErrorCode.EmptyBatch);
 		}
-		batch.state = BatchState.Frozen;
 		batch.feeRate = feeRate;
-		await this.save(batch);
+		await this.move(batch, BatchState.Frozen);
 		return batch.id;
 	}
 
-	/** Waits for the genesis transaction to confirm, then builds and stores the proofs. */
-	async waitForConfirmation(batchId: string): Promise<MintResult> {
-		return this.result(await this.advance(batchId, BatchState.Finalized));
+	/**
+	 * Waits for the genesis transaction to confirm, then builds and stores
+	 * the proofs. Aborting `signal` rejects with ERR_ABORTED and leaves the
+	 * batch for resume().
+	 */
+	async waitForConfirmation(
+		batchId: string,
+		options: FlowOptions = {}
+	): Promise<MintResult> {
+		return this.result(
+			await this.advance(batchId, BatchState.Finalized, options.signal)
+		);
 	}
 
 	/**
@@ -364,13 +419,13 @@ export class Minter {
 			if (b.state >= BatchState.Broadcast || b.genesis?.signedTx) {
 				fail(TapgardenErrorCode.NotCancellable, `${id} state ${b.state}`);
 			}
-			b.state = b.genesis
-				? BatchState.SproutCancelled
-				: BatchState.SeedlingCancelled;
 			// Stored before the release, so a crash in between leaves a
 			// cancelled batch whose release cancel() can repeat, never a live
 			// one whose fee inputs another spend could take.
-			await this.save(b);
+			await this.move(
+				b,
+				b.genesis ? BatchState.SproutCancelled : BatchState.SeedlingCancelled
+			);
 		}
 		await this.cfg.wallet.releaseFunding?.(`mint:${id}`);
 		return b;
@@ -382,9 +437,10 @@ export class Minter {
 	 * batch stored after broadcast is never funded again: its stored
 	 * transaction is broadcast again before the wait. Returns one outcome per
 	 * batch in store order. A batch that fails carries its error and stored
-	 * state there, and does not stop the others.
+	 * state there, and does not stop the others. Aborting `signal` stops every
+	 * wait, and each batch reports ERR_ABORTED.
 	 */
-	async resume(): Promise<BatchOutcome[]> {
+	async resume(options: FlowOptions = {}): Promise<BatchOutcome[]> {
 		const live = (await this.stores.batches.listBatches()).filter(
 			(b) => b.state >= BatchState.Frozen && b.state < BatchState.Finalized
 		);
@@ -392,7 +448,7 @@ export class Minter {
 			live.map(async (b): Promise<BatchOutcome | undefined> => {
 				try {
 					const result = this.result(
-						await this.advance(b.id, BatchState.Finalized)
+						await this.advance(b.id, BatchState.Finalized, options.signal)
 					);
 					return { batchId: b.id, state: result.state, result };
 				} catch (error) {
@@ -486,52 +542,86 @@ export class Minter {
 
 	// The batch is read under its lock, so a caller that waited carries on
 	// from what the one before it stored.
-	private advance(id: string, target: BatchState): Promise<MintBatch> {
-		return this.locked(id, async () => {
-			const b = await this.getBatch(id);
-			await this.advanceTo(b, target);
-			return b;
-		});
+	private advance(
+		id: string,
+		target: BatchState,
+		signal?: AbortSignalLike
+	): Promise<MintBatch> {
+		// abortable() also covers the wait for the lock, as in Freighter.advance().
+		return abortable(
+			this.locked(id, async () => {
+				throwIfAborted(signal);
+				const b = await this.getBatch(id);
+				await this.advanceTo(b, target, signal);
+				return b;
+			}),
+			signal
+		);
 	}
 
-	private async advanceTo(b: MintBatch, target: BatchState): Promise<void> {
+	private async advanceTo(
+		b: MintBatch,
+		target: BatchState,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		if (isCancelled(b)) fail(TapgardenErrorCode.BatchCancelled, b.id);
 		let sent = false;
 		let refunded = false;
 		while (b.state < target) {
-			switch (b.state) {
-				case BatchState.Frozen:
-					await this.commit(b);
-					break;
-				case BatchState.Committed:
-					try {
-						await this.broadcast(b);
-					} catch (error) {
-						if (
-							!isTapError(error, WalletErrorCode.FundingLost) ||
-							b.genesis?.signedTx
-						)
-							throw error;
-						await this.unfund(b);
-						// A wallet that loses every funding it makes would loop.
-						if (refunded) throw error;
-						refunded = true;
-						break;
-					}
-					sent = true;
-					break;
-				case BatchState.Broadcast:
-					// The transaction may have left the mempool since a previous
-					// call sent it, and nothing else sends it again.
-					if (!sent) await this.publish(b);
-					await this.confirm(b);
-					break;
-				case BatchState.Confirmed:
-					await this.finalizeProofs(b);
-					break;
-				default:
-					fail(TapgardenErrorCode.InvalidBatchState, `state ${b.state}`);
+			const from = b.state;
+			try {
+				throwIfAborted(signal);
+				await this.stage(b, signal, sent, refunded);
+			} catch (error) {
+				if (!isAbortError(error))
+					this.emit({ flow: 'mint', id: b.id, from, to: b.state, error });
+				throw error;
 			}
+			if (from === BatchState.Committed) {
+				// Back at Frozen means the wallet lost the funding.
+				if (b.state === BatchState.Frozen) refunded = true;
+				else sent = true;
+			}
+		}
+	}
+
+	/** Runs one stage of advanceTo. */
+	private async stage(
+		b: MintBatch,
+		signal: AbortSignalLike | undefined,
+		sent: boolean,
+		refunded: boolean
+	): Promise<void> {
+		switch (b.state) {
+			case BatchState.Frozen:
+				await this.commit(b);
+				break;
+			case BatchState.Committed:
+				try {
+					await this.broadcast(b);
+				} catch (error) {
+					if (
+						!isTapError(error, WalletErrorCode.FundingLost) ||
+						b.genesis?.signedTx
+					)
+						throw error;
+					this.log.warn(`mint ${b.id}: wallet lost its funding`, error);
+					await this.unfund(b);
+					// A wallet that loses every funding it makes would loop.
+					if (refunded) throw error;
+				}
+				break;
+			case BatchState.Broadcast:
+				// The transaction may have left the mempool since a previous
+				// call sent it, and nothing else sends it again.
+				if (!sent) await this.publish(b);
+				await this.confirm(b, signal);
+				break;
+			case BatchState.Confirmed:
+				await this.finalizeProofs(b, signal);
+				break;
+			default:
+				fail(TapgardenErrorCode.InvalidBatchState, `state ${b.state}`);
 		}
 	}
 
@@ -634,8 +724,7 @@ export class Minter {
 			),
 			newGroups: sprouts.flatMap((s) => (s.newGroup ? [s.newGroup] : []))
 		};
-		b.state = BatchState.Committed;
-		await this.save(b);
+		await this.move(b, BatchState.Committed);
 	}
 
 	/**
@@ -646,8 +735,7 @@ export class Minter {
 	 */
 	private async unfund(b: MintBatch): Promise<void> {
 		b.genesis = undefined;
-		b.state = BatchState.Frozen;
-		await this.save(b);
+		await this.move(b, BatchState.Frozen);
 	}
 
 	private genesisOf(b: MintBatch): NonNullable<MintBatch['genesis']> {
@@ -707,8 +795,7 @@ export class Minter {
 			await this.save(b);
 		}
 		await this.publish(b);
-		b.state = BatchState.Broadcast;
-		await this.save(b);
+		await this.move(b, BatchState.Broadcast);
 	}
 
 	// A wallet that sees the new anchor could spend it before its proofs are
@@ -742,11 +829,12 @@ export class Minter {
 		return decodeTx(unhex(g.signedTx));
 	}
 
-	private async confirm(b: MintBatch): Promise<void> {
+	private async confirm(b: MintBatch, signal?: AbortSignalLike): Promise<void> {
 		const block = await buriedBlock(
 			this.cfg.chain,
 			this.signedTx(b),
-			this.depth
+			this.depth,
+			signal
 		);
 		b.block = {
 			header: hex(encodeBlockHeader(block.header)),
@@ -756,8 +844,7 @@ export class Minter {
 		// Released only now: a fee input spent elsewhere before confirmation
 		// would make the stored transaction a double spend.
 		await this.cfg.wallet.releaseFunding?.(`mint:${b.id}`);
-		b.state = BatchState.Confirmed;
-		await this.save(b);
+		await this.move(b, BatchState.Confirmed);
 	}
 
 	/**
@@ -827,7 +914,10 @@ export class Minter {
 
 	// Confirmed -> Finalized. Every proof file is verified before anything
 	// is stored, and storing is idempotent, so a restart here repeats it.
-	private async finalizeProofs(b: MintBatch): Promise<void> {
+	private async finalizeProofs(
+		b: MintBatch,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		const g = this.genesisOf(b);
 		if (!b.block) {
 			return fail(TapgardenErrorCode.InvalidBatchState, 'batch not confirmed');
@@ -836,21 +926,32 @@ export class Minter {
 		// have shortened below the configured depth. The signed tx is the
 		// same, so wait for the block that holds it now.
 		const buried =
-			(await this.cfg.chain.currentHeight()) - b.block.height + 1 >= this.depth;
-		const onChain = await this.cfg.chain
-			.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
-			.then(
-				() => true,
-				() => false
-			);
-		if (!buried || !onChain) await this.confirm(b);
+			(await abortable(this.cfg.chain.currentHeight(), signal)) -
+				b.block.height +
+				1 >=
+			this.depth;
+		const onChain = await abortable(
+			this.cfg.chain
+				.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
+				.then(
+					() => true,
+					() => false
+				),
+			signal
+		);
+		if (!buried || !onChain) await this.confirm(b, signal);
 		const stored = b.block;
 		const anchorTx = this.signedTx(b);
-		const minted = await this.mintingProofs(b, anchorTx, {
-			header: decodeBlockHeader(unhex(stored.header)),
-			height: stored.height,
-			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
-		});
+		// Verifying the files reads the chain again. mintingProofs() stores
+		// nothing, so leaving it running after an abort is harmless.
+		const minted = await abortable(
+			this.mintingProofs(b, anchorTx, {
+				header: decodeBlockHeader(unhex(stored.header)),
+				height: stored.height,
+				txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+			}),
+			signal
+		);
 
 		const anchorOutPoint = this.anchorOutPoint(b);
 		for (const grp of g.newGroups) await this.stores.assets.putGroup(grp);
@@ -885,9 +986,8 @@ export class Minter {
 			});
 		}
 		await this.cfg.wallet.protectAnchor?.(anchorOutPoint);
-		await this.publishProofs(b, minted);
-		b.state = BatchState.Finalized;
-		await this.save(b);
+		await this.publishProofs(b, minted, signal);
+		await this.move(b, BatchState.Finalized);
 	}
 
 	private anchorOutPoint(b: MintBatch): string {
@@ -899,20 +999,26 @@ export class Minter {
 
 	private async publishProofs(
 		b: MintBatch,
-		minted: { proof: Proof; file: Buffer }[]
+		minted: { proof: Proof; file: Buffer }[],
+		signal?: AbortSignalLike
 	): Promise<void> {
 		if (!this.cfg.proofPublisher) return;
 		const anchorOutPoint = this.anchorOutPoint(b);
 		for (const { proof, file } of minted) {
 			const a = proof.asset;
-			await this.cfg.proofPublisher.deliverProof(
-				{
-					assetId: hex(idOf(a)),
-					scriptKey: hex(a.scriptKey),
-					anchorOutPoint,
-					...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {})
-				},
-				file
+			await abortable(
+				this.cfg.proofPublisher.deliverProof(
+					{
+						assetId: hex(idOf(a)),
+						scriptKey: hex(a.scriptKey),
+						anchorOutPoint,
+						...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {})
+					},
+					file,
+					undefined,
+					signal
+				),
+				signal
 			);
 		}
 	}

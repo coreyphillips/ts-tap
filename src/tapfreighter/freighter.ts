@@ -5,6 +5,16 @@ import {
 import { taprootOutputKey } from '../proof/taproot';
 import { isTapError, TapError, WalletErrorCode } from '../errors';
 import {
+	abortable,
+	emitter,
+	isAbortError,
+	silentLogger,
+	sleep,
+	throwIfAborted,
+	type AbortSignalLike,
+	type Logger
+} from '../flow';
+import {
 	AddressVersion,
 	addressPkScript,
 	decodeAddress,
@@ -107,11 +117,15 @@ import {
 	type ParcelOutcome,
 	type ProofLocator,
 	type ProofRepair,
+	type ReceiveEvent,
 	type ReceiveFilter,
 	type ReceiveOutcome,
 	type ReceiveRecord,
+	type SendEvent,
 	type SendParcel,
-	type SendRequest
+	type SendRequest,
+	type WaitOptions,
+	type WatchOptions
 } from './interface';
 
 const hex = (b: Buffer): string => b.toString('hex');
@@ -176,8 +190,16 @@ export class Freighter {
 	private readonly lock: FlowLock;
 	private readonly depth: number;
 	private readonly safeDepth: number;
+	private readonly log: Logger;
+	private readonly emit: (event: SendEvent | ReceiveEvent) => void;
 	constructor(private readonly cfg: FreighterConfig) {
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
+		this.log = cfg.logger ?? silentLogger;
+		this.emit = emitter(
+			cfg.onEvent &&
+				((event: SendEvent | ReceiveEvent): void => cfg.onEvent!(event)),
+			this.log
+		);
 		this.depth = checkDepth(
 			cfg.minConfirmations ?? defaultMinConfirmations(cfg.network),
 			'minConfirmations'
@@ -201,6 +223,30 @@ export class Freighter {
 	}
 	private save(p: SendParcel): Promise<void> {
 		return this.stores.parcels.putParcel(p);
+	}
+	/** Stores `p` at `to` and reports the move. A failed write leaves `p.state` as stored. */
+	private async move(p: SendParcel, to: SendState): Promise<void> {
+		const from = p.state;
+		p.state = to;
+		try {
+			await this.save(p);
+		} catch (error) {
+			p.state = from;
+			throw error;
+		}
+		if (from !== to) this.emit({ flow: 'send', id: p.id, from, to });
+	}
+	/** As move(), for a receive. */
+	private async moveReceive(r: ReceiveRecord, to: ReceiveState): Promise<void> {
+		const from = r.state;
+		r.state = to;
+		try {
+			await this.stores.receives.putReceive(r);
+		} catch (error) {
+			r.state = from;
+			throw error;
+		}
+		if (from !== to) this.emit({ flow: 'receive', id: r.id, from, to });
 	}
 	private async parcelsWhere(filter: ParcelFilter): Promise<SendParcel[]> {
 		return (await this.stores.parcels.listParcels(filter)).filter((p) =>
@@ -335,6 +381,7 @@ export class Freighter {
 			anchorKey: keyRecord(anchorKey),
 			state: ReceiveState.Registered
 		});
+		this.emit({ flow: 'receive', id: encoded, to: ReceiveState.Registered });
 		return address;
 	}
 	/** Enqueues a send without signing or broadcasting it. */
@@ -388,6 +435,7 @@ export class Freighter {
 				await this.save({ ...p, state: SendState.Cancelled });
 				throw error;
 			}
+			this.emit({ flow: 'send', id: p.id, to: p.state });
 			return p;
 		}, `send:${p.id}`);
 	}
@@ -431,7 +479,9 @@ export class Freighter {
 			try {
 				return await this.step(id, SendState.WaitTxConf);
 			} catch (error) {
-				await this.abandon(id, false);
+				const p = await this.abandon(id, false);
+				if (p.state === SendState.Cancelled)
+					this.log.warn(`send ${id} failed and was cancelled`, error);
 				throw error;
 			}
 		}, `send:${id}`);
@@ -444,21 +494,30 @@ export class Freighter {
 	cancel(id: string): Promise<SendParcel> {
 		return this.locked(() => this.abandon(id, true), `send:${id}`);
 	}
-	waitForConfirmation(id: string): Promise<SendParcel> {
-		return this.advance(id, SendState.Complete);
+	/**
+	 * Waits for the anchor transaction to confirm, then stores and delivers
+	 * the proofs. Aborting `signal` rejects with ERR_ABORTED and leaves the
+	 * parcel for resume().
+	 */
+	waitForConfirmation(
+		id: string,
+		options: WaitOptions = {}
+	): Promise<SendParcel> {
+		return this.advance(id, SendState.Complete, options);
 	}
 	/**
 	 * Advances every parcel that is neither complete nor cancelled, all at
 	 * once, so no parcel waits on another's confirmation. Returns one outcome
 	 * per parcel in store order. A parcel that fails carries its error and
-	 * stored state there, and does not stop the others.
+	 * stored state there, and does not stop the others. Aborting `signal`
+	 * stops every wait, and each parcel reports ERR_ABORTED.
 	 */
-	async resume(): Promise<ParcelOutcome[]> {
+	async resume(options: WaitOptions = {}): Promise<ParcelOutcome[]> {
 		const live = await this.parcelsWhere({ activeOnly: true });
 		const out = await Promise.all(
 			live.map(async (p): Promise<ParcelOutcome | undefined> => {
 				try {
-					const parcel = await this.advance(p.id);
+					const parcel = await this.advance(p.id, SendState.Complete, options);
 					return { id: p.id, state: parcel.state, parcel };
 				} catch (error) {
 					// cancel() may have run since the listing.
@@ -479,7 +538,7 @@ export class Freighter {
 	 * left alone: it waits for a payment that may never come, so the host
 	 * starts it with receive().
 	 */
-	async resumeReceives(): Promise<ReceiveOutcome[]> {
+	async resumeReceives(options: WaitOptions = {}): Promise<ReceiveOutcome[]> {
 		const started = (await this.stores.receives.listReceives()).filter(
 			(r) =>
 				r.state > ReceiveState.Registered && r.state < ReceiveState.Complete
@@ -487,7 +546,11 @@ export class Freighter {
 		return Promise.all(
 			started.map(async (r): Promise<ReceiveOutcome> => {
 				try {
-					const receive = await this.receive(decodeAddress(r.address));
+					const receive = await this.receive(
+						decodeAddress(r.address),
+						ReceiveState.Complete,
+						options
+					);
 					return { id: r.id, state: receive.state, receive };
 				} catch (error) {
 					const stored = await this.stores.receives
@@ -500,80 +563,104 @@ export class Freighter {
 	}
 	advance(
 		id: string,
-		target: SendState = SendState.Complete
+		target: SendState = SendState.Complete,
+		options: WaitOptions = {}
 	): Promise<SendParcel> {
-		return this.locked(() => this.step(id, target), `send:${id}`);
+		// abortable() also covers the wait for the lock. A call aborted while
+		// queued still runs once the lock frees, and step() then stops at once.
+		return abortable(
+			this.locked(() => this.step(id, target, options.signal), `send:${id}`),
+			options.signal
+		);
 	}
 	/** Runs under the parcel's send lock. */
-	private async step(id: string, target: SendState): Promise<SendParcel> {
+	private async step(
+		id: string,
+		target: SendState,
+		signal?: AbortSignalLike
+	): Promise<SendParcel> {
+		throwIfAborted(signal);
 		const p = await this.getParcel(id);
 		if (p.state === SendState.Cancelled) fail(E.ParcelCancelled, id);
-		let sent = false;
-		let refunded = false;
+		const done = { sent: false, refunded: false };
 		while (p.state < target) {
-			switch (p.state) {
-				case SendState.StartHandleAddrParcel:
-					p.state = SendState.VirtualCommitmentSelect;
-					await this.save(p);
-					break;
-				case SendState.VirtualCommitmentSelect:
-					await this.locked(() => this.select(p));
-					break;
-				case SendState.VirtualSign:
-					await this.signVirtual(p);
-					break;
-				case SendState.AnchorSign:
-					try {
-						await this.signAnchor(p);
-					} catch (error) {
-						if (
-							!isTapError(error, WalletErrorCode.FundingLost) ||
-							p.signedTx ||
-							!p.unsignedPackets
-						)
-							throw error;
-						await this.unfund(p);
-						// A wallet that loses every funding it makes would loop.
-						if (refunded) throw error;
-						refunded = true;
-					}
-					break;
-				case SendState.VerifyPreBroadcast:
-					this.checkAnchor(p);
-					// Once broadcast, a proof that cannot be built strands the
-					// spent inputs with no output proven, so build them all now.
-					await this.outputProofs(p);
-					p.state = SendState.StorePreBroadcast;
-					await this.save(p);
-					break;
-				case SendState.StorePreBroadcast:
-					if (!p.signedTx) fail(E.InvalidState);
-					p.state = SendState.Broadcast;
-					await this.save(p);
-					break;
-				case SendState.Broadcast:
-					await this.broadcast(p);
-					sent = true;
-					p.state = SendState.WaitTxConf;
-					await this.save(p);
-					break;
-				case SendState.WaitTxConf:
-					// The transaction may have left the mempool since a
-					// previous call sent it, and nothing else sends it again.
-					if (!sent) await this.broadcast(p);
-					await this.confirm(p);
-					break;
-				case SendState.StorePostAnchorTxConf:
-					await this.locked(() => this.storeProofs(p));
-					break;
-				case SendState.TransferProofs:
-					await this.deliver(p);
-					break;
-				default:
-					fail(E.InvalidState, `${p.state}`);
+			const from = p.state;
+			try {
+				throwIfAborted(signal);
+				await this.stage(p, done, signal);
+			} catch (error) {
+				if (!isAbortError(error))
+					this.emit({ flow: 'send', id, from, to: p.state, error });
+				throw error;
 			}
 		}
 		return p;
+	}
+	/** Runs one stage of step(). */
+	private async stage(
+		p: SendParcel,
+		done: { sent: boolean; refunded: boolean },
+		signal?: AbortSignalLike
+	): Promise<void> {
+		switch (p.state) {
+			case SendState.StartHandleAddrParcel:
+				await this.move(p, SendState.VirtualCommitmentSelect);
+				break;
+			case SendState.VirtualCommitmentSelect:
+				await this.locked(() => this.select(p, signal));
+				break;
+			case SendState.VirtualSign:
+				await this.signVirtual(p, signal);
+				break;
+			case SendState.AnchorSign:
+				try {
+					await this.signAnchor(p);
+				} catch (error) {
+					if (
+						!isTapError(error, WalletErrorCode.FundingLost) ||
+						p.signedTx ||
+						!p.unsignedPackets
+					)
+						throw error;
+					this.log.warn(`send ${p.id}: wallet lost its funding`, error);
+					await this.unfund(p);
+					// A wallet that loses every funding it makes would loop.
+					if (done.refunded) throw error;
+					done.refunded = true;
+				}
+				break;
+			case SendState.VerifyPreBroadcast:
+				this.checkAnchor(p);
+				// Once broadcast, a proof that cannot be built strands the
+				// spent inputs with no output proven, so build them all now.
+				// outputProofs() stores nothing, so it can be left running.
+				await abortable(this.outputProofs(p), signal);
+				await this.move(p, SendState.StorePreBroadcast);
+				break;
+			case SendState.StorePreBroadcast:
+				if (!p.signedTx) fail(E.InvalidState);
+				await this.move(p, SendState.Broadcast);
+				break;
+			case SendState.Broadcast:
+				await this.broadcast(p);
+				done.sent = true;
+				await this.move(p, SendState.WaitTxConf);
+				break;
+			case SendState.WaitTxConf:
+				// The transaction may have left the mempool since a
+				// previous call sent it, and nothing else sends it again.
+				if (!done.sent) await this.broadcast(p);
+				await this.confirm(p, signal);
+				break;
+			case SendState.StorePostAnchorTxConf:
+				await this.locked(() => this.storeProofs(p, signal));
+				break;
+			case SendState.TransferProofs:
+				await this.deliver(p, signal);
+				break;
+			default:
+				fail(E.InvalidState, `${p.state}`);
+		}
 	}
 	/**
 	 * Runs under the parcel's send lock. The stored state decides, not one a
@@ -588,8 +675,7 @@ export class Freighter {
 			// Cancelled is stored before anything is released. A crash in
 			// between leaves a cancelled parcel whose releases cancel() can
 			// repeat, never a live parcel whose coins another send could take.
-			p.state = SendState.Cancelled;
-			await this.save(p);
+			await this.move(p, SendState.Cancelled);
 		}
 		await this.locked(() => this.reservations().releaseAssets(id));
 		await this.cfg.wallet.releaseFunding?.(`send:${id}`);
@@ -605,7 +691,10 @@ export class Freighter {
 			);
 		return store as ReservingAssetStore;
 	}
-	private async proofFile(a: OwnedAssetRecord): Promise<File> {
+	private async proofFile(
+		a: OwnedAssetRecord,
+		signal?: AbortSignalLike
+	): Promise<File> {
 		const bytes = await this.stores.proofs.getProofFile(
 			a.assetId,
 			a.scriptKey,
@@ -613,7 +702,7 @@ export class Freighter {
 		);
 		if (!bytes) return fail(E.ProofNotFound, recordKey(a));
 		const f = decodeFile(bytes);
-		await this.verifyFiles([f]);
+		await abortable(this.verifyFiles([f]), signal);
 		if (recordKey(locatorOf(fileLastProof(f))) !== recordKey(a))
 			fail(E.InvalidProof, 'proof locator mismatch');
 		return f;
@@ -633,11 +722,17 @@ export class Freighter {
 				.flatMap((x) => (x.inputs ?? []).map((a) => a.anchorOutPoint))
 		);
 	}
-	private anchorUnspent(proof: Proof): Promise<boolean> {
+	private anchorUnspent(
+		proof: Proof,
+		signal?: AbortSignalLike
+	): Promise<boolean> {
 		const outPoint = proofOutPoint(proof);
-		return this.cfg.chain.isAnchorUnspent(
-			outPoint,
-			proof.anchorTx.txOut[outPoint.index].pkScript
+		return abortable(
+			this.cfg.chain.isAnchorUnspent(
+				outPoint,
+				proof.anchorTx.txOut[outPoint.index].pkScript
+			),
+			signal
 		);
 	}
 	/**
@@ -687,7 +782,7 @@ export class Freighter {
 			return changed;
 		});
 	}
-	private async select(p: SendParcel): Promise<void> {
+	private async select(p: SendParcel, signal?: AbortSignalLike): Promise<void> {
 		const addrs = p.addresses.map((a) => decodeAddress(a));
 		const needs = new Map<string, bigint>();
 		if (p.burn) needs.set(p.burn.assetId, BigInt(p.burn.amount));
@@ -732,9 +827,9 @@ export class Freighter {
 		const usable = async (a: OwnedAssetRecord): Promise<boolean> => {
 			const op = a.anchorOutPoint;
 			if (live.get(op) === false) return false;
-			const proof = fileLastProof(await this.proofFile(a));
+			const proof = fileLastProof(await this.proofFile(a, signal));
 			if (!live.has(op)) {
-				const unspent = await this.anchorUnspent(proof);
+				const unspent = await this.anchorUnspent(proof, signal);
 				live.set(op, unspent);
 				await this.markSpentExternally(op, !unspent);
 				if (!unspent) return false;
@@ -838,7 +933,7 @@ export class Freighter {
 						r.scriptKey === hex(asset.scriptKey)
 				);
 				if (!a) return fail(E.ProofNotFound, 'passive asset');
-				const proof = fileLastProof(await this.proofFile(a));
+				const proof = fileLastProof(await this.proofFile(a, signal));
 				return {
 					proof,
 					...(isPrunable(proof.asset) ? {} : { scriptKey: this.derivation(a) })
@@ -855,24 +950,29 @@ export class Freighter {
 		}));
 		// Persist the complete selection before reserving it. A restart at this
 		// stage reuses the same packets, so it never selects different coins.
-		p.state = SendState.VirtualSign;
-		await this.save(p);
+		await this.move(p, SendState.VirtualSign);
 	}
 	private packets(p: SendParcel): VPacket[] {
 		return (p.packets ?? fail(E.InvalidState)).map((x) =>
 			decodePacket(unhex(x))
 		);
 	}
-	private async reserve(p: SendParcel): Promise<void> {
+	private async reserve(
+		p: SendParcel,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		const checked = new Set<string>();
 		for (const packet of this.packets(p))
 			for (const input of packet.inputs) {
 				const key = formatOutPoint(input.prevId.outPoint);
 				if (checked.has(key)) continue;
 				if (
-					!(await this.cfg.chain.isAnchorUnspent(
-						input.prevId.outPoint,
-						input.anchor.pkScript
+					!(await abortable(
+						this.cfg.chain.isAnchorUnspent(
+							input.prevId.outPoint,
+							input.anchor.pkScript
+						),
+						signal
 					))
 				)
 					fail(E.AnchorSpent, key);
@@ -889,11 +989,14 @@ export class Freighter {
 				'selected assets changed or were reserved by another send'
 			);
 	}
-	private async signVirtual(p: SendParcel): Promise<void> {
+	private async signVirtual(
+		p: SendParcel,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		// This persisted stage has no authoritative funded PSBT. Reclaim any
 		// fee reservation left by a failed attempt before funding again.
 		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
-		await this.reserve(p);
+		await this.reserve(p, signal);
 		const packets = this.packets(p);
 		for (const pkt of packets)
 			await signVirtualTransaction(pkt, this.cfg.signer);
@@ -952,8 +1055,7 @@ export class Freighter {
 		p.packets = packets.map((pkt) => hex(encodePacket(pkt)));
 		p.template = serialize(funded.template);
 		p.psbt = funded.psbt;
-		p.state = SendState.AnchorSign;
-		await this.save(p);
+		await this.move(p, SendState.AnchorSign);
 	}
 	/**
 	 * Takes a parcel the wallet cannot sign back to VirtualSign, which
@@ -965,8 +1067,7 @@ export class Freighter {
 		p.unsignedPackets = undefined;
 		p.psbt = undefined;
 		p.template = undefined;
-		p.state = SendState.VirtualSign;
-		await this.save(p);
+		await this.move(p, SendState.VirtualSign);
 	}
 	private async signAnchor(p: SendParcel): Promise<void> {
 		if (!p.signedTx)
@@ -976,8 +1077,7 @@ export class Freighter {
 				)
 			);
 		p.unsignedPackets = undefined;
-		p.state = SendState.VerifyPreBroadcast;
-		await this.save(p);
+		await this.move(p, SendState.VerifyPreBroadcast);
 	}
 	private checkAnchor(p: SendParcel): void {
 		const template = deserialize<AnchorTemplate>(
@@ -1063,11 +1163,15 @@ export class Freighter {
 			}
 		for (const op of owned) await this.cfg.wallet.protectAnchor(op);
 	}
-	private async confirm(p: SendParcel): Promise<void> {
+	private async confirm(
+		p: SendParcel,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		const block = await buriedBlock(
 			this.cfg.chain,
 			decodeTx(unhex(p.signedTx ?? fail(E.InvalidState))),
-			this.depth
+			this.depth,
+			signal
 		);
 		p.block = {
 			header: hex(encodeBlockHeader(block.header)),
@@ -1077,8 +1181,7 @@ export class Freighter {
 		// Released only now: a fee input spent elsewhere before confirmation
 		// would make the stored transaction a double spend.
 		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
-		p.state = SendState.StorePostAnchorTxConf;
-		await this.save(p);
+		await this.move(p, SendState.StorePostAnchorTxConf);
 	}
 	/**
 	 * Builds and verifies the proof file of every virtual output. Without a
@@ -1144,20 +1247,33 @@ export class Freighter {
 	 * resumed parcel may have confirmed under a smaller depth, or the chain
 	 * may have changed since.
 	 */
-	private async buried(b: NonNullable<SendParcel['block']>): Promise<boolean> {
-		try {
-			await this.cfg.chain.verifyHeader(
-				decodeBlockHeader(unhex(b.header)),
-				b.height
-			);
-		} catch {
-			return false;
-		}
-		return (await this.cfg.chain.currentHeight()) - b.height + 1 >= this.depth;
+	private async buried(
+		b: NonNullable<SendParcel['block']>,
+		signal?: AbortSignalLike
+	): Promise<boolean> {
+		const onChain = await abortable(
+			this.cfg.chain
+				.verifyHeader(decodeBlockHeader(unhex(b.header)), b.height)
+				.then(
+					() => true,
+					() => false
+				),
+			signal
+		);
+		if (!onChain) return false;
+		return (
+			(await abortable(this.cfg.chain.currentHeight(), signal)) -
+				b.height +
+				1 >=
+			this.depth
+		);
 	}
-	private async storeProofs(p: SendParcel): Promise<void> {
-		if (!(await this.buried(p.block ?? fail(E.InvalidState))))
-			await this.confirm(p);
+	private async storeProofs(
+		p: SendParcel,
+		signal?: AbortSignalLike
+	): Promise<void> {
+		if (!(await this.buried(p.block ?? fail(E.InvalidState), signal)))
+			await this.confirm(p, signal);
 		const stored = p.block!;
 		// p.inputs is a snapshot from selection. Writing it back would undo
 		// anything stored on those records since, such as a later import.
@@ -1165,11 +1281,16 @@ export class Freighter {
 		for (const a of p.inputs ?? []) inputs.push((await this.asset(a)) ?? a);
 		const records: OwnedAssetRecord[] = [];
 		const proofs: NonNullable<SendParcel['proofs']> = [];
-		const built = await this.outputProofs(p, {
-			header: decodeBlockHeader(unhex(stored.header)),
-			height: stored.height,
-			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
-		});
+		// Verifying the files reads the chain again. outputProofs() stores
+		// nothing, so leaving it running after an abort is harmless.
+		const built = await abortable(
+			this.outputProofs(p, {
+				header: decodeBlockHeader(unhex(stored.header)),
+				height: stored.height,
+				txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+			}),
+			signal
+		);
 		for (const { output, proof, file } of built) {
 			const locator = locatorOf(proof);
 			const address = p.addresses.find((str) => {
@@ -1260,16 +1381,19 @@ export class Freighter {
 		for (const op of new Set((p.inputs ?? []).map((a) => a.anchorOutPoint)))
 			await this.cfg.wallet.releaseAnchor?.(op);
 		p.proofs = proofs;
-		p.state = SendState.TransferProofs;
-		await this.save(p);
+		await this.move(p, SendState.TransferProofs);
 	}
-	private async deliver(p: SendParcel): Promise<void> {
+	private async deliver(
+		p: SendParcel,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		const b = p.block ?? fail(E.InvalidState);
-		if (!(await this.buried(b))) {
+		if (!(await this.buried(b, signal))) {
 			const block = await buriedBlock(
 				this.cfg.chain,
 				decodeTx(unhex(p.signedTx ?? fail(E.InvalidState))),
-				this.depth
+				this.depth,
+				signal
 			);
 			// The stored proofs are against the old block. repairProofs rebuilds
 			// and delivers them.
@@ -1286,28 +1410,35 @@ export class Freighter {
 			const address = decodeAddress(files[0].address!);
 			const courier = this.courier(address.proofCourierAddr);
 			if (courier.deliverProofs)
-				await courier.deliverProofs(
-					files.map((f) => ({
-						locator: f.locator,
-						file: unhex(f.file ?? fail(E.InvalidState))
-					})),
-					address
+				await abortable(
+					courier.deliverProofs(
+						files.map((f) => ({
+							locator: f.locator,
+							file: unhex(f.file ?? fail(E.InvalidState))
+						})),
+						address,
+						signal
+					),
+					signal
 				);
 			else
 				for (const f of files)
-					await courier.deliverProof(
-						f.locator,
-						unhex(f.file ?? fail(E.InvalidState)),
-						address
+					await abortable(
+						courier.deliverProof(
+							f.locator,
+							unhex(f.file ?? fail(E.InvalidState)),
+							address,
+							signal
+						),
+						signal
 					);
 			for (const f of files) f.delivered = true;
 			await this.save(p);
 		}
-		p.state = SendState.Complete;
 		// The files stay until the block is buried: the reorg watcher may
 		// need to deliver them again, and callers read them from the result.
 		compact(p, false);
-		await this.save(p);
+		await this.move(p, SendState.Complete);
 	}
 	/**
 	 * One pass of the reorg watcher, for hosts to run on each new block.
@@ -1470,8 +1601,7 @@ export class Freighter {
 		delete p.buried;
 		// Stored before delivery, so a courier failure leaves the parcel for
 		// resume() to deliver.
-		p.state = SendState.TransferProofs;
-		await this.save(p);
+		await this.move(p, SendState.TransferProofs);
 		await this.deliver(p);
 		return true;
 	}
@@ -1578,10 +1708,14 @@ export class Freighter {
 	private async importChecked(
 		bytes: Buffer,
 		ownership?: Ownership,
-		groupProofs: readonly Buffer[] = []
+		groupProofs: readonly Buffer[] = [],
+		signal?: AbortSignalLike
 	): Promise<OwnedAssetRecord> {
 		const file = decodeFile(bytes);
-		await this.verifyFiles([file], groupProofs.map(decodeFile));
+		await abortable(
+			this.verifyFiles([file], groupProofs.map(decodeFile)),
+			signal
+		);
 		const p = fileLastProof(file);
 		const locator = locatorOf(p);
 		if (ownership) {
@@ -1604,7 +1738,7 @@ export class Freighter {
 			)
 				fail(E.NotOwned);
 		}
-		const unspent = await this.anchorUnspent(p);
+		const unspent = await this.anchorUnspent(p, signal);
 		const prior = await this.asset(locator);
 		const record: OwnedAssetRecord = {
 			...prior,
@@ -1638,173 +1772,280 @@ export class Freighter {
 		return record;
 	}
 	/** Starts a new receipt for a reusable V2 address after its previous receipt completed. */
-	async receiveNext(address: TapAddress): Promise<ReceiveRecord> {
+	async receiveNext(
+		address: TapAddress,
+		options: WaitOptions = {}
+	): Promise<ReceiveRecord> {
 		if (address.version !== AddressVersion.V2)
 			return fail(E.InvalidRequest, 'only V2 addresses can be reused');
 		const id = encodeAddress(address);
-		await this.locked(async () => {
-			const r =
-				(await this.stores.receives.getReceive(id)) ?? fail(E.AddressNotFound);
-			if (r.state !== ReceiveState.Complete) return;
-			r.previousLocators = [
-				...(r.previousLocators ?? []),
-				...(r.proofs ?? []).map((f) => f.locator)
-			];
-			r.locator = undefined;
-			r.file = undefined;
-			r.proofs = undefined;
-			r.state = ReceiveState.Registered;
-			await this.stores.receives.putReceive(r);
-		}, `receive:${id}`);
-		return this.receive(address);
+		await abortable(
+			this.locked(async () => {
+				throwIfAborted(options.signal);
+				const r =
+					(await this.stores.receives.getReceive(id)) ??
+					fail(E.AddressNotFound);
+				if (r.state !== ReceiveState.Complete) return;
+				r.previousLocators = [
+					...(r.previousLocators ?? []),
+					...(r.proofs ?? []).map((f) => f.locator)
+				];
+				r.locator = undefined;
+				r.file = undefined;
+				r.proofs = undefined;
+				await this.moveReceive(r, ReceiveState.Registered);
+			}, `receive:${id}`),
+			options.signal
+		);
+		return this.receive(address, ReceiveState.Complete, options);
 	}
-	/** Advances one registered address through chain detection, verification and import. */
+	/**
+	 * Advances one registered address through chain detection, verification
+	 * and import. Aborting `signal` rejects with ERR_ABORTED and leaves the
+	 * receive where its last completed stage stored it.
+	 */
 	receive(
 		address: TapAddress,
-		target: ReceiveState = ReceiveState.Complete
+		target: ReceiveState = ReceiveState.Complete,
+		options: WaitOptions = {}
 	): Promise<ReceiveRecord> {
 		const id = encodeAddress(address);
-		return this.locked(async () => {
-			const r =
-				(await this.stores.receives.getReceive(id)) ?? fail(E.AddressNotFound);
-			const courier = this.courier(address.proofCourierAddr);
-			while (r.state < target) {
-				if (r.state === ReceiveState.Registered) {
-					if (address.version === AddressVersion.V2) {
-						if (!courier.receiveAddress && !courier.receiveAddressProofs)
-							fail(E.CourierRequired, 'V2 mailbox receiver');
-						const results = courier.receiveAddressProofs
-							? await courier.receiveAddressProofs(address, r.previousLocators)
-							: [await courier.receiveAddress!(address)];
-						if (!results.length) fail(E.ProofNotFound);
-						r.proofs = results.map((f) => ({ ...f, file: hex(f.file) }));
-						r.locator = results[0].locator;
-						r.file = hex(results[0].file);
-					} else {
-						const found = await this.cfg.chain.waitForOutput(
-							addressPkScript(address, decodeGenesis(unhex(r.genesis)))
-						);
-						r.locator = {
-							assetId: hex(address.assetId),
-							scriptKey: hex(address.scriptKey),
-							anchorOutPoint: formatOutPoint({
-								hash: txid(found.tx),
-								index: found.outputIndex
-							}),
-							...(address.groupKey ? { groupKey: hex(address.groupKey) } : {})
-						};
+		// As in advance(), so a call queued behind the lock can be aborted.
+		return abortable(
+			this.locked(async () => {
+				throwIfAborted(options.signal);
+				const r =
+					(await this.stores.receives.getReceive(id)) ??
+					fail(E.AddressNotFound);
+				const courier = this.courier(address.proofCourierAddr);
+				while (r.state < target) {
+					const from = r.state;
+					try {
+						throwIfAborted(options.signal);
+						await this.receiveStage(address, r, courier, options.signal);
+					} catch (error) {
+						// A Registered receive that fails has usually found nothing yet.
+						if (!isAbortError(error) && from !== ReceiveState.Registered)
+							this.emit({ flow: 'receive', id, from, to: r.state, error });
+						throw error;
 					}
-					r.state = ReceiveState.Located;
-					await this.stores.receives.putReceive(r);
-				} else if (r.state === ReceiveState.Located) {
-					const files = r.proofs ?? [
-						{
-							locator: r.locator!,
-							file: r.file ?? hex(await courier.receiveProof(r.locator!))
-						}
-					];
-					// Imported only once buried, and moved to the current block if
-					// the one the sender proved against was reorged out since.
-					const repair = new ReorgRepair(this.cfg.chain, this.depth);
-					for (const f of files) {
-						const file = decodeFile(unhex(f.file));
-						await repair.block(fileLastProof(file).anchorTx);
-						if (await repair.file(file)) f.file = hex(encodeFile(file));
-					}
-					const fetchGroup =
-						courier.receiveGroupProof?.bind(courier) ??
-						this.cfg.groupProofResolver;
-					const groups = await this.verifyFiles(
-						files.map((f) => decodeFile(unhex(f.file))),
-						[],
-						fetchGroup &&
-							(async (key): Promise<Buffer> => {
-								const g = decodeFile(await fetchGroup(key));
-								await repair.file(g);
-								return encodeFile(g);
-							})
-					);
-					r.groupProofs = groups.map((f) => hex(encodeFile(f)));
-					const seen = new Set((r.previousLocators ?? []).map(recordKey));
-					let amount = 0n;
-					for (const f of files) {
-						const key = recordKey(f.locator);
-						if (seen.has(key)) fail(E.InvalidProof, 'duplicate receive proof');
-						seen.add(key);
-						const file = decodeFile(unhex(f.file));
-						const proof = fileLastProof(file);
-						const script =
-							address.version === AddressVersion.V2
-								? deriveUniqueScriptKey(address.scriptKey, assetId(proof.asset))
-								: address.scriptKey;
-						if (
-							recordKey(locatorOf(proof)) !== recordKey(f.locator) ||
-							!proof.asset.scriptKey.subarray(1).equals(script.subarray(1)) ||
-							(!address.assetId.equals(Buffer.alloc(32)) &&
-								!assetId(proof.asset).equals(address.assetId)) ||
-							(address.groupKey &&
-								!proof.asset.groupKey?.groupPubKey.equals(address.groupKey)) ||
-							!proof.inclusionProof.internalKey
-								.subarray(1)
-								.equals(address.internalKey.subarray(1))
-						)
-							fail(E.InvalidProof, 'proof does not match receive address');
-						amount += proof.asset.amount;
-					}
-					if (
-						amount <= 0n ||
-						(address.amount !== 0n && amount !== address.amount)
-					)
-						fail(E.InvalidProof, 'received amount differs from address');
-					r.proofs = files;
-					r.file = files[0].file;
-					r.state = ReceiveState.Verified;
-					await this.stores.receives.putReceive(r);
-				} else if (r.state === ReceiveState.Verified) {
-					// The block may have been reorged out since verification, or
-					// verified under a smaller depth.
-					const repair = new ReorgRepair(this.cfg.chain, this.depth);
-					for (const f of r.proofs!) {
-						const file = decodeFile(unhex(f.file));
-						await repair.block(fileLastProof(file).anchorTx);
-						if (await repair.file(file)) f.file = hex(encodeFile(file));
-					}
-					for (const [i, g] of (r.groupProofs ?? []).entries()) {
-						const file = decodeFile(unhex(g));
-						if (await repair.file(file))
-							r.groupProofs![i] = hex(encodeFile(file));
-					}
-					r.file = r.proofs![0].file;
-					for (const f of r.proofs!)
-						await this.locked(() =>
-							this.importChecked(
-								unhex(f.file),
-								{
-									scriptKey: keyFromRecord(r.scriptKey),
-									anchorKey: keyFromRecord(r.anchorKey),
-									...(address.version === AddressVersion.V2
-										? {
-												scriptKeyTweak: uniqueScriptKeyTweak(
-													unhex(f.locator.assetId)
-												)
-										  }
-										: {})
-								},
-								(r.groupProofs ?? []).map(unhex)
-							)
-						);
-					if (address.version === AddressVersion.V2) {
-						await courier.acknowledgeAddress?.(
-							address,
-							r.proofs!.map((f) => ({ ...f, file: unhex(f.file) }))
-						);
-					}
-					r.state = ReceiveState.Complete;
-					await this.stores.receives.putReceive(r);
 				}
+				return r;
+			}, `receive:${id}`),
+			options.signal
+		);
+	}
+	/**
+	 * Watches every address short of Complete until `signal` aborts: the
+	 * chain for V0 and V1 addresses, the mailbox for V2. Each address is
+	 * advanced by receive(), so arrivals are reported through `onEvent` as
+	 * receive events, ending at Complete. Addresses created during the watch
+	 * are picked up at the next interval. A reusable V2 address that
+	 * completed is watched again once receiveNext() is called for it.
+	 */
+	async watchReceives(options: WatchOptions): Promise<void> {
+		const { signal } = options;
+		const interval = options.intervalMs ?? 30_000;
+		const running = new Map<string, Promise<void>>();
+		const watch = async (r: ReceiveRecord): Promise<void> => {
+			const address = decodeAddress(r.address);
+			while (!signal.aborted) {
+				try {
+					await this.receive(address, ReceiveState.Complete, { signal });
+					return;
+				} catch (error) {
+					if (isAbortError(error)) return;
+					const stored = await this.stores.receives
+						.getReceive(r.id)
+						.catch(() => undefined);
+					// Past Registered, the payment arrived and a later stage failed.
+					if ((stored?.state ?? r.state) > ReceiveState.Registered)
+						this.log.warn(`receive ${r.id} failed, retrying`, error);
+					else this.log.debug(`receive ${r.id} has nothing yet`, error);
+				}
+				await sleep(interval, signal).catch(() => undefined);
 			}
-			return r;
-		}, `receive:${id}`);
+		};
+		while (!signal.aborted) {
+			try {
+				for (const r of await this.stores.receives.listReceives())
+					if (r.state < ReceiveState.Complete && !running.has(r.id))
+						running.set(
+							r.id,
+							watch(r).finally(() => running.delete(r.id))
+						);
+			} catch (error) {
+				this.log.warn('receive watcher could not list receives', error);
+			}
+			await sleep(interval, signal).catch(() => undefined);
+		}
+		await Promise.all(running.values());
+	}
+	/** Runs one stage of receive(), under the receive lock. */
+	private async receiveStage(
+		address: TapAddress,
+		r: ReceiveRecord,
+		courier: FlowCourier,
+		signal?: AbortSignalLike
+	): Promise<void> {
+		if (r.state === ReceiveState.Registered) {
+			if (address.version === AddressVersion.V2) {
+				if (!courier.receiveAddress && !courier.receiveAddressProofs)
+					fail(E.CourierRequired, 'V2 mailbox receiver');
+				const results = await abortable(
+					courier.receiveAddressProofs
+						? courier.receiveAddressProofs(address, r.previousLocators, signal)
+						: courier.receiveAddress!(address, signal).then((f) => [f]),
+					signal
+				);
+				if (!results.length) fail(E.ProofNotFound);
+				r.proofs = results.map((f) => ({ ...f, file: hex(f.file) }));
+				r.locator = results[0].locator;
+				r.file = hex(results[0].file);
+			} else {
+				const found = await abortable(
+					this.cfg.chain.waitForOutput(
+						addressPkScript(address, decodeGenesis(unhex(r.genesis))),
+						signal
+					),
+					signal
+				);
+				r.locator = {
+					assetId: hex(address.assetId),
+					scriptKey: hex(address.scriptKey),
+					anchorOutPoint: formatOutPoint({
+						hash: txid(found.tx),
+						index: found.outputIndex
+					}),
+					...(address.groupKey ? { groupKey: hex(address.groupKey) } : {})
+				};
+			}
+			await this.moveReceive(r, ReceiveState.Located);
+		} else if (r.state === ReceiveState.Located) {
+			const files = r.proofs ?? [
+				{
+					locator: r.locator!,
+					file:
+						r.file ??
+						hex(
+							await abortable(courier.receiveProof(r.locator!, signal), signal)
+						)
+				}
+			];
+			// Imported only once buried, and moved to the current block if
+			// the one the sender proved against was reorged out since.
+			const repair = new ReorgRepair(
+				this.cfg.chain,
+				this.depth,
+				undefined,
+				signal
+			);
+			for (const f of files) {
+				const file = decodeFile(unhex(f.file));
+				await repair.block(fileLastProof(file).anchorTx);
+				if (await repair.file(file)) f.file = hex(encodeFile(file));
+			}
+			const fetchGroup = courier.receiveGroupProof
+				? (key: string): Promise<Buffer> =>
+						abortable(courier.receiveGroupProof!(key, signal), signal)
+				: this.cfg.groupProofResolver;
+			const groups = await abortable(
+				this.verifyFiles(
+					files.map((f) => decodeFile(unhex(f.file))),
+					[],
+					fetchGroup &&
+						(async (key): Promise<Buffer> => {
+							const g = decodeFile(await fetchGroup(key));
+							await repair.file(g);
+							return encodeFile(g);
+						})
+				),
+				signal
+			);
+			r.groupProofs = groups.map((f) => hex(encodeFile(f)));
+			const seen = new Set((r.previousLocators ?? []).map(recordKey));
+			let amount = 0n;
+			for (const f of files) {
+				const key = recordKey(f.locator);
+				if (seen.has(key)) fail(E.InvalidProof, 'duplicate receive proof');
+				seen.add(key);
+				const file = decodeFile(unhex(f.file));
+				const proof = fileLastProof(file);
+				const script =
+					address.version === AddressVersion.V2
+						? deriveUniqueScriptKey(address.scriptKey, assetId(proof.asset))
+						: address.scriptKey;
+				if (
+					recordKey(locatorOf(proof)) !== recordKey(f.locator) ||
+					!proof.asset.scriptKey.subarray(1).equals(script.subarray(1)) ||
+					(!address.assetId.equals(Buffer.alloc(32)) &&
+						!assetId(proof.asset).equals(address.assetId)) ||
+					(address.groupKey &&
+						!proof.asset.groupKey?.groupPubKey.equals(address.groupKey)) ||
+					!proof.inclusionProof.internalKey
+						.subarray(1)
+						.equals(address.internalKey.subarray(1))
+				)
+					fail(E.InvalidProof, 'proof does not match receive address');
+				amount += proof.asset.amount;
+			}
+			if (amount <= 0n || (address.amount !== 0n && amount !== address.amount))
+				fail(E.InvalidProof, 'received amount differs from address');
+			r.proofs = files;
+			r.file = files[0].file;
+			await this.moveReceive(r, ReceiveState.Verified);
+		} else if (r.state === ReceiveState.Verified) {
+			// The block may have been reorged out since verification, or
+			// verified under a smaller depth.
+			const repair = new ReorgRepair(
+				this.cfg.chain,
+				this.depth,
+				undefined,
+				signal
+			);
+			for (const f of r.proofs!) {
+				const file = decodeFile(unhex(f.file));
+				await repair.block(fileLastProof(file).anchorTx);
+				if (await repair.file(file)) f.file = hex(encodeFile(file));
+			}
+			for (const [i, g] of (r.groupProofs ?? []).entries()) {
+				const file = decodeFile(unhex(g));
+				if (await repair.file(file)) r.groupProofs![i] = hex(encodeFile(file));
+			}
+			r.file = r.proofs![0].file;
+			for (const f of r.proofs!)
+				await this.locked(() =>
+					this.importChecked(
+						unhex(f.file),
+						{
+							scriptKey: keyFromRecord(r.scriptKey),
+							anchorKey: keyFromRecord(r.anchorKey),
+							...(address.version === AddressVersion.V2
+								? {
+										scriptKeyTweak: uniqueScriptKeyTweak(
+											unhex(f.locator.assetId)
+										)
+								  }
+								: {})
+						},
+						(r.groupProofs ?? []).map(unhex),
+						signal
+					)
+				);
+			if (address.version === AddressVersion.V2) {
+				await abortable(
+					Promise.resolve(
+						courier.acknowledgeAddress?.(
+							address,
+							r.proofs!.map((f) => ({ ...f, file: unhex(f.file) })),
+							signal
+						)
+					),
+					signal
+				);
+			}
+			await this.moveReceive(r, ReceiveState.Complete);
+		}
 	}
 	async listAssets(): Promise<OwnedAssetRecord[]> {
 		return this.stores.assets.listAssets();

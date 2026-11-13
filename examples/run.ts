@@ -32,6 +32,22 @@ const confirmMint = async (adapter: Adapter): Promise<tapgarden.MintResult> => {
 	await mine();
 	const result = await adapter.minter.waitForConfirmation(batch.batchId);
 	assert.equal(result.state, tapgarden.BatchState.Finalized);
+	// The minter reports each stored stage, so a host can follow a batch
+	// without polling getBatch().
+	const { BatchState } = tapgarden;
+	assert.deepEqual(
+		adapter.events
+			.filter((e) => e.flow === 'mint' && e.id === batch.batchId)
+			.map((e) => e.to),
+		[
+			BatchState.Pending,
+			BatchState.Frozen,
+			BatchState.Committed,
+			BatchState.Broadcast,
+			BatchState.Confirmed,
+			BatchState.Finalized
+		]
+	);
 	return result;
 };
 const confirmSend = async (

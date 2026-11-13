@@ -5,6 +5,15 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Events, logging and cancellation. `MinterConfig` and `FreighterConfig`
+  take `onEvent`, told of every stored state change of a batch, parcel or
+  receive, and a `logger`, silent by default. The waits take an
+  `AbortSignal` and reject with `ERR_ABORTED`, leaving the flow for
+  `resume()`. `freighter.watchReceives()` watches every registered address.
+  `ChainBridge`, `TransferChain`, `Courier`, `CourierFetch` and
+  `MailboxTransport` take an optional signal; `logger` moved to
+  `CourierHttpOptions` and also warns before each courier retry and for each
+  rejected mailbox message.
 - `store.runStoreConformance` checks a host's stores against the store
   contract, and `store.keyValueStores` is a durable reference store over any
   atomic key-value backend. `KeyIndexStore` moved into ts-tap's `store`

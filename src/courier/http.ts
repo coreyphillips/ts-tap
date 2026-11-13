@@ -1,7 +1,15 @@
 import { parseRequestUri } from '../encoding';
 import { TapError } from '../errors';
+import {
+	abortable,
+	abortError,
+	isAbortError,
+	sleep as abortableSleep,
+	throwIfAborted,
+	type AbortSignalLike
+} from '../flow';
 import { CourierErrorCode } from './errors';
-import type { CourierFetch, RetryOptions } from './interface';
+import type { CourierFetch, CourierLogger, RetryOptions } from './interface';
 
 export class CourierHttpError extends TapError {
 	constructor(
@@ -40,6 +48,12 @@ export interface CourierHttpOptions {
 	resolveEndpoint?: (uri: string, host: string) => string | undefined;
 	headers?: Record<string, string>;
 	retry?: RetryOptions;
+	/**
+	 * Warned before each retry backoff, for each rejected mailbox message,
+	 * and when a group universe refuses a grouped proof that the asset ID
+	 * universe accepted.
+	 */
+	logger?: CourierLogger;
 }
 
 export class CourierHttp {
@@ -83,18 +97,27 @@ export class CourierHttp {
 
 	async request(
 		path: string,
-		body?: unknown
+		body?: unknown,
+		signal?: AbortSignalLike
 	): Promise<Record<string, unknown>> {
-		const response = await this.options.fetch(`${this.endpoint}${path}`, {
-			method: body === undefined ? 'GET' : 'POST',
-			headers: this.headers,
-			...(body === undefined ? {} : { body: JSON.stringify(body) })
-		});
+		throwIfAborted(signal);
+		const response = await abortable(
+			this.options.fetch(`${this.endpoint}${path}`, {
+				method: body === undefined ? 'GET' : 'POST',
+				headers: this.headers,
+				...(body === undefined ? {} : { body: JSON.stringify(body) }),
+				...(signal ? { signal } : {})
+			}),
+			signal
+		);
 		if (!response.ok) {
 			let grpc: { code: number; message: string } | undefined;
 			let detail = '';
 			try {
-				const error = (await response.json()) as Record<string, unknown>;
+				const error = (await abortable(response.json(), signal)) as Record<
+					string,
+					unknown
+				>;
 				if (error && typeof error === 'object') {
 					const message =
 						typeof error.message === 'string'
@@ -104,7 +127,8 @@ export class CourierHttp {
 					if (Number.isSafeInteger(error.code))
 						grpc = { code: error.code as number, message: message ?? '' };
 				}
-			} catch {
+			} catch (error) {
+				if (isAbortError(error)) throw error;
 				/* The HTTP status still identifies a non-JSON error. */
 			}
 			throw new CourierHttpError(
@@ -115,7 +139,7 @@ export class CourierHttp {
 		}
 		let result: unknown;
 		try {
-			result = await response.json();
+			result = await abortable(response.json(), signal);
 		} catch (error) {
 			// Malformed JSON is a permanent protocol error. A transport failure
 			// while reading the response body can still use the normal backoff.
@@ -134,14 +158,22 @@ export class CourierHttp {
 		return result as Record<string, unknown>;
 	}
 
+	/**
+	 * Runs `operation` until it succeeds, a failure is not retryable or the
+	 * attempts run out. Aborting `signal` rejects with ERR_ABORTED, also
+	 * during a backoff, and is never retried.
+	 */
 	async retry<T>(
 		operation: () => Promise<T>,
-		retryable: boolean | ((error: unknown) => boolean) = false
+		retryable: boolean | ((error: unknown) => boolean) = false,
+		signal?: AbortSignalLike
 	): Promise<T> {
-		const shouldRetry =
+		const check =
 			typeof retryable === 'function'
 				? retryable
 				: (error: unknown): boolean => isRetryable(error, retryable);
+		const shouldRetry = (error: unknown): boolean =>
+			!isAbortError(error) && check(error);
 		const opts = this.options.retry ?? {};
 		const attempts = opts.attempts ?? 2000;
 		let delay = opts.initialDelayMs ?? 30_000;
@@ -158,16 +190,27 @@ export class CourierHttp {
 				CourierErrorCode.InvalidAddress,
 				'invalid retry options'
 			);
-		const sleep =
-			opts.sleep ??
-			((ms: number): Promise<void> =>
-				new Promise((resolve) => setTimeout(resolve, ms)));
+		const custom = opts.sleep;
+		const sleep = (ms: number): Promise<void> =>
+			custom
+				? abortable(custom(ms, signal), signal)
+				: abortableSleep(ms, signal);
 		for (let i = 0; ; i++) {
+			throwIfAborted(signal);
 			try {
-				return await operation();
+				return await abortable(operation(), signal);
 			} catch (error) {
+				// An operation that honours the signal rejects with its own error.
+				if (signal?.aborted) throw abortError();
 				if (!shouldRetry(error) || i + 1 >= attempts) throw error;
-				await sleep(Math.min(delay, max));
+				const ms = Math.min(delay, max);
+				this.options.logger?.warn(
+					`courier request failed, retrying in ${ms} ms (attempt ${
+						i + 1
+					} of ${attempts})`,
+					error
+				);
+				await sleep(ms);
 				delay = Math.min(delay * 2, max);
 			}
 		}

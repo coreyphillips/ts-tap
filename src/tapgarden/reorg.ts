@@ -1,4 +1,5 @@
 import { TapError } from '../errors';
+import { abortable, type AbortSignalLike } from '../flow';
 import type { AnchorBlock } from '../proof/create';
 import {
 	fileLastProof,
@@ -51,11 +52,16 @@ export const anchorMerkleProof = (b: AnchorBlock): TxMerkleProof => {
 export const buriedBlock = async (
 	chain: ChainBridge,
 	tx: MsgTx,
-	depth: number
+	depth: number,
+	signal?: AbortSignalLike
 ): Promise<AnchorBlock> => {
-	const block = await chain.waitForConfirmation(tx, depth);
-	await chain.verifyHeader(block.header, block.height);
-	const confirmations = (await chain.currentHeight()) - block.height + 1;
+	const block = await abortable(
+		chain.waitForConfirmation(tx, depth, signal),
+		signal
+	);
+	await abortable(chain.verifyHeader(block.header, block.height), signal);
+	const confirmations =
+		(await abortable(chain.currentHeight(), signal)) - block.height + 1;
 	if (confirmations < depth)
 		throw new TapError(
 			TapgardenErrorCode.NotBuried,
@@ -79,7 +85,8 @@ export class ReorgRepair {
 		private readonly chain: ChainBridge,
 		private readonly depth: number,
 		/** Which proof heights to check. Every height by default. */
-		readonly watched: (height: number) => boolean = () => true
+		readonly watched: (height: number) => boolean = () => true,
+		private readonly signal?: AbortSignalLike
 	) {}
 
 	onBestChain(header: BlockHeader, height: number): Promise<boolean> {
@@ -92,7 +99,7 @@ export class ReorgRepair {
 			);
 			this.headers.set(key, known);
 		}
-		return known;
+		return abortable(known, this.signal);
 	}
 
 	/** The block holding `tx` at the configured depth, once per pass. */
@@ -100,7 +107,7 @@ export class ReorgRepair {
 		const key = txid(tx).toString('hex');
 		let block = this.blocks.get(key);
 		if (!block) {
-			block = buriedBlock(this.chain, tx, this.depth);
+			block = buriedBlock(this.chain, tx, this.depth, this.signal);
 			this.blocks.set(key, block);
 			block.catch(() => this.blocks.delete(key));
 		}

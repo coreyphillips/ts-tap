@@ -230,7 +230,10 @@ export const connectAdapter = (
 	keyIndexes?: KeyIndexStore
 ): BeignetAdapter & {
 	courier: (uri: string) => courier.UniverseRpcCourier;
+	/** Every flow event so far, in order. */
+	events: tapfreighter.FlowEvent[];
 } => {
+	const events: tapfreighter.FlowEvent[] = [];
 	const base = createBeignetAdapter(wallet, {
 		stores,
 		keyIndexes,
@@ -266,9 +269,11 @@ export const connectAdapter = (
 		courier: resolve,
 		proofPublisher: resolve(COURIER_URI),
 		pollIntervalMs: 500,
-		timeoutMs: 90000
+		timeoutMs: 90000,
+		onEvent: (event) => events.push(event),
+		logger: console
 	});
-	return { ...adapter, courier: resolve };
+	return { ...adapter, courier: resolve, events };
 };
 
 /** Allow the isolated courier to store issuance and transfer leaves. */
