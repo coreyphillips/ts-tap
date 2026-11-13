@@ -3515,7 +3515,8 @@ describe('tapfreighter packet transfers', () => {
 		e: E,
 		name: string,
 		amount: bigint,
-		anchorKey?: Awaited<ReturnType<TestKeys['deriveNextKey']>>
+		anchorKey?: Awaited<ReturnType<TestKeys['deriveNextKey']>>,
+		outputIndex = 0
 	): Promise<{
 		template: VPacket;
 		scriptKey: Awaited<ReturnType<TestKeys['deriveNextKey']>>;
@@ -3535,7 +3536,7 @@ describe('tapfreighter packet transfers', () => {
 				{ pubKey: bip86ScriptKey(scriptKey.pubKey) },
 				0n,
 				0n,
-				0,
+				outputIndex,
 				toPsbtKeyDescriptor(anchor),
 				decodeAsset(Buffer.from(a.asset, 'hex')).version,
 				'taprt'
@@ -3738,6 +3739,161 @@ describe('tapfreighter packet transfers', () => {
 		);
 		expect(new Set(burnt.map((a) => a.assetId)).size).equal(2);
 		expect(burnt.reduce((s, a) => s + BigInt(a.amount), 0n)).equal(150n);
+	});
+
+	it('burns only the requested amount when selection takes a tranche it does not need', async function () {
+		this.timeout(30_000);
+		const e = await env(1);
+		await e.minter.queue({
+			name: 'tranche a',
+			type: AssetType.Normal,
+			amount: 100n,
+			newGroup: true
+		});
+		await e.minter.queue({
+			name: 'tranche b',
+			type: AssetType.Normal,
+			amount: 100n,
+			groupAnchor: 'tranche a'
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const groupKey = (await held(e.freighter, 'tranche a')).groupKey!;
+		// Received in this order, A40, B20 and A60 are selected together for
+		// 100, which A alone covers.
+		for (const [name, amount] of [
+			['tranche a', 40n],
+			['tranche b', 20n],
+			['tranche a', 60n]
+		] as const) {
+			const addr = await e.receiver.createAddress({
+				genesis: decodeAsset(
+					Buffer.from((await held(e.freighter, name)).asset, 'hex')
+				).genesis,
+				groupKey: Buffer.from(groupKey, 'hex'),
+				amount,
+				proofCourierAddr: 'universerpc://localhost:10029'
+			});
+			const sent = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+			await e.freighter.waitForConfirmation(sent.id);
+			await e.receiver.receive(addr);
+		}
+		const burn = await e.receiver.burn({
+			groupKey: Buffer.from(groupKey, 'hex'),
+			amount: 100n,
+			feeRate: 1
+		});
+		await e.receiver.waitForConfirmation(burn.id);
+		const group = (await e.receiver.listBalances({ groupBy: 'groupKey' })).find(
+			(g) => g.groupKey === groupKey
+		)!;
+		expect(group.balance).equal(20n);
+		const burnt = (await e.receiver.listAssets()).filter((a) =>
+			isBurn(decodeAsset(Buffer.from(a.asset, 'hex')))
+		);
+		expect(burnt.reduce((s, a) => s + BigInt(a.amount), 0n)).equal(100n);
+	});
+
+	it('cancels a transfer whose signed packets fail to save', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const inner = e.cfg.stores.parcels;
+		let failing = false;
+		const parcels: SendParcelStore = {
+			getParcel: (id) => inner.getParcel(id),
+			listParcels: () => inner.listParcels(),
+			putParcel: async (p: SendParcel): Promise<void> => {
+				await inner.putParcel(p);
+				if (failing) {
+					failing = false;
+					throw new Error('disk');
+				}
+			}
+		};
+		const freighter = new Freighter({
+			...e.cfg,
+			stores: { ...e.cfg.stores, parcels }
+		});
+		const { template } = await toReceiver(e, 'flow asset', 300n);
+		const { parcel, packets } = await freighter.fundPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		for (const pkt of packets) await signVirtualTransaction(pkt, e.cfg.signer);
+		failing = true;
+		try {
+			await freighter.anchorSignedPackets(parcel.id, packets);
+			expect.fail('anchored');
+		} catch (err) {
+			expect((err as Error).message).equal('disk');
+		}
+		expect((await freighter.getParcel(parcel.id)).state).equal(
+			SendState.Cancelled
+		);
+		expect(await freighter.resume()).deep.equal([]);
+		expect(await balance(freighter, 'flow asset')).equal(1000n);
+	});
+
+	it('does not count an output paid to the recipient descriptors as its own', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const a = await held(e.freighter, 'flow asset');
+		const scriptKey = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const anchorKey = await e.receiverCfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const template = forInteractiveSend(
+			Buffer.from(a.assetId, 'hex'),
+			400n,
+			{
+				pubKey: bip86ScriptKey(scriptKey.pubKey),
+				tweakedScriptKey: {
+					rawKey: toPsbtKeyDescriptor(scriptKey),
+					tweak: Buffer.alloc(0)
+				}
+			},
+			0n,
+			0n,
+			0,
+			toPsbtKeyDescriptor(anchorKey),
+			decodeAsset(Buffer.from(a.asset, 'hex')).version,
+			'taprt'
+		);
+		const p = await e.freighter.sendPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		const done = await e.freighter.waitForConfirmation(p.id);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+		await handOver(e, done, scriptKey, anchorKey);
+		expect(await balance(e.receiver, 'flow asset')).equal(400n);
+	});
+
+	it('puts change after every template output when templates pay separate outputs', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		await e.minter.queue({
+			name: 'other',
+			type: AssetType.Normal,
+			amount: 50n
+		});
+		const m = await e.minter.finalize({ feeRate: 1 });
+		await e.minter.waitForConfirmation(m.batchId);
+		const first = await toReceiver(e, 'flow asset', 400n);
+		const second = await toReceiver(e, 'other', 20n, undefined, 1);
+		const p = await e.freighter.sendPackets({
+			packets: [first.template, second.template],
+			feeRate: 1
+		});
+		const done = await e.freighter.waitForConfirmation(p.id);
+		await handOver(e, done, first.scriptKey, first.anchorKey);
+		await handOver(e, done, second.scriptKey, second.anchorKey);
+		expect(await balance(e.freighter, 'flow asset')).equal(600n);
+		expect(await balance(e.freighter, 'other')).equal(30n);
+		expect(await balance(e.receiver, 'flow asset')).equal(400n);
+		expect(await balance(e.receiver, 'other')).equal(20n);
 	});
 
 	it('refuses a burn naming both or neither of an asset ID and a group key', async () => {

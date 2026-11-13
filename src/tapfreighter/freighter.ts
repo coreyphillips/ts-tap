@@ -68,6 +68,7 @@ import {
 import {
 	TAPROOT_ASSETS_KEY_FAMILY,
 	type AssetStore,
+	type KeyRecord,
 	type OwnedAssetRecord
 } from '../tapgarden/interface';
 import { findAsset, queryAssets } from '../tapgarden/query';
@@ -601,7 +602,14 @@ export class Freighter {
 				fail(E.InvalidRequest, 'one signed packet per funded packet');
 			funded.forEach((pkt, i) => adoptWitnesses(pkt, signed[i]));
 			p.packets = funded.map((pkt) => hex(encodePacket(pkt)));
-			await this.save(p);
+			// The write may have stored the signed packets before failing, and
+			// resume() would then broadcast a transfer the caller saw fail.
+			try {
+				await this.save(p);
+			} catch (error) {
+				await this.abandon(id, false, error);
+				throw error;
+			}
 		}, `send:${id}`);
 		return this.dispatch(id);
 	}
@@ -1038,12 +1046,15 @@ export class Freighter {
 				TAPROOT_ASSETS_KEY_FAMILY
 			);
 			// One burn per asset ID, in selection order, so a group burn takes
-			// the whole of each tranche but the last.
+			// the whole of each tranche but the last. A tranche selection
+			// overshot into is left nothing to burn, and is not spent: funding
+			// would make its coins a lone output that the burn then takes.
 			let left = BigInt(p.burn.amount);
-			funding = [...byId].map(([id, inputs]) => {
+			funding = [...byId].flatMap(([id, inputs]) => {
 				const held = inputs.reduce((s, c) => s + c.proof.asset.amount, 0n);
 				const amount = held < left ? held : left;
 				left -= amount;
+				if (amount === 0n) return [];
 				return {
 					template: forInteractiveSend(
 						unhex(id),
@@ -1075,15 +1086,25 @@ export class Freighter {
 				}
 			funding = [{ template, inputs: chosen }];
 		}
+		// Funding puts change after its own template's outputs, which can be
+		// another template's recipient output. Change goes after all of them.
+		const last = (t: VPacket): number =>
+			Math.max(...t.outputs.map((o) => o.anchorOutputIndex));
+		const change = Math.max(...funding.map((f) => last(f.template))) + 1;
 		const active: VPacket[] = [];
-		for (const f of funding)
-			active.push(
-				...(await createFundedPacketWithInputs(
-					f.template,
-					f.inputs,
-					this.cfg.keyRing
-				))
+		for (const f of funding) {
+			const funded = await createFundedPacketWithInputs(
+				f.template,
+				f.inputs,
+				this.cfg.keyRing
 			);
+			if (!f.template.outputs.some((o) => o.type === VOutputType.SplitRoot))
+				for (const pkt of funded)
+					for (const o of pkt.outputs)
+						if (o.anchorOutputIndex === last(f.template) + 1)
+							o.anchorOutputIndex = change;
+			active.push(...funded);
+		}
 		shareAnchors(
 			active,
 			funding.map((f) => f.template)
@@ -1092,7 +1113,11 @@ export class Freighter {
 			if (p.burn) prepareBurnPacket(pkt);
 			else prepareOutputAssets(pkt);
 		}
-		const anchorIds = new Set(selected.map((a) => a.anchorOutPoint));
+		const anchorIds = new Set(
+			funding.flatMap((f) =>
+				f.inputs.map((c) => formatOutPoint(proofOutPoint(c.proof)))
+			)
+		);
 		// Spent records stay: a tombstone or burn is still in its anchor's
 		// commitment.
 		const anchored: OwnedAssetRecord[] = [];
@@ -1457,6 +1482,16 @@ export class Freighter {
 		for (const a of p.inputs ?? []) inputs.push((await this.asset(a)) ?? a);
 		const records: OwnedAssetRecord[] = [];
 		const proofs: NonNullable<SendParcel['proofs']> = [];
+		// A caller's template can carry the recipient's descriptors.
+		const local = async (
+			d?: TweakedScriptKey['rawKey']
+		): Promise<KeyRecord | undefined> => {
+			if (!d) return undefined;
+			const key = fromPsbtKeyDescriptor(d);
+			return (await this.cfg.keyRing.isLocalKey(key))
+				? keyRecord(key)
+				: undefined;
+		};
 		const built = await this.outputProofs(p, {
 			header: decodeBlockHeader(unhex(stored.header)),
 			height: stored.height,
@@ -1498,14 +1533,14 @@ export class Freighter {
 				(a) =>
 					a.assetId === locator.assetId && a.scriptKey === locator.scriptKey
 			);
-			const script = output.scriptKey.tweakedScriptKey?.rawKey;
 			const anchor = output.anchorOutputBip32Derivation[0];
-			const scriptKeyDescriptor = script
-				? keyRecord(fromPsbtKeyDescriptor(script))
-				: received?.scriptKey ?? existing?.scriptKeyDescriptor;
-			const anchorKeyDescriptor = anchor
-				? keyRecord(fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor)))
-				: received?.anchorKey;
+			const scriptKeyDescriptor =
+				(await local(output.scriptKey.tweakedScriptKey?.rawKey)) ??
+				received?.scriptKey ??
+				existing?.scriptKeyDescriptor;
+			const anchorKeyDescriptor =
+				(await local(anchor && keyDescFromBip32Derivation(anchor))) ??
+				received?.anchorKey;
 			const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
 			const scriptKeyTweak = output.scriptKey.tweakedScriptKey?.tweak.length
 				? hex(output.scriptKey.tweakedScriptKey.tweak)
