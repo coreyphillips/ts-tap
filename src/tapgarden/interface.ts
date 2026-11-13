@@ -20,9 +20,9 @@ export const BatchState = {
 	Confirmed: 4,
 	/** Proofs built, verified and stored. */
 	Finalized: 5,
-	/** Cancelled before it was frozen. */
+	/** Cancelled while Pending or Frozen, before any asset was built. */
 	SeedlingCancelled: 6,
-	/** Cancelled after it was frozen, before broadcast. */
+	/** Cancelled while Committed, before the genesis transaction was signed. */
 	SproutCancelled: 7
 } as const;
 

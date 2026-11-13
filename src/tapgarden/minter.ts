@@ -1,4 +1,4 @@
-import { TapError } from '../errors';
+import { isTapError, TapError } from '../errors';
 import { assetId as idOf } from '../asset/commitment';
 import { decodeAsset, encodeAsset } from '../asset/codec';
 import { formatOutPoint, parseOutPoint } from '../asset/genesis';
@@ -126,6 +126,10 @@ const p2tr = (outputKey: Buffer): Buffer =>
 /** Lock key of the pending batch; batch IDs are hex and cannot clash. */
 const PENDING = 'pending';
 
+const isCancelled = (b: MintBatch): boolean =>
+	b.state === BatchState.SeedlingCancelled ||
+	b.state === BatchState.SproutCancelled;
+
 /**
  * Mints assets, tapd's ChainPlanter and BatchCaretaker in one. Seedlings are
  * queued into a pending batch; finalizing it funds, signs and broadcasts the
@@ -173,6 +177,11 @@ export class Minter {
 		const b = await this.stores.batches.getBatch(id);
 		if (!b) return fail(TapgardenErrorCode.BatchNotFound, id);
 		return b;
+	}
+
+	/** Every stored batch, whatever its state, cancelled ones included. */
+	async listBatches(): Promise<MintBatch[]> {
+		return this.stores.batches.listBatches();
 	}
 
 	/** Validates a seedling and adds it to the pending batch, starting one if needed. */
@@ -243,7 +252,9 @@ export class Minter {
 
 	/**
 	 * Freezes the pending batch, then funds, signs and broadcasts its genesis
-	 * transaction.
+	 * transaction. A failure leaves the batch frozen, out of reach of queue(),
+	 * and resume() mints it later. A caller that would rather queue its
+	 * seedlings again should cancel() it first; listBatches() shows it.
 	 */
 	async finalize(opts: { feeRate: number }): Promise<MintResult> {
 		const id = await this.locked(PENDING, () => this.freeze(opts.feeRate));
@@ -267,9 +278,43 @@ export class Minter {
 	}
 
 	/**
-	 * Carries every frozen batch that is not finalized to the end. A batch
-	 * stored after broadcast is never funded again: its stored transaction is
-	 * broadcast again before the wait.
+	 * Abandons a batch whose genesis transaction is not yet signed, and
+	 * releases its fee inputs. resume() never funds or broadcasts it. As in
+	 * tapd, a batch with built assets becomes SproutCancelled and an earlier
+	 * one SeedlingCancelled. Cancelling twice repeats only the release.
+	 */
+	cancel(batchId: string): Promise<MintBatch> {
+		// The pending lock keeps a queue() that read the batch as Pending from
+		// storing it again over the cancellation.
+		return this.locked(batchId, () =>
+			this.locked(PENDING, () => this.abandon(batchId))
+		);
+	}
+
+	private async abandon(id: string): Promise<MintBatch> {
+		const b = await this.getBatch(id);
+		if (!isCancelled(b)) {
+			// A stored signed transaction may have been broadcast even though
+			// Broadcast was never stored.
+			if (b.state >= BatchState.Broadcast || b.genesis?.signedTx) {
+				fail(TapgardenErrorCode.NotCancellable, `${id} state ${b.state}`);
+			}
+			b.state = b.genesis
+				? BatchState.SproutCancelled
+				: BatchState.SeedlingCancelled;
+			// Stored before the release, so a crash in between leaves a
+			// cancelled batch whose release cancel() can repeat, never a live
+			// one whose fee inputs another spend could take.
+			await this.save(b);
+		}
+		await this.cfg.wallet.releaseFunding?.(`mint:${id}`);
+		return b;
+	}
+
+	/**
+	 * Carries every frozen batch that is neither finalized nor cancelled to
+	 * the end. A batch stored after broadcast is never funded again: its
+	 * stored transaction is broadcast again before the wait.
 	 */
 	async resume(): Promise<MintResult[]> {
 		const out: MintResult[] = [];
@@ -277,7 +322,12 @@ export class Minter {
 			if (b.state < BatchState.Frozen || b.state >= BatchState.Finalized) {
 				continue;
 			}
-			out.push(this.result(await this.advance(b.id, BatchState.Finalized)));
+			try {
+				out.push(this.result(await this.advance(b.id, BatchState.Finalized)));
+			} catch (error) {
+				// cancel() may have run since the listing.
+				if (!isTapError(error, TapgardenErrorCode.BatchCancelled)) throw error;
+			}
 		}
 		return out;
 	}
@@ -351,9 +401,7 @@ export class Minter {
 	}
 
 	private async advanceTo(b: MintBatch, target: BatchState): Promise<void> {
-		if (b.state > BatchState.Finalized) {
-			fail(TapgardenErrorCode.InvalidBatchState, `batch cancelled`);
-		}
+		if (isCancelled(b)) fail(TapgardenErrorCode.BatchCancelled, b.id);
 		let sent = false;
 		while (b.state < target) {
 			switch (b.state) {

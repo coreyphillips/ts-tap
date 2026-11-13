@@ -236,6 +236,14 @@ state, and `advance` on it throws `tapfreighter.parcel_cancelled`. Cancelling
 at or after `Broadcast` throws `tapfreighter.not_cancellable`. Cancelling twice
 is harmless, and repeats the releases if a crash interrupted the first call.
 
+A mint batch whose `finalize` fails stays frozen, and the next `queue` starts
+a new batch. `resume` still mints the frozen one, so queuing the same
+seedlings again would mint them twice. `minter.listBatches()` shows every
+batch and its state. `minter.cancel(batchId)` abandons a batch and releases
+its fee inputs, as long as its genesis transaction has not been signed.
+Otherwise it throws `ERR_TAPGARDEN_NOT_CANCELLABLE`. Waiting on a cancelled
+batch throws `ERR_TAPGARDEN_BATCH_CANCELLED`, and `resume` skips it.
+
 The Beignet adapter reserves Bitcoin fee inputs with tagged freezes under
 the wallet's public send lock. Mint and send flows supply a stable operation
 ID, retain reservations across restart and broadcast, and release their own
