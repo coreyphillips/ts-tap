@@ -1,4 +1,5 @@
 import { TapError } from '../errors';
+import type { ChainLookup } from '../asset/chain';
 import { hasSplitCommitmentWitness, isGenesisAsset } from '../asset/predicates';
 import { ProofErrorCode } from './errors';
 import { TransitionVersion, type Proof } from './proof';
@@ -23,17 +24,7 @@ export const networkActivationHeight = (network: string): number | undefined =>
 		? ACTIVATION_HEIGHTS[network as ActivationNetwork]
 		: undefined;
 
-/**
- * Chain access for verification, as Go's asset.ChainLookup. The activation
- * check uses the tip height; the VM's lock time checks use the other two.
- */
-export interface ChainLookup {
-	currentHeight(): Promise<number>;
-	/** Height of the block that confirmed a transaction (txid in wire order). */
-	txBlockHeight(txid: Buffer): Promise<number>;
-	/** Mean timestamp, in unix seconds, of the blocks around a height. */
-	meanBlockTimestamp(height: number): Promise<number>;
-}
+export type { ChainLookup };
 
 const hasCommitmentProofs = (
 	p: TaprootProof | undefined,

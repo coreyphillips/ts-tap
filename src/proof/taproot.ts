@@ -6,14 +6,15 @@ import {
 	encodeTlvStream,
 	encodeTlvStreamSorted,
 	partitionTlv,
+	MAX_RECORD_SIZE,
 	readU32Exact,
 	readU8Exact,
-	taggedHash,
 	u32,
 	u8,
 	type TlvRecord
 } from '../encoding';
-import { parseCompressedPubKey, toXOnly, tweakPubKey } from '../crypto/keys';
+import { parseCompressedPubKey } from '../crypto/keys';
+import { taprootOutputKey } from '../crypto/taproot';
 import type { Asset } from '../asset/types';
 import { hasSplitCommitmentWitness } from '../asset/predicates';
 import {
@@ -39,8 +40,8 @@ import {
 } from '../commitment/tap-commitment';
 import { ProofErrorCode } from './errors';
 
-/** lnd's tlv.MaxRecordSize. */
-export const MAX_RECORD_SIZE = 65535;
+export { MAX_RECORD_SIZE } from '../encoding';
+export { taprootOutputKey } from '../crypto/taproot';
 /** Go's MaxTaprootProofSizeBytes. */
 export const MAX_TAPROOT_PROOF_SIZE_BYTES = MAX_RECORD_SIZE;
 /** Go's MaxNumTaprootProofs: MaxBlockBaseSize / P2TRSize. */
@@ -343,21 +344,6 @@ export const decodeTaprootProofs = (b: Buffer): TaprootProof[] =>
 		},
 		'taproot proofs'
 	);
-
-/**
- * BIP 341 output key of `internalKey` committing to `merkleRoot`, or a BIP 86
- * key when `merkleRoot` is empty. Returned in Go's ToSerialized form: the
- * x-only key with a 0x02 prefix.
- */
-export const taprootOutputKey = (
-	internalKey: Buffer,
-	merkleRoot: Buffer
-): Buffer => {
-	const x = toXOnly(internalKey);
-	const tweak = taggedHash('TapTweak', x, merkleRoot);
-	const q = tweakPubKey(x, tweak);
-	return Buffer.concat([Buffer.from([0x02]), q.subarray(1)]);
-};
 
 /** Output keys a commitment proof may derive, each with its commitment. */
 export type ProofCommitmentKeys = Map<string, TapCommitment>;

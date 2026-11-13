@@ -3,7 +3,7 @@ import { sha1 } from '@noble/hashes/sha1';
 import { TapError, type TapErrorCode } from '../errors';
 import { sha256, taggedHash } from '../encoding';
 import { ecc } from '../crypto/keys';
-import type { MsgTx, TxOut } from '../proof/tx';
+import type { MsgTx, TxOut } from '../tx';
 import { ConditionStack } from './condition-stack';
 import { ScriptErrorCode } from './script-errors';
 import {

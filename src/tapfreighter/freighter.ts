@@ -1239,7 +1239,8 @@ export class Freighter {
 		const active = await createFundedPacketWithInputs(
 			template,
 			chosen,
-			this.cfg.keyRing
+			this.cfg.keyRing,
+			this.cfg.randomBytes
 		);
 		for (const pkt of active) {
 			if (p.burn) prepareBurnPacket(pkt);

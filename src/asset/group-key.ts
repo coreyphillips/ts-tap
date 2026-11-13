@@ -11,6 +11,7 @@ import {
 	ecc,
 	KeyErrorCode,
 	parseCompressedPubKey,
+	scalarModN,
 	toXOnly,
 	tweakPubKey
 } from '../crypto/keys';
@@ -24,7 +25,7 @@ import {
 	BASE_LEAF_VERSION,
 	tapBranchHash,
 	tapLeafHash as leafHash
-} from '../commitment/tapscript';
+} from '../crypto/taproot';
 import { AssetErrorCode } from './errors';
 import type { GroupKey } from './types';
 
@@ -32,11 +33,6 @@ const PUBKEY_LEN = 33;
 const HASH_LEN = 32;
 const OP_RETURN = 0x6a;
 const OP_CHECKSIG = 0xac;
-
-/** secp256k1 group order. */
-const CURVE_N = BigInt(
-	'0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141'
-);
 
 /** How the non-spendable leaves of a V1 group key tapscript are built. */
 export const NonSpendLeafVersion = {
@@ -313,11 +309,6 @@ export const newGroupKeyRevealV1 = (
 	...(customSubtreeRoot ? { customSubtreeRoot } : {})
 });
 
-const reduceModN = (b: Buffer): Buffer => {
-	const v = BigInt('0x' + b.toString('hex')) % CURVE_N;
-	return Buffer.from(v.toString(16).padStart(64, '0'), 'hex');
-};
-
 const outputKey = (internal: Buffer, root?: Buffer): Buffer => {
 	const x = toXOnly(internal);
 	const tweak = root
@@ -349,7 +340,7 @@ export const groupPubKeyV0 = (
 	if (tapTweak.length !== 0 && tapTweak.length !== HASH_LEN) {
 		throw invalidReveal(`tapscript tweaks must be ${HASH_LEN} bytes`);
 	}
-	const t = reduceModN(singleTweak);
+	const t = scalarModN(singleTweak);
 	let internal: Uint8Array | null = parseRevealKey(rawKey);
 	if (!t.equals(Buffer.alloc(HASH_LEN))) {
 		internal = ecc.pointAddScalar(internal, t, true);

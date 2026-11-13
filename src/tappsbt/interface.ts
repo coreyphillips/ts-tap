@@ -101,6 +101,17 @@ export interface Anchor {
 	trBip32Derivation: TaprootBip32Derivation[];
 }
 
+/** An anchor with every field empty, as Go's zero tappsbt.Anchor. */
+export const emptyAnchor = (): Anchor => ({
+	value: 0n,
+	pkScript: Buffer.alloc(0),
+	sigHashType: 0,
+	merkleRoot: Buffer.alloc(0),
+	tapscriptSibling: Buffer.alloc(0),
+	bip32Derivation: [],
+	trBip32Derivation: []
+});
+
 /**
  * A virtual input. The first five fields are the standard PSBT input fields
  * Go's VInput carries in its embedded psbt.PInput.

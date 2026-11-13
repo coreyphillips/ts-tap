@@ -31,6 +31,13 @@ export const EMPTY_GENESIS: Readonly<Genesis> = Object.freeze({
 	type: AssetType.Normal
 });
 
+/** A fresh, mutable copy of ZERO_PREV_ID. */
+export const zeroPrevId = (): PrevId => ({
+	outPoint: { hash: Buffer.alloc(32), index: 0 },
+	id: Buffer.alloc(32),
+	scriptKey: Buffer.alloc(33)
+});
+
 export const isZeroPrevId = (p: PrevId): boolean =>
 	p.outPoint.index === 0 &&
 	p.outPoint.hash.equals(ZERO_32) &&
