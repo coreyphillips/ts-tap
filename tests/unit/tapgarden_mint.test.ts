@@ -743,6 +743,14 @@ describe('tapgarden funding reservations', () => {
 			try {
 				await minter.finalize({ feeRate: 1 });
 			} catch {}
+			if (stop === 'release') {
+				// Broadcast keeps the reservation. It is released on confirmation.
+				expect(stopped).equal(false);
+				expect([...held]).deep.equal([`mint:${batchId}`]);
+				try {
+					await minter.waitForConfirmation(batchId);
+				} catch {}
+			}
 			expect(stopped).equal(true);
 			expect([...held]).deep.equal([`mint:${batchId}`]);
 			await new Minter(e.config).resume();
@@ -752,4 +760,33 @@ describe('tapgarden funding reservations', () => {
 			expect(e.wallet.broadcastTxids().size).equal(1);
 		});
 	}
+
+	it('rebroadcasts a batch that left the mempool and holds its fee inputs until it confirms', async () => {
+		const e = newEnv();
+		const held = new Set<string>();
+		const fund = e.wallet.fundGenesis.bind(e.wallet);
+		e.config.wallet.fundGenesis = async (req): ReturnType<typeof fund> => {
+			held.add(req.reservationId!);
+			return fund(req);
+		};
+		e.config.wallet.releaseFunding = async (id): Promise<void> => {
+			held.delete(id);
+		};
+		const broadcast = e.wallet.broadcast.bind(e.wallet);
+		e.config.wallet.broadcast = async (tx): Promise<void> => {
+			expect(held.size).equal(1);
+			await broadcast(tx);
+		};
+		const { batchId } = await e.minter.queue(normal);
+		await e.minter.finalize({ feeRate: 1 });
+		expect([...held]).deep.equal([`mint:${batchId}`]);
+		e.chain.evictMempool();
+
+		const [b] = await new Minter(e.config).resume();
+		expect(b.state).equal(BatchState.Finalized);
+		expect(held.size).equal(0);
+		expect(e.wallet.funds).equal(1);
+		expect(e.wallet.broadcasts).length(2);
+		expect(e.wallet.broadcastTxids().size).equal(1);
+	});
 });

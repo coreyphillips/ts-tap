@@ -268,7 +268,8 @@ export class Minter {
 
 	/**
 	 * Carries every frozen batch that is not finalized to the end. A batch
-	 * stored after broadcast is never funded again.
+	 * stored after broadcast is never funded again: its stored transaction is
+	 * broadcast again before the wait.
 	 */
 	async resume(): Promise<MintResult[]> {
 		const out: MintResult[] = [];
@@ -353,6 +354,7 @@ export class Minter {
 		if (b.state > BatchState.Finalized) {
 			fail(TapgardenErrorCode.InvalidBatchState, `batch cancelled`);
 		}
+		let sent = false;
 		while (b.state < target) {
 			switch (b.state) {
 				case BatchState.Frozen:
@@ -360,8 +362,12 @@ export class Minter {
 					break;
 				case BatchState.Committed:
 					await this.broadcast(b);
+					sent = true;
 					break;
 				case BatchState.Broadcast:
+					// The transaction may have left the mempool since a previous
+					// call sent it, and nothing else sends it again.
+					if (!sent) await this.cfg.wallet.broadcast(this.signedTx(b));
 					await this.confirm(b);
 					break;
 				case BatchState.Confirmed:
@@ -527,7 +533,6 @@ export class Minter {
 			await this.save(b);
 		}
 		await this.cfg.wallet.broadcast(decodeTx(unhex(g.signedTx)));
-		await this.cfg.wallet.releaseFunding?.(`mint:${b.id}`);
 		b.state = BatchState.Broadcast;
 		await this.save(b);
 	}
@@ -557,6 +562,9 @@ export class Minter {
 			height: block.height,
 			merkleProof: hex(encodeTxMerkleProof(proof))
 		};
+		// Released only now: a fee input spent elsewhere before confirmation
+		// would make the stored transaction a double spend.
+		await this.cfg.wallet.releaseFunding?.(`mint:${b.id}`);
 		b.state = BatchState.Confirmed;
 		await this.save(b);
 	}

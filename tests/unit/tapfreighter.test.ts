@@ -1033,7 +1033,7 @@ describe('tapfreighter final review regressions', () => {
 				code = (error as { code: string }).code;
 			}
 			expect(code).equal('tapfreighter.invalid_anchor');
-			expect(e.wallet.broadcasts).length(1);
+			expect(e.wallet.broadcastTxids().size).equal(1);
 		});
 	}
 
@@ -1057,7 +1057,7 @@ describe('tapfreighter final review regressions', () => {
 		}
 		expect(code).equal('tapfreighter.invalid_anchor');
 		expect(e.wallet.transferSigns).equal(0);
-		expect(e.wallet.broadcasts).length(1);
+		expect(e.wallet.broadcastTxids().size).equal(1);
 	});
 
 	it('does not spend a shared anchor containing a watch-only passive asset', async () => {
@@ -1077,7 +1077,7 @@ describe('tapfreighter final review regressions', () => {
 		}
 		expect(code).equal('tapfreighter.insufficient_balance');
 		expect(e.wallet.transferFunds).equal(0);
-		expect(e.wallet.broadcasts).length(1);
+		expect(e.wallet.broadcastTxids().size).equal(1);
 	});
 
 	it('reports unsupported hashmail consistently with an uppercase scheme', async () => {
@@ -1202,6 +1202,14 @@ describe('tapfreighter funding reservations', () => {
 			try {
 				await f.advance(p.id, SendState.WaitTxConf);
 			} catch {}
+			if (stop === 'release') {
+				// Broadcast keeps the reservation. It is released on confirmation.
+				expect(stopped).equal(false);
+				expect([...held]).deep.equal([`send:${p.id}`]);
+				try {
+					await f.advance(p.id);
+				} catch {}
+			}
 			expect(stopped).equal(true);
 			expect([...held]).deep.equal([`send:${p.id}`]);
 			await new Freighter(e.cfg).resume();
@@ -1211,6 +1219,44 @@ describe('tapfreighter funding reservations', () => {
 			expect(e.wallet.broadcastTxids().size).equal(2);
 		});
 	}
+
+	it('rebroadcasts a send that left the mempool and holds its fee inputs until it confirms', async () => {
+		const e = await env();
+		const held = new Set<string>();
+		const fund = e.wallet.fundTransfer.bind(e.wallet);
+		e.cfg.wallet.fundTransfer = async (
+			template,
+			_feeRate,
+			id
+		): ReturnType<TransferWallet['fundTransfer']> => {
+			held.add(id!);
+			return fund(template);
+		};
+		e.cfg.wallet.releaseFunding = async (id): Promise<void> => {
+			held.delete(id);
+		};
+		const broadcast = e.wallet.broadcast.bind(e.wallet);
+		e.cfg.wallet.broadcast = async (tx): Promise<void> => {
+			expect(held.size).equal(1);
+			await broadcast(tx);
+		};
+		const p = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		expect(p.state).equal(SendState.WaitTxConf);
+		expect([...held]).deep.equal([`send:${p.id}`]);
+		(e.cfg.chain as Chain).evictMempool();
+
+		const [done] = await new Freighter(e.cfg).resume();
+		expect(done.state).equal(SendState.Complete);
+		expect(held.size).equal(0);
+		expect(e.wallet.transferFunds).equal(1);
+		const sent = e.wallet.broadcasts.filter((tx) =>
+			txid(tx).equals(txid(decodeTx(Buffer.from(p.signedTx!, 'hex'))))
+		);
+		expect(sent).length(2);
+	});
 
 	it('rejects duplicate receive proofs instead of counting their amount twice', async () => {
 		const e = await env(1);

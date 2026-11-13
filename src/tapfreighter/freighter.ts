@@ -357,6 +357,7 @@ export class Freighter {
 	): Promise<SendParcel> {
 		return this.locked(async () => {
 			const p = await this.getParcel(id);
+			let sent = false;
 			while (p.state < target) {
 				switch (p.state) {
 					case SendState.StartHandleAddrParcel:
@@ -387,14 +388,15 @@ export class Freighter {
 						await this.save(p);
 						break;
 					case SendState.Broadcast:
-						await this.cfg.wallet.broadcast(
-							decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)))
-						);
-						await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
+						await this.broadcast(p);
+						sent = true;
 						p.state = SendState.WaitTxConf;
 						await this.save(p);
 						break;
 					case SendState.WaitTxConf:
+						// The transaction may have left the mempool since a
+						// previous call sent it, and nothing else sends it again.
+						if (!sent) await this.broadcast(p);
 						await this.confirm(p);
 						break;
 					case SendState.StorePostAnchorTxConf:
@@ -734,6 +736,11 @@ export class Freighter {
 		// finalization. The proof uses the resulting final transaction ID.
 		validateAnchorOutputs({ ...template, tx: final }, packets);
 	}
+	private broadcast(p: SendParcel): Promise<void> {
+		return this.cfg.wallet.broadcast(
+			decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)))
+		);
+	}
 	private async confirm(p: SendParcel): Promise<void> {
 		const block = await this.cfg.chain.waitForConfirmation(
 			decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)))
@@ -748,6 +755,9 @@ export class Freighter {
 			height: block.height,
 			merkleProof: hex(encodeTxMerkleProof(merkle))
 		};
+		// Released only now: a fee input spent elsewhere before confirmation
+		// would make the stored transaction a double spend.
+		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
 		p.state = SendState.StorePostAnchorTxConf;
 		await this.save(p);
 	}

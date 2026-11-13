@@ -89,7 +89,9 @@ refer to merged code; a proposed change is not marked as merged evidence.
   change, passive carry-over and burns. Signed virtual transactions are
   checked by the VM before anchoring.
 - Persistent state-machine records with signed transactions stored before
-  broadcast. Resume rebroadcasts the identical transaction. Proof import
+  broadcast. Resume, or any later call that waits for confirmation, first
+  rebroadcasts the identical transaction. Its fee inputs stay reserved until
+  it confirms. Proof import
   verifies provenance before recording an asset. Proof locators include
   asset ID, script key and anchor outpoint.
 - Universe proof publication and retrieval, authenticated mailbox challenge

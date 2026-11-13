@@ -194,6 +194,8 @@ export class FakeChain implements ChainBridge {
 	private readonly headers = new Map<string, number>();
 	private readonly wallet: FakeWallet;
 	private reorgs = 0;
+	/** Broadcasts before this index have left the mempool. */
+	private mempoolStart = 0;
 
 	constructor(wallet: FakeWallet) {
 		this.wallet = wallet;
@@ -203,6 +205,11 @@ export class FakeChain implements ChainBridge {
 	reorg(): void {
 		this.reorgs++;
 		this.headers.clear();
+	}
+
+	/** Forgets every unconfirmed transaction, as an eviction or node restart would. */
+	evictMempool(): void {
+		this.mempoolStart = this.wallet.broadcasts.length;
 	}
 
 	async currentHeight(): Promise<number> {
@@ -221,11 +228,15 @@ export class FakeChain implements ChainBridge {
 
 	async waitForConfirmation(tx: MsgTx): Promise<AnchorBlock> {
 		const id = txid(tx).toString('hex');
-		if (!this.wallet.broadcastTxids().has(id)) {
-			throw new Error('waiting on a transaction that was never broadcast');
-		}
 		let height = this.heights.get(id);
 		if (height === undefined) {
+			if (
+				!this.wallet.broadcasts
+					.slice(this.mempoolStart)
+					.some((t) => txid(t).toString('hex') === id)
+			) {
+				throw new Error('waiting on a transaction that is not in the mempool');
+			}
 			height = ++this.tip;
 			this.heights.set(id, height);
 		}
