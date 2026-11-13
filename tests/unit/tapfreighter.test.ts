@@ -46,6 +46,7 @@ import {
 	ReceiveState,
 	TapfreighterErrorCode,
 	type FreighterConfig,
+	type FreighterStores,
 	type TransferChain,
 	type TransferWallet,
 	type SendParcelStore,
@@ -1562,7 +1563,7 @@ describe('tapfreighter funding reservations', () => {
 		const courier = e.cfg.courier!(addr.proofCourierAddr);
 		courier.receiveAddressProofs = async (): ReturnType<
 			NonNullable<typeof courier.receiveAddressProofs>
-		> => [file, file].map((f) => ({ ...f, file: Buffer.from(f.file, 'hex') }));
+		> => [file, file].map((f) => ({ ...f, file: Buffer.from(f.file!, 'hex') }));
 		let code = '';
 		try {
 			await e.receiver.receive(addr);
@@ -1583,7 +1584,7 @@ describe('tapfreighter funding reservations', () => {
 		const courier = e.cfg.courier!(addr.proofCourierAddr);
 		courier.receiveAddressProofs = async (): ReturnType<
 			NonNullable<typeof courier.receiveAddressProofs>
-		> => [{ ...file, file: Buffer.from(file.file, 'hex') }];
+		> => [{ ...file, file: Buffer.from(file.file!, 'hex') }];
 		let code = '';
 		try {
 			await e.receiver.receiveNext(addr);
@@ -2858,5 +2859,159 @@ describe('tapfreighter reorg safety', () => {
 		chain.reorgOut(anchorTx, reissueTx, sentTx(p));
 		expect((await e.receiver.receive(addr)).state).equal(ReceiveState.Complete);
 		await verifyStored(e.receiver, await spendable(e.receiver));
+	});
+});
+
+describe('tapfreighter store scale', () => {
+	const COURIER = 'universerpc://localhost:10029';
+
+	/** Counts the records each lookup returns, and listings with no filter. */
+	const counting = (
+		inner: FreighterStores
+	): {
+		stores: FreighterStores;
+		counts: { read: number; unfiltered: string[] };
+	} => {
+		const counts = { read: 0, unfiltered: [] as string[] };
+		const seen = <T>(name: string, filter: unknown, rows: T[]): T[] => {
+			if (!filter) counts.unfiltered.push(name);
+			counts.read += rows.length;
+			return rows;
+		};
+		const { assets, parcels, receives } = inner;
+		const stores: FreighterStores = {
+			...inner,
+			assets: {
+				putGroup: (g) => assets.putGroup(g),
+				getGroup: (k) => assets.getGroup(k),
+				putAsset: (a) => assets.putAsset(a),
+				getAsset: async (id, key, op) => {
+					const a = await assets.getAsset!(id, key, op);
+					if (a) counts.read++;
+					return a;
+				},
+				listAssets: async (f) =>
+					seen('listAssets', f, await assets.listAssets(f)),
+				reserveAssets: (id, expected) => assets.reserveAssets!(id, expected),
+				releaseAssets: (id) => assets.releaseAssets!(id)
+			},
+			parcels: {
+				putParcel: (p) => parcels.putParcel(p),
+				getParcel: (id) => parcels.getParcel(id),
+				listParcels: async (f) =>
+					seen('listParcels', f, await parcels.listParcels(f))
+			},
+			receives: {
+				putReceive: (r) => receives.putReceive(r),
+				getReceive: (id) => receives.getReceive(id),
+				listReceives: async (f) =>
+					seen('listReceives', f, await receives.listReceives(f))
+			}
+		};
+		return { stores, counts };
+	};
+
+	it('sends from 10,000 asset records and 10,000 completed parcels without reading them', async () => {
+		const e = await env();
+		const [minted] = await e.minter.listAssets();
+		for (let i = 0; i < 10_000; i++) {
+			const n = i.toString(16).padStart(64, '0');
+			await e.cfg.stores.assets.putAsset({
+				...minted,
+				assetId: n,
+				anchorOutPoint: `${n}:0`,
+				spent: i % 2 === 0
+			});
+			await e.cfg.stores.parcels.putParcel({
+				id: `old${i}`,
+				state: SendState.Complete,
+				addresses: [],
+				feeRate: 1,
+				buried: true
+			});
+		}
+		const c = counting(e.cfg.stores);
+		const f = new Freighter({ ...e.cfg, stores: c.stores });
+		const addr = await address(e, 400n);
+		const p = await f.waitForConfirmation(
+			(await f.send({ addresses: [addr], feeRate: 1 })).id
+		);
+		expect(p.state).equal(SendState.Complete);
+		expect(c.counts.unfiltered).deep.equal([]);
+		expect(c.counts.read).to.be.lessThan(20);
+		await e.receiver.receive(addr);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
+	it('prunes a completed send without changing balances, listings or resume, and still repairs it after a reorg', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const courier = e.cfg.courier!(COURIER) as MemoryCourier;
+		const addr = await address(e, 400n);
+		const p = await e.freighter.waitForConfirmation(
+			(await e.freighter.send({ addresses: [addr], feeRate: 1 })).id
+		);
+		// Completion drops what only an unfinished send needs.
+		for (const field of [
+			'packets',
+			'unsignedPackets',
+			'inputs',
+			'prunedAssets',
+			'template',
+			'psbt'
+		] as const)
+			expect(p[field], field).equal(undefined);
+		expect(p.inputLocators).to.have.length(1);
+		expect(p.proofs!.every((f) => f.file)).equal(true);
+		await e.receiver.receive(addr);
+
+		const balances = await e.freighter.listBalances();
+		const listed = await e.cfg.stores.parcels.listParcels();
+		expect(await e.freighter.pruneCompleted()).deep.equal([p.id]);
+		expect(await e.freighter.pruneCompleted()).deep.equal([]);
+		const pruned = await e.freighter.getParcel(p.id);
+		expect(pruned.proofs!.some((f) => f.file)).equal(false);
+		expect(pruned.proofs!.map((f) => f.locator)).deep.equal(
+			p.proofs!.map((f) => f.locator)
+		);
+		expect(await e.freighter.listBalances()).deep.equal(balances);
+		expect(await e.freighter.resume()).deep.equal([]);
+		expect(
+			(await e.cfg.stores.parcels.listParcels()).map((x) => [
+				x.id,
+				x.state,
+				x.signedTx,
+				x.block
+			])
+		).deep.equal(listed.map((x) => [x.id, x.state, x.signedTx, x.block]));
+
+		// The files are read back from the proof store and delivered again.
+		const delivered = p.proofs!.find((f) => f.address)!;
+		const before = await courier.receiveProof(delivered.locator);
+		chain.reorgOut(decodeTx(Buffer.from(p.signedTx!, 'hex')));
+		const repaired = await e.freighter.repairProofs();
+		expect(repaired.filter((r) => r.error)).deep.equal([]);
+		expect(repaired.filter((r) => r.parcel)).deep.equal([
+			{ id: p.id, parcel: true }
+		]);
+		const after = await e.freighter.getParcel(p.id);
+		const redelivered = await courier.receiveProof(delivered.locator);
+		expect(redelivered.equals(before)).equal(false);
+		expect(redelivered.toString('hex')).equal(
+			after.proofs!.find((f) => f.address)!.file
+		);
+
+		// Once buried, the send drops its files again.
+		chain.mine(10);
+		await e.freighter.repairProofs();
+		const settled = await e.freighter.getParcel(p.id);
+		expect(settled.buried).equal(true);
+		expect(settled.proofs!.some((f) => f.file)).equal(false);
+
+		const next = await address(e, 500n);
+		const second = await e.freighter.send({ addresses: [next], feeRate: 1 });
+		await e.freighter.waitForConfirmation(second.id);
+		await e.receiver.receive(next);
+		expect((await e.receiver.listBalances())[0].balance).equal(900n);
 	});
 });

@@ -74,6 +74,7 @@ import {
 	seedlingDecDisplay,
 	validateSeedling
 } from './seedling';
+import { findAsset, queryAssets } from './query';
 import type { Seedling } from './seedling';
 
 export interface MinterConfig {
@@ -416,7 +417,9 @@ export class Minter {
 	/** The balance of every asset ID held. */
 	async listBalances(): Promise<AssetBalance[]> {
 		const by = new Map<string, AssetBalance>();
-		for (const a of await this.listAssets()) {
+		for (const a of await queryAssets(this.stores.assets, {
+			unspentOnly: true
+		})) {
 			if (a.spent || a.spentExternally || a.watchOnly) continue;
 			const cur = by.get(a.assetId);
 			if (cur) {
@@ -860,11 +863,11 @@ export class Minter {
 				file,
 				anchorOutPoint
 			);
-			const existing = (await this.stores.assets.listAssets()).find(
-				(record) =>
-					record.assetId === id &&
-					record.scriptKey === hex(a.scriptKey) &&
-					record.anchorOutPoint === anchorOutPoint
+			const existing = await findAsset(
+				this.stores.assets,
+				id,
+				hex(a.scriptKey),
+				anchorOutPoint
 			);
 			await this.stores.assets.putAsset({
 				...existing,

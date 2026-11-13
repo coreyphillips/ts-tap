@@ -1,4 +1,5 @@
 import type { AssetStore } from './interface';
+import { queryAssets } from './query';
 
 /**
  * The anchors a proof export without an outpoint could mean. A passive
@@ -10,8 +11,8 @@ export const exportAnchors = async (
 	assetId: string,
 	scriptKey: string
 ): Promise<string[]> => {
-	const all = (await assets.listAssets()).filter(
-		(a) => a.assetId === assetId && a.scriptKey === scriptKey
+	const all = (await queryAssets(assets, { assetId })).filter(
+		(a) => a.scriptKey === scriptKey
 	);
 	const live = all.filter((a) => !a.spent && !a.spentExternally);
 	return [...new Set((live.length ? live : all).map((a) => a.anchorOutPoint))];
