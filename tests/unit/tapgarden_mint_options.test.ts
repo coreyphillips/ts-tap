@@ -314,6 +314,24 @@ describe('tapgarden mint options', () => {
 			[
 				{
 					newGroup: true,
+					groupKeyVersion: 1,
+					groupTapscriptRoot: Buffer.alloc(32)
+				},
+				TapgardenErrorCode.InvalidTapscriptRoot
+			],
+			[
+				{
+					scriptKey: {
+						pubKey: tweakedScriptKey(key.pubKey, Buffer.from([1])),
+						rawKey: key,
+						tweak: Buffer.from([1])
+					}
+				},
+				TapgardenErrorCode.InvalidTapscriptRoot
+			],
+			[
+				{
+					newGroup: true,
 					groupInternalKey: { pubKey: key.pubKey } as typeof key
 				},
 				TapgardenErrorCode.InvalidKey
@@ -359,7 +377,8 @@ describe('tapgarden mint options', () => {
 		for (const bad of [
 			{ type: 1, preimage: Buffer.alloc(63) },
 			{ type: 2, preimage: Buffer.alloc(64) },
-			commitmentLeaf
+			commitmentLeaf,
+			preimageFromLeaf(Buffer.alloc(65536, 0x51))
 		]) {
 			await expectCode(
 				() => env.minter.finalize({ feeRate: 1, tapscriptSibling: bad }),

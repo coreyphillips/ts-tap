@@ -165,8 +165,25 @@ export const validateSeedling = (s: Seedling): void => {
 			`group tapscript root of ${s.groupTapscriptRoot.length} bytes`
 		);
 	}
+	// A V1 reveal decodes an all-zero custom root as no root at all.
+	if (
+		gkv === GroupKeyVersion.V1 &&
+		s.groupTapscriptRoot?.equals(Buffer.alloc(32))
+	) {
+		fail(
+			TapgardenErrorCode.InvalidTapscriptRoot,
+			'all-zero group tapscript root'
+		);
+	}
 	if (s.scriptKey) {
 		checkKeyDescriptor(s.scriptKey.rawKey, 'script key');
+		const tweakLen = s.scriptKey.tweak?.length ?? 0;
+		if (tweakLen !== 0 && tweakLen !== 32) {
+			fail(
+				TapgardenErrorCode.InvalidTapscriptRoot,
+				`script key tweak of ${tweakLen} bytes`
+			);
+		}
 		const want = tweakedScriptKey(s.scriptKey.rawKey.pubKey, s.scriptKey.tweak);
 		const got = parseCompressedPubKey(s.scriptKey.pubKey, 'script key');
 		if (!toXOnly(got).equals(want.subarray(1))) {

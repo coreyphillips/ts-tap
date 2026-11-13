@@ -190,11 +190,14 @@ const p2tr = (outputKey: Buffer): Buffer =>
 	computeTaprootScript(outputKey.subarray(1));
 
 // Hashing is what checks a preimage, and it refuses a leaf that is itself a
-// Taproot Asset commitment.
+// Taproot Asset commitment. Decoding catches one too large to read back
+// once the batch is frozen.
 const checkSibling = (p: TapscriptPreimage): Buffer => {
 	try {
 		tapscriptPreimageTapHash(p);
-		return encodeTapscriptPreimage(p);
+		const enc = encodeTapscriptPreimage(p);
+		decodeTapscriptPreimage(enc);
+		return enc;
 	} catch (e) {
 		return fail(TapgardenErrorCode.InvalidTapscriptSibling, String(e));
 	}
