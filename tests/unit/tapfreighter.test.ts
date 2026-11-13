@@ -3324,6 +3324,91 @@ describe('tapfreighter events and cancellation', () => {
 		expect(outcome.state).equal(SendState.Complete);
 	});
 
+	it('frees the flow lock when a chain read after confirmation is aborted', async () => {
+		const e = await env();
+		const chain = e.cfg.chain;
+		const realHeight = chain.currentHeight.bind(chain);
+		const realHeader = chain.verifyHeader.bind(chain);
+		// Aborts while the read is in flight, and never settles.
+		const held = (controller: AbortController) => (): Promise<never> => {
+			controller.abort();
+			return new Promise(() => undefined);
+		};
+
+		const mintAbort = new AbortController();
+		const minter = new Minter({
+			...e.cfg,
+			wallet: e.wallet,
+			onEvent: (event) => {
+				if (event.to === BatchState.Confirmed)
+					chain.currentHeight = held(mintAbort);
+			}
+		});
+		await minter.queue({ name: 'held', type: AssetType.Normal, amount: 1n });
+		const m = await minter.finalize({ feeRate: 1 });
+		const mintError = await minter
+			.waitForConfirmation(m.batchId, { signal: mintAbort.signal })
+			.catch((x) => x);
+		expect(isTapError(mintError, FlowErrorCode.Aborted)).true;
+		chain.currentHeight = realHeight;
+		const [minted] = await minter.resume();
+		expect(minted.state).equal(BatchState.Finalized);
+
+		const sendAbort = new AbortController();
+		const freighter = new Freighter({
+			...e.cfg,
+			onEvent: (event) => {
+				if (event.to === SendState.StorePostAnchorTxConf)
+					chain.verifyHeader = held(sendAbort);
+			}
+		});
+		const parcel = await freighter.send({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		const sendError = await freighter
+			.waitForConfirmation(parcel.id, { signal: sendAbort.signal })
+			.catch((x) => x);
+		expect(isTapError(sendError, FlowErrorCode.Aborted)).true;
+		chain.verifyHeader = realHeader;
+		const [sent] = await freighter.resume();
+		expect(sent.state).equal(SendState.Complete);
+	});
+
+	it('aborts a receiveNext() queued behind a receive, and leaves the receipt Complete', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(p.id);
+		await e.receiver.receive(addr);
+		// The next receive holds the address lock until the gate opens.
+		const receives = e.receiverCfg.stores.receives;
+		const real = receives.getReceive.bind(receives);
+		let open = (): void => undefined;
+		const gate = new Promise<void>((resolve) => {
+			open = resolve;
+		});
+		receives.getReceive = async (id): Promise<ReceiveRecord | undefined> => {
+			receives.getReceive = real;
+			await gate;
+			return real(id);
+		};
+		const holder = e.receiver.receive(addr);
+		const started = Date.now();
+		const error = await e.receiver
+			.receiveNext(addr, { signal: abortSoon() })
+			.catch((x) => x);
+		expect(isTapError(error, FlowErrorCode.Aborted)).true;
+		expect(Date.now() - started).below(1000);
+		open();
+		await holder;
+		// Queued behind the aborted call, so that call has run by now.
+		await e.receiver.receive(addr);
+		expect((await real(encodeAddress(addr)))?.state).equal(
+			ReceiveState.Complete
+		);
+	});
+
 	it('watches every registered address and reports each arrival', async () => {
 		const e = await env();
 		const events: FlowEvent[] = [];

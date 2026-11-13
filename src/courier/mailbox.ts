@@ -1,7 +1,12 @@
 import { parseCompressedPubKey, ecc, toXOnly } from '../crypto';
 import { ByteWriter, sha256 } from '../encoding';
 import { isTapError, TapError } from '../errors';
-import { abortError, throwIfAborted, type AbortSignalLike } from '../flow';
+import {
+	abortable,
+	abortError,
+	throwIfAborted,
+	type AbortSignalLike
+} from '../flow';
 import { encodeBlockHeader, encodeTx, txid, type Proof } from '../proof';
 import { CourierErrorCode } from './errors';
 import { rpcBytes, type CourierHttp, jsonObject } from './http';
@@ -127,9 +132,9 @@ export class AuthMailbox {
 		signal?: AbortSignalLike
 	): Promise<bigint> {
 		throwIfAborted(signal);
-		const signature = await this.signature(
-			receiver,
-			removeMessageChallenge(receiver, ids)
+		const signature = await abortable(
+			this.signature(receiver, removeMessageChallenge(receiver, ids)),
+			signal
 		);
 		const response = await this.http.request(
 			'/v1/taproot-assets/mailbox/remove',

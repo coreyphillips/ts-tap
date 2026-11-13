@@ -926,13 +926,19 @@ export class Minter {
 		// have shortened below the configured depth. The signed tx is the
 		// same, so wait for the block that holds it now.
 		const buried =
-			(await this.cfg.chain.currentHeight()) - b.block.height + 1 >= this.depth;
-		const onChain = await this.cfg.chain
-			.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
-			.then(
-				() => true,
-				() => false
-			);
+			(await abortable(this.cfg.chain.currentHeight(), signal)) -
+				b.block.height +
+				1 >=
+			this.depth;
+		const onChain = await abortable(
+			this.cfg.chain
+				.verifyHeader(decodeBlockHeader(unhex(b.block.header)), b.block.height)
+				.then(
+					() => true,
+					() => false
+				),
+			signal
+		);
 		if (!buried || !onChain) await this.confirm(b, signal);
 		const stored = b.block;
 		const anchorTx = this.signedTx(b);

@@ -1228,22 +1228,32 @@ export class Freighter {
 	 * resumed parcel may have confirmed under a smaller depth, or the chain
 	 * may have changed since.
 	 */
-	private async buried(b: NonNullable<SendParcel['block']>): Promise<boolean> {
-		try {
-			await this.cfg.chain.verifyHeader(
-				decodeBlockHeader(unhex(b.header)),
-				b.height
-			);
-		} catch {
-			return false;
-		}
-		return (await this.cfg.chain.currentHeight()) - b.height + 1 >= this.depth;
+	private async buried(
+		b: NonNullable<SendParcel['block']>,
+		signal?: AbortSignalLike
+	): Promise<boolean> {
+		const onChain = await abortable(
+			this.cfg.chain
+				.verifyHeader(decodeBlockHeader(unhex(b.header)), b.height)
+				.then(
+					() => true,
+					() => false
+				),
+			signal
+		);
+		if (!onChain) return false;
+		return (
+			(await abortable(this.cfg.chain.currentHeight(), signal)) -
+				b.height +
+				1 >=
+			this.depth
+		);
 	}
 	private async storeProofs(
 		p: SendParcel,
 		signal?: AbortSignalLike
 	): Promise<void> {
-		if (!(await this.buried(p.block ?? fail(E.InvalidState))))
+		if (!(await this.buried(p.block ?? fail(E.InvalidState), signal)))
 			await this.confirm(p, signal);
 		const stored = p.block!;
 		// p.inputs is a snapshot from selection. Writing it back would undo
@@ -1354,7 +1364,7 @@ export class Freighter {
 		signal?: AbortSignalLike
 	): Promise<void> {
 		const b = p.block ?? fail(E.InvalidState);
-		if (!(await this.buried(b))) {
+		if (!(await this.buried(b, signal))) {
 			const block = await buriedBlock(
 				this.cfg.chain,
 				decodeTx(unhex(p.signedTx ?? fail(E.InvalidState))),
@@ -1741,19 +1751,24 @@ export class Freighter {
 		if (address.version !== AddressVersion.V2)
 			return fail(E.InvalidRequest, 'only V2 addresses can be reused');
 		const id = encodeAddress(address);
-		await this.locked(async () => {
-			const r =
-				(await this.stores.receives.getReceive(id)) ?? fail(E.AddressNotFound);
-			if (r.state !== ReceiveState.Complete) return;
-			r.previousLocators = [
-				...(r.previousLocators ?? []),
-				...(r.proofs ?? []).map((f) => f.locator)
-			];
-			r.locator = undefined;
-			r.file = undefined;
-			r.proofs = undefined;
-			await this.moveReceive(r, ReceiveState.Registered);
-		}, `receive:${id}`);
+		await abortable(
+			this.locked(async () => {
+				throwIfAborted(options.signal);
+				const r =
+					(await this.stores.receives.getReceive(id)) ??
+					fail(E.AddressNotFound);
+				if (r.state !== ReceiveState.Complete) return;
+				r.previousLocators = [
+					...(r.previousLocators ?? []),
+					...(r.proofs ?? []).map((f) => f.locator)
+				];
+				r.locator = undefined;
+				r.file = undefined;
+				r.proofs = undefined;
+				await this.moveReceive(r, ReceiveState.Registered);
+			}, `receive:${id}`),
+			options.signal
+		);
 		return this.receive(address, ReceiveState.Complete, options);
 	}
 	/**

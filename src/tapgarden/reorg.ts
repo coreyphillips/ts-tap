@@ -99,7 +99,7 @@ export class ReorgRepair {
 			);
 			this.headers.set(key, known);
 		}
-		return known;
+		return abortable(known, this.signal);
 	}
 
 	/** The block holding `tx` at the configured depth, once per pass. */
