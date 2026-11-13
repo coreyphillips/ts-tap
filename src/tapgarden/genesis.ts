@@ -1,6 +1,9 @@
 import { TapError } from '../errors';
-import { taggedHash } from '../encoding';
-import { parseCompressedPubKey, toXOnly, tweakPubKey } from '../crypto/keys';
+import {
+	bip86ScriptKey,
+	determineScriptKeyType,
+	type ScriptKeyType
+} from '../asset/script-key';
 import { genesisId } from '../asset/genesis';
 import {
 	groupPubKeyFromReveal,
@@ -44,15 +47,37 @@ export const keyFromRecord = (r: KeyRecord): KeyDescriptor => ({
 	locator: { family: r.family, index: r.index }
 });
 
-/** The BIP 86 script key of a raw key, tapd's NewScriptKeyBip86. */
-export const bip86ScriptKey = (rawKey: Buffer): Buffer => {
-	const x = toXOnly(parseCompressedPubKey(rawKey, 'script key'));
-	// Go round-trips the tweaked point through Schnorr serialization.
-	return Buffer.concat([
-		Buffer.from([0x02]),
-		tweakPubKey(x, taggedHash('TapTweak', x)).subarray(1)
-	]);
-};
+export { bip86ScriptKey } from '../asset/script-key';
+
+/**
+ * The script key type to store on a record of `a`, from the derivation the
+ * record holds. A `declared` type wins, as Go's TweakedScriptKey.Type does.
+ */
+export const recordScriptKeyType = (
+	a: Asset,
+	scriptKeyDescriptor?: KeyRecord,
+	scriptKeyTweak?: string,
+	declared?: ScriptKeyType
+): ScriptKeyType =>
+	determineScriptKeyType(
+		{
+			pubKey: a.scriptKey,
+			...(scriptKeyDescriptor
+				? {
+						tweakedScriptKey: {
+							rawKey: {
+								pubKey: Buffer.from(scriptKeyDescriptor.pubKey, 'hex'),
+								family: scriptKeyDescriptor.family,
+								index: scriptKeyDescriptor.index
+							},
+							tweak: Buffer.from(scriptKeyTweak ?? '', 'hex'),
+							...(declared !== undefined ? { type: declared } : {})
+						}
+				  }
+				: {})
+		},
+		a
+	);
 
 /** How the group witness of an asset is signed. */
 export interface GroupSigning {
@@ -133,6 +158,9 @@ export const sproutAsset = (p: SproutParams): Sprout => {
 			anchorAssetId: id.toString('hex'),
 			tapscriptRoot:
 				reveal.version === 0 ? '' : reveal.tapscriptRoot.toString('hex'),
+			...(reveal.version === 1 && reveal.customSubtreeRoot
+				? { customSubtreeRoot: reveal.customSubtreeRoot.toString('hex') }
+				: {}),
 			anchorType: p.type,
 			decimalDisplay: p.decimalDisplay
 		};

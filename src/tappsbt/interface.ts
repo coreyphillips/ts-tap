@@ -1,4 +1,9 @@
 import { TapHrp, type TapAddress } from '../address';
+import type {
+	RawKeyDescriptor,
+	ScriptKey,
+	TweakedScriptKey
+} from '../asset/script-key';
 import type { Asset, PrevId } from '../asset/types';
 import type { TapscriptPreimage } from '../commitment/tapscript';
 import { parseCompressedPubKey } from '../crypto/keys';
@@ -76,25 +81,12 @@ export interface TaprootBip32Derivation {
 }
 
 /** lnd's keychain.KeyDescriptor. */
-export interface KeyDescriptor {
-	/** 33-byte compressed key. */
-	pubKey: Buffer;
-	family: number;
-	index: number;
-}
+export type KeyDescriptor = RawKeyDescriptor;
 
-/** Go's asset.TweakedScriptKey: the derivation behind a script key. */
-export interface TweakedScriptKey {
-	rawKey: KeyDescriptor;
-	/** Tapscript root the raw key is tweaked with; empty for BIP 86. */
-	tweak: Buffer;
-}
+export type { TweakedScriptKey };
 
-export interface VOutputScriptKey {
-	/** 33-byte compressed key. Decoded keys always have even y. */
-	pubKey: Buffer;
-	tweakedScriptKey?: TweakedScriptKey;
-}
+/** Decoded keys always have even y. */
+export type VOutputScriptKey = ScriptKey;
 
 /** The BTC level output an input asset is anchored in. */
 export interface Anchor {

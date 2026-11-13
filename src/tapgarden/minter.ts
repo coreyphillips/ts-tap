@@ -51,6 +51,7 @@ import {
 } from './reorg';
 import {
 	bip86ScriptKey,
+	recordScriptKeyType,
 	DUMMY_ANCHOR_VALUE,
 	keyFromRecord,
 	keyRecord,
@@ -906,6 +907,7 @@ export class Minter {
 				anchorOutPoint,
 				batchId: b.id,
 				scriptKeyDescriptor: scriptKey,
+				scriptKeyType: recordScriptKeyType(a, scriptKey),
 				anchorKeyDescriptor: b.batchKey,
 				asset: hex(encodeAsset(a))
 			});

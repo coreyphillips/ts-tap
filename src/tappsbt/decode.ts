@@ -393,6 +393,19 @@ const decodeInput = (pairs: Pair[]): VInput => {
 	if (f) vIn.asset = decodeAsset(f.value);
 	f = customValue(unknowns, T.TapAssetProof);
 	if (f) vIn.proof = decodeProof(f.value);
+	// Go's deserializeScriptKey: the input's derivation is the asset's script
+	// key derivation, and one off the Taproot Assets path fails here rather
+	// than at signing.
+	if (
+		vIn.asset &&
+		vIn.taprootInternalKey.length > 0 &&
+		vIn.bip32Derivation.length > 0
+	) {
+		vIn.asset.tweakedScriptKey = {
+			rawKey: keyDescFromBip32Derivation(vIn.bip32Derivation[0]),
+			tweak: Buffer.from(vIn.taprootMerkleRoot)
+		};
+	}
 	return vIn;
 };
 

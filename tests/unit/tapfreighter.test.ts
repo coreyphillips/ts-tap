@@ -16,6 +16,8 @@ import { ProofErrorCode } from '../../src/proof/errors';
 import { verifyFile, verifyOwnership } from '../../src/proof/verify';
 import { VmErrorCode } from '../../src/vm';
 import { assetId } from '../../src/asset/commitment';
+import { ScriptKeyType } from '../../src/asset/script-key';
+import { queryAssets } from '../../src/tapgarden/query';
 import { toPsbtKeyDescriptor, type AssetSigner } from '../../src/keychain';
 import { ownershipProofPacket } from '../../src/tappsbt';
 import {
@@ -276,6 +278,7 @@ describe('tapfreighter flows', () => {
 			(record) => !record.spent && !record.watchOnly
 		);
 		expect(a.scriptKeyTweak).to.have.length(64);
+		expect(a.scriptKeyType).equal(ScriptKeyType.UniquePedersen);
 		const back = await e.freighter.createAddress({
 			genesis: decodeAsset(Buffer.from(a.asset, 'hex')).genesis,
 			amount: 200n,
@@ -502,6 +505,54 @@ describe('tapfreighter flows', () => {
 		await e.receiver.waitForConfirmation(burned.id);
 		await new Freighter(e.receiverCfg).receive(addr);
 		expect(await e.receiver.listBalances()).deep.equal([]);
+	});
+	it('records a script key type on every asset it mints, sends, receives and imports', async () => {
+		const e = await env(1);
+		const addr = await address(e, 1000n);
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(p.id);
+		await e.receiver.receive(addr);
+		const [received] = await e.receiver.listAssets();
+		const burned = await e.receiver.burn({
+			assetId: Buffer.from(received.assetId, 'hex'),
+			amount: 400n,
+			feeRate: 1
+		});
+		await e.receiver.waitForConfirmation(burned.id);
+		const watcher = new Freighter({
+			...e.receiverCfg,
+			stores: memoryFreighterStores()
+		});
+		await watcher.importProof(
+			await e.receiver.exportProof(
+				Buffer.from(received.assetId, 'hex'),
+				Buffer.from(received.scriptKey, 'hex'),
+				received.anchorOutPoint
+			)
+		);
+		const types = (rs: OwnedAssetRecord[]): (number | undefined)[] =>
+			rs.map((a) => a.scriptKeyType).sort();
+		const T = ScriptKeyType;
+		// The receiver's output, watch-only here, the mint and the
+		// full-value send's tombstone.
+		expect(types(await e.freighter.listAssets())).deep.equal([
+			T.Unknown,
+			T.Bip86,
+			T.Tombstone
+		]);
+		// The receipt, the burn and the change.
+		expect(types(await e.receiver.listAssets())).deep.equal([
+			T.Bip86,
+			T.Bip86,
+			T.Burn
+		]);
+		// Watch-only, so the derivation is unknown.
+		expect(types(await watcher.listAssets())).deep.equal([T.Unknown]);
+		expect(
+			await queryAssets(e.receiverCfg.stores.assets, {
+				scriptKeyType: T.Burn
+			})
+		).to.have.length(1);
 	});
 	it('keeps a tombstone when moving a passive asset after a full send', async () => {
 		const e = await env(1, true);

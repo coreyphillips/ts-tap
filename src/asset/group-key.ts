@@ -26,6 +26,7 @@ import {
 	tapLeafHash as leafHash
 } from '../commitment/tapscript';
 import { AssetErrorCode } from './errors';
+import type { GroupKey } from './types';
 
 const PUBKEY_LEN = 33;
 const HASH_LEN = 32;
@@ -393,3 +394,20 @@ export const groupPubKeyFromReveal = (
 	}
 	return outputKey(internal, r.tapscriptRoot);
 };
+
+/**
+ * The group key a reveal commits to for `assetId`, with the reveal's version,
+ * raw key and roots attached as Go's GroupKey carries them.
+ */
+export const groupKeyFromReveal = (
+	r: GroupKeyReveal,
+	assetId: Buffer
+): GroupKey => ({
+	groupPubKey: groupPubKeyFromReveal(r, assetId),
+	version: r.version,
+	rawKey: Buffer.from(groupKeyRevealRawKey(r)),
+	tapscriptRoot: Buffer.from(r.tapscriptRoot),
+	...(r.version === 1 && r.customSubtreeRoot
+		? { customSubtreeRoot: Buffer.from(r.customSubtreeRoot) }
+		: {})
+});

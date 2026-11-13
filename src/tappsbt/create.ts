@@ -90,19 +90,24 @@ export const setAnchorInternalKey = (
 };
 
 /**
- * Go's VPacket.SetInputAsset. ts-tap's Asset does not carry the script key's
- * derivation, so a caller that knows it passes it as `scriptKeyDerivation`.
+ * Go's VPacket.SetInputAsset. The derivation is `scriptKeyDerivation` when
+ * given, otherwise the one the asset carries.
  */
 export const setInputAsset = (
 	pkt: VPacket,
 	index: number,
 	a: Asset,
-	scriptKeyDerivation?: TweakedScriptKey
+	scriptKeyDerivation: TweakedScriptKey | undefined = a.tweakedScriptKey
 ): void => {
 	if (index >= pkt.inputs.length) pkt.inputs.push(inputForId(Buffer.alloc(32)));
 	const vIn = pkt.inputs[index];
 	vIn.asset = copyAsset(a);
 	if (!scriptKeyDerivation) return;
+	// Only what the packet encodes, so a decoded copy compares equal.
+	vIn.asset.tweakedScriptKey = {
+		rawKey: { ...scriptKeyDerivation.rawKey },
+		tweak: Buffer.from(scriptKeyDerivation.tweak)
+	};
 	const [d, trD] = bip32DerivationFromKeyDesc(
 		scriptKeyDerivation.rawKey,
 		hdCoinType(pkt.chainParamsHrp)

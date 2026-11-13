@@ -1,7 +1,7 @@
 import type { TapAddress } from '../address';
 import type { OutPoint } from '../asset';
-import { genesisId, nonSpendableLeafHash, NonSpendLeafVersion } from '../asset';
-import { toXOnly, tweakPubKey, parseCompressedPubKey } from '../crypto';
+import { deriveUniqueScriptKey, genesisId } from '../asset';
+import { parseCompressedPubKey } from '../crypto';
 import {
 	ByteReader,
 	ByteWriter,
@@ -9,7 +9,6 @@ import {
 	encodeTlvStreamSorted,
 	expectLength,
 	partitionTlv,
-	taggedHash,
 	type TlvRecord
 } from '../encoding';
 import { TapError } from '../errors';
@@ -41,22 +40,10 @@ export interface SendFragment {
 	unknownOddTypes: TlvRecord[];
 }
 
-export const uniqueScriptKeyTweak = (id: Buffer): Buffer =>
-	nonSpendableLeafHash(
-		NonSpendLeafVersion.Pedersen,
-		expectLength(id, 32, 'asset ID')
-	);
-
-/** tapd's DeriveUniqueScriptKey with ScriptKeyDerivationUniquePedersen (0). */
-export const deriveUniqueScriptKey = (receiver: Buffer, id: Buffer): Buffer => {
-	const internal = toXOnly(parseCompressedPubKey(receiver));
-	const point = tweakPubKey(
-		internal,
-		taggedHash('TapTweak', internal, uniqueScriptKeyTweak(id))
-	);
-	// Script keys are the even-y lift of their x-only serialization.
-	return Buffer.concat([Buffer.from([2]), point.subarray(1)]);
-};
+export {
+	deriveUniqueScriptKey,
+	uniqueScriptKeyTweak
+} from '../asset/script-key';
 
 const invalid = (why: string): never => {
 	throw new TapError(CourierErrorCode.InvalidFragment, why);

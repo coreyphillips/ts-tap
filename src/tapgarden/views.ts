@@ -1,3 +1,4 @@
+import type { ScriptKeyType } from '../asset/script-key';
 import { TapError } from '../errors';
 import { decodeAsset } from '../asset/codec';
 import { assetId as idOf } from '../asset/commitment';
@@ -44,6 +45,11 @@ export interface BalanceOptions {
 	groupBy?: 'assetId' | 'groupKey';
 	/** Whether amounts a pending send has reserved count. True by default. */
 	includeReserved?: boolean;
+	/**
+	 * Only records of this script key type, as tapd's script_key_type
+	 * filter. Records stored before the type was recorded never match.
+	 */
+	scriptKeyType?: ScriptKeyType;
 }
 
 export interface BatchSeedlingView {
@@ -190,7 +196,12 @@ export async function listBalances(
 	opts: BalanceOptions = {}
 ): Promise<AssetBalance[] | GroupBalance[]> {
 	const balances = assetBalances(
-		await queryAssets(store, { unspentOnly: true }),
+		await queryAssets(store, {
+			unspentOnly: true,
+			...(opts.scriptKeyType !== undefined
+				? { scriptKeyType: opts.scriptKeyType }
+				: {})
+		}),
 		opts.includeReserved
 	);
 	return opts.groupBy === 'groupKey' ? groupBalances(balances) : balances;

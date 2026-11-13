@@ -3,6 +3,7 @@ import { ComputedNode, Proof } from '../mssmt';
 import type {
 	Asset,
 	Genesis,
+	GroupKey,
 	OutPoint,
 	PrevId,
 	SplitCommitment,
@@ -45,6 +46,17 @@ export const copyWitness = (w: Witness): Witness => {
 	return out;
 };
 
+const copyGroupKey = (g: GroupKey): GroupKey => {
+	const out: GroupKey = { groupPubKey: Buffer.from(g.groupPubKey) };
+	if (g.version !== undefined) out.version = g.version;
+	if (g.rawKey) out.rawKey = Buffer.from(g.rawKey);
+	if (g.tapscriptRoot) out.tapscriptRoot = Buffer.from(g.tapscriptRoot);
+	if (g.customSubtreeRoot) {
+		out.customSubtreeRoot = Buffer.from(g.customSubtreeRoot);
+	}
+	return out;
+};
+
 const copyRecords = (rs: readonly TlvRecord[]): TlvRecord[] =>
 	rs.map((r) => ({ type: r.type, value: Buffer.from(r.value) }));
 
@@ -67,8 +79,14 @@ export const copyAsset = (a: Asset): Asset => {
 			sum: a.splitCommitmentRoot.sum
 		};
 	}
-	if (a.groupKey) {
-		out.groupKey = { groupPubKey: Buffer.from(a.groupKey.groupPubKey) };
+	if (a.tweakedScriptKey) {
+		const t = a.tweakedScriptKey;
+		out.tweakedScriptKey = {
+			rawKey: { ...t.rawKey, pubKey: Buffer.from(t.rawKey.pubKey) },
+			tweak: Buffer.from(t.tweak),
+			...(t.type !== undefined ? { type: t.type } : {})
+		};
 	}
+	if (a.groupKey) out.groupKey = copyGroupKey(a.groupKey);
 	return out;
 };
