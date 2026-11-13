@@ -2559,6 +2559,37 @@ describe('tapfreighter reorg safety', () => {
 		);
 	});
 
+	it('holds resumed sends and receives until the current depth', async () => {
+		const e = await env(1);
+		const chain = e.cfg.chain as Chain;
+		const deep = new Freighter({ ...e.cfg, minConfirmations: 3 });
+		const addr = await address(e, 400n);
+		// Confirmed at one confirmation, as under an earlier config.
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.advance(p.id, SendState.StorePostAnchorTxConf);
+		chain.shallow = true;
+		await expectCode(deep.advance(p.id), TapgardenErrorCode.NotBuried);
+		expect((await deep.getParcel(p.id)).state).equal(
+			SendState.StorePostAnchorTxConf
+		);
+		await e.freighter.advance(p.id, SendState.TransferProofs);
+		await expectCode(deep.advance(p.id), TapgardenErrorCode.NotBuried);
+		expect((await deep.getParcel(p.id)).state).equal(SendState.TransferProofs);
+		await expectCode(e.receiver.receive(addr), CourierErrorCode.ProofNotFound);
+		chain.shallow = false;
+		expect((await deep.advance(p.id)).state).equal(SendState.Complete);
+
+		// The send left its anchor three deep.
+		await e.receiver.receive(addr, ReceiveState.Verified);
+		const deeper = new Freighter({ ...e.receiverCfg, minConfirmations: 5 });
+		chain.shallow = true;
+		await expectCode(deeper.receive(addr), TapgardenErrorCode.NotBuried);
+		expect(await deeper.listBalances()).deep.equal([]);
+		chain.shallow = false;
+		expect((await deeper.receive(addr)).state).equal(ReceiveState.Complete);
+		expect((await deeper.listBalances())[0].balance).equal(400n);
+	});
+
 	it('rebuilds, republishes and spends a mint whose block was reorged out', async () => {
 		const e = await env(1);
 		const chain = e.cfg.chain as Chain;

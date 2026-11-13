@@ -1095,17 +1095,26 @@ export class Freighter {
 		}
 		return out;
 	}
-	private async storeProofs(p: SendParcel): Promise<void> {
-		let stored = p.block ?? fail(E.InvalidState);
+	/**
+	 * Whether `b` is on the best chain and minConfirmations deep now. A
+	 * resumed parcel may have confirmed under a smaller depth, or the chain
+	 * may have changed since.
+	 */
+	private async buried(b: NonNullable<SendParcel['block']>): Promise<boolean> {
 		try {
 			await this.cfg.chain.verifyHeader(
-				decodeBlockHeader(unhex(stored.header)),
-				stored.height
+				decodeBlockHeader(unhex(b.header)),
+				b.height
 			);
 		} catch {
-			await this.confirm(p);
-			stored = p.block!;
+			return false;
 		}
+		return (await this.cfg.chain.currentHeight()) - b.height + 1 >= this.depth;
+	}
+	private async storeProofs(p: SendParcel): Promise<void> {
+		if (!(await this.buried(p.block ?? fail(E.InvalidState))))
+			await this.confirm(p);
+		const stored = p.block!;
 		// p.inputs is a snapshot from selection. Writing it back would undo
 		// anything stored on those records since, such as a later import.
 		const current = new Map(
@@ -1214,6 +1223,18 @@ export class Freighter {
 		await this.save(p);
 	}
 	private async deliver(p: SendParcel): Promise<void> {
+		const b = p.block ?? fail(E.InvalidState);
+		if (!(await this.buried(b))) {
+			const block = await buriedBlock(
+				this.cfg.chain,
+				decodeTx(unhex(p.signedTx ?? fail(E.InvalidState))),
+				this.depth
+			);
+			// The stored proofs are against the old block. repairProofs rebuilds
+			// and delivers them.
+			if (hex(encodeBlockHeader(block.header)) !== b.header)
+				fail(E.InvalidState, `${p.id} anchor block left the best chain`);
+		}
 		const groups = new Map<string, NonNullable<SendParcel['proofs']>>();
 		for (const f of p.proofs ?? []) {
 			if (!f.address || f.delivered) continue;
@@ -1639,10 +1660,12 @@ export class Freighter {
 					r.state = ReceiveState.Verified;
 					await this.stores.receives.putReceive(r);
 				} else if (r.state === ReceiveState.Verified) {
-					// The block may have been reorged out since verification.
+					// The block may have been reorged out since verification, or
+					// verified under a smaller depth.
 					const repair = new ReorgRepair(this.cfg.chain, this.depth);
 					for (const f of r.proofs!) {
 						const file = decodeFile(unhex(f.file));
+						await repair.block(fileLastProof(file).anchorTx);
 						if (await repair.file(file)) f.file = hex(encodeFile(file));
 					}
 					for (const [i, g] of (r.groupProofs ?? []).entries()) {
