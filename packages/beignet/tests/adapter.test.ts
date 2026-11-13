@@ -567,6 +567,26 @@ describe('Beignet adapter with an actual Wallet', function () {
 			);
 		});
 	}
+	it('leaves a host send draft untouched through a mint and a transfer', async () => {
+		unwrap(
+			await wallet.transaction.setupTransaction({
+				satsPerByte: 3,
+				outputs: [{ address: await wallet.getAddress(), value: 1234, index: 0 }]
+			})
+		);
+		const draft = JSON.stringify(wallet.transaction.data);
+		expect(wallet.transaction.data.outputs).to.have.length(1);
+		const mint = { anchorValue: 330n, feeRate: 1, reservationId: 'draft-mint' };
+		await anchor.fundGenesis(mint);
+		// A retry funds again from the coins the first attempt reserved.
+		await anchor.fundGenesis(mint);
+		expect(JSON.stringify(wallet.transaction.data)).to.equal(draft);
+		await anchor.releaseFunding('draft-mint');
+		const { tpl } = await foreignAnchor();
+		await anchor.fundTransfer(tpl, 1, 'draft-transfer');
+		await anchor.fundTransfer(tpl, 1, 'draft-transfer');
+		expect(JSON.stringify(wallet.transaction.data)).to.equal(draft);
+	});
 	it('refuses a signing request with a forged previous output amount', async () => {
 		const funded = await anchor.fundGenesis({
 			anchorValue: 330n,

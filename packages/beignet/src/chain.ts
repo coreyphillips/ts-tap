@@ -33,6 +33,8 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		this.headerCacheDepth = options.headerCacheDepth ?? 6;
 	}
 	async currentHeight(): Promise<number> {
+		// Beignet 0.36.1 has no tip read that does not subscribe: this registers
+		// the header subscription and reconciles stored headers on first use.
 		const height = unwrap(
 			await this.wallet.electrum.subscribeToHeader()
 		).height;
@@ -62,6 +64,8 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		const scriptHash = Buffer.from(encoding.sha256(pkScript))
 			.reverse()
 			.toString('hex');
+		// Beignet 0.36.1 queries by wallet address rows only, so the script hash
+		// travels in a row whose other fields are placeholders.
 		const result = unwrap(
 			await this.wallet.electrum.listUnspentAddressScriptHashes({
 				addresses: {
@@ -132,6 +136,7 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		const scriptHash = Buffer.from(encoding.sha256(pkScript))
 			.reverse()
 			.toString('hex');
+		// Placeholder address fields, as in isAnchorUnspent (Beignet 0.36.1).
 		return unwrap(
 			await this.wallet.electrum.getAddressHistory({
 				scriptHashes: [
@@ -164,8 +169,8 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			tx_hash: id,
 			height
 		});
-		// beignet 0.36.1 advertises the raw result but rn-electrum-client
-		// returns its { error, data } envelope. Accept both public shapes.
+		// Beignet 0.36.1 declares the raw result, but rn-electrum-client returns
+		// its { error, data } envelope. Accept both shapes.
 		const wrapped = response as unknown as {
 			error?: boolean;
 			data?: typeof response;
