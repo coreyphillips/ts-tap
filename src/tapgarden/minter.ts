@@ -624,15 +624,24 @@ export class Minter {
 	// A wallet that sees the new anchor could spend it before its proofs are
 	// stored, so it is protected as soon as it is broadcast. A batch with a
 	// signed transaction cannot be cancelled, so there is no abandon to undo.
+	// A rejected broadcast may still have reached the network, so the anchor
+	// is protected then too, and the broadcast error is the one reported.
 	private async publish(b: MintBatch): Promise<void> {
 		const tx = this.signedTx(b);
-		await this.cfg.wallet.broadcast(tx);
-		await this.cfg.wallet.protectAnchor?.(
-			formatOutPoint({
-				hash: txid(tx),
-				index: this.genesisOf(b).anchorOutputIndex
-			})
-		);
+		const protect = async (): Promise<void> =>
+			this.cfg.wallet.protectAnchor?.(
+				formatOutPoint({
+					hash: txid(tx),
+					index: this.genesisOf(b).anchorOutputIndex
+				})
+			);
+		try {
+			await this.cfg.wallet.broadcast(tx);
+		} catch (err) {
+			await protect().catch(() => undefined);
+			throw err;
+		}
+		await protect();
 	}
 
 	private signedTx(b: MintBatch): MsgTx {

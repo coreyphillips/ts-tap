@@ -1931,4 +1931,51 @@ describe('tapfreighter flow state', () => {
 		const anchor = formatOutPoint(mint.anchorOutPoint);
 		expect(protectedBeforeWait(anchor.split(':')[0])).deep.equal([anchor]);
 	});
+
+	it('protects new anchors when a send or mint broadcast fails after reaching the wallet', async () => {
+		const e = await env(1, true);
+		const protects: string[] = [];
+		e.cfg.wallet.protectAnchor = async (op): Promise<void> => {
+			protects.push(op);
+		};
+		const base = e.wallet.broadcast.bind(e.wallet);
+		e.wallet.broadcast = async (tx): Promise<void> => {
+			await base(tx);
+			throw new Error('connection lost after broadcast');
+		};
+		const lastId = (): string => displayTxid(e.wallet.broadcasts.at(-1)!);
+		const protectedOf = (id: string): string[] =>
+			[...new Set(protects.filter((op) => op.startsWith(`${id}:`)))].sort();
+
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		await rejection(e.freighter.advance(p.id));
+		const sendId = lastId();
+		const atSend = protectedOf(sendId);
+
+		await e.minter.queue({ name: 'later', type: AssetType.Normal, amount: 5n });
+		await rejection(e.minter.finalize({ feeRate: 1 }));
+		const mintId = lastId();
+		const atMint = protectedOf(mintId);
+
+		e.wallet.broadcast = base;
+		await e.freighter.waitForConfirmation(p.id);
+		const owned = [
+			...new Set(
+				(await e.freighter.listAssets())
+					.filter(
+						(a) =>
+							a.anchorOutPoint.startsWith(`${sendId}:`) && a.anchorKeyDescriptor
+					)
+					.map((a) => a.anchorOutPoint)
+			)
+		].sort();
+		expect(owned).not.empty;
+		expect(atSend).deep.equal(owned);
+
+		const [mint] = await e.minter.resume();
+		expect(atMint).deep.equal([formatOutPoint(mint.anchorOutPoint)]);
+	});
 });

@@ -45,7 +45,8 @@ import {
 	decodeTx,
 	encodeBlockHeader,
 	encodeTx,
-	txid
+	txid,
+	type MsgTx
 } from '../proof/tx';
 import { verifyFile } from '../proof/verify';
 import type { VerifierContext } from '../proof/verifier';
@@ -899,10 +900,22 @@ export class Freighter {
 	 * spend one before the proofs are stored. Only a parcel stored at
 	 * Broadcast or later gets here, and cancel() refuses those, so there is
 	 * no abandon that would need to release them.
+	 *
+	 * A rejected broadcast may still have reached the network, so the
+	 * anchors are protected then too. That attempt can fail for a wallet that
+	 * never saw the transaction, and the broadcast error is the one reported.
 	 */
 	private async broadcast(p: SendParcel): Promise<void> {
 		const tx = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
-		await this.cfg.wallet.broadcast(tx);
+		try {
+			await this.cfg.wallet.broadcast(tx);
+		} catch (err) {
+			await this.protect(p, tx).catch(() => undefined);
+			throw err;
+		}
+		await this.protect(p, tx);
+	}
+	private async protect(p: SendParcel, tx: MsgTx): Promise<void> {
 		if (!this.cfg.wallet.protectAnchor) return;
 		const receiveKeys = (await this.stores.receives.listReceives()).map((r) =>
 			unhex(r.anchorKey.pubKey).subarray(1)
