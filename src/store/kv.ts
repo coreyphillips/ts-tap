@@ -276,7 +276,10 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 					...a,
 					...(before?.spent ? { spent: true } : {})
 				};
-				if (!after.spent) after.reservedBy = before?.reservedBy;
+				if (!after.spent) {
+					after.reservedBy = before?.reservedBy;
+					after.reservedAt = before?.reservedAt;
+				}
 				// JSON drops undefined fields, so the index must too.
 				const stored = JSON.parse(JSON.stringify(after)) as OwnedAssetRecord;
 				await putAssetRecords([[before, stored]]);
@@ -299,7 +302,7 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 			else rows = await scan(K.asset);
 			return rows.filter((r) => assetMatches(r, f));
 		},
-		reserveAssets: (parcelId, expected) =>
+		reserveAssets: (parcelId, expected, reservedAt) =>
 			locked(async () => {
 				const updates: [OwnedAssetRecord, OwnedAssetRecord][] = [];
 				for (const e of expected) {
@@ -316,7 +319,13 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 							current.reservedBy !== parcelId)
 					)
 						return false;
-					updates.push([current, { ...current, reservedBy: parcelId }]);
+					if (current.reservedBy !== parcelId)
+						updates.push([
+							current,
+							JSON.parse(
+								JSON.stringify({ ...current, reservedBy: parcelId, reservedAt })
+							) as OwnedAssetRecord
+						]);
 				}
 				await putAssetRecords(updates);
 				return true;
@@ -333,6 +342,7 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 						.map((r) => {
 							const after = { ...r };
 							delete after.reservedBy;
+							delete after.reservedAt;
 							return [r, after];
 						})
 				);

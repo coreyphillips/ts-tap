@@ -5,6 +5,16 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Coin selection: `SendRequest.selection` and `BurnRequest.selection` take a
+  `strategy` (`smallest-sufficient`, the default, `largest-first` or
+  `fewest-passive`), explicit `inputs` to spend and nothing else, and
+  `excludeScriptKeyTypes`. Selection no longer depends on store order.
+  `freighter.consolidate({ assetId, maxInputs, feeRate })` merges an
+  asset's smallest UTXOs into one; the new proof file carries every merged
+  input's history. Reservations record `reservedAt`; with
+  `reservationLeaseMs` set, a send cancels a pre-broadcast parcel whose
+  lease on inputs it could spend has expired, and `freighter.releaseLease`
+  frees an anchor by hand.
 - Mint options from tapd: a seedling can join a group another seedling of
   the same batch starts (`groupAnchor`), choose a new group's internal key
   (`groupInternalKey`) and tapscript root (`groupTapscriptRoot`), and choose

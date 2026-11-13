@@ -48,7 +48,10 @@ export class MemoryAssetStore implements AssetStore {
 		const key = `${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
 		const existing = this.assets.get(key);
 		const value = { ...a, ...(existing?.spent ? { spent: true } : {}) };
-		if (!value.spent) value.reservedBy = existing?.reservedBy;
+		if (!value.spent) {
+			value.reservedBy = existing?.reservedBy;
+			value.reservedAt = existing?.reservedAt;
+		}
 		this.assets.set(key, value);
 	}
 
@@ -62,7 +65,8 @@ export class MemoryAssetStore implements AssetStore {
 
 	async reserveAssets(
 		parcelId: string,
-		expected: readonly OwnedAssetRecord[]
+		expected: readonly OwnedAssetRecord[],
+		reservedAt?: number
 	): Promise<boolean> {
 		const updates: [string, OwnedAssetRecord][] = [];
 		for (const e of expected) {
@@ -77,7 +81,12 @@ export class MemoryAssetStore implements AssetStore {
 				(current.reservedBy && current.reservedBy !== parcelId)
 			)
 				return false;
-			updates.push([key, { ...current, reservedBy: parcelId }]);
+			updates.push([
+				key,
+				current.reservedBy === parcelId
+					? current
+					: { ...current, reservedBy: parcelId, reservedAt }
+			]);
 		}
 		// No awaits between compare and write: all reservations are atomic.
 		for (const [key, value] of updates) this.assets.set(key, value);
@@ -88,6 +97,7 @@ export class MemoryAssetStore implements AssetStore {
 		for (const key of this.assets.keys((r) => r.reservedBy === parcelId)) {
 			const record = this.assets.get(key)!;
 			delete record.reservedBy;
+			delete record.reservedAt;
 			this.assets.set(key, record);
 		}
 	}

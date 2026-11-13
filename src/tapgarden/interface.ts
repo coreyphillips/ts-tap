@@ -242,6 +242,11 @@ export interface OwnedAssetRecord {
 	 */
 	spentExternally?: boolean;
 	reservedBy?: string;
+	/**
+	 * Milliseconds since the Unix epoch when reservedBy was set, the start of
+	 * the reservation's lease. Stored and cleared together with reservedBy.
+	 */
+	reservedAt?: number;
 	watchOnly?: boolean;
 	/** Encoded asset. */
 	asset: string;
@@ -270,9 +275,9 @@ export interface AssetStore {
 	getGroup(groupKey: string): Promise<AssetGroupRecord | undefined>;
 	/**
 	 * Upsert by full outpoint identity. A replay must never clear spent=true.
-	 * While the record stays unspent, keep the stored reservedBy and ignore
-	 * the caller's, which may come from a stale read: only reserveAssets and
-	 * releaseAssets change it.
+	 * While the record stays unspent, keep the stored reservedBy and
+	 * reservedAt and ignore the caller's, which may come from a stale read:
+	 * only reserveAssets and releaseAssets change them.
 	 */
 	putAsset(a: OwnedAssetRecord): Promise<void>;
 	/**
@@ -291,16 +296,18 @@ export interface AssetStore {
 		anchorOutPoint: string
 	): Promise<OwnedAssetRecord | undefined>;
 	/**
-	 * Atomically reserves every expected record for one parcel. Return false
-	 * without writes if any asset changed, was spent, is watch-only, or has another owner.
-	 * Required by Freighter; mint-only stores may omit it.
+	 * Atomically reserves every expected record for one parcel, setting
+	 * reservedAt to `reservedAt` on each record it newly reserves. Return
+	 * false without writes if any asset changed, was spent, is watch-only, or
+	 * has another owner. Required by Freighter; mint-only stores may omit it.
 	 */
 	reserveAssets?(
 		parcelId: string,
-		expected: readonly OwnedAssetRecord[]
+		expected: readonly OwnedAssetRecord[],
+		reservedAt?: number
 	): Promise<boolean>;
 	/**
-	 * Atomically clears reservedBy on every record this parcel reserved,
+	 * Atomically clears reservedBy and reservedAt on every record this parcel reserved,
 	 * spent or not, and leaves every other field alone. Idempotent. Freighter
 	 * calls it when a parcel is cancelled. Required by Freighter; mint-only
 	 * stores may omit it.

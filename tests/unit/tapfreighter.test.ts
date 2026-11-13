@@ -47,7 +47,9 @@ import {
 	memoryFreighterStores,
 	SendState,
 	ReceiveState,
+	SelectionStrategy,
 	TapfreighterErrorCode,
+	type SendRequest,
 	type FreighterConfig,
 	type FreighterStores,
 	type TransferChain,
@@ -3497,3 +3499,346 @@ describe('tapfreighter history', () => {
 		).equal(1000n);
 	});
 });
+
+describe('tapfreighter coin selection, consolidation and leases', function () {
+	this.timeout(30000);
+	type Env = Awaited<ReturnType<typeof env>>;
+	const E = TapfreighterErrorCode;
+	const rejection = async (pending: Promise<unknown>): Promise<unknown> => {
+		try {
+			await pending;
+		} catch (error) {
+			return error;
+		}
+		return expect.fail('resolved');
+	};
+	const flowAsset = async (e: Env): Promise<OwnedAssetRecord> =>
+		(await e.minter.listAssets()).find((a) => a.name === 'flow asset')!;
+	const selfSend = async (e: Env, amount: bigint): Promise<void> => {
+		const owned = await flowAsset(e);
+		const addr = await e.freighter.createAddress({
+			genesis: decodeAsset(Buffer.from(owned.asset, 'hex')).genesis,
+			amount,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(p.id);
+	};
+	/** UTXOs of 100, 300 and 600 flow asset, the passive asset on the 600. */
+	const threeUtxos = async (): Promise<{
+		e: Env;
+		at: Record<string, string>;
+	}> => {
+		const e = await env(undefined, true);
+		await selfSend(e, 100n);
+		await selfSend(e, 300n);
+		const at: Record<string, string> = {};
+		const id = (await flowAsset(e)).assetId;
+		for (const a of await queryAssets(e.cfg.stores.assets, {
+			assetId: id,
+			unspentOnly: true
+		}))
+			at[a.amount] = a.anchorOutPoint;
+		expect(Object.keys(at).sort()).deep.equal(['100', '300', '600']);
+		return { e, at };
+	};
+	/** The anchors a send would spend, without sending it. */
+	const selects = async (
+		e: Env,
+		amount: bigint,
+		selection?: SendRequest['selection'],
+		freighter = e.freighter
+	): Promise<string[]> => {
+		const q = await freighter.queueSend({
+			addresses: [
+				await e.receiver.createAddress({
+					genesis: decodeAsset(Buffer.from((await flowAsset(e)).asset, 'hex'))
+						.genesis,
+					amount,
+					proofCourierAddr: 'universerpc://localhost:10029'
+				})
+			],
+			feeRate: 1,
+			selection
+		});
+		try {
+			const p = await freighter.advance(q.id, SendState.VirtualSign);
+			const id = (await flowAsset(e)).assetId;
+			return (p.inputs ?? [])
+				.filter((a) => a.assetId === id)
+				.map((a) => a.amount)
+				.sort((x, y) => Number(x) - Number(y));
+		} finally {
+			await freighter.cancel(q.id);
+		}
+	};
+
+	it('selects by each strategy, the smallest sufficient UTXO by default', async () => {
+		const { e } = await threeUtxos();
+		expect(await selects(e, 250n)).deep.equal(['300']);
+		const S = SelectionStrategy;
+		expect(
+			await selects(e, 250n, { strategy: S.SmallestSufficient })
+		).deep.equal(['300']);
+		expect(await selects(e, 250n, { strategy: S.LargestFirst })).deep.equal([
+			'600'
+		]);
+		// The 600 carries the passive asset, so two bare anchors win.
+		expect(await selects(e, 350n, { strategy: S.FewestPassive })).deep.equal([
+			'100',
+			'300'
+		]);
+		expect(await selects(e, 350n)).deep.equal(['600']);
+	});
+
+	it('selects the same whatever order the store lists records in', async () => {
+		const { e } = await threeUtxos();
+		const before: string[][] = [];
+		for (const strategy of Object.values(SelectionStrategy))
+			before.push(await selects(e, 350n, { strategy }));
+		const list = e.cfg.stores.assets.listAssets.bind(e.cfg.stores.assets);
+		e.cfg.stores.assets.listAssets = async (f) => (await list(f)).reverse();
+		const after: string[][] = [];
+		for (const strategy of Object.values(SelectionStrategy))
+			after.push(await selects(e, 350n, { strategy }));
+		expect(after).deep.equal(before);
+	});
+
+	it('spends exactly the inputs a caller names, or fails and says why', async () => {
+		const { e, at } = await threeUtxos();
+		expect(await selects(e, 50n, { inputs: [at['600']] })).deep.equal(['600']);
+		const id = (await flowAsset(e)).assetId;
+		const [record] = await queryAssets(e.cfg.stores.assets, {
+			anchorOutPoint: at['100'],
+			assetId: id
+		});
+		expect(
+			await selects(e, 50n, {
+				inputs: [
+					{
+						assetId: record.assetId,
+						scriptKey: record.scriptKey,
+						anchorOutPoint: record.anchorOutPoint
+					}
+				]
+			})
+		).deep.equal(['100']);
+		const send = async (
+			amount: bigint,
+			inputs: string[]
+		): Promise<{ error: unknown; parcels: number }> => {
+			const error = await rejection(
+				e.freighter.send({
+					addresses: [await address(e, amount)],
+					feeRate: 1,
+					selection: { inputs }
+				})
+			);
+			return { error, parcels: e.wallet.broadcasts.length };
+		};
+		const sent = e.wallet.broadcasts.length;
+		// Too little named is not topped up from the 600.
+		const short = await send(200n, [at['100']]);
+		expect(isTapError(short.error, E.InsufficientBalance)).equal(true);
+		expect((short.error as Error).message).match(/named inputs hold 100/);
+		// A spent anchor is refused, not replaced.
+		const [mint] = (await e.minter.listAssets()).filter((a) => a.spent);
+		const spent = await send(50n, [mint.anchorOutPoint]);
+		expect(isTapError(spent.error, E.InputUnavailable)).equal(true);
+		// So is one another send holds.
+		const held = await e.freighter.queueSend({
+			addresses: [await address(e, 10n)],
+			feeRate: 1,
+			selection: { inputs: [at['300']] }
+		});
+		await e.freighter.advance(held.id, SendState.AnchorSign);
+		const taken = await send(50n, [at['300']]);
+		expect(isTapError(taken.error, E.InputUnavailable)).equal(true);
+		expect((taken.error as Error).message).match(/held by another send/);
+		expect(e.wallet.broadcasts.length).equal(sent);
+		expect(
+			isTapError(
+				await rejection(
+					e.freighter.queueSend({
+						addresses: [await address(e, 10n)],
+						feeRate: 1,
+						selection: { inputs: ['not an outpoint'] }
+					})
+				),
+				E.InvalidRequest
+			)
+		).equal(true);
+	});
+
+	it('consolidates N UTXOs into one that verifies and can be sent', async () => {
+		const { e } = await threeUtxos();
+		const id = (await flowAsset(e)).assetId;
+		const p = await e.freighter.consolidate({
+			assetId: Buffer.from(id, 'hex'),
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(p.id);
+		const live = (
+			await queryAssets(e.cfg.stores.assets, { assetId: id, unspentOnly: true })
+		).filter((a) => !a.watchOnly && !a.spentExternally);
+		expect(live.map((a) => a.amount)).deep.equal(['1000']);
+		const [merged] = live;
+		const file = decodeFile(
+			(await e.cfg.stores.proofs.getProofFile(
+				merged.assetId,
+				merged.scriptKey,
+				merged.anchorOutPoint
+			))!
+		);
+		await verifyFile(file, e.freighter.verifierContext());
+		expect(fileLastProof(file).additionalInputs.length).equal(2);
+		// The passive asset still has its own unspent record.
+		expect(
+			(await e.minter.listAssets()).filter(
+				(a) => a.name === 'passive' && !a.spent
+			).length
+		).equal(1);
+		// Fewer than two UTXOs is nothing to consolidate.
+		expect(
+			isTapError(
+				await rejection(
+					e.freighter.consolidate({
+						assetId: Buffer.from(id, 'hex'),
+						feeRate: 1
+					})
+				),
+				E.InvalidRequest
+			)
+		).equal(true);
+		const addr = await address(e, 1000n);
+		const sent = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		const got = await e.receiver.receive(addr);
+		expect(got.state).equal(ReceiveState.Complete);
+		expect((await e.receiver.listBalances())[0].balance).equal(1000n);
+	});
+
+	it('merges at most maxInputs, smallest first', async () => {
+		const { e } = await threeUtxos();
+		const id = (await flowAsset(e)).assetId;
+		const p = await e.freighter.consolidate({
+			assetId: Buffer.from(id, 'hex'),
+			feeRate: 1,
+			maxInputs: 2
+		});
+		await e.freighter.waitForConfirmation(p.id);
+		expect(
+			(
+				await queryAssets(e.cfg.stores.assets, {
+					assetId: id,
+					unspentOnly: true
+				})
+			)
+				.map((a) => a.amount)
+				.sort()
+		).deep.equal(['400', '600']);
+	});
+
+	it('takes the inputs of a pre-broadcast parcel whose lease expired', async () => {
+		const e = await env();
+		const leased = new Freighter({ ...e.cfg, reservationLeaseMs: 50 });
+		const stale = await leased.queueSend({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		await leased.advance(stale.id, SendState.AnchorSign);
+		const reservation = (await e.cfg.stores.assets.listAssets()).find(
+			(a) => a.reservedBy === stale.id
+		)!;
+		expect(reservation.reservedAt).a('number');
+		// Still leased: another send is refused.
+		expect(
+			isTapError(
+				await rejection(
+					leased.send({ addresses: [await address(e, 100n)], feeRate: 1 })
+				),
+				E.InsufficientBalance
+			)
+		).equal(true);
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		// Without a lease nothing expires.
+		expect(
+			isTapError(
+				await rejection(
+					e.freighter.send({ addresses: [await address(e, 100n)], feeRate: 1 })
+				),
+				E.InsufficientBalance
+			)
+		).equal(true);
+		const fresh = await leased.send({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		expect(fresh.state).equal(SendState.WaitTxConf);
+		const old = await leased.getParcel(stale.id);
+		expect(old.state).equal(SendState.Cancelled);
+		expect(old.error).match(/lease_expired/);
+		expect(
+			isTapError(await rejection(leased.advance(stale.id)), E.ParcelCancelled)
+		).equal(true);
+	});
+
+	it('keeps a parcel at Broadcast whose lease expired', async () => {
+		const e = await env();
+		const leased = new Freighter({ ...e.cfg, reservationLeaseMs: 1 });
+		const p = await leased.queueSend({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		await leased.advance(p.id, SendState.Broadcast);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(
+			isTapError(
+				await rejection(
+					leased.send({ addresses: [await address(e, 100n)], feeRate: 1 })
+				),
+				E.InsufficientBalance
+			)
+		).equal(true);
+		expect((await leased.getParcel(p.id)).state).equal(SendState.Broadcast);
+		const [record] = await queryAssets(e.cfg.stores.assets, {
+			unspentOnly: true
+		});
+		expect(
+			isTapError(
+				await rejection(leased.releaseLease(record.anchorOutPoint)),
+				E.NotCancellable
+			)
+		).equal(true);
+	});
+
+	it('releaseLease frees an anchor a stuck send holds', async () => {
+		const e = await env();
+		const stuck = await e.freighter.queueSend({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		await e.freighter.advance(stuck.id, SendState.AnchorSign);
+		const [record] = await queryAssets(e.cfg.stores.assets, {
+			unspentOnly: true
+		});
+		expect(await e.freighter.releaseLease(record.anchorOutPoint)).deep.equal([
+			stuck.id
+		]);
+		expect((await e.freighter.getParcel(stuck.id)).state).equal(
+			SendState.Cancelled
+		);
+		const after = (await e.cfg.stores.assets.listAssets()).find(
+			(a) => recordKeyOf(a) === recordKeyOf(record)
+		)!;
+		expect(after.reservedBy).equal(undefined);
+		expect(after.reservedAt).equal(undefined);
+		const p = await e.freighter.send({
+			addresses: [await address(e, 100n)],
+			feeRate: 1
+		});
+		expect(p.state).equal(SendState.WaitTxConf);
+	});
+});
+const recordKeyOf = (a: OwnedAssetRecord): string =>
+	`${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
