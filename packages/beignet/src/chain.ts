@@ -6,21 +6,50 @@ export interface ChainOptions {
 	pollIntervalMs?: number;
 	/** Default 10 minutes; a timeout leaves resumable flow state intact. */
 	timeoutMs?: number;
+	/**
+	 * Confirmations after which a fetched header is reused instead of fetched
+	 * again. Default 6. Shallower headers are always fetched.
+	 */
+	headerCacheDepth?: number;
 }
 
 /** Electrum remains the host's chain trust boundary. Headers and merkle paths are checked. */
 export class BeignetChain implements tapfreighter.TransferChain {
 	private readonly pollIntervalMs: number;
 	private readonly timeoutMs: number;
+	private readonly headerCacheDepth: number;
+	/** Header hex by height, reused once `headerCacheDepth` deep under the last tip seen. */
+	private readonly headers = new Map<number, string>();
+	private tip = 0;
 	constructor(
 		private readonly wallet: Wallet,
 		options: ChainOptions = {}
 	) {
 		this.pollIntervalMs = options.pollIntervalMs ?? 1000;
 		this.timeoutMs = options.timeoutMs ?? 600000;
+		this.headerCacheDepth = options.headerCacheDepth ?? 6;
 	}
 	async currentHeight(): Promise<number> {
-		return unwrap(await this.wallet.electrum.subscribeToHeader()).height;
+		const height = unwrap(
+			await this.wallet.electrum.subscribeToHeader()
+		).height;
+		// A lower tip means blocks were replaced, so nothing above it is kept.
+		if (height < this.tip)
+			for (const h of this.headers.keys())
+				if (h > height) this.headers.delete(h);
+		this.tip = height;
+		return height;
+	}
+	private async header(height: number): Promise<string> {
+		const cached = this.headers.get(height);
+		if (cached && this.tip - height + 1 >= this.headerCacheDepth) return cached;
+		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
+		// A header that changed under a cached one is a reorg from that height.
+		if (cached && cached !== actual)
+			for (const h of this.headers.keys())
+				if (h >= height) this.headers.delete(h);
+		this.headers.set(height, actual);
+		return actual;
 	}
 	async isAnchorUnspent(
 		outPoint: asset.OutPoint,
@@ -58,7 +87,7 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		return tx.txOut[outPoint.index]?.pkScript.equals(pkScript) ?? false;
 	}
 	async verifyHeader(header: proof.BlockHeader, height: number): Promise<void> {
-		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
+		const actual = await this.header(height);
 		if (!proof.encodeBlockHeader(header).equals(Buffer.from(actual, 'hex'))) {
 			throw new TapError(
 				BeignetErrorCode.Chain,
@@ -67,19 +96,12 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		}
 	}
 	async meanBlockTimestamp(height: number): Promise<number> {
-		const times: number[] = [];
-		for (let i = 0; i < 11 && i <= height; i++) {
-			times.push(
-				proof.decodeBlockHeader(
-					Buffer.from(
-						unwrap(
-							await this.wallet.electrum.getBlockHex({ height: height - i })
-						),
-						'hex'
-					)
-				).timestamp
-			);
-		}
+		const heights: number[] = [];
+		for (let i = 0; i < 11 && i <= height; i++) heights.push(height - i);
+		const times = (await Promise.all(heights.map((h) => this.header(h)))).map(
+			(hexHeader) =>
+				proof.decodeBlockHeader(Buffer.from(hexHeader, 'hex')).timestamp
+		);
 		times.sort((a, b) => a - b);
 		return times[Math.floor(times.length / 2)];
 	}
@@ -199,17 +221,17 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		minConfirmations = 1
 	): Promise<proof.AnchorBlock> {
 		const id = Buffer.from(proof.txid(tx)).reverse().toString('hex');
+		// Any one output's history holds the transaction. An OP_RETURN output
+		// is skipped, since an Electrum server need not index it.
+		const output = tx.txOut.find((o) => o.pkScript[0] !== 0x6a) ?? tx.txOut[0];
 		return this.poll(async () => {
-			for (const output of tx.txOut) {
-				const match = (await this.history(output.pkScript)).find(
-					(h) => h.tx_hash === id && h.height > 0
-				);
-				if (!match) continue;
-				if ((await this.currentHeight()) - match.height + 1 < minConfirmations)
-					return undefined;
-				return this.block(tx, match.height);
-			}
-			return undefined;
+			const match = (await this.history(output.pkScript)).find(
+				(h) => h.tx_hash === id && h.height > 0
+			);
+			if (!match) return undefined;
+			if ((await this.currentHeight()) - match.height + 1 < minConfirmations)
+				return undefined;
+			return this.block(tx, match.height);
 		});
 	}
 	async waitForOutput(pkScript: Buffer): Promise<{

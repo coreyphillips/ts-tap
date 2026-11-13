@@ -45,7 +45,12 @@ import {
 	txid,
 	type MsgTx
 } from '../proof/tx';
-import { checkOwnershipChallenge, verifyFile } from '../proof/verify';
+import {
+	checkOwnershipChallenge,
+	verifyFile,
+	verifyFileFrom,
+	type AssetSnapshot
+} from '../proof/verify';
 import type { VerifierContext } from '../proof/verifier';
 import { exportAnchors } from '../tapgarden/anchors';
 import { storesLock, type FlowLock } from '../tapgarden/lock';
@@ -112,6 +117,7 @@ import {
 } from '../tapsend';
 import { TapfreighterErrorCode as E } from './errors';
 import { parcelMatches, receiveMatches } from './query';
+import { fileAnchors, VerifiedFiles, type VerifiedFile } from './verified';
 import {
 	consolidationOrder,
 	isSelectionStrategy,
@@ -224,6 +230,20 @@ const checkSelection = (
 	return { selection: JSON.parse(JSON.stringify(s)) as CoinSelection };
 };
 
+/** Selection met a stored file not yet verified, to verify outside the lock. */
+class Unverified extends Error {
+	constructor(readonly record: OwnedAssetRecord) {
+		super('unverified proof file');
+	}
+}
+
+interface BuiltProof {
+	output: VOutput;
+	proof: Proof;
+	file: File;
+	verified: VerifiedFile;
+}
+
 type ReservingAssetStore = AssetStore &
 	Required<Pick<AssetStore, 'reserveAssets' | 'releaseAssets'>>;
 
@@ -237,6 +257,7 @@ export class Freighter {
 	private readonly lock: FlowLock;
 	private readonly depth: number;
 	private readonly safeDepth: number;
+	private readonly verified = new VerifiedFiles();
 	constructor(private readonly cfg: FreighterConfig) {
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
 		if (
@@ -334,11 +355,12 @@ export class Freighter {
 			...(activationHeight !== undefined ? { activationHeight } : {})
 		};
 	}
+	/** Fully verifies `files`. Returns the group files learned and each file's last snapshot. */
 	private async verifyFiles(
 		files: File[],
 		supporting: File[] = [],
 		resolveGroup?: (groupKey: string) => Promise<Buffer>
-	): Promise<File[]> {
+	): Promise<{ groups: File[]; snapshots: AssetSnapshot[] }> {
 		const base = this.verifierContext();
 		const groups = new Set<string>();
 		const groupFiles: File[] = [];
@@ -373,8 +395,53 @@ export class Freighter {
 				if (!groups.has(hex(key))) await base.groupVerifier(key);
 			}
 		};
-		for (const file of files) await verifyFile(file, ctx);
-		return groupFiles;
+		const snapshots: AssetSnapshot[] = [];
+		for (const file of files) snapshots.push(await verifyFile(file, ctx));
+		return { groups: groupFiles, snapshots };
+	}
+	private cacheKey(bytes: Buffer): string {
+		return VerifiedFiles.key(bytes, this.verifierContext().activationHeight);
+	}
+	/**
+	 * Verifies a file the wallet stored or built. One this Freighter verified
+	 * in full before is checked again only where the chain can still change:
+	 * the headers of its blocks short of the reorg-safe depth. With
+	 * `cachedOnly`, a file not verified before resolves to undefined.
+	 */
+	private async verifyOwned(
+		bytes: Buffer,
+		file: File,
+		cachedOnly = false
+	): Promise<VerifiedFile | undefined> {
+		const key = this.cacheKey(bytes);
+		const known = this.verified.get(key);
+		if (known) {
+			try {
+				const tip = await this.cfg.chain.currentHeight();
+				for (const a of known.anchors)
+					if (tip - a.height + 1 < this.safeDepth)
+						await this.cfg.chain.verifyHeader(a.header, a.height);
+			} catch (error) {
+				this.verified.delete(key);
+				throw error;
+			}
+			return known;
+		}
+		if (cachedOnly) return undefined;
+		const {
+			snapshots: [snapshot]
+		} = await this.verifyFiles([file]);
+		const entry = { snapshot, anchors: fileAnchors(file) };
+		this.verified.set(key, entry);
+		return entry;
+	}
+	/** Context for proofs whose additional inputs are files the wallet holds. */
+	private ownedContext(): VerifierContext {
+		return {
+			...this.verifierContext(),
+			fileVerifier: async (f): Promise<AssetSnapshot> =>
+				(await this.verifyOwned(encodeFile(f), f))!.snapshot
+		};
 	}
 
 	async getParcel(id: string): Promise<SendParcel> {
@@ -671,7 +738,7 @@ export class Freighter {
 					// other parcels' locks. A parcel at this stage holds no
 					// reservation, so no parcel expiring leases waits on this one.
 					await this.expireLeases(p);
-					await this.locked(() => this.select(p));
+					await this.selectOutsideVerification(p);
 					break;
 				case SendState.VirtualSign:
 					await this.signVirtual(p);
@@ -718,7 +785,7 @@ export class Freighter {
 					await this.confirm(p);
 					break;
 				case SendState.StorePostAnchorTxConf:
-					await this.locked(() => this.storeProofs(p));
+					await this.storeProofs(p);
 					break;
 				case SendState.TransferProofs:
 					await this.deliver(p);
@@ -766,17 +833,25 @@ export class Freighter {
 		return store as ReservingAssetStore;
 	}
 	private async proofFile(a: OwnedAssetRecord): Promise<File> {
+		return (await this.storedFile(a))!.file;
+	}
+	/** The verified stored file of `a`. With `cachedOnly`, undefined unless verified before. */
+	private async storedFile(
+		a: OwnedAssetRecord,
+		cachedOnly = false
+	): Promise<{ file: File; verified: VerifiedFile } | undefined> {
 		const bytes = await this.stores.proofs.getProofFile(
 			a.assetId,
 			a.scriptKey,
 			a.anchorOutPoint
 		);
 		if (!bytes) return fail(E.ProofNotFound, recordKey(a));
-		const f = decodeFile(bytes);
-		await this.verifyFiles([f]);
-		if (recordKey(locatorOf(fileLastProof(f))) !== recordKey(a))
+		const file = decodeFile(bytes);
+		const verified = await this.verifyOwned(bytes, file, cachedOnly);
+		if (!verified) return undefined;
+		if (recordKey(locatorOf(fileLastProof(file))) !== recordKey(a))
 			fail(E.InvalidProof, 'proof locator mismatch');
-		return f;
+		return { file, verified };
 	}
 	private derivation(a: OwnedAssetRecord): TweakedScriptKey {
 		if (!a.scriptKeyDescriptor) return fail(E.MissingDerivation, recordKey(a));
@@ -921,7 +996,36 @@ export class Freighter {
 			);
 		}
 	}
-	private async select(p: SendParcel): Promise<void> {
+	/**
+	 * Selects under the wallet lock, but verifies proof files outside it, so
+	 * receives and imports are not held up by a long history. Selection asks
+	 * for files it finds unverified and runs again once they are. A file
+	 * verified outside the lock that is no longer known as verified when
+	 * asked again is verified in place, so this ends.
+	 */
+	private async selectOutsideVerification(p: SendParcel): Promise<void> {
+		const outside = new Set<string>();
+		for (;;) {
+			const missing = await this.locked(async () => {
+				try {
+					await this.select(p, outside);
+					return undefined;
+				} catch (error) {
+					if (error instanceof Unverified) return error.record;
+					throw error;
+				}
+			});
+			if (!missing) return;
+			outside.add(recordKey(missing));
+			await this.storedFile(missing);
+		}
+	}
+	private async select(p: SendParcel, outside: Set<string>): Promise<void> {
+		const load = async (a: OwnedAssetRecord): Promise<File> => {
+			const got = await this.storedFile(a, !outside.has(recordKey(a)));
+			if (!got) throw new Unverified(a);
+			return got.file;
+		};
 		const addrs = p.addresses.map((a) => decodeAddress(a));
 		const needs = this.needs(p);
 		const candidates = await this.candidates(needs);
@@ -954,7 +1058,7 @@ export class Freighter {
 		const usable = async (a: OwnedAssetRecord): Promise<boolean> => {
 			const op = a.anchorOutPoint;
 			if (live.get(op) === false) return false;
-			const proof = fileLastProof(await this.proofFile(a));
+			const proof = fileLastProof(await load(a));
 			if (!live.has(op)) {
 				const unspent = await this.anchorUnspent(proof);
 				live.set(op, unspent);
@@ -1139,7 +1243,7 @@ export class Freighter {
 						r.scriptKey === hex(asset.scriptKey)
 				);
 				if (!a) return fail(E.ProofNotFound, 'passive asset');
-				const proof = fileLastProof(await this.proofFile(a));
+				const proof = fileLastProof(await load(a));
 				return {
 					proof,
 					...(isPrunable(proof.asset) ? {} : { scriptKey: this.derivation(a) })
@@ -1387,12 +1491,14 @@ export class Freighter {
 	/**
 	 * Builds and verifies the proof file of every virtual output. Without a
 	 * block the proofs sit in a placeholder block, and the chain and time
-	 * lock checks of each file's last proof are skipped.
+	 * lock checks of each file's last proof are skipped. Each new proof is
+	 * verified against its input file's last snapshot, not by replaying the
+	 * input's history once per output.
 	 */
 	private async outputProofs(
 		p: SendParcel,
 		block?: AnchorBlock
-	): Promise<{ output: VOutput; proof: Proof; file: File }[]> {
+	): Promise<BuiltProof[]> {
 		const packets = this.packets(p);
 		const commitments = createOutputCommitments(packets, {
 			noSTXOProofs: true
@@ -1401,10 +1507,11 @@ export class Freighter {
 			p.template ?? fail(E.InvalidState)
 		);
 		const finalTx = decodeTx(unhex(p.signedTx ?? fail(E.InvalidState)));
-		const ctx = this.verifierContext();
-		const out: { output: VOutput; proof: Proof; file: File }[] = [];
+		const ctx = this.ownedContext();
+		const out: BuiltProof[] = [];
 		for (const pkt of packets) {
 			const files: File[] = [];
+			let first: VerifiedFile | undefined;
 			for (const input of pkt.inputs) {
 				const a =
 					p.inputs?.find(
@@ -1413,8 +1520,11 @@ export class Freighter {
 							r.assetId === hex(input.prevId.id) &&
 							r.scriptKey === hex(input.prevId.scriptKey)
 					) ?? fail(E.ProofNotFound);
-				files.push(await this.proofFile(a));
+				const got = (await this.storedFile(a))!;
+				files.push(got.file);
+				first ??= got.verified;
 			}
+			if (!first) return fail(E.ProofNotFound);
 			for (let outIndex = 0; outIndex < pkt.outputs.length; outIndex++) {
 				const proof = createProofSuffix({
 					finalTx,
@@ -1428,8 +1538,10 @@ export class Freighter {
 				});
 				const file = decodeFile(encodeFile(files[0]));
 				appendProof(file, proof);
-				await verifyFile(
+				const snapshot = await verifyFileFrom(
 					file,
+					file.proofs.length - 1,
+					first.snapshot,
 					ctx,
 					block
 						? {}
@@ -1438,7 +1550,15 @@ export class Freighter {
 								skipTimeLockValidationForFinalProof: true
 						  }
 				);
-				out.push({ output: pkt.outputs[outIndex], proof, file });
+				out.push({
+					output: pkt.outputs[outIndex],
+					proof,
+					file,
+					verified: {
+						snapshot,
+						anchors: fileAnchors(undefined, first.anchors, proof)
+					}
+				});
 			}
 		}
 		return out;
@@ -1459,21 +1579,28 @@ export class Freighter {
 		}
 		return (await this.cfg.chain.currentHeight()) - b.height + 1 >= this.depth;
 	}
+	/**
+	 * Runs under the parcel's send lock. The chain wait and proof
+	 * verification run outside the wallet lock, the writes under it.
+	 */
 	private async storeProofs(p: SendParcel): Promise<void> {
 		if (!(await this.buried(p.block ?? fail(E.InvalidState))))
 			await this.confirm(p);
 		const stored = p.block!;
+		const built = await this.outputProofs(p, {
+			header: decodeBlockHeader(unhex(stored.header)),
+			height: stored.height,
+			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
+		});
+		await this.locked(() => this.writeProofs(p, built));
+	}
+	private async writeProofs(p: SendParcel, built: BuiltProof[]): Promise<void> {
 		// p.inputs is a snapshot from selection. Writing it back would undo
 		// anything stored on those records since, such as a later import.
 		const inputs: OwnedAssetRecord[] = [];
 		for (const a of p.inputs ?? []) inputs.push((await this.asset(a)) ?? a);
 		const records: OwnedAssetRecord[] = [];
 		const proofs: NonNullable<SendParcel['proofs']> = [];
-		const built = await this.outputProofs(p, {
-			header: decodeBlockHeader(unhex(stored.header)),
-			height: stored.height,
-			txMerkleProof: decodeTxMerkleProof(unhex(stored.merkleProof))
-		});
 		for (const { output, proof, file } of built) {
 			const locator = locatorOf(proof);
 			const address = p.addresses.find((str) => {
@@ -1547,13 +1674,16 @@ export class Freighter {
 		}
 		// Verify every output before changing any balance. Repeating these
 		// idempotent writes after a crash is safe.
-		for (const f of proofs)
+		for (const [i, f] of proofs.entries()) {
+			const bytes = unhex(f.file!);
 			await this.stores.proofs.putProofFile(
 				f.locator.assetId,
 				f.locator.scriptKey,
-				unhex(f.file!),
+				bytes,
 				f.locator.anchorOutPoint
 			);
+			this.verified.set(this.cacheKey(bytes), built[i].verified);
+		}
 		for (const a of inputs)
 			await this.stores.assets.putAsset({
 				...a,
@@ -1876,23 +2006,20 @@ export class Freighter {
 			challengeWitness: signed.prevWitnesses[0].txWitness
 		});
 	}
-	importProof(
-		bytes: Buffer,
-		ownership?: Ownership,
-		groupProofs: readonly Buffer[] = []
-	): Promise<OwnedAssetRecord> {
-		return this.locked(() => this.importChecked(bytes, ownership, groupProofs));
-	}
-	/** Verifies before writing anything. Unknown ownership imports as watch-only. */
-	private async importChecked(
+	/**
+	 * Verifies in full before writing anything, outside the wallet lock so
+	 * sends are not held up. Unknown ownership imports as watch-only.
+	 */
+	async importProof(
 		bytes: Buffer,
 		ownership?: Ownership,
 		groupProofs: readonly Buffer[] = []
 	): Promise<OwnedAssetRecord> {
 		const file = decodeFile(bytes);
-		await this.verifyFiles([file], groupProofs.map(decodeFile));
+		const {
+			snapshots: [snapshot]
+		} = await this.verifyFiles([file], groupProofs.map(decodeFile));
 		const p = fileLastProof(file);
-		const locator = locatorOf(p);
 		if (ownership) {
 			if (
 				!(await this.cfg.keyRing.isLocalKey(ownership.scriptKey)) ||
@@ -1914,6 +2041,22 @@ export class Freighter {
 				fail(E.NotOwned);
 		}
 		const unspent = await this.anchorUnspent(p);
+		const record = await this.locked(() =>
+			this.writeImport(bytes, p, ownership, unspent)
+		);
+		this.verified.set(this.cacheKey(bytes), {
+			snapshot,
+			anchors: fileAnchors(file)
+		});
+		return record;
+	}
+	private async writeImport(
+		bytes: Buffer,
+		p: Proof,
+		ownership: Ownership | undefined,
+		unspent: boolean
+	): Promise<OwnedAssetRecord> {
+		const locator = locatorOf(p);
 		const prior = await this.asset(locator);
 		const scriptKeyDescriptor = ownership
 			? keyRecord(ownership.scriptKey)
@@ -2036,7 +2179,7 @@ export class Freighter {
 					const fetchGroup =
 						courier.receiveGroupProof?.bind(courier) ??
 						this.cfg.groupProofResolver;
-					const groups = await this.verifyFiles(
+					const { groups } = await this.verifyFiles(
 						files.map((f) => decodeFile(unhex(f.file))),
 						[],
 						fetchGroup &&
@@ -2098,22 +2241,20 @@ export class Freighter {
 					}
 					r.file = r.proofs![0].file;
 					for (const f of r.proofs!)
-						await this.locked(() =>
-							this.importChecked(
-								unhex(f.file),
-								{
-									scriptKey: keyFromRecord(r.scriptKey),
-									anchorKey: keyFromRecord(r.anchorKey),
-									...(address.version === AddressVersion.V2
-										? {
-												scriptKeyTweak: uniqueScriptKeyTweak(
-													unhex(f.locator.assetId)
-												)
-										  }
-										: {})
-								},
-								(r.groupProofs ?? []).map(unhex)
-							)
+						await this.importProof(
+							unhex(f.file),
+							{
+								scriptKey: keyFromRecord(r.scriptKey),
+								anchorKey: keyFromRecord(r.anchorKey),
+								...(address.version === AddressVersion.V2
+									? {
+											scriptKeyTweak: uniqueScriptKeyTweak(
+												unhex(f.locator.assetId)
+											)
+									  }
+									: {})
+							},
+							(r.groupProofs ?? []).map(unhex)
 						);
 					if (address.version === AddressVersion.V2) {
 						await courier.acknowledgeAddress?.(

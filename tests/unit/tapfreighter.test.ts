@@ -3842,3 +3842,139 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 });
 const recordKeyOf = (a: OwnedAssetRecord): string =>
 	`${a.assetId}:${a.scriptKey}:${a.anchorOutPoint}`;
+
+/** Counts the chain calls proof verification makes. */
+const countChain = (
+	chain: TransferChain
+): { headers: number; tips: number; reset(): void } => {
+	const counts = {
+		headers: 0,
+		tips: 0,
+		reset(): void {
+			counts.headers = 0;
+			counts.tips = 0;
+		}
+	};
+	const verifyHeader = chain.verifyHeader.bind(chain);
+	chain.verifyHeader = (h, height): Promise<void> => {
+		counts.headers++;
+		return verifyHeader(h, height);
+	};
+	const currentHeight = chain.currentHeight.bind(chain);
+	chain.currentHeight = (): Promise<number> => {
+		counts.tips++;
+		return currentHeight();
+	};
+	return counts;
+};
+
+describe('tapfreighter verification cost', function () {
+	this.timeout(240_000);
+	const hops = Number(process.env.TS_TAP_BENCH_HOPS ?? 16);
+	/** Pays `n` single-unit sends, each growing the sender's change history by one proof. */
+	const grow = async (
+		e: Awaited<ReturnType<typeof env>>,
+		freighter: Freighter,
+		n: number
+	): Promise<void> => {
+		for (let i = 0; i < n; i++) {
+			const p = await freighter.send({
+				addresses: [await address(e, 1n)],
+				feeRate: 1
+			});
+			await freighter.waitForConfirmation(p.id);
+		}
+	};
+	/** One send to three addresses, so four outputs, with its header lookups and time. */
+	const measure = async (
+		e: Awaited<ReturnType<typeof env>>,
+		freighter: Freighter,
+		counts: ReturnType<typeof countChain>
+	): Promise<{ headers: number; tips: number; ms: number }> => {
+		const addresses = [
+			await address(e, 1n),
+			await address(e, 2n),
+			await address(e, 3n)
+		];
+		counts.reset();
+		const start = performance.now();
+		const p = await freighter.send({ addresses, feeRate: 1 });
+		await freighter.waitForConfirmation(p.id);
+		return {
+			headers: counts.headers,
+			tips: counts.tips,
+			ms: Math.round(performance.now() - start)
+		};
+	};
+
+	it('looks up a constant number of headers per send whatever the history length', async () => {
+		const e = await env();
+		const counts = countChain(e.cfg.chain);
+		await grow(e, e.freighter, hops);
+		const short = await measure(e, e.freighter, counts);
+		await grow(e, e.freighter, hops);
+		const long = await measure(e, e.freighter, counts);
+		const cold = await measure(e, new Freighter(e.cfg), counts);
+		// eslint-disable-next-line no-console
+		console.log(
+			`      history ${hops + 2} proofs: ${JSON.stringify(short)}\n` +
+				`      history ${2 * hops + 3} proofs: ${JSON.stringify(long)}\n` +
+				`      history ${2 * hops + 4} proofs, new Freighter: ${JSON.stringify(
+					cold
+				)}`
+		);
+		expect(long.headers).equal(short.headers);
+		expect(long.headers).lessThan(2 * hops + 3);
+		// A Freighter that has verified nothing replays the input's history once.
+		expect(cold.headers).within(2 * hops + 4, 2 * hops + 4 + long.headers);
+	});
+
+	it('lets a receive finish while a send verifies proofs', async () => {
+		const e = await env();
+		await grow(e, e.freighter, 2);
+		const [owned] = await e.freighter.listAssets();
+		const addr = await e.freighter.createAddress({
+			genesis: decodeAsset(Buffer.from(owned.asset, 'hex')).genesis,
+			amount: 5n,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		const paid = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(paid.id);
+		// A Freighter with nothing verified yet must verify the change's history.
+		const sender = new Freighter(e.cfg);
+		let release!: () => void;
+		let entered!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const ready = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		const verifyHeader = e.cfg.chain.verifyHeader.bind(e.cfg.chain);
+		let held = false;
+		e.cfg.chain.verifyHeader = async (h, height): Promise<void> => {
+			if (!held) {
+				held = true;
+				entered();
+				await gate;
+			}
+			return verifyHeader(h, height);
+		};
+		const sending = sender
+			.send({ addresses: [await address(e, 7n)], feeRate: 1 })
+			.then((p) => sender.waitForConfirmation(p.id));
+		await ready;
+		const receiving = e.freighter.receive(addr);
+		const received = await Promise.race([
+			receiving.then(() => true),
+			new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2000))
+		]);
+		release();
+		const results = await Promise.allSettled([sending, receiving]);
+		expect(received, 'receive blocked behind a send verifying proofs').equal(
+			true
+		);
+		expect(results.map((r) => r.status)).deep.equal(['fulfilled', 'fulfilled']);
+		expect((await receiving).state).equal(ReceiveState.Complete);
+	});
+});

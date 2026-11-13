@@ -147,7 +147,7 @@ const verifyAssetStateTransition = async (
 		inputs.push({ prevId: prevIdOf(p.prevOut, prev.asset), asset: prev.asset });
 	}
 	for (const f of p.additionalInputs) {
-		const result = await verifyFile(f, ctx);
+		const result = await (ctx.fileVerifier?.(f) ?? verifyFile(f, ctx));
 		inputs.push({
 			prevId: prevIdOf(result.outPoint, result.asset),
 			asset: result.asset
@@ -287,24 +287,47 @@ const assetUsesTimeLock = (a: Asset): boolean =>
  * genesis, carry no challenge witnesses, and each proof must verify against
  * the snapshot of the one before it. Returns the last snapshot.
  */
-export const verifyFile = async (
+export const verifyFile = (
 	f: File,
+	ctx: VerifierContext,
+	opts: FileVerifyOptions = {}
+): Promise<AssetSnapshot> => verifyFileFrom(f, 0, undefined, ctx, opts);
+
+/**
+ * Verifies a file whose first `from` proofs the caller has already verified
+ * to `prev`, as {@link verifyFile} would verify the rest: the whole hash
+ * chain, then each later proof against the snapshot before it. A file grown
+ * by one proof costs one proof's checks instead of its whole history.
+ */
+export const verifyFileFrom = async (
+	f: File,
+	from: number,
+	prev: AssetSnapshot | undefined,
 	ctx: VerifierContext,
 	opts: FileVerifyOptions = {}
 ): Promise<AssetSnapshot> => {
 	validateFile(f);
 	checkFileHashChain(f);
-	const proofs = f.proofs.map((hp) => decodeProof(hp.proofBytes));
-	if (!isGenesisAsset(proofs[0].asset)) {
+	if (!Number.isInteger(from) || from < 0 || from >= f.proofs.length)
+		throw new TapError(ProofErrorCode.FileIndexOutOfRange, `${from}`);
+	if ((from === 0) !== (prev === undefined))
+		throw new TapError(
+			ProofErrorCode.PrevOutMismatch,
+			'a snapshot is required for every proof after the first'
+		);
+	const proofs = f.proofs.slice(from).map((hp) => decodeProof(hp.proofBytes));
+	if (from === 0 && !isGenesisAsset(proofs[0].asset)) {
 		throw new TapError(ProofErrorCode.FileNotFromGenesis);
 	}
 	proofs.forEach((p, i) => {
 		if (p.challengeWitness !== undefined) {
-			throw new TapError(ProofErrorCode.FileHasChallengeWitness, `proof ${i}`);
+			throw new TapError(
+				ProofErrorCode.FileHasChallengeWitness,
+				`proof ${from + i}`
+			);
 		}
 	});
 
-	let prev: AssetSnapshot | undefined;
 	for (let i = 0; i < proofs.length; i++) {
 		const p = proofs[i];
 		const last = i === proofs.length - 1;
