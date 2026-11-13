@@ -5,8 +5,9 @@
 # Dependencies
 node_modules/
 
-# Tool caches, logs and npm pack output
+# Tool caches, coverage, logs and npm pack output
 .eslintcache
+/coverage/
 *.log
 *.tgz
 

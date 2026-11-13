@@ -13,10 +13,12 @@ jobs:
   test:
     name: Node ${{ matrix.node }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        node: [22.23.4, 24.22.1]
+        # The lowest version of each major that "engines" allows.
+        node: [22.23.4, 24.22.1, 26.12.1]
 
     steps:
       - name: Check out Git repository
@@ -31,27 +33,54 @@ jobs:
           cache: 'npm'
 
       - run: npm ci
+      # The only build. Later steps that need dist/ reuse it.
       - run: npm run build:all
       - run: npm run lint
       - run: npm run tsc:check
       - run: npm run tsc:check:tests
-      - run: npm test
+      - id: coverage
+        run: npm run coverage
+      - name: Coverage summary
+        if: ${{ !cancelled() && steps.coverage.outcome != 'skipped' }}
+        run: |
+          {
+            echo '### Coverage on Node ${{ matrix.node }}'
+            echo '```'
+            npx c8 report --no-check-coverage --reporter=text-summary
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - run: npm run tsc:check:beignet
       - run: npm run tsc:check:examples
       - run: npm run test:beignet
 
-  regtest:
-    if: github.event_name == 'workflow_dispatch'
+  go:
+    name: Go comparisons
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAP_GO: go
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24.22.1
-          cache: npm
+          cache: 'npm'
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          # The tapd pin's Go version; the scripts refuse any other.
+          go-version: 1.27.3
+          cache-dependency-path: scripts/allocation-check/go.sum
+
       - run: npm ci
-      - run: npm run regtest
-      - if: always()
-        run: docker compose -f docker/compose.yml logs --no-color
-      - if: always()
-        run: npm run regtest:stop
+      - run: npm run build
+      - run: npm run check:uri
+      - run: npm run fixtures:allocation
+      - name: Check the allocation fixture is current
+        run: git diff --exit-code -- tests/fixtures

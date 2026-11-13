@@ -97,7 +97,7 @@ refer to merged code; a proposed change is not marked as merged evidence.
 | tapgarden | Resumable normal/collectible/group minting and reissuance; group anchor seedlings, caller group internal keys, group tapscript roots, caller script keys and a batch tapscript sibling | Mint stage restarts, the "tapgarden mint options" suite and Beignet examples |
 | tapfreighter | Resumable send/receive/burn, import/export, ownership proofs and balances | Stage restarts, reservation races, proof rejection |
 | stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | Outpoint identity and spent state. `store.runStoreConformance` defines a correct store; `store.keyValueStores` is a durable reference over any atomic key-value backend ([docs/stores.md](docs/stores.md)) |
-| couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format and ECIES tests. tapd interop runs only when the regtest CI job is started by hand ([#63](https://github.com/coreyphillips/ts-tap/issues/63)); V2 receipt needs the patched tapd ([#46](https://github.com/coreyphillips/ts-tap/issues/46)) |
+| couriers | Universe REST and authenticated mailbox, V2 encrypted fragments | Wire-format and ECIES tests. CI runs tapd interop nightly and on pull requests that change `src/`, the adapter, the examples or the regtest stack; V2 receipt needs the patched tapd ([#46](https://github.com/coreyphillips/ts-tap/issues/46)) |
 | Beignet | Keys, signers, funding, Electrum | Actual Wallet tests and live regtest workflows |
 
 ### Done
@@ -269,13 +269,17 @@ npm run tsc:check
 npm run tsc:check:tests
 npm run tsc:check:beignet
 npm run tsc:check:examples
-npm test
+npm run coverage
 npm run test:beignet
 npm run check:uri
 ```
 
-`npm test` runs the TypeScript sources and does not build. See
-[CONTRIBUTING.md](CONTRIBUTING.md) for regenerating the checked-in test data.
+Only `build:all` builds. The checks that read `dist/` (`tsc:check:beignet`,
+`tsc:check:examples`, `test:beignet` and `check:uri`) use whatever it last
+produced, so rebuild after changing `src/`. `npm test` runs the TypeScript
+sources; `npm run coverage` runs it under c8 and fails below the floor in
+`.c8rc.json`. See [CONTRIBUTING.md](CONTRIBUTING.md) for regenerating the
+checked-in test data.
 
 Node `^22.23.4 || ^24.22.1 || >=26.12.1`.
 

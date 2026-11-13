@@ -17,7 +17,10 @@ trap finish EXIT
 npm run build:all
 node scripts/check-uri.cjs
 TS_NODE_PROJECT=examples/tsconfig.json node -r ts-node/register examples/run.ts --bootstrap
-"${compose[@]}" up -d --build --wait tapd
+# CI sets TAPD_PREBUILT=1 after loading a cached image, since compiling tapd
+# takes most of the run.
+if [ "${TAPD_PREBUILT:-}" = 1 ]; then tapd_build=--no-build; else tapd_build=--build; fi
+"${compose[@]}" up -d "$tapd_build" --wait tapd
 cert_dir=$(mktemp -d)
 "${compose[@]}" cp tapd:/root/.tapd/tls.cert "$cert_dir/tapd.cert"
 export NODE_EXTRA_CA_CERTS="$cert_dir/tapd.cert"

@@ -1,0 +1,74 @@
+name: interop
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'packages/beignet/**'
+      - 'examples/**'
+      - 'docker/**'
+      - 'scripts/regtest.sh'
+      - 'scripts/check-uri.cjs'
+      - 'scripts/uri-check/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - '.github/workflows/interop.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  regtest:
+    name: tapd regtest
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.22.1
+          cache: 'npm'
+
+      # The image compiles tapd from source. Pull requests can restore the
+      # copy the nightly run saves from main.
+      - name: Restore the tapd image
+        id: tapd-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tapd-image.tar
+          key: tapd-image-${{ hashFiles('docker/tapd.Dockerfile', 'docker/tapd-mailbox-websocket.patch') }}
+
+      - name: Load the tapd image
+        if: steps.tapd-cache.outputs.cache-hit == 'true'
+        run: docker image load --input "$RUNNER_TEMP/tapd-image.tar"
+
+      - name: Build the tapd image
+        if: steps.tapd-cache.outputs.cache-hit != 'true'
+        run: |
+          docker compose -f docker/compose.yml build tapd
+          docker image save --output "$RUNNER_TEMP/tapd-image.tar" ts-tap-regtest-tapd
+
+      - name: Save the tapd image
+        if: steps.tapd-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tapd-image.tar
+          key: ${{ steps.tapd-cache.outputs.cache-primary-key }}
+
+      - run: npm ci
+      - run: npm run regtest
+        env:
+          TAPD_PREBUILT: 1
+      - if: always()
+        run: docker compose -f docker/compose.yml logs --no-color
+      - if: always()
+        run: npm run regtest:stop

@@ -3765,24 +3765,34 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 	it('takes the inputs of a pre-broadcast parcel whose lease expired', async () => {
 		const e = await env();
 		const leased = new Freighter({ ...e.cfg, reservationLeaseMs: 50 });
-		const stale = await leased.queueSend({
-			addresses: [await address(e, 100n)],
-			feeRate: 1
-		});
-		await leased.advance(stale.id, SendState.AnchorSign);
-		const reservation = (await e.cfg.stores.assets.listAssets()).find(
-			(a) => a.reservedBy === stale.id
-		)!;
-		expect(reservation.reservedAt).a('number');
-		// Still leased: another send is refused.
-		expect(
-			isTapError(
-				await rejection(
-					leased.send({ addresses: [await address(e, 100n)], feeRate: 1 })
-				),
-				E.InsufficientBalance
-			)
-		).equal(true);
+		// Hold the clock until the lease has been seen to hold: under coverage,
+		// the refused send alone can outlast a real 50 ms lease.
+		const realNow = Date.now;
+		const start = realNow();
+		Date.now = (): number => start;
+		let stale: Awaited<ReturnType<Freighter['queueSend']>>;
+		try {
+			stale = await leased.queueSend({
+				addresses: [await address(e, 100n)],
+				feeRate: 1
+			});
+			await leased.advance(stale.id, SendState.AnchorSign);
+			const reservation = (await e.cfg.stores.assets.listAssets()).find(
+				(a) => a.reservedBy === stale.id
+			)!;
+			expect(reservation.reservedAt).a('number');
+			// Still leased: another send is refused.
+			expect(
+				isTapError(
+					await rejection(
+						leased.send({ addresses: [await address(e, 100n)], feeRate: 1 })
+					),
+					E.InsufficientBalance
+				)
+			).equal(true);
+		} finally {
+			Date.now = realNow;
+		}
 		await new Promise((resolve) => setTimeout(resolve, 60));
 		// Without a lease nothing expires.
 		expect(
