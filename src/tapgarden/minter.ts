@@ -42,6 +42,7 @@ import { verifyFile } from '../proof/verify';
 import { computeTaprootScript } from '../tapscript/tx';
 import { TapgardenErrorCode } from './errors';
 import {
+	bip86ScriptKey,
 	DUMMY_ANCHOR_VALUE,
 	keyFromRecord,
 	keyRecord,
@@ -607,6 +608,20 @@ export class Minter {
 			files.push(f);
 		}
 
+		// Proofs come back in commitment order, which groups assets by tap
+		// commitment key, so each asset finds its seedling by script key.
+		const seedlingKeys = new Map(
+			b.seedlings.map((s) => [
+				hex(bip86ScriptKey(unhex(s.scriptKey.pubKey))),
+				s.scriptKey
+			])
+		);
+		const scriptKeyDescriptors = proofs.map(
+			(p) =>
+				seedlingKeys.get(hex(p.asset.scriptKey)) ??
+				fail(TapgardenErrorCode.MissingSeedling, hex(p.asset.scriptKey))
+		);
+
 		const anchorOutPoint = formatOutPoint({
 			hash: txid(anchorTx),
 			index: g.anchorOutputIndex
@@ -637,7 +652,7 @@ export class Minter {
 				...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {}),
 				anchorOutPoint,
 				batchId: b.id,
-				scriptKeyDescriptor: b.seedlings[i].scriptKey,
+				scriptKeyDescriptor: scriptKeyDescriptors[i],
 				anchorKeyDescriptor: b.batchKey,
 				asset: hex(encodeAsset(a))
 			});

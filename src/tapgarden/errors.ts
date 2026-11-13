@@ -29,6 +29,8 @@ export const TapgardenErrorCode = {
 	InvalidGenesisTx: 'ERR_TAPGARDEN_INVALID_GENESIS_TX',
 	/** The signer returned something other than a 64-byte signature. */
 	InvalidSignature: 'ERR_TAPGARDEN_INVALID_SIGNATURE',
+	/** A minted asset's script key matches no seedling of its batch. */
+	MissingSeedling: 'ERR_TAPGARDEN_MISSING_SEEDLING',
 	/** No proof file is stored for the asset ID and script key. */
 	ProofNotFound: 'ERR_TAPGARDEN_PROOF_NOT_FOUND'
 } as const;
