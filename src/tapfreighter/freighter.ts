@@ -2247,7 +2247,7 @@ export class Freighter {
 					);
 					r.groupProofs = groups.map((f) => hex(encodeFile(f)));
 					const seen = new Set((r.previousLocators ?? []).map(recordKey));
-					let amount = 0n;
+					const totals = new Map<string, bigint>();
 					for (const f of files) {
 						const key = recordKey(f.locator);
 						if (seen.has(key)) fail(E.InvalidProof, 'duplicate receive proof');
@@ -2270,15 +2270,46 @@ export class Freighter {
 								.equals(address.internalKey.subarray(1))
 						)
 							fail(E.InvalidProof, 'proof does not match receive address');
-						amount += proof.asset.amount;
+						const op = f.locator.anchorOutPoint;
+						totals.set(op, (totals.get(op) ?? 0n) + proof.asset.amount);
 					}
-					if (
-						amount <= 0n ||
-						(address.amount !== 0n && amount !== address.amount)
-					)
-						fail(E.InvalidProof, 'received amount differs from address');
-					r.proofs = files;
-					r.file = files[0].file;
+					const anchor = [...totals].find(
+						([, sum]) =>
+							sum > 0n && (address.amount === 0n || sum === address.amount)
+					)?.[0];
+					if (anchor === undefined) {
+						// A courier without deliverProofs hands over a payment's
+						// proofs one at a time. The verified ones are kept and the
+						// courier is asked only for others, so a short batch that
+						// never completes cannot hide a full payment at another anchor.
+						if (
+							address.version !== AddressVersion.V2 ||
+							address.amount === 0n ||
+							!courier.receiveAddressProofs ||
+							[...totals.values()].some(
+								(sum) => sum <= 0n || sum > address.amount
+							)
+						)
+							fail(E.InvalidProof, 'received amount differs from address');
+						const held = new Set(files.map((f) => recordKey(f.locator)));
+						const more = (
+							await courier.receiveAddressProofs!(address, [
+								...(r.previousLocators ?? []),
+								...files.map((f) => f.locator)
+							])
+						).filter((f) => !held.has(recordKey(f.locator)));
+						if (!more.length)
+							fail(E.ProofNotFound, 'payment is still missing proofs');
+						r.proofs = [
+							...files,
+							...more.map((f) => ({ ...f, file: hex(f.file) }))
+						];
+						await this.receives.putReceive(r);
+						continue;
+					}
+					r.proofs = files.filter((f) => f.locator.anchorOutPoint === anchor);
+					r.locator = r.proofs[0].locator;
+					r.file = r.proofs[0].file;
 					r.state = ReceiveState.Verified;
 					await this.receives.putReceive(r);
 				} else if (r.state === ReceiveState.Verified) {

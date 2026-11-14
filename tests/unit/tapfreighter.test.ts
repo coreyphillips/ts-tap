@@ -1832,6 +1832,94 @@ describe('tapfreighter funding reservations', () => {
 		expect(await e.receiver.listBalances()).deep.equal([]);
 	});
 
+	it('receives between sequential deliveries of a grouped payment', async () => {
+		const e = await env(1);
+		const courier = e.cfg.courier!(
+			'universerpc://localhost:10029'
+		) as MemoryCourier;
+		const minter = new Minter({
+			...e.cfg,
+			wallet: e.wallet,
+			proofPublisher: courier
+		});
+		let groupKey: Buffer | undefined;
+		for (const name of ['group anchor', 'group reissue']) {
+			await minter.queue({
+				name,
+				type: AssetType.Normal,
+				amount: 1000n,
+				...(groupKey ? { groupKey } : { newGroup: true })
+			});
+			const m = await minter.finalize({ feeRate: 1 });
+			await minter.waitForConfirmation(m.batchId);
+			const anchor = (await minter.listAssets()).find((a) => a.name === name)!;
+			groupKey ??= Buffer.from(anchor.groupKey!, 'hex');
+		}
+		const a = (await minter.listAssets()).find(
+			(r) => r.name === 'group anchor'
+		)!;
+		const addr = await e.receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(a.asset, 'hex')).genesis,
+			groupKey,
+			amount: 1500n,
+			version: AddressVersion.V2,
+			proofCourierAddr: 'authmailbox+universerpc://localhost:10029'
+		});
+		const deliver = courier.deliverProof.bind(courier);
+		// Held back from the send so the test delivers them one at a time.
+		const held: Parameters<MemoryCourier['deliverProofs']>[0] = [];
+		courier.deliverProofs = async (proofs): Promise<void> => {
+			held.push(...proofs);
+		};
+		const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(p.id);
+		expect(held).length(2);
+
+		await deliver(held[0].locator, held[0].file, addr);
+		let error: unknown;
+		try {
+			await e.receiver.receive(addr);
+		} catch (caught) {
+			error = caught;
+		}
+		expect(isTapError(error, CourierErrorCode.ProofNotFound)).equal(true);
+		const partial = await e.receiverCfg.stores.receives.getReceive(
+			encodeAddress(addr)
+		);
+		expect(partial!.state).equal(ReceiveState.Located);
+		expect(partial!.proofs!.map((f) => f.locator)).deep.equal([
+			held[0].locator
+		]);
+		expect(await e.receiver.listBalances()).deep.equal([]);
+
+		await deliver(held[1].locator, held[1].file, addr);
+		const done = await e.receiver.receive(addr);
+		expect(done.state).equal(ReceiveState.Complete);
+		expect(done.proofs!.map((f) => f.locator)).deep.equal(
+			held.map((f) => f.locator)
+		);
+		expect(
+			(await e.receiver.listBalances()).reduce((sum, b) => sum + b.balance, 0n)
+		).equal(1500n);
+	});
+
+	it('imports a full payment while a short one at another anchor is held', async () => {
+		const e = await env(1);
+		const addr = await address(e, 400n, AddressVersion.V2);
+		// The short payment reaches the courier first.
+		for (const amount of [300n, 400n]) {
+			const p = await e.freighter.send({
+				addresses: [{ ...addr, amount }],
+				feeRate: 1
+			});
+			await e.freighter.waitForConfirmation(p.id);
+		}
+		const done = await e.receiver.receive(addr);
+		expect(done.state).equal(ReceiveState.Complete);
+		expect(done.proofs).length(1);
+		expect((await e.receiver.listBalances())[0].balance).equal(400n);
+	});
+
 	it('rejects a reused address receipt that repeats an earlier payment proof', async () => {
 		const e = await env(1);
 		const addr = await address(e, 400n, AddressVersion.V2);
