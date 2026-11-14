@@ -267,6 +267,7 @@ interface TapscriptContext {
 	annex?: Buffer;
 	sigOpsBudget: number;
 	codeSepPos: number;
+	onSig?: (hashType: number) => void;
 }
 
 /**
@@ -331,6 +332,7 @@ const checkTapscriptSig = (
 	if (!schnorrVerify(msg, pubKey, rawSig)) {
 		fail(ScriptErrorCode.NullFail, 'signature not empty on failed checksig');
 	}
+	ctx.onSig?.(hashType);
 	return true;
 };
 
@@ -921,12 +923,15 @@ const isTaprootScript = (pkScript: Buffer): boolean =>
 /**
  * Verifies the witness of input `inputIndex`, which spends a P2TR output,
  * with btcd's txscript.StandardVerifyFlags. `prevOuts` holds the output each
- * input spends, in input order. Throws a TapError with a ScriptErrorCode.
+ * input spends, in input order. `onSig` sees the hash type of each signature
+ * that verifies, and may throw to reject it. Throws a TapError with a
+ * ScriptErrorCode.
  */
 export const verifyTaprootInput = (
 	tx: MsgTx,
 	inputIndex: number,
-	prevOuts: TxOut[]
+	prevOuts: TxOut[],
+	onSig?: (hashType: number) => void
 ): void => {
 	if (inputIndex < 0 || inputIndex >= tx.txIn.length) {
 		fail(
@@ -976,6 +981,7 @@ export const verifyTaprootInput = (
 				'invalid taproot key spend signature'
 			);
 		}
+		onSig?.(hashType);
 		return;
 	}
 
@@ -1022,7 +1028,8 @@ export const verifyTaprootInput = (
 			leafHash,
 			annex,
 			sigOpsBudget: SIGOPS_BUDGET_BASE + serializedWitnessSize(txIn.witness),
-			codeSepPos: NO_CODE_SEPARATOR
+			codeSepPos: NO_CODE_SEPARATOR,
+			onSig
 		},
 		script,
 		stack

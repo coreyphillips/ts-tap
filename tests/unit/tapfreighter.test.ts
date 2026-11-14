@@ -19,7 +19,11 @@ import {
 } from '../../src/errors';
 import { ecc } from '../../src/crypto/keys';
 import { ProofErrorCode } from '../../src/proof/errors';
-import { verifyFile, verifyOwnership } from '../../src/proof/verify';
+import {
+	verifyFile,
+	verifyOwnership,
+	verifyProof
+} from '../../src/proof/verify';
 import { VmErrorCode } from '../../src/vm';
 import { assetId } from '../../src/asset/commitment';
 import { ScriptKeyType } from '../../src/asset/script-key';
@@ -41,7 +45,8 @@ import { decodeAsset } from '../../src/asset/codec';
 import { formatOutPoint, parseOutPoint } from '../../src/asset/genesis';
 import type { AnchorBlock } from '../../src/proof/create';
 import { MetaType } from '../../src/proof/meta';
-import { encodeProof, proofOutPoint } from '../../src/proof/proof';
+import { decodeProof, encodeProof, proofOutPoint } from '../../src/proof/proof';
+import { SigHashType } from '../../src/tapscript/sighash';
 import { encodeTx, decodeTx, txid, type MsgTx } from '../../src/proof/tx';
 import {
 	createTaprootSignature,
@@ -2592,6 +2597,78 @@ describe('tapfreighter ownership proofs', () => {
 			}),
 			ProofErrorCode.InvalidChallengeWitness
 		);
+	});
+
+	it('refuses a challenge witness whose signature leaves the challenge out', async () => {
+		const e = await env(1);
+		const [a] = await e.freighter.listAssets();
+		const ctx = e.freighter.verifierContext();
+		const proof = fileLastProof(
+			decodeFile(
+				await e.freighter.exportProof(
+					unhex(a.assetId),
+					unhex(a.scriptKey),
+					a.anchorOutPoint
+				)
+			)
+		);
+		// Signs for `challenge` with the owner's key and the given sighash type.
+		const proveWith = async (sighashType: number): Promise<Buffer> => {
+			const pkt = ownershipProofPacket(proof.asset, challenge, 'taprt', {
+				rawKey: toPsbtKeyDescriptor(keyFromRecord(a.scriptKeyDescriptor!)),
+				tweak: Buffer.alloc(0)
+			});
+			const [vIn] = pkt.inputs;
+			vIn.sighashType = sighashType;
+			const out = pkt.outputs[0].asset!;
+			const { tx } = virtualTx(
+				out,
+				newInputSet([{ prevId: vIn.prevId, asset: vIn.asset! }])
+			);
+			return encodeProof({
+				...proof,
+				challengeWitness: await createTaprootSignature(
+					vIn,
+					tx,
+					out,
+					0,
+					e.cfg.signer
+				)
+			});
+		};
+		const others = [Buffer.alloc(32, 0x5b), undefined];
+		for (const sighashType of [
+			SigHashType.None,
+			SigHashType.None | SigHashType.AnyOneCanPay
+		]) {
+			const bytes = await proveWith(sighashType);
+			for (const c of [challenge, ...others]) {
+				await expectCode(
+					verifyOwnership(bytes, { ...ctx, challenge: c }),
+					ProofErrorCode.InvalidChallengeWitness
+				);
+				await expectCode(
+					verifyProof(decodeProof(bytes), undefined, ctx, {
+						challengeBytes: c
+					}),
+					ProofErrorCode.InvalidChallengeWitness
+				);
+			}
+		}
+		for (const sighashType of [
+			SigHashType.Default,
+			SigHashType.All,
+			SigHashType.Single,
+			SigHashType.All | SigHashType.AnyOneCanPay
+		]) {
+			const bytes = await proveWith(sighashType);
+			await verifyOwnership(bytes, { ...ctx, challenge });
+			for (const c of others)
+				await expectCode(
+					verifyOwnership(bytes, { ...ctx, challenge: c }),
+					ProofErrorCode.InvalidChallengeWitness
+				);
+		}
 	});
 });
 
