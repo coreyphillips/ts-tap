@@ -81,10 +81,10 @@ export const findConflict = async (
  * Waits until one of `versions` is buried `depth` deep, findConflict finds
  * a conflicting spend, `stale` reports that the stored record moved on, or
  * `woken` resolves. Conflicts and staleness are checked at the start and
- * then every `interval` ms. A version whose wait rejects drops out, and the
- * wait rejects only once every version has and findConflict finds nothing.
- * Waits that lose the race are
- * left to settle on their own: a chain bridge cannot cancel them.
+ * then every `interval` ms. A version whose wait rejects is waited on again
+ * after `interval` ms, and the wait rejects only once every version's wait
+ * has rejected at least once and findConflict finds nothing. Waits that lose
+ * the race are left to settle on their own: a chain bridge cannot cancel them.
  */
 export const watchVersions = (
 	chain: ChainBridge,
@@ -101,15 +101,17 @@ export const watchVersions = (
 	new Promise((resolve, reject) => {
 		let done = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		let failed = 0;
+		const retries = new Set<ReturnType<typeof setTimeout>>();
+		const failed = new Set<MsgTx>();
 		const finish = (fn: () => void): void => {
 			if (done) return;
 			done = true;
 			if (timer) clearTimeout(timer);
+			for (const r of retries) clearTimeout(r);
 			fn();
 		};
-		for (const tx of versions)
-			buriedBlock(chain, tx, depth).then(
+		const wait = (tx: MsgTx): void =>
+			void buriedBlock(chain, tx, depth).then(
 				(block) =>
 					finish(() =>
 						resolve({
@@ -119,7 +121,19 @@ export const watchVersions = (
 						})
 					),
 				(error: unknown) => {
-					if (++failed < versions.length) return;
+					if (done) return;
+					failed.add(tx);
+					if (failed.size < versions.length) {
+						// The failure may be transient, and once this version
+						// confirms no other one can, so findConflict would not
+						// report it either.
+						const r = setTimeout(() => {
+							retries.delete(r);
+							if (!done) wait(tx);
+						}, opts.interval);
+						retries.add(r);
+						return;
+					}
 					// A bridge may reject at once for a transaction a confirmed
 					// conflict replaced, before the first conflict check answers.
 					void findConflict(chain, versions, depth, opts.scripts).then(
@@ -133,6 +147,7 @@ export const watchVersions = (
 					);
 				}
 			);
+		for (const tx of versions) wait(tx);
 		void opts.woken.then(() => finish(() => resolve({ kind: 'woken' })));
 		if (!chain.confirmedSpend && !opts.stale) return;
 		const check = async (): Promise<void> => {

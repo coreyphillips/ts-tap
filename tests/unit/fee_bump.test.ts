@@ -352,6 +352,26 @@ describe('fee bumping', () => {
 		expect(p.feeRate).to.equal(5);
 	});
 
+	it('completes on the original when its wait failed once after a bump', async () => {
+		const e = await setup();
+		const { sent, done } = await stuck(e);
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		const wait = e.chain.waitForConfirmation.bind(e.chain);
+		let failOnce = true;
+		e.chain.waitForConfirmation = async (tx, n): Promise<AnchorBlock> => {
+			if (failOnce && hexId(tx) === hexId(original)) {
+				failOnce = false;
+				throw new Error('connection reset');
+			}
+			return wait(tx, n);
+		};
+		await e.freighter.bumpFee(sent.id, 5);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(failOnce).to.equal(false);
+		e.chain.allow(original);
+		await expectProvenIn(e, await done, original);
+	});
+
 	it('completes on the replacement when the original is reorged out before the proofs are stored', async () => {
 		const e = await setup();
 		e.chain.hold = true;
