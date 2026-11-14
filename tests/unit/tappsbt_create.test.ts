@@ -143,7 +143,7 @@ describe('tappsbt packet constructors', () => {
 							type: TapscriptPreimageType.Leaf,
 							preimage: Buffer.from([0xc0, 0x01, 0x51])
 						}
-				  }
+					}
 				: {})
 		});
 

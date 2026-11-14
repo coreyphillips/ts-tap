@@ -28,4 +28,4 @@ export const findAsset = async (
 		? store.getAsset(assetId, scriptKey, anchorOutPoint)
 		: (await queryAssets(store, { assetId, anchorOutPoint })).find(
 				(a) => a.scriptKey === scriptKey
-		  );
+			);

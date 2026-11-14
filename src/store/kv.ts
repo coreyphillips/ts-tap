@@ -384,8 +384,8 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 			const rows = f.activeOnly
 				? await viaIndex<SendParcel>(K.parcelActive, K.parcel)
 				: f.unburiedOnly
-				? await viaIndex<SendParcel>(K.parcelUnburied, K.parcel)
-				: await scan<SendParcel>(K.parcel);
+					? await viaIndex<SendParcel>(K.parcelUnburied, K.parcel)
+					: await scan<SendParcel>(K.parcel);
 			return rows.filter((p) => parcelMatches(p, f));
 		}
 	};
@@ -410,7 +410,7 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 					? await viaIndex<ReceiveRecord>(
 							`${K.receiveByKey}${enc(f.internalKey)}/`,
 							K.receive
-					  )
+						)
 					: await scan<ReceiveRecord>(K.receive);
 			return rows.filter((r) => receiveMatches(r, f));
 		}

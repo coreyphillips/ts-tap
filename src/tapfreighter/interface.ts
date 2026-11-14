@@ -309,8 +309,7 @@ export interface FreighterConfig {
  * record of the asset being sent at that anchor, or one record.
  */
 export type InputRef =
-	| string
-	| { assetId: string; scriptKey: string; anchorOutPoint: string };
+	string | { assetId: string; scriptKey: string; anchorOutPoint: string };
 /** Every field survives JSON, as the parcel stores it. */
 export interface CoinSelection {
 	/** SelectionStrategy.SmallestSufficient by default. */

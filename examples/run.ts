@@ -370,8 +370,8 @@ if (require.main === module) {
 	(process.argv.includes('--bootstrap')
 		? bootstrap()
 		: process.argv.includes('--configure-universe')
-		? configureTapd()
-		: runExamples()
+			? configureTapd()
+			: runExamples()
 	)
 		.then(() => process.exit(0))
 		.catch((error) => {

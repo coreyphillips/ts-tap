@@ -391,7 +391,7 @@ export class Engine {
 			? (hashType: number): void => {
 					checkSignsOutput(hashType);
 					sigs++;
-			  }
+				}
 			: undefined;
 		try {
 			verifyTaprootInput(txCopy, 0, [prevOut], onSig);

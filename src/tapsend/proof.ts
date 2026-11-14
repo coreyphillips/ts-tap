@@ -164,7 +164,7 @@ export const createProofSuffixCustom = (
 			? {
 					rootOutputIndex: split.anchorOutputIndex,
 					rootLocatorProof: rootLocatorProof(split)
-			  }
+				}
 			: {}),
 		...(p.additionalInputs ? { additionalInputs: p.additionalInputs } : {})
 	});

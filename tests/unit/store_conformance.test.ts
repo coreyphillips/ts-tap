@@ -163,17 +163,15 @@ describe('store conformance runner', () => {
 });
 
 describe('journaled key-value backend', () => {
-	const rows = [1, 2, 3].map(
-		(n): OwnedAssetRecord => ({
-			assetId: n.toString(16).padStart(64, '0'),
-			scriptKey: `02${'11'.repeat(32)}`,
-			name: `a${n}`,
-			type: 0,
-			amount: '1',
-			anchorOutPoint: `${'22'.repeat(32)}:0`,
-			asset: '00'
-		})
-	);
+	const rows = [1, 2, 3].map((n): OwnedAssetRecord => ({
+		assetId: n.toString(16).padStart(64, '0'),
+		scriptKey: `02${'11'.repeat(32)}`,
+		name: `a${n}`,
+		type: 0,
+		amount: '1',
+		anchorOutPoint: `${'22'.repeat(32)}:0`,
+		asset: '00'
+	}));
 
 	it('applies a write cut short by a crash when it is next opened', async () => {
 		const data = new Map<string, string>();

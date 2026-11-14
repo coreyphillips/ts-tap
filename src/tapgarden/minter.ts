@@ -361,8 +361,8 @@ export class Minter {
 			s.scriptKey?.rawKey ??
 			(await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY));
 		const groupKey = s.newGroup
-			? s.groupInternalKey ??
-			  (await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY))
+			? (s.groupInternalKey ??
+				(await ring.deriveNextKey(TAPROOT_ASSETS_KEY_FAMILY)))
 			: undefined;
 		batch.seedlings.push({
 			name: s.name,
@@ -375,7 +375,7 @@ export class Minter {
 				? {
 						groupInternalKey: keyRecord(groupKey),
 						groupKeyVersion: s.groupKeyVersion ?? GroupKeyVersion.V0
-				  }
+					}
 				: {}),
 			...(s.groupTapscriptRoot
 				? { groupTapscriptRoot: hex(s.groupTapscriptRoot) }
@@ -671,7 +671,7 @@ export class Minter {
 									? { tapscriptRoot: unhex(s.groupTapscriptRoot) }
 									: {})
 							}
-					  }
+						}
 					: {}),
 				...(group ? { group } : {})
 			});
@@ -739,7 +739,7 @@ export class Minter {
 								assetId: hex(idOf(s.asset)),
 								reveal: hex(encodeGroupKeyReveal(s.reveal))
 							}
-					  ]
+						]
 					: []
 			),
 			newGroups: sprouts.flatMap((s) => (s.newGroup ? [s.newGroup] : []))

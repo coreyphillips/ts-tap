@@ -376,7 +376,7 @@ export const signVirtualTransaction = async (
 		rootOut = splitRootOutput(vPkt);
 		splitAssets = outputs.map((o, i) => ({
 			asset: isSplitRoot(o)
-				? o.splitAsset ?? fail(TapsendErrorCode.InvalidSplitRoot)
+				? (o.splitAsset ?? fail(TapsendErrorCode.InvalidSplitRoot))
 				: outputAsset(o, i),
 			outputIndex: o.anchorOutputIndex
 		}));

@@ -547,13 +547,13 @@ describe('Beignet adapter with an actual Wallet', function () {
 							1,
 							prevOutputs[1].script,
 							signature.hashType
-					  )
+						)
 					: bitcoinTx.hashForWitnessV0(
 							1,
 							payments.p2pkh({ pubkey: publicKey }).output!,
 							prevOutputs[1].value,
 							signature.hashType
-					  );
+						);
 				expect(ecc.verify(feeHash, publicKey, signature.signature)).to.equal(
 					true
 				);

@@ -106,8 +106,8 @@ export const createBeignetAdapter = (
 		wallet.network === 'bitcoin'
 			? 'mainnet'
 			: wallet.network === 'testnet'
-			? 'testnet3'
-			: wallet.network;
+				? 'testnet3'
+				: wallet.network;
 	// The flows treat a block as safe from reorgs only at the larger of the
 	// two depths, so no shallower header is cached.
 	const chain = new BeignetChain(wallet, {
@@ -123,8 +123,8 @@ export const createBeignetAdapter = (
 		wallet.network === 'bitcoin'
 			? 'tapbc'
 			: wallet.network === 'regtest'
-			? 'taprt'
-			: 'taptb';
+				? 'taprt'
+				: 'taptb';
 	const shared = {
 		keyRing: keys,
 		signer: keys,

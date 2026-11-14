@@ -887,7 +887,7 @@ const checkAnchor = (w: WalkedProof): void => {
 			? {
 					...w.asset,
 					prevWitnesses: [{ ...first, splitCommitment: undefined }]
-			  }
+				}
 			: w.asset;
 	const tc = deriveByAssetInclusion(w.commitmentProof, asset);
 	const internal = toXOnly(w.internalKey);
@@ -931,7 +931,7 @@ const checkExclusions = (raw: Buffer): number => {
 					cp,
 					assetCommitmentKey(asset),
 					tapCommitmentKey(asset)
-			  )
+				)
 			: deriveByAssetCommitmentExclusion(cp, tapCommitmentKey(asset));
 		const internal = toXOnly(tp.get(2n)!);
 		const keys = [tc, tc.downgrade()].map((c) =>
