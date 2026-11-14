@@ -5,6 +5,13 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Ownership proofs: `verifyOwnership` and `verifyProof` reject a challenge
+  witness that verifies no signature, or one signed with SIGHASH_NONE. Such
+  a witness leaves out the output that holds the challenge, so it answered
+  every challenge. Both throw `ERR_PROOF_INVALID_CHALLENGE_WITNESS`, as for
+  a bad signature. tapd has no such check. The new
+  `EngineOptions.requireSignedOutput` enforces it in the VM, failing with
+  `innerCode` `ERR_VM_INVALID_SIG_HASH_FLAG`.
 - Error codes (breaking): every code is `ERR_<AREA>_<NAME>`, `TapError.code`
   is typed as the `TapErrorCode` union, and `new TapError(code, message, {
   cause })` keeps the wrapped error. Adapters add their codes to the union by

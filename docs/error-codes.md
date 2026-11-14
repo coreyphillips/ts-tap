@@ -463,7 +463,7 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_VM_TYPE_MISMATCH` | `TypeMismatch` | Asset types differ across the transition. |
 | `ERR_VM_SCRIPT_KEY_MISMATCH` | `ScriptKeyMismatch` | A witness's prev ID names a script key other than the input's. |
 | `ERR_VM_AMOUNT_MISMATCH` | `AmountMismatch` | Input and output amounts do not balance. |
-| `ERR_VM_INVALID_SIG_HASH_FLAG` | `InvalidSigHashFlag` | A witness signature uses a sighash flag the VM refuses. Unused, as in Go. |
+| `ERR_VM_INVALID_SIG_HASH_FLAG` | `InvalidSigHashFlag` | A witness that must sign its output, such as a challenge witness, verifies no signature or one with SIGHASH_NONE. Seen as `innerCode`. |
 | `ERR_VM_INVALID_GENESIS_STATE_TRANSITION` | `InvalidGenesisStateTransition` | A genesis asset spends inputs, has splits, or has a group key without a witness. |
 | `ERR_VM_INVALID_TRANSFER_WITNESS` | `InvalidTransferWitness` | An input witness failed; `innerCode` names the script failure, if any. |
 | `ERR_VM_INVALID_SPLIT_ASSET_TYPE` | `InvalidSplitAssetType` | A split asset's type differs from the root's. |

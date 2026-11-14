@@ -24,6 +24,7 @@ import {
 	type InputSet
 } from '../tapscript/tx';
 import { verifyTaprootInput } from '../tapscript/script';
+import { SigHashType } from '../tapscript/sighash';
 import { VmError, VmErrorCode } from './errors';
 
 /** txscript.LockTimeThreshold: lock times below it are block heights. */
@@ -52,7 +53,28 @@ export interface EngineOptions {
 	/** Required unless time lock validation is skipped. */
 	chainLookup?: ChainLookup;
 	skipTimeLockValidation?: boolean;
+	/**
+	 * Require each witness to verify at least one signature, and every
+	 * signature to commit to the virtual output. Go has no such rule. A
+	 * challenge witness needs it, as its output is all that names the
+	 * challenge.
+	 */
+	requireSignedOutput?: boolean;
 }
+
+/**
+ * Throws unless a signature with `hashType` commits to the virtual output.
+ * The virtual tx has one input and one output, so only SIGHASH_NONE leaves
+ * the output out.
+ */
+const checkSignsOutput = (hashType: number): void => {
+	if ((hashType & 0x03) === SigHashType.None) {
+		throw new VmError(
+			VmErrorCode.InvalidSigHashFlag,
+			`sighash type 0x${hashType.toString(16)} does not sign the output`
+		);
+	}
+};
 
 const noInputs = (msg: string): VmError =>
 	new VmError(VmErrorCode.NoInputs, msg);
@@ -364,8 +386,21 @@ export class Engine {
 			inputIdx,
 			witness.txWitness
 		);
+		let sigs = 0;
+		const onSig = this.opts.requireSignedOutput
+			? (hashType: number): void => {
+					checkSignsOutput(hashType);
+					sigs++;
+			  }
+			: undefined;
 		try {
-			verifyTaprootInput(txCopy, 0, [prevOut]);
+			verifyTaprootInput(txCopy, 0, [prevOut], onSig);
+			if (onSig && sigs === 0) {
+				throw new VmError(
+					VmErrorCode.InvalidSigHashFlag,
+					'witness verifies no signature'
+				);
+			}
 		} catch (e) {
 			if (e instanceof TapError) {
 				throw transferWitness(e.message, e.code);

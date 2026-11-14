@@ -5,13 +5,21 @@ import { encodeAsset, type Asset } from '../../src/asset';
 import type { ChainLookup } from '../../src/proof';
 import {
 	inputKeySpendSigHash,
+	inputScriptSpendSigHash,
 	inputSetKey,
 	newInputSet,
 	SigHashType,
+	tapLeafHash,
 	virtualTx,
 	type InputSet
 } from '../../src/tapscript';
-import { Engine, VmErrorCode, type EngineOptions } from '../../src/vm';
+import { taggedHash } from '../../src/encoding';
+import {
+	Engine,
+	VmErrorCode,
+	type EngineOptions,
+	type VmError
+} from '../../src/vm';
 import { assetFromVector } from '../vectors/asset_vector_helpers';
 import {
 	inputSetFromVector,
@@ -170,21 +178,30 @@ describe('vm lock times', () => {
 const KEY = Buffer.alloc(32, 7);
 const KEY_PUB = Buffer.from(ecc.pointFromScalar(KEY, true) as Uint8Array);
 
+interface Transition {
+	newAsset: Asset;
+	inputs: InputSet;
+}
+
 /**
- * The plain case cut down to its first input, moved to a known key and signed
- * with the given lock time, so only the lock check can reject it.
+ * The plain case cut down to its first input and moved to `scriptKey`, with
+ * the sighash of that input for a given hash type and optional leaf script.
  */
-const lockedTransition = (
-	lockTime: bigint
-): { newAsset: Asset; inputs: InputSet } => {
+const unsignedTransition = (
+	scriptKey: Buffer,
+	lockTime = 0n
+): {
+	sigHash: (hashType: number, leafScript?: Buffer) => Buffer;
+	withWitness: (txWitness: Buffer[]) => Transition;
+} => {
 	const tc = byComment(PLAIN);
 	const base = assetFromVector(tc.asset);
 	const vectorPrevId = base.prevWitnesses[0].prevId!;
 	const input: Asset = {
 		...inputSetFromVector(tc.input_set).get(inputSetKey(vectorPrevId))!.asset,
-		scriptKey: KEY_PUB
+		scriptKey
 	};
-	const prevId = { ...vectorPrevId, scriptKey: KEY_PUB };
+	const prevId = { ...vectorPrevId, scriptKey };
 	const inputs = newInputSet([{ prevId, asset: input }]);
 	const unsigned: Asset = {
 		...base,
@@ -193,18 +210,35 @@ const lockedTransition = (
 		prevWitnesses: [{ prevId, txWitness: [] }]
 	};
 	const { tx } = virtualTx(unsigned, inputs);
-	const sigHash = inputKeySpendSigHash(
-		tx,
-		input,
-		unsigned,
-		0,
-		SigHashType.Default
-	);
-	const sig = Buffer.from(ecc.signSchnorr(sigHash, KEY, Buffer.alloc(32)));
 	return {
-		newAsset: { ...unsigned, prevWitnesses: [{ prevId, txWitness: [sig] }] },
-		inputs
+		sigHash: (hashType, leafScript) =>
+			leafScript
+				? inputScriptSpendSigHash(tx, input, unsigned, 0, hashType, leafScript)
+				: inputKeySpendSigHash(tx, input, unsigned, 0, hashType),
+		withWitness: (txWitness) => ({
+			newAsset: { ...unsigned, prevWitnesses: [{ prevId, txWitness }] },
+			inputs
+		})
 	};
+};
+
+/** A BIP 340 signature by KEY, with the hash type appended unless default. */
+const signWith = (sigHash: Buffer, hashType: number): Buffer => {
+	const sig = Buffer.from(ecc.signSchnorr(sigHash, KEY, Buffer.alloc(32)));
+	return hashType === SigHashType.Default
+		? sig
+		: Buffer.concat([sig, Buffer.from([hashType])]);
+};
+
+/**
+ * The plain case signed by KEY with the given lock time, so only the lock
+ * check can reject it.
+ */
+const lockedTransition = (lockTime: bigint): Transition => {
+	const t = unsignedTransition(KEY_PUB, lockTime);
+	return t.withWitness([
+		signWith(t.sigHash(SigHashType.Default), SigHashType.Default)
+	]);
 };
 
 const runLocked = (
@@ -293,5 +327,83 @@ describe('vm inputs', () => {
 			expect(snapshot(), tc.comment).to.deep.equal(before);
 			expect(inputs.size, tc.comment).to.equal(tc.input_set?.length ?? 0);
 		}
+	});
+});
+
+describe('vm witnesses that must sign the output', () => {
+	const INTERNAL = KEY_PUB.subarray(1);
+	// <KEY> OP_CHECKSIG, and OP_TRUE, which any witness satisfies.
+	const CHECKSIG = Buffer.concat([
+		Buffer.from([0x20]),
+		INTERNAL,
+		Buffer.from([0xac])
+	]);
+	const OP_TRUE = Buffer.from([0x51]);
+	const ANY_NONE = SigHashType.None | SigHashType.AnyOneCanPay;
+	const SIGNING = [
+		SigHashType.Default,
+		SigHashType.All,
+		SigHashType.Single,
+		SigHashType.All | SigHashType.AnyOneCanPay,
+		SigHashType.Single | SigHashType.AnyOneCanPay
+	];
+
+	const keySpend = (hashType: number): Transition => {
+		const t = unsignedTransition(KEY_PUB);
+		return t.withWitness([signWith(t.sigHash(hashType), hashType)]);
+	};
+
+	/** Spends KEY's one-leaf tree by `script`, signed with `hashType` if given. */
+	const scriptSpend = (script: Buffer, hashType?: number): Transition => {
+		const tweak = taggedHash('TapTweak', INTERNAL, tapLeafHash(script));
+		const out = ecc.xOnlyPointAddTweak(INTERNAL, tweak)!;
+		const scriptKey = Buffer.concat([Buffer.from([0x02]), out.xOnlyPubkey]);
+		const control = Buffer.concat([Buffer.from([0xc0 | out.parity]), INTERNAL]);
+		const t = unsignedTransition(scriptKey);
+		const sigs =
+			hashType === undefined
+				? []
+				: [signWith(t.sigHash(hashType, script), hashType)];
+		return t.withWitness([...sigs, script, control]);
+	};
+
+	const exec = (
+		{ newAsset, inputs }: Transition,
+		requireSignedOutput: boolean
+	): Promise<void> =>
+		new Engine(newAsset, [], inputs, {
+			skipTimeLockValidation: true,
+			requireSignedOutput
+		}).execute();
+
+	const expectUnsigned = async (t: Transition): Promise<void> => {
+		await exec(t, false);
+		const e = await exec(t, true).then(
+			() => expect.fail('accepted'),
+			(err: unknown) => err
+		);
+		expect(
+			isTapError(e, VmErrorCode.InvalidTransferWitness),
+			String(e)
+		).to.equal(true);
+		expect((e as VmError).innerCode).to.equal(VmErrorCode.InvalidSigHashFlag);
+	};
+
+	it('accepts key and script path signatures that commit to the output', async () => {
+		for (const hashType of SIGNING) {
+			await exec(keySpend(hashType), true);
+			await exec(scriptSpend(CHECKSIG, hashType), true);
+		}
+	});
+
+	it('refuses SIGHASH_NONE on either path, which a transfer may use', async () => {
+		for (const hashType of [SigHashType.None, ANY_NONE]) {
+			await expectUnsigned(keySpend(hashType));
+			await expectUnsigned(scriptSpend(CHECKSIG, hashType));
+		}
+	});
+
+	it('refuses a script path spend that verifies no signature', async () => {
+		await expectUnsigned(scriptSpend(OP_TRUE));
 	});
 });

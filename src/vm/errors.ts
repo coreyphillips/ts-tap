@@ -13,7 +13,10 @@ export const VmErrorCode = {
 	ScriptKeyMismatch: 'ERR_VM_SCRIPT_KEY_MISMATCH',
 	/** Input and output amounts do not balance. */
 	AmountMismatch: 'ERR_VM_AMOUNT_MISMATCH',
-	/** A witness signature uses a sighash flag the VM refuses. Unused, as in Go. */
+	/**
+	 * A witness that must sign its output, such as a challenge witness,
+	 * verifies no signature or one with SIGHASH_NONE. Seen as `innerCode`.
+	 */
 	InvalidSigHashFlag: 'ERR_VM_INVALID_SIG_HASH_FLAG',
 	/** A genesis asset spends inputs, has splits, or has a group key without a witness. */
 	InvalidGenesisStateTransition: 'ERR_VM_INVALID_GENESIS_STATE_TRANSITION',

@@ -174,7 +174,8 @@ const verifyChallengeWitness = async (
 	asset.prevWitnesses[0].txWitness = p.challengeWitness ?? [];
 	try {
 		await new Engine(asset, [], newInputSet([{ prevId, asset: p.asset }]), {
-			chainLookup: ctx.chainLookup
+			chainLookup: ctx.chainLookup,
+			requireSignedOutput: true
 		}).execute();
 	} catch (e) {
 		if (isTapError(e, VmErrorCode.InvalidTransferWitness)) {
