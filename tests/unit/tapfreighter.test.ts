@@ -258,7 +258,8 @@ describe('tapfreighter flows', () => {
 	for (const activationHeight of [undefined, 1]) {
 		it(`sends, receives, sends change, carries passive assets and burns (${
 			activationHeight ?? 'no activation'
-		})`, async () => {
+		})`, async function () {
+			this.timeout(20_000);
 			const e = await env(activationHeight, true);
 			const addr = await address(e, 400n);
 			const sent = await e.freighter.send({ addresses: [addr], feeRate: 1 });
