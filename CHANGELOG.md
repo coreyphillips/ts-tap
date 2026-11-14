@@ -5,6 +5,12 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- V2 receives: a fixed-amount receive that has only part of a payment's
+  proofs now keeps them and fetches the rest on the next `receive()` or
+  `resumeReceives()`. Before, it failed with `ERR_TAPFREIGHTER_INVALID_PROOF`
+  on every later call. It imports once one anchor's proofs add up to the
+  address amount, so a short payment no longer blocks a full one at
+  another anchor.
 - Ownership proofs: `verifyOwnership` and `verifyProof` reject a challenge
   witness that verifies no signature, or one signed with SIGHASH_NONE. Such
   a witness leaves out the output that holds the challenge, so it answered
