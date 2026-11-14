@@ -4013,6 +4013,53 @@ describe('tapfreighter packet transfers', () => {
 		expect(out.watchOnly).equal(true);
 	});
 
+	it('does not store a tweak from a descriptor that does not derive the script key', async function () {
+		this.timeout(20_000);
+		const e = await env(1);
+		const a = await held(e.freighter, 'flow asset');
+		const raw = a.scriptKeyDescriptor!;
+		const anchorKey = await e.cfg.keyRing.deriveNextKey(
+			TAPROOT_ASSETS_KEY_FAMILY
+		);
+		const template = forInteractiveSend(
+			Buffer.from(a.assetId, 'hex'),
+			1000n,
+			{
+				pubKey: Buffer.from(a.scriptKey, 'hex'),
+				tweakedScriptKey: {
+					rawKey: {
+						pubKey: Buffer.from(raw.pubKey, 'hex'),
+						family: raw.family,
+						index: raw.index
+					},
+					tweak: Buffer.alloc(32, 1)
+				}
+			},
+			0n,
+			0n,
+			0,
+			toPsbtKeyDescriptor(anchorKey),
+			decodeAsset(Buffer.from(a.asset, 'hex')).version,
+			'taprt'
+		);
+		const p = await e.freighter.sendPackets({
+			packets: [template],
+			feeRate: 1
+		});
+		await e.freighter.waitForConfirmation(p.id);
+		expect((await held(e.freighter, 'flow asset')).scriptKeyTweak).equal(
+			undefined
+		);
+		const addr = await e.receiver.createAddress({
+			genesis: decodeAsset(Buffer.from(a.asset, 'hex')).genesis,
+			amount: 300n,
+			proofCourierAddr: 'universerpc://localhost:10029'
+		});
+		const sent = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+		await e.freighter.waitForConfirmation(sent.id);
+		expect(await balance(e.freighter, 'flow asset')).equal(700n);
+	});
+
 	it('refuses a burn naming both or neither of an asset ID and a group key', async () => {
 		const e = await env(1);
 		const a = await held(e.freighter, 'flow asset');

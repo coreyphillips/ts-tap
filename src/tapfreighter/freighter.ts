@@ -1566,23 +1566,25 @@ export class Freighter {
 				// anchor is not ours. Throwing here would strand a confirmed send.
 			}
 			const tweaked = output.scriptKey.tweakedScriptKey;
+			const derived = await local(tweaked?.rawKey, proof.asset.scriptKey, (k) =>
+				taprootOutputKey(k, tweaked!.tweak)
+			);
 			const scriptKeyDescriptor =
-				(await local(tweaked?.rawKey, proof.asset.scriptKey, (k) =>
-					taprootOutputKey(k, tweaked!.tweak)
-				)) ??
-				received?.scriptKey ??
-				existing?.scriptKeyDescriptor;
+				derived ?? received?.scriptKey ?? existing?.scriptKeyDescriptor;
 			const anchorKeyDescriptor =
 				(await local(anchor, proof.inclusionProof.internalKey)) ??
 				received?.anchorKey;
 			const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
-			const scriptKeyTweak = output.scriptKey.tweakedScriptKey?.tweak.length
-				? hex(output.scriptKey.tweakedScriptKey.tweak)
-				: existing?.scriptKeyTweak ??
-				  (received &&
-				  decodeAddress(received.address).version === AddressVersion.V2
-						? hex(uniqueScriptKeyTweak(assetId(proof.asset)))
-						: undefined);
+			// The output's tweak is only known good with its own descriptor.
+			// Paired with a fallback descriptor, it would invalidate every signature.
+			const scriptKeyTweak =
+				derived && tweaked!.tweak.length
+					? hex(tweaked!.tweak)
+					: existing?.scriptKeyTweak ??
+					  (received &&
+					  decodeAddress(received.address).version === AddressVersion.V2
+							? hex(uniqueScriptKeyTweak(assetId(proof.asset)))
+							: undefined);
 			records.push({
 				...locator,
 				name: proof.asset.genesis.tag,
