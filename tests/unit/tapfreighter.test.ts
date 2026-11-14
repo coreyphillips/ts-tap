@@ -1471,6 +1471,44 @@ describe('tapfreighter final review regressions', () => {
 		expect(requests).equal(0);
 	});
 
+	for (const stop of [
+		SendState.StartHandleAddrParcel,
+		SendState.AnchorSign,
+		SendState.StorePreBroadcast
+	])
+		it(`resumes a send stored at state ${stop} only while its courier resolves`, async () => {
+			const e = await env();
+			const addr = await address(e, 400n);
+			const p = await e.freighter.queueSend({ addresses: [addr], feeRate: 1 });
+			await e.freighter.advance(p.id, stop);
+			const funds = e.wallet.transferFunds;
+			const broadcasts = e.wallet.broadcastTxids().size;
+			const unmapped = new Freighter({
+				...e.cfg,
+				courier: (uri): UniverseRpcCourier =>
+					new UniverseRpcCourier(uri, {
+						fetch: async (): Promise<never> => {
+							throw new Error('unexpected request');
+						},
+						resolveEndpoint: (): undefined => undefined
+					})
+			});
+			const [failed] = await unmapped.resume();
+			expect(isTapError(failed.error, CourierErrorCode.EndpointRequired)).equal(
+				true
+			);
+			expect(failed.state).equal(stop);
+			expect((await e.freighter.getParcel(p.id)).state).equal(stop);
+			expect(e.wallet.transferFunds).equal(funds);
+			expect(e.wallet.broadcastTxids().size).equal(broadcasts);
+
+			const [done] = await new Freighter(e.cfg).resume();
+			expect(done.error).equal(undefined);
+			expect(done.state).equal(SendState.Complete);
+			await e.receiver.receive(addr);
+			expect((await e.receiver.listBalances())[0].balance).equal(400n);
+		});
+
 	it('sends and receives through UniverseRpcCourier over a mocked fetch', async () => {
 		const e = await env();
 		// One universe both sides talk to: an upload stores the leaf under its
