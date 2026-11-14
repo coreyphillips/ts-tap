@@ -658,9 +658,9 @@ export class Freighter {
 	}
 	/**
 	 * Releases what an abandoned parcel held. Its asset inputs that the
-	 * conflict spent are marked spentExternally, and the rest are free again.
-	 * Records of its outputs, stored before a reorg undid their version, are
-	 * marked spentExternally too.
+	 * conflict spent are marked spentExternally, and the rest have the mark
+	 * cleared, as storeProofs may have set it. Records of its outputs, stored
+	 * before a reorg undid their version, are marked spentExternally too.
 	 */
 	private async release(p: SendParcel): Promise<SendParcel> {
 		await this.locked(async () => {
@@ -673,13 +673,13 @@ export class Freighter {
 					const op = formatOutPoint(input.prevId.outPoint);
 					if (checked.has(op) || held.has(op)) continue;
 					checked.add(op);
-					if (
+					await this.markSpentExternally(
+						op,
 						!(await this.cfg.chain.isAnchorUnspent(
 							input.prevId.outPoint,
 							input.anchor.pkScript
 						))
-					)
-						await this.markSpentExternally(op, true);
+					);
 				}
 		});
 		await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
@@ -1611,12 +1611,11 @@ export class Freighter {
 				unhex(f.file!),
 				f.locator.anchorOutPoint
 			);
+		// Until TransferProofs is stored, a reorg can still lead to abandonment,
+		// which must give the inputs back. The store never clears spent, so the
+		// inputs leave balances by the reversible mark first.
 		for (const a of inputs)
-			await this.stores.assets.putAsset({
-				...a,
-				spent: true,
-				reservedBy: undefined
-			});
+			await this.stores.assets.putAsset({ ...a, spentExternally: true });
 		for (const a of records) {
 			await this.stores.assets.putAsset(a);
 			if (!a.watchOnly && !a.spent)
@@ -1627,6 +1626,12 @@ export class Freighter {
 		p.proofs = proofs;
 		p.state = SendState.TransferProofs;
 		await this.save(p);
+		for (const a of inputs)
+			await this.stores.assets.putAsset({
+				...a,
+				spent: true,
+				reservedBy: undefined
+			});
 		return true;
 	}
 	/**

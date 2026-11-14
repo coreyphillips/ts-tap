@@ -460,6 +460,42 @@ describe('fee bumping', () => {
 		expect(await e.freighter.listBalances()).to.deep.equal([]);
 	});
 
+	it('gives back the asset inputs when a reorged send is abandoned on its fee input', async () => {
+		const e = await setup();
+		e.wallet.feeInput = true;
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		failProofsSave(e);
+		e.chain.allow(original);
+		await expectDiskFull(e.freighter.waitForConfirmation(sent.id));
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		// The conflict evicted the original, so its asset input is unspent again.
+		const id = hexId(original);
+		for (let i = e.wallet.broadcasts.length - 1; i >= 0; i--)
+			if (hexId(e.wallet.broadcasts[i]) === id)
+				e.wallet.broadcasts.splice(i, 1);
+		e.chain.spends.set(
+			formatOutPoint(original.txIn[original.txIn.length - 1].prevOut),
+			{ txid: hash('conflict'), height: await e.chain.currentHeight() }
+		);
+		try {
+			await e.freighter.waitForConfirmation(sent.id);
+			expect.fail('completed');
+		} catch (error) {
+			expect(isTapError(error, TapfreighterErrorCode.ParcelAbandoned)).to.equal(
+				true
+			);
+		}
+		expect(
+			(await e.freighter.listBalances()).map((b) => b.balance)
+		).to.deep.equal([1000n]);
+	});
+
 	it('finds a version a restarted freighter did not wait on', async () => {
 		const e = await setup();
 		const { sent, done } = await stuck(e);
