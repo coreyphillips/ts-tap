@@ -284,6 +284,9 @@ sources; `npm run coverage` runs it under c8 and fails below the floor in
 `.c8rc.json`. See [CONTRIBUTING.md](CONTRIBUTING.md) for regenerating the
 checked-in test data.
 
+`tsc` is TypeScript 7, which has no compiler API. The test loader, the scripts
+and typescript-eslint use the TypeScript 6 API from `tools/typescript6`.
+
 Node `^22.23.4 || ^24.22.1 || >=26.12.1`.
 
 ## License

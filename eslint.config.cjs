@@ -1,3 +1,22 @@
+const Module = require('module');
+const path = require('path');
+const { pathToFileURL } = require('url');
+
+// typescript-eslint needs a compiler API, which TypeScript 7 does not ship, so
+// its require('typescript') gets the 6.x one. package.json overrides its peer
+// range so npm accepts the root's typescript@7.
+const typescript6 = pathToFileURL(
+	require.resolve('typescript', {
+		paths: [path.join(__dirname, 'tools', 'typescript6')]
+	})
+).href;
+Module.registerHooks({
+	resolve: (specifier, context, nextResolve) =>
+		specifier === 'typescript'
+			? { url: typescript6, format: 'commonjs', shortCircuit: true }
+			: nextResolve(specifier, context)
+});
+
 const js = require('@eslint/js');
 const tseslint = require('typescript-eslint');
 const prettierRecommended = require('eslint-plugin-prettier/recommended');

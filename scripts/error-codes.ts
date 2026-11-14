@@ -1,7 +1,7 @@
 /* Regenerates docs/error-codes.md from the code tables. With --check, fails if the file is stale. */
 import fs from 'fs';
 import path from 'path';
-import ts from 'typescript';
+import ts from '@ts-tap/typescript6';
 import { ERROR_CODE_TABLES } from '../src/error-codes';
 
 const ROOT = path.join(__dirname, '..');

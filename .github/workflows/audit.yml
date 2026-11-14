@@ -9,6 +9,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'packages/*/package.json'
+      - 'tools/*/package.json'
       - 'scripts/audit.cjs'
       - '.github/workflows/audit.yml'
   push:
@@ -17,6 +18,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'packages/*/package.json'
+      - 'tools/*/package.json'
       - 'scripts/audit.cjs'
       - '.github/workflows/audit.yml'
 
