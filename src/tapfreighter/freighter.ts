@@ -433,6 +433,7 @@ export class Freighter {
 				await this.save(p);
 			} catch (error) {
 				await this.save({ ...p, state: SendState.Cancelled });
+				this.emit({ flow: 'send', id: p.id, to: SendState.Cancelled });
 				throw error;
 			}
 			this.emit({ flow: 'send', id: p.id, to: p.state });

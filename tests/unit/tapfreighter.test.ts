@@ -3428,6 +3428,55 @@ describe('tapfreighter events and cancellation', () => {
 		expect(sent.state).equal(SendState.Complete);
 	});
 
+	it('frees the mint lock and stops before broadcast when a group witness check is aborted', async () => {
+		const e = await env();
+		const chain = e.cfg.chain;
+		const realHeight = chain.currentHeight.bind(chain);
+		const failOnce = (name: 'fundGenesis' | 'signGenesis'): void => {
+			e.wallet[name] = async (): Promise<never> => {
+				delete (e.wallet as Partial<Wallet>)[name];
+				throw new Error('offline');
+			};
+		};
+		for (const [stage, method] of [
+			[BatchState.Frozen, 'fundGenesis'],
+			[BatchState.Committed, 'signGenesis']
+		] as const) {
+			await e.minter.queue({
+				name: `grouped ${stage}`,
+				type: AssetType.Normal,
+				amount: 1n,
+				newGroup: true
+			});
+			failOnce(method);
+			await e.minter.finalize({ feeRate: 1 }).catch(() => undefined);
+			const batch = (await e.minter.listBatches()).find(
+				(b) => b.state === stage
+			)!;
+			const controller = new AbortController();
+			let release = (): void => undefined;
+			// The group witness check reads the tip, and is held until released.
+			chain.currentHeight = (): Promise<number> => {
+				controller.abort();
+				return new Promise((resolve) => {
+					release = (): void => resolve(realHeight());
+				});
+			};
+			const error = await e.minter
+				.waitForConfirmation(batch.id, { signal: controller.signal })
+				.catch((x) => x);
+			expect(isTapError(error, FlowErrorCode.Aborted)).true;
+			const broadcasts = e.wallet.broadcasts.length;
+			chain.currentHeight = realHeight;
+			release();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect((await e.minter.getBatch(batch.id)).state).equal(stage);
+			expect(e.wallet.broadcasts.length).equal(broadcasts);
+			const [outcome] = await e.minter.resume();
+			expect(outcome.state).equal(BatchState.Finalized);
+		}
+	});
+
 	it('frees the flow and wallet locks when a chain read before broadcast or import is aborted', async () => {
 		const e = await env();
 		const chain = e.cfg.chain;

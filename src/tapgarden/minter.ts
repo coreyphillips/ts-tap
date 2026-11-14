@@ -594,11 +594,11 @@ export class Minter {
 	): Promise<void> {
 		switch (b.state) {
 			case BatchState.Frozen:
-				await this.commit(b);
+				await this.commit(b, signal);
 				break;
 			case BatchState.Committed:
 				try {
-					await this.broadcast(b);
+					await this.broadcast(b, signal);
 				} catch (error) {
 					if (
 						!isTapError(error, WalletErrorCode.FundingLost) ||
@@ -666,7 +666,7 @@ export class Minter {
 	// Frozen -> Committed: fund, build the assets, sign and check every group
 	// witness, then point the anchor output at the commitment. Nothing here is
 	// signed by the wallet, so a failure leaves the batch frozen.
-	private async commit(b: MintBatch): Promise<void> {
+	private async commit(b: MintBatch, signal?: AbortSignalLike): Promise<void> {
 		const { wallet, signer, chain } = this.cfg;
 		// Frozen has no authoritative funded PSBT, so a restart can safely
 		// reclaim fee coins left by an interrupted funding attempt.
@@ -685,9 +685,13 @@ export class Minter {
 		);
 		const assets: Asset[] = [];
 		for (const s of sprouts) {
+			// The VM run on the witness reads the chain tip.
 			assets.push(
 				s.signing
-					? await signGroupWitness(s.asset, s.signing, signer, chain)
+					? await abortable(
+							signGroupWitness(s.asset, s.signing, signer, chain),
+							signal
+					  )
 					: s.asset
 			);
 		}
@@ -782,7 +786,10 @@ export class Minter {
 
 	// Committed -> Broadcast. The signed transaction is stored before it is
 	// first broadcast, so a restart broadcasts the same one again.
-	private async broadcast(b: MintBatch): Promise<void> {
+	private async broadcast(
+		b: MintBatch,
+		signal?: AbortSignalLike
+	): Promise<void> {
 		const g = this.genesisOf(b);
 		if (!g.signedTx) {
 			const tx = await this.cfg.wallet.signGenesis(g.psbt);
@@ -790,7 +797,8 @@ export class Minter {
 			// Once broadcast, a proof that cannot be built strands the batch
 			// with no asset proven, so build them all now. A failure leaves
 			// no signed transaction stored, so the batch can still be cancelled.
-			await this.mintingProofs(b, tx);
+			// An abort here stops before the store and broadcast below.
+			await abortable(this.mintingProofs(b, tx), signal);
 			g.signedTx = hex(encodeTx(tx));
 			await this.save(b);
 		}
