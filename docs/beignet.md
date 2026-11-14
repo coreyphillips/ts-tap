@@ -171,7 +171,7 @@ Without either option, or when the resolver returns `undefined`, the
 constructor throws `ERR_COURIER_ENDPOINT`. The library never sends REST to the
 URI's own host and port unless the application maps it there. The freighter
 builds every address's courier before it stores a send. It builds them again
-whenever it advances a stored send that has not reached broadcast, so
+whenever it advances a stored send whose transaction it has not sent, so
 `resume()` after a configuration change checks the new mapping. A send to an
 unmapped courier fails up front with that code instead of after the anchor
 confirms, when the assets have already moved. A mapping is not checked

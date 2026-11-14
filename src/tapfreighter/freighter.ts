@@ -742,9 +742,10 @@ export class Freighter {
 	private async step(id: string, target: SendState): Promise<SendParcel> {
 		const p = await this.getParcel(id);
 		if (p.state === SendState.Cancelled) fail(E.ParcelCancelled, id);
-		// The courier factory may have changed since the send was queued, and
-		// a parcel at Broadcast can no longer be cancelled.
-		if (p.state < target && p.state < SendState.Broadcast)
+		// The courier factory may have changed since the send was queued.
+		// Broadcast is stored before the transaction is sent, so it is checked
+		// too. Past it the transaction is out, and refusing would strand it.
+		if (p.state < target && p.state <= SendState.Broadcast)
 			for (const a of p.addresses)
 				this.courier(decodeAddress(a).proofCourierAddr);
 		let sent = false;

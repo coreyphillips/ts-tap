@@ -1474,7 +1474,8 @@ describe('tapfreighter final review regressions', () => {
 	for (const stop of [
 		SendState.StartHandleAddrParcel,
 		SendState.AnchorSign,
-		SendState.StorePreBroadcast
+		SendState.StorePreBroadcast,
+		SendState.Broadcast
 	])
 		it(`resumes a send stored at state ${stop} only while its courier resolves`, async () => {
 			const e = await env();

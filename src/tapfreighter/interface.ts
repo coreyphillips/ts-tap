@@ -282,7 +282,7 @@ export interface FreighterConfig {
 	activationHeight?: number;
 	/**
 	 * Called for every address before a send is stored, and again each time a
-	 * stored send advances short of Broadcast. Throw for a courier the
+	 * stored send advances before its transaction is sent. Throw for a courier the
 	 * application cannot reach, so the send fails before any assets move
 	 * rather than at proof delivery.
 	 */
