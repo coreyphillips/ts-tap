@@ -304,7 +304,7 @@ export const allocationsFromTemplate = (
 				splitRoot: true,
 				genScriptKey: staticScriptKeyGen({ pubKey: NUMS_KEY }),
 				assetVersion: outs[0].assetVersion
-		  };
+			};
 	local.amount = inputSum - outputSum;
 	return {
 		allocations: [

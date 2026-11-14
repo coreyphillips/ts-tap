@@ -67,7 +67,7 @@ export const virtualGenesisTxIn = (
 				prevWitnesses: newAsset.prevWitnesses.map((w, i) =>
 					i === 0 ? { ...w, txWitness: [] } : w
 				)
-		  }
+			}
 		: newAsset;
 	const inputTree = new CompactedTree();
 	inputTree.insert(prevIdHash(ZERO_PREV_ID), assetLeaf(leafAsset));

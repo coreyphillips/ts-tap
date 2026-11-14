@@ -150,8 +150,8 @@ const located = async (
 	const amount = record
 		? BigInt(record.amount)
 		: file
-		? fileLastProof(decodeFile(Buffer.from(file, 'hex'))).asset.amount
-		: undefined;
+			? fileLastProof(decodeFile(Buffer.from(file, 'hex'))).asset.amount
+			: undefined;
 	return {
 		assetId: l.assetId,
 		scriptKey: l.scriptKey,
@@ -207,7 +207,7 @@ export const transferView = async (
 		...(p.burn
 			? {
 					burn: { assetId: p.burn.assetId, amount: BigInt(p.burn.amount) }
-			  }
+				}
 			: {}),
 		feeRate: p.feeRate,
 		inputs,

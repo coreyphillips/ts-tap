@@ -341,12 +341,10 @@ const verifyLockTime = (
 	threshold: number,
 	lockTime: number
 ): void => {
-	if (
-		!(
-			(txLockTime < threshold && lockTime < threshold) ||
-			(txLockTime >= threshold && lockTime >= threshold)
-		)
-	) {
+	if (!(
+		(txLockTime < threshold && lockTime < threshold) ||
+		(txLockTime >= threshold && lockTime >= threshold)
+	)) {
 		fail(
 			ScriptErrorCode.UnsatisfiedLockTime,
 			`mismatched locktime types -- tx locktime ${txLockTime}, stack locktime ${lockTime}`
@@ -599,14 +597,14 @@ const executeTapscript = (
 						op === Op.OP_1ADD
 							? a + 1
 							: op === Op.OP_1SUB
-							? a - 1
-							: op === Op.OP_NEGATE
-							? -a
-							: op === Op.OP_ABS
-							? Math.abs(a)
-							: op === Op.OP_NOT
-							? Number(a === 0)
-							: Number(a !== 0);
+								? a - 1
+								: op === Op.OP_NEGATE
+									? -a
+									: op === Op.OP_ABS
+										? Math.abs(a)
+										: op === Op.OP_NOT
+											? Number(a === 0)
+											: Number(a !== 0);
 					pushNum(r);
 					break;
 				}
@@ -781,7 +779,7 @@ const executeTapscript = (
 					verifyLockTime(
 						txSequence & mask,
 						SEQUENCE_TYPE_SECONDS,
-						sequence % 2 ** 32 & mask
+						(sequence % 2 ** 32) & mask
 					);
 					break;
 				}

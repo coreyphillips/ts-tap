@@ -19,7 +19,7 @@ export const isRetryable = (error: unknown, notFound = false): boolean =>
 	error instanceof CourierHttpError
 		? [408, 429, 500, 502, 503, 504, ...(notFound ? [404] : [])].includes(
 				error.status
-		  )
+			)
 		: !(error instanceof TapError);
 
 export interface CourierHttpOptions {

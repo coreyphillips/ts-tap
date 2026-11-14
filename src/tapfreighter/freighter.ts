@@ -482,7 +482,7 @@ export class Freighter {
 					: Buffer.concat([
 							Buffer.from([2]),
 							bip86ScriptKey(scriptKey.pubKey).subarray(1)
-					  ]),
+						]),
 			internalKey: anchorKey.pubKey
 		});
 		const encoded = encodeAddress(address);
@@ -1216,7 +1216,7 @@ export class Freighter {
 							rawKey: toPsbtKeyDescriptor(key),
 							tweak: Buffer.alloc(0)
 						}
-				  };
+					};
 			template = forInteractiveSend(
 				unhex(id),
 				amount,
@@ -1603,7 +1603,7 @@ export class Freighter {
 						: {
 								skipChainVerificationForFinalProof: true,
 								skipTimeLockValidationForFinalProof: true
-						  }
+							}
 				);
 				out.push({
 					output: pkt.outputs[outIndex],
@@ -1696,18 +1696,18 @@ export class Freighter {
 			const anchor = output.anchorOutputBip32Derivation[0];
 			const scriptKeyDescriptor = script
 				? keyRecord(fromPsbtKeyDescriptor(script))
-				: received?.scriptKey ?? existing?.scriptKeyDescriptor;
+				: (received?.scriptKey ?? existing?.scriptKeyDescriptor);
 			const anchorKeyDescriptor = anchor
 				? keyRecord(fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor)))
 				: received?.anchorKey;
 			const owned = !!scriptKeyDescriptor && !!anchorKeyDescriptor;
 			const scriptKeyTweak = output.scriptKey.tweakedScriptKey?.tweak.length
 				? hex(output.scriptKey.tweakedScriptKey.tweak)
-				: existing?.scriptKeyTweak ??
-				  (received &&
-				  decodeAddress(received.address).version === AddressVersion.V2
+				: (existing?.scriptKeyTweak ??
+					(received &&
+					decodeAddress(received.address).version === AddressVersion.V2
 						? hex(uniqueScriptKeyTweak(assetId(proof.asset)))
-						: undefined);
+						: undefined));
 			records.push({
 				...locator,
 				name: proof.asset.genesis.tag,
@@ -1846,7 +1846,7 @@ export class Freighter {
 		const assets = locator
 			? [await this.asset(locator)].filter(
 					(a): a is OwnedAssetRecord => a !== undefined
-			  )
+				)
 			: await queryAssets(this.stores.assets, { unspentOnly: true });
 		for (const a of assets) {
 			const id = recordKey(a);
@@ -1919,7 +1919,7 @@ export class Freighter {
 				);
 			const bytes = f.file
 				? unhex(f.file)
-				: (await get()) ?? fail(E.ProofNotFound, recordKey(f.locator));
+				: ((await get()) ?? fail(E.ProofNotFound, recordKey(f.locator)));
 			const file = decodeFile(bytes);
 			const moved = await repair.file(file);
 			// A dropped file is read back from the proof store, where the pass
@@ -2085,7 +2085,7 @@ export class Freighter {
 						? taprootOutputKey(
 								ownership.scriptKey.pubKey,
 								ownership.scriptKeyTweak
-						  )
+							)
 						: bip86ScriptKey(ownership.scriptKey.pubKey)
 				)
 					.subarray(1)
@@ -2127,7 +2127,7 @@ export class Freighter {
 			type: p.asset.genesis.type,
 			amount: p.asset.amount.toString(),
 			asset: hex(encodeAsset(p.asset)),
-			watchOnly: ownership ? false : prior?.watchOnly ?? true,
+			watchOnly: ownership ? false : (prior?.watchOnly ?? true),
 			spent:
 				!unspent || prior?.spent || isBurn(p.asset) || isUnSpendable(p.asset),
 			...(ownership
@@ -2137,7 +2137,7 @@ export class Freighter {
 						...(ownership.scriptKeyTweak
 							? { scriptKeyTweak: hex(ownership.scriptKeyTweak) }
 							: {})
-				  }
+					}
 				: {}),
 			scriptKeyType: recordScriptKeyType(
 				p.asset,
@@ -2338,7 +2338,7 @@ export class Freighter {
 											scriptKeyTweak: uniqueScriptKeyTweak(
 												unhex(f.locator.assetId)
 											)
-									  }
+										}
 									: {})
 							},
 							(r.groupProofs ?? []).map(unhex)
@@ -2429,7 +2429,7 @@ export class Freighter {
 			query.address !== undefined
 				? [await this.stores.receives.getReceive(query.address)].filter(
 						(r): r is ReceiveRecord => r !== undefined
-				  )
+					)
 				: await this.stores.receives.listReceives();
 		const out: ReceiveView[] = [];
 		for (const r of records) {

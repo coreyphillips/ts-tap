@@ -46,8 +46,8 @@ const run = (tc: any): Promise<void> => {
 		a.asset.amount < b.asset.amount
 			? -1
 			: a.asset.amount > b.asset.amount
-			? 1
-			: 0
+				? 1
+				: 0
 	);
 	return new Engine(
 		assetFromVector(tc.asset),

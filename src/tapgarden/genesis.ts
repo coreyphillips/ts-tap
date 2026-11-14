@@ -71,11 +71,11 @@ export const recordScriptKeyType = (
 									},
 									tweak: Buffer.from(scriptKeyTweak ?? '', 'hex')
 								}
-						  }
+							}
 						: {})
 				},
 				a
-		  );
+			);
 
 /** How the group witness of an asset is signed. */
 export interface GroupSigning {
@@ -133,13 +133,13 @@ const newGroupReveal = (
 				version: 0,
 				rawKey: g.key.pubKey,
 				tapscriptRoot: g.tapscriptRoot ?? Buffer.alloc(0)
-		  }
+			}
 		: newGroupKeyRevealV1(
 				NonSpendLeafVersion.Pedersen,
 				g.key.pubKey,
 				assetId,
 				g.tapscriptRoot
-		  );
+			);
 
 /**
  * The genesis asset of a seedling: its genesis at the batch's genesis point

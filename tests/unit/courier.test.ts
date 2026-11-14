@@ -476,7 +476,7 @@ describe('grouped asset proofs', () => {
 				method === 'POST' && url.includes('/group-key/')
 					? reply(200, {
 							asset_leaf: { proof: encodeProof(sampleProof()).toString('hex') }
-					  })
+						})
 					: undefined;
 			const warnings: unknown[] = [];
 			await service(server, warnings).deliverProof(loc, bytes);
