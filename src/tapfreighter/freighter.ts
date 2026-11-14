@@ -459,9 +459,9 @@ export class Freighter {
 	}
 	/**
 	 * Gives up on a parcel. One short of Broadcast is cancelled, as by
-	 * cancel(). One at Broadcast or WaitTxConf is abandoned only once a
-	 * transaction that is none of its versions has spent one of its asset
-	 * inputs and is minConfirmations deep, which needs the chain's
+	 * cancel(). One at Broadcast or WaitTxConf is abandoned only once every
+	 * version has an input spent by a transaction that is none of its
+	 * versions and is minConfirmations deep, which needs the chain's
 	 * confirmedSpend: until then a version could still confirm and move the
 	 * assets, and NotCancellable is thrown. Abandoning releases the asset
 	 * reservation, the fee inputs and the anchors protected for its outputs.
@@ -801,8 +801,8 @@ export class Freighter {
 		if (p.state !== SendState.WaitTxConf || outcome.kind === 'woken') return;
 		const versions = this.versions(p);
 		if (outcome.kind === 'conflict') {
-			// Checked again against every version stored now: an input only
-			// the watched versions shared does not stop a later one confirming.
+			// Checked again against every version stored now: one added since
+			// the wait began may still confirm.
 			const conflict = await findConflict(
 				this.cfg.chain,
 				versions.map((v) => decodeTx(unhex(v.signedTx))),

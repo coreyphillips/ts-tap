@@ -376,10 +376,11 @@ export class Minter {
 
 	/**
 	 * Gives up on a batch. One whose genesis transaction is not yet signed is
-	 * cancelled, as by cancel(). A signed one is abandoned only once a
-	 * transaction that is none of its versions has spent the genesis point
-	 * and is minConfirmations deep, which needs the chain's confirmedSpend:
-	 * until then a version could still confirm, and NotCancellable is thrown.
+	 * cancelled, as by cancel(). A signed one is abandoned only once every
+	 * version has an input spent by a transaction that is none of its
+	 * versions and is minConfirmations deep, which needs the chain's
+	 * confirmedSpend: until then a version could still confirm, and
+	 * NotCancellable is thrown.
 	 * An abandoned batch's fee inputs are released. A batch waiting to confirm
 	 * is abandoned on its own when such a spend appears. Abandoning twice
 	 * repeats only the release.
@@ -735,8 +736,8 @@ export class Minter {
 		if (b.state !== BatchState.Broadcast || outcome.kind === 'woken') return;
 		const versions = this.versions(b);
 		if (outcome.kind === 'conflict') {
-			// Checked again against every version stored now: an input only
-			// the watched versions shared does not stop a later one confirming.
+			// Checked again against every version stored now: one added since
+			// the wait began may still confirm.
 			const conflict = await findConflict(
 				this.cfg.chain,
 				versions.map((v) => decodeTx(unhex(v.signedTx))),

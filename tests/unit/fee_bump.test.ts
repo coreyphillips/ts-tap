@@ -628,6 +628,37 @@ describe('fee bumping', () => {
 		await expectProvenIn(e, await done, replacement);
 	});
 
+	it('abandons a send once a conflict spent a fee input of every version', async () => {
+		const e = await setup();
+		e.wallet.feeInput = true;
+		const { sent, done } = await stuck(e);
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		const bumped = await e.freighter.bumpFee(sent.id, 3);
+		const replacement = decodeTx(Buffer.from(bumped.signedTx!, 'hex'));
+		const conflict = {
+			txid: hash('conflict'),
+			height: await e.chain.currentHeight()
+		};
+		for (const tx of [original, replacement])
+			e.chain.spends.set(
+				formatOutPoint(tx.txIn[tx.txIn.length - 1].prevOut),
+				conflict
+			);
+		try {
+			await done;
+			expect.fail('completed');
+		} catch (error) {
+			expect(isTapError(error, TapfreighterErrorCode.ParcelAbandoned)).to.equal(
+				true
+			);
+		}
+		expect((await e.freighter.getParcel(sent.id)).state).to.equal(
+			SendState.Abandoned
+		);
+		const assets = await e.minter.listAssets();
+		expect(assets.every((a) => a.reservedBy === undefined)).to.equal(true);
+	});
+
 	it('abandons a send whose rebroadcast a confirmed conflict rejects', async () => {
 		const e = await setup();
 		e.chain.hold = true;

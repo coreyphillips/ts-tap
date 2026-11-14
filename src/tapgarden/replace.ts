@@ -52,9 +52,11 @@ export const sharedInputSpent = async (
 
 /**
  * The txid (hash byte order, hex) of a transaction that is none of
- * `versions`, spent an input every version spends, and is `depth` deep.
- * Every version then conflicts with the chain and none can confirm. Always
- * undefined for a chain without confirmedSpend.
+ * `versions` and is `depth` deep, once every version has an input spent by
+ * such a transaction. The inputs need not be shared: versions funded by
+ * different fee inputs can each lose one to the same or different spends.
+ * No version can confirm then. Always undefined for a chain without
+ * confirmedSpend.
  */
 export const findConflict = async (
 	chain: ChainBridge,
@@ -64,17 +66,33 @@ export const findConflict = async (
 ): Promise<string | undefined> => {
 	if (!chain.confirmedSpend || versions.length === 0) return undefined;
 	const ours = new Set(versions.map((v) => txid(v).toString('hex')));
+	const spends = new Map<
+		string,
+		Promise<{ txid: Buffer; height: number } | undefined>
+	>();
 	let tip: number | undefined;
-	for (const op of sharedInputs(versions)) {
-		const spend = await chain.confirmedSpend(op, scripts.get(outPointKey(op)));
-		if (!spend) continue;
-		const id = spend.txid.toString('hex');
-		// One of ours confirmed: its own wait reports it.
-		if (ours.has(id)) return undefined;
-		tip ??= await chain.currentHeight();
-		if (tip - spend.height + 1 >= depth) return id;
+	let found: string | undefined;
+	for (const v of versions) {
+		let dead: string | undefined;
+		for (const { prevOut: op } of v.txIn) {
+			const key = outPointKey(op);
+			if (!spends.has(key))
+				spends.set(key, chain.confirmedSpend(op, scripts.get(key)));
+			const spend = await spends.get(key);
+			if (!spend) continue;
+			const id = spend.txid.toString('hex');
+			// One of ours confirmed: its own wait reports it.
+			if (ours.has(id)) return undefined;
+			tip ??= await chain.currentHeight();
+			if (tip - spend.height + 1 >= depth) {
+				dead = id;
+				break;
+			}
+		}
+		if (!dead) return undefined;
+		found ??= dead;
 	}
-	return undefined;
+	return found;
 };
 
 /**
