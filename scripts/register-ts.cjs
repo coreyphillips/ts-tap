@@ -1,6 +1,8 @@
 /*
  * Runs .ts files as CommonJS through TypeScript's own transpiler, for mocha,
  * the examples and scripts. Load it with `node -r` or mocha's `--require`.
+ * TypeScript 7 has no transpiler API, so this uses the 6.x one from
+ * tools/typescript6.
  *
  * tsx and other esbuild-based runners turn every export into a getter. c8
  * counts each getter nothing reads as an uncovered function, which takes
@@ -12,7 +14,7 @@
  */
 const fs = require('fs');
 const Module = require('module');
-const ts = require('typescript');
+const ts = require('@ts-tap/typescript6');
 
 const configFile =
 	process.env.TS_REGISTER_PROJECT ??

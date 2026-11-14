@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const childProcess = require('child_process');
-const ts = require('typescript');
+const ts = require('@ts-tap/typescript6');
 const root = path.resolve(__dirname, '..');
 const source = ts.createSourceFile(
 	'address_create.test.ts',

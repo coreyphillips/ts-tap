@@ -50,8 +50,9 @@ updates:
       - dependency-name: '@types/node'
         update-types:
           - version-update:semver-major
-      # A major needs a typescript-eslint release whose peer range accepts it,
-      # and usually tsconfig.json and scripts/register-ts.cjs changes too.
+      # A major usually needs tsconfig changes. This rule also keeps
+      # tools/typescript6 on 6.x, since TypeScript 7 has no compiler API for
+      # it to provide.
       - dependency-name: 'typescript'
         update-types:
           - version-update:semver-major

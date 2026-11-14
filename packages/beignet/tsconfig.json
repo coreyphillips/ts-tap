@@ -1,9 +1,16 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": {
+    "moduleResolution": "bundler",
+    // Beignet 0.36.1 ships stray electrum.js and transaction.js beside the
+    // electrum/ and transaction/ declaration folders in dist/types. Without
+    // "/index" first, "../electrum" resolves to the .js file and Wallet's
+    // electrum and transaction members become any.
+    "moduleSuffixes": ["/index", ""],
     "rootDir": "src",
     "outDir": "dist",
-    "declarationDir": "dist"
+    "declarationDir": "dist",
+    "types": ["node"]
   },
   "include": ["src/**/*.ts"],
   "exclude": ["node_modules", "dist", "tests"]

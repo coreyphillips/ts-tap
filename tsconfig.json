@@ -3,10 +3,14 @@
     "module": "commonjs",
     "esModuleInterop": true,
     "target": "es2020",
-    "moduleResolution": "node",
+    // "node" (node10) is gone in TypeScript 7. "bundler" is the one left that
+    // pairs with "module": "commonjs"; "node16" would turn dynamic import()
+    // into a native ESM import in the emitted code.
+    "moduleResolution": "bundler",
     "sourceMap": true,
     // Embed the sources: src/ is not part of the published packages.
     "inlineSources": true,
+    "rootDir": "./src",
     "declarationDir": "./dist/types",
     "outDir": "./dist",
     "removeComments": false,
@@ -26,7 +30,9 @@
     "skipLibCheck": true,
     // No "dom": browser-only APIs should fail to compile. Node built-in
     // imports are kept out of src/ by eslint and tests/unit/runtime.test.ts.
-    "lib": ["es2020", "es2022.error"]
+    "lib": ["es2020", "es2022.error"],
+    // src/ uses Buffer, so it needs Node's globals.
+    "types": ["node"]
   },
   "include": ["src/**/*.ts"],
   "exclude": ["./tests/", "node_modules", "./dist/"]
