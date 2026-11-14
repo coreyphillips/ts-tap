@@ -284,6 +284,46 @@ const expectProvenIn = async (
 	).to.deep.equal([600n]);
 };
 
+/** Fails the next save of TransferProofs, after the output records are stored. */
+const failProofsSave = (e: Awaited<ReturnType<typeof setup>>): void => {
+	const parcels = e.cfg.stores.parcels;
+	const put = parcels.putParcel.bind(parcels);
+	parcels.putParcel = async (p): Promise<void> => {
+		if (p.state !== SendState.TransferProofs) return put(p);
+		parcels.putParcel = put;
+		throw new Error('disk full');
+	};
+};
+
+/** Fails the next save of Finalized, after the minted records are stored. */
+const failFinalizedSave = (e: Awaited<ReturnType<typeof setup>>): void => {
+	const batches = e.cfg.stores.batches;
+	const put = batches.putBatch.bind(batches);
+	batches.putBatch = async (b): Promise<void> => {
+		if (b.state !== BatchState.Finalized) return put(b);
+		batches.putBatch = put;
+		throw new Error('disk full');
+	};
+};
+
+const expectDiskFull = async (wait: Promise<unknown>): Promise<void> => {
+	try {
+		await wait;
+		expect.fail('completed');
+	} catch (error) {
+		expect((error as Error).message).to.equal('disk full');
+	}
+};
+
+/** The anchors of the batch's records that count in balances. */
+const liveMinted = async (
+	e: Awaited<ReturnType<typeof setup>>,
+	batchId: string
+): Promise<string[]> =>
+	(await e.minter.listAssets())
+		.filter((a) => a.batchId === batchId && !a.spent && !a.spentExternally)
+		.map((a) => a.anchorOutPoint);
+
 describe('fee bumping', () => {
 	it('replaces a stuck send and proves the replacement once it confirms', async () => {
 		const e = await setup();
@@ -365,6 +405,59 @@ describe('fee bumping', () => {
 		e.chain.allow(replacement);
 		const p = await e.freighter.waitForConfirmation(sent.id);
 		await expectProvenIn(e, p, replacement);
+	});
+
+	it('keeps the outputs of a version that confirms again after a second reorg', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		const bumped = await e.freighter.bumpFee(sent.id, 5);
+		const replacement = decodeTx(Buffer.from(bumped.signedTx!, 'hex'));
+		failProofsSave(e);
+		e.chain.allow(original);
+		await expectDiskFull(e.freighter.waitForConfirmation(sent.id));
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		failProofsSave(e);
+		e.chain.allow(replacement);
+		await expectDiskFull(e.freighter.waitForConfirmation(sent.id));
+		e.chain.reorgOut(replacement);
+		e.chain.forbid(replacement);
+		e.chain.allow(original);
+		const p = await e.freighter.waitForConfirmation(sent.id);
+		await expectProvenIn(e, p, original);
+	});
+
+	it('drops the outputs a reorged version stored when its send is abandoned', async () => {
+		const e = await setup();
+		e.chain.hold = true;
+		const sent = await e.freighter.send({
+			addresses: [await address(e, 400n)],
+			feeRate: 1
+		});
+		const original = decodeTx(Buffer.from(sent.signedTx!, 'hex'));
+		failProofsSave(e);
+		e.chain.allow(original);
+		await expectDiskFull(e.freighter.waitForConfirmation(sent.id));
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		e.chain.spends.set(formatOutPoint(original.txIn[0].prevOut), {
+			txid: hash('conflict'),
+			height: await e.chain.currentHeight()
+		});
+		try {
+			await e.freighter.waitForConfirmation(sent.id);
+			expect.fail('completed');
+		} catch (error) {
+			expect(isTapError(error, TapfreighterErrorCode.ParcelAbandoned)).to.equal(
+				true
+			);
+		}
+		expect(await e.freighter.listBalances()).to.deep.equal([]);
 	});
 
 	it('finds a version a restarted freighter did not wait on', async () => {
@@ -762,12 +855,63 @@ describe('mint fee bumping', () => {
 		e.chain.forbid(original);
 		e.chain.allow(replacement);
 		await e.minter.waitForConfirmation(batchId);
-		const minted = (await e.minter.listAssets()).filter(
-			(a) => a.batchId === batchId && !a.spent
-		);
-		expect(minted.map((a) => a.anchorOutPoint)).to.deep.equal([
+		expect(await liveMinted(e, batchId)).to.deep.equal([
 			formatOutPoint({ hash: txid(replacement), index: 0 })
 		]);
+	});
+
+	it('keeps the records of a version that finalizes again after a second reorg', async () => {
+		const { e, batchId } = await sentMint();
+		const signed = async (): Promise<MsgTx> =>
+			decodeTx(
+				Buffer.from(
+					(await e.minter.getBatch(batchId)).genesis!.signedTx!,
+					'hex'
+				)
+			);
+		const original = await signed();
+		await e.minter.bumpFee(batchId, 4);
+		const replacement = await signed();
+		failFinalizedSave(e);
+		e.chain.allow(original);
+		await expectDiskFull(e.minter.waitForConfirmation(batchId));
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		failFinalizedSave(e);
+		e.chain.allow(replacement);
+		await expectDiskFull(e.minter.waitForConfirmation(batchId));
+		e.chain.reorgOut(replacement);
+		e.chain.forbid(replacement);
+		e.chain.allow(original);
+		const result = await e.minter.waitForConfirmation(batchId);
+		expect(result.anchorOutPoint.hash.equals(txid(original))).to.equal(true);
+		expect(await liveMinted(e, batchId)).to.deep.equal([
+			formatOutPoint({ hash: txid(original), index: 0 })
+		]);
+	});
+
+	it('drops the records a reorged version stored when its batch is abandoned', async () => {
+		const { e, batchId } = await sentMint();
+		const b = await e.minter.getBatch(batchId);
+		const original = decodeTx(Buffer.from(b.genesis!.signedTx!, 'hex'));
+		failFinalizedSave(e);
+		e.chain.allow(original);
+		await expectDiskFull(e.minter.waitForConfirmation(batchId));
+		e.chain.reorgOut(original);
+		e.chain.forbid(original);
+		e.chain.spends.set(formatOutPoint(original.txIn[0].prevOut), {
+			txid: hash('other'),
+			height: await e.chain.currentHeight()
+		});
+		try {
+			await e.minter.waitForConfirmation(batchId);
+			expect.fail('minted');
+		} catch (error) {
+			expect(isTapError(error, TapgardenErrorCode.BatchAbandoned)).to.equal(
+				true
+			);
+		}
+		expect(await liveMinted(e, batchId)).to.deep.equal([]);
 	});
 
 	it('reports a failure to protect the anchor when a bumped batch resumes', async () => {

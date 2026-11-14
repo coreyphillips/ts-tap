@@ -659,10 +659,13 @@ export class Freighter {
 	/**
 	 * Releases what an abandoned parcel held. Its asset inputs that the
 	 * conflict spent are marked spentExternally, and the rest are free again.
+	 * Records of its outputs, stored before a reorg undid their version, are
+	 * marked spentExternally too.
 	 */
 	private async release(p: SendParcel): Promise<SendParcel> {
 		await this.locked(async () => {
 			await this.reservations().releaseAssets(p.id);
+			await this.hideOutputs(p, this.versions(p));
 			const held = await this.heldAnchors(p.id);
 			const checked = new Set<string>();
 			for (const pkt of this.packets(p))
@@ -1600,7 +1603,7 @@ export class Freighter {
 		}
 		// Verify every output before changing any balance. Repeating these
 		// idempotent writes after a crash is safe.
-		await this.dropReplaced(p);
+		await this.hideOutputs(p, p.replaced ?? []);
 		for (const f of proofs)
 			await this.stores.proofs.putProofFile(
 				f.locator.assetId,
@@ -1627,24 +1630,24 @@ export class Freighter {
 		return true;
 	}
 	/**
-	 * Marks spent the records of every other version's outputs. They exist
-	 * only when a reorg undid that version's confirmation partway through
-	 * storing its proofs, and would otherwise count as a second copy of the
-	 * outputs. Run under the wallet lock.
+	 * Takes out of balances the records at these versions' outputs. They
+	 * exist only when a reorg undid that version's confirmation partway
+	 * through storing its proofs. They are marked spentExternally, not spent,
+	 * because the store never clears spent and the version may confirm again,
+	 * when storing its records clears the mark. Run under the wallet lock.
 	 */
-	private async dropReplaced(p: SendParcel): Promise<void> {
-		for (const v of p.replaced ?? []) {
+	private async hideOutputs(
+		p: SendParcel,
+		versions: readonly { signedTx: string }[]
+	): Promise<void> {
+		for (const v of versions) {
 			const hash = txid(decodeTx(unhex(v.signedTx)));
 			for (const pkt of this.packets(p))
 				for (const o of pkt.outputs)
-					for (const a of await queryAssets(this.stores.assets, {
-						anchorOutPoint: formatOutPoint({
-							hash,
-							index: o.anchorOutputIndex
-						}),
-						unspentOnly: true
-					}))
-						await this.stores.assets.putAsset({ ...a, spent: true });
+					await this.markSpentExternally(
+						formatOutPoint({ hash, index: o.anchorOutputIndex }),
+						true
+					);
 		}
 	}
 	private async deliver(p: SendParcel): Promise<void> {

@@ -412,8 +412,7 @@ export class Minter {
 					);
 				return this.giveUp(b, conflict!);
 			}
-			await this.cfg.wallet.releaseFunding?.(`mint:${batchId}`);
-			return b;
+			return this.release(b);
 		});
 	}
 
@@ -423,8 +422,40 @@ export class Minter {
 		b.conflict = displayTxid(conflict);
 		await this.save(b);
 		this.wakers.wake(b.id);
+		return this.release(b);
+	}
+
+	/**
+	 * Releases an abandoned batch's fee inputs, and takes out of balances the
+	 * records stored before a reorg undid their version.
+	 */
+	private async release(b: MintBatch): Promise<MintBatch> {
+		await this.hideRecords(b, this.versions(b));
 		await this.cfg.wallet.releaseFunding?.(`mint:${b.id}`);
 		return b;
+	}
+
+	/**
+	 * Marks spentExternally the records at these versions' anchors, which
+	 * exist only when a reorg undid that version's confirmation partway
+	 * through finalizing. Not spent, because the store never clears spent
+	 * and the version may confirm again, when finalizing clears the mark.
+	 */
+	private async hideRecords(
+		b: MintBatch,
+		versions: readonly { signedTx: string }[]
+	): Promise<void> {
+		const g = this.genesisOf(b);
+		for (const v of versions)
+			for (const a of await queryAssets(this.stores.assets, {
+				anchorOutPoint: formatOutPoint({
+					hash: txid(decodeTx(unhex(v.signedTx))),
+					index: g.anchorOutputIndex
+				}),
+				unspentOnly: true
+			}))
+				if (!a.spentExternally)
+					await this.stores.assets.putAsset({ ...a, spentExternally: true });
 	}
 
 	/**
@@ -1119,18 +1150,7 @@ export class Minter {
 		});
 
 		const anchorOutPoint = this.anchorOutPoint(b);
-		// Records at another version's anchor exist only when a reorg undid
-		// that version's confirmation partway through this step, and would
-		// otherwise count as a second copy of the minted assets.
-		for (const v of g.replaced ?? [])
-			for (const a of await queryAssets(this.stores.assets, {
-				anchorOutPoint: formatOutPoint({
-					hash: txid(decodeTx(unhex(v.signedTx))),
-					index: g.anchorOutputIndex
-				}),
-				unspentOnly: true
-			}))
-				await this.stores.assets.putAsset({ ...a, spent: true });
+		await this.hideRecords(b, g.replaced ?? []);
 		for (const grp of g.newGroups) await this.stores.assets.putGroup(grp);
 		for (const { proof, file, scriptKey } of minted) {
 			const a = proof.asset;
@@ -1149,6 +1169,7 @@ export class Minter {
 			);
 			await this.stores.assets.putAsset({
 				...existing,
+				spentExternally: undefined,
 				assetId: id,
 				scriptKey: hex(a.scriptKey),
 				name: a.genesis.tag,
