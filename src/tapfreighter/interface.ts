@@ -1,5 +1,7 @@
 import type { TapAddress, NewAddressParams, TapNetwork } from '../address';
-import type { OutPoint } from '../asset/types';
+import type { Genesis, OutPoint } from '../asset/types';
+import type { IssuanceRef } from '../courier/interface';
+import type { MetaReveal } from '../proof/meta';
 import type { KeyDescriptor, KeyRing, AssetSigner } from '../keychain';
 import type { AnchorBlock } from '../proof/create';
 import type { MsgTx } from '../proof/tx';
@@ -111,6 +113,8 @@ export interface FlowCourier {
 	): Promise<void>;
 	receiveProof(locator: ProofLocator): Promise<Buffer>;
 	receiveGroupProof?(groupKey: string): Promise<Buffer>;
+	/** Needed by {@link AssetLookupRequest} for an asset the wallet does not hold. */
+	receiveIssuanceProof?(ref: IssuanceRef): Promise<Buffer>;
 	deliverProofs?(
 		proofs: { locator: ProofLocator; file: Buffer }[],
 		address: TapAddress
@@ -374,6 +378,56 @@ export type CreateAddressRequest = Omit<
 	NewAddressParams,
 	'scriptKey' | 'internalKey' | 'hrp'
 > & { hrp?: string };
+
+/** Names the asset to look up: give `assetId` or `groupKey`, not both. */
+export interface AssetLookupRequest {
+	/** 32-byte asset ID. */
+	assetId?: Buffer;
+	/**
+	 * 33-byte tweaked group key. Looks up the issuance that created the
+	 * group, which is what a V2 address for the whole group needs.
+	 */
+	groupKey?: Buffer;
+	/**
+	 * The universe to ask when the wallet holds no proof of the asset: a
+	 * courier URI the `courier` option resolves, usually the one the address
+	 * will name. Without it only the wallet's own proofs are consulted.
+	 */
+	proofCourierAddr?: string;
+}
+
+/**
+ * An asset as its verified issuance proof describes it. `genesis` and
+ * `groupKey` are what {@link CreateAddressRequest} takes.
+ */
+export interface AssetIssuance {
+	assetId: Buffer;
+	/** The genesis the asset ID commits to. */
+	genesis: Genesis;
+	/** The asset's name, its genesis tag. */
+	name: string;
+	/** An `asset.AssetType`: Normal or Collectible. */
+	type: number;
+	/** 33-byte tweaked group key, for an asset in a group. */
+	groupKey?: Buffer;
+	/** The metadata the genesis commits to, when it has any. */
+	meta?: MetaReveal;
+	/** Decimal places to show amounts with, 0 when the issuer set none. */
+	decimalDisplay: number;
+	/** Units this issuance created. Others into the same group are not counted. */
+	issued: bigint;
+	/** `txid:index` of the output the asset was issued to. */
+	anchorOutPoint: string;
+	/** Height of the block holding the issuance. */
+	blockHeight: number;
+	/** The issuance proof, as a file of that one proof. */
+	proofFile: Buffer;
+	/**
+	 * Where the proof came from: one of the wallet's own files, verified when
+	 * it was stored, or a universe, verified by this lookup.
+	 */
+	source: 'wallet' | 'universe';
+}
 export interface SendRequest {
 	addresses: TapAddress[];
 	/** Required for amount-zero V2 addresses, one amount per address. */

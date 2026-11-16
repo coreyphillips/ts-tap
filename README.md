@@ -82,6 +82,10 @@ For sends and receives, configure a courier as shown in
 [`examples/helpers.ts`](examples/helpers.ts). A courier URI names tapd's gRPC
 port, so the application must map it to a REST endpoint; see
 [courier endpoints](docs/beignet.md#courier-endpoints-grpc-versus-rest).
+To receive an asset the wallet has never held, `freighter.lookupAsset`
+fetches and verifies its issuance from a universe by asset ID or group key
+and returns the genesis an address needs; see
+[receiving an asset the wallet has never held](docs/beignet.md#receiving-an-asset-the-wallet-has-never-held).
 The complete workflows are in
 [`examples/run.ts`](examples/run.ts), with the integration and persistence
 contract in the [Beignet walkthrough](docs/beignet.md).
@@ -148,6 +152,12 @@ titles; `examples/run.ts` and `examples/interop.cjs` run under
   moving it, and `proof.verifyOwnership` checks one. Shown by the
   "tapfreighter ownership proofs" suite, and by `examples/interop.cjs`, where
   each side verifies the other's proof.
+- Receiving an asset known only by its asset ID or group key:
+  `Freighter.lookupAsset` fetches the issuance proof from a universe,
+  verifies it against the wallet's chain, and returns the genesis an address
+  needs. Shown by the "tapfreighter asset lookup" suite, "receiveIssuanceProof"
+  in `tests/unit/courier.test.ts`, and `examples/interop.cjs`, where the
+  wallet learns two tapd-minted assets from their IDs before receiving them.
 - Universe proof publication and retrieval, authenticated mailbox challenge
   signing, V2 send fragments and XChaCha20-Poly1305 ECIES using an injected
   AEAD. The adapter supplies Beignet's cryptography. Shown by

@@ -26,8 +26,8 @@ import {
 	encodeGenesis
 } from '../asset/codec';
 import { assetId } from '../asset/commitment';
-import { formatOutPoint, parseOutPoint } from '../asset/genesis';
-import { isBurn, isUnSpendable } from '../asset/predicates';
+import { formatOutPoint, genesisId, parseOutPoint } from '../asset/genesis';
+import { isBurn, isGenesisAsset, isUnSpendable } from '../asset/predicates';
 import { TapCommitment } from '../commitment/tap-commitment';
 import { fromPsbtKeyDescriptor, toPsbtKeyDescriptor } from '../keychain';
 import { networkActivationHeight } from '../proof/activation';
@@ -94,7 +94,7 @@ import {
 	type GroupView,
 	type UtxoView
 } from '../tapgarden/views';
-import type { MetaReveal } from '../proof/meta';
+import { displayDecimals, type MetaReveal } from '../proof/meta';
 import {
 	decodePacket,
 	encodePacket,
@@ -153,6 +153,8 @@ import {
 import {
 	ReceiveState,
 	SendState,
+	type AssetIssuance,
+	type AssetLookupRequest,
 	type BurnRequest,
 	type CoinSelection,
 	type ConsolidateRequest,
@@ -176,6 +178,25 @@ import {
 
 const hex = (b: Buffer): string => b.toString('hex');
 const unhex = (s: string): Buffer => Buffer.from(s, 'hex');
+
+const issuanceOf = (
+	p: Proof,
+	file: File,
+	source: AssetIssuance['source']
+): AssetIssuance => ({
+	assetId: genesisId(p.asset.genesis),
+	genesis: p.asset.genesis,
+	name: p.asset.genesis.tag,
+	type: p.asset.genesis.type,
+	...(p.asset.groupKey ? { groupKey: p.asset.groupKey.groupPubKey } : {}),
+	...(p.metaReveal ? { meta: p.metaReveal } : {}),
+	decimalDisplay: displayDecimals(p.metaReveal),
+	issued: p.asset.amount,
+	anchorOutPoint: formatOutPoint(proofOutPoint(p)),
+	blockHeight: p.blockHeight,
+	proofFile: encodeFile(file),
+	source
+});
 const fail = (code: TapErrorCode, detail?: string): never => {
 	throw new TapError(code, detail);
 };
@@ -2444,6 +2465,78 @@ export class Freighter {
 	 */
 	fetchMeta(id: Buffer): Promise<MetaReveal | undefined> {
 		return fetchMeta(this.stores, id);
+	}
+	/**
+	 * Learns an asset from its issuance proof: the genesis and group key an
+	 * address for it needs, its name, type, metadata and decimal display. A
+	 * wallet that was only told an asset ID or a group key can then call
+	 * createAddress() with the `genesis` and `groupKey` returned.
+	 *
+	 * The wallet's own proof files are read first, so an asset it holds needs
+	 * no network. Otherwise the universe at `proofCourierAddr` is asked, and
+	 * the proof it returns is verified in full before anything in it is
+	 * believed: its block header against this wallet's chain, its merkle and
+	 * commitment proofs, the genesis and metadata against the asset ID, and
+	 * the group key against the group's own issuance. A universe can
+	 * therefore withhold an asset, but not describe one that was never
+	 * issued or change what one is called.
+	 *
+	 * Throws ProofNotFound when no source has the issuance, CourierRequired
+	 * when the courier cannot look one up, and InvalidProof for a proof that
+	 * is not the one asked for. A proof whose block this wallet's chain does
+	 * not hold fails verification: an issuance is in a universe before it is
+	 * mined, so look it up again once it has confirmed.
+	 */
+	async lookupAsset(req: AssetLookupRequest): Promise<AssetIssuance> {
+		const { assetId: id, groupKey } = req;
+		if (
+			(id === undefined) === (groupKey === undefined) ||
+			(id !== undefined && id.length !== 32) ||
+			(groupKey !== undefined && groupKey.length !== 33)
+		)
+			fail(E.InvalidRequest, 'a 32-byte asset ID or a 33-byte group key');
+		const named = (p: Proof): boolean =>
+			isGenesisAsset(p.asset) &&
+			(id !== undefined
+				? genesisId(p.asset.genesis).equals(id)
+				: p.groupKeyReveal !== undefined &&
+					p.asset.groupKey?.groupPubKey.equals(groupKey!) === true);
+
+		for (const a of await queryAssets(
+			this.stores.assets,
+			id !== undefined ? { assetId: hex(id) } : { groupKey: hex(groupKey!) }
+		)) {
+			const stored = await this.stores.proofs.getProofFile(
+				a.assetId,
+				a.scriptKey,
+				a.anchorOutPoint
+			);
+			if (!stored) continue;
+			const file = decodeFile(stored);
+			const first = fileProofAt(file, 0);
+			// Of a group, only the issuance that created it describes it.
+			if (named(first))
+				return issuanceOf(first, newFile(file.version, [first]), 'wallet');
+		}
+
+		if (req.proofCourierAddr === undefined)
+			fail(E.ProofNotFound, 'the wallet holds no proof of the asset');
+		const courier = this.courier(req.proofCourierAddr!);
+		if (!courier.receiveIssuanceProof)
+			fail(E.CourierRequired, 'a courier that looks up issuance proofs');
+		const lookup = courier.receiveIssuanceProof!.bind(courier);
+		const file = decodeFile(
+			await lookup(
+				id !== undefined ? { assetId: hex(id) } : { groupKey: hex(groupKey!) }
+			)
+		);
+		const p = fileProofAt(file, 0);
+		if (file.proofs.length !== 1 || !named(p))
+			fail(E.InvalidProof, 'not the issuance proof of the asset asked for');
+		// A later issuance into a group does not reveal the group key, so the
+		// group's own issuance is looked up and verified with it.
+		await this.verifyFiles([file], [], (key) => lookup({ groupKey: key }));
+		return issuanceOf(p, file, 'universe');
 	}
 	/** Sends and burns matching `query`, oldest first. getParcel() returns the stored record. */
 	async listTransfers(query: TransferQuery = {}): Promise<TransferView[]> {

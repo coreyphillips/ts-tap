@@ -266,3 +266,59 @@ export const getDecDisplay = (m: MetaReveal | undefined): number => {
 	}
 	return v;
 };
+
+/**
+ * The decimal display to show an asset with: the record if set, otherwise
+ * the `decimal_display` field of JSON metadata, otherwise 0. It never
+ * throws, because a proof still verifies when its metadata carries a value
+ * no wallet should scale by. tapd's DecDisplayOption gives the same answer
+ * for every value it accepts. Where it fails (a JSON value that is negative,
+ * fractional or above 12) and for a record above 12, this gives 0, which
+ * shows the asset in its base units.
+ */
+export const displayDecimals = (m: MetaReveal | undefined): number => {
+	let v: number;
+	try {
+		v = getDecDisplay(m);
+	} catch {
+		return 0;
+	}
+	return Number.isInteger(v) && v >= 0 && v <= MAX_DEC_DISPLAY ? v : 0;
+};
+
+/**
+ * The metadata as a JSON object, or undefined when it is not JSON or not an
+ * object. tapd reads only `decimal_display` from it. Every other field, such
+ * as a `ticker` or `description`, is the issuer's own convention: the asset
+ * ID commits to it, but nothing checks what it says.
+ */
+export const metaJson = (
+	m: MetaReveal | undefined
+): Record<string, unknown> | undefined => {
+	if (m?.type !== MetaType.Json) return undefined;
+	try {
+		return decodeMetaJson(m.data);
+	} catch {
+		return undefined;
+	}
+};
+
+/** How tapd shows an asset to a user. */
+export interface AssetDisplay {
+	/** The asset's name: its genesis tag, which the asset ID commits to. */
+	name: string;
+	/** Decimal places to show an amount with, see {@link displayDecimals}. */
+	decimalDisplay: number;
+}
+
+/**
+ * The name and decimal display of an asset from its genesis and meta reveal.
+ * tapd keeps no name in the metadata: an asset's name is its genesis tag.
+ */
+export const assetDisplay = (
+	genesis: { tag: string },
+	meta: MetaReveal | undefined
+): AssetDisplay => ({
+	name: genesis.tag,
+	decimalDisplay: displayDecimals(meta)
+});

@@ -126,6 +126,25 @@ async function runInterop() {
 		const nativeId = asset.genesisId(nativeGenesis).toString('hex');
 		console.log('Interop: ts-tap verified a tapd mint.');
 
+		// A wallet is usually told no more than an asset ID. It asks tapd's
+		// universe for the issuance and verifies it against the chain, and what
+		// it learns is all an address for the asset needs.
+		const known = await until('ts-tap asset lookup', () =>
+			adapter.freighter.lookupAsset({
+				assetId: bytes(native.asset_genesis.asset_id),
+				proofCourierAddr: COURIER_URI
+			})
+		);
+		assert.equal(known.source, 'universe');
+		assert.equal(known.assetId.toString('hex'), nativeId);
+		assert.deepEqual(known.genesis, nativeGenesis);
+		assert.equal(known.name, tag);
+		assert.equal(known.issued, 1000n);
+		assert.equal(known.groupKey, undefined);
+		console.log(
+			'Interop: Beignet/ts-tap learned a tapd asset from its asset ID alone.'
+		);
+
 		// Ownership proofs in both directions, each bound to a fresh challenge
 		// and rejected under another.
 		const challenge = randomBytes(32);
@@ -211,7 +230,7 @@ async function runInterop() {
 			);
 
 			const incoming = await adapter.freighter.createAddress({
-				genesis: nativeGenesis,
+				genesis: known.genesis,
 				amount: 100n,
 				version,
 				proofCourierAddr: uri
@@ -311,9 +330,30 @@ async function runInterop() {
 		const reissuedGenesis = proof.fileLastProof(
 			proof.decodeFile(await tapProof(reissued))
 		).asset.genesis;
-		const groupIncoming = await adapter.freighter.createAddress({
-			genesis: reissuedGenesis,
+		// The reissued asset reveals no group key. The lookup fetches the
+		// group's own issuance from the universe to verify the group with.
+		const knownReissue = await until('ts-tap grouped asset lookup', () =>
+			adapter.freighter.lookupAsset({
+				assetId: bytes(reissued.asset_genesis.asset_id),
+				proofCourierAddr: COURIER_URI
+			})
+		);
+		assert.deepEqual(knownReissue.genesis, reissuedGenesis);
+		assert.deepEqual(knownReissue.groupKey, bytes(tapdGroupKey));
+		const knownGroup = await adapter.freighter.lookupAsset({
 			groupKey: bytes(tapdGroupKey),
+			proofCourierAddr: COURIER_URI
+		});
+		assert.equal(
+			knownGroup.assetId.toString('hex'),
+			groupAnchor.asset_genesis.asset_id
+		);
+		console.log(
+			'Interop: Beignet/ts-tap learned a tapd group and an asset reissued into it.'
+		);
+		const groupIncoming = await adapter.freighter.createAddress({
+			genesis: knownReissue.genesis,
+			groupKey: knownReissue.groupKey,
 			amount: 100n,
 			version: 1,
 			proofCourierAddr: COURIER_URI

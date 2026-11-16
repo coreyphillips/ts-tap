@@ -45,6 +45,19 @@ published yet; both packages are at 0.0.1 and marked private.
   and `vsize`. All are optional, so an existing wallet keeps working, but a
   flow with a `maxFee` refuses a wallet that reports no `fee`. The Beignet
   adapter reports both and enforces the ceiling before it reserves a coin.
+- Receiving an unknown asset: `Freighter.lookupAsset({ assetId })` or
+  `({ groupKey })` returns the genesis and group key `createAddress` needs,
+  with the asset's name, type, metadata, decimal display and issued amount.
+  It reads the wallet's own proofs first. Otherwise it fetches the issuance
+  proof from the universe at `proofCourierAddr` and verifies it in full
+  against the wallet's chain source, including the group's own issuance for
+  an asset reissued into a group. Before, an address could only be created
+  from a genesis obtained some other way.
+  Couriers gain an optional `receiveIssuanceProof({ assetId } | { groupKey })`,
+  implemented by `UniverseRpcCourier` over tapd's universe REST API and by
+  `MemoryCourier`. It asks once instead of retrying on the delivery backoff.
+  `proof.displayDecimals`, `proof.metaJson` and `proof.assetDisplay` read
+  how to show an asset from its meta reveal without throwing.
 - V2 receives: a fixed-amount receive that has only part of a payment's
   proofs now keeps them and fetches the rest on the next `receive()` or
   `resumeReceives()`. Before, it failed with `ERR_TAPFREIGHTER_INVALID_PROOF`
