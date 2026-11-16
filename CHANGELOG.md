@@ -5,6 +5,17 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, a payment hash made here is never called someone
+  else's: the engine keeps an invoice past its expiry and checks no expiry
+  on receive, so once the record of an asset invoice was pruned, plain
+  Bitcoin could settle the invoice at its face. The hash of a pruned record
+  now stays on record for good, with how the invoice ended, and every HTLC
+  for it is refused with `ERR_BEIGNET_LN_INVOICE_EXPIRED`. The window in
+  which the engine had an invoice and the library no record of it is
+  closed as well: a row naming the quote is written before the engine is
+  asked, an HTLC for an engine invoice that names that quote's hint is
+  treated as the asset invoice it is, and the record is written then or on
+  the next `resume()`. `IAssetNode` gains the optional `listInvoices`.
 - Asset Lightning, what an invoice is paid with: an invoice no longer
   reads paid in full for fewer units than it asked for. `quoteInvoice`
   refuses, with the new `ERR_BEIGNET_LN_RATE_TOO_COARSE`, a rate of the

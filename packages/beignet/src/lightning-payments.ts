@@ -241,6 +241,29 @@ const peerKey = (peer: string): Buffer => Buffer.from(peer, 'hex');
 const randomBytes = (length: number): Uint8Array =>
 	globalThis.crypto.getRandomValues(new Uint8Array(length));
 const { OFFERED, RECEIVED } = native.channel.HtlcDirection;
+/**
+ * The payment hash of every invoice whose record was pruned, kept for good
+ * with how the invoice ended. The engine keeps an invoice past its expiry,
+ * looks at no expiry when an HTLC arrives and has no call that removes an
+ * invoice, so a hash made here is never again called someone else's.
+ */
+const GONE_PREFIX = 'tap/channel/v1/invoice-gone/';
+/**
+ * An invoice that is being made, by the quote it is made under: written
+ * before the engine is asked for the invoice, since only the engine's
+ * answer gives the payment hash the record is kept under.
+ */
+const MAKING_PREFIX = 'tap/channel/v1/invoice-making/';
+interface MakingRow {
+	peer: string;
+	quoteId: string;
+	scid: string;
+	asset: { assetId: string } | { groupKey: string };
+	amount: string;
+	milliSatoshi: string;
+	expiresAt: string;
+	rate: { coefficient: string; scale: number };
+}
 /** What each HTLC brought an invoice made here, by payment hash. */
 const RECEIVED_PREFIX = 'tap/channel/v1/received/';
 
@@ -278,6 +301,8 @@ export class AssetPayments {
 	private readonly now: () => bigint;
 	private readonly random: (length: number) => Uint8Array;
 	private readonly retention: bigint;
+	/** The quotes an invoice is being made under in a call that has not returned. */
+	private readonly making = new Set<string>();
 
 	constructor(private readonly options: AssetPaymentsOptions) {
 		this.now =
@@ -432,6 +457,76 @@ export class AssetPayments {
 		);
 	}
 
+	private gone(paymentHash: Buffer): boolean {
+		return this.options.store.transaction(
+			(tx) => tx.get(GONE_PREFIX + paymentHash.toString('hex')) !== undefined
+		);
+	}
+
+	private makings(): MakingRow[] {
+		return this.options.store.transaction((tx) =>
+			tx.keys(MAKING_PREFIX).map((key) => JSON.parse(tx.get(key)!) as MakingRow)
+		);
+	}
+
+	/** Whether `bolt11` is the invoice `row` was written for: it names the quote's own hint. */
+	private madeFor(row: MakingRow, bolt11: string | undefined): boolean {
+		if (typeof bolt11 !== 'string') return false;
+		const hints = native.invoice.decode(bolt11).routingHints ?? [];
+		return hints.some((path) =>
+			path.some(
+				(hop) =>
+					Buffer.from(hop.shortChannelId).toString('hex') === row.scid &&
+					Buffer.from(hop.pubkey).toString('hex') === row.peer
+			)
+		);
+	}
+
+	/** Writes the record a making row stands for, under the hash the engine gave. */
+	private keep(row: MakingRow, paymentHash: Buffer): lightning.AssetInvoice {
+		const invoice: lightning.AssetInvoice = {
+			paymentHash: Buffer.from(paymentHash),
+			asset:
+				'assetId' in row.asset
+					? { assetId: Buffer.from(row.asset.assetId, 'hex') }
+					: { groupKey: Buffer.from(row.asset.groupKey, 'hex') },
+			amount: BigInt(row.amount),
+			milliSatoshi: BigInt(row.milliSatoshi),
+			expiresAt: BigInt(row.expiresAt),
+			quotes: [
+				{
+					peer: Buffer.from(row.peer, 'hex'),
+					id: Buffer.from(row.quoteId, 'hex'),
+					rate: {
+						coefficient: BigInt(row.rate.coefficient),
+						scale: row.rate.scale
+					}
+				}
+			]
+		};
+		this.invoices.put(invoice);
+		this.options.store.transaction((tx) =>
+			tx.remove(MAKING_PREFIX + row.quoteId)
+		);
+		return invoice;
+	}
+
+	/**
+	 * The record of an invoice the engine made for this wallet when the
+	 * record itself was never written: the write failed, or the process
+	 * stopped between the two. Found by the row written before the engine
+	 * was asked. A throw refuses the HTLC: while an invoice is being made,
+	 * a hash is not called someone else's unless that can be read.
+	 */
+	private adopt(paymentHash: Buffer): lightning.AssetInvoice | undefined {
+		const rows = this.makings();
+		if (!rows.length) return undefined;
+		const kept = this.requireNode().getInvoice(paymentHash.toString('hex'));
+		if (!kept) return undefined;
+		const row = rows.find((made) => this.madeFor(made, kept.bolt11));
+		return row ? this.keep(row, paymentHash) : undefined;
+	}
+
 	/** Reports an HTLC's end after the engine's own transition has returned. */
 	private announce(outcome: AssetHtlcOutcome): void {
 		const listener = this.options.onHtlc;
@@ -468,7 +563,19 @@ export class AssetPayments {
 		const carries = lightning.hasAssetHtlcRecords(context.customRecords);
 		// A read that cannot answer throws, and a throw refuses: an HTLC is
 		// never called someone else's while the invoices cannot be read.
-		const invoice = this.invoices.get(context.paymentHash);
+		let invoice = this.invoices.get(context.paymentHash);
+		if (!invoice) {
+			// The record went with its time, and the engine still has the
+			// invoice: nothing settles it any more, Bitcoin least of all.
+			// A hash made here is never answered "not mine".
+			if (this.gone(context.paymentHash))
+				refuse(
+					BeignetLightningErrorCode.InvoiceExpired,
+					'the asset invoice of this payment hash is past its time'
+				);
+			// An invoice the engine made whose record was never written.
+			invoice = this.adopt(context.paymentHash);
+		}
 		if (!carries && !invoice) return undefined;
 		if (this.options.ready && !this.options.ready())
 			refuse(
@@ -785,17 +892,73 @@ export class AssetPayments {
 					.map((invoice) => invoice.paymentHash.toString('hex'))
 			);
 			if (retired.size) {
-				result.invoicesPruned = this.invoices.prune((invoice) =>
-					retired.has(invoice.paymentHash.toString('hex'))
-				);
-				// What was received for an invoice goes with its record.
-				this.options.store.transaction((tx) => {
-					for (const hash of retired) tx.remove(RECEIVED_PREFIX + hash);
+				// How each ended, read before the store transaction: the engine
+				// is not called from inside one.
+				const ends = [...retired].map((hash) => {
+					const paymentHash = Buffer.from(hash, 'hex');
+					const received = this.receivedUnits(paymentHash);
+					const payment = node.getPayment(paymentHash);
+					const paid =
+						received > 0n ||
+						(payment?.direction === native.node.PaymentDirection.INCOMING &&
+							payment.status === native.node.PaymentStatus.COMPLETED);
+					return {
+						hash,
+						row: JSON.stringify({
+							status: paid ? 'paid' : 'expired',
+							received: received.toString(),
+							at: now.toString()
+						})
+					};
+				});
+				// The record goes and its hash stays, in one write: no moment
+				// has neither.
+				result.invoicesPruned = this.options.store.transaction((tx) => {
+					let pruned = 0;
+					for (const { hash, row } of ends) {
+						const key = 'lightning/invoice/' + hash;
+						if (tx.get(key) === undefined) continue;
+						tx.put(GONE_PREFIX + hash, row);
+						tx.remove(key);
+						// What was received for an invoice goes with its record.
+						tx.remove(RECEIVED_PREFIX + hash);
+						pruned++;
+					}
+					return pruned;
 				});
 			}
 		}
+		this.settleMakings(node);
 		result.quotesPruned = this.quotes.prune();
 		return result;
+	}
+
+	/**
+	 * Ends the rows of invoices that were being made when the record could
+	 * not be written. The engine's invoice is found by the hint it names and
+	 * its record written now. A row the engine has no invoice for is
+	 * dropped: the engine was never asked, or made nothing. Without a list
+	 * of the engine's invoices a row stays, and `valueIncoming` answers by
+	 * it for each hash it is asked about.
+	 */
+	private settleMakings(node: IAssetNode): void {
+		const rows = this.makings().filter((row) => !this.making.has(row.quoteId));
+		if (!rows.length || !node.listInvoices) return;
+		const invoices = node.listInvoices();
+		for (const row of rows) {
+			const made = invoices.find((invoice) => {
+				try {
+					return this.madeFor(row, invoice.bolt11);
+				} catch {
+					return false;
+				}
+			});
+			if (made) this.keep(row, Buffer.from(made.paymentHash, 'hex'));
+			else
+				this.options.store.transaction((tx) =>
+					tx.remove(MAKING_PREFIX + row.quoteId)
+				);
+		}
 	}
 
 	private resolvedChainOutput(
@@ -1176,6 +1339,44 @@ export class AssetPayments {
 			);
 		const scid = Buffer.alloc(8);
 		scid.writeBigUInt64BE(rfq.quoteIdToScid(quote.quoteId));
+		// Written before the engine is asked: from the moment the engine has
+		// the invoice, an HTLC for its hash finds either this row or the
+		// record, and Bitcoin never settles it. The engine gives the hash, so
+		// the record itself cannot be first.
+		const row: MakingRow = {
+			peer: params.peer.toString('hex'),
+			quoteId: quote.quoteId.toString('hex'),
+			scid: scid.toString('hex'),
+			asset: params.asset.assetId
+				? { assetId: params.asset.assetId.toString('hex') }
+				: { groupKey: params.asset.groupKey!.toString('hex') },
+			amount: params.amount.toString(),
+			milliSatoshi: quote.milliSatoshi.toString(),
+			expiresAt: (this.now() + BigInt(expiry)).toString(),
+			rate: {
+				coefficient: quote.rate.coefficient.toString(),
+				scale: quote.rate.scale
+			}
+		};
+		this.options.store.transaction((tx) =>
+			tx.put(MAKING_PREFIX + row.quoteId, JSON.stringify(row))
+		);
+		this.making.add(row.quoteId);
+		try {
+			return this.finishInvoice(node, params, quote, row, scid, expiry);
+		} finally {
+			this.making.delete(row.quoteId);
+		}
+	}
+
+	private finishInvoice(
+		node: IAssetNode,
+		params: AssetReceiveOptions,
+		quote: AssetReceiveQuote,
+		row: MakingRow,
+		scid: Buffer,
+		expiry: number
+	): AssetInvoiceResult {
 		const invoice = createAssetInvoice(node, {
 			amountMsat: quote.milliSatoshi,
 			description: params.description ?? `Asset payment of ${params.amount}`,
@@ -1196,14 +1397,8 @@ export class AssetPayments {
 				]
 			]
 		});
-		this.invoices.put({
-			paymentHash: invoice.paymentHash,
-			asset: params.asset,
-			amount: params.amount,
-			milliSatoshi: quote.milliSatoshi,
-			expiresAt: this.now() + BigInt(expiry),
-			quotes: [{ peer: params.peer, id: quote.quoteId, rate: quote.rate }]
-		});
+		// The row above stays if this write fails, and stands in for it.
+		this.keep(row, invoice.paymentHash);
 		return {
 			...invoice,
 			assetAmount: params.amount,

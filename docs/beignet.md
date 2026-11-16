@@ -748,6 +748,25 @@ wallet holds it to the amount:
   engine reports each one settled. The `invoice` event carries both. A paid
   invoice keeps reading `paid` after the engine has forgotten the payment.
 
+The engine keeps an invoice past its expiry, looks at no expiry when an HTLC
+arrives, and has no call that removes an invoice. The hook's answer is
+therefore all that keeps plain Bitcoin from settling an asset invoice at its
+face, and a payment hash made here is never answered `undefined`:
+
+- The record of an invoice is pruned once it has expired and
+  `invoiceRetentionSeconds` have passed (a day unless the host is made with
+  another number). Its payment hash then stays on record for good, with how
+  the invoice ended (`paid` or `expired`, and the units received), and every
+  HTLC for it is refused with `ERR_BEIGNET_LN_INVOICE_EXPIRED`.
+- The engine makes the invoice and gives its payment hash, so the record
+  cannot be written first. A row naming the quote is written before the
+  engine is asked instead. If the record's own write then fails, or the
+  process stops in between, that row stands in: an HTLC for an invoice of
+  the engine that names the quote's hint is treated as the asset invoice it
+  is, its record is written then, and `resume()` writes it without waiting
+  for an HTLC. `createInvoice` rejects in that case, and the invoice it
+  could not report can still only be paid with its asset.
+
 `assetLightningBackup(store)` returns the rows a backup may carry: which
 channels there were, the keys their payouts go to, the proofs of what
 funded them, and the record of each close seen. It leaves out funding

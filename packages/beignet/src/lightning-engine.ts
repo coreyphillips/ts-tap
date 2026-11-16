@@ -564,6 +564,8 @@ export interface IAssetNode {
 	 */
 	getAuxiliaryPaymentHtlcs?(paymentHash: Buffer): IAuxiliaryPaymentHtlc[];
 	getPayment(paymentHash: Buffer): IPaymentInfo | undefined;
+	/** Every invoice the engine keeps. Used to find one whose record here was never written. */
+	listInvoices?(): { paymentHash: string; bolt11?: string }[];
 	getInvoice(paymentHash: string):
 		| {
 				cancelledAt?: number;

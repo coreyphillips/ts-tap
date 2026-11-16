@@ -320,6 +320,7 @@ export interface FakeNode {
 	getPayment: (hash: Buffer) => unknown;
 	/** The invoices the engine made, by payment hash. It keeps them, expired or not. */
 	invoices: Map<string, FakeInvoice>;
+	listInvoices?: () => unknown[];
 	/**
 	 * An HTLC of the peer reaches this node over `channel`, as the engine
 	 * handles one that ends here: the provider is asked first, and a throw
@@ -592,6 +593,10 @@ export const fakeNode = (
 			const invoice = node.invoices.get(hash);
 			return invoice && !invoice.removed ? invoice : null;
 		},
+		listInvoices: (): unknown[] =>
+			[...node.invoices]
+				.filter(([, invoice]) => !invoice.removed)
+				.map(([paymentHash, invoice]) => ({ paymentHash, ...invoice })),
 		queryAuxiliaryRoute: (): null => null,
 		// As the engine: the invoice is its own from here on, with a preimage
 		// it will reveal to whatever HTLC is worth the face.
