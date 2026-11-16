@@ -1,9 +1,11 @@
 import { IndexedRecords } from './indexed';
 import { assetMatches } from './query';
+import { prepareAssetTransition, transitionAssetKey } from './transition';
 import type {
 	AssetFilter,
 	AssetGroupRecord,
 	AssetStore,
+	AssetTransition,
 	MintBatch,
 	MintBatchStore,
 	MintStores,
@@ -105,10 +107,32 @@ export class MemoryAssetStore implements AssetStore {
 	async listAssets(filter?: AssetFilter): Promise<OwnedAssetRecord[]> {
 		return this.assets.list((r) => assetMatches(r, filter));
 	}
+
+	/**
+	 * See {@link MintStores.commitAssetTransition}. Nothing is awaited between
+	 * the checks and the last write, so no reader sees part of a transition.
+	 */
+	async commitTransition(
+		transition: AssetTransition,
+		proofs: MemoryProofStore
+	): Promise<boolean> {
+		const writes = prepareAssetTransition(transition, this.assets.list());
+		if (!writes) return false;
+		for (const { after } of writes)
+			this.assets.set(transitionAssetKey(after), after);
+		for (const { record, file } of transition.outputs)
+			proofs.setProofFile(transitionAssetKey(record), file);
+		return true;
+	}
 }
 
 export class MemoryProofStore implements ProofStore {
 	private readonly files = new Map<string, Buffer>();
+
+	/** Stores a copy of `file` under a record's identity, at once. */
+	setProofFile(key: string, file: Buffer): void {
+		this.files.set(key, Buffer.from(file));
+	}
 
 	async putProofFile(
 		assetId: string,
@@ -116,10 +140,7 @@ export class MemoryProofStore implements ProofStore {
 		file: Buffer,
 		anchorOutPoint: string
 	): Promise<void> {
-		this.files.set(
-			`${assetId}:${scriptKey}:${anchorOutPoint}`,
-			Buffer.from(file)
-		);
+		this.setProofFile(`${assetId}:${scriptKey}:${anchorOutPoint}`, file);
 	}
 
 	async getProofFile(
@@ -132,8 +153,14 @@ export class MemoryProofStore implements ProofStore {
 	}
 }
 
-export const memoryMintStores = (): MintStores => ({
-	batches: new MemoryMintBatchStore(),
-	assets: new MemoryAssetStore(),
-	proofs: new MemoryProofStore()
-});
+export const memoryMintStores = (): MintStores => {
+	const assets = new MemoryAssetStore();
+	const proofs = new MemoryProofStore();
+	return {
+		batches: new MemoryMintBatchStore(),
+		assets,
+		proofs,
+		commitAssetTransition: (transition) =>
+			assets.commitTransition(transition, proofs)
+	};
+};

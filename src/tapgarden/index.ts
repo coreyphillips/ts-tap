@@ -20,3 +20,4 @@ export type {
 	UtxoAsset,
 	UtxoView
 } from './views';
+export * from './transition';

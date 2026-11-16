@@ -2,12 +2,14 @@ import type {
 	AssetFilter,
 	AssetGroupRecord,
 	AssetStore,
+	AssetTransition,
 	MintBatch,
 	MintBatchStore,
 	OwnedAssetRecord,
 	ProofStore
 } from '../tapgarden/interface';
 import { assetMatches } from '../tapgarden/query';
+import { prepareAssetTransition } from '../tapgarden/transition';
 import type {
 	FreighterStores,
 	ParcelFilter,
@@ -365,6 +367,48 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 		}
 	};
 
+	const commitAssetTransition = (
+		transition: AssetTransition
+	): Promise<boolean> =>
+		locked(async () => {
+			// The stored record of every input and output, and every record at
+			// an input's anchor: all prepareAssetTransition reads.
+			const keys = new Set(
+				[
+					...transition.inputs,
+					...transition.outputs.map((output) => output.record)
+				].map((record) => assetKey(assetIdentity(record)))
+			);
+			for (const anchor of new Set(
+				transition.inputs.map((record) => record.anchorOutPoint)
+			))
+				for (const key of await backend.keys(
+					`${K.assetByAnchor}${enc(anchor)}/`
+				))
+					keys.add(K.asset + enc(lastPart(key)));
+			const writes = prepareAssetTransition(
+				transition,
+				await readAll<OwnedAssetRecord>([...keys])
+			);
+			if (!writes) return false;
+			// One write: the records, their index entries and the proof files.
+			await backend.write([
+				...writes.flatMap(({ before, after }) =>
+					recordWrites(
+						assetKey(assetIdentity(after)),
+						after,
+						assetIndexes(before),
+						assetIndexes(after)
+					)
+				),
+				...transition.outputs.map(({ record, file }) => ({
+					key: K.proof + enc(assetIdentity(record)),
+					value: file.toString('hex')
+				}))
+			]);
+			return true;
+		});
+
 	const parcels: SendParcelStore = {
 		putParcel: (p) =>
 			locked(async () => {
@@ -427,7 +471,14 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 	};
 
 	return {
-		stores: { batches, assets, proofs, parcels, receives },
+		stores: {
+			batches,
+			assets,
+			proofs,
+			parcels,
+			receives,
+			commitAssetTransition
+		},
 		keyIndexes
 	};
 };

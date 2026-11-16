@@ -1,0 +1,145 @@
+import { assetId, decodeAsset, isBurn, isUnSpendable } from '../asset';
+import type { AssetTransition, OwnedAssetRecord } from './interface';
+
+/** The identity a store keys an owned record by. */
+export const transitionAssetKey = (
+	record: Pick<OwnedAssetRecord, 'assetId' | 'scriptKey' | 'anchorOutPoint'>
+): string => `${record.assetId}:${record.scriptKey}:${record.anchorOutPoint}`;
+
+/** Whether the stored bytes are this record's asset, and one nothing can spend. */
+const neverSpendable = (record: OwnedAssetRecord): boolean => {
+	try {
+		if (!/^(?:[0-9a-f]{2})+$/.test(record.asset)) return false;
+		const value = decodeAsset(Buffer.from(record.asset, 'hex'));
+		return (
+			assetId(value).toString('hex') === record.assetId &&
+			value.scriptKey.toString('hex') === record.scriptKey &&
+			value.amount.toString() === record.amount &&
+			(isBurn(value) || isUnSpendable(value))
+		);
+	} catch {
+		return false;
+	}
+};
+
+/** One record a transition writes, with what the store held before. */
+export interface AssetTransitionWrite {
+	before: OwnedAssetRecord | undefined;
+	after: OwnedAssetRecord;
+}
+
+const released = (record: OwnedAssetRecord): OwnedAssetRecord => {
+	const after = { ...record, spent: true };
+	delete after.reservedBy;
+	delete after.reservedAt;
+	return after;
+};
+
+/**
+ * Checks a transition against the records a store holds and returns every
+ * record to write, or undefined when the store must refuse it. `current`
+ * must hold the stored record of every input and output, and every record
+ * at an input's anchor. A store calls this and writes the result with the
+ * proof files in one atomic step, with no write of its own in between.
+ *
+ * A repeat of a transition already taken returns the same writes, which
+ * change nothing. A transition whose inputs are only partly spent, or all
+ * spent while an output is missing, is refused: the store was not written
+ * by this transition.
+ */
+export const prepareAssetTransition = (
+	transition: AssetTransition,
+	current: readonly OwnedAssetRecord[]
+): AssetTransitionWrite[] | undefined => {
+	const inputKeys = new Set(transition.inputs.map(transitionAssetKey));
+	const outputKeys = new Set(
+		transition.outputs.map((output) => transitionAssetKey(output.record))
+	);
+	if (
+		!transition.reservationId ||
+		!transition.inputs.length ||
+		inputKeys.size !== transition.inputs.length ||
+		outputKeys.size !== transition.outputs.length ||
+		transition.outputs.some(
+			(output) =>
+				!Buffer.isBuffer(output.file) ||
+				!output.file.length ||
+				inputKeys.has(transitionAssetKey(output.record))
+		)
+	)
+		return undefined;
+	const existing = new Map(
+		current.map((record) => [transitionAssetKey(record), record])
+	);
+	const previous: OwnedAssetRecord[] = [];
+	for (const expected of transition.inputs) {
+		const record = existing.get(transitionAssetKey(expected));
+		if (
+			!record ||
+			record.asset !== expected.asset ||
+			record.amount !== expected.amount ||
+			record.watchOnly ||
+			(!record.spent && record.reservedBy !== transition.reservationId)
+		)
+			return undefined;
+		previous.push(record);
+	}
+	// Every asset in a spent anchor output moves or is dropped. A spendable
+	// record the caller left out would be stranded in a spent output.
+	const anchors = new Set(
+		transition.inputs.map((record) => record.anchorOutPoint)
+	);
+	const omitted = current.filter(
+		(record) =>
+			!record.spent &&
+			anchors.has(record.anchorOutPoint) &&
+			!inputKeys.has(transitionAssetKey(record)) &&
+			!outputKeys.has(transitionAssetKey(record))
+	);
+	if (omitted.some((record) => !neverSpendable(record))) return undefined;
+	for (const { record } of transition.outputs) {
+		const prior = existing.get(transitionAssetKey(record));
+		if (prior && prior.asset !== record.asset) return undefined;
+	}
+	const spent = previous.filter((record) => record.spent).length;
+	if (
+		spent &&
+		(spent !== previous.length ||
+			!transition.outputs.every((output) =>
+				existing.has(transitionAssetKey(output.record))
+			))
+	)
+		return undefined;
+	const writes: AssetTransitionWrite[] = [...previous, ...omitted].map(
+		(record) => ({ before: record, after: released(record) })
+	);
+	for (const { record } of transition.outputs) {
+		const prior = existing.get(transitionAssetKey(record));
+		const after: OwnedAssetRecord = {
+			...prior,
+			...record,
+			scriptKeyDescriptor:
+				record.scriptKeyDescriptor ?? prior?.scriptKeyDescriptor,
+			anchorKeyDescriptor:
+				record.anchorKeyDescriptor ?? prior?.anchorKeyDescriptor,
+			scriptKeyTweak: record.scriptKeyTweak ?? prior?.scriptKeyTweak,
+			// As putAsset: a replay never clears spent, and only reserveAssets
+			// and releaseAssets change a reservation.
+			...(prior?.watchOnly === false ? { watchOnly: false } : {}),
+			...(prior?.spent ? { spent: true } : {})
+		};
+		if (after.spent) {
+			delete after.reservedBy;
+			delete after.reservedAt;
+		} else {
+			after.reservedBy = prior?.reservedBy;
+			after.reservedAt = prior?.reservedAt;
+		}
+		// JSON drops undefined fields, so what is compared and indexed must too.
+		writes.push({
+			before: prior,
+			after: JSON.parse(JSON.stringify(after)) as OwnedAssetRecord
+		});
+	}
+	return writes;
+};

@@ -5,6 +5,26 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the funding wallet: `lightning.FundingWallet` is the
+  wallet side of funding a channel with assets, around a
+  `FundingController`. `prepare` selects and reserves the assets, with every
+  other asset in the Bitcoin outputs they sit in, signs the virtual packets
+  and proposes them to the peer; `fund` funds and signs the transaction once
+  the host negotiated the channel, and offers its proofs; `confirm` stores
+  the confirmed outputs; `cancel` gives the reservation back while nothing
+  is signed. It uses the wallet's own stores, signer and `FlowLock`: it
+  selects, reserves and stores under the `wallet` scope a send selects in,
+  never across a message to the peer, and each flow runs under
+  `funding:<pending channel ID>`. `MintStores` gains the optional
+  `commitAssetTransition`, which marks the inputs of a confirmed spend
+  spent, clears their reservation and stores every output record and proof
+  file in one write, or refuses and writes nothing. `memoryMintStores` and
+  `store.keyValueStores` implement it, the latter as one backend write, and
+  `tapgarden.prepareAssetTransition` holds the checks for a store that adds
+  its own. `Freighter.reconcile()` now leaves an anchor alone when one of
+  its records is reserved, by a parcel or by a channel funding, so a
+  funding transaction that is broadcast but not yet stored is not marked as
+  an external spend.
 - Asset Lightning, the core: `lightning` gains what a host needs between
   its channels and its wallet, each piece over a `LightningStore` the host
   supplies (synchronous transactions, as a persist-before-send boundary
