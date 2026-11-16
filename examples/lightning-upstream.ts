@@ -271,6 +271,10 @@ const main = async (): Promise<void> => {
 			units: bigint,
 			memo: string
 		): Promise<void> => {
+			// tchrpc.AddInvoiceRequest at the pinned commit: the asset by
+			// `asset_id` (or `group_key`), `asset_amount`, the peer to ask for
+			// a price, and lnd's lnrpc.Invoice. `asset_min_amt` is left out,
+			// which asks for the whole amount to be taken.
 			const invoice = await integratedRpc<{
 				invoice_result: { payment_request: string };
 			}>('invoice', {
@@ -315,15 +319,28 @@ const main = async (): Promise<void> => {
 			quoteId: quoted.quoteId,
 			expirySeconds: 600
 		});
+		// The request is tapd's tchrpc.SendPaymentRequest at the pinned commit
+		// (taprpc/tapchannelrpc/tapchannel.proto), and these are the fields its
+		// handler reads on this path (SendPayment in rpcserver/rpcserver.go).
+		// The asset is named by `asset_id` or by `group_key`, never both. With
+		// records for the first hop in `payment_request` the handler takes the
+		// price as agreed and hands the payment to lnd as it is: it asks no
+		// peer for a quote, so `peer_pubkey`, `allow_overpay` and `rfq_id` are
+		// not read. `rfq_id` in their place would not do: it must name a quote
+		// this tapd asked a peer for, and the quote here is the one this wallet
+		// asked the peer for when it made the invoice. The records carry the
+		// whole amount, so the payment is one part. `payment_request` is lnd's
+		// routerrpc.SendPaymentRequest, whose last field is
+		// `first_hop_custom_records`.
 		const reverse = await integratedRpc<{
-			payment_result?: { status: string };
+			payment_result?: { status: string; failure_reason?: string };
 		}>('pay', {
 			asset_id: assetId.toString('base64'),
-			peer_pubkey: nodeKey(),
 			payment_request: {
 				payment_request: received.bolt11,
 				timeout_seconds: 60,
 				fee_limit_msat: '0',
+				max_parts: 1,
 				no_inflight_updates: true,
 				first_hop_custom_records: Object.fromEntries(
 					Array.from(
@@ -336,7 +353,11 @@ const main = async (): Promise<void> => {
 				)
 			}
 		});
-		assert.equal(reverse.payment_result?.status, 'SUCCEEDED');
+		assert.equal(
+			reverse.payment_result?.status,
+			'SUCCEEDED',
+			`The peer's payment ended ${reverse.payment_result?.status}: ${reverse.payment_result?.failure_reason}`
+		);
 		await until('the invoice reads paid', () =>
 			host!.service
 				.invoices()
