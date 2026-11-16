@@ -8,6 +8,7 @@ import {
 	encodeRequest,
 	QuoteSession,
 	RejectCode,
+	RfqErrorCode,
 	RFQ_REQUEST_TYPE,
 	RFQ_ACCEPT_TYPE,
 	RFQ_REJECT_TYPE,
@@ -122,6 +123,14 @@ export class RfqServer {
 					decodeRequest(encodeRequest(request))
 				);
 				if (this.closed) return;
+				// What this wallet answers, it holds no longer than was asked
+				// of it. A requester takes a longer answer from any peer, as
+				// upstream gives one, but this side makes no such promise.
+				if (price.expiry > request.expiry)
+					throw new TapError(
+						RfqErrorCode.Constraint,
+						'the price outlives the request'
+					);
 				const buy = request.transferType === TransferType.ReceivePayment;
 				const accept = {
 					version: request.version,

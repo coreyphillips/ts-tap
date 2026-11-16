@@ -9,7 +9,8 @@
  * inside a checkout of taproot-assets at the pin. Go runs in the pinned Docker
  * image, or with TAP_GO when it points to Go 1.27.3. Set TAP_GO_MODCACHE to
  * a directory to keep the Go module cache between Docker runs. A name as an
- * argument limits the run to that fixture set.
+ * argument limits the run to that fixture set, and `--copied` to the files
+ * that are copied, which need no Go.
  */
 const fs = require('fs');
 const path = require('path');
@@ -21,22 +22,31 @@ const IMAGE =
 	'golang:1.27.3@sha256:e519d3b0a5b285e5aa53ab9eef02bc6bbb9cb04608389b743a136a9ce75f0d1e';
 
 /*
- * Each set: files copied from the pin, and files Go prints. A generated file
+ * Each set: groups of files copied from the pin, and files Go prints. The
+ * fuzz groups are the seeds upstream's fuzzing kept: inputs a decoder must
+ * refuse without harm. A generated file
  * names a package of scripts/lightning-check to run, or a test file under
  * its testdata to run inside a package of the tapd checkout, where `marker`
  * starts the line that carries the JSON and `wrap` builds the file from it.
  */
 const SETS = {
 	tapchannelmsg: {
-		copied: {
-			from: 'tapchannelmsg/testdata/compat/v0.8',
-			to: 'tests/fixtures/tapchannelmsg',
-			names: [
-				'funding-blob.hexdump',
-				'commitment-blob.hexdump',
-				'htlc-blob.hexdump'
-			]
-		},
+		copied: [
+			{
+				from: 'tapchannelmsg/testdata/compat/v0.8',
+				to: 'tests/fixtures/tapchannelmsg',
+				names: [
+					'funding-blob.hexdump',
+					'commitment-blob.hexdump',
+					'htlc-blob.hexdump'
+				]
+			},
+			{
+				from: 'tapchannelmsg/testdata/fuzz/FuzzTapChannelTLVDecode',
+				to: 'tests/fixtures/tapchannelmsg/fuzz',
+				names: ['fb1f5937df190621']
+			}
+		],
 		generated: [
 			{
 				package: './messages',
@@ -45,11 +55,18 @@ const SETS = {
 		]
 	},
 	rfq: {
-		copied: {
-			from: 'rfqmsg/testdata/compat/v0.8',
-			to: 'tests/fixtures/rfq',
-			names: ['request.hex', 'accept.hex', 'reject.hex']
-		},
+		copied: [
+			{
+				from: 'rfqmsg/testdata/compat/v0.8',
+				to: 'tests/fixtures/rfq',
+				names: ['request.hex', 'accept.hex', 'reject.hex', 'htlc.hex']
+			},
+			{
+				from: 'rfqmsg/testdata/fuzz/FuzzRfqTLVDecode',
+				to: 'tests/fixtures/rfq/fuzz',
+				names: ['b184fad5c0752fd2', 'b25be53f25502671']
+			}
+		],
 		generated: [
 			{ package: './rfqmath', output: 'tests/fixtures/rfq/math-go.json' }
 		]
@@ -175,21 +192,27 @@ const generate = ({ package: pkg, upstreamTest }) => {
 };
 
 const main = async () => {
-	const only = process.argv[2];
+	const args = process.argv.slice(2);
+	const copiedOnly = args.includes('--copied');
+	const only = args.find((arg) => !arg.startsWith('--'));
 	if (only && !SETS[only])
 		throw new Error(`Unknown fixture set ${only}: ${Object.keys(SETS)}`);
 	for (const [name, set] of Object.entries(SETS)) {
 		if (only && only !== name) continue;
-		for (const file of set.copied?.names ?? []) {
-			const url = `https://raw.githubusercontent.com/lightninglabs/taproot-assets/${commit}/${set.copied.from}/${file}`;
-			const response = await fetch(url);
-			if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-			fs.writeFileSync(
-				path.join(root, set.copied.to, file),
-				Buffer.from(await response.arrayBuffer())
-			);
+		for (const group of set.copied ?? []) {
+			fs.mkdirSync(path.join(root, group.to), { recursive: true });
+			for (const file of group.names) {
+				const url = `https://raw.githubusercontent.com/lightninglabs/taproot-assets/${commit}/${group.from}/${file}`;
+				const response = await fetch(url);
+				if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+				fs.writeFileSync(
+					path.join(root, group.to, file),
+					Buffer.from(await response.arrayBuffer())
+				);
+				console.log(`Copied ${group.to}/${file}.`);
+			}
 		}
-		for (const file of set.generated ?? []) {
+		for (const file of copiedOnly ? [] : (set.generated ?? [])) {
 			const data = generate(file);
 			fs.writeFileSync(
 				path.join(root, file.output),

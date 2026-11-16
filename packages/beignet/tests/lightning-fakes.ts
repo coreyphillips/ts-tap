@@ -994,14 +994,18 @@ export const payable = (
 /**
  * Makes the peer of the fake node answer quote requests, as a peer's RFQ
  * service does: an accept at the rate `rate()` gives, or a reject when it
- * gives none. Returns the requests it was sent.
+ * gives none. Returns the requests it was sent. The price is held until the
+ * expiry asked for, or until `held(request)` when given: an upstream peer
+ * holds it until the expiry of its own price.
  */
 export const quotingPeer = (
 	started: Started,
 	rate: () => rfq.FixedPoint | undefined = (): rfq.FixedPoint => ({
 		coefficient: 100_000_000n,
 		scale: 0
-	})
+	}),
+	held: (request: rfq.QuoteRequest) => bigint = (request): bigint =>
+		request.expiry
 ): rfq.QuoteRequest[] => {
 	const asked: rfq.QuoteRequest[] = [];
 	started.node.sendRawCustomMessage = (
@@ -1022,7 +1026,7 @@ export const quotingPeer = (
 					? rfq.encodeAccept({
 							version: 1,
 							id: request.id,
-							expiry: request.expiry,
+							expiry: held(request),
 							signature: Buffer.alloc(64),
 							inAssetRate: selling ? rfq.BTC_RATE : answer,
 							outAssetRate: selling ? answer : rfq.BTC_RATE

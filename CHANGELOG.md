@@ -5,6 +5,18 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- RFQ, fixed: an accept whose expiry is later than the one the request
+  asked for was refused. The upstream implementation answers with the
+  expiry of its own price, which its request does not bound, so a quote
+  from an upstream peer whose price lives longer than the lifetime asked
+  for could not be taken. The quote is now taken and used until the
+  expiry asked for and no longer; `AcceptedQuote.peerExpiry` says what the
+  peer answered. The peer messages were read field for field against
+  `rfqmsg` at the tapd pin, and nothing else differed.
+- Fixtures: the HTLC record of upstream's own compatibility data and the
+  seeds upstream kept from fuzzing its RFQ and channel message decoders
+  are copied in by `npm run fixtures:lightning`, which takes `--copied`
+  to fetch the copied files alone.
 - Asset Lightning, funding coins: a channel's funding takes native witness
   coins only (P2WPKH, P2TR) for its sats and its fee, and a coin of another
   address type in the wallet no longer fails an open. `fundTransfer` takes

@@ -8,6 +8,11 @@ The `*-blob.hexdump` files are unchanged copies of
 `tapchannelmsg/testdata/compat/v0.8` at that commit. Tests check their file
 checksums before decoding them.
 
+`fuzz/` holds the seed upstream kept from fuzzing its decoders
+(`tapchannelmsg/testdata/fuzz/FuzzTapChannelTLVDecode`), in Go's own seed
+format. `npm run fixtures:lightning -- tapchannelmsg --copied` fetches the
+copied files alone, which needs no Go.
+
 `records-go.json` is printed by
 [`scripts/lightning-check/messages`](../../../scripts/lightning-check/messages)
 with Go 1.27.3 and the pinned upstream module. It covers all four funding
