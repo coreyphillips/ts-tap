@@ -599,11 +599,17 @@ that runs Beignet's own Lightning node and extends it. The on-chain entry
 does not load it, and it is the only part of the adapter that imports a
 Beignet subpath (`beignet/lightning`, from one module).
 
-- `assetLightningSupport()` returns `{ supported, engineVersion, missing }`
-  by looking at what the installed engine exports. It never throws. On an
-  engine without auxiliary channels, which is every release up to 0.42.0,
-  `supported` is false and `createAssetLightningHost` refuses with
-  `ERR_BEIGNET_LN_UNSUPPORTED`.
+- `assetLightningSupport()` returns
+  `{ supported, engineVersion, apiVersion, missing }` from what the
+  installed engine states of itself: the frozen
+  `channel.AUXILIARY_CHANNELS_API`, `{ version, surfaces }`. It answers
+  supported only for version 1 or later, the first whose engine can close
+  and defend an asset channel on chain, with every surface the adapter
+  uses stated, and with the node methods, script builders and feature bit
+  present. Nothing is concluded from the shape of a function. It never
+  throws. On an engine that states no contract, which is every release up
+  to 0.42.0, `supported` is false and `createAssetLightningHost` refuses
+  with `ERR_BEIGNET_LN_UNSUPPORTED`.
 - `lightningStore(backend, prefix)` is the library's Lightning store over an
   extension's rows in the node's database: `backend` has the shape of the
   engine's `IExtensionStorage`. Every key is written under `prefix`, a
@@ -667,9 +673,23 @@ and the entry reads `cancelled`. It resolves to false, and changes nothing,
 once the open is past its point of no return. It also resolves to false
 while the engine holds the funding transaction and waits for the peer's
 signature, unless the engine can be made to drop the open first
-(`abandonAuxiliaryChannel` on the node, where the engine has it): an engine
-that still holds the transaction would publish it the moment the peer
-signs. Such an open can be given up once the engine has dropped it.
+(`abandonAuxiliaryOpen` on the node): an engine that still holds the
+transaction would publish it the moment the peer signs. Such an open can
+be given up once the engine has dropped it.
+
+The engine is shown the funding transaction without a witness, with the
+script each input spends, and keeps and publishes nothing of it. This
+wallet publishes the transaction itself once the engine reports the
+peer's `funding_signed` as verified (the provider hook `onFundingSigned`,
+which the engine may call again after a restart; nothing is done twice).
+Where the funding wallet gives no PSBT for exactly the inputs of the
+signed transaction, the engine is handed the signed transaction and
+publishes it itself.
+
+`advertisement()` on the service says whether the node advertises asset
+channels to its peers, and why not when it does not: a node whose feature
+set lacks something the overlay depends on advertises none of it, and no
+peer opens an asset channel with it.
 
 Past its point of no return an open ends in one way only: on the proof
 that its funding transaction cannot confirm.
@@ -734,16 +754,29 @@ report's `errors`, and a job that failed is tried again on the next call.
 
 The wallet prices as one that only pays and is paid. It answers a peer's
 request to be paid over a channel the two share at one unit a satoshi, sells
-no asset for Bitcoin and forwards nothing. Paying is two steps:
+no asset for Bitcoin and forwards nothing. A quote it gives a peer lives an
+hour (`PEER_QUOTE_LIFETIME_SECONDS`), however long the peer asks for, and
+one peer holds at most eight live ones (`lightning.MAX_ISSUED_QUOTES_PER_PEER`):
+the ninth request is turned down until one is over. The quotes the wallet
+asks a peer for, in `quoteInvoice` and `quotePayment`, are counted apart and
+are never refused because of quotes a peer asked for. Paying is two steps:
 `quotePayment` shows what an invoice takes, and `payInvoice({ quoteId,
 maxAssetAmount })` refuses before anything is sent when it would take more.
 
 A payment has a record of the wallet's own, read with `payment(hash)`. It
 reads `pending`, `complete` or `failed`, and an end does not change again.
 `payInvoice` rejects only while nothing has left the wallet, with one of the
-codes in `ASSET_PAYMENT_REFUSALS`. Once the engine has the payment it
-resolves, with `pending` while the end is not known, and the end arrives as
-an event. A payment goes over one channel: `paymentLimits()` gives, for each
+codes in `ASSET_PAYMENT_REFUSALS`. Among them, `ERR_BEIGNET_LN_SPENDING_LIMIT`
+is the wallet's own spending limits refusing the payment, and
+`ERR_BEIGNET_LN_UNSUPPORTED` an engine that does not state how it takes the
+asset side of a payment: it is handed nothing. Once the engine has the
+payment it resolves, with `pending` while the end is not known, and the end
+arrives as an event. There is one rejection after that point, and it is not
+in the list: `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`. What went out is read
+back from the engine, and a send it does not confirm to carry the asset
+records is not taken as sent. The engine holds a payment under the hash all
+the same, so the record stays, carries `assetRecordsUnconfirmed: true`, and
+ends as the engine reports; its units are not known to have left. A payment goes over one channel: `paymentLimits()` gives, for each
 asset, the most one payment can send and can receive.
 
 Each call of `payInvoice` is one try, and the record stands for the latest:
@@ -800,6 +833,25 @@ wallet holds it to the amount:
   HTLCs that settled the invoice, written down by the host object when the
   engine reports each one settled. The `invoice` event carries both. A paid
   invoice keeps reading `paid` after the engine has forgotten the payment.
+
+The engine keeps an invoice past its expiry, looks at no expiry when an HTLC
+arrives, and has no call that removes an invoice. The hook's answer is
+therefore all that keeps plain Bitcoin from settling an asset invoice at its
+face, and a payment hash made here is never answered `undefined`:
+
+- The record of an invoice is pruned once it has expired and
+  `invoiceRetentionSeconds` have passed (a day unless the host is made with
+  another number). Its payment hash then stays on record for good, with how
+  the invoice ended (`paid` or `expired`, and the units received), and every
+  HTLC for it is refused with `ERR_BEIGNET_LN_INVOICE_EXPIRED`.
+- The engine makes the invoice and gives its payment hash, so the record
+  cannot be written first. A row naming the quote is written before the
+  engine is asked instead. If the record's own write then fails, or the
+  process stops in between, that row stands in: an HTLC for an invoice of
+  the engine that names the quote's hint is treated as the asset invoice it
+  is, its record is written then, and `resume()` writes it without waiting
+  for an HTLC. `createInvoice` rejects in that case, and the invoice it
+  could not report can still only be paid with its asset.
 
 `assetLightningBackup(store)` returns the rows a backup may carry: which
 channels there were, the keys their payouts go to, the proofs of what

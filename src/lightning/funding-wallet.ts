@@ -153,6 +153,12 @@ export interface FundingWalletSnapshot extends FundingWalletRequest {
 	 * the flow can be cancelled until the peer's commitment is on record.
 	 */
 	signedAnchor?: MsgTx;
+	/**
+	 * The funded PSBT the transaction was signed from, base64. It names the
+	 * output each input spends, which a host needs to show its node that
+	 * every input is a witness spend without showing it a witness.
+	 */
+	psbt?: string;
 	fundingOutputs: AssetOutput[];
 	/** Why a signed funding was given up, once it was proven unable to confirm. */
 	abandoned?: string;
@@ -336,6 +342,7 @@ export class FundingWallet {
 			inputs: flow.inputs,
 			packets: this.packets(flow),
 			signedAnchor: flow.signedTx ? decodeTx(unhex(flow.signedTx)) : undefined,
+			...(flow.psbt ? { psbt: flow.psbt } : {}),
 			fundingOutputs: flow.fundingOutputs
 				? decodeAssetOutputList(unhex(flow.fundingOutputs))
 				: [],

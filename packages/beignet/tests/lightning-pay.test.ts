@@ -4,6 +4,7 @@ import * as entry from '../src/lightning';
 import { native } from '../src/lightning-engine';
 import type { IAuxiliaryChannelConfig } from '../src/lightning-engine';
 import {
+	ENGINE_API,
 	FUNDED_AMOUNT,
 	KEY,
 	payable,
@@ -281,6 +282,87 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 				'ERR_BEIGNET_LN_ALREADY_PAID'
 			);
 			expect(made.node.sends).to.have.length(1);
+		});
+
+		it('is not taken as sent when the engine put the HTLC out without the asset records: the call rejects, and the record of what the engine holds stays', async () => {
+			const made = ready();
+			made.node.dropsRecords = true;
+			expect(await rejection(made.pay())).to.equal(
+				'ERR_BEIGNET_LN_RECORDS_UNCONFIRMED'
+			);
+			// The engine holds a payment under the hash, so the record stays
+			// and says what is not known of it.
+			expect(made.row()).to.deep.include({
+				handedOver: true,
+				accepted: true,
+				recordsUnconfirmed: true
+			});
+			expect(made.service.payment(made.paymentHash)).to.deep.include({
+				status: 'pending',
+				assetRecordsUnconfirmed: true
+			});
+			// Not paid a second time while that try is with the engine.
+			made.node.dropsRecords = false;
+			expect(await rejection(made.pay())).to.equal(
+				'ERR_BEIGNET_LN_ALREADY_PAID'
+			);
+			expect(made.node.sends).to.have.length(1);
+		});
+
+		it('is not taken as sent when the engine lists no HTLC of the payment', async () => {
+			const made = ready();
+			made.node.getAuxiliaryPaymentHtlcs = (): unknown[] => [];
+			expect(await rejection(made.pay())).to.equal(
+				'ERR_BEIGNET_LN_RECORDS_UNCONFIRMED'
+			);
+			expect(made.row()).to.deep.include({ recordsUnconfirmed: true });
+		});
+
+		it('hands nothing to an engine that does not state how it takes the asset side of a payment', async () => {
+			const made = ready();
+			const surfaces = ENGINE_API.surfaces.slice();
+			ENGINE_API.surfaces = surfaces.filter(
+				(name) => name !== 'sendPaymentToRoute:assetPayment'
+			);
+			try {
+				expect(await rejection(made.pay())).to.equal(
+					'ERR_BEIGNET_LN_UNSUPPORTED'
+				);
+			} finally {
+				ENGINE_API.surfaces = surfaces;
+			}
+			// Nothing was sent, and nothing is on record.
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.service.payment(made.paymentHash)).to.equal(undefined);
+			// With the surface stated, the records go in the one place the
+			// engine reads them: the trailing options.
+			await made.pay();
+			const [sent] = made.node.sends;
+			expect(sent).to.have.length(9);
+			expect(sent[7]).to.equal(undefined);
+			expect(sent[8]).to.have.property('assetPayment');
+		});
+
+		it("refuses with a code of its own when the wallet's spending limits refuse the payment, with nothing on record", async () => {
+			const made = ready();
+			const send = made.node.sendPaymentToRoute;
+			made.node.sendPaymentToRoute = (): never => {
+				throw Object.assign(new Error('over the daily limit'), {
+					name: 'AuxiliaryPaymentError',
+					code: 'ASSET_PAYMENT_REFUSED'
+				});
+			};
+			expect(await rejection(made.pay())).to.equal(
+				'ERR_BEIGNET_LN_SPENDING_LIMIT'
+			);
+			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(
+				'ERR_BEIGNET_LN_SPENDING_LIMIT'
+			);
+			expect(made.service.payment(made.paymentHash)).to.equal(undefined);
+			expect(made.service.channels()[0]).to.deep.include({ reserved: 0n });
+			// The same quote pays once the limit allows it.
+			made.node.sendPaymentToRoute = send;
+			expect(await made.pay()).to.deep.include({ status: 'pending' });
 		});
 
 		it('resolves failed when the engine took the payment and failed it at once, with nothing in the channel', async () => {

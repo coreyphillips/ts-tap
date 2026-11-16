@@ -171,6 +171,202 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 		});
 	});
 
+	describe('the quotes a peer asks this wallet for', () => {
+		type Sent = { type: number; payload: Buffer };
+		/** What this wallet answers the peer, and the peer asking for a quote to be paid under. */
+		const peerAsks = (
+			made: Made
+		): { sent: Sent[]; ask(seed: number): Promise<Sent> } => {
+			const sent: Sent[] = [];
+			const answer = made.node.sendRawCustomMessage as (
+				...args: unknown[]
+			) => void;
+			made.node.sendRawCustomMessage = (
+				peer: string,
+				type: number,
+				payload: Buffer
+			): void => {
+				sent.push({ type, payload });
+				answer(peer, type, payload);
+			};
+			return {
+				sent,
+				ask: async (seed: number): Promise<Sent> => {
+					made.node.emit('raw-custom-message', {
+						peerPubkey: PEER,
+						type: rfq.RFQ_REQUEST_TYPE,
+						payload: rfq.encodeRequest({
+							version: 1,
+							id: Buffer.alloc(32, seed),
+							transferType: rfq.TransferType.ReceivePayment,
+							expiry: made.clock.now + 86_400n,
+							inAsset: { assetId: FUNDED_ASSET },
+							outAsset: { assetId: Buffer.alloc(32) },
+							maxInAsset: 10n
+						})
+					});
+					await settle();
+					return sent[sent.length - 1];
+				}
+			};
+		};
+		const issued = (made: Made): lightning.StoredQuote[] =>
+			new lightning.QuoteBook(made.store, {
+				now: (): bigint => made.clock.now
+			})
+				.list()
+				.filter((quote) => quote.origin === 'local');
+
+		it('are priced at one unit a satoshi and live an hour, however long the peer asks for', async () => {
+			const made = ready();
+			const peer = peerAsks(made);
+			const answer = await peer.ask(0x31);
+			expect(answer.type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			const accept = rfq.decodeAccept(answer.payload);
+			expect(accept.expiry).to.equal(made.clock.now + 3_600n);
+			expect(accept.inAssetRate).to.deep.equal(NOMINAL);
+			expect(issued(made)).to.have.length(1);
+		});
+
+		it('are bounded for each peer, and never keep the wallet from a quote of its own', async () => {
+			const made = ready();
+			const peer = peerAsks(made);
+			for (let i = 0; i < 8; i++)
+				expect((await peer.ask(0x31 + i)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			// The ninth is turned down: the peer holds as many as one peer may.
+			expect((await peer.ask(0x50)).type).to.equal(rfq.RFQ_REJECT_TYPE);
+			expect(issued(made)).to.have.length(8);
+			// One it holds is answered again, as it was.
+			expect((await peer.ask(0x31)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			// The wallet's own quotes are not counted with them.
+			const quote = await made.service.quoteInvoice({
+				asset: { assetId: FUNDED_ASSET },
+				amount: 250n
+			});
+			const invoice = await made.service.createInvoice({
+				quoteId: quote.quoteId
+			});
+			expect(invoice.assetAmount).to.equal(250n);
+			// An hour on they are over, and the peer is given quotes again.
+			made.clock.now += 3_601n;
+			expect((await peer.ask(0x51)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			expect(issued(made).length).to.be.lessThan(9);
+		});
+	});
+
+	describe('an invoice whose record could not be written', () => {
+		/** The engine makes the invoice, and the record's write then fails. */
+		const halfMade = async (
+			made: Made
+		): Promise<{ quote: entry.AssetInvoiceQuoteView; hash: string }> => {
+			const quote = await made.service.quoteInvoice({
+				asset: { assetId: FUNDED_ASSET },
+				amount: 250n
+			});
+			const create = made.node.createInvoice as (params: unknown) => unknown;
+			made.node.createInvoice = (params: unknown): unknown => {
+				const result = create(params);
+				made.backend.broken = 'set';
+				return result;
+			};
+			expect(
+				await rejection(made.service.createInvoice({ quoteId: quote.quoteId }))
+			).to.equal('ERR_LIGHTNING_STORAGE');
+			made.backend.broken = undefined;
+			made.node.createInvoice = create;
+			expect(made.node.invoices.size).to.equal(1);
+			expect(made.service.invoices()).to.deep.equal([]);
+			return { quote, hash: [...made.node.invoices.keys()][0] };
+		};
+
+		it('is still not paid with Bitcoin: the row written before the engine was asked stands in for it', async () => {
+			const made = ready();
+			const { hash } = await halfMade(made);
+			const face = made.node.invoices.get(hash)!.amountMsat;
+			// The engine has an invoice plain Bitcoin could pay at its face.
+			expect(() =>
+				made.node.receiveHtlc(made.channel, {
+					paymentHash: Buffer.from(hash, 'hex'),
+					wireAmountMsat: face
+				})
+			).to.throw('never with Bitcoin');
+			// Asked about the hash, the wallet wrote the record it lacked.
+			expect(made.service.invoices()).to.have.length(1);
+			expect(made.service.invoices()[0]).to.include({
+				assetAmount: 250n,
+				status: 'open'
+			});
+			expect(
+				[...made.backend.rows.keys()].filter((key) =>
+					key.startsWith(ROWS + 'invoice-making/')
+				)
+			).to.deep.equal([]);
+		});
+
+		it('is paid with its asset all the same, and gets its record on the next look without an HTLC', async () => {
+			const paid = ready();
+			const first = await halfMade(paid);
+			const { htlcId, value } = paid.node.receiveHtlc(paid.channel, {
+				paymentHash: Buffer.from(first.hash, 'hex'),
+				wireAmountMsat: 354_000n,
+				customRecords: lightning.htlcToCustomRecords({
+					balances: [{ assetId: FUNDED_ASSET, amount: 250n }],
+					rfqId: first.quote.quoteId
+				})
+			});
+			expect(value).to.equal(250_000n);
+			paid.node.settleReceived(paid.channel, htlcId);
+			await settle();
+			expect(paid.service.invoices()[0]).to.include({
+				status: 'paid',
+				receivedAssetAmount: 250n
+			});
+			const looked = ready();
+			await halfMade(looked);
+			await looked.service.resume();
+			expect(looked.service.invoices()).to.have.length(1);
+		});
+
+		it('leaves other hashes alone while one is being made, and drops the row when the engine made nothing', async () => {
+			const made = ready();
+			const quote = await made.service.quoteInvoice({
+				asset: { assetId: FUNDED_ASSET },
+				amount: 250n
+			});
+			const create = made.node.createInvoice;
+			made.node.createInvoice = (): never => {
+				throw new Error('the engine is going away');
+			};
+			expect(
+				await rejection(made.service.createInvoice({ quoteId: quote.quoteId }))
+			).to.contain('going away');
+			made.node.createInvoice = create;
+			const rows = (): string[] =>
+				[...made.backend.rows.keys()].filter((key) =>
+					key.startsWith(ROWS + 'invoice-making/')
+				);
+			expect(rows()).to.have.length(1);
+			// A hash the engine has no invoice for is none of this wallet's.
+			expect(
+				made.node.hooks!.valueIncomingHtlc!({
+					state: {} as never,
+					peerPubkey: PEER,
+					channelId: Buffer.alloc(32, 1),
+					htlcId: 0n,
+					paymentHash: Buffer.alloc(32, 0x77),
+					wireAmountMsat: 1_000n,
+					customRecords: new Map(),
+					hopPayload: {},
+					isFinalHop: true,
+					acceptedHtlcs: []
+				} as never)
+			).to.equal(undefined);
+			await made.service.resume();
+			expect(rows()).to.deep.equal([]);
+			expect(made.service.invoices()).to.deep.equal([]);
+		});
+	});
+
 	describe('the invoice', () => {
 		const invoiced = async (
 			made: Made,
@@ -272,6 +468,54 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				status: 'paid',
 				receivedAssetAmount: 250n
 			});
+		});
+
+		it('keeps the hash of a paid invoice for good once its record is pruned, with how it ended', async () => {
+			const made = ready();
+			const { quote, invoice } = await invoiced(made);
+			const { htlcId } = made.pays(invoice, quote.quoteId, 250n);
+			made.node.settleReceived(made.channel, htlcId);
+			await settle();
+			// Past the invoice's hour and the day its end stays readable.
+			made.clock.now += 3_600n + 86_400n + 1n;
+			await made.service.resume();
+			expect(made.service.invoices()).to.deep.equal([]);
+			expect(
+				JSON.parse(
+					made.backend.rows.get(
+						ROWS + 'invoice-gone/' + invoice.paymentHash.toString('hex')
+					)!
+				)
+			).to.include({ status: 'paid', received: '250' });
+			expect(
+				made.backend.rows.has(
+					ROWS + 'received/' + invoice.paymentHash.toString('hex')
+				)
+			).to.equal(false);
+		});
+
+		it('lets nothing settle an invoice whose record went with its time, though the engine still has it', async () => {
+			const made = ready();
+			const { quote, invoice } = await invoiced(made);
+			made.clock.now += 3_600n + 86_400n + 1n;
+			await made.service.resume();
+			expect(made.service.invoices()).to.deep.equal([]);
+			// The engine keeps the invoice, and would settle it for its face.
+			expect(
+				made.node.invoices.has(invoice.paymentHash.toString('hex'))
+			).to.equal(true);
+			expect(() =>
+				made.node.receiveHtlc(made.channel, {
+					paymentHash: invoice.paymentHash,
+					wireAmountMsat: invoice.milliSatoshi
+				})
+			).to.throw('past its time');
+			expect(() => made.pays(invoice, quote.quoteId, 250n)).to.throw(
+				'past its time'
+			);
+			expect(
+				made.node.invoices.get(invoice.paymentHash.toString('hex'))!.settledAt
+			).to.equal(undefined);
 		});
 
 		it('refuses fewer units than the invoice asks for, and Bitcoin at any amount', async () => {

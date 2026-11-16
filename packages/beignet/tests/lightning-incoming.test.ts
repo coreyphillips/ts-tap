@@ -19,6 +19,7 @@ import {
 import {
 	codeOf,
 	fakeBackend,
+	fakeNode,
 	KEY,
 	withAssetEngine,
 	type FakeBackend
@@ -288,6 +289,50 @@ describe('what the engine is told about an incoming HTLC', () => {
 		const half = { coefficient: 150_000_000_000n, scale: 0 };
 		expect(unitsAfterRoundTrip(2n, half)).to.equal(1n);
 		expect(() => requireFineRate(2n, half)).not.to.throw();
+	});
+
+	it("never calls a hash it made someone else's: once the record is pruned, Bitcoin for it is still refused", () => {
+		for (const invoiceRetentionSeconds of [undefined, 0]) {
+			let now = 100n;
+			const made = setup({
+				now: () => now,
+				...(invoiceRetentionSeconds === undefined
+					? {}
+					: { invoiceRetentionSeconds })
+			});
+			const sats = htlc({ state: ordinaryChannel, wireAmountMsat: FACE });
+			expect(codeOf(() => made.value(sats))).to.equal('ERR_BEIGNET_LN_PAYMENT');
+			// Past its time, record kept: still refused.
+			now = 250n;
+			expect(codeOf(() => made.value(sats))).to.equal('ERR_BEIGNET_LN_PAYMENT');
+			made.payments.bind(fakeNode() as never);
+			// The record goes at its expiry and what it is kept for after.
+			now = invoiceRetentionSeconds === 0 ? 200n : 200n + 86_400n;
+			// Binding a node looks once already, so the count is not this call's.
+			made.payments.reconcileReservations();
+			expect(made.payments.invoices.get(HASH)).to.equal(undefined);
+			// The engine keeps the invoice and looks at no expiry: this answer
+			// is all that stands between plain Bitcoin and the preimage.
+			for (const state of [ordinaryChannel, assetChannel])
+				for (const customRecords of [new Map(), carrying()])
+					expect(
+						codeOf(() => made.value(htlc({ state, customRecords })))
+					).to.equal('ERR_BEIGNET_LN_INVOICE_EXPIRED');
+			expect(codeOf(() => made.value(sats))).to.equal(
+				'ERR_BEIGNET_LN_INVOICE_EXPIRED'
+			);
+			// The hash stays for good, with how the invoice ended.
+			now += 10_000_000n;
+			made.payments.reconcileReservations();
+			const [, gone] = [...made.backend.rows].find(([key]) =>
+				key.endsWith('invoice-gone/' + HASH.toString('hex'))
+			)!;
+			expect(JSON.parse(gone)).to.include({ status: 'expired', received: '0' });
+			expect(codeOf(() => made.value(sats))).to.equal(
+				'ERR_BEIGNET_LN_INVOICE_EXPIRED'
+			);
+			made.payments.close();
+		}
 	});
 
 	it('refuses asset records that carry no amount or no quote', () => {

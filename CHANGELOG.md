@@ -5,6 +5,50 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the engine the adapter binds to: what the engine can do
+  is read from what it states, `channel.AUXILIARY_CHANNELS_API`, and from
+  nothing else. `assetLightningSupport()` answers supported only for
+  version 1 or later of that contract with every surface the adapter uses,
+  names what is missing, and gives the version as `apiVersion`. An asset
+  payment was sent in one of two calling conventions picked from the
+  number of parameters `sendPaymentToRoute` declares and from an unrelated
+  export; an engine that read neither would have sent an ordinary Bitcoin
+  payment. It is now sent in the one convention of an engine that states
+  `sendPaymentToRoute:assetPayment`, and not at all to one that does not.
+  What went out is read back (`getAuxiliaryPaymentHtlcs`): a send the
+  engine does not confirm to carry the asset records makes `payInvoice`
+  reject with `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`, and the record, kept
+  because the engine holds a payment under the hash, carries
+  `assetRecordsUnconfirmed`. A wallet's spending limits refusing a payment
+  is `ERR_BEIGNET_LN_SPENDING_LIMIT`, one of `ASSET_PAYMENT_REFUSALS`, as
+  is `ERR_BEIGNET_LN_UNSUPPORTED`. The engine is shown the funding
+  transaction of an open without a witness (`fundAuxiliaryChannel` with
+  `prevoutScripts`), and the wallet publishes it once the engine's
+  `onFundingSigned` says the peer has signed; `lightning.FundingWalletSnapshot`
+  gains `psbt` for that. `advertisement()` on the service says whether the
+  node advertises asset channels and why not.
+- Asset Lightning, the quote book: one channel peer could fill it. The
+  peer picks the ID of a quote it asks for and could ask 4,096 times for
+  quotes that lived a day, after which `quoteInvoice` and `quotePayment`
+  failed for want of room. `lightning.QuoteBook` now holds at most
+  `MAX_ISSUED_QUOTES_PER_PEER` (8, or `maxIssuedQuotesPerPeer`) live quotes
+  that were issued at one peer's request, drops such a quote once it is
+  over with nothing reserved under it, and counts the quotes of each origin
+  apart, so a quote this node asked for is never refused because of ones a
+  peer asked for. `RfqServer` bounds one peer's requests in flight the same
+  way. The adapter's `userNodePrice` gives a peer's quote an hour
+  (`PEER_QUOTE_LIFETIME_SECONDS`) in place of a day.
+- Asset Lightning, a payment hash made here is never called someone
+  else's: the engine keeps an invoice past its expiry and checks no expiry
+  on receive, so once the record of an asset invoice was pruned, plain
+  Bitcoin could settle the invoice at its face. The hash of a pruned record
+  now stays on record for good, with how the invoice ended, and every HTLC
+  for it is refused with `ERR_BEIGNET_LN_INVOICE_EXPIRED`. The window in
+  which the engine had an invoice and the library no record of it is
+  closed as well: a row naming the quote is written before the engine is
+  asked, an HTLC for an engine invoice that names that quote's hint is
+  treated as the asset invoice it is, and the record is written then or on
+  the next `resume()`. `IAssetNode` gains the optional `listInvoices`.
 - Asset Lightning, a funding that will not confirm and what a restore does
   with its reservation: `settleFundingReservations()` no longer releases a
   reservation whose signed funding transaction is on record while nothing
@@ -71,6 +115,9 @@ published yet; both packages are at 0.0.1 and marked private.
   `cancelChannel` and a failed open release the inputs whatever was signed
   locally, and `resume()` ends an open the engine dropped; after it nothing
   is released. `resume()` and `rebroadcastFunding()` publish a funding only
+  while the engine holds its channel. `cancelChannel` gives up an open
+  the engine already holds the funding transaction for through the
+  engine's `abandonAuxiliaryOpen(id, reason)`.
   while the engine holds its channel. The engine seam gains the optional
   `abandonAuxiliaryChannel(peerPubkey, temporaryChannelId)`, which
   `cancelChannel` needs to give up an open the engine already holds the

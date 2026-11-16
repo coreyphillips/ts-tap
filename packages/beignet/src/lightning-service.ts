@@ -11,8 +11,11 @@ import {
 	type tapfreighter,
 	type tapsend
 } from 'ts-tap';
+import { Psbt } from 'bitcoinjs-lib';
 import { BeignetErrorCode } from './keys';
 import {
+	abandonAssetOpen,
+	fundAssetChannel,
 	native,
 	scripts,
 	type IAssetChannel,
@@ -336,6 +339,14 @@ export interface AssetPaymentView {
 	 * hands the invoice to the engine again.
 	 */
 	engineHasNoRecord?: true;
+	/**
+	 * The engine took this try and did not confirm that it left with its
+	 * asset records. `payInvoice` rejected with
+	 * `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`; the record is kept because the
+	 * engine holds a payment under the hash. Its units are not known to
+	 * have left, whatever its status.
+	 */
+	assetRecordsUnconfirmed?: true;
 }
 
 /** What became of one funding reservation that had no flow on record. */
@@ -492,12 +503,14 @@ const codeOf = (error: unknown): unknown => (error as { code?: unknown })?.code;
  * wallet: once a payment is handed to the engine, `payInvoice` resolves.
  */
 export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
+	BeignetLightningErrorCode.Unsupported,
 	BeignetLightningErrorCode.NotReady,
 	BeignetLightningErrorCode.Invalid,
 	BeignetLightningErrorCode.UnknownChannel,
 	BeignetLightningErrorCode.NoQuote,
 	BeignetLightningErrorCode.QuoteExpired,
 	BeignetLightningErrorCode.PriceBound,
+	BeignetLightningErrorCode.SpendingLimit,
 	BeignetLightningErrorCode.InsufficientOutbound,
 	BeignetLightningErrorCode.BadInvoice,
 	BeignetLightningErrorCode.InvoiceExpired,
@@ -505,6 +518,46 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.AlreadyPaid,
 	BeignetLightningErrorCode.Payment
 ];
+/**
+ * The funding transaction without its witnesses, and the script each of
+ * its inputs spends, read from the PSBT it was signed from. Undefined when
+ * the PSBT does not give the scripts of exactly those inputs: the engine is
+ * then handed the signed transaction, as an engine without the unsigned
+ * form is.
+ */
+const unsignedFunding = (
+	signed: proof.MsgTx,
+	psbt: string | undefined
+): { transaction: Buffer; prevoutScripts: Buffer[] } | undefined => {
+	if (typeof psbt !== 'string') return undefined;
+	let parsed: Psbt;
+	try {
+		parsed = Psbt.fromBase64(psbt);
+	} catch {
+		return undefined;
+	}
+	if (parsed.txInputs.length !== signed.txIn.length) return undefined;
+	const prevoutScripts: Buffer[] = [];
+	for (let i = 0; i < signed.txIn.length; i++) {
+		const input = parsed.txInputs[i];
+		const script = parsed.data.inputs[i].witnessUtxo?.script;
+		if (
+			!script ||
+			input.index !== signed.txIn[i].prevOut.index ||
+			!Buffer.from(input.hash).equals(signed.txIn[i].prevOut.hash)
+		)
+			return undefined;
+		prevoutScripts.push(Buffer.from(script));
+	}
+	return {
+		transaction: proof.encodeTx({
+			...signed,
+			txIn: signed.txIn.map((input) => ({ ...input, witness: [] }))
+		}),
+		prevoutScripts
+	};
+};
+
 const specifierRow = (
 	asset: rfq.AssetSpecifier
 ): { assetId?: string; groupKey?: string } =>
@@ -1380,6 +1433,52 @@ export class AssetLightningService {
 	 * not left for the next look: were the engine to lose the channel in
 	 * between, nothing here would say the funding may be out.
 	 */
+	/**
+	 * The engine's word that an opening of this node is at its point of no
+	 * return (`onFundingSigned`). Idempotent: the engine may say it again.
+	 */
+	fundingSigned(context: { channelId: Buffer }): void {
+		this.opening(context);
+	}
+
+	/**
+	 * Publishes the funding transaction of an open this wallet funded, once
+	 * it is past its point of no return and not before. An engine that was
+	 * handed the transaction without a witness publishes nothing itself.
+	 */
+	private async publishFunding(id: Buffer): Promise<void> {
+		try {
+			const flow = this.flow(id);
+			if (
+				!flow?.initiator ||
+				!['committed', 'broadcasting'].includes(flow.phase) ||
+				!this.findChannel(id)?.getFullState().remoteCommitmentSignature
+			)
+				return;
+			await this.rebroadcastFunding(id);
+			this.announce(id);
+		} catch (error) {
+			this.options.onError?.(error);
+		}
+	}
+
+	/**
+	 * Whether the node advertises asset channels to its peers, and why not
+	 * when it does not: a node whose configuration lacks something the
+	 * overlay depends on advertises none of it, and no peer will open an
+	 * asset channel with it. Undefined for an engine that cannot say.
+	 */
+	advertisement(): { advertised: boolean; reason?: string } | undefined {
+		const said = this.node.getAuxiliaryAdvertisement?.();
+		if (!said) return undefined;
+		return {
+			advertised: said.advertised === true,
+			...(typeof said.reason === 'string' && said.reason
+				? { reason: said.reason }
+				: {})
+		};
+	}
+
 	private readonly opening = (data: { channelId?: Buffer }): void => {
 		if (this.stopped || !data?.channelId) return;
 		try {
@@ -1389,7 +1488,10 @@ export class AssetLightningService {
 				info.temporaryChannelId,
 				this.node.getRawChannel(info.channelId)?.getFullState()
 			).then(
-				() => this.remember(info),
+				() => {
+					this.remember(info);
+					void this.publishFunding(info.temporaryChannelId);
+				},
 				(error) => this.options.onError?.(error)
 			);
 		} catch (error) {
@@ -1429,11 +1531,20 @@ export class AssetLightningService {
 	 * longer publish it, also when it holds no such open.
 	 */
 	private dropFromEngine(id: Buffer, peer: Buffer): boolean {
+		void peer;
 		const state = this.findChannel(id)?.getFullState();
-		if (!state?.fundingTxid) return true;
-		if (state.remoteCommitmentSignature) return false;
+		if (state?.remoteCommitmentSignature) return false;
 		try {
-			return this.node.abandonAuxiliaryChannel?.(hex(peer), id) === true;
+			const outcome = abandonAssetOpen(
+				this.node,
+				id,
+				'The asset channel opening was cancelled'
+			);
+			if (outcome === 'dropped' || outcome === 'unknown') return true;
+			if (outcome === 'irrevocable') return false;
+			// An engine without the call: only an open it was not yet handed
+			// a funding transaction for can be given up.
+			return !state?.fundingTxid;
 		} catch (error) {
 			this.options.onError?.(error);
 			return false;
@@ -1523,13 +1634,17 @@ export class AssetLightningService {
 					'the channel open was cancelled',
 					BeignetLightningErrorCode.Cancelled
 				);
-			const channelId = this.node.fundAuxiliaryChannel(
-				hex(funded.terms.peer),
-				id,
-				proof.encodeTx(funded.signedAnchor).toString('hex'),
-				0,
-				this.channelData(this.funding.get(id))
-			);
+			// The engine is shown the transaction without a witness, with the
+			// script each input spends, and keeps nothing of it: this wallet
+			// publishes it once the engine says the peer has signed.
+			const { channelId } = fundAssetChannel(this.node, {
+				peerPubkey: hex(funded.terms.peer),
+				temporaryChannelId: id,
+				transaction: proof.encodeTx(funded.signedAnchor),
+				unsigned: unsignedFunding(funded.signedAnchor, funded.psbt),
+				outputIndex: 0,
+				channelData: this.channelData(this.funding.get(id))
+			});
 			this.store.transaction((tx) =>
 				tx.put(prefix + 'channel/' + hex(channelId), hex(id))
 			);
@@ -2172,7 +2287,7 @@ export class AssetLightningService {
 	 * Resolves to false, with the open left as it is, once that point is
 	 * passed, and while the engine holds the funding transaction and cannot
 	 * be made to drop the open (an engine without
-	 * `abandonAuxiliaryChannel`): it would publish the moment the peer
+	 * `abandonAuxiliaryOpen`): it would publish the moment the peer
 	 * signs. Such an open can be given up once the engine has dropped it.
 	 *
 	 * An `openChannel` still running under the ID stops at its next step and
@@ -3133,13 +3248,23 @@ export class AssetLightningService {
 			}
 			// The engine has it: whatever was thrown, the payment is on its
 			// way or over, and its record says which.
+			const unconfirmed =
+				codeOf(error) === BeignetLightningErrorCode.RecordsUnconfirmed;
 			this.store.transaction((tx) => {
 				tx.remove(prefix + key);
 				tx.put(
 					SENT_PREFIX + row.paymentHash,
-					JSON.stringify({ ...written!, accepted: true } satisfies SentRow)
+					JSON.stringify({
+						...written!,
+						accepted: true,
+						...(unconfirmed ? { recordsUnconfirmed: true as const } : {})
+					} satisfies SentRow)
 				);
 			});
+			// Not taken as sent: the caller is told, and the record of what
+			// the engine holds stays, so the invoice is not paid a second time
+			// and the end of the try is written down when the engine says it.
+			if (unconfirmed) throw error;
 			this.options.onError?.(error);
 		}
 		return this.payment(paymentHash)!;
@@ -3173,6 +3298,9 @@ export class AssetLightningService {
 			...(row.preimage === undefined ? {} : { preimage: unhex(row.preimage) }),
 			...(row.engineHasNoRecord && (row.status ?? 'pending') === 'pending'
 				? { engineHasNoRecord: true as const }
+				: {}),
+			...(row.recordsUnconfirmed
+				? { assetRecordsUnconfirmed: true as const }
 				: {})
 		};
 	}
