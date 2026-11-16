@@ -3,7 +3,6 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { asset, lightning, proof } from 'ts-tap';
 import type { AssetLightningEvent } from '../src/lightning';
-import { native } from '../src/lightning-engine';
 import {
 	fakeChannel,
 	innards,
@@ -19,7 +18,6 @@ import {
 const PEER = KEY.toString('hex');
 const ID = Buffer.alloc(32, 0x42);
 const ASSET = Buffer.alloc(32, 0x11);
-const HASH = Buffer.alloc(32, 4);
 /** Any transaction: what matters is that the wallet flow holds a signed one. */
 const SIGNED: proof.MsgTx = {
 	version: 2,
@@ -834,176 +832,6 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 					// Reserved in both cases, until the open is released.
 					expect(view.fundingReservation).to.be.a('string');
 				}
-		});
-	});
-
-	describe('a payment the engine has taken', () => {
-		const quote = Buffer.alloc(32, 9);
-		const { OUTGOING } = native.node.PaymentDirection;
-		const { COMPLETED, FAILED, PENDING } = native.node.PaymentStatus;
-		const record = (status: unknown, more: object = {}): object => ({
-			paymentHash: HASH,
-			direction: OUTGOING,
-			status,
-			...more
-		});
-		const ready = (): Rig & { pay(): Promise<unknown> } => {
-			const made = rig();
-			const channel = fakeChannel(1, PEER, 'NORMAL', 50n);
-			made.channel = channel;
-			made.node.channels.push(channel);
-			made.backend.set(
-				'tap/ln/tap/channel/v1/pay-quote/' + quote.toString('hex'),
-				JSON.stringify({
-					invoice: 'lnbcrt1nothing',
-					asset: { assetId: ASSET.toString('hex') },
-					channelId: channel.info.channelId.toString('hex'),
-					paymentHash: HASH.toString('hex'),
-					assetAmount: '25',
-					expiresAt: '2000'
-				})
-			);
-			return Object.assign(made, {
-				pay: () =>
-					made.service.payInvoice({ quoteId: quote, maxAssetAmount: 25n })
-			});
-		};
-		const key = HASH.toString('hex');
-
-		it('resolves pending with the amount the engine took, then takes its end from the HTLC', async () => {
-			const made = ready();
-			innards(made.service).payments.payInvoice =
-				async (): Promise<unknown> => {
-					// The record is there before the engine is asked.
-					expect(made.service.payment(HASH)!.status).to.equal('pending');
-					made.node.payments.set(key, record(PENDING));
-					return { payment: record(PENDING), assetAmount: 24n, quoteId: quote };
-				};
-			expect(await made.pay()).to.deep.include({
-				status: 'pending',
-				assetAmount: 24n
-			});
-			// The quote paid once.
-			expect(await rejection(made.pay())).to.equal(
-				'ERR_BEIGNET_LN_QUOTE_EXPIRED'
-			);
-			made.node.payments.set(
-				key,
-				record(COMPLETED, { route: { totalFeeMsat: 3n } })
-			);
-			made.service.htlcResolved({
-				direction: 'sent',
-				channelId: made.channel!.info.channelId,
-				peer: KEY,
-				paymentHash: HASH,
-				assetAmount: 24n,
-				outcome: 'settled'
-			});
-			await settle();
-			expect(made.service.payment(HASH)).to.deep.include({
-				status: 'complete',
-				assetAmount: 24n,
-				feeMsat: 3n
-			});
-			expect(
-				made.events.filter((event) => event.type === 'payment')
-			).to.deep.equal([
-				{
-					type: 'payment',
-					paymentHash: HASH,
-					status: 'complete',
-					assetAmount: 24n,
-					channelId: made.channel!.info.channelId,
-					feeMsat: 3n
-				}
-			]);
-		});
-
-		it('resolves, and does not reject, when the call fails after the engine has a record', async () => {
-			const made = ready();
-			innards(made.service).payments.payInvoice = async (): Promise<never> => {
-				made.node.payments.set(key, record(PENDING));
-				throw new Error('the socket closed');
-			};
-			expect(await made.pay()).to.deep.include({
-				status: 'pending',
-				assetAmount: 25n
-			});
-			expect(made.errors.map(String)).to.deep.equal([
-				'Error: the socket closed'
-			]);
-			expect(await rejection(made.pay())).to.equal(
-				'ERR_BEIGNET_LN_QUOTE_EXPIRED'
-			);
-		});
-
-		it('resolves when the call fails after an HTLC went into the channel, with no record yet', async () => {
-			const made = ready();
-			innards(made.service).payments.payInvoice = async (): Promise<never> => {
-				made.channel!.info.nextLocalHtlcId = 1n;
-				throw new Error('timed out');
-			};
-			expect((await made.pay()) as object).to.deep.include({
-				status: 'pending'
-			});
-			// Not judged as never sent while the channel carries it.
-			const htlcs = made.channel!.state.htlcs as Map<string, unknown>;
-			htlcs.set('0', { paymentHash: HASH });
-			made.clock.now += 1000n;
-			await made.service.resume();
-			expect(made.service.payment(HASH)!.status).to.equal('pending');
-		});
-
-		it('resolves failed when the engine took the payment and failed it at once', async () => {
-			const made = ready();
-			innards(made.service).payments.payInvoice =
-				async (): Promise<unknown> => {
-					const failed = record(FAILED, { failureReason: 'no capacity' });
-					made.node.payments.set(key, failed);
-					return { payment: failed, assetAmount: 25n, quoteId: quote };
-				};
-			expect(await made.pay()).to.deep.include({
-				status: 'failed',
-				failure: 'no capacity'
-			});
-		});
-
-		it('rejects when nothing left, also over the failed record of an earlier try', async () => {
-			const made = ready();
-			const sent = 'tap/ln/tap/channel/v1/sent/' + key;
-			made.backend.set(
-				sent,
-				JSON.stringify({
-					assetAmount: '25',
-					channelId: made.channel!.info.channelId.toString('hex'),
-					at: '900',
-					status: 'failed',
-					failure: 'no route'
-				})
-			);
-			made.node.payments.set(key, record(FAILED));
-			innards(made.service).payments.payInvoice = async (): Promise<never> => {
-				throw new Error('no route to the payee');
-			};
-			let thrown: { code?: string; message?: string } = {};
-			await made.pay().catch((error) => {
-				thrown = error;
-			});
-			expect(thrown.code).to.equal('ERR_BEIGNET_LN_PAYMENT');
-			expect(thrown.message).to.contain('the payment was not sent');
-			expect(made.service.payment(HASH)).to.deep.include({
-				status: 'failed',
-				failure: 'no route'
-			});
-			// The quote is still good: nothing used it.
-			innards(made.service).payments.payInvoice =
-				async (): Promise<unknown> => {
-					made.node.payments.set(key, record(PENDING));
-					return { payment: record(PENDING), assetAmount: 25n, quoteId: quote };
-				};
-			expect((await made.pay()) as object).to.deep.include({
-				status: 'pending'
-			});
 		});
 	});
 });

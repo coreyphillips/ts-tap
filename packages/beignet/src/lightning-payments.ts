@@ -20,6 +20,7 @@ import {
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import { BeignetRfqTransport } from './lightning-transport';
 import { AssetChannelProvider, decodeAssetFunding } from './lightning-channel';
+import { SentPayments } from './lightning-sent';
 
 type Config = IAuxiliaryChannelConfig;
 type Info = IAuxiliaryChannelInfo;
@@ -31,8 +32,17 @@ export interface AssetHtlcOutcome {
 	channelId: Buffer;
 	peer: Buffer;
 	paymentHash: Buffer;
+	/** The HTLC's id in its channel: with `channelId`, which HTLC it was. */
+	htlcId: bigint;
 	assetAmount: bigint;
 	outcome: 'settled' | 'failed';
+}
+
+/** Where an asset HTLC is to leave: the channel, and its id there. */
+export interface AssetPaymentCircuit {
+	channelId: Buffer;
+	htlcId: bigint;
+	assetAmount: bigint;
 }
 
 export interface AssetPaymentsOptions {
@@ -139,6 +149,18 @@ export interface AssetPayOptions extends Omit<
 	quoteId: Buffer;
 	/** Refused before any HTLC when the payment would take more. */
 	maxAssetAmount: bigint;
+	/**
+	 * Called with the circuit the HTLC is to leave on, once everything that
+	 * can refuse the payment here has passed and immediately before the
+	 * engine is called: the place to write the payment down. A throw sends
+	 * nothing.
+	 */
+	onHandover?: (circuit: AssetPaymentCircuit) => void;
+	/**
+	 * Called as the engine call ends, in the same step, with whether the
+	 * engine took an HTLC into the channel.
+	 */
+	onAnswer?: (admitted: boolean) => void;
 }
 
 export interface AssetPaymentResult {
@@ -181,6 +203,12 @@ const { OFFERED, RECEIVED } = native.channel.HtlcDirection;
  * pay.
  */
 export class AssetPayments {
+	/**
+	 * The wallet's own record of the payments it made. Kept here, by the
+	 * object the engine's hooks belong to, so the end of an HTLC is written
+	 * down whether or not a wallet's service is running.
+	 */
+	readonly sent: SentPayments;
 	private readonly paying = new Map<string, Promise<void>>();
 	readonly quotes: lightning.QuoteBook;
 	readonly invoices: lightning.AssetInvoiceBook;
@@ -215,6 +243,7 @@ export class AssetPayments {
 				'invoiceRetentionSeconds must be a whole number of seconds'
 			);
 		this.retention = BigInt(retention);
+		this.sent = new SentPayments(options.store);
 		this.quotes = new lightning.QuoteBook(options.store, { now: this.now });
 		this.invoices = new lightning.AssetInvoiceBook(options.store);
 		this.provider = new AssetChannelProvider(options.chainParamsHrp);
@@ -286,11 +315,25 @@ export class AssetPayments {
 					context.customRecords,
 					outcome
 				);
+				// Written down here, before the hook returns: the engine keeps
+				// the outcome, and delivers it again, until it has. A wallet
+				// whose service is not running loses nothing of it.
+				if (context.direction === OFFERED)
+					this.sent.resolve(
+						{
+							paymentHash: context.paymentHash,
+							channelId: context.channelId,
+							htlcId: context.htlcId,
+							outcome
+						},
+						this.node
+					);
 				this.announce({
 					direction: context.direction === OFFERED ? 'sent' : 'received',
 					channelId: Buffer.from(context.channelId),
 					peer: peerKey(context.peerPubkey),
 					paymentHash: Buffer.from(context.paymentHash),
+					htlcId: context.htlcId,
 					assetAmount: context.auxiliaryAmount,
 					outcome
 				});
@@ -1364,6 +1407,17 @@ export class AssetPayments {
 			node.getAuxiliaryChannelInfo(params.channelId)?.nextLocalHtlcId ===
 			current.nextLocalHtlcId;
 		try {
+			params.onHandover?.({
+				channelId: Buffer.from(current.channelId),
+				htlcId: current.nextLocalHtlcId,
+				assetAmount: prepared.assetAmount
+			});
+		} catch (error) {
+			// Not written down, so not sent.
+			release();
+			throw error;
+		}
+		try {
 			const payment = sendAssetPayment(node, {
 				route: plan.route,
 				paymentHash: plan.invoice.paymentHash,
@@ -1391,6 +1445,8 @@ export class AssetPayments {
 			)
 				release();
 			throw error;
+		} finally {
+			params.onAnswer?.(!unadmitted());
 		}
 	}
 

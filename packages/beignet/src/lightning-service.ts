@@ -20,8 +20,7 @@ import {
 	type IAuxiliaryChannelInfo,
 	type IAuxiliaryFundingDescriptor,
 	type IChannelConfig,
-	type IChannelState,
-	type IPaymentInfo
+	type IChannelState
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import { BeignetFundingTransport } from './lightning-transport';
@@ -30,7 +29,12 @@ import {
 	encodeAssetFunding,
 	p2trKey
 } from './lightning-channel';
-import type { AssetHtlcOutcome, AssetPayments } from './lightning-payments';
+import type {
+	AssetHtlcOutcome,
+	AssetPaymentCircuit,
+	AssetPayments
+} from './lightning-payments';
+import { SENT_PREFIX, SentPayments, type SentRow } from './lightning-sent';
 import {
 	AssetRecoveryService,
 	type AssetRecoveryOptions,
@@ -81,6 +85,8 @@ export type AssetLightningEvent =
 	| {
 			type: 'payment';
 			paymentHash: Buffer;
+			/** The try that ended: 1 for the first at this payment hash. */
+			attempt: number;
 			status: 'complete' | 'failed';
 			assetAmount: bigint;
 			channelId: Buffer;
@@ -272,9 +278,30 @@ export interface AssetPaymentQuoteView extends AssetInvoiceQuoteView {
 export interface AssetPaymentView {
 	paymentHash: Buffer;
 	assetAmount: bigint;
+	/**
+	 * `complete` only with the preimage, or with the engine's word that the
+	 * HTLC of this try was fulfilled. `failed` only when the engine reported
+	 * the failure of this very try. Otherwise `pending`, however long.
+	 */
 	status: 'pending' | 'complete' | 'failed';
+	/** Which try at this payment hash the record stands for: 1 for the first. */
+	attempt: number;
+	/** The channel the try left on. */
+	channelId: Buffer;
+	/** The HTLC the try left as, on `channelId`. */
+	htlcId?: bigint;
 	feeMsat?: bigint;
 	failure?: string;
+	/** The proof of payment, once the engine gave it. */
+	preimage?: Buffer;
+	/**
+	 * True on a pending payment the engine has no record of, while the
+	 * channel holds no HTLC of it: the engine forgets a payment that ended a
+	 * day after its end, so nothing can say any more how this one ended. It
+	 * may have been paid. The record stays pending, and this wallet never
+	 * hands the invoice to the engine again.
+	 */
+	engineHasNoRecord?: true;
 }
 
 /**
@@ -335,16 +362,6 @@ interface PayQuoteRow {
 	expiresAt: string;
 }
 
-interface SentRow {
-	assetAmount: string;
-	channelId: string;
-	at: string;
-	/** Absent in a row written before the status was kept: pending. */
-	status?: 'pending' | 'complete' | 'failed';
-	feeMsat?: string;
-	failure?: string;
-}
-
 const prefix = 'tap/channel/v1/';
 const keyRecord = (key: keychain.KeyDescriptor): tapgarden.KeyRecord => ({
 	pubKey: key.pubKey.toString('hex'),
@@ -402,12 +419,6 @@ const committedPhases: readonly lightning.FundingPhase[] = [
 const message = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
 const codeOf = (error: unknown): unknown => (error as { code?: unknown })?.code;
-const feeOf = (info: IPaymentInfo | undefined): bigint | undefined => {
-	const fee = (info?.route as { totalFeeMsat?: bigint } | undefined)
-		?.totalFeeMsat;
-	return typeof fee === 'bigint' ? fee : undefined;
-};
-
 /**
  * Every code `payInvoice` rejects with. Each means that no HTLC left this
  * wallet: once a payment is handed to the engine, `payInvoice` resolves.
@@ -660,8 +671,10 @@ export class AssetLightningService {
 	}
 
 	/**
-	 * Takes the end of an asset HTLC: the payment's own record gets its end,
-	 * and the host is told to look again.
+	 * Says the end of an asset HTLC to the host. The payment's own record
+	 * already has it: the host object wrote it down as the engine reported
+	 * it, with or without a service. Only the end of the try a record stands
+	 * for is said: the late end of an earlier try is not this payment's.
 	 */
 	htlcResolved(outcome: AssetHtlcOutcome): void {
 		if (this.stopped) return;
@@ -674,37 +687,13 @@ export class AssetLightningService {
 			this.options.onError?.(error);
 		}
 		if (outcome.direction === 'sent') {
-			const key = 'sent/' + hex(outcome.paymentHash);
-			const status = outcome.outcome === 'settled' ? 'complete' : 'failed';
-			let view: AssetPaymentView | undefined;
 			try {
-				const row = this.row<SentRow>(key);
-				// This entry pays with one HTLC, so its end is the payment's.
-				if (row && (row.status ?? 'pending') === 'pending') {
-					const info = this.node.getPayment(outcome.paymentHash) ?? undefined;
-					const fee = feeOf(info);
-					this.write(key, {
-						...row,
-						status,
-						...(fee === undefined ? {} : { feeMsat: fee.toString() }),
-						...(status === 'failed'
-							? { failure: info?.failureReason ?? 'the payment failed' }
-							: {})
-					} satisfies SentRow);
-				}
-				view = this.payment(outcome.paymentHash);
+				const row = this.sent.get(outcome.paymentHash);
+				if (row && SentPayments.belongs(row, outcome))
+					this.sayPayment(outcome.paymentHash);
 			} catch (error) {
 				this.options.onError?.(error);
 			}
-			this.emit({
-				type: 'payment',
-				paymentHash: outcome.paymentHash,
-				status,
-				assetAmount: outcome.assetAmount,
-				channelId: outcome.channelId,
-				...(view?.feeMsat === undefined ? {} : { feeMsat: view.feeMsat }),
-				...(view?.failure ? { failure: view.failure } : {})
-			});
 		} else if (
 			outcome.outcome === 'settled' &&
 			this.payments.invoices.get(outcome.paymentHash)
@@ -715,6 +704,27 @@ export class AssetLightningService {
 				status: 'paid',
 				assetAmount: outcome.assetAmount,
 				channelId: outcome.channelId
+			});
+	}
+
+	/** The payment rows, which the host object keeps. */
+	private get sent(): SentPayments {
+		return this.payments.sent;
+	}
+
+	/** Says the end of a payment, when its record has one. */
+	private sayPayment(paymentHash: Buffer): void {
+		const view = this.payment(paymentHash);
+		if (view && view.status !== 'pending')
+			this.emit({
+				type: 'payment',
+				paymentHash,
+				attempt: view.attempt,
+				status: view.status,
+				assetAmount: view.assetAmount,
+				channelId: view.channelId,
+				...(view.feeMsat === undefined ? {} : { feeMsat: view.feeMsat }),
+				...(view.failure ? { failure: view.failure } : {})
 			});
 	}
 
@@ -2530,6 +2540,12 @@ export class AssetLightningService {
 	 * take the payment. From the moment the payment is handed to the engine
 	 * it resolves, with `pending` while the end is not known, and
 	 * `payment()` has the record.
+	 *
+	 * Each call is one try, with an attempt number of its own, and goes out
+	 * as one HTLC. A failed invoice can be tried again, but only once the
+	 * engine has reported the failure of the try before: while that try is
+	 * pending, for whatever reason, this refuses with
+	 * `ERR_BEIGNET_LN_ALREADY_PAID`.
 	 */
 	async payInvoice(params: {
 		quoteId: Buffer;
@@ -2546,22 +2562,12 @@ export class AssetLightningService {
 		const paymentHash = unhex(row.paymentHash);
 		this.refusePaid(paymentHash);
 		const channelId = unhex(row.channelId);
-		const sent = 'sent/' + row.paymentHash;
-		const record = (assetAmount: string): SentRow => ({
-			assetAmount,
-			channelId: row.channelId,
-			at: this.now().toString(),
-			status: 'pending'
-		});
 		/** What the engine knew before: the failed try of an earlier payment. */
 		const earlier = this.node.getPayment(paymentHash);
-		const before = this.read(sent);
-		const next = (): bigint | undefined =>
-			this.node.getAuxiliaryChannelInfo(channelId)?.nextLocalHtlcId;
-		const first = next();
-		// On record before anything is handed over, so a payment that left is
-		// never without one, whatever happens to this process.
-		this.write(sent, record(row.assetAmount));
+		/** The record of the try before this one, which stands if nothing leaves. */
+		let before: SentRow | undefined;
+		let written: SentRow | undefined;
+		let admitted: boolean | undefined;
 		try {
 			const result = await this.payments.payInvoice({
 				invoice: row.invoice,
@@ -2571,29 +2577,64 @@ export class AssetLightningService {
 					? {}
 					: { amountMsat: BigInt(row.amountMsat) }),
 				quoteId: params.quoteId,
-				maxAssetAmount: params.maxAssetAmount
+				maxAssetAmount: params.maxAssetAmount,
+				// The one write that precedes the engine call: the try, the
+				// circuit it leaves on, and that it was handed over. A payment
+				// that left is never without it, whatever happens to this
+				// process next.
+				onHandover: (circuit: AssetPaymentCircuit): void => {
+					// Looked at again here, in the step that sends: the try
+					// before must have ended, and its failure be on record.
+					this.refusePaid(paymentHash);
+					before = this.sent.get(paymentHash);
+					const next: SentRow = {
+						assetAmount: circuit.assetAmount.toString(),
+						channelId: hex(circuit.channelId),
+						at: this.now().toString(),
+						status: 'pending',
+						attempt: (before?.attempt ?? (before ? 1 : 0)) + 1,
+						handedOver: true,
+						htlcId: circuit.htlcId.toString()
+					};
+					this.sent.put(paymentHash, next);
+					written = next;
+				},
+				onAnswer: (took: boolean): void => {
+					admitted = took;
+				}
 			});
 			this.store.transaction((tx) => {
 				tx.remove(prefix + key);
-				tx.put(
-					prefix + sent,
-					JSON.stringify(record(result.assetAmount.toString()))
-				);
+				// The engine answered for this try: its record is of this try.
+				if (written)
+					tx.put(
+						SENT_PREFIX + row.paymentHash,
+						JSON.stringify({
+							...written,
+							assetAmount: result.assetAmount.toString(),
+							accepted: true
+						} satisfies SentRow)
+					);
 			});
 		} catch (error) {
 			const now = this.node.getPayment(paymentHash);
+			// Whether anything of this try is with the engine: an HTLC in the
+			// channel, or a record of the payment the engine did not have, or
+			// had as failed, before.
 			const handed =
-				(first !== undefined && next() !== first) ||
-				(!!now &&
-					now.direction === native.node.PaymentDirection.OUTGOING &&
-					(!earlier || now.status !== native.node.PaymentStatus.FAILED));
+				!!written &&
+				(admitted !== false ||
+					(!!now &&
+						now.direction === native.node.PaymentDirection.OUTGOING &&
+						(!earlier || now.status !== native.node.PaymentStatus.FAILED)));
 			if (!handed) {
 				// Nothing left: the record of an earlier try, if any, stands.
-				this.store.transaction((tx) =>
-					before === undefined
-						? tx.remove(prefix + sent)
-						: tx.put(prefix + sent, before)
-				);
+				if (written)
+					this.store.transaction((tx) =>
+						before === undefined
+							? tx.remove(SENT_PREFIX + row.paymentHash)
+							: tx.put(SENT_PREFIX + row.paymentHash, JSON.stringify(before))
+					);
 				if (
 					ASSET_PAYMENT_REFUSALS.includes(
 						codeOf(error) as BeignetLightningErrorCode
@@ -2608,7 +2649,13 @@ export class AssetLightningService {
 			}
 			// The engine has it: whatever was thrown, the payment is on its
 			// way or over, and its record says which.
-			this.store.transaction((tx) => tx.remove(prefix + key));
+			this.store.transaction((tx) => {
+				tx.remove(prefix + key);
+				tx.put(
+					SENT_PREFIX + row.paymentHash,
+					JSON.stringify({ ...written!, accepted: true } satisfies SentRow)
+				);
+			});
 			this.options.onError?.(error);
 		}
 		return this.payment(paymentHash)!;
@@ -2620,89 +2667,47 @@ export class AssetLightningService {
 	 * before the payment is handed to the engine, kept across a restart, and
 	 * read without the engine once the payment has ended. `complete` and
 	 * `failed` do not change again, except that paying a failed invoice
-	 * again starts the record over.
+	 * again starts the record over as the next attempt.
+	 *
+	 * A record ends only on what the engine says of its own try. One the
+	 * engine no longer knows, on a channel that holds no HTLC of it, stays
+	 * `pending` with `engineHasNoRecord`: it is never read as failed.
 	 */
 	payment(paymentHash: Buffer): AssetPaymentView | undefined {
 		this.active();
-		const key = 'sent/' + hex(paymentHash);
-		let row = this.row<SentRow>(key);
+		const row = this.sent.refresh(paymentHash, this.node);
 		if (!row) return undefined;
-		if ((row.status ?? 'pending') === 'pending') {
-			const { COMPLETED, FAILED } = native.node.PaymentStatus;
-			const info = this.node.getPayment(paymentHash);
-			if (
-				info &&
-				info.direction === native.node.PaymentDirection.OUTGOING &&
-				(info.status === COMPLETED || info.status === FAILED)
-			) {
-				const fee = feeOf(info);
-				row = {
-					...row,
-					status: info.status === COMPLETED ? 'complete' : 'failed',
-					...(fee === undefined ? {} : { feeMsat: fee.toString() }),
-					...(info.status === FAILED
-						? { failure: info.failureReason ?? 'the payment failed' }
-						: {})
-				};
-				this.write(key, row);
-			}
-		}
 		return {
 			paymentHash: Buffer.from(paymentHash),
 			assetAmount: BigInt(row.assetAmount),
 			status: row.status ?? 'pending',
+			attempt: row.attempt ?? 1,
+			channelId: unhex(row.channelId),
+			...(row.htlcId === undefined ? {} : { htlcId: BigInt(row.htlcId) }),
 			...(row.feeMsat === undefined ? {} : { feeMsat: BigInt(row.feeMsat) }),
-			...(row.failure === undefined ? {} : { failure: row.failure })
+			...(row.failure === undefined ? {} : { failure: row.failure }),
+			...(row.preimage === undefined ? {} : { preimage: unhex(row.preimage) }),
+			...(row.engineHasNoRecord && (row.status ?? 'pending') === 'pending'
+				? { engineHasNoRecord: true as const }
+				: {})
 		};
 	}
 
 	/**
-	 * Reads the end of each payment still open, and says it. A payment the
-	 * engine has no record of, on a channel it holds with no HTLC of it, was
-	 * written down and never handed over: it failed.
+	 * Reads the end of each payment still open, and says it. Nothing is
+	 * concluded here that the engine did not say: a payment it has no record
+	 * of stays pending.
 	 */
 	private settlePayments(): void {
-		const scope = prefix + 'sent/';
-		for (const key of this.store.transaction((tx) => tx.keys(scope))) {
-			const hash = key.slice(scope.length);
-			const row = this.row<SentRow>('sent/' + hash);
-			if (
-				!/^[0-9a-f]{64}$/.test(hash) ||
-				!row ||
-				(row.status ?? 'pending') !== 'pending'
-			)
-				continue;
+		for (const hash of this.sent.hashes()) {
 			const paymentHash = unhex(hash);
-			if (
-				!this.node.getPayment(paymentHash) &&
-				BigInt(row.at) + 60n <= this.now()
-			) {
-				const state = this.node
-					.getRawChannel(unhex(row.channelId))
-					?.getFullState();
-				if (
-					state &&
-					![...state.htlcs.values(), ...(state.signedLocalRemovals ?? [])].some(
-						(entry) => entry.paymentHash.equals(paymentHash)
-					)
-				)
-					this.write('sent/' + hash, {
-						...row,
-						status: 'failed',
-						failure: 'the payment never left this wallet'
-					} satisfies SentRow);
+			try {
+				const row = this.sent.get(paymentHash);
+				if (!row || (row.status ?? 'pending') !== 'pending') continue;
+				this.sayPayment(paymentHash);
+			} catch (error) {
+				this.options.onError?.(error);
 			}
-			const view = this.payment(paymentHash);
-			if (view && view.status !== 'pending')
-				this.emit({
-					type: 'payment',
-					paymentHash,
-					status: view.status,
-					assetAmount: view.assetAmount,
-					channelId: unhex(row.channelId),
-					...(view.feeMsat === undefined ? {} : { feeMsat: view.feeMsat }),
-					...(view.failure ? { failure: view.failure } : {})
-				});
 		}
 	}
 

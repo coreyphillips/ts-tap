@@ -5,6 +5,23 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the payment record: a payment that was handed to the
+  engine is never read as failed for want of news. The record is written
+  in the write that precedes the engine call and says that the try was
+  handed over, which try it is (`attempt`) and the circuit it leaves on
+  (`channelId`, `htlcId`). The end of an HTLC is written by the host object
+  in the engine's resolution hook, with or without a running service, and
+  only onto the try it belongs to. `complete` needs the preimage or the
+  engine's report that the HTLC of the try was fulfilled; `failed` needs a
+  failure the engine reports of that try. A pending payment the engine no
+  longer knows, on a channel that holds no HTLC of it, stays `pending`
+  with `engineHasNoRecord: true`, and its invoice is never handed to the
+  engine again. A new try starts only once the failure of the one before
+  is on record from the engine. `AssetPaymentView` gains `attempt`,
+  `channelId`, `htlcId`, `preimage` and `engineHasNoRecord`, the `payment`
+  event gains `attempt`, and `AssetHtlcOutcome` gains `htlcId`. The rule
+  that failed a payment the engine had no record of after 60 seconds is
+  gone.
 - Asset Lightning, the point of no return of an open: no Bitcoin-level
   witness of a funding transaction leaves the process before the peer has
   signed the first commitment. `FundingWallet.fund` offers the peer proofs

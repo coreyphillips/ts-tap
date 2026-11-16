@@ -686,14 +686,38 @@ no asset for Bitcoin and forwards nothing. Paying is two steps:
 maxAssetAmount })` refuses before anything is sent when it would take more.
 
 A payment has a record of the wallet's own, read with `payment(hash)`. It
-is written before the payment is handed to the engine, kept across a
-restart, and reads `pending`, `complete` or `failed`; an end does not
-change again. `payInvoice` rejects only while nothing has left the wallet,
-with one of the codes in `ASSET_PAYMENT_REFUSALS`. Once the engine has the
-payment it resolves, with `pending` while the end is not known, and the end
-arrives as an event. An invoice whose payment is pending or complete is not
-paid again. A payment goes over one channel: `paymentLimits()` gives, for
-each asset, the most one payment can send and can receive.
+reads `pending`, `complete` or `failed`, and an end does not change again.
+`payInvoice` rejects only while nothing has left the wallet, with one of the
+codes in `ASSET_PAYMENT_REFUSALS`. Once the engine has the payment it
+resolves, with `pending` while the end is not known, and the end arrives as
+an event. A payment goes over one channel: `paymentLimits()` gives, for each
+asset, the most one payment can send and can receive.
+
+Each call of `payInvoice` is one try, and the record stands for the latest:
+
+- The record is written in the one write that precedes the engine call, and
+  already says that the try was handed over, which try it is (`attempt`,
+  from 1), and the circuit it leaves on (`channelId` and `htlcId`). If that
+  write fails, nothing is sent.
+- The end of an HTLC is written to the record by the host object itself, in
+  the engine's resolution hook and before the hook returns, whether or not
+  a service is running. The engine delivers an outcome again until the hook
+  has returned, so none is lost to a wallet that was closed.
+- An outcome is applied only to the try it belongs to: the end of the HTLC
+  an earlier try went out as changes nothing of a later one.
+- A record becomes `complete` only with the preimage (`preimage`), or on
+  the engine's report that the HTLC of the try was fulfilled. It becomes
+  `failed` only on a failure the engine reports of that very try. Nothing
+  else ends it, and time does not.
+- The engine forgets a payment a day after it ended. A pending record the
+  engine has no record of, on a channel that holds no HTLC of it, stays
+  `pending` and carries `engineHasNoRecord: true`: nothing can say any more
+  how it ended, and it may have been paid.
+- An invoice is tried again only once the failure of the try before is on
+  record from the engine. While a record is pending, for whatever reason,
+  `quotePayment` and `payInvoice` refuse with `ERR_BEIGNET_LN_ALREADY_PAID`,
+  so an invoice is never handed to the engine a second time from a record
+  whose end is not known.
 
 An incoming HTLC is the wallet's asset business when its payment hash is
 that of an invoice made here or when it carries an asset record. Such an
