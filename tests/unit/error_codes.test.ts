@@ -24,6 +24,7 @@ const AREAS: Record<string, string[]> = {
 	encoding: ['ENCODING', 'TLV'],
 	mssmt: ['MSSMT'],
 	proof: ['PROOF'],
+	rfq: ['RFQ'],
 	script: ['SCRIPT'],
 	store: ['STORE'],
 	tapchannelmsg: ['TAPCHANNELMSG'],

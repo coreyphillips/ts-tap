@@ -105,6 +105,7 @@ refer to merged code; a proposed change is not marked as merged evidence.
 | tappsbt | Packet codecs and constructors | Byte-exact pinned vectors |
 | tapsend | Allocation, funding, change, passive assets, burns, signing, commitments | V0/V1/V2 sends, splits, merges and proof verification |
 | tapchannelmsg | Asset channel records, funding messages and proof chunks, the first part of asset Lightning | Byte-exact vectors printed by Go at the tapd pin, and tapd's v0.8 compatibility blobs |
+| rfq | Quote request, accept and reject messages, fixed-point price arithmetic and a session that checks a peer's answer | Byte-exact tapd v0.8 messages and conversions printed by Go at the tapd pin |
 | tapgarden | Resumable normal/collectible/group minting and reissuance; group anchor seedlings, caller group internal keys, group tapscript roots, caller script keys and a batch tapscript sibling | Mint stage restarts, the "tapgarden mint options" suite and Beignet examples |
 | tapfreighter | Resumable send/receive/burn, import/export, ownership proofs and balances | Stage restarts, reservation races, proof rejection |
 | stores | Async batch, asset, proof, parcel, pending anchor, receive and mailbox contracts | Outpoint identity and spent state. `store.runStoreConformance` defines a correct store; `store.keyValueStores` is a durable reference over any atomic key-value backend ([docs/stores.md](docs/stores.md)) |

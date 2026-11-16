@@ -262,6 +262,22 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_PROOF_STXO_LEAF_MISMATCH` | `StxoLeafMismatch` | The root's output commits to another leaf at an STXO leaf's key. |
 | `ERR_PROOF_SPENDER_LEAF_MISMATCH` | `SpenderLeafMismatch` | The root's output commits to spender leaves for only some inputs, or for another asset. |
 
+## rfq
+
+`RfqErrorCode` in `src/rfq/errors.ts`.
+
+| Code | Key | Meaning |
+| --- | --- | --- |
+| `ERR_RFQ_MESSAGE` | `InvalidMessage` | A quote message is malformed, too large, or of an unexpected type. |
+| `ERR_RFQ_VERSION` | `UnsupportedVersion` | The message version is not the one tapd speaks at the pin. |
+| `ERR_RFQ_RATE` | `InvalidRate` | A fixed-point rate is negative, zero where a price is needed, or out of range. |
+| `ERR_RFQ_OVERFLOW` | `Overflow` | An amount is not a uint64, or a conversion's result does not fit one. |
+| `ERR_RFQ_EXPIRED` | `Expired` | The request or the accept has expired, or its expiry is not a valid time. |
+| `ERR_RFQ_PEER` | `PeerMismatch` | The response came from a peer other than the one the request went to. |
+| `ERR_RFQ_SESSION` | `SessionMismatch` | The response names a different quote ID than the request. |
+| `ERR_RFQ_COMPLETE` | `SessionComplete` | The session already has its accept or reject. |
+| `ERR_RFQ_CONSTRAINT` | `Constraint` | The request or the accepted terms break a rule of the quote protocol. |
+
 ## script
 
 `ScriptErrorCode` in `src/tapscript/script-errors.ts`.

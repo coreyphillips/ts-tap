@@ -32,6 +32,16 @@ const SETS = {
 				output: 'tests/fixtures/tapchannelmsg/records-go.json'
 			}
 		]
+	},
+	rfq: {
+		copied: {
+			from: 'rfqmsg/testdata/compat/v0.8',
+			to: 'tests/fixtures/rfq',
+			names: ['request.hex', 'accept.hex', 'reject.hex']
+		},
+		generated: [
+			{ package: './rfqmath', output: 'tests/fixtures/rfq/math-go.json' }
+		]
 	}
 };
 

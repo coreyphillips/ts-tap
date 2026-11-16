@@ -7,6 +7,7 @@ import { EncodingErrorCode } from './encoding/errors';
 import { WalletErrorCode } from './errors';
 import { MssmtErrorCode } from './mssmt/errors';
 import { ProofErrorCode } from './proof/errors';
+import { RfqErrorCode } from './rfq/errors';
 import { StoreConformanceErrorCode } from './store/conformance';
 import { TapchannelmsgErrorCode } from './tapchannelmsg/errors';
 import { TapfreighterErrorCode } from './tapfreighter/errors';
@@ -34,6 +35,7 @@ export const ERROR_CODE_TABLES = {
 	encoding: EncodingErrorCode,
 	mssmt: MssmtErrorCode,
 	proof: ProofErrorCode,
+	rfq: RfqErrorCode,
 	script: ScriptErrorCode,
 	store: { Conformance: StoreConformanceErrorCode },
 	tapchannelmsg: TapchannelmsgErrorCode,
