@@ -622,9 +622,15 @@ export class AssetPayments {
 					BeignetLightningErrorCode.Payment,
 					'asset records arrived over a channel that carries no assets'
 				);
+		// The units of an HTLC go under the ID of an asset the channel was
+		// funded with or, as upstream's RFQ shaping writes them for a channel
+		// of a group, under that group's key without its first byte: the
+		// same two names the provider takes in `validateHtlc`.
+		const declared = data.channel.groupKey?.subarray(1);
 		if (
 			htlc.balances.some(
 				(balance) =>
+					!declared?.equals(balance.assetId) &&
 					!data.channel.fundedAssets.some((output) =>
 						output.assetId.equals(balance.assetId)
 					)

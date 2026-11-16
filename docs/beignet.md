@@ -848,6 +848,67 @@ that held the channel, and in no backup.
 This entry has run against a fake node only. Running it against an engine
 with auxiliary channels is still to do.
 
+### Grouped assets
+
+An asset issued with a group key, as stablecoins are, can be in a channel.
+What holds, for the side that funds and the side that accepts:
+
+- **One asset ID a channel.** A channel is funded with units of one asset
+  ID. Units of several issuances (asset IDs) of one group cannot share a
+  channel yet: `openChannel` and `quoteFunding` refuse with
+  `ERR_BEIGNET_LN_CHANNEL_ASSETS` before anything is written, derived,
+  reserved or funded, and a peer's proposal of such a channel is turned
+  down before `acceptIncoming` is asked, with the same code to `onError`.
+  The code also refuses a collectible, and a `groupKey` the asset is not
+  of. A wallet that holds units of several issuances opens a channel for
+  each asset ID. A payment is never split across channels, so one payment
+  carries units of one asset ID.
+- **A channel of a grouped asset is a channel of its group.**
+  `openChannel({ assets: [{ assetId, amount }] })` reads the asset's group
+  from the wallet's own record of it and declares it; `groupKey` may be
+  passed, and must then be the asset's. The side that accepts declares the
+  group of the funding output it verified, and its `acceptIncoming` is
+  shown the proposal with that `groupKey`. `channels()` gives the channel's
+  `groupKey`, and `paymentLimits()` names the group (`groupKey`, no
+  `assetId`).
+- **How a quote and an invoice name the asset.** `quoteInvoice` and
+  `quotePayment` take `asset: { assetId }` or `asset: { groupKey }`.
+  Either finds a channel funded with that asset ID or with an asset of
+  that group, and the name given is the name the peer is asked for a price
+  under. Upstream names a grouped asset by its group key, so name the
+  group for a grouped asset. An invoice that names the group is paid by an
+  HTLC whose units are written under the asset ID, or under the group key
+  without its first byte, which is how upstream writes the units of a
+  channel of a group. An invoice that names the asset ID is paid only by
+  units under that asset ID. What this wallet sends is written under the
+  asset ID.
+- **What the side that accepts needs.** It verifies every funding input
+  before `acceptIncoming` is asked. It needs the input's complete history,
+  which it asks `fetchProvenance(proof)` for, as for any asset. For a
+  grouped asset it also needs the group shown to be real. That is so by
+  itself when the input's history begins with the issuance that created
+  the group, whose first proof reveals the group key, and when the
+  wallet's own records hold the group or any asset of it. It is not so for
+  a later issuance into a group this wallet has never held: then
+  `groupProofResolver(groupKey)` is asked for the first issuance of the
+  group, as an encoded proof file, which is verified in full and must
+  reveal that very group key before the group is believed. The resolver is
+  asked again when a kept group proof no longer verifies after a reorg.
+  Without it, or when it fails, the channel is not accepted and `onError`
+  hears `ERR_BEIGNET_LN_GROUP_PROOF`.
+- **What the side that funds needs.** Nothing more: it holds what it funds
+  with, so its own records vouch for the group.
+- **What the host passes.** At `start`: `fetchProvenance`, and
+  `groupProofResolver: (groupKey) => courier.receiveGroupProof(groupKey)`
+  with the wallet's universe proof courier, the same function
+  `createBeignetAdapter` takes as `groupProofResolver` for a receive on
+  chain. The group key is 33 bytes as hex. At `openChannel`: the asset ID
+  and the amount. At `quoteInvoice` and `quotePayment`: `{ groupKey }`.
+- **Closing.** A cooperative close and a force close bring the units back
+  as units of their asset ID, with their group key, under proofs like any
+  other. `npm run regtest:lightning` force closes a channel of a grouped
+  asset with an HTLC in flight and has tapd verify the proofs.
+
 ## Scope
 
 The implementation covers the on-chain lifecycle, and the asset channels

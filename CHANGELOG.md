@@ -5,6 +5,20 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, grouped assets: a channel of a grouped asset is a
+  channel of its group on both sides. `openChannel` declares the group
+  from the wallet's record of the asset, the side that accepts from the
+  funding output it verified, and `acceptIncoming` is shown it. One asset
+  ID a channel: several asset IDs, a collectible, or a `groupKey` the
+  asset is not of are refused with the new `ERR_BEIGNET_LN_CHANNEL_ASSETS`
+  before anything is written or funded, and a peer's proposal of several
+  asset IDs is turned down before the wallet's policy is asked. A group
+  that cannot be shown to be real, for want of `groupProofResolver` or
+  because it failed, says so with the new `ERR_BEIGNET_LN_GROUP_PROOF`.
+  Fixed: an incoming HTLC whose units are written under the group key, as
+  upstream writes them for a channel of a group, was refused by the
+  payment check although the channel provider took it. The regtest run's
+  second channel is now of an asset minted with a group key.
 - Asset Lightning, the regtest run: `npm run regtest:lightning` runs
   `examples/lightning-regtest.ts`, two Beignet nodes with asset channels
   through the host object: mint, open, pay both ways, restart both nodes,

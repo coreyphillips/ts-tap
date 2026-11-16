@@ -100,6 +100,25 @@ export const FUNDED = proof.decodeProof(
 /** The asset of that proof, and how many units of it a fake channel holds. */
 export const FUNDED_ASSET = asset.assetId(FUNDED.asset);
 export const FUNDED_AMOUNT = FUNDED.asset.amount;
+/** A group key: twice the generator point. */
+export const GROUP = Buffer.from(
+	'02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5',
+	'hex'
+);
+/**
+ * The same asset as one of that group. Its asset ID is the same: a group
+ * is no part of what an asset ID is made from.
+ */
+export const GROUPED: proof.Proof = {
+	...FUNDED,
+	asset: { ...FUNDED.asset, groupKey: { groupPubKey: GROUP } }
+};
+/** What a fake channel is funded with, when not with the plain asset. */
+export interface FakeFunded {
+	proof?: proof.Proof;
+	/** The group the channel's own data declares. */
+	groupKey?: Buffer;
+}
 
 const NODE_METHODS = [
 	'registerRawCustomMessageTypes',
@@ -189,7 +208,8 @@ export const fakeChannel = (
 	seed: number,
 	peer: string,
 	state = 'NORMAL',
-	local = 0n
+	local = 0n,
+	funded: FakeFunded = {}
 ): FakeChannel => {
 	const channelId = Buffer.alloc(32, seed);
 	const temporaryChannelId = Buffer.alloc(32, seed + 100);
@@ -199,7 +219,8 @@ export const fakeChannel = (
 		state,
 		local,
 		channelId,
-		temporaryChannelId
+		temporaryChannelId,
+		funded
 	);
 	// The asset state rides in the channel's own state, as in the engine.
 	channel.state.auxiliaryState = {
@@ -216,7 +237,8 @@ const fakeChannelParts = (
 	state: string,
 	local: bigint,
 	channelId: Buffer,
-	temporaryChannelId: Buffer
+	temporaryChannelId: Buffer,
+	funded: FakeFunded = {}
 ): FakeChannel => {
 	return {
 		info: {
@@ -229,9 +251,14 @@ const fakeChannelParts = (
 					// A real asset in a real amount, which the two balances add
 					// up to, as an engine's channel has it.
 					fundedAssets: [
-						{ assetId: FUNDED_ASSET, amount: FUNDED_AMOUNT, proof: FUNDED }
+						{
+							assetId: FUNDED_ASSET,
+							amount: FUNDED_AMOUNT,
+							proof: funded.proof ?? FUNDED
+						}
 					],
-					decimalDisplay: 2
+					decimalDisplay: 2,
+					...(funded.groupKey ? { groupKey: funded.groupKey } : {})
 				},
 				destination: {
 					btcInternalKey: KEY,

@@ -46,6 +46,21 @@ export const BeignetLightningErrorCode = {
 	 * witness, so the open is refused and what it had set aside is released.
 	 */
 	FundingInputs: 'ERR_BEIGNET_LN_FUNDING_INPUTS',
+	/**
+	 * The assets asked for cannot be one channel: units of more than one
+	 * asset ID, a collectible, or a group named that the asset is not of.
+	 * Said before anything is derived, reserved or funded; a peer's proposal
+	 * of such a channel is turned down before the wallet's policy is asked.
+	 */
+	ChannelAssets: 'ERR_BEIGNET_LN_CHANNEL_ASSETS',
+	/**
+	 * The group of an asset a peer funds a channel with cannot be shown to
+	 * be real: the asset is a later issuance into a group this wallet has
+	 * never held, and the first issuance of the group was not given, because
+	 * the service was started without `groupProofResolver` or because that
+	 * could not fetch it. The peer's channel is not accepted.
+	 */
+	GroupProof: 'ERR_BEIGNET_LN_GROUP_PROOF',
 	/** The wallet's spending limits refused the payment, before anything was recorded or sent. */
 	SpendingLimit: 'ERR_BEIGNET_LN_SPENDING_LIMIT',
 	/** No channel can send that much of the asset. */
