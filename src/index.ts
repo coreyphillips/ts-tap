@@ -16,5 +16,6 @@ export * as keychain from './keychain';
 export * as tapsend from './tapsend';
 export * as tapfreighter from './tapfreighter';
 export * as tapchannelmsg from './tapchannelmsg';
+export * as rfq from './rfq';
 export * as store from './store';
 export * as courier from './courier';

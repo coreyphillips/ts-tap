@@ -31,7 +31,7 @@ Every checked-in test file can be rebuilt:
 | --- | --- | --- |
 | `tests/testdata/*` | `npm run fixtures:testdata` | Network |
 | `tests/fixtures/allocation-tapscript-go.json` | `npm run fixtures:allocation` | Docker, or `TAP_GO` set to Go 1.27.3 |
-| `tests/fixtures/tapchannelmsg/*` | `npm run fixtures:lightning` | Network, and Docker or `TAP_GO` set to Go 1.27.3 |
+| `tests/fixtures/tapchannelmsg/*`, `tests/fixtures/rfq/*` | `npm run fixtures:lightning` | Network, and Docker or `TAP_GO` set to Go 1.27.3 |
 
 All three pin taproot-assets commit `0ab6c01c0885b7ffb850efd142b17a1eabe39439`,
 and all should leave `git status` clean. CI regenerates the Go fixtures and

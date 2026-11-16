@@ -5,6 +5,14 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, quotes: the new `rfq` module speaks tapd's request for
+  quote protocol. It encodes and decodes the request, accept and reject
+  messages (52884 to 52886) byte for byte with Go, converts between
+  millisatoshis and asset units with tapd's fixed-point arithmetic and its
+  truncation, generates quote IDs whose last eight bytes are a usable SCID
+  alias, and `QuoteSession` checks one accept or reject against the request
+  it answers: the peer, the ID, the expiry, the rate limit, and the minimum,
+  maximum and fill-or-kill amounts. Its errors are `ERR_RFQ_*`.
 - Asset Lightning, channel messages: the new `tapchannelmsg` module encodes
   and decodes what tapd puts in a channel's custom records and peer
   messages: the funding, commitment, HTLC, signature, shutdown and contract
