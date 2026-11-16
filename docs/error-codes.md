@@ -116,6 +116,7 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_BEIGNET_LN_NO_QUOTE` | `NoQuote` | The peer gave no price. |
 | `ERR_BEIGNET_LN_QUOTE_EXPIRED` | `QuoteExpired` | The quote is used up, too old, or was never given. |
 | `ERR_BEIGNET_LN_PRICE_BOUND` | `PriceBound` | Paying would take more of the asset than the bound the caller gave. |
+| `ERR_BEIGNET_LN_RATE_TOO_COARSE` | `RateTooCoarse` | The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. |
 | `ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND` | `InsufficientOutbound` | No channel can send that much of the asset. |
 | `ERR_BEIGNET_LN_INSUFFICIENT_INBOUND` | `InsufficientInbound` | No channel can receive that much of the asset. |
 | `ERR_BEIGNET_LN_BAD_INVOICE` | `BadInvoice` | The invoice cannot be read, or cannot be paid with an asset. |

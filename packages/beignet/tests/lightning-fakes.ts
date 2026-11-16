@@ -174,6 +174,31 @@ export const fakeChannel = (
 ): FakeChannel => {
 	const channelId = Buffer.alloc(32, seed);
 	const temporaryChannelId = Buffer.alloc(32, seed + 100);
+	const channel: FakeChannel = fakeChannelParts(
+		seed,
+		peer,
+		state,
+		local,
+		channelId,
+		temporaryChannelId
+	);
+	// The asset state rides in the channel's own state, as in the engine.
+	channel.state.auxiliaryState = {
+		channelData: channel.info.channelData,
+		localBalance: channel.info.localAssetBalance,
+		remoteBalance: channel.info.remoteAssetBalance
+	};
+	return channel;
+};
+
+const fakeChannelParts = (
+	seed: number,
+	peer: string,
+	state: string,
+	local: bigint,
+	channelId: Buffer,
+	temporaryChannelId: Buffer
+): FakeChannel => {
 	return {
 		info: {
 			channelId,
@@ -238,6 +263,18 @@ export const fakeChannel = (
 	};
 };
 
+/** An invoice as the fake engine keeps it. */
+export interface FakeInvoice {
+	bolt11: string;
+	description: string;
+	amountMsat: bigint;
+	preimage: Buffer;
+	settledAt?: number;
+	cancelledAt?: number;
+	/** Set when the engine was asked to remove the invoice. */
+	removed?: boolean;
+}
+
 /** An HTLC as the fake engine keeps it in a channel's state. */
 export interface FakeHtlc {
 	id: bigint;
@@ -281,6 +318,27 @@ export interface FakeNode {
 	/** Every call of `sendPaymentToRoute`, as it was made. */
 	sends: unknown[][];
 	getPayment: (hash: Buffer) => unknown;
+	/** The invoices the engine made, by payment hash. It keeps them, expired or not. */
+	invoices: Map<string, FakeInvoice>;
+	/**
+	 * An HTLC of the peer reaches this node over `channel`, as the engine
+	 * handles one that ends here: the provider is asked first, and a throw
+	 * of its fails the HTLC. When the provider says the HTLC is not its own
+	 * the engine goes by its own invoice: any HTLC worth the invoice's face
+	 * settles it, and the invoice's expiry is not looked at. Returns the
+	 * HTLC's id and what the provider valued it at; throws when the HTLC is
+	 * failed.
+	 */
+	receiveHtlc: (
+		channel: FakeChannel,
+		htlc: {
+			paymentHash: Buffer;
+			wireAmountMsat: bigint;
+			customRecords?: Map<bigint, Buffer>;
+		}
+	) => { htlcId: bigint; value: bigint | undefined };
+	/** The engine settles an HTLC it took, and tells the provider. */
+	settleReceived: (channel: FakeChannel, htlcId: bigint) => void;
 	/**
 	 * How the engine answers the next asset payment: `take` puts the HTLC in
 	 * the channel, `refuse` throws with nothing taken, `fail` records the
@@ -305,6 +363,9 @@ export interface FakeNode {
 	[method: string]: unknown;
 }
 
+/** The private key of `KEY`, the generator point: what signs a test invoice. */
+const ONE = Buffer.from('00'.repeat(31) + '01', 'hex');
+
 /** How long the engine keeps the record of a payment that ended, in seconds. */
 const ENDED_PAYMENT_TTL = 86_400n;
 
@@ -327,20 +388,89 @@ export const fakeNode = (
 	const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
 	const { OUTGOING } = native.node.PaymentDirection;
 	const { COMPLETED, FAILED, PENDING } = native.node.PaymentStatus;
-	const { OFFERED } = native.channel.HtlcDirection;
+	const { OFFERED, RECEIVED } = native.channel.HtlcDirection;
 	/** When each ended payment was first seen ended, for what is forgotten. */
 	const endedAt = new Map<string, bigint>();
 	/** The HTLCs each asset payment went out as. */
 	const went = new Map<string, { channelId: Buffer; htlcId: bigint }[]>();
 	const ended = (record: FakePayment): boolean =>
 		record.status === COMPLETED || record.status === FAILED;
+	let made = 0;
+	const received = new Map<string, bigint>();
 	const node: FakeNode = {
 		peers,
 		channels: [] as FakeChannel[],
 		payments: new Map<string, unknown>(),
 		closed: [] as unknown[][],
 		sends: [] as unknown[][],
+		invoices: new Map<string, FakeInvoice>(),
 		answer: 'take',
+		receiveHtlc: (channel, htlc) => {
+			const scope = channel.info.channelId.toString('hex');
+			const htlcId = received.get(scope) ?? 0n;
+			received.set(scope, htlcId + 1n);
+			const records = htlc.customRecords ?? new Map<bigint, Buffer>();
+			const units = lightning.hasAssetHtlcRecords(records)
+				? lightning.sumAssetBalances(
+						lightning.htlcFromCustomRecords(records).balances
+					)
+				: undefined;
+			// A throw here fails the HTLC, as in the engine.
+			const value = node.hooks?.valueIncomingHtlc?.({
+				state: channel.state as never,
+				peerPubkey: channel.info.peerPubkey,
+				channelId: channel.info.channelId,
+				htlcId,
+				paymentHash: htlc.paymentHash,
+				wireAmountMsat: htlc.wireAmountMsat,
+				...(units === undefined ? {} : { auxiliaryAmount: units }),
+				customRecords: records,
+				hopPayload: {},
+				isFinalHop: true,
+				acceptedHtlcs: []
+			} as never);
+			const invoice = node.invoices.get(htlc.paymentHash.toString('hex'));
+			if (!invoice || invoice.settledAt || invoice.removed)
+				throw new Error('incorrect_or_unknown_payment_details');
+			if ((value ?? htlc.wireAmountMsat) < invoice.amountMsat)
+				throw new Error('incorrect_or_unknown_payment_details');
+			(channel.state.htlcs as Map<string, FakeHtlc>).set(`received-${htlcId}`, {
+				id: htlcId,
+				direction: RECEIVED,
+				paymentHash: htlc.paymentHash,
+				amountMsat: htlc.wireAmountMsat,
+				customRecords: records,
+				...(units === undefined ? {} : { auxiliaryAmount: units })
+			});
+			return { htlcId, value };
+		},
+		settleReceived: (channel, htlcId): void => {
+			const htlcs = channel.state.htlcs as Map<string, FakeHtlc>;
+			const entry = htlcs.get(`received-${htlcId}`);
+			if (!entry) throw new Error('the channel holds no such HTLC');
+			htlcs.delete(`received-${htlcId}`);
+			const key = entry.paymentHash.toString('hex');
+			node.invoices.get(key)!.settledAt = Number(now());
+			node.payments.set(key, {
+				paymentHash: entry.paymentHash,
+				direction: native.node.PaymentDirection.INCOMING,
+				status: COMPLETED
+			});
+			endedAt.set(key, now());
+			channel.info.localAssetBalance += entry.auxiliaryAmount ?? 0n;
+			channel.info.remoteAssetBalance -= entry.auxiliaryAmount ?? 0n;
+			node.hooks?.onHtlcResolved?.({
+				htlcId,
+				direction: RECEIVED,
+				paymentHash: entry.paymentHash,
+				auxiliaryAmount: entry.auxiliaryAmount ?? 0n,
+				customRecords: entry.customRecords,
+				outcome: 'fulfilled',
+				state: channel.state as never,
+				peerPubkey: channel.info.peerPubkey,
+				channelId: channel.info.channelId
+			});
+		},
 		endHtlc: (channel, htlcId, outcome, more = {}): void => {
 			const htlcs = channel.state.htlcs as Map<string, FakeHtlc>;
 			const entry = htlcs.get(`offered-${htlcId}`);
@@ -458,9 +588,43 @@ export const fakeNode = (
 				};
 			});
 		},
-		getInvoice: (): undefined => undefined,
+		getInvoice: (hash: string): unknown => {
+			const invoice = node.invoices.get(hash);
+			return invoice && !invoice.removed ? invoice : null;
+		},
 		queryAuxiliaryRoute: (): null => null,
-		createInvoice: unreached,
+		// As the engine: the invoice is its own from here on, with a preimage
+		// it will reveal to whatever HTLC is worth the face.
+		createInvoice: (params: {
+			amountMsat: bigint;
+			description?: string;
+			expiry?: number;
+			minFinalCltvExpiry?: number;
+			extraRoutingHints?: never;
+		}): unknown => {
+			const preimage = Buffer.alloc(32, 0xa0 + ++made);
+			const paymentHash = createHash('sha256').update(preimage).digest();
+			const paymentSecret = Buffer.alloc(32, 7);
+			const bolt11 = native.invoice.encode({
+				network: native.invoice.Network.REGTEST,
+				amountMsat: params.amountMsat,
+				timestamp: Number(now()),
+				paymentHash,
+				paymentSecret,
+				description: params.description ?? '',
+				expiry: params.expiry ?? 3600,
+				minFinalCltvExpiry: params.minFinalCltvExpiry ?? 18,
+				routingHints: params.extraRoutingHints,
+				privateKey: ONE
+			});
+			node.invoices.set(paymentHash.toString('hex'), {
+				bolt11,
+				description: params.description ?? '',
+				amountMsat: params.amountMsat,
+				preimage
+			});
+			return { bolt11, paymentHash, paymentSecret };
+		},
 		// The engine's own call: the asset side of a payment is the trailing
 		// options object, and nothing else carries it.
 		sendPaymentToRoute: (...args: unknown[]): unknown => {
@@ -643,9 +807,6 @@ export const rejection = async (
 export const tick = (): Promise<void> =>
 	new Promise((resolve) => setImmediate(resolve));
 
-/** The private key of `KEY`, the generator point: what signs a test invoice. */
-const ONE = Buffer.from('00'.repeat(31) + '01', 'hex');
-
 /** An invoice this wallet can pay with the funded asset, and what pays it. */
 export interface Payable {
 	channel: FakeChannel;
@@ -763,4 +924,52 @@ export const payable = (
 				maxAssetAmount
 			})
 	};
+};
+
+/**
+ * Makes the peer of the fake node answer quote requests, as a peer's RFQ
+ * service does: an accept at the rate `rate()` gives, or a reject when it
+ * gives none. Returns the requests it was sent.
+ */
+export const quotingPeer = (
+	started: Started,
+	rate: () => rfq.FixedPoint | undefined = (): rfq.FixedPoint => ({
+		coefficient: 100_000_000n,
+		scale: 0
+	})
+): rfq.QuoteRequest[] => {
+	const asked: rfq.QuoteRequest[] = [];
+	started.node.sendRawCustomMessage = (
+		peer: string,
+		type: number,
+		payload: Buffer
+	): void => {
+		if (type !== rfq.RFQ_REQUEST_TYPE) return;
+		const request = rfq.decodeRequest(payload);
+		asked.push(request);
+		const answer = rate();
+		const selling = request.transferType === rfq.TransferType.PayInvoice;
+		setImmediate(() =>
+			started.node.emit('raw-custom-message', {
+				peerPubkey: peer,
+				type: answer ? rfq.RFQ_ACCEPT_TYPE : rfq.RFQ_REJECT_TYPE,
+				payload: answer
+					? rfq.encodeAccept({
+							version: 1,
+							id: request.id,
+							expiry: request.expiry,
+							signature: Buffer.alloc(64),
+							inAssetRate: selling ? rfq.BTC_RATE : answer,
+							outAssetRate: selling ? answer : rfq.BTC_RATE
+						})
+					: rfq.encodeReject({
+							version: 1,
+							id: request.id,
+							code: 1,
+							message: Buffer.from('no price')
+						})
+			})
+		);
+	};
+	return asked;
 };

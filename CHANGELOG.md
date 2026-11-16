@@ -5,6 +5,21 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, what an invoice is paid with: an invoice no longer
+  reads paid in full for fewer units than it asked for. `quoteInvoice`
+  refuses, with the new `ERR_BEIGNET_LN_RATE_TOO_COARSE`, a rate of the
+  peer under which the invoiced amount does not survive the way to
+  millisatoshis and back within one unit, and keeps nothing of such an
+  answer. An incoming HTLC settles an invoice only with the invoiced amount
+  less that one unit of rounding, never less: the floor used to be the
+  smaller of the amount and what the face came to, which a coarse rate
+  could halve. `invoices()` and the `invoice` event gain
+  `receivedAssetAmount`, the units actually received, summed over the
+  HTLCs that settled the invoice and written down by the host when the
+  engine reports each settled; `assetAmount` stays the amount invoiced. A
+  paid invoice reads `paid` from that record, so it still does once the
+  engine has forgotten the payment. `unitsAfterRoundTrip`,
+  `fewestInvoiceUnits` and `requireFineRate` say the rule.
 - Asset Lightning, the payment record: a payment that was handed to the
   engine is never read as failed for want of news. The record is written
   in the write that precedes the engine call and says that the try was

@@ -79,7 +79,10 @@ export type AssetLightningEvent =
 			type: 'invoice';
 			paymentHash: Buffer;
 			status: 'paid';
+			/** The amount invoiced. */
 			assetAmount: bigint;
+			/** The units actually received, summed over the HTLCs that settled it. */
+			receivedAssetAmount: bigint;
 			channelId: Buffer;
 	  }
 	| {
@@ -260,7 +263,14 @@ export interface AssetInvoiceView {
 
 export interface AssetInvoiceStatusView {
 	paymentHash: Buffer;
+	/** The amount invoiced. */
 	assetAmount: bigint;
+	/**
+	 * The units actually received: the sum over the HTLCs that settled the
+	 * invoice, 0 while none has. It can be one unit under `assetAmount`
+	 * where the rate rounds a payer down, and never less.
+	 */
+	receivedAssetAmount: bigint;
 	milliSatoshi: bigint;
 	expiresAt: bigint;
 	status: 'open' | 'paid' | 'expired';
@@ -694,17 +704,24 @@ export class AssetLightningService {
 			} catch (error) {
 				this.options.onError?.(error);
 			}
-		} else if (
-			outcome.outcome === 'settled' &&
-			this.payments.invoices.get(outcome.paymentHash)
-		)
-			this.emit({
-				type: 'invoice',
-				paymentHash: outcome.paymentHash,
-				status: 'paid',
-				assetAmount: outcome.assetAmount,
-				channelId: outcome.channelId
-			});
+		} else if (outcome.outcome === 'settled') {
+			try {
+				const invoice = this.payments.invoices.get(outcome.paymentHash);
+				if (invoice)
+					this.emit({
+						type: 'invoice',
+						paymentHash: outcome.paymentHash,
+						status: 'paid',
+						assetAmount: invoice.amount,
+						receivedAssetAmount: this.payments.receivedUnits(
+							outcome.paymentHash
+						),
+						channelId: outcome.channelId
+					});
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		}
 	}
 
 	/** The payment rows, which the host object keeps. */
@@ -2421,6 +2438,7 @@ export class AssetLightningService {
 			return {
 				paymentHash: invoice.paymentHash,
 				assetAmount: invoice.amount,
+				receivedAssetAmount: invoice.received,
 				milliSatoshi: invoice.milliSatoshi,
 				expiresAt: invoice.expiresAt,
 				status:

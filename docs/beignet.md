@@ -731,6 +731,23 @@ wallet's asset business, which the engine then treats as it would with no
 provider. While its rows cannot be read the hook refuses every HTLC, and
 while the service is not running it refuses the ones that are its business.
 
+An invoice is for an amount of the asset, and its face in millisatoshis is
+that amount at the rate the peer gave. The peer names the rate, so the
+wallet holds it to the amount:
+
+- `quoteInvoice` refuses with `ERR_BEIGNET_LN_RATE_TOO_COARSE` a rate under
+  which the amount does not come back within one unit once it was turned
+  into millisatoshis and back. At such a rate the face is worth far fewer
+  units than were invoiced. Nothing of the peer's answer is kept.
+- An HTLC settles an invoice only when it carries the invoiced amount, or
+  one unit less where the rate rounds a payer who reads the face down by
+  one. It is never less, whatever the face comes to.
+- `invoices()` gives `assetAmount`, the amount invoiced, and
+  `receivedAssetAmount`, the units actually received: the sum over the
+  HTLCs that settled the invoice, written down by the host object when the
+  engine reports each one settled. The `invoice` event carries both. A paid
+  invoice keeps reading `paid` after the engine has forgotten the payment.
+
 `assetLightningBackup(store)` returns the rows a backup may carry: which
 channels there were, the keys their payouts go to, the proofs of what
 funded them, and the record of each close seen. It leaves out funding

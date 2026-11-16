@@ -31,6 +31,8 @@ export const BeignetLightningErrorCode = {
 	QuoteExpired: 'ERR_BEIGNET_LN_QUOTE_EXPIRED',
 	/** Paying would take more of the asset than the bound the caller gave. */
 	PriceBound: 'ERR_BEIGNET_LN_PRICE_BOUND',
+	/** The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. */
+	RateTooCoarse: 'ERR_BEIGNET_LN_RATE_TOO_COARSE',
 	/** No channel can send that much of the asset. */
 	InsufficientOutbound: 'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND',
 	/** No channel can receive that much of the asset. */

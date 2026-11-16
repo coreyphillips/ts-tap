@@ -169,8 +169,53 @@ export interface AssetPaymentResult {
 	quoteId: Buffer;
 }
 
+/**
+ * What `amount` units come back as once they were turned into the
+ * millisatoshis an invoice carries and back, both at `rate` and both rounded
+ * down as the protocol rounds: what a payer who reads the invoice's face
+ * sends.
+ */
+export const unitsAfterRoundTrip = (
+	amount: bigint,
+	rate: rfq.FixedPoint
+): bigint => {
+	const face = rfq.unitsToMilliSatoshi({ coefficient: amount, scale: 0 }, rate);
+	return face
+		? rfq.scaleFixedPoint(rfq.milliSatoshiToUnits(face, rate), 0).coefficient
+		: 0n;
+};
+
+/**
+ * The fewest units an HTLC may carry to settle an invoice for `amount` at
+ * `rate`: the invoiced amount, less one unit where the round trip through
+ * millisatoshis loses one, and never less than that.
+ */
+export const fewestInvoiceUnits = (
+	amount: bigint,
+	rate: rfq.FixedPoint
+): bigint =>
+	unitsAfterRoundTrip(amount, rate) >= amount ? amount : amount - 1n;
+
+/**
+ * Refuses a rate too coarse for `amount`: one under which the amount does
+ * not survive the way to millisatoshis and back within one unit. An invoice
+ * at such a rate has a face so small that far fewer units are worth it.
+ */
+export const requireFineRate = (amount: bigint, rate: rfq.FixedPoint): void => {
+	if (unitsAfterRoundTrip(amount, rate) < amount - 1n)
+		refuse(
+			BeignetLightningErrorCode.RateTooCoarse,
+			`the peer's rate is too coarse for ${amount} units: an invoice at it could be settled with fewer`
+		);
+};
+
 /** The record of an invoice, with where it stands. */
 export interface AssetInvoiceStatus extends lightning.AssetInvoice {
+	/**
+	 * The units actually received for the invoice: the sum over the HTLCs
+	 * that settled it. `amount` is what was invoiced.
+	 */
+	received: bigint;
 	status: 'open' | 'settled' | 'cancelled' | 'expired';
 }
 
@@ -196,6 +241,8 @@ const peerKey = (peer: string): Buffer => Buffer.from(peer, 'hex');
 const randomBytes = (length: number): Uint8Array =>
 	globalThis.crypto.getRandomValues(new Uint8Array(length));
 const { OFFERED, RECEIVED } = native.channel.HtlcDirection;
+/** What each HTLC brought an invoice made here, by payment hash. */
+const RECEIVED_PREFIX = 'tap/channel/v1/received/';
 
 /**
  * Quotes, invoices and payments on asset channels: the hooks the engine
@@ -318,6 +365,13 @@ export class AssetPayments {
 				// Written down here, before the hook returns: the engine keeps
 				// the outcome, and delivers it again, until it has. A wallet
 				// whose service is not running loses nothing of it.
+				if (context.direction === RECEIVED && outcome === 'settled')
+					this.noteReceived(
+						context.paymentHash,
+						context.channelId,
+						context.htlcId,
+						context.auxiliaryAmount
+					);
 				if (context.direction === OFFERED)
 					this.sent.resolve(
 						{
@@ -339,6 +393,43 @@ export class AssetPayments {
 				});
 			}
 		};
+	}
+
+	/**
+	 * Writes down the units an HTLC brought an invoice made here, under the
+	 * HTLC's own circuit so that a second delivery counts nothing twice.
+	 */
+	private noteReceived(
+		paymentHash: Buffer,
+		channelId: Buffer,
+		htlcId: bigint,
+		units: bigint
+	): void {
+		if (typeof units !== 'bigint' || units <= 0n) return;
+		// Only for an invoice made here, and while its record is kept.
+		if (!this.invoices.get(paymentHash)) return;
+		const key = RECEIVED_PREFIX + paymentHash.toString('hex');
+		this.options.store.transaction((tx) => {
+			const raw = tx.get(key);
+			const row = (raw === undefined ? {} : JSON.parse(raw)) as Record<
+				string,
+				string
+			>;
+			row[`${channelId.toString('hex')}:${htlcId}`] = units.toString();
+			tx.put(key, JSON.stringify(row));
+		});
+	}
+
+	/** The units received for an invoice, summed over the HTLCs that settled it. */
+	receivedUnits(paymentHash: Buffer): bigint {
+		const raw = this.options.store.transaction((tx) =>
+			tx.get(RECEIVED_PREFIX + paymentHash.toString('hex'))
+		);
+		if (raw === undefined) return 0n;
+		return Object.values(JSON.parse(raw) as Record<string, string>).reduce(
+			(total, units) => total + BigInt(units),
+			0n
+		);
 	}
 
 	/** Reports an HTLC's end after the engine's own transition has returned. */
@@ -430,15 +521,11 @@ export class AssetPayments {
 					BeignetLightningErrorCode.Payment,
 					'the invoice does not name this peer and quote'
 				);
-			// What the invoice's face comes to at the rate it fixed, rounded as
-			// a payer must round it: the invoiced amount itself whenever a unit
-			// is a whole number of millisatoshis, and never more than one unit
-			// under it. This entry is paid with one HTLC, so one carries it all.
-			const face = rfq.scaleFixedPoint(
-				rfq.milliSatoshiToUnits(invoice.milliSatoshi, hint.rate),
-				0
-			).coefficient;
-			if (units < (face < invoice.amount ? face : invoice.amount))
+			// The invoiced amount, less the one unit a payer loses where the
+			// way through millisatoshis rounds it down, and never less: the
+			// face in millisatoshis says nothing about how few units are
+			// enough. This entry is paid with one HTLC, so one carries it all.
+			if (units < fewestInvoiceUnits(invoice.amount, hint.rate))
 				refuse(
 					BeignetLightningErrorCode.Payment,
 					'the HTLC carries less of the asset than the invoice asks for'
@@ -697,10 +784,15 @@ export class AssetPayments {
 					)
 					.map((invoice) => invoice.paymentHash.toString('hex'))
 			);
-			if (retired.size)
+			if (retired.size) {
 				result.invoicesPruned = this.invoices.prune((invoice) =>
 					retired.has(invoice.paymentHash.toString('hex'))
 				);
+				// What was received for an invoice goes with its record.
+				this.options.store.transaction((tx) => {
+					for (const hash of retired) tx.remove(RECEIVED_PREFIX + hash);
+				});
+			}
 		}
 		result.quotesPruned = this.quotes.prune();
 		return result;
@@ -1033,6 +1125,10 @@ export class AssetPayments {
 			minInAsset: params.amount,
 			executionPolicy: rfq.ExecutionPolicy.FillOrKill
 		});
+		// Refused before the quote is kept: the peer names the rate, and one
+		// too coarse for the amount would make an invoice far fewer units
+		// could settle.
+		requireFineRate(params.amount, accepted.assetRate);
 		const stored = this.quotes.put(accepted, 'peer');
 		const result = this.receiveQuoteOf(params.peer, stored, params.amount);
 		if (!result.milliSatoshi || result.expiresAt <= this.now())
@@ -1070,6 +1166,7 @@ export class AssetPayments {
 			)
 				fail('the receive quote was made for another amount or asset');
 			quote = this.receiveQuoteOf(params.peer, stored, params.amount);
+			requireFineRate(params.amount, quote.rate);
 		} else quote = await this.quoteInvoice(params);
 		const expiry = Math.min(lifetime, Number(quote.expiresAt - this.now()));
 		if (!quote.milliSatoshi || expiry < 1)
@@ -1121,11 +1218,18 @@ export class AssetPayments {
 		const now = this.now();
 		return this.invoices.list().map((invoice) => {
 			const hash = invoice.paymentHash;
+			const received = this.receivedUnits(hash);
+			const kept = node.getInvoice(hash.toString('hex'));
+			// The wallet's own record of what an HTLC brought counts first: the
+			// engine forgets a payment a day after it ended.
 			const settled =
+				received > 0n ||
+				!!kept?.settledAt ||
 				node.getPayment(hash)?.status === native.node.PaymentStatus.COMPLETED;
-			const cancelled = !!node.getInvoice(hash.toString('hex'))?.cancelledAt;
+			const cancelled = !!kept?.cancelledAt;
 			return {
 				...invoice,
+				received,
 				status: settled
 					? 'settled'
 					: cancelled
