@@ -5,6 +5,14 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, upstream: what the import of a commitment for an
+  upstream node refuses has a code, `ERR_BEIGNET_LN_UPSTREAM_IMPORT_STATE`,
+  `ERR_BEIGNET_LN_UPSTREAM_IMPORT_HISTORY` or
+  `ERR_BEIGNET_LN_UPSTREAM_IMPORT_COMMITMENT`, and its refusals are tested
+  on the fakes. It stays out of the package's exports until the path that
+  ends in a request has run against an engine build. The upstream
+  example's payment request was read against tapd's source at the pinned
+  commit.
 - Asset Lightning, funding coins: a channel's funding takes native witness
   coins only (P2WPKH, P2TR) for its sats and its fee, and a coin of another
   address type in the wallet no longer fails an open. `fundTransfer` takes

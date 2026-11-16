@@ -69,6 +69,28 @@ export const BeignetLightningErrorCode = {
 	 */
 	GroupProof: 'ERR_BEIGNET_LN_GROUP_PROOF',
 	/**
+	 * A commitment cannot be made ready for an upstream node to take up:
+	 * the channel as the engine holds it does not have it. The transaction
+	 * does not spend the channel's funding output, the channel's kept
+	 * commitments hold none or more than one that this transaction anchors,
+	 * or the channel records no asset root of its funding output.
+	 */
+	UpstreamImportState: 'ERR_BEIGNET_LN_UPSTREAM_IMPORT_STATE',
+	/**
+	 * The histories given for an upstream commitment import are not the
+	 * complete histories of the channel's funding assets, one for each
+	 * asset ID and ending in the funding output, or the commitment leaves
+	 * out an asset the channel was funded with.
+	 */
+	UpstreamImportHistory: 'ERR_BEIGNET_LN_UPSTREAM_IMPORT_HISTORY',
+	/**
+	 * The confirmed transaction is not the commitment the channel's records
+	 * rebuild: an output or a script tree differs, an output is unknown, or
+	 * the signature that spends the funding output is not valid. Nothing is
+	 * handed to the upstream node.
+	 */
+	UpstreamImportCommitment: 'ERR_BEIGNET_LN_UPSTREAM_IMPORT_COMMITMENT',
+	/**
 	 * The wallet's spending limits refused the payment, before anything was
 	 * recorded or sent. `details.reason` is the engine's own:
 	 * `SPENDING_LIMIT_EXCEEDED`.

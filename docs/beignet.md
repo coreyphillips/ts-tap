@@ -1039,6 +1039,17 @@ has no asset channels. Its images are pinned by digest. It has not run
 against an engine build yet; the other profiles
 `docker/native-interop/README.md` describes are not carried over.
 
+`prepareUpstreamCommitmentImport`, in `lightning-upstream-recovery.ts`,
+makes a confirmed commitment of such a channel ready for the upstream
+node's own transfer call. It is not exported from the package yet: what it
+refuses is tested, and the path that ends in a request has run against no
+engine build. It refuses with `ERR_BEIGNET_LN_UPSTREAM_IMPORT_STATE` when
+the channel as the engine holds it does not have the commitment, with
+`ERR_BEIGNET_LN_UPSTREAM_IMPORT_HISTORY` when the histories given are not
+those of the channel's funding assets, and with
+`ERR_BEIGNET_LN_UPSTREAM_IMPORT_COMMITMENT` when the confirmed transaction
+is not the commitment those records rebuild.
+
 ## Scope
 
 The implementation covers the on-chain lifecycle, and the asset channels

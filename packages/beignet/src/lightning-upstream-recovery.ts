@@ -1,6 +1,7 @@
 import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import {
+	TapError,
 	asset,
 	commitment as commitmentTree,
 	proof,
@@ -10,6 +11,7 @@ import {
 	tapsend
 } from 'ts-tap';
 import { decodeAssetFunding } from './lightning-channel';
+import { BeignetLightningErrorCode } from './lightning-errors';
 import {
 	copyChannelState,
 	scripts,
@@ -53,16 +55,37 @@ const outputs = (
  * Funding OP_TRUE witnesses need no private key. Every complete asset history,
  * output and Bitcoin funding signature is verified before returning the request.
  * Query ListTransfers by transactionId before submission to make retries idempotent.
+ *
+ * What it refuses, it refuses with a code: `ERR_BEIGNET_LN_UPSTREAM_IMPORT_STATE`
+ * when the channel as the engine holds it does not have this commitment,
+ * `ERR_BEIGNET_LN_UPSTREAM_IMPORT_HISTORY` when the histories given are not
+ * those of the channel's funding assets, and
+ * `ERR_BEIGNET_LN_UPSTREAM_IMPORT_COMMITMENT` when the confirmed transaction
+ * is not the commitment those records rebuild. A proof that does not verify
+ * is refused with the proof's own code.
  */
 export async function prepareUpstreamCommitmentImport(
+	options: UpstreamCommitmentImportOptions
+): Promise<UpstreamCommitmentImport> {
+	// A copy, so nothing the caller holds changes under the checks.
+	return importCommitment(copyChannelState(options.state), options);
+}
+
+/**
+ * The work of {@link prepareUpstreamCommitmentImport}, on a channel state
+ * that is this call's own. An engine that knows no asset channels gives a
+ * copy without the asset state, and that is refused like any state that
+ * does not have the commitment.
+ */
+export async function importCommitment(
+	state: IChannelState,
 	options: UpstreamCommitmentImportOptions
 ): Promise<UpstreamCommitmentImport> {
 	const transaction = options.transaction.clone();
 	const coreTransaction = proof.decodeTx(transaction.toBuffer());
 	const transactionId = transaction.getId();
-	// A copy, so nothing the caller holds changes under the checks below. An
-	// asset channel has one funding output, and the commitment must spend it.
-	const state = copyChannelState(options.state);
+	// An asset channel has one funding output, and the commitment must
+	// spend it.
 	if (
 		!state.auxiliaryState ||
 		!state.fundingTxid ||
@@ -71,7 +94,8 @@ export async function prepareUpstreamCommitmentImport(
 		!transaction.ins[0].hash.equals(state.fundingTxid) ||
 		transaction.ins[0].index !== state.fundingOutputIndex
 	) {
-		throw new Error(
+		throw new TapError(
+			BeignetLightningErrorCode.UpstreamImportState,
 			'Commitment does not spend the recorded asset funding output'
 		);
 	}
@@ -90,7 +114,8 @@ export async function prepareUpstreamCommitmentImport(
 			);
 		});
 	if (stored.length !== 1)
-		throw new Error(
+		throw new TapError(
+			BeignetLightningErrorCode.UpstreamImportState,
 			'Exact commitment is missing or ambiguous in durable channel state'
 		);
 	// Snapshot the block, all proof bytes and application callbacks before awaiting.
@@ -116,7 +141,10 @@ export async function prepareUpstreamCommitmentImport(
 		histories.length !== expectedFunding.size ||
 		!histories.length
 	)
-		throw new Error('Every funding asset history is required');
+		throw new TapError(
+			BeignetLightningErrorCode.UpstreamImportHistory,
+			'Every funding asset history is required'
+		);
 	const packets = new Map<string, tappsbt.VPacket>();
 	const provenance = new Map<string, proof.File>();
 	for (const file of histories) {
@@ -135,7 +163,8 @@ export async function prepareUpstreamCommitmentImport(
 				.encodeAsset(verified.asset)
 				.equals(asset.encodeAsset(expected.proof.asset))
 		) {
-			throw new Error(
+			throw new TapError(
+				BeignetLightningErrorCode.UpstreamImportHistory,
 				'Funding history differs from the recorded channel asset'
 			);
 		}
@@ -150,7 +179,10 @@ export async function prepareUpstreamCommitmentImport(
 		const packet = packets.get(output.assetId.toString('hex'));
 		const history = provenance.get(output.assetId.toString('hex'));
 		if (!packet || !history)
-			throw new Error('Commitment asset has no funding history');
+			throw new TapError(
+				BeignetLightningErrorCode.UpstreamImportHistory,
+				'Commitment asset has no funding history'
+			);
 		const included = output.proof.inclusionProof;
 		const key = Buffer.from(output.proof.asset.scriptKey);
 		packet.outputs.push({
@@ -179,7 +211,10 @@ export async function prepareUpstreamCommitmentImport(
 	}
 	const virtualPackets = [...packets.values()];
 	if (virtualPackets.some((packet) => !packet.outputs.length))
-		throw new Error('Commitment omits a funded asset');
+		throw new TapError(
+			BeignetLightningErrorCode.UpstreamImportHistory,
+			'Commitment omits a funded asset'
+		);
 	tapchannel.signCommitVirtualPackets(virtualPackets);
 	tapsend.createOutputCommitments(virtualPackets, {
 		noSTXOProofs: !funding.stxo,
@@ -203,7 +238,8 @@ export async function prepareUpstreamCommitmentImport(
 					.encodeAsset(output.asset)
 					.equals(asset.encodeAsset(output.proofSuffix.asset))
 			)
-				throw new Error(
+				throw new TapError(
+					BeignetLightningErrorCode.UpstreamImportCommitment,
 					'Reconstructed virtual packet changes the recorded commitment'
 				);
 			template.outputs[output.anchorOutputIndex].internalKey =
@@ -229,9 +265,15 @@ export async function prepareUpstreamCommitmentImport(
 			const previous = bitcoinOnlyTrees.get(index);
 			const encodedProof = proof.encodeTaprootProof(exclusion);
 			if (previous && !previous.encodedProof.equals(encodedProof))
-				throw new Error('Conflicting Bitcoin-only exclusion trees');
+				throw new TapError(
+					BeignetLightningErrorCode.UpstreamImportCommitment,
+					'Conflicting Bitcoin-only exclusion trees'
+				);
 			if (template.outputs[index]?.internalKey)
-				throw new Error('Bitcoin-only exclusion overlaps an asset output');
+				throw new TapError(
+					BeignetLightningErrorCode.UpstreamImportCommitment,
+					'Bitcoin-only exclusion overlaps an asset output'
+				);
 			const script = transaction.outs[index]?.script;
 			const derived = proof.taprootProofDeriveByTapscriptProof(exclusion);
 			if (
@@ -240,7 +282,8 @@ export async function prepareUpstreamCommitmentImport(
 					Buffer.concat([Buffer.from([0x51, 0x20]), derived.subarray(1)])
 				)
 			)
-				throw new Error(
+				throw new TapError(
+					BeignetLightningErrorCode.UpstreamImportCommitment,
 					'Bitcoin-only exclusion does not match the confirmed output'
 				);
 			const preimages = [tapscript.tapPreimage1, tapscript.tapPreimage2].filter(
@@ -252,11 +295,15 @@ export async function prepareUpstreamCommitmentImport(
 					(entry) => entry.type !== commitmentTree.TapscriptPreimageType.Leaf
 				)
 			)
-				throw new Error(
+				throw new TapError(
+					BeignetLightningErrorCode.UpstreamImportCommitment,
 					'Bitcoin-only exclusion does not reveal a complete script tree'
 				);
 			if (!preimages.length && !tapscript.bip86)
-				throw new Error('Bitcoin-only exclusion has no script tree');
+				throw new TapError(
+					BeignetLightningErrorCode.UpstreamImportCommitment,
+					'Bitcoin-only exclusion has no script tree'
+				);
 			const leaves = preimages.map((entry) => ({
 				...commitmentTree.leafFromPreimage(entry),
 				depth: preimages.length === 2 ? 1 : 0
@@ -275,10 +322,16 @@ export async function prepareUpstreamCommitmentImport(
 			!template.outputs[index].internalKey &&
 			!bitcoinOnlyTrees.has(index)
 		)
-			throw new Error('Unknown Taproot commitment output');
+			throw new TapError(
+				BeignetLightningErrorCode.UpstreamImportCommitment,
+				'Unknown Taproot commitment output'
+			);
 	});
 	if (!state.fundingTaprootMerkleRoot)
-		throw new Error('The channel records no asset root of its funding output');
+		throw new TapError(
+			BeignetLightningErrorCode.UpstreamImportState,
+			'The channel records no asset root of its funding output'
+		);
 	const expectedBitcoin = scripts().createTaprootFundingScript(
 		state.localBasepoints.fundingPubkey,
 		state.remoteBasepoints.fundingPubkey,
@@ -302,7 +355,10 @@ export async function prepareUpstreamCommitmentImport(
 			witness[0]
 		)
 	)
-		throw new Error('Commitment funding signature is invalid');
+		throw new TapError(
+			BeignetLightningErrorCode.UpstreamImportCommitment,
+			'Commitment funding signature is invalid'
+		);
 	const psbt = new bitcoin.Psbt();
 	psbt.setVersion(transaction.version);
 	psbt.setLocktime(transaction.locktime);
@@ -339,7 +395,10 @@ export async function prepareUpstreamCommitmentImport(
 		finalScriptWitness: Buffer.concat([Buffer.from([1, 64]), witness[0]])
 	});
 	if (!psbt.extractTransaction(true).toBuffer().equals(transaction.toBuffer()))
-		throw new Error('Anchor PSBT changed the confirmed transaction');
+		throw new TapError(
+			BeignetLightningErrorCode.UpstreamImportCommitment,
+			'Anchor PSBT changed the confirmed transaction'
+		);
 	return {
 		transactionId,
 		request: {
