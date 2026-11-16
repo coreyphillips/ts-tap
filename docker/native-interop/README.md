@@ -12,6 +12,14 @@
 > recovery) are not carried over, `scripts/lightning-native-tapd.sh` does
 > not exist here, and the results in the tables are those of the earlier
 > branch.
+>
+> Of upstream recovery, the module that rebuilds a confirmed commitment as
+> the request the peer's public transfer RPC takes
+> (`packages/beignet/src/lightning-upstream-recovery.ts`,
+> `prepareUpstreamCommitmentImport`) is carried over and type-checks
+> against the adapter's view of a channel. It is not exported from the
+> package and has no test here: its test drives two engine channels with
+> assets and comes over with an engine that has them.
 
 
 This isolated regtest project runs Bitcoin Core, Electrs and the upstream Taproot Assets integration harness. The harness embeds LND and installs the real asset funding, commitment, signing, traffic shaping, close and sweep hooks. A standalone tapd connected to an ordinary LND process cannot run this channel test.
