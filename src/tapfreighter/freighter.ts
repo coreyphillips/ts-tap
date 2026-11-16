@@ -980,13 +980,17 @@ export class Freighter {
 	 * Checks the anchor of every unspent owned record against the chain. Marks
 	 * the records on a spent anchor spentExternally, and clears the mark when
 	 * the anchor is unspent again, as after its spend leaves the mempool.
-	 * Anchors held by a parcel short of Complete are left alone. Hosts can run
-	 * this at startup. Returns the records it changed.
+	 * Anchors held by a parcel short of Complete are left alone, and so are
+	 * anchors with a reserved record: whoever reserved it, a parcel or a
+	 * channel funding, is spending that anchor and will record it. Hosts can
+	 * run this at startup. Returns the records it changed.
 	 */
 	reconcile(): Promise<OwnedAssetRecord[]> {
 		return this.locked(async () => {
 			const all = await queryAssets(this.stores.assets, { unspentOnly: true });
 			const skip = await this.heldAnchors();
+			for (const a of all)
+				if (a.reservedBy !== undefined) skip.add(a.anchorOutPoint);
 			const changed: OwnedAssetRecord[] = [];
 			for (const a of all) {
 				if (a.watchOnly || skip.has(a.anchorOutPoint)) continue;

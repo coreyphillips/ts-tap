@@ -356,8 +356,34 @@ export interface ProofStore {
 	): Promise<Buffer | undefined>;
 }
 
+/**
+ * One confirmed spend of owned assets, as the stores must take it: all of
+ * it or none of it.
+ */
+export interface AssetTransition {
+	/** The reservation that holds every unspent input, as reserveAssets set it. */
+	reservationId: string;
+	/** The records the transaction spent. */
+	inputs: readonly OwnedAssetRecord[];
+	/** The records the transaction created, each with its whole proof file. */
+	outputs: readonly { record: OwnedAssetRecord; file: Buffer }[];
+}
+
 export interface MintStores {
 	batches: MintBatchStore;
 	assets: AssetStore;
 	proofs: ProofStore;
+	/**
+	 * Marks every input spent, clears its reservation, and stores every
+	 * output record and proof file, in one write a reader never sees part
+	 * of. Resolves false, with nothing written, when an input is missing,
+	 * changed, watch-only or not reserved by `reservationId`, when `inputs`
+	 * leaves out a spendable record at one of their anchors, or when an
+	 * output would replace a different asset. A record at an input anchor
+	 * that `inputs` leaves out because it can never be spent, a burn or a
+	 * tombstone, is marked spent with them. A repeat of a transition that
+	 * was already taken resolves true and changes nothing. Optional:
+	 * {@link prepareAssetTransition} does the checks for a store that adds it.
+	 */
+	commitAssetTransition?(transition: AssetTransition): Promise<boolean>;
 }

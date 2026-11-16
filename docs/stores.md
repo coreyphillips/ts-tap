@@ -111,6 +111,14 @@ there or none of it:
   `reservedAt` cleared, and their index entries.
 - `putParcel` and `putReceive`: the record and the index entries it gains
   or loses.
+- `commitAssetTransition`, on the stores object beside `assets` and
+  `proofs`: every input record with `spent` set and its reservation
+  cleared, every output record, the index entries of both and every output
+  proof file. It resolves false and writes nothing when the transition does
+  not fit what is stored. A channel funding stores its confirmed
+  transaction through it, so `lightning.FundingWallet` needs it.
+  `tapgarden.prepareAssetTransition` does the checks and returns the
+  records to write, for a store that is not built on `keyValueStores`.
 - `reserveNext`: the counter, before the index is returned.
 
 `putBatch`, `putGroup` and `putProofFile` write one key each.
