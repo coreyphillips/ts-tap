@@ -47,7 +47,13 @@ import type { AnchorBlock } from '../../src/proof/create';
 import { MetaType } from '../../src/proof/meta';
 import { decodeProof, encodeProof, proofOutPoint } from '../../src/proof/proof';
 import { SigHashType } from '../../src/tapscript/sighash';
-import { encodeTx, decodeTx, txid, type MsgTx } from '../../src/proof/tx';
+import {
+	encodeTx,
+	decodeTx,
+	txid,
+	txVsize,
+	type MsgTx
+} from '../../src/proof/tx';
 import {
 	createTaprootSignature,
 	TapsendErrorCode,
@@ -55,6 +61,7 @@ import {
 } from '../../src/tapsend';
 import {
 	Freighter,
+	parcelFee,
 	memoryFreighterStores,
 	SendState,
 	ReceiveState,
@@ -65,6 +72,7 @@ import {
 	type FreighterStores,
 	type TransferChain,
 	type TransferWallet,
+	type FundingLimits,
 	type SendParcelStore,
 	type SendParcel,
 	type ReceiveStore,
@@ -4292,5 +4300,310 @@ describe('tapfreighter verification cost', function () {
 		expect(received.state).equal(ReceiveState.Complete);
 		release();
 		await sending;
+	});
+});
+
+describe('tapfreighter flow controls', () => {
+	const E = TapfreighterErrorCode;
+	/** A parcel as a store holds it: without the keys a stage cleared. */
+	const asStored = (p: SendParcel): SendParcel =>
+		JSON.parse(JSON.stringify(p)) as SendParcel;
+	/** Makes the wallet report a fee and size, and records what it is asked. */
+	const fees = (
+		e: Awaited<ReturnType<typeof env>>,
+		{ fee, vsize }: { fee?: bigint; vsize?: number } = { fee: 300n, vsize: 999 }
+	): {
+		fee: bigint | undefined;
+		vsize: number | undefined;
+		asked: (FundingLimits | undefined)[];
+		argCounts: number[];
+		released: string[];
+	} => {
+		const state = {
+			fee,
+			vsize,
+			asked: [] as (FundingLimits | undefined)[],
+			argCounts: [] as number[],
+			released: [] as string[]
+		};
+		const fund = e.wallet.fundTransfer.bind(e.wallet);
+		e.cfg.wallet.fundTransfer = async (
+			...args
+		): ReturnType<TransferWallet['fundTransfer']> => {
+			state.argCounts.push(args.length);
+			state.asked.push(args[3]);
+			return {
+				...(await fund(args[0])),
+				...(state.fee !== undefined ? { fee: state.fee } : {}),
+				...(state.vsize !== undefined ? { vsize: state.vsize } : {})
+			};
+		};
+		e.cfg.wallet.releaseFunding = async (id): Promise<void> => {
+			state.released.push(id);
+		};
+		return state;
+	};
+	const rejects = async (
+		pending: Promise<unknown>,
+		code: TapErrorCode
+	): Promise<void> => {
+		try {
+			await pending;
+		} catch (error) {
+			expect(isTapError(error, code), String(error)).equal(true);
+			return;
+		}
+		expect.fail(`expected ${code}`);
+	};
+
+	it('resumes only the parcels it is told to, and leaves a prepared send unbroadcast', async () => {
+		const e = await env();
+		const a = await e.freighter.queueSend({
+			addresses: [await address(e, 10n)],
+			feeRate: 1
+		});
+		const b = await e.freighter.queueSend({
+			addresses: [await address(e, 20n)],
+			feeRate: 1
+		});
+		expect(await e.freighter.resume({ ids: [] })).deep.equal([]);
+		expect(await e.freighter.resume({ filter: () => false })).deep.equal([]);
+		expect(await e.freighter.resume({ ids: ['ff'.repeat(33)] })).deep.equal([]);
+		expect(e.wallet.transferFunds).equal(0);
+
+		const seen: string[] = [];
+		const outcomes = await e.freighter.resume({
+			ids: [a.id, b.id],
+			filter: (p) => {
+				seen.push(p.id);
+				return p.id !== b.id;
+			}
+		});
+		expect(seen.sort()).deep.equal([a.id, b.id].sort());
+		expect(outcomes.map((o) => [o.id, o.state])).deep.equal([
+			[a.id, SendState.Complete]
+		]);
+		// The parcel left out is exactly as it was stored.
+		expect(await e.freighter.getParcel(b.id)).deep.equal(b);
+		expect(e.wallet.transferSigns).equal(1);
+
+		// A send prepared for its user: signed, verified, not broadcast.
+		const sent = e.wallet.broadcastTxids().size;
+		const prepared = await e.freighter.advance(
+			b.id,
+			SendState.StorePreBroadcast
+		);
+		expect(prepared.signedTx).a('string');
+		expect(await e.freighter.resume({ ids: [a.id] })).deep.equal([]);
+		expect(
+			await e.freighter.resume({ filter: (p) => p.id !== b.id })
+		).deep.equal([]);
+		expect(await e.freighter.getParcel(b.id)).deep.equal(asStored(prepared));
+		expect(e.wallet.broadcastTxids().size).equal(sent);
+
+		// With no options every unfinished parcel goes.
+		const rest = await e.freighter.resume();
+		expect(rest.map((o) => [o.id, o.state])).deep.equal([
+			[b.id, SendState.Complete]
+		]);
+		expect(e.wallet.broadcastTxids().size).equal(sent + 1);
+	});
+
+	it('holds a send to its fee ceiling before the anchor transaction is signed', async () => {
+		const e = await env();
+		const w = fees(e, { fee: 301n, vsize: 999 });
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 10n)],
+			feeRate: 1,
+			maxFee: 300n
+		});
+		expect(p.maxFee).equal('300');
+		await rejects(
+			e.freighter.advance(p.id, SendState.StorePreBroadcast),
+			WalletErrorCode.FeeAboveLimit
+		);
+		// The wallet was told the ceiling, and its coins were given back.
+		expect(w.asked).deep.equal([{ maxFee: 300n }]);
+		expect(w.released).deep.equal([`send:${p.id}`, `send:${p.id}`]);
+		const refused = await e.freighter.getParcel(p.id);
+		expect(refused.state).equal(SendState.VirtualSign);
+		expect(refused.psbt).equal(undefined);
+		expect(parcelFee(refused)).equal(undefined);
+		expect(e.wallet.transferSigns).equal(0);
+		// The ceiling is the parcel's: a new Freighter and resume() keep to it.
+		const [outcome] = await new Freighter(e.cfg).resume();
+		expect(outcome.state).equal(SendState.VirtualSign);
+		expect(isTapError(outcome.error, WalletErrorCode.FeeAboveLimit)).equal(
+			true
+		);
+		expect(e.wallet.transferSigns).equal(0);
+		expect((await e.freighter.cancel(p.id)).state).equal(SendState.Cancelled);
+
+		// A fee at the ceiling is accepted, and is known before signing.
+		w.fee = 300n;
+		const sent = e.wallet.broadcastTxids().size;
+		const ok = await e.freighter.queueSend({
+			addresses: [await address(e, 10n)],
+			feeRate: 1,
+			maxFee: 300n
+		});
+		const funded = await e.freighter.advance(ok.id, SendState.AnchorSign);
+		expect(e.wallet.transferSigns).equal(0);
+		expect(parcelFee(funded)).deep.equal({
+			fee: 300n,
+			vsize: 999,
+			signed: false
+		});
+		// Signed, so the size is the transaction's own and not the estimate.
+		const prepared = await e.freighter.advance(
+			ok.id,
+			SendState.StorePreBroadcast
+		);
+		expect(parcelFee(prepared)).deep.equal({
+			fee: 300n,
+			vsize: txVsize(decodeTx(Buffer.from(prepared.signedTx!, 'hex'))),
+			signed: true
+		});
+		expect(e.wallet.broadcastTxids().size).equal(sent);
+		// The user said no: the prepared send is dropped and its coins freed.
+		w.released.length = 0;
+		expect((await e.freighter.cancel(ok.id)).state).equal(SendState.Cancelled);
+		expect(w.released).deep.equal([`send:${ok.id}`]);
+		expect(await e.freighter.resume()).deep.equal([]);
+		expect(e.wallet.broadcastTxids().size).equal(sent);
+		// The fee a finished send paid stays readable from its record.
+		const done = await e.freighter.send({
+			addresses: [await address(e, 10n)],
+			feeRate: 1,
+			maxFee: 300n
+		});
+		const complete = await e.freighter.waitForConfirmation(done.id);
+		expect(parcelFee(complete)!.fee).equal(300n);
+		expect(parcelFee(complete)!.signed).equal(true);
+	});
+
+	it('cancels a send or burn whose fee is above its ceiling, and broadcasts nothing', async () => {
+		const e = await env();
+		const w = fees(e, { fee: 301n, vsize: 999 });
+		const [a] = await e.minter.listAssets();
+		const sent = e.wallet.broadcastTxids().size;
+		await rejects(
+			e.freighter.send({
+				addresses: [await address(e, 10n)],
+				feeRate: 1,
+				maxFee: 300n
+			}),
+			WalletErrorCode.FeeAboveLimit
+		);
+		await rejects(
+			e.freighter.burn({
+				assetId: Buffer.from(a.assetId, 'hex'),
+				amount: 5n,
+				feeRate: 1,
+				maxFee: 1n
+			}),
+			WalletErrorCode.FeeAboveLimit
+		);
+		expect(w.asked).deep.equal([{ maxFee: 300n }, { maxFee: 1n }]);
+		const parcels = await e.cfg.stores.parcels.listParcels();
+		expect(parcels.map((p) => p.state)).deep.equal([
+			SendState.Cancelled,
+			SendState.Cancelled
+		]);
+		expect(e.wallet.transferSigns).equal(0);
+		expect(e.wallet.broadcastTxids().size).equal(sent);
+		// Nothing stays reserved: the same assets burn under a higher ceiling.
+		const burnt = await e.freighter.burn({
+			assetId: Buffer.from(a.assetId, 'hex'),
+			amount: 5n,
+			feeRate: 1,
+			maxFee: 301n
+		});
+		expect(burnt.state).equal(SendState.WaitTxConf);
+	});
+
+	it('refuses a ceiling it cannot check, because the wallet reports no fee', async () => {
+		const e = await env();
+		const w = fees(e, {});
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 10n)],
+			feeRate: 1,
+			maxFee: 1_000_000n
+		});
+		await rejects(e.freighter.advance(p.id), WalletErrorCode.FeeAboveLimit);
+		expect(e.wallet.transferSigns).equal(0);
+		await e.freighter.cancel(p.id);
+		// Without a ceiling such a wallet is asked as before, and has no fee to show.
+		const plain = await e.freighter.send({
+			addresses: [await address(e, 10n)],
+			feeRate: 1
+		});
+		expect(w.asked).deep.equal([{ maxFee: 1_000_000n }, undefined]);
+		expect(w.argCounts).deep.equal([4, 3]);
+		expect(plain).not.have.property('maxFee');
+		expect(parcelFee(plain)).equal(undefined);
+	});
+
+	it('refuses a fee ceiling that is not a bigint of sats above zero, and stores nothing', async () => {
+		const e = await env();
+		const [a] = await e.minter.listAssets();
+		const assetIdBytes = Buffer.from(a.assetId, 'hex');
+		const addr = await address(e, 10n);
+		for (const maxFee of [0n, -1n, 300, '300', null] as unknown as bigint[]) {
+			await rejects(
+				e.freighter.queueSend({ addresses: [addr], feeRate: 1, maxFee }),
+				E.InvalidRequest
+			);
+			await rejects(
+				e.freighter.queueBurn({
+					assetId: assetIdBytes,
+					amount: 1n,
+					feeRate: 1,
+					maxFee
+				}),
+				E.InvalidRequest
+			);
+			await rejects(
+				e.freighter.queueConsolidate({
+					assetId: assetIdBytes,
+					feeRate: 1,
+					maxFee
+				}),
+				E.InvalidRequest
+			);
+		}
+		expect(await e.cfg.stores.parcels.listParcels()).deep.equal([]);
+		const merge = await e.freighter.queueConsolidate({
+			assetId: assetIdBytes,
+			feeRate: 1,
+			maxFee: 5n
+		});
+		expect(merge.maxFee).equal('5');
+	});
+
+	it('forgets the fee of a funding the wallet lost, and records the new one', async () => {
+		const e = await env();
+		const w = fees(e);
+		const sign = e.wallet.signTransfer.bind(e.wallet);
+		let lost = false;
+		e.cfg.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+			if (!lost) {
+				lost = true;
+				w.fee = 250n;
+				throw new TapError(WalletErrorCode.FundingLost);
+			}
+			return sign(psbt);
+		};
+		const p = await e.freighter.queueSend({
+			addresses: [await address(e, 10n)],
+			feeRate: 1,
+			maxFee: 300n
+		});
+		const prepared = await e.freighter.advance(
+			p.id,
+			SendState.StorePreBroadcast
+		);
+		expect(w.asked).deep.equal([{ maxFee: 300n }, { maxFee: 300n }]);
+		expect(parcelFee(prepared)!.fee).equal(250n);
 	});
 });

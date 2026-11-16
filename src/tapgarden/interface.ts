@@ -48,6 +48,12 @@ export interface FundGenesisRequest {
 	anchorValue: bigint;
 	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
+	/**
+	 * The most the transaction may pay in miner fee, in sats. A wallet that
+	 * can tell before it reserves coins throws WalletErrorCode.FeeAboveLimit.
+	 * The mint checks the `fee` the wallet reports either way.
+	 */
+	maxFee?: bigint;
 }
 
 /** A P2TR output of the genesis transaction other than the anchor. */
@@ -68,6 +74,13 @@ export interface FundedGenesis {
 	 * internal key, so a wallet that cannot name it must not make one.
 	 */
 	p2trOutputs: GenesisP2trOutput[];
+	/**
+	 * Miner fee of the funded transaction in sats: what its inputs hold
+	 * beyond its outputs. A batch with a `maxFee` is refused without it.
+	 */
+	fee?: bigint;
+	/** The wallet's estimate of the transaction's virtual size once signed, in vB. */
+	vsize?: number;
 }
 
 /** The on-chain wallet that funds and signs the genesis transaction. */
@@ -169,6 +182,10 @@ export interface GenesisRecord {
 	newGroups: AssetGroupRecord[];
 	/** Encoded signed transaction, set before the first broadcast. */
 	signedTx?: string;
+	/** Miner fee in sats the wallet reported when it funded, decimal. */
+	fee?: string;
+	/** The wallet's estimate of the signed transaction's virtual size, in vB. */
+	vsize?: number;
 }
 
 /** A mint batch as stored. Every field survives JSON. */
@@ -180,6 +197,11 @@ export interface MintBatch {
 	seedlings: SeedlingRecord[];
 	/** sat/vB, not tapd's sat/kw. Set when the batch is frozen. */
 	feeRate?: number;
+	/**
+	 * The most the genesis transaction may pay in miner fee, in sats,
+	 * decimal. Set when the batch is frozen with one.
+	 */
+	maxFee?: string;
 	/**
 	 * Encoded tapscript preimage the anchor output commits to next to the
 	 * assets, tapd's batch sibling. Set when the batch is frozen.

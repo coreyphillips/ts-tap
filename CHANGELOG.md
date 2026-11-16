@@ -27,6 +27,24 @@ published yet; both packages are at 0.0.1 and marked private.
   proofs tapd rejects. It throws `ERR_BEIGNET_NETWORK` when the choice is
   missing or names a network the wallet is not on, and returns the network
   it chose as `tap.network`. `defaultMinConfirmations` requires a network.
+- Flow controls: a host can now prepare a mint or send, show its fee, and
+  only then broadcast it. `Minter.freeze(opts)` closes the pending batch
+  without funding it, and `Minter.advance(batchId, target?)` carries it on
+  one stage at a time, as `Freighter.advance` does for a parcel. A batch
+  stopped at Committed is funded and unsigned, and `cancel()` releases its
+  fee inputs. `tapgarden.batchFee(batch)` and `tapfreighter.parcelFee(parcel)`
+  return the miner fee and virtual size of a funded transaction.
+  `Minter.resume` and `Freighter.resume` take `{ ids, filter }`, so a prepared
+  transaction the user has not confirmed is left alone; with no options they
+  behave as before. `finalize`, `send`, `burn`, `consolidate` and their
+  `queue` forms take `maxFee`, a ceiling in sats for that one transaction,
+  and throw `ERR_WALLET_FEE_ABOVE_LIMIT` before signing when the funded fee
+  is above it or the wallet reports none.
+  Wallet interface: `FundGenesisRequest` gains `maxFee`, `fundTransfer`
+  takes a fourth `limits` argument, and both funding results may carry `fee`
+  and `vsize`. All are optional, so an existing wallet keeps working, but a
+  flow with a `maxFee` refuses a wallet that reports no `fee`. The Beignet
+  adapter reports both and enforces the ceiling before it reserves a coin.
 - V2 receives: a fixed-amount receive that has only part of a payment's
   proofs now keeps them and fetches the rest on the next `receive()` or
   `resumeReceives()`. Before, it failed with `ERR_TAPFREIGHTER_INVALID_PROOF`

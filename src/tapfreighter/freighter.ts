@@ -59,6 +59,7 @@ import {
 } from '../proof/verify';
 import type { VerifierContext } from '../proof/verifier';
 import { exportAnchors } from '../tapgarden/anchors';
+import { anchorFee, maxFeeRecord, type AnchorFee } from '../tapgarden/fee';
 import { storesLock, type FlowLock } from '../tapgarden/lock';
 import {
 	anchorMerkleProof,
@@ -168,6 +169,7 @@ import {
 	type ReceiveOutcome,
 	type ReceiveRecord,
 	type ReceiveStore,
+	type ResumeParcelsOptions,
 	type SendParcel,
 	type SendRequest
 } from './interface';
@@ -226,6 +228,19 @@ const byCreation = (
 	y: { createdAt?: number }
 ): number => (x.createdAt ?? 0) - (y.createdAt ?? 0);
 
+/** The fee ceiling of a request as the parcel stores it. */
+const checkMaxFee = (maxFee: unknown): { maxFee?: string } =>
+	maxFee === undefined
+		? {}
+		: {
+				maxFee:
+					maxFeeRecord(maxFee) ??
+					fail(
+						E.InvalidRequest,
+						`maxFee of ${String(maxFee)} is not a bigint of sats above zero`
+					)
+			};
+
 /** A JSON copy of a valid selection, so the parcel stores what was checked. */
 const checkSelection = (
 	s: CoinSelection | undefined
@@ -256,6 +271,15 @@ interface BuiltProof {
 	file: File;
 	verified: VerifiedFile;
 }
+
+/**
+ * What a parcel's anchor transaction pays, from the parcel as stored. A
+ * parcel is funded from AnchorSign on and signed from VerifyPreBroadcast on,
+ * so one advanced to StorePreBroadcast shows its exact fee and size before
+ * anything is broadcast. Undefined before funding, and for a wallet that
+ * reports no fee.
+ */
+export const parcelFee = (p: SendParcel): AnchorFee | undefined => anchorFee(p);
 
 type ReservingAssetStore = AssetStore &
 	Required<Pick<AssetStore, 'reserveAssets' | 'releaseAssets'>>;
@@ -533,6 +557,7 @@ export class Freighter {
 				addresses: req.addresses.map(encodeAddress),
 				...(req.amounts ? { amounts: req.amounts.map(String) } : {}),
 				feeRate: req.feeRate,
+				...checkMaxFee(req.maxFee),
 				...checkSelection(req.selection)
 			};
 			return this.enqueue(p);
@@ -574,6 +599,7 @@ export class Freighter {
 				state: SendState.StartHandleAddrParcel,
 				addresses: [],
 				feeRate: req.feeRate,
+				...checkMaxFee(req.maxFee),
 				burn: { assetId: hex(req.assetId), amount: req.amount.toString() },
 				...checkSelection(req.selection)
 			};
@@ -604,6 +630,7 @@ export class Freighter {
 				state: SendState.StartHandleAddrParcel,
 				addresses: [],
 				feeRate: req.feeRate,
+				...checkMaxFee(req.maxFee),
 				consolidate: {
 					assetId: hex(req.assetId),
 					...(req.maxInputs !== undefined ? { maxInputs: req.maxInputs } : {})
@@ -686,9 +713,17 @@ export class Freighter {
 	 * once, so no parcel waits on another's confirmation. Returns one outcome
 	 * per parcel in store order. A parcel that fails carries its error and
 	 * stored state there, and does not stop the others.
+	 *
+	 * That includes a parcel a host queued or advanced part of the way to
+	 * show its user first, which resume() would sign and broadcast. Such a
+	 * host names the parcels to resume with `ids`, or leaves some out with
+	 * `filter`. A parcel left out is not touched and has no outcome.
 	 */
-	async resume(): Promise<ParcelOutcome[]> {
-		const live = await this.parcelsWhere({ activeOnly: true });
+	async resume(opts: ResumeParcelsOptions = {}): Promise<ParcelOutcome[]> {
+		const ids = opts.ids && new Set(opts.ids);
+		const live = (await this.parcelsWhere({ activeOnly: true })).filter(
+			(p) => (!ids || ids.has(p.id)) && (!opts.filter || opts.filter(p))
+		);
 		const out = await Promise.all(
 			live.map(async (p): Promise<ParcelOutcome | undefined> => {
 				try {
@@ -1378,11 +1413,27 @@ export class Freighter {
 		validateAnchorOutputs(template, packets);
 		// Keep an independent snapshot: a wallet may update its template in place.
 		const fixedTx = decodeTx(encodeTx(template.tx));
+		const maxFee = p.maxFee === undefined ? undefined : BigInt(p.maxFee);
 		const funded = await this.cfg.wallet.fundTransfer(
 			template,
 			p.feeRate,
-			`send:${p.id}`
+			`send:${p.id}`,
+			...(maxFee !== undefined ? [{ maxFee }] : [])
 		);
+		// The wallet may not enforce the ceiling, so its report is checked
+		// here, before the parcel can reach the stage that signs.
+		if (
+			maxFee !== undefined &&
+			(funded.fee === undefined || funded.fee > maxFee)
+		) {
+			await this.cfg.wallet.releaseFunding?.(`send:${p.id}`);
+			fail(
+				WalletErrorCode.FeeAboveLimit,
+				funded.fee === undefined
+					? `the wallet reported no fee to hold to ${maxFee} sat`
+					: `fee of ${funded.fee} sat is above the ${maxFee} sat limit`
+			);
+		}
 		if (
 			fixedTx.version !== funded.template.tx.version ||
 			fixedTx.lockTime !== funded.template.tx.lockTime
@@ -1413,6 +1464,8 @@ export class Freighter {
 		p.packets = packets.map((pkt) => hex(encodePacket(pkt)));
 		p.template = serialize(funded.template);
 		p.psbt = funded.psbt;
+		if (funded.fee !== undefined) p.fee = funded.fee.toString();
+		if (funded.vsize !== undefined) p.vsize = funded.vsize;
 		p.state = SendState.AnchorSign;
 		await this.save(p);
 	}
@@ -1426,6 +1479,8 @@ export class Freighter {
 		p.unsignedPackets = undefined;
 		p.psbt = undefined;
 		p.template = undefined;
+		delete p.fee;
+		delete p.vsize;
 		p.state = SendState.VirtualSign;
 		await this.save(p);
 	}

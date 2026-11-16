@@ -44,5 +44,14 @@ export const WalletErrorCode = {
 	 * The flow discards the PSBT and funds again. Throw anything else for a
 	 * failure that may pass, such as a signer that is offline.
 	 */
-	FundingLost: 'ERR_WALLET_FUNDING_LOST'
+	FundingLost: 'ERR_WALLET_FUNDING_LOST',
+	/**
+	 * The funded transaction would pay more than the `maxFee` the caller set
+	 * on the mint, send, burn or consolidation, or the wallet did not report
+	 * its fee so the ceiling could not be checked. Thrown by fundGenesis or
+	 * fundTransfer, and by the flow itself, before anything is signed. The
+	 * fee inputs are released, and the batch or parcel stays where it was
+	 * until it is cancelled.
+	 */
+	FeeAboveLimit: 'ERR_WALLET_FEE_ABOVE_LIMIT'
 } as const;

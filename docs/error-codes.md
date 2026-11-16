@@ -367,7 +367,7 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_TAPGARDEN_GROUP_TYPE_MISMATCH` | `GroupTypeMismatch` | A reissuance's asset type differs from the group anchor's. |
 | `ERR_TAPGARDEN_DEC_DISPLAY_MISMATCH` | `DecDisplayMismatch` | A reissuance's decimal display differs from the group anchor's. |
 | `ERR_TAPGARDEN_EMPTY_BATCH` | `EmptyBatch` | There is no pending batch to finalize. |
-| `ERR_TAPGARDEN_INVALID_FEE_RATE` | `InvalidFeeRate` | A fee rate is not a finite number of sat/vB greater than zero. |
+| `ERR_TAPGARDEN_INVALID_FEE_RATE` | `InvalidFeeRate` | A fee rate is not a finite number of sat/vB greater than zero, or a `maxFee` is not a bigint of sats greater than zero. |
 | `ERR_TAPGARDEN_BATCH_NOT_FOUND` | `BatchNotFound` | No batch has the given ID. |
 | `ERR_TAPGARDEN_INVALID_BATCH_STATE` | `InvalidBatchState` | The batch is in a state the operation cannot start from. |
 | `ERR_TAPGARDEN_INVALID_GENESIS_TX` | `InvalidGenesisTx` | The wallet returned a genesis transaction that does not match the batch. |
@@ -486,3 +486,4 @@ the module that throws it. Branch on the code, not the message.
 | Code | Key | Meaning |
 | --- | --- | --- |
 | `ERR_WALLET_FUNDING_LOST` | `FundingLost` | Thrown by signGenesis or signTransfer when the funded PSBT can never be signed, such as when a fee input was spent or its reservation was lost. The flow discards the PSBT and funds again. Throw anything else for a failure that may pass, such as a signer that is offline. |
+| `ERR_WALLET_FEE_ABOVE_LIMIT` | `FeeAboveLimit` | The funded transaction would pay more than the `maxFee` the caller set on the mint, send, burn or consolidation, or the wallet did not report its fee so the ceiling could not be checked. Thrown by fundGenesis or fundTransfer, and by the flow itself, before anything is signed. The fee inputs are released, and the batch or parcel stays where it was until it is cancelled. |
