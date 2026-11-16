@@ -33,6 +33,14 @@ export const BeignetLightningErrorCode = {
 	PriceBound: 'ERR_BEIGNET_LN_PRICE_BOUND',
 	/** The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. */
 	RateTooCoarse: 'ERR_BEIGNET_LN_RATE_TOO_COARSE',
+	/**
+	 * The engine took a payment and does not confirm that it left with its
+	 * asset records. The payment is on record and with the engine, and is
+	 * not known to be an asset payment.
+	 */
+	RecordsUnconfirmed: 'ERR_BEIGNET_LN_RECORDS_UNCONFIRMED',
+	/** The wallet's spending limits refused the payment, before anything was recorded or sent. */
+	SpendingLimit: 'ERR_BEIGNET_LN_SPENDING_LIMIT',
 	/** No channel can send that much of the asset. */
 	InsufficientOutbound: 'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND',
 	/** No channel can receive that much of the asset. */

@@ -10,6 +10,7 @@ import {
 	KEY,
 	rejection,
 	tick,
+	ENGINE_API,
 	withAssetEngine,
 	type FakeBackend,
 	type FakeNode,
@@ -39,6 +40,13 @@ describe('@ts-tap/beignet/lightning on an engine without asset channels', () => 
 			'restoreAssetLightningBackup',
 			'userNodeAcceptIncoming'
 		]);
+	});
+
+	it('counts an engine that states no contract as one without asset channels', () => {
+		const support = entry.assetLightningSupport();
+		expect(support.supported).to.equal(false);
+		expect(support.apiVersion).to.equal(undefined);
+		expect(support.missing).to.include('channel.AUXILIARY_CHANNELS_API');
 	});
 
 	it('says what the engine lacks, without throwing', () => {
@@ -108,6 +116,58 @@ describe('the asset Lightning host', () => {
 			supported: true,
 			missing: []
 		});
+	});
+
+	it('goes by what the engine states of itself: version 1 of the contract, with every surface the adapter uses', () => {
+		expect(entry.assetLightningSupport().apiVersion).to.equal(1);
+		const { version, surfaces } = ENGINE_API;
+		try {
+			// An engine that cannot yet close and defend a channel on chain.
+			ENGINE_API.version = 0;
+			expect(entry.assetLightningSupport()).to.deep.include({
+				supported: false,
+				apiVersion: 0,
+				missing: ['channel.AUXILIARY_CHANNELS_API.version 1 (it is 0)']
+			});
+			expect(() => entry.requireAssetLightningSupport()).to.throw();
+			// A later version is taken, a missing surface is not.
+			ENGINE_API.version = 2;
+			expect(entry.assetLightningSupport().supported).to.equal(true);
+			ENGINE_API.surfaces = surfaces.filter(
+				(name) => name !== 'onFundingSigned' && name !== 'abandonAuxiliaryOpen'
+			);
+			expect(entry.assetLightningSupport()).to.deep.include({
+				supported: false,
+				missing: ['surface onFundingSigned', 'surface abandonAuxiliaryOpen']
+			});
+			// Surfaces the adapter does not use are not asked for.
+			ENGINE_API.surfaces = surfaces.filter(
+				(name) => name !== 'setAuxiliaryPaymentGate'
+			);
+			expect(entry.assetLightningSupport().supported).to.equal(true);
+		} finally {
+			ENGINE_API.version = version;
+			ENGINE_API.surfaces = surfaces;
+		}
+	});
+
+	it('says whether the node advertises asset channels, and why not', () => {
+		const { host, node } = make();
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		// An engine that cannot say.
+		expect(service.advertisement()).to.equal(undefined);
+		node.getAuxiliaryAdvertisement = (): unknown => ({
+			advertised: false,
+			reason: 'The feature set lacks option_simple_taproot'
+		});
+		expect(service.advertisement()).to.deep.equal({
+			advertised: false,
+			reason: 'The feature set lacks option_simple_taproot'
+		});
+		node.getAuxiliaryAdvertisement = (): unknown => ({ advertised: true });
+		expect(service.advertisement()).to.deep.equal({ advertised: true });
+		service.close();
 	});
 
 	it('hands the engine a provider and the fee limits it was given', () => {

@@ -38,6 +38,11 @@ export interface SentRow {
 	 * of it, so nothing can say how the try ended. The row stays pending.
 	 */
 	engineHasNoRecord?: true;
+	/**
+	 * The engine took the try and did not confirm that it left with its
+	 * asset records: it is not known to be an asset payment.
+	 */
+	recordsUnconfirmed?: true;
 	/** The preimage, hex, once the engine gave it. */
 	preimage?: string;
 }

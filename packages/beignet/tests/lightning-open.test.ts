@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { Psbt } from 'bitcoinjs-lib';
 import { asset, lightning, proof } from 'ts-tap';
 import type { AssetLightningEvent } from '../src/lightning';
 import {
@@ -81,6 +82,10 @@ interface Rig extends Started {
 	opened: unknown[][];
 	/** Every transaction the engine was handed, as it was handed it. */
 	handed: string[];
+	/** The options each hand-over came with. */
+	handedOptions: ({ prevoutScripts?: Buffer[] } | undefined)[];
+	/** The PSBT the wallet says the funding was signed from, when it gives one. */
+	psbt?: string;
 	/** Every time the funding was published from here. */
 	published: number;
 	channel?: FakeChannel;
@@ -102,7 +107,7 @@ interface Rig extends Started {
 
 const binding = ['committed', 'broadcasting', 'broadcast', 'active'];
 
-const rig = (options: { abandon?: boolean } = {}): Rig => {
+const rig = (options: { abandon?: boolean; psbt?: string } = {}): Rig => {
 	const started = startedService([
 		{ pubkey: PEER, remoteInit: {}, records: lightning.nativeAssetFeatures() }
 	]);
@@ -114,6 +119,7 @@ const rig = (options: { abandon?: boolean } = {}): Rig => {
 		funds: 0,
 		opened: [],
 		handed: [],
+		handedOptions: [],
 		published: 0,
 		request: {
 			pendingChannelId: ID,
@@ -229,6 +235,7 @@ const rig = (options: { abandon?: boolean } = {}): Rig => {
 		made.funds++;
 		await made.signing;
 		made.held!.signedAnchor = SIGNED;
+		if (options.psbt !== undefined) made.held!.psbt = options.psbt;
 		made.held!.stage = 'offered';
 		made.flow!.phase = 'funding-created';
 		made.flow!.fundingOutputs = [
@@ -256,9 +263,13 @@ const rig = (options: { abandon?: boolean } = {}): Rig => {
 	started.node.fundAuxiliaryChannel = (
 		_peer: string,
 		_id: Buffer,
-		txHex: string
+		txHex: string,
+		_index?: number,
+		_data?: Buffer,
+		given?: { prevoutScripts?: Buffer[] }
 	): Buffer => {
 		made.handed.push(txHex);
+		made.handedOptions.push(given);
 		Object.assign(made.channel!.state, {
 			state: 'SENT_FUNDING_CREATED',
 			fundingTxid: Buffer.alloc(32, 7)
@@ -266,10 +277,11 @@ const rig = (options: { abandon?: boolean } = {}): Rig => {
 		return made.channel!.info.channelId;
 	};
 	if (options.abandon)
-		started.node.abandonAuxiliaryChannel = (): boolean => {
-			if (made.channel!.state.remoteCommitmentSignature) return false;
+		started.node.abandonAuxiliaryOpen = (): void => {
+			// As the engine: irrevocable once the peer's signature is verified.
+			if (made.channel!.state.remoteCommitmentSignature)
+				throw coded('ASSET_OPEN_IRREVOCABLE', 'the peer has signed');
 			made.engineDrops();
-			return true;
 		};
 	return made;
 };
@@ -285,7 +297,7 @@ const advance = async (made: Rig, phase: string): Promise<void> => {
 };
 /** An open run until the engine was handed the funding transaction. */
 const handedOver = async (
-	options: { abandon?: boolean } = {}
+	options: { abandon?: boolean; psbt?: string } = {}
 ): Promise<Rig> => {
 	const made = rig(options);
 	const opening = made.service.openChannel(made.request);
@@ -329,6 +341,76 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 				'string'
 			);
 			expect(made.published).to.equal(0);
+		});
+
+		it('shows the engine the transaction without a witness, with the script each input spends, and publishes it from here once the engine says the peer signed', async () => {
+			const spent = Buffer.from('5120' + '09'.repeat(32), 'hex');
+			const psbt = new Psbt();
+			psbt.addInput({
+				hash: Buffer.from(SIGNED.txIn[0].prevOut.hash),
+				index: SIGNED.txIn[0].prevOut.index,
+				sequence: SIGNED.txIn[0].sequence,
+				witnessUtxo: { script: spent, value: 200_000 }
+			});
+			psbt.addOutput({
+				script: SIGNED.txOut[0].pkScript,
+				value: Number(SIGNED.txOut[0].value)
+			});
+			const made = await handedOver({ psbt: psbt.toBase64() });
+			// No witness of the funding transaction is with the engine.
+			const unsigned = {
+				...SIGNED,
+				txIn: SIGNED.txIn.map((input) => ({ ...input, witness: [] }))
+			};
+			expect(made.handed).to.deep.equal([
+				proof.encodeTx(unsigned).toString('hex')
+			]);
+			expect(made.handedOptions).to.deep.equal([{ prevoutScripts: [spent] }]);
+			expect(proof.txid(unsigned).equals(proof.txid(SIGNED))).to.equal(true);
+			// Before the engine says so, nothing is published.
+			await made.service.resume();
+			await settle();
+			expect(made.published).to.equal(0);
+			made.peerSigns();
+			const said = {
+				channelId: made.channel!.info.channelId,
+				temporaryChannelId: ID,
+				peerPubkey: PEER,
+				fundingTxid: Buffer.alloc(32, 7),
+				fundingOutputIndex: 0
+			};
+			made.node.hooks!.onFundingSigned!(said);
+			await settle();
+			// On record, and published by this wallet: the engine keeps and
+			// publishes nothing of a transaction it was shown unsigned.
+			expect(made.flow!.commitmentState).to.not.equal(undefined);
+			expect(made.published).to.equal(1);
+			expect(made.service.channels()[0]).to.deep.include({ signed: true });
+			// Said again, as after a restart: nothing is done twice.
+			made.flow!.phase = 'broadcast';
+			made.node.hooks!.onFundingSigned!(said);
+			await settle();
+			expect(made.published).to.equal(1);
+			expect(made.errors).to.deep.equal([]);
+		});
+
+		it('hands over the signed transaction where the wallet gives no PSBT for exactly its inputs', async () => {
+			const other = new Psbt();
+			other.addInput({
+				hash: Buffer.alloc(32, 0x44),
+				index: 0,
+				witnessUtxo: {
+					script: Buffer.from('5120' + '09'.repeat(32), 'hex'),
+					value: 200_000
+				}
+			});
+			for (const psbt of [undefined, 'not a psbt', other.toBase64()]) {
+				const made = await handedOver(psbt === undefined ? {} : { psbt });
+				expect(made.handed).to.deep.equal([
+					proof.encodeTx(SIGNED).toString('hex')
+				]);
+				expect(made.handedOptions).to.deep.equal([undefined]);
+			}
 		});
 
 		it('is the engine holding the signature of the peer: from then on the open is signed and stays', async () => {
@@ -563,7 +645,7 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 			const made = await handedOver({ abandon: true });
 			// The engine reports the drop, and the flow is committed meanwhile:
 			// the wallet refuses, and the open stays.
-			made.node.abandonAuxiliaryChannel = (): boolean => true;
+			made.node.abandonAuxiliaryOpen = (): void => undefined;
 			let release!: () => void;
 			made.signing = new Promise((resolve) => {
 				release = resolve;

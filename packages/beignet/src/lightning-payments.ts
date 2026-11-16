@@ -73,6 +73,8 @@ export interface AssetPaymentsOptions {
 	ready?: () => boolean;
 	/** Called after the engine reports the end of an asset HTLC, never inside it. */
 	onHtlc?: (outcome: AssetHtlcOutcome) => void;
+	/** Called when the engine reports an opening of this node at its point of no return. */
+	onFundingSigned?: (context: { channelId: Buffer }) => void;
 }
 
 export interface AssetReceiveOptions {
@@ -291,6 +293,7 @@ export class AssetPayments {
 		| 'resolveForwardChannel'
 		| 'prepareForwardHtlc'
 		| 'onForwardAdmissionFailed'
+		| 'onFundingSigned'
 		| 'onHtlcResolved'
 	>;
 	private node?: IAssetNode;
@@ -376,6 +379,19 @@ export class AssetPayments {
 					'failed',
 					true
 				),
+			// Idempotent: the engine may call it again after a restart. What
+			// it means is put on record by the service, from the engine's own
+			// state, so a call with no service running loses nothing: the
+			// service reads the same state when it starts.
+			onFundingSigned: (context): void => {
+				try {
+					this.options.onFundingSigned?.({
+						channelId: Buffer.from(context.channelId)
+					});
+				} catch (error) {
+					this.options.onError?.(error);
+				}
+			},
 			onHtlcResolved: (context): void => {
 				const outcome = context.outcome === 'fulfilled' ? 'settled' : 'failed';
 				this.resolveReservation(

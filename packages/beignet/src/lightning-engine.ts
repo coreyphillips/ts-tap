@@ -11,7 +11,7 @@
  */
 import * as native from 'beignet/lightning';
 import type * as bitcoin from 'bitcoinjs-lib';
-import { TapError } from 'ts-tap';
+import { lightning, TapError } from 'ts-tap';
 import { BeignetLightningErrorCode } from './lightning-errors';
 
 export { native };
@@ -360,6 +360,15 @@ export interface IAuxiliaryChannelHtlc {
 	customRecords: CustomRecords;
 }
 
+/** An asset opening at its point of no return, as the engine reports it. */
+export interface IAuxiliaryFundingSigned {
+	channelId: Buffer;
+	temporaryChannelId: Buffer;
+	peerPubkey: string;
+	fundingTxid: Buffer;
+	fundingOutputIndex: number;
+}
+
 /** One HTLC an asset payment went out as. */
 export interface IAuxiliaryPaymentHtlc {
 	channelId: Buffer;
@@ -434,6 +443,12 @@ export interface IAuxiliaryChannelConfig {
 		context: IAuxiliaryForwardPlacement & { customRecords?: CustomRecords }
 	): void;
 	/** Delivered again after a crash until it returns. */
+	/**
+	 * The point of no return of an opening this node began: the peer's
+	 * `funding_signed` is verified. Called outside any storage transaction,
+	 * before anything is broadcast, and possibly again after a restart.
+	 */
+	onFundingSigned?(context: IAuxiliaryFundingSigned): void;
 	onHtlcResolved?(
 		context: IAuxiliaryHtlcResolution & {
 			state: IChannelState;
@@ -541,20 +556,18 @@ export interface IAssetNode {
 		temporaryChannelId: Buffer,
 		txHex: string,
 		outputIndex: number,
-		channelData: Buffer
+		channelData: Buffer,
+		options?: { prevoutScripts?: Buffer[] }
 	): Buffer;
 	/**
-	 * Drops an open this node funded whose peer has not signed the first
-	 * commitment. True when the engine can no longer take the peer's
-	 * `funding_signed` for it, so it will never publish the funding
-	 * transaction it was handed. False, with nothing changed, once it holds
-	 * the peer's signature. An engine without this call drops such an open
-	 * only by itself, when the peer disconnects.
+	 * Gives up an opening this node began, before the peer's
+	 * `funding_signed` is verified, by its temporary or its channel ID.
+	 * Throws an error with code `ASSET_OPEN_IRREVOCABLE` once it is, and
+	 * `ASSET_OPEN_UNKNOWN` for an ID that is no asset opening of the node.
 	 */
-	abandonAuxiliaryChannel?(
-		peerPubkey: string,
-		temporaryChannelId: Buffer
-	): boolean;
+	abandonAuxiliaryOpen?(id: Buffer, reason?: string): void;
+	/** Whether the node advertises asset channels, and why not when it does not. */
+	getAuxiliaryAdvertisement?(): { advertised?: boolean; reason?: string };
 	getChannelMonitorState(channelId: Buffer): IChainMonitorState | undefined;
 	/**
 	 * The HTLCs an asset payment went out as, in the order they were sent:
@@ -643,9 +656,54 @@ export interface AssetLightningSupport {
 	supported: boolean;
 	/** The version in the engine's package.json, when it can be read. */
 	engineVersion?: string;
-	/** The node methods, script builders and feature bits the engine lacks. */
+	/**
+	 * What the engine lacks: the contract constant or the version of it this
+	 * adapter was written for, a surface of the contract, a node method, a
+	 * script builder or a feature bit.
+	 */
 	missing: string[];
+	/** The version of the asset channel contract the engine states, when it states one. */
+	apiVersion?: number;
 }
+
+/**
+ * The version of the engine's asset channel contract this adapter needs:
+ * the first whose engine can also close and defend an asset channel on
+ * chain. An engine states it in `channel.AUXILIARY_CHANNELS_API`.
+ */
+export const REQUIRED_API_VERSION = 1;
+
+/** The parts of the engine's contract this adapter uses, by the names the engine gives them. */
+export const REQUIRED_SURFACES = [
+	'valueIncomingHtlc:three-outcome',
+	'sendPaymentToRoute:assetPayment',
+	'getAuxiliaryPaymentHtlcs',
+	'onHtlcResolved:htlcId',
+	'queryAuxiliaryRoute',
+	'fundAuxiliaryChannel:unsigned',
+	'onFundingSigned',
+	'abandonAuxiliaryOpen'
+] as const;
+
+/**
+ * What the engine says of itself: the one place the adapter asks. Nothing
+ * about the engine is concluded from the shape of a function or from which
+ * other exports happen to be there.
+ */
+export const engineApi = ():
+	{ version: number; surfaces: readonly string[] } | undefined => {
+	const api = (native as { channel?: { AUXILIARY_CHANNELS_API?: unknown } })
+		.channel?.AUXILIARY_CHANNELS_API as
+		{ version?: unknown; surfaces?: unknown } | undefined;
+	return api && typeof api.version === 'number' && Array.isArray(api.surfaces)
+		? {
+				version: api.version,
+				surfaces: api.surfaces.filter(
+					(name): name is string => typeof name === 'string'
+				)
+			}
+		: undefined;
+};
 
 /** The node methods only an engine with asset channels has. */
 const AUXILIARY_NODE_METHODS = [
@@ -715,10 +773,21 @@ export const assetLightningSupport = (): AssetLightningSupport => {
 		?.Feature as Record<string, unknown> | undefined;
 	if (typeof features?.[OVERLAY_FEATURE] !== 'number')
 		missing.push(`Feature.${OVERLAY_FEATURE}`);
+	const api = engineApi();
+	if (!api) missing.push('channel.AUXILIARY_CHANNELS_API');
+	else {
+		if (api.version < REQUIRED_API_VERSION)
+			missing.push(
+				`channel.AUXILIARY_CHANNELS_API.version ${REQUIRED_API_VERSION} (it is ${api.version})`
+			);
+		for (const surface of REQUIRED_SURFACES)
+			if (!api.surfaces.includes(surface)) missing.push(`surface ${surface}`);
+	}
 	const version = engineVersion();
 	return {
 		supported: missing.length === 0,
 		...(version === undefined ? {} : { engineVersion: version }),
+		...(api ? { apiVersion: api.version } : {}),
 		missing
 	};
 };
@@ -779,40 +848,140 @@ export const createAssetInvoice = (
 		extraRoutingHints: request.routingHints
 	});
 
-/**
- * True for the engine branch the asset channel work started on, which takes
- * the asset side of a payment as the eighth positional argument. The engine
- * that replaces it takes a trailing options object after `paymentMetadata`.
- */
-const takesPositionalAssetPayment = (node: IAssetNode): boolean =>
-	node.sendPaymentToRoute.length === 8 &&
-	typeof (native as { watchtower?: Record<string, unknown> }).watchtower
-		?.buildAuxiliaryChildRemedy === 'function';
+/** The code of an error the engine throws, when it gives one. */
+const engineCode = (error: unknown): string | undefined => {
+	const code = (error as { code?: unknown } | undefined)?.code;
+	return typeof code === 'string' ? code : undefined;
+};
+
+/** True for a records map that carries the asset side of an HTLC. */
+const carriesAsset = (records: unknown): boolean =>
+	records instanceof Map &&
+	lightning.hasAssetHtlcRecords(records as Map<bigint, Buffer>);
 
 /**
- * Sends one asset HTLC along `route`. The asset records travel in
- * `assetPayment`; an engine handed them in the wrong place would send an
- * ordinary payment, so the two calling conventions are told apart here and
- * nowhere else.
+ * Sends one asset HTLC along `route`. The asset records travel in the
+ * trailing options object of `sendPaymentToRoute`, the one convention of an
+ * engine that states `sendPaymentToRoute:assetPayment`. An engine that
+ * does not state it is not handed the payment at all: handed the records in
+ * a place it does not read, it would send an ordinary payment.
+ *
+ * What went out is then read back from the engine. A send the engine does
+ * not list as an asset payment, or lists with an HTLC that carries no asset
+ * record, is not taken as sent: this throws `RecordsUnconfirmed`.
+ *
+ * A wallet's spending limits can refuse the payment before anything is
+ * recorded or sent. That is `SpendingLimit`.
  */
 export const sendAssetPayment = (
 	node: IAssetNode,
 	request: IAssetPaymentRequest
 ): IPaymentInfo => {
-	const leading = [
-		request.route,
-		request.paymentHash,
-		request.finalCltvExpiry,
-		request.paymentSecret,
-		request.totalMsat,
-		undefined,
-		undefined
-	];
-	return takesPositionalAssetPayment(node)
-		? node.sendPaymentToRoute(...leading, request.assetPayment)
-		: node.sendPaymentToRoute(...leading, undefined, {
-				assetPayment: request.assetPayment
-			});
+	if (!engineApi()?.surfaces.includes('sendPaymentToRoute:assetPayment'))
+		throw new TapError(
+			BeignetLightningErrorCode.Unsupported,
+			'this Beignet does not state how it takes the asset side of a payment'
+		);
+	let payment: IPaymentInfo;
+	try {
+		payment = node.sendPaymentToRoute(
+			request.route,
+			request.paymentHash,
+			request.finalCltvExpiry,
+			request.paymentSecret,
+			request.totalMsat,
+			undefined,
+			undefined,
+			undefined,
+			{ assetPayment: request.assetPayment }
+		);
+	} catch (error) {
+		if (engineCode(error) === 'ASSET_PAYMENT_REFUSED')
+			throw new TapError(
+				BeignetLightningErrorCode.SpendingLimit,
+				`the wallet's spending limits refused the payment: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+				{ cause: error }
+			);
+		throw error;
+	}
+	if (payment.status === native.node.PaymentStatus.FAILED) return payment;
+	const sent = node.getAuxiliaryPaymentHtlcs?.(request.paymentHash) ?? [];
+	if (
+		!sent.length ||
+		sent.some((item) => item.htlc && !carriesAsset(item.htlc.customRecords))
+	)
+		throw new TapError(
+			BeignetLightningErrorCode.RecordsUnconfirmed,
+			'the engine does not confirm that the payment left with its asset records'
+		);
+	return payment;
+};
+
+/**
+ * Has the engine give up an opening this node began. `dropped` when it
+ * did, `unknown` when it holds no such opening, `irrevocable` once the
+ * peer's `funding_signed` is verified, and `unsupported` for an engine
+ * without the call.
+ */
+export const abandonAssetOpen = (
+	node: IAssetNode,
+	id: Buffer,
+	reason?: string
+): 'dropped' | 'unknown' | 'irrevocable' | 'unsupported' => {
+	if (typeof node.abandonAuxiliaryOpen !== 'function') return 'unsupported';
+	try {
+		node.abandonAuxiliaryOpen(id, reason);
+		return 'dropped';
+	} catch (error) {
+		const code = engineCode(error);
+		if (code === 'ASSET_OPEN_UNKNOWN') return 'unknown';
+		if (code === 'ASSET_OPEN_IRREVOCABLE') return 'irrevocable';
+		throw error;
+	}
+};
+
+/**
+ * Hands the engine the funding transaction of an opening. With
+ * `prevoutScripts`, on an engine that states `fundAuxiliaryChannel:unsigned`,
+ * it is handed without a witness and keeps nothing of it: this wallet
+ * publishes the transaction itself after `onFundingSigned`. Otherwise the
+ * engine is handed the signed transaction and publishes it.
+ */
+export const fundAssetChannel = (
+	node: IAssetNode,
+	request: {
+		peerPubkey: string;
+		temporaryChannelId: Buffer;
+		transaction: Buffer;
+		unsigned?: { transaction: Buffer; prevoutScripts: Buffer[] };
+		outputIndex: number;
+		channelData: Buffer;
+	}
+): { channelId: Buffer; unsigned: boolean } => {
+	const unsigned =
+		!!request.unsigned &&
+		!!engineApi()?.surfaces.includes('fundAuxiliaryChannel:unsigned');
+	return {
+		unsigned,
+		channelId: unsigned
+			? node.fundAuxiliaryChannel(
+					request.peerPubkey,
+					request.temporaryChannelId,
+					request.unsigned!.transaction.toString('hex'),
+					request.outputIndex,
+					request.channelData,
+					{ prevoutScripts: request.unsigned!.prevoutScripts }
+				)
+			: node.fundAuxiliaryChannel(
+					request.peerPubkey,
+					request.temporaryChannelId,
+					request.transaction.toString('hex'),
+					request.outputIndex,
+					request.channelData
+				)
+	};
 };
 
 /**

@@ -5,6 +5,28 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the engine the adapter binds to: what the engine can do
+  is read from what it states, `channel.AUXILIARY_CHANNELS_API`, and from
+  nothing else. `assetLightningSupport()` answers supported only for
+  version 1 or later of that contract with every surface the adapter uses,
+  names what is missing, and gives the version as `apiVersion`. An asset
+  payment was sent in one of two calling conventions picked from the
+  number of parameters `sendPaymentToRoute` declares and from an unrelated
+  export; an engine that read neither would have sent an ordinary Bitcoin
+  payment. It is now sent in the one convention of an engine that states
+  `sendPaymentToRoute:assetPayment`, and not at all to one that does not.
+  What went out is read back (`getAuxiliaryPaymentHtlcs`): a send the
+  engine does not confirm to carry the asset records makes `payInvoice`
+  reject with `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`, and the record, kept
+  because the engine holds a payment under the hash, carries
+  `assetRecordsUnconfirmed`. A wallet's spending limits refusing a payment
+  is `ERR_BEIGNET_LN_SPENDING_LIMIT`, one of `ASSET_PAYMENT_REFUSALS`, as
+  is `ERR_BEIGNET_LN_UNSUPPORTED`. The engine is shown the funding
+  transaction of an open without a witness (`fundAuxiliaryChannel` with
+  `prevoutScripts`), and the wallet publishes it once the engine's
+  `onFundingSigned` says the peer has signed; `lightning.FundingWalletSnapshot`
+  gains `psbt` for that. `advertisement()` on the service says whether the
+  node advertises asset channels and why not.
 - Asset Lightning, the quote book: one channel peer could fill it. The
   peer picks the ID of a quote it asks for and could ask 4,096 times for
   quotes that lived a day, after which `quoteInvoice` and `quotePayment`
@@ -74,10 +96,9 @@ published yet; both packages are at 0.0.1 and marked private.
   `cancelChannel` and a failed open release the inputs whatever was signed
   locally, and `resume()` ends an open the engine dropped; after it nothing
   is released. `resume()` and `rebroadcastFunding()` publish a funding only
-  while the engine holds its channel. The engine seam gains the optional
-  `abandonAuxiliaryChannel(peerPubkey, temporaryChannelId)`, which
-  `cancelChannel` needs to give up an open the engine already holds the
-  funding transaction for.
+  while the engine holds its channel. `cancelChannel` gives up an open
+  the engine already holds the funding transaction for through the
+  engine's `abandonAuxiliaryOpen(id, reason)`.
 - Asset Lightning, the adapter entry: `@ts-tap/beignet/lightning` carries
   Taproot Asset channels on a Beignet node that has auxiliary channels.
   `assetLightningSupport()` says whether the installed engine does, and the

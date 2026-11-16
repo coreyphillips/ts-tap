@@ -125,6 +125,23 @@ const SCRIPTS = [
  * and returns what takes them away again. Only the names: nothing a test
  * relies on the engine for is behind them.
  */
+/** The contract the fake engine states: every surface, at the first version that can close a channel. */
+export const ENGINE_API: { version: number; surfaces: string[] } = {
+	version: 1,
+	surfaces: [
+		'valueIncomingHtlc:three-outcome',
+		'sendPaymentToRoute:assetPayment',
+		'getAuxiliaryPaymentHtlcs',
+		'onHtlcResolved:htlcId',
+		'queryAuxiliaryRoute',
+		'fundAuxiliaryChannel:unsigned',
+		'onFundingSigned',
+		'abandonAuxiliaryOpen',
+		'IChannelInfo.auxiliary',
+		'setAuxiliaryPaymentGate'
+	]
+};
+
 export const withAssetEngine = (): (() => void) => {
 	const undo: (() => void)[] = [];
 	const add = (target: object, name: string, value: unknown): void => {
@@ -145,6 +162,8 @@ export const withAssetEngine = (): (() => void) => {
 			throw new Error('not in this engine');
 		});
 	add(native.features.Feature, 'OPTION_TAPROOT_OVERLAY', 180);
+	// What the engine says of itself, at the version the adapter needs.
+	add(native.channel, 'AUXILIARY_CHANNELS_API', ENGINE_API);
 	return () => undo.forEach((step) => step());
 };
 
@@ -321,6 +340,8 @@ export interface FakeNode {
 	/** The invoices the engine made, by payment hash. It keeps them, expired or not. */
 	invoices: Map<string, FakeInvoice>;
 	listInvoices?: () => unknown[];
+	getAuxiliaryAdvertisement?: () => unknown;
+	abandonAuxiliaryOpen?: (id: Buffer, reason?: string) => void;
 	/**
 	 * An HTLC of the peer reaches this node over `channel`, as the engine
 	 * handles one that ends here: the provider is asked first, and a throw
