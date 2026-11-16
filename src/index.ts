@@ -1,4 +1,5 @@
 export * from './errors';
+export { buildInfo, readBuildInfo, type BuildInfo } from './build';
 export * as encoding from './encoding';
 export * as keys from './crypto';
 export * as mssmt from './mssmt';

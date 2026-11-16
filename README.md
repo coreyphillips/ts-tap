@@ -20,7 +20,8 @@ built to be consumed by [beignet](https://github.com/coreyphillips/beignet).
 ## Beignet quickstart
 
 The unpublished library and adapter are consumed together through this
-repository's npm workspace. Node `^22.23.4 || ^24.22.1 || >=26.12.1` and
+repository's npm workspace, or as [release tarballs](#release-tarballs) by a
+host outside it. Node `^22.23.4 || ^24.22.1 || >=26.12.1` and
 Docker Compose are required for the live examples.
 
 ```sh
@@ -288,6 +289,33 @@ checked-in test data.
 and typescript-eslint use the TypeScript 6 API from `tools/typescript6`.
 
 Node `^22.23.4 || ^24.22.1 || >=26.12.1`.
+
+### Release tarballs
+
+Neither package is published, so a host outside this workspace vendors
+tarballs of both:
+
+```sh
+npm run pack:release -- <out-dir>
+```
+
+It installs from the lockfile, builds both packages, and writes
+`ts-tap-<version>.tgz`, `ts-tap-beignet-<version>.tgz` and a `SHA256SUMS`
+file to `<out-dir>`. It refuses a working tree that differs from `HEAD`,
+because each build is stamped with its commit: `buildInfo()`, exported by
+both packages, returns `{ commit, builtAt }` in a packed build and
+`undefined` in any other. Set `SOURCE_DATE_EPOCH` to fix `builtAt`, so the
+same commit packs to the same bytes and a checksum can be checked by packing
+again.
+
+Before it reports success it installs both tarballs with Beignet into an
+empty CommonJS project and checks that every entry point loads, that
+`npm ls` is clean, and that npm resolved one copy of Beignet, `bitcoinjs-lib`
+and every other library the packages share with it. `--beignet <version>`
+picks the Beignet to install with; the default is the one the adapter is
+tested on. The adapter's peer range is `beignet >=0.41.0 <0.43.0`, and it
+peers on exactly its own version of `ts-tap`, so vendor the two tarballs
+from one run together.
 
 ## License
 

@@ -5,6 +5,15 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Packaging: `npm run pack:release -- <out-dir>` builds a tarball of each
+  package with a `SHA256SUMS` file, for a host that vendors them, and
+  installs them with Beignet into an empty project to check they load with
+  one copy of every shared library. Both packages export `buildInfo()`,
+  which returns the `{ commit, builtAt }` a packed build was stamped with.
+  `@ts-tap/beignet` is now built and tested on Beignet 0.41.0, and its peer
+  dependency is the range `>=0.41.0 <0.43.0` in place of the exact 0.36.1.
+  Its `bitcoinjs-lib` moves from 6.1.4 to Beignet's 6.1.10, which ends the
+  audit exception for `GHSA-8vv3-6qpc-gpw6`.
 - V2 receives: a fixed-amount receive that has only part of a payment's
   proofs now keeps them and fetches the rest on the next `receive()` or
   `resumeReceives()`. Before, it failed with `ERR_TAPFREIGHTER_INVALID_PROOF`

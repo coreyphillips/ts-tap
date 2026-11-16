@@ -37,9 +37,27 @@ describe('runtime constraints', () => {
 	);
 	const beignetDeps = (beignet.dependencies ?? {}) as Record<string, string>;
 
-	it('tests against the Beignet version the adapter pins', () => {
+	it('tests against the lowest Beignet version the adapter accepts', () => {
 		const peers = adapter.peerDependencies as Record<string, string>;
-		expect(beignet.version).to.equal(peers.beignet);
+		const dev = adapter.devDependencies as Record<string, string>;
+		expect(beignet.version).to.equal(dev.beignet);
+		// A range, so a host on a later Beignet in it resolves one copy. Its
+		// floor is the version these tests run on.
+		const range = /^>=(\d+)\.(\d+)\.(\d+) <(\d+)\.(\d+)\.(\d+)$/.exec(
+			peers.beignet
+		);
+		expect(range, peers.beignet).to.not.equal(null);
+		const [floor, ceiling] = [range!.slice(1, 4), range!.slice(4, 7)];
+		expect(floor.join('.')).to.equal(beignet.version);
+		const order = floor
+			.map((part, i) => Number(part) - Number(ceiling[i]))
+			.find((difference) => difference !== 0);
+		expect(order).to.be.lessThan(0);
+	});
+
+	it('the adapter peers on exactly this version of the library', () => {
+		const peers = adapter.peerDependencies as Record<string, string>;
+		expect(peers[pkg.name as string]).to.equal(pkg.version);
 	});
 
 	// Beignet must never end up with two copies of a crypto library.
