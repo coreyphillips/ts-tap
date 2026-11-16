@@ -14,6 +14,12 @@ export type TapErrorCode = TapErrorCodes[keyof TapErrorCodes];
 export interface TapErrorOptions {
 	/** The error that led to this one. */
 	cause?: unknown;
+	/**
+	 * What a caller needs beside the code to say what happened: the amounts
+	 * or the reason behind a refusal. Which members a code carries is said
+	 * where the code is.
+	 */
+	details?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -25,11 +31,14 @@ export interface TapErrorOptions {
 export class TapError extends Error {
 	readonly code: TapErrorCode;
 	declare readonly cause?: unknown;
+	/** See {@link TapErrorOptions.details}. Absent when the error has none. */
+	declare readonly details?: Readonly<Record<string, unknown>>;
 
 	constructor(code: TapErrorCode, message?: string, options?: TapErrorOptions) {
 		super(message ? `${code}: ${message}` : code, options);
 		this.name = 'TapError';
 		this.code = code;
+		if (options?.details !== undefined) this.details = options.details;
 	}
 }
 

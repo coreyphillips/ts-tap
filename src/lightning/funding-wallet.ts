@@ -797,7 +797,13 @@ export class FundingWallet {
 			template,
 			request.feeRate,
 			owner,
-			...(request.maxFee !== undefined ? [{ maxFee: request.maxFee }] : [])
+			// A channel's funding is spent from before it confirms: its ID
+			// must not depend on its signatures, so only native witness
+			// coins may fund it.
+			{
+				nativeWitnessOnly: true,
+				...(request.maxFee !== undefined ? { maxFee: request.maxFee } : {})
+			}
 		);
 		// The wallet may not enforce the ceiling, so its report is checked
 		// here, before anything is signed.

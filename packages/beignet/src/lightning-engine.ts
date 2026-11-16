@@ -913,14 +913,34 @@ export const sendAssetPayment = (
 			{ assetPayment: request.assetPayment }
 		);
 	} catch (error) {
-		if (engineCode(error) === 'ASSET_PAYMENT_REFUSED')
+		if (engineCode(error) === 'ASSET_PAYMENT_REFUSED') {
+			// Nothing was sent, whatever the reason. An engine that gives no
+			// reason refused for the wallet's limits, the one reason it had
+			// before it named them.
+			const reason = (error as { reason?: unknown }).reason;
+			const said = error instanceof Error ? error.message : String(error);
+			const more = {
+				cause: error,
+				details: typeof reason === 'string' ? { reason } : {}
+			};
+			if (reason === 'SERVICE_DRAINING')
+				throw new TapError(
+					BeignetLightningErrorCode.ServiceDraining,
+					`the node is shutting down or draining and takes no new payments: ${said}`,
+					more
+				);
+			if (reason === undefined || reason === 'SPENDING_LIMIT_EXCEEDED')
+				throw new TapError(
+					BeignetLightningErrorCode.SpendingLimit,
+					`the wallet's spending limits refused the payment: ${said}`,
+					more
+				);
 			throw new TapError(
-				BeignetLightningErrorCode.SpendingLimit,
-				`the wallet's spending limits refused the payment: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-				{ cause: error }
+				BeignetLightningErrorCode.Payment,
+				`the node refused the payment before anything was sent: ${said}`,
+				more
 			);
+		}
 		throw error;
 	}
 	if (payment.status === native.node.PaymentStatus.FAILED) return payment;

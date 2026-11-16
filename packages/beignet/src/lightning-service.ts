@@ -1,4 +1,5 @@
 import {
+	asset as taprootAsset,
 	lightning,
 	proof,
 	TapError,
@@ -125,6 +126,15 @@ export type AssetLightningEvent =
 export interface AssetLightningStartOptions {
 	/** The complete confirmed history of an asset a peer funds a channel with. */
 	fetchProvenance: lightning.FundingVerification['fetchProvenance'];
+	/**
+	 * The first issuance of a group, as an encoded proof file, for a group
+	 * key given as 33 bytes of hex: what the wallet's proof courier answers
+	 * `receiveGroupProof(groupKey)` with. Asked when a peer funds a channel
+	 * with a later issuance into a group this wallet has never held, and
+	 * when a kept one no longer verifies after a reorg; what comes back is
+	 * verified before the group is believed. Left out, such a channel is
+	 * not accepted, and `onError` hears `ERR_BEIGNET_LN_GROUP_PROOF`.
+	 */
 	groupProofResolver?: (groupKey: string) => Promise<Buffer>;
 	/**
 	 * How many confirmations bury a transaction deep enough for this wallet
@@ -514,6 +524,7 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.QuoteExpired,
 	BeignetLightningErrorCode.PriceBound,
 	BeignetLightningErrorCode.SpendingLimit,
+	BeignetLightningErrorCode.ServiceDraining,
 	BeignetLightningErrorCode.InsufficientOutbound,
 	BeignetLightningErrorCode.BadInvoice,
 	BeignetLightningErrorCode.InvoiceExpired,
@@ -622,8 +633,26 @@ export class AssetLightningService {
 			now: this.now,
 			verification: this.verification(),
 			acceptIncoming: async (
-				proposal
+				offered
 			): Promise<false | lightning.IncomingFundingAcceptance> => {
+				// One asset ID a channel: said before the wallet's policy is
+				// asked, and long before anything of the channel exists.
+				if (offered.assets.length !== 1) {
+					this.options.onError?.(
+						new TapError(
+							BeignetLightningErrorCode.ChannelAssets,
+							`a peer proposed a channel of ${offered.assets.length} asset IDs, and a channel holds units of one`
+						)
+					);
+					return false;
+				}
+				// A channel of a grouped asset is a channel of its group, on
+				// this side as on the side that funds it. The asset and its
+				// group were verified before this is asked.
+				const group = offered.outputs[0]?.groupKey?.groupPubKey;
+				const proposal = group
+					? { ...offered, groupKey: Buffer.from(group) }
+					: offered;
 				if (!(await accept(proposal))) return false;
 				const features = this.findChannel(proposal.pendingChannelId)
 					? lightning.negotiateAssetFeatures(
@@ -634,7 +663,11 @@ export class AssetLightningService {
 					proposal.pendingChannelId,
 					proposal.assets
 				);
-				return features;
+				return {
+					stxo: features.stxo,
+					spender: features.spender,
+					...(group ? { groupKey: Buffer.from(group) } : {})
+				};
 			},
 			onError: (error): void => this.options.onError?.(error)
 		});
@@ -731,10 +764,25 @@ export class AssetLightningService {
 						histories.get(lightning.fundingInputKey(input)) ??
 						fail('the stored provenance of a funding input is missing')
 				: this.options.fetchProvenance,
-			resolveGroupProof: resolver
-				? async (key: Buffer): Promise<proof.File> =>
-						proof.decodeFile(await resolver(hex(key)))
-				: undefined,
+			// Asked only for a group nothing at hand vouches for.
+			resolveGroupProof: async (key: Buffer): Promise<proof.File> => {
+				if (!resolver)
+					return refuse(
+						BeignetLightningErrorCode.GroupProof,
+						`the group ${hex(key)} of a funding asset is not known to this wallet, and no groupProofResolver was given to fetch its first issuance`
+					);
+				let file: Buffer;
+				try {
+					file = await resolver(hex(key));
+				} catch (error) {
+					return refuse(
+						BeignetLightningErrorCode.GroupProof,
+						`the first issuance of the group ${hex(key)} could not be fetched`,
+						error
+					);
+				}
+				return proof.decodeFile(file);
+			},
 			...(groups ? { groupProofs: groups } : {})
 		};
 	}
@@ -1132,6 +1180,47 @@ export class AssetLightningService {
 	 * outputs the wallet holds now. Nothing is selected, reserved or written,
 	 * so the transaction an open builds can differ: `maxFee` bounds that one.
 	 */
+	/**
+	 * What one channel can be funded with, said before anything is derived,
+	 * reserved or funded: units of one asset ID, fungible, and of the group
+	 * the caller names when it names one. Returns the group of a grouped
+	 * asset, which its channel is then a channel of.
+	 */
+	private async channelAssets(
+		assets: readonly lightning.AssetBalance[],
+		named?: Buffer
+	): Promise<Buffer | undefined> {
+		if (assets?.length !== 1)
+			refuse(
+				BeignetLightningErrorCode.ChannelAssets,
+				`a channel holds units of one asset ID, and ${assets?.length ?? 0} were asked for`
+			);
+		if (named !== undefined && !(Buffer.isBuffer(named) && named.length === 33))
+			fail('groupKey must be a 33-byte key', BeignetLightningErrorCode.Invalid);
+		const id = hex(assets[0].assetId);
+		// Any record of the asset says what it is: its kind and its group
+		// are those of its issuance.
+		const record = (await this.wallet.stores.assets.listAssets()).find(
+			(item) => item.assetId === id
+		);
+		// The wallet has never held it: the funding says so itself.
+		if (!record) return named;
+		if (record.type !== taprootAsset.AssetType.Normal)
+			refuse(
+				BeignetLightningErrorCode.ChannelAssets,
+				'a channel holds a fungible asset, and this one is a collectible'
+			);
+		const group = record.groupKey ? unhex(record.groupKey) : undefined;
+		if (named && !group?.equals(named))
+			refuse(
+				BeignetLightningErrorCode.ChannelAssets,
+				group
+					? 'the asset is of another group than the one named'
+					: 'the asset is of no group, and a group was named'
+			);
+		return group;
+	}
+
 	async quoteFunding(request: {
 		assets: readonly lightning.AssetBalance[];
 		groupKey?: Buffer;
@@ -1148,6 +1237,7 @@ export class AssetLightningService {
 			!request.assets?.length
 		)
 			fail('invalid funding quote request', BeignetLightningErrorCode.Invalid);
+		await this.channelAssets(request.assets, request.groupKey);
 		const records = await this.wallet.stores.assets.listAssets();
 		const anchors = new Set<string>();
 		for (const wanted of request.assets) {
@@ -1219,6 +1309,12 @@ export class AssetLightningService {
 		};
 		live();
 		const existing = this.flow(id);
+		// Before the peer is looked at, and before anything is written,
+		// derived, reserved or funded.
+		const group = existing
+			? existing.terms.groupKey
+			: await this.channelAssets(request.assets, request.groupKey);
+		live();
 		const features =
 			existing && this.findChannel(id)
 				? existing.terms
@@ -1240,7 +1336,7 @@ export class AssetLightningService {
 			stxo: features.stxo,
 			spender: features.spender,
 			decimalDisplay: request.decimalDisplay,
-			groupKey: request.groupKey
+			groupKey: group
 		};
 		if (
 			!terms.peer.equals(request.peer) ||
