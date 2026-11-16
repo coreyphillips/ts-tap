@@ -116,6 +116,24 @@ export interface IAuxiliaryHtlcResolution {
 	outcome: 'fulfilled' | 'failed';
 }
 
+/**
+ * What the engine's resolution hook is given. `never-sent` is the end of a
+ * part of an outgoing asset payment that was recorded and whose HTLC never
+ * entered its channel, found when the node is restored: it carries the HTLC
+ * id the part was prepared for, no units and no custom records, and the
+ * channel gives that id to its next HTLC. A later engine may name an
+ * outcome this adapter does not know.
+ */
+export type IAuxiliaryHtlcResolved = Omit<
+	IAuxiliaryHtlcResolution,
+	'outcome'
+> & {
+	outcome: IAuxiliaryHtlcResolution['outcome'] | 'never-sent';
+	state: IChannelState;
+	peerPubkey: string;
+	channelId: Buffer;
+};
+
 export interface IAuxiliaryOpeningCsvPolicy {
 	mode: 'symmetric';
 	minimumDelay?: number;
@@ -336,6 +354,13 @@ export interface IAuxiliaryChannelInfo {
 	remoteBalanceMsat: bigint;
 	dustLimitSatoshis: bigint;
 	shortChannelId?: Buffer;
+	/**
+	 * How many outcomes of the channel's asset HTLCs the host has not taken
+	 * yet (`onHtlcResolved` has not returned for them). Present only when
+	 * there are some, and only from an engine that states
+	 * `IAuxiliaryChannelInfo.undeliveredOutcomes`.
+	 */
+	undeliveredOutcomes?: number;
 }
 
 /** The asset side of one outgoing HTLC. */
@@ -449,13 +474,7 @@ export interface IAuxiliaryChannelConfig {
 	 * before anything is broadcast, and possibly again after a restart.
 	 */
 	onFundingSigned?(context: IAuxiliaryFundingSigned): void;
-	onHtlcResolved?(
-		context: IAuxiliaryHtlcResolution & {
-			state: IChannelState;
-			peerPubkey: string;
-			channelId: Buffer;
-		}
-	): void;
+	onHtlcResolved?(context: IAuxiliaryHtlcResolved): void;
 	beforeAccept?(channel: IAssetChannel, peerPubkey: string): Promise<void>;
 	beforeFundingCreated?(
 		channel: IAssetChannel,
@@ -939,6 +958,33 @@ export const sendAssetPayment = (
 				BeignetLightningErrorCode.Payment,
 				`the node refused the payment before anything was sent: ${said}`,
 				more
+			);
+		}
+		// Two more refusals of the engine's, each before anything is
+		// recorded or sent.
+		const told = error instanceof Error ? error.message : String(error);
+		if (engineCode(error) === 'ASSET_PAYMENT_UNSUPPORTED')
+			throw new TapError(
+				BeignetLightningErrorCode.PaymentUnsupported,
+				`the node does not send this as an asset payment: ${told}`,
+				{ cause: error }
+			);
+		if (engineCode(error) === 'ASSET_OUTCOMES_UNDELIVERED') {
+			let held: number | undefined;
+			try {
+				held = node.getAuxiliaryChannelInfo(
+					request.assetPayment.channelId
+				)?.undeliveredOutcomes;
+			} catch {
+				// The refusal stands without the count.
+			}
+			throw new TapError(
+				BeignetLightningErrorCode.OutcomesUndelivered,
+				`the channel holds ends of earlier asset HTLCs that this wallet has not taken, and the node sends no further one until it has: ${told}`,
+				{
+					cause: error,
+					details: typeof held === 'number' ? { undeliveredOutcomes: held } : {}
+				}
 			);
 		}
 		throw error;

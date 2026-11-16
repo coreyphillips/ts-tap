@@ -5,6 +5,34 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, payments: a try that was recorded and whose HTLC never
+  entered the channel ends `failed` with `neverSent: true` when the engine
+  reports it (the outcome `never-sent` of `onHtlcResolved`), its
+  reservation is released and the invoice can be paid again. An outcome
+  the adapter does not know ends nothing.
+- Asset Lightning, payments: two more refusals before anything is recorded
+  or sent, both in `ASSET_PAYMENT_REFUSALS`:
+  `ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED` (the engine's
+  `ASSET_PAYMENT_UNSUPPORTED`) and `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED`
+  (its `ASSET_OUTCOMES_UNDELIVERED`), whose `details` carry
+  `undeliveredOutcomes`. `channels()` gives `undeliveredOutcomes` for a
+  channel while the engine holds any.
+- Asset Lightning, fixed: the resolution hook threw for an outcome that
+  conflicted with what was reserved and for records it could not read,
+  which the engine would deliver again for ever. Such an outcome is now
+  taken and written down as unmatched (`unmatchedOutcomes()`), and the
+  hook throws only when the store or the node could not be asked.
+- Asset Lightning, fixed: `getHtlcAmount` of the channel provider threw
+  for a peer's HTLC that `validateHtlc` had refused. The engine asks it of
+  such an HTLC to admit it and fail it back, so it now answers the units
+  the records say, and none for records that cannot be read.
+- Asset Lightning, invoices: an invoice for one unit is refused with
+  `ERR_BEIGNET_LN_RATE_TOO_COARSE` at a rate under which its face comes
+  back as no unit, since a payer that rounds down would send none. An
+  HTLC that carries the invoiced amount, or the one unit less a rate
+  rounds a payer down by, is valued at the invoice's whole face, as the
+  upstream implementation values it; tests hold both directions to the
+  rule of `tapchannel/aux_invoice_manager.go` at the tapd pin.
 - Docs: `docs/lightning-limits.md` lists in one place what asset channels
   do and do not do: who can pay an invoice between two user wallets, no
   forwarding, no sell quotes, one asset ID a channel, grouped assets and

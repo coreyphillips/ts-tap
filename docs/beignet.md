@@ -649,7 +649,7 @@ Beignet subpath (`beignet/lightning`, from one module).
   `openChannel()`, `cancelChannel()`, `closeChannel()`, `resume()`,
   `recovery.resume()`, `rebroadcastFunding()`, `quoteInvoice()`,
   `createInvoice()`, `invoices()`, `quotePayment()`, `payInvoice()`,
-  `payment()`, `paymentLimits()`, `forgetChannel()`,
+  `payment()`, `paymentLimits()`, `unmatchedOutcomes()`, `forgetChannel()`,
   `settleFundingReservations()`, `reclaimFundingInputs()` and `close()`. It funds channels through
   the adapter's own `Freighter`, stores and lock, so a send and a channel
   open never select the same assets. Each call refuses with one of the
@@ -823,7 +823,15 @@ is the wallet's own spending limits refusing the payment,
 and takes no new payments (the engine's `reason`, `SPENDING_LIMIT_EXCEEDED`
 or `SERVICE_DRAINING`, is in the error's `details` of both), and
 `ERR_BEIGNET_LN_UNSUPPORTED` an engine that does not state how it takes the
-asset side of a payment: it is handed nothing. Once the engine has the
+asset side of a payment: it is handed nothing.
+`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED` is the node refusing to send the
+payment as an asset payment, which it does for one that would go out in
+several parts, and `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` a channel that
+holds more than 1,000 ends of earlier asset HTLCs this wallet has not
+taken: the count is in the error's `details` (`undeliveredOutcomes`) and,
+while there are any, in the channel's entry of `channels()` under the same
+name, so an application can warn before the node stops sending. Once the
+engine has the
 payment it resolves, with `pending` while the end is not known, and the end
 arrives as an event. There is one rejection after that point, and it is not
 in the list: `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`. What went out is read
@@ -849,6 +857,20 @@ Each call of `payInvoice` is one try, and the record stands for the latest:
   has returned, so none is lost to a wallet that was closed.
 - An outcome is applied only to the try it belongs to: the end of the HTLC
   an earlier try went out as changes nothing of a later one.
+- A try that was recorded and whose HTLC never entered the channel, because
+  the node stopped between the two, is the one certain failure: nothing
+  left the wallet. The engine reports it when it is restored, with the
+  outcome `never-sent` and the HTLC id the try was prepared for. The record
+  then ends `failed` with `neverSent: true`, what the try had reserved is
+  released, and the invoice can be paid again. The channel gives that id
+  to its next HTLC, so a notice that arrives a second time, when a later
+  try of the same invoice is in the channel under the id, ends nothing.
+- The hook throws only for what can pass, a store or a node that could not
+  be asked, and the engine then delivers again. What would be the same the
+  next time is taken and written down as unmatched, and ends nothing: an
+  outcome that conflicts with what is on record, records that cannot be
+  read, and an outcome this adapter does not know. `unmatchedOutcomes()`
+  lists the latest 256, and each is said to the host's `onError`.
 - A record becomes `complete` only with the preimage (`preimage`), or on
   the engine's report that the HTLC of the try was fulfilled. It becomes
   `failed` only on a failure the engine reports of that very try. Nothing
@@ -882,7 +904,14 @@ wallet holds it to the amount:
 - `quoteInvoice` refuses with `ERR_BEIGNET_LN_RATE_TOO_COARSE` a rate under
   which the amount does not come back within one unit once it was turned
   into millisatoshis and back. At such a rate the face is worth far fewer
-  units than were invoiced. Nothing of the peer's answer is kept.
+  units than were invoiced. It refuses in the same way an invoice for one
+  unit whose face comes back as no unit at all: a payer that turns the
+  face into units and rounds down, as the upstream implementation does,
+  would have nothing to send. Nothing of the peer's answer is kept.
+- The engine fails back at once an HTLC that is valued below the total its
+  onion declares. An HTLC that carries the invoiced amount, or the one
+  unit less, is therefore answered with the invoice's whole face, never
+  with less.
 - An HTLC settles an invoice only when it carries the invoiced amount, or
   one unit less where the rate rounds a payer who reads the face down by
   one. It is never less, whatever the face comes to.

@@ -34,6 +34,20 @@ export const BeignetLightningErrorCode = {
 	/** The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. */
 	RateTooCoarse: 'ERR_BEIGNET_LN_RATE_TOO_COARSE',
 	/**
+	 * The node does not send the payment as an asset payment: one that
+	 * would go out in several parts, a pay-all, or one the node retries on
+	 * its own. Nothing was recorded or sent.
+	 */
+	PaymentUnsupported: 'ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED',
+	/**
+	 * The channel holds more ends of earlier asset HTLCs than the node
+	 * keeps while this wallet has not taken them, and the node sends no
+	 * further asset payment over it until it has. Nothing was recorded or
+	 * sent. `details` has `undeliveredOutcomes`, the count, when the node
+	 * gives it.
+	 */
+	OutcomesUndelivered: 'ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED',
+	/**
 	 * The engine took a payment and does not confirm that it left with its
 	 * asset records. The payment is on record and with the engine, and is
 	 * not known to be an asset payment.
