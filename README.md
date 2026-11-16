@@ -322,6 +322,13 @@ both packages, returns `{ commit, builtAt }` in a packed build and
 same commit packs to the same bytes and a checksum can be checked by packing
 again.
 
+A tarball carries the compiled files, the declarations and source maps that
+name each source file and line, and none of the TypeScript itself: `src/` is
+private, and a host may publish what it vendors. A local `npm run build`
+still embeds the sources in its maps. `pack:release` builds without them and
+refuses a tarball in which a map holds source text or a `.ts` file that is
+not a declaration.
+
 Before it reports success it installs both tarballs with Beignet into an
 empty CommonJS project and checks that every entry point loads, that
 `npm ls` is clean, and that npm resolved one copy of Beignet, `bitcoinjs-lib`

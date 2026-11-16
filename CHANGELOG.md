@@ -15,6 +15,11 @@ published yet; both packages are at 0.0.1 and marked private.
   `ERR_TAPCHANNELMSG_*`. `tappsbt.decodePacketPrefix` decodes the packet at
   the start of a buffer and reports its length; `decodePacket` still rejects
   trailing bytes. `npm run fixtures:lightning` rebuilds the fixtures.
+- Packaging: release tarballs no longer carry the TypeScript sources.
+  `npm run pack:release` builds with `--inlineSources false`, so the source
+  maps name each source file and line without its text, and it refuses a
+  tarball in which a map holds source text or a `.ts` file that is not a
+  declaration. A local build still embeds the sources.
 - Packaging: `npm run pack:release -- <out-dir>` builds a tarball of each
   package with a `SHA256SUMS` file, for a host that vendors them, and
   installs them with Beignet into an empty project to check they load with
