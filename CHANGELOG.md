@@ -5,6 +5,27 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the read-back after a send: a payment the engine listed
+  no HTLC of was flagged `assetRecordsUnconfirmed` and its `payInvoice`
+  rejected, though an engine lists nothing of a payment whose record has
+  left its memory. The flag now needs evidence: an HTLC of the payment
+  that is in its channel without the asset records it was sent with, or
+  with other ones. An HTLC that ended before the read, which the engine
+  lists without its records, is never held against the payment, and an
+  end the host wrote while the engine's send was still running is no
+  longer written over by the row of the handover.
+- Asset Lightning, the one form of a funding: where the wallet's PSBT did
+  not give a `witnessUtxo` for every input, the engine was handed the
+  signed funding transaction after all. It is now only ever shown the
+  transaction without a witness, with the script each input spends. A
+  funding with an input that is no native witness spend, or with no
+  readable PSBT for exactly its inputs, is refused with the new
+  `ERR_BEIGNET_LN_FUNDING_INPUTS` before anything is signed or offered to
+  the peer, and what the open set aside is released.
+  `lightning.FundingWalletConfig` gains `checkFunded`, asked about what
+  the wallet funded before the funding is signed; a throw gives the
+  funding back. A Beignet wallet of address type `p2pkh` or `p2sh` cannot
+  fund an asset channel with its own coins.
 - Asset Lightning, the engine the adapter binds to: what the engine can do
   is read from what it states, `channel.AUXILIARY_CHANNELS_API`, and from
   nothing else. `assetLightningSupport()` answers supported only for

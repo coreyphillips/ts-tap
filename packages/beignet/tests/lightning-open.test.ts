@@ -5,6 +5,11 @@ import { Psbt } from 'bitcoinjs-lib';
 import { asset, lightning, proof } from 'ts-tap';
 import type { AssetLightningEvent } from '../src/lightning';
 import {
+	isWitnessProgram,
+	unsignedFunding
+} from '../src/lightning-funding-form';
+import {
+	codeOf,
 	fakeChannel,
 	innards,
 	KEY,
@@ -35,6 +40,34 @@ const SIGNED: proof.MsgTx = {
 	],
 	lockTime: 0
 };
+/** What the input of SIGNED spends: a native witness output. */
+const SPENT = Buffer.from('5120' + '09'.repeat(32), 'hex');
+/** A PSBT of the wallet for SIGNED, whose input spends `script`. */
+const psbtOf = (
+	script: Buffer,
+	hash: Buffer = SIGNED.txIn[0].prevOut.hash
+): string => {
+	const psbt = new Psbt();
+	psbt.addInput({
+		hash: Buffer.from(hash),
+		index: SIGNED.txIn[0].prevOut.index,
+		sequence: SIGNED.txIn[0].sequence,
+		witnessUtxo: { script, value: 200_000 }
+	});
+	psbt.addOutput({
+		script: SIGNED.txOut[0].pkScript,
+		value: Number(SIGNED.txOut[0].value)
+	});
+	return psbt.toBase64();
+};
+const FUNDED_PSBT = psbtOf(SPENT);
+/** SIGNED as the engine is shown it: without a witness. */
+const UNSIGNED = proof
+	.encodeTx({
+		...SIGNED,
+		txIn: SIGNED.txIn.map((input) => ({ ...input, witness: [] }))
+	})
+	.toString('hex');
 /** A real proof, for a flow that holds the proofs of what it funded. */
 const FUNDED = proof.decodeProof(
 	Buffer.from(
@@ -107,7 +140,9 @@ interface Rig extends Started {
 
 const binding = ['committed', 'broadcasting', 'broadcast', 'active'];
 
-const rig = (options: { abandon?: boolean; psbt?: string } = {}): Rig => {
+const rig = (
+	options: { abandon?: boolean; psbt?: string | null } = {}
+): Rig => {
 	const started = startedService([
 		{ pubkey: PEER, remoteInit: {}, records: lightning.nativeAssetFeatures() }
 	]);
@@ -249,7 +284,8 @@ const rig = (options: { abandon?: boolean; psbt?: string } = {}): Rig => {
 		made.funds++;
 		await made.signing;
 		made.held!.signedAnchor = SIGNED;
-		if (options.psbt !== undefined) made.held!.psbt = options.psbt;
+		// The wallet's PSBT of it, unless the test takes it away.
+		if (options.psbt !== null) made.held!.psbt = options.psbt ?? FUNDED_PSBT;
 		made.held!.stage = 'offered';
 		made.flow!.phase = 'funding-created';
 		made.flow!.fundingOutputs = [
@@ -311,7 +347,7 @@ const advance = async (made: Rig, phase: string): Promise<void> => {
 };
 /** An open run until the engine was handed the funding transaction. */
 const handedOver = async (
-	options: { abandon?: boolean; psbt?: string } = {}
+	options: { abandon?: boolean; psbt?: string | null } = {}
 ): Promise<Rig> => {
 	const made = rig(options);
 	const opening = made.service.openChannel(made.request);
@@ -331,11 +367,10 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 	afterEach(() => restore());
 
 	describe('the point of no return', () => {
-		it('is not this wallet signing: the open resolves, the engine alone has the signed transaction, and nothing is binding', async () => {
+		it('is not this wallet signing: the open resolves, the engine is shown the transaction without a witness, and nothing is binding', async () => {
 			const made = await handedOver();
-			expect(made.handed).to.deep.equal([
-				proof.encodeTx(SIGNED).toString('hex')
-			]);
+			expect(made.handed).to.deep.equal([UNSIGNED]);
+			expect(made.handedOptions).to.deep.equal([{ prevoutScripts: [SPENT] }]);
 			const [view, ...rest] = made.service.channels();
 			expect(rest).to.deep.equal([]);
 			expect(view).to.deep.include({
@@ -358,19 +393,7 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 		});
 
 		it('shows the engine the transaction without a witness, with the script each input spends, and publishes it from here once the engine says the peer signed', async () => {
-			const spent = Buffer.from('5120' + '09'.repeat(32), 'hex');
-			const psbt = new Psbt();
-			psbt.addInput({
-				hash: Buffer.from(SIGNED.txIn[0].prevOut.hash),
-				index: SIGNED.txIn[0].prevOut.index,
-				sequence: SIGNED.txIn[0].sequence,
-				witnessUtxo: { script: spent, value: 200_000 }
-			});
-			psbt.addOutput({
-				script: SIGNED.txOut[0].pkScript,
-				value: Number(SIGNED.txOut[0].value)
-			});
-			const made = await handedOver({ psbt: psbt.toBase64() });
+			const made = await handedOver();
 			// No witness of the funding transaction is with the engine.
 			const unsigned = {
 				...SIGNED,
@@ -379,7 +402,7 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 			expect(made.handed).to.deep.equal([
 				proof.encodeTx(unsigned).toString('hex')
 			]);
-			expect(made.handedOptions).to.deep.equal([{ prevoutScripts: [spent] }]);
+			expect(made.handedOptions).to.deep.equal([{ prevoutScripts: [SPENT] }]);
 			expect(proof.txid(unsigned).equals(proof.txid(SIGNED))).to.equal(true);
 			// Before the engine says so, nothing is published.
 			await made.service.resume();
@@ -408,23 +431,90 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 			expect(made.errors).to.deep.equal([]);
 		});
 
-		it('hands over the signed transaction where the wallet gives no PSBT for exactly its inputs', async () => {
-			const other = new Psbt();
-			other.addInput({
-				hash: Buffer.alloc(32, 0x44),
-				index: 0,
-				witnessUtxo: {
-					script: Buffer.from('5120' + '09'.repeat(32), 'hex'),
-					value: 200_000
-				}
-			});
-			for (const psbt of [undefined, 'not a psbt', other.toBase64()]) {
-				const made = await handedOver(psbt === undefined ? {} : { psbt });
-				expect(made.handed).to.deep.equal([
-					proof.encodeTx(SIGNED).toString('hex')
-				]);
-				expect(made.handedOptions).to.deep.equal([undefined]);
+		it('refuses an open whose funding has an input that is no native witness spend: the engine is handed nothing, and what was set aside is released', async () => {
+			const legacy = Buffer.from('76a914' + '09'.repeat(20) + '88ac', 'hex');
+			const wrapped = Buffer.from('a914' + '09'.repeat(20) + '87', 'hex');
+			for (const psbt of [
+				// No PSBT, one that cannot be read, one of other inputs.
+				null,
+				'not a psbt',
+				psbtOf(SPENT, Buffer.alloc(32, 0x44)),
+				// A legacy coin, and a witness program wrapped in a script hash.
+				psbtOf(legacy),
+				psbtOf(wrapped)
+			]) {
+				const made = rig({ psbt });
+				const opening = rejection(made.service.openChannel(made.request));
+				await settle();
+				await advance(made, 'accepted');
+				await advance(made, 'negotiated');
+				expect(await opening).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
+				await settle();
+				// Never the signed transaction, in no form.
+				expect(made.handed).to.deep.equal([]);
+				expect(made.published).to.equal(0);
+				expect(made.cancels).to.have.length(1);
+				expect(made.held!.stage).to.equal('cancelled');
+				expect(made.service.channels()[0].fundingReservation).to.equal(
+					undefined
+				);
 			}
+		});
+
+		it('has the funding wallet refuse such a funding before it is signed or offered to the peer', () => {
+			const made = rig();
+			const check = (
+				innards(made.service).fundingWallet as unknown as {
+					cfg: { checkFunded: (funded: unknown) => void };
+				}
+			).cfg.checkFunded;
+			const template = { tx: SIGNED };
+			expect(() => check({ psbt: FUNDED_PSBT, template })).to.not.throw();
+			for (const psbt of [
+				undefined,
+				'not a psbt',
+				psbtOf(Buffer.from('76a914' + '09'.repeat(20) + '88ac', 'hex')),
+				psbtOf(Buffer.from('a914' + '09'.repeat(20) + '87', 'hex'))
+			])
+				expect(codeOf(() => check({ psbt, template }))).to.equal(
+					'ERR_BEIGNET_LN_FUNDING_INPUTS'
+				);
+		});
+
+		it('takes only a native witness program as what a funding input spends, and no signature script on an input', () => {
+			const script = (text: string): Buffer => Buffer.from(text, 'hex');
+			for (const yes of [
+				'0014' + '09'.repeat(20),
+				'0020' + '09'.repeat(32),
+				'5120' + '09'.repeat(32)
+			])
+				expect(isWitnessProgram(script(yes)), yes).to.equal(true);
+			for (const no of [
+				'',
+				'00',
+				'76a914' + '09'.repeat(20) + '88ac',
+				'a914' + '09'.repeat(20) + '87',
+				// Version 0 takes 20 or 32 bytes only.
+				'0015' + '09'.repeat(21),
+				// A push that is not the whole of the rest.
+				'5120' + '09'.repeat(31),
+				'6a20' + '09'.repeat(32)
+			])
+				expect(isWitnessProgram(script(no)), no).to.equal(false);
+			const shown = unsignedFunding(SIGNED, FUNDED_PSBT);
+			expect(shown.transaction.toString('hex')).to.equal(UNSIGNED);
+			expect(shown.prevoutScripts).to.deep.equal([SPENT]);
+			expect(
+				codeOf(() =>
+					unsignedFunding(
+						{
+							...SIGNED,
+							txIn: [{ ...SIGNED.txIn[0], signatureScript: script('00') }]
+						},
+						FUNDED_PSBT
+					)
+				)
+			).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
 		});
 
 		it('is the engine holding the signature of the peer: from then on the open is signed and stays', async () => {

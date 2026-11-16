@@ -854,10 +854,20 @@ const engineCode = (error: unknown): string | undefined => {
 	return typeof code === 'string' ? code : undefined;
 };
 
-/** True for a records map that carries the asset side of an HTLC. */
-const carriesAsset = (records: unknown): boolean =>
-	records instanceof Map &&
-	lightning.hasAssetHtlcRecords(records as Map<bigint, Buffer>);
+/**
+ * True when the records an HTLC is in its channel with are the asset
+ * records it was sent with: every one of them, byte for byte.
+ */
+const carriesRecords = (live: unknown, sent: CustomRecords): boolean => {
+	if (!(live instanceof Map)) return false;
+	const records = live as Map<bigint, Buffer>;
+	if (!lightning.hasAssetHtlcRecords(records)) return false;
+	for (const [type, value] of sent) {
+		const there = records.get(type);
+		if (!there || !Buffer.from(there).equals(value)) return false;
+	}
+	return true;
+};
 
 /**
  * Sends one asset HTLC along `route`. The asset records travel in the
@@ -866,9 +876,16 @@ const carriesAsset = (records: unknown): boolean =>
  * does not state it is not handed the payment at all: handed the records in
  * a place it does not read, it would send an ordinary payment.
  *
- * What went out is then read back from the engine. A send the engine does
- * not list as an asset payment, or lists with an HTLC that carries no asset
- * record, is not taken as sent: this throws `RecordsUnconfirmed`.
+ * What went out is then read back from the engine, in the same step: the
+ * engine's send returns once the HTLC is in its channel, so the HTLC is
+ * there to be looked at. An HTLC of the payment that is in its channel
+ * without the asset records it was sent with, or with other ones, is not
+ * taken as sent: this throws `RecordsUnconfirmed`.
+ *
+ * Only that is evidence. Nothing is concluded from what the engine does
+ * not show: an HTLC that has already ended is listed without its records,
+ * and a payment whose record has left the engine's memory is not listed at
+ * all.
  *
  * A wallet's spending limits can refuse the payment before anything is
  * recorded or sent. That is `SpendingLimit`.
@@ -907,14 +924,20 @@ export const sendAssetPayment = (
 		throw error;
 	}
 	if (payment.status === native.node.PaymentStatus.FAILED) return payment;
-	const sent = node.getAuxiliaryPaymentHtlcs?.(request.paymentHash) ?? [];
-	if (
-		!sent.length ||
-		sent.some((item) => item.htlc && !carriesAsset(item.htlc.customRecords))
-	)
+	const wrong = (
+		node.getAuxiliaryPaymentHtlcs?.(request.paymentHash) ?? []
+	).find(
+		(item) =>
+			item.htlc !== undefined &&
+			!carriesRecords(
+				item.htlc.customRecords,
+				request.assetPayment.customRecords
+			)
+	);
+	if (wrong)
 		throw new TapError(
 			BeignetLightningErrorCode.RecordsUnconfirmed,
-			'the engine does not confirm that the payment left with its asset records'
+			`HTLC ${wrong.htlcId} of the payment is in its channel without the asset records it was sent with`
 		);
 	return payment;
 };
@@ -943,45 +966,46 @@ export const abandonAssetOpen = (
 };
 
 /**
- * Hands the engine the funding transaction of an opening. With
- * `prevoutScripts`, on an engine that states `fundAuxiliaryChannel:unsigned`,
- * it is handed without a witness and keeps nothing of it: this wallet
- * publishes the transaction itself after `onFundingSigned`. Otherwise the
- * engine is handed the signed transaction and publishes it.
+ * Shows the engine the funding transaction of an opening: without a
+ * witness, with the script each input spends. The engine keeps nothing of
+ * it and publishes nothing; this wallet publishes the transaction itself
+ * after `onFundingSigned`.
+ *
+ * There is no other form. An engine that does not state
+ * `fundAuxiliaryChannel:unsigned` is handed nothing, and neither is a
+ * request without a script for every input: the engine would take a
+ * transaction given without scripts as a signed one to keep and publish.
  */
 export const fundAssetChannel = (
 	node: IAssetNode,
 	request: {
 		peerPubkey: string;
 		temporaryChannelId: Buffer;
+		/** The funding transaction without its witnesses. */
 		transaction: Buffer;
-		unsigned?: { transaction: Buffer; prevoutScripts: Buffer[] };
+		prevoutScripts: Buffer[];
 		outputIndex: number;
 		channelData: Buffer;
 	}
-): { channelId: Buffer; unsigned: boolean } => {
-	const unsigned =
-		!!request.unsigned &&
-		!!engineApi()?.surfaces.includes('fundAuxiliaryChannel:unsigned');
-	return {
-		unsigned,
-		channelId: unsigned
-			? node.fundAuxiliaryChannel(
-					request.peerPubkey,
-					request.temporaryChannelId,
-					request.unsigned!.transaction.toString('hex'),
-					request.outputIndex,
-					request.channelData,
-					{ prevoutScripts: request.unsigned!.prevoutScripts }
-				)
-			: node.fundAuxiliaryChannel(
-					request.peerPubkey,
-					request.temporaryChannelId,
-					request.transaction.toString('hex'),
-					request.outputIndex,
-					request.channelData
-				)
-	};
+): Buffer => {
+	if (!engineApi()?.surfaces.includes('fundAuxiliaryChannel:unsigned'))
+		throw new TapError(
+			BeignetLightningErrorCode.Unsupported,
+			'this Beignet does not take a funding transaction without its witnesses'
+		);
+	if (!request.prevoutScripts.length)
+		throw new TapError(
+			BeignetLightningErrorCode.FundingInputs,
+			'the funding transaction names no script that its inputs spend'
+		);
+	return node.fundAuxiliaryChannel(
+		request.peerPubkey,
+		request.temporaryChannelId,
+		request.transaction.toString('hex'),
+		request.outputIndex,
+		request.channelData,
+		{ prevoutScripts: request.prevoutScripts }
+	);
 };
 
 /**

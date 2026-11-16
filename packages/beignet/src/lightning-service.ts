@@ -11,7 +11,6 @@ import {
 	type tapfreighter,
 	type tapsend
 } from 'ts-tap';
-import { Psbt } from 'bitcoinjs-lib';
 import { BeignetErrorCode } from './keys';
 import {
 	abandonAssetOpen,
@@ -27,6 +26,10 @@ import {
 	type IChannelState
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
+import {
+	fundingPrevoutScripts,
+	unsignedFunding
+} from './lightning-funding-form';
 import { BeignetFundingTransport } from './lightning-transport';
 import {
 	decodeAssetFunding,
@@ -518,46 +521,6 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.AlreadyPaid,
 	BeignetLightningErrorCode.Payment
 ];
-/**
- * The funding transaction without its witnesses, and the script each of
- * its inputs spends, read from the PSBT it was signed from. Undefined when
- * the PSBT does not give the scripts of exactly those inputs: the engine is
- * then handed the signed transaction, as an engine without the unsigned
- * form is.
- */
-const unsignedFunding = (
-	signed: proof.MsgTx,
-	psbt: string | undefined
-): { transaction: Buffer; prevoutScripts: Buffer[] } | undefined => {
-	if (typeof psbt !== 'string') return undefined;
-	let parsed: Psbt;
-	try {
-		parsed = Psbt.fromBase64(psbt);
-	} catch {
-		return undefined;
-	}
-	if (parsed.txInputs.length !== signed.txIn.length) return undefined;
-	const prevoutScripts: Buffer[] = [];
-	for (let i = 0; i < signed.txIn.length; i++) {
-		const input = parsed.txInputs[i];
-		const script = parsed.data.inputs[i].witnessUtxo?.script;
-		if (
-			!script ||
-			input.index !== signed.txIn[i].prevOut.index ||
-			!Buffer.from(input.hash).equals(signed.txIn[i].prevOut.hash)
-		)
-			return undefined;
-		prevoutScripts.push(Buffer.from(script));
-	}
-	return {
-		transaction: proof.encodeTx({
-			...signed,
-			txIn: signed.txIn.map((input) => ({ ...input, witness: [] }))
-		}),
-		prevoutScripts
-	};
-};
-
 const specifierRow = (
 	asset: rfq.AssetSpecifier
 ): { assetId?: string; groupKey?: string } =>
@@ -686,7 +649,13 @@ export class AssetLightningService {
 			stores: wallet.stores,
 			verifierContext: wallet.freighter.verifierContext(),
 			lock: wallet.lock,
-			network: wallet.network
+			network: wallet.network,
+			// Before anything is signed or offered: a funding with an input
+			// that is no witness spend could not be shown to the node without
+			// a witness, so it is given back and the open refused.
+			checkFunded: (funded): void => {
+				fundingPrevoutScripts(funded.psbt, funded.template.tx.txIn);
+			}
 		});
 		const allocations = wallet.anchor.noAssetAllocations?.bind(wallet.anchor);
 		const recovery: AssetRecoveryOptions = {
@@ -1317,10 +1286,14 @@ export class AssetLightningService {
 			// flow for the next resume.
 			const phase = this.flow(id)?.phase;
 			const feeBound = codeOf(error) === FEE_ABOVE_LIMIT;
+			// A funding the node cannot be shown without a witness: the open
+			// is over, and what it set aside goes back.
+			const form = codeOf(error) === BeignetLightningErrorCode.FundingInputs;
 			const asked = this.cancelled.has(key);
 			const over =
 				asked ||
 				feeBound ||
+				form ||
 				phase === undefined ||
 				phase === 'rejected' ||
 				phase === 'failed';
@@ -1636,12 +1609,15 @@ export class AssetLightningService {
 				);
 			// The engine is shown the transaction without a witness, with the
 			// script each input spends, and keeps nothing of it: this wallet
-			// publishes it once the engine says the peer has signed.
-			const { channelId } = fundAssetChannel(this.node, {
+			// publishes it once the engine says the peer has signed. There is
+			// no other form: a transaction that cannot be shown that way is
+			// not handed over, and the open ends.
+			const shown = unsignedFunding(funded.signedAnchor, funded.psbt);
+			const channelId = fundAssetChannel(this.node, {
 				peerPubkey: hex(funded.terms.peer),
 				temporaryChannelId: id,
-				transaction: proof.encodeTx(funded.signedAnchor),
-				unsigned: unsignedFunding(funded.signedAnchor, funded.psbt),
+				transaction: shown.transaction,
+				prevoutScripts: shown.prevoutScripts,
 				outputIndex: 0,
 				channelData: this.channelData(this.funding.get(id))
 			});
@@ -3202,14 +3178,17 @@ export class AssetLightningService {
 					admitted = took;
 				}
 			});
+			// The engine answered for this try: its record is of this try. What
+			// the host wrote of the try meanwhile stands, so one that ended
+			// inside the engine's call keeps its end.
+			const answered = this.tryRow(paymentHash, written);
 			this.store.transaction((tx) => {
 				tx.remove(prefix + key);
-				// The engine answered for this try: its record is of this try.
-				if (written)
+				if (answered)
 					tx.put(
 						SENT_PREFIX + row.paymentHash,
 						JSON.stringify({
-							...written,
+							...answered,
 							assetAmount: result.assetAmount.toString(),
 							accepted: true
 						} satisfies SentRow)
@@ -3250,12 +3229,13 @@ export class AssetLightningService {
 			// way or over, and its record says which.
 			const unconfirmed =
 				codeOf(error) === BeignetLightningErrorCode.RecordsUnconfirmed;
+			const kept = this.tryRow(paymentHash, written)!;
 			this.store.transaction((tx) => {
 				tx.remove(prefix + key);
 				tx.put(
 					SENT_PREFIX + row.paymentHash,
 					JSON.stringify({
-						...written!,
+						...kept,
 						accepted: true,
 						...(unconfirmed ? { recordsUnconfirmed: true as const } : {})
 					} satisfies SentRow)
@@ -3268,6 +3248,24 @@ export class AssetLightningService {
 			this.options.onError?.(error);
 		}
 		return this.payment(paymentHash)!;
+	}
+
+	/**
+	 * The row of the try `written` began, as it stands now. The host writes
+	 * the end of a try from the engine's hook, which can run before the
+	 * engine's send returns: that end is kept.
+	 */
+	private tryRow(
+		paymentHash: Buffer,
+		written: SentRow | undefined
+	): SentRow | undefined {
+		if (!written) return undefined;
+		const current = this.sent.get(paymentHash);
+		return current &&
+			current.attempt === written.attempt &&
+			current.htlcId === written.htlcId
+			? current
+			: written;
 	}
 
 	/**

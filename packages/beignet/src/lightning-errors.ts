@@ -39,6 +39,13 @@ export const BeignetLightningErrorCode = {
 	 * not known to be an asset payment.
 	 */
 	RecordsUnconfirmed: 'ERR_BEIGNET_LN_RECORDS_UNCONFIRMED',
+	/**
+	 * The funding transaction of an open has an input that is no native
+	 * witness spend, or the wallet gave no PSBT that says what each input
+	 * spends. Such a transaction cannot be shown to the node without a
+	 * witness, so the open is refused and what it had set aside is released.
+	 */
+	FundingInputs: 'ERR_BEIGNET_LN_FUNDING_INPUTS',
 	/** The wallet's spending limits refused the payment, before anything was recorded or sent. */
 	SpendingLimit: 'ERR_BEIGNET_LN_SPENDING_LIMIT',
 	/** No channel can send that much of the asset. */

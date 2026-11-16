@@ -392,6 +392,43 @@ describe('native funding wallet', () => {
 		expect(env.controller.get(pid).phase).to.equal('failed');
 		expect(env.controller.get(pid).givenUp).to.equal(true);
 	});
+	it('asks the host about what the wallet funded before anything is signed or offered, and gives the funding back when it refuses', async () => {
+		const env = await setup();
+		const seen: FundedTransfer[] = [];
+		let refuses = true;
+		const funding = new FundingWallet({
+			...env.cfg,
+			checkFunded: async (funded): Promise<void> => {
+				seen.push(funded);
+				if (refuses) throw new Error('an input is no witness spend');
+			}
+		});
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const releases = env.wallet.fundingReleases.length;
+		await reject(funding.fund(pid), 'an input is no witness spend');
+		// Asked once, with what the wallet funded.
+		expect(seen).to.have.length(1);
+		expect(seen[0].psbt).to.equal(
+			encodeTx(seen[0].template.tx).toString('hex')
+		);
+		// Nothing was signed, kept or offered, and the wallet has its coins
+		// back: once for a funding a step may have left, once for this one.
+		expect(env.wallet.transferSigns).to.equal(0);
+		expect(env.wallet.fundingReleases.slice(releases)).to.have.length(2);
+		expect(funding.get(pid).stage).to.equal('proposed');
+		expect(funding.get(pid).psbt).to.equal(undefined);
+		expect(funding.get(pid).signedAnchor).to.equal(undefined);
+		expect(env.receiver.get(pid).phase).to.not.equal('funding-created');
+		// A funding the host takes goes on, and the snapshot gives its PSBT.
+		refuses = false;
+		const offered = await funding.fund(pid);
+		expect(offered.stage).to.equal('offered');
+		expect(seen).to.have.length(2);
+		expect(offered.psbt).to.equal(seen[1].psbt);
+		expect(env.wallet.transferSigns).to.equal(1);
+	});
 	it('replays exact virtual packets and signed anchors after failed sends', async () => {
 		const env = await setup();
 		let funding = new FundingWallet(env.cfg);

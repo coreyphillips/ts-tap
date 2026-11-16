@@ -6,6 +6,7 @@ import type { IAuxiliaryChannelConfig } from '../src/lightning-engine';
 import {
 	ENGINE_API,
 	FUNDED_AMOUNT,
+	FUNDED_ASSET,
 	KEY,
 	payable,
 	rejection,
@@ -309,14 +310,70 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 			expect(made.node.sends).to.have.length(1);
 		});
 
-		it('is not taken as sent when the engine lists no HTLC of the payment', async () => {
+		it('is not taken as sent when the HTLC is in its channel with other asset records than it was sent with', async () => {
 			const made = ready();
-			made.node.getAuxiliaryPaymentHtlcs = (): unknown[] => [];
+			// Asset records, of the same asset, for another amount.
+			made.node.altersRecords = (): Map<bigint, Buffer> =>
+				lightning.htlcToCustomRecords({
+					balances: [{ assetId: FUNDED_ASSET, amount: 1n }]
+				});
 			expect(await rejection(made.pay())).to.equal(
 				'ERR_BEIGNET_LN_RECORDS_UNCONFIRMED'
 			);
 			expect(made.row()).to.deep.include({ recordsUnconfirmed: true });
 		});
+
+		it('concludes nothing from what the engine does not show: a payment it lists nothing of is taken as sent', async () => {
+			const made = ready();
+			// As for a payment whose record has left the engine's memory.
+			made.node.getAuxiliaryPaymentHtlcs = (): unknown[] => [];
+			expect(await made.pay()).to.deep.include({ status: 'pending' });
+			expect(made.row()).to.not.have.property('recordsUnconfirmed');
+			expect(made.service.payment(made.paymentHash)).to.not.have.property(
+				'assetRecordsUnconfirmed'
+			);
+		});
+
+		for (const outcome of ['fulfilled', 'failed'] as const)
+			it(`never flags or rejects a payment whose HTLC was ${outcome} before the read: it is listed without its records, and its end stands`, async () => {
+				const made = ready();
+				const send = made.node.sendPaymentToRoute as (
+					...args: unknown[]
+				) => unknown;
+				// As over a loopback: the whole payment runs inside the send.
+				made.node.sendPaymentToRoute = (...args: unknown[]): unknown => {
+					const payment = send(...args);
+					made.node.endHtlc(
+						made.channel,
+						0n,
+						outcome,
+						outcome === 'fulfilled' ? { preimage: made.preimage } : {}
+					);
+					return payment;
+				};
+				const view = await made.pay();
+				// Listed with what it was worth, and without what it carried.
+				const listed = (
+					made.node.getAuxiliaryPaymentHtlcs as (hash: Buffer) => unknown[]
+				)(made.paymentHash) as Record<string, unknown>[];
+				expect(listed).to.have.length(1);
+				expect(listed[0]).to.deep.include({ htlcId: 0n });
+				expect(listed[0].amountMsat).to.be.a('bigint');
+				expect(listed[0]).to.not.have.property('htlc');
+				// Absence after the end proves nothing.
+				expect(view).to.deep.include({
+					status: outcome === 'fulfilled' ? 'complete' : 'failed',
+					attempt: 1
+				});
+				expect(view).to.not.have.property('assetRecordsUnconfirmed');
+				expect(made.row()).to.not.have.property('recordsUnconfirmed');
+				// The end the host wrote inside the send was not written over.
+				expect(made.row()).to.deep.include({
+					status: outcome === 'fulfilled' ? 'complete' : 'failed',
+					accepted: true
+				});
+				expect(made.errors).to.deep.equal([]);
+			});
 
 		it('hands nothing to an engine that does not state how it takes the asset side of a payment', async () => {
 			const made = ready();

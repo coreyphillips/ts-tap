@@ -682,9 +682,15 @@ script each input spends, and keeps and publishes nothing of it. This
 wallet publishes the transaction itself once the engine reports the
 peer's `funding_signed` as verified (the provider hook `onFundingSigned`,
 which the engine may call again after a restart; nothing is done twice).
-Where the funding wallet gives no PSBT for exactly the inputs of the
-signed transaction, the engine is handed the signed transaction and
-publishes it itself.
+There is no other form. Every input of the funding transaction must spend
+a native witness output (P2WPKH, P2WSH or P2TR), and the wallet's PSBT must
+say so with a `witnessUtxo` on each input: the engine is never handed a
+signed transaction. A funding with a legacy coin, with a coin wrapped in a
+script hash, or with no readable PSBT for exactly its inputs is refused
+with `ERR_BEIGNET_LN_FUNDING_INPUTS` before anything is signed or offered
+to the peer, and what the open had set aside is released. A Beignet wallet
+of address type `p2pkh` or `p2sh` therefore cannot fund an asset channel
+with its own coins; one of type `p2wpkh` or `p2tr` can.
 
 `advertisement()` on the service says whether the node advertises asset
 channels to its peers, and why not when it does not: a node whose feature
@@ -773,8 +779,12 @@ asset side of a payment: it is handed nothing. Once the engine has the
 payment it resolves, with `pending` while the end is not known, and the end
 arrives as an event. There is one rejection after that point, and it is not
 in the list: `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`. What went out is read
-back from the engine, and a send it does not confirm to carry the asset
-records is not taken as sent. The engine holds a payment under the hash all
+back from the engine in the same step, while the HTLC is in its channel,
+and an HTLC that is there without the asset records it was sent with, or
+with other ones, is not taken as sent. Only that is evidence: an HTLC that
+has already ended is listed without its records, and a payment the engine
+no longer remembers is not listed at all, and neither is held against the
+payment. The engine holds a payment under the hash all
 the same, so the record stays, carries `assetRecordsUnconfirmed: true`, and
 ends as the engine reports; its units are not known to have left. A payment goes over one channel: `paymentLimits()` gives, for each
 asset, the most one payment can send and can receive.

@@ -50,6 +50,10 @@ import {
 	tapKeyPath,
 	unwrap
 } from '../src';
+import {
+	fundingPrevoutScripts,
+	unsignedFunding
+} from '../src/lightning-funding-form';
 
 const mnemonic =
 	'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -535,6 +539,50 @@ describe('Beignet adapter with an actual Wallet', function () {
 			expect(vsize).to.equal(bitcoinTx.virtualSize());
 			expect(funded.vsize).to.be.at.least(vsize);
 			expect(funded.vsize).to.be.at.most(vsize + bitcoinTx.ins.length);
+			// The form the funding of an asset channel must take, on the PSBT
+			// this wallet really makes: every input a native witness spend, so
+			// the node can be shown the transaction without a witness.
+			const refusal = (run: () => unknown): string | undefined => {
+				try {
+					run();
+				} catch (error) {
+					return (error as { code?: string }).code;
+				}
+				return undefined;
+			};
+			if (
+				addressType === EAddressType.p2wpkh ||
+				addressType === EAddressType.p2tr
+			) {
+				expect(
+					fundingPrevoutScripts(funded.psbt, funded.template.tx.txIn).map(
+						(spent) => spent.toString('hex')
+					)
+				).to.deep.equal(
+					prevOutputs.map((o) => Buffer.from(o.script).toString('hex'))
+				);
+				const shown = unsignedFunding(signed, funded.psbt);
+				expect(shown.prevoutScripts).to.have.length(signed.txIn.length);
+				const stripped = proof.decodeTx(shown.transaction);
+				expect(
+					stripped.txIn.every(
+						(input) => !input.witness.length && !input.signatureScript.length
+					)
+				).to.equal(true);
+				// Signing changed nothing the peer's proofs commit to.
+				expect(proof.txid(stripped).equals(proof.txid(signed))).to.equal(true);
+			} else {
+				// A legacy coin, or one wrapped in a script hash, pays the fee:
+				// refused before anything is signed, and after.
+				expect(
+					refusal(() =>
+						fundingPrevoutScripts(funded.psbt, funded.template.tx.txIn)
+					)
+				).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
+				expect(refusal(() => unsignedFunding(signed, funded.psbt))).to.equal(
+					'ERR_BEIGNET_LN_FUNDING_INPUTS'
+				);
+			}
 			const feeInput = bitcoinTx.ins[1];
 			if (addressType === EAddressType.p2tr) {
 				const feeHash = bitcoinTx.hashForWitnessV1(
