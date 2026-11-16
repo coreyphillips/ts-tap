@@ -171,11 +171,23 @@ export class AssetChannelProvider implements AuxiliaryProvider {
 				'Unsupported asset channel network'
 			);
 	}
-	getHtlcAmount(state: State, entry: IHtlcEntry): bigint {
-		this.validateHtlc(state, entry);
-		return lightning.sumAssetBalances(
-			lightning.htlcFromCustomRecords(entry.customRecords ?? new Map()).balances
-		);
+	/**
+	 * The units an HTLC's records say it carries, whatever else is wrong
+	 * with it: none for an HTLC with no asset record, and none for records
+	 * that cannot be read. This answers and does not judge. The engine asks
+	 * it of a peer's HTLC that `validateHtlc` refused too, to admit that
+	 * HTLC with its units and fail it back, and a throw there would be one
+	 * that never passes: the peer sends the same HTLC again.
+	 */
+	getHtlcAmount(_state: State, entry: IHtlcEntry): bigint {
+		try {
+			return lightning.sumAssetBalances(
+				lightning.htlcFromCustomRecords(entry.customRecords ?? new Map())
+					.balances
+			);
+		} catch {
+			return 0n;
+		}
 	}
 	validateHtlc(state: State, entry: IHtlcEntry): void {
 		const htlc = lightning.htlcFromCustomRecords(

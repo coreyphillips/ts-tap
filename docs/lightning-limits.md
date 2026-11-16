@@ -57,8 +57,27 @@ Whoever the peer is:
   channel. An invoice is settled only by the invoiced asset, under the
   quote the invoice names, over a channel funded with that asset.
 - **One HTLC pays an invoice.** A payment is not split into parts, on the
-  way out or on the way in. The HTLC carries the invoiced amount, or one
-  unit less where the rate rounds the payer down by one, and never less.
+  way out or on the way in. The node refuses to send an asset payment in
+  several parts (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`) and fails back at
+  once an HTLC that is worth less than the whole invoice. The HTLC carries
+  the invoiced amount, or one unit less where the rate rounds the payer
+  down by one, and never less. It does not carry more than the quote
+  covers either.
+- **Rounding costs one unit at most, and is absorbed.** A payer turns the
+  invoice's face in millisatoshis into units and rounds down, so at a rate
+  under which a unit is not a whole number of millisatoshis it can come to
+  one unit less than was invoiced. The wallet takes that HTLC and values
+  it at the invoice's whole face. The upstream implementation does the
+  same sum on its side: it values what arrived, and takes it as the whole
+  invoice when it falls short by no more than the worth of one unit and
+  one millisatoshi. What this wallet sends for an upstream peer's invoice
+  is within that, and what an upstream payer sends for an invoice of this
+  wallet is taken here. This wallet is stricter in one case: at a rate
+  where nothing rounds, it does not take one unit less.
+- **One unit cannot be invoiced at every rate.** When the face of one unit
+  comes back from millisatoshis as no unit at all, a payer that rounds
+  down would have nothing to send, and the invoice is not made
+  (`ERR_BEIGNET_LN_RATE_TOO_COARSE`). Two units can be.
 - **A rate too coarse for the amount is refused** before an invoice is
   made (`ERR_BEIGNET_LN_RATE_TOO_COARSE`): the amount has to come back
   within one unit after it is turned into millisatoshis and back.
@@ -150,6 +169,22 @@ Quotes this wallet asks a peer for:
   `ERR_BEIGNET_LN_QUOTE_EXPIRED` and nothing is sent: ask again.
 - These are counted apart from the quotes a peer asked for. A peer cannot
   use up the wallet's own.
+
+## A payment that never left, and outcomes that were not taken
+
+A payment is recorded before its HTLC enters the channel. When the node
+stops between the two, nothing left the wallet. The node says so when it
+is started again, the payment then reads `failed` with `neverSent`, what
+it had reserved is free, and the invoice can be paid again. Until the node
+has said so the payment reads `pending`, and the invoice is not handed to
+it a second time.
+
+The node keeps the end of each asset HTLC until the wallet has taken it.
+`channels()` shows how many it holds for a channel as
+`undeliveredOutcomes`. The number is above zero only for a moment in
+normal running. Above 1,000 the node sends no further asset payment over
+that channel (`ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED`) and fails back what
+the peer offers, so a number that stays or grows is worth a warning.
 
 ## What a backup restores
 

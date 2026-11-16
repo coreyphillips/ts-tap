@@ -84,15 +84,28 @@ describe('the provider the engine asks about an asset channel', () => {
 			expect(
 				refused(lightning.htlcToCustomRecords({ balances: [], rfqId: QUOTE }))
 			).to.equal(CHANNEL);
-			// The amount is not read from an HTLC that is refused.
+			// Its units are read all the same: the engine admits a peer's HTLC
+			// that was refused with the units its records say, and fails it
+			// back. A throw here would be one that never passes.
 			expect(
-				codeOf(() =>
-					provider.getHtlcAmount(
-						stateOf(),
-						entryOf(carrying(Buffer.alloc(32, 0x77), 7n))
-					)
+				provider.getHtlcAmount(
+					stateOf(),
+					entryOf(carrying(Buffer.alloc(32, 0x77), 7n))
 				)
-			).to.equal(CHANNEL);
+			).to.equal(7n);
+			expect(
+				provider.getHtlcAmount(
+					stateOf(),
+					entryOf(lightning.htlcToCustomRecords({ balances: [], rfqId: QUOTE }))
+				)
+			).to.equal(0n);
+			// Records that cannot be read carry none.
+			expect(
+				provider.getHtlcAmount(
+					stateOf(),
+					entryOf(new Map([[65536n, Buffer.from('ff', 'hex')]]))
+				)
+			).to.equal(0n);
 		});
 
 		it('are refused under a group key on a channel that has none, and a channel whose assets are not of the group it declares answers nothing', () => {
@@ -119,7 +132,7 @@ describe('the provider the engine asks about an asset channel', () => {
 			};
 			expect(
 				codeOf(() =>
-					provider.getHtlcAmount(
+					provider.validateHtlc(
 						misdeclared(),
 						entryOf(carrying(KEY.subarray(1), 9n))
 					)

@@ -10,6 +10,7 @@ import {
 	type IAssetRoute,
 	type IAuxiliaryChannelConfig,
 	type IAuxiliaryChannelInfo,
+	type IAuxiliaryHtlcResolved,
 	type IAuxiliaryIncomingHtlc,
 	type IAuxiliaryPayment,
 	type ICreateInvoiceResult,
@@ -36,6 +37,26 @@ export interface AssetHtlcOutcome {
 	htlcId: bigint;
 	assetAmount: bigint;
 	outcome: 'settled' | 'failed';
+	/** On a failed try that was recorded and never sent: nothing left the wallet. */
+	neverSent?: true;
+}
+
+/**
+ * The end of an asset HTLC the node reported that could not be applied to
+ * what is on record here: it conflicts with a record, cannot be read, or is
+ * an outcome this adapter does not know. It was taken all the same, so the
+ * node does not hold it, and nothing was ended on it.
+ */
+export interface UnmatchedOutcome {
+	channelId: string;
+	direction: 'sent' | 'received';
+	htlcId: string;
+	paymentHash: string;
+	/** The outcome as the node named it. */
+	outcome: string;
+	assetAmount: string;
+	reason: string;
+	at: string;
 }
 
 /** Where an asset HTLC is to leave: the channel, and its id there. */
@@ -202,12 +223,23 @@ export const fewestInvoiceUnits = (
  * Refuses a rate too coarse for `amount`: one under which the amount does
  * not survive the way to millisatoshis and back within one unit. An invoice
  * at such a rate has a face so small that far fewer units are worth it.
+ *
+ * Also one under which the face comes back as no unit at all, which is an
+ * invoice for one unit at a rate with a remainder: a payer that turns the
+ * face into units and rounds down, as the upstream implementation does,
+ * would have nothing to send.
  */
 export const requireFineRate = (amount: bigint, rate: rfq.FixedPoint): void => {
-	if (unitsAfterRoundTrip(amount, rate) < amount - 1n)
+	const back = unitsAfterRoundTrip(amount, rate);
+	if (back < amount - 1n)
 		refuse(
 			BeignetLightningErrorCode.RateTooCoarse,
 			`the peer's rate is too coarse for ${amount} units: an invoice at it could be settled with fewer`
+		);
+	if (back === 0n)
+		refuse(
+			BeignetLightningErrorCode.RateTooCoarse,
+			`the peer's rate does not bring ${amount} units back from millisatoshis as any unit: a payer that rounds down would send none`
 		);
 };
 
@@ -268,6 +300,24 @@ interface MakingRow {
 }
 /** What each HTLC brought an invoice made here, by payment hash. */
 const RECEIVED_PREFIX = 'tap/channel/v1/received/';
+const UNMATCHED_PREFIX = 'tap/channel/v1/unmatched/';
+/** How many unmatched outcomes are kept: the latest. */
+export const MAX_UNMATCHED_OUTCOMES = 256;
+
+/**
+ * Whether an error met while an outcome is taken will be the same the next
+ * time: a judgement of this library's own, or a row that does not parse.
+ * Anything else can pass: an error of the store's or the node's own, and
+ * the store's word that the node's storage refused a call, which is the
+ * one storage error that names its cause.
+ */
+const willNotPass = (error: unknown): boolean =>
+	error instanceof SyntaxError ||
+	(error instanceof TapError &&
+		!(
+			error.code === lightning.LightningErrorCode.Storage &&
+			(error as { cause?: unknown }).cause !== undefined
+		));
 
 /**
  * Quotes, invoices and payments on asset channels: the hooks the engine
@@ -392,48 +442,226 @@ export class AssetPayments {
 					this.options.onError?.(error);
 				}
 			},
-			onHtlcResolved: (context): void => {
-				const outcome = context.outcome === 'fulfilled' ? 'settled' : 'failed';
-				this.resolveReservation(
-					context.peerPubkey,
-					context.channelId,
-					context.direction,
-					context.htlcId,
-					context.paymentHash,
-					context.customRecords,
-					outcome
-				);
-				// Written down here, before the hook returns: the engine keeps
-				// the outcome, and delivers it again, until it has. A wallet
-				// whose service is not running loses nothing of it.
-				if (context.direction === RECEIVED && outcome === 'settled')
-					this.noteReceived(
-						context.paymentHash,
-						context.channelId,
-						context.htlcId,
-						context.auxiliaryAmount
-					);
-				if (context.direction === OFFERED)
-					this.sent.resolve(
-						{
-							paymentHash: context.paymentHash,
-							channelId: context.channelId,
-							htlcId: context.htlcId,
-							outcome
-						},
-						this.node
-					);
-				this.announce({
-					direction: context.direction === OFFERED ? 'sent' : 'received',
-					channelId: Buffer.from(context.channelId),
-					peer: peerKey(context.peerPubkey),
-					paymentHash: Buffer.from(context.paymentHash),
-					htlcId: context.htlcId,
-					assetAmount: context.auxiliaryAmount,
-					outcome
-				});
-			}
+			onHtlcResolved: (context): void => this.htlcResolved(context)
 		};
+	}
+
+	/**
+	 * Takes the end of an asset HTLC from the engine, and writes it down
+	 * before it returns: the engine keeps an outcome, and delivers it again,
+	 * until this has returned, so a wallet whose service is not running
+	 * loses nothing of it.
+	 *
+	 * The engine also stops sending over a channel that holds too many
+	 * outcomes it could not hand over. So this throws only for what can
+	 * pass, a store or a node that could not be asked. What would be the
+	 * same the next time is written down as unmatched and taken: an outcome
+	 * that conflicts with what is on record, records that cannot be read,
+	 * and an outcome this adapter does not know, which ends nothing.
+	 */
+	private htlcResolved(context: IAuxiliaryHtlcResolved): void {
+		const said: string = context.outcome;
+		if (said === 'never-sent') return this.neverSent(context);
+		if (said !== 'fulfilled' && said !== 'failed')
+			return this.unmatched(
+				context,
+				`the outcome ${JSON.stringify(said)} is not one this wallet knows, so nothing is ended on it`
+			);
+		const outcome = said === 'fulfilled' ? 'settled' : 'failed';
+		this.taking(context, () =>
+			this.resolveReservation(
+				context.peerPubkey,
+				context.channelId,
+				context.direction,
+				context.htlcId,
+				context.paymentHash,
+				context.customRecords,
+				outcome
+			)
+		);
+		if (context.direction === RECEIVED && outcome === 'settled')
+			this.taking(context, () =>
+				this.noteReceived(
+					context.paymentHash,
+					context.channelId,
+					context.htlcId,
+					context.auxiliaryAmount
+				)
+			);
+		if (context.direction === OFFERED)
+			this.taking(context, () =>
+				this.sent.resolve(
+					{
+						paymentHash: context.paymentHash,
+						channelId: context.channelId,
+						htlcId: context.htlcId,
+						outcome
+					},
+					this.node
+				)
+			);
+		this.announce({
+			direction: context.direction === OFFERED ? 'sent' : 'received',
+			channelId: Buffer.from(context.channelId),
+			peer: peerKey(context.peerPubkey),
+			paymentHash: Buffer.from(context.paymentHash),
+			htlcId: context.htlcId,
+			assetAmount: context.auxiliaryAmount,
+			outcome
+		});
+	}
+
+	/**
+	 * A try that was recorded and whose HTLC never entered its channel: the
+	 * one certain failure, since nothing left the wallet. The try is the one
+	 * prepared for this HTLC id on this channel under this payment hash. Its
+	 * reservation is released, it ends failed, and the invoice can be paid
+	 * again.
+	 *
+	 * The channel gives the id to its next HTLC. When that HTLC is of the
+	 * same payment hash, a later try is in the channel under the id and the
+	 * notice is of the try before it, delivered again: nothing is ended.
+	 */
+	private neverSent(context: IAuxiliaryHtlcResolved): void {
+		if (context.direction !== OFFERED)
+			return this.unmatched(
+				context,
+				'a payment that never left is one this wallet offered'
+			);
+		const there = context.state?.htlcs?.get(`offered-${context.htlcId}`);
+		if (there?.paymentHash?.equals(context.paymentHash)) return;
+		const identity = circuit(context.channelId, OFFERED, context.htlcId);
+		const hash = context.paymentHash.toString('hex');
+		this.taking(context, () => {
+			for (const quote of this.quotes.list())
+				if (
+					quote.reservations.some(
+						(reservation) =>
+							reservation.circuit === identity &&
+							reservation.paymentHash === hash &&
+							reservation.state === 'reserved'
+					)
+				)
+					this.quotes.releaseUnadmitted(
+						peerKey(quote.peer),
+						Buffer.from(quote.id, 'hex'),
+						identity,
+						hash
+					);
+		});
+		const ended = this.taking(context, () =>
+			this.sent.resolve(
+				{
+					paymentHash: context.paymentHash,
+					channelId: context.channelId,
+					htlcId: context.htlcId,
+					outcome: 'never-sent'
+				},
+				this.node
+			)
+		);
+		if (!ended) return;
+		this.announce({
+			direction: 'sent',
+			channelId: Buffer.from(context.channelId),
+			peer: peerKey(context.peerPubkey),
+			paymentHash: Buffer.from(context.paymentHash),
+			htlcId: context.htlcId,
+			assetAmount: BigInt(ended.assetAmount),
+			outcome: 'failed',
+			neverSent: true
+		});
+	}
+
+	/**
+	 * Runs one step of taking an outcome. A step that fails for a reason
+	 * that will not pass is written down as unmatched, and the outcome is
+	 * taken; any other failure is thrown, so the engine delivers again.
+	 */
+	private taking<T>(
+		context: IAuxiliaryHtlcResolved,
+		step: () => T
+	): T | undefined {
+		try {
+			return step();
+		} catch (error) {
+			if (!willNotPass(error)) throw error;
+			this.unmatched(
+				context,
+				error instanceof Error ? error.message : String(error)
+			);
+			return undefined;
+		}
+	}
+
+	/** Writes an outcome down as taken and applied to nothing, and says so. */
+	private unmatched(context: IAuxiliaryHtlcResolved, reason: string): void {
+		const row: UnmatchedOutcome = {
+			channelId: context.channelId.toString('hex'),
+			direction: context.direction === OFFERED ? 'sent' : 'received',
+			htlcId: context.htlcId.toString(),
+			paymentHash: context.paymentHash.toString('hex'),
+			outcome: String(context.outcome),
+			assetAmount: (typeof context.auxiliaryAmount === 'bigint'
+				? context.auxiliaryAmount
+				: 0n
+			).toString(),
+			reason: reason.slice(0, 300),
+			at: this.now().toString()
+		};
+		const key =
+			UNMATCHED_PREFIX +
+			circuit(context.channelId, context.direction, context.htlcId);
+		this.options.store.transaction((tx) => {
+			tx.put(key, JSON.stringify(row));
+			const others = tx.keys(UNMATCHED_PREFIX).filter((kept) => kept !== key);
+			const over = others.length + 1 - MAX_UNMATCHED_OUTCOMES;
+			if (over <= 0) return;
+			// The oldest go first.
+			const dated = others.map((kept) => {
+				let at = 0n;
+				try {
+					at = BigInt((JSON.parse(tx.get(kept)!) as UnmatchedOutcome).at);
+				} catch {
+					// A row that cannot be read is the first to go.
+				}
+				return { kept, at };
+			});
+			dated.sort((one, other) =>
+				one.at < other.at ? -1 : one.at > other.at ? 1 : 0
+			);
+			for (const old of dated.slice(0, over)) tx.remove(old.kept);
+		});
+		try {
+			this.options.onError?.(
+				new TapError(
+					BeignetLightningErrorCode.Payment,
+					`the end of an asset HTLC was taken and applied to nothing: ${reason}`
+				)
+			);
+		} catch {
+			// A reporter that fails is not the engine's to hear of.
+		}
+	}
+
+	/** The outcomes taken and applied to nothing, oldest first. */
+	unmatchedOutcomes(): UnmatchedOutcome[] {
+		const rows = this.options.store.transaction((tx) =>
+			tx.keys(UNMATCHED_PREFIX).flatMap((key): UnmatchedOutcome[] => {
+				try {
+					return [JSON.parse(tx.get(key)!) as UnmatchedOutcome];
+				} catch {
+					return [];
+				}
+			})
+		);
+		return rows.sort((one, other) =>
+			BigInt(one.at) < BigInt(other.at)
+				? -1
+				: BigInt(one.at) > BigInt(other.at)
+					? 1
+					: 0
+		);
 	}
 
 	/**

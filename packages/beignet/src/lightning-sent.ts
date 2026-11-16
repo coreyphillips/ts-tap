@@ -45,6 +45,11 @@ export interface SentRow {
 	recordsUnconfirmed?: true;
 	/** The preimage, hex, once the engine gave it. */
 	preimage?: string;
+	/**
+	 * The try was recorded and its HTLC never entered the channel: the
+	 * engine found it so when it was restored. Nothing left the wallet.
+	 */
+	neverSent?: true;
 }
 
 /** The end of the HTLC a try went out as, as the engine reports it. */
@@ -52,8 +57,13 @@ export interface SentOutcome {
 	paymentHash: Buffer;
 	channelId: Buffer;
 	htlcId: bigint;
-	outcome: 'settled' | 'failed';
+	/** `never-sent`: the try was recorded and its HTLC never entered the channel. */
+	outcome: 'settled' | 'failed' | 'never-sent';
 }
+
+/** What the record of a try says that never left. */
+export const NEVER_SENT =
+	'the payment was recorded and never sent: nothing left the wallet';
 
 export const SENT_PREFIX = 'tap/channel/v1/sent/';
 
@@ -137,7 +147,9 @@ export class SentPayments {
 			return undefined;
 		const info = node?.getPayment(outcome.paymentHash) ?? undefined;
 		const known = outgoing(info) ? info : undefined;
-		const fee = feeOf(known);
+		const never = outcome.outcome === 'never-sent';
+		// Nothing was sent, so nothing was paid in fees.
+		const fee = never ? undefined : feeOf(known);
 		const preimage = preimageOf(known, outcome.paymentHash);
 		const { engineHasNoRecord: _gone, ...kept } = row;
 		const ended: SentRow = {
@@ -148,12 +160,14 @@ export class SentPayments {
 				? preimage
 					? { preimage: hex(preimage) }
 					: {}
-				: {
-						failure:
-							(known?.status === native.node.PaymentStatus.FAILED
-								? known.failureReason
-								: undefined) ?? 'the payment failed'
-					})
+				: never
+					? { neverSent: true as const, failure: NEVER_SENT }
+					: {
+							failure:
+								(known?.status === native.node.PaymentStatus.FAILED
+									? known.failureReason
+									: undefined) ?? 'the payment failed'
+						})
 		};
 		this.put(outcome.paymentHash, ended);
 		return ended;
