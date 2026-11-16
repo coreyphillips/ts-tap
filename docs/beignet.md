@@ -681,9 +681,15 @@ script each input spends, and keeps and publishes nothing of it. This
 wallet publishes the transaction itself once the engine reports the
 peer's `funding_signed` as verified (the provider hook `onFundingSigned`,
 which the engine may call again after a restart; nothing is done twice).
-Where the funding wallet gives no PSBT for exactly the inputs of the
-signed transaction, the engine is handed the signed transaction and
-publishes it itself.
+There is no other form. Every input of the funding transaction must spend
+a native witness output (P2WPKH, P2WSH or P2TR), and the wallet's PSBT must
+say so with a `witnessUtxo` on each input: the engine is never handed a
+signed transaction. A funding with a legacy coin, with a coin wrapped in a
+script hash, or with no readable PSBT for exactly its inputs is refused
+with `ERR_BEIGNET_LN_FUNDING_INPUTS` before anything is signed or offered
+to the peer, and what the open had set aside is released. A Beignet wallet
+of address type `p2pkh` or `p2sh` therefore cannot fund an asset channel
+with its own coins; one of type `p2wpkh` or `p2tr` can.
 
 `advertisement()` on the service says whether the node advertises asset
 channels to its peers, and why not when it does not: a node whose feature

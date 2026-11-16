@@ -72,6 +72,7 @@ import {
 	type FundingInput
 } from '../tapsend';
 import type {
+	FundedTransfer,
 	ProofLocator,
 	TransferChain,
 	TransferWallet
@@ -142,6 +143,13 @@ export interface FundingWalletConfig {
 	network: TapNetwork;
 	/** Overrides the Taproot Asset address prefix of `network`. */
 	hrp?: string;
+	/**
+	 * Asked about what the wallet funded, before anything is signed and
+	 * before the peer is offered anything. A throw gives the funding back to
+	 * the wallet and fails `fund` with what was thrown: a host uses it to
+	 * refuse a funding transaction it could not hand to its node.
+	 */
+	checkFunded?: (funded: FundedTransfer) => void | Promise<void>;
 }
 export interface FundingWalletSnapshot extends FundingWalletRequest {
 	stage: FundingWalletStage;
@@ -795,6 +803,14 @@ export class FundingWallet {
 			)
 				fail(E.Conflict, 'wallet moved or changed an asset input');
 		validateAnchorOutputs(funded.template, packets);
+		if (this.cfg.checkFunded) {
+			try {
+				await this.cfg.checkFunded(funded);
+			} catch (error) {
+				await this.cfg.wallet.releaseFunding?.(owner);
+				throw error;
+			}
+		}
 		flow.packets = packets.map((packet) => hex(encodePacket(packet)));
 		flow.template = encode(funded.template);
 		flow.psbt = funded.psbt;

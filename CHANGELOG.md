@@ -5,6 +5,18 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the one form of a funding: where the wallet's PSBT did
+  not give a `witnessUtxo` for every input, the engine was handed the
+  signed funding transaction after all. It is now only ever shown the
+  transaction without a witness, with the script each input spends. A
+  funding with an input that is no native witness spend, or with no
+  readable PSBT for exactly its inputs, is refused with the new
+  `ERR_BEIGNET_LN_FUNDING_INPUTS` before anything is signed or offered to
+  the peer, and what the open set aside is released.
+  `lightning.FundingWalletConfig` gains `checkFunded`, asked about what
+  the wallet funded before the funding is signed; a throw gives the
+  funding back. A Beignet wallet of address type `p2pkh` or `p2sh` cannot
+  fund an asset channel with its own coins.
 - Asset Lightning, the engine the adapter binds to: what the engine can do
   is read from what it states, `channel.AUXILIARY_CHANNELS_API`, and from
   nothing else. `assetLightningSupport()` answers supported only for

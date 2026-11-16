@@ -943,45 +943,46 @@ export const abandonAssetOpen = (
 };
 
 /**
- * Hands the engine the funding transaction of an opening. With
- * `prevoutScripts`, on an engine that states `fundAuxiliaryChannel:unsigned`,
- * it is handed without a witness and keeps nothing of it: this wallet
- * publishes the transaction itself after `onFundingSigned`. Otherwise the
- * engine is handed the signed transaction and publishes it.
+ * Shows the engine the funding transaction of an opening: without a
+ * witness, with the script each input spends. The engine keeps nothing of
+ * it and publishes nothing; this wallet publishes the transaction itself
+ * after `onFundingSigned`.
+ *
+ * There is no other form. An engine that does not state
+ * `fundAuxiliaryChannel:unsigned` is handed nothing, and neither is a
+ * request without a script for every input: the engine would take a
+ * transaction given without scripts as a signed one to keep and publish.
  */
 export const fundAssetChannel = (
 	node: IAssetNode,
 	request: {
 		peerPubkey: string;
 		temporaryChannelId: Buffer;
+		/** The funding transaction without its witnesses. */
 		transaction: Buffer;
-		unsigned?: { transaction: Buffer; prevoutScripts: Buffer[] };
+		prevoutScripts: Buffer[];
 		outputIndex: number;
 		channelData: Buffer;
 	}
-): { channelId: Buffer; unsigned: boolean } => {
-	const unsigned =
-		!!request.unsigned &&
-		!!engineApi()?.surfaces.includes('fundAuxiliaryChannel:unsigned');
-	return {
-		unsigned,
-		channelId: unsigned
-			? node.fundAuxiliaryChannel(
-					request.peerPubkey,
-					request.temporaryChannelId,
-					request.unsigned!.transaction.toString('hex'),
-					request.outputIndex,
-					request.channelData,
-					{ prevoutScripts: request.unsigned!.prevoutScripts }
-				)
-			: node.fundAuxiliaryChannel(
-					request.peerPubkey,
-					request.temporaryChannelId,
-					request.transaction.toString('hex'),
-					request.outputIndex,
-					request.channelData
-				)
-	};
+): Buffer => {
+	if (!engineApi()?.surfaces.includes('fundAuxiliaryChannel:unsigned'))
+		throw new TapError(
+			BeignetLightningErrorCode.Unsupported,
+			'this Beignet does not take a funding transaction without its witnesses'
+		);
+	if (!request.prevoutScripts.length)
+		throw new TapError(
+			BeignetLightningErrorCode.FundingInputs,
+			'the funding transaction names no script that its inputs spend'
+		);
+	return node.fundAuxiliaryChannel(
+		request.peerPubkey,
+		request.temporaryChannelId,
+		request.transaction.toString('hex'),
+		request.outputIndex,
+		request.channelData,
+		{ prevoutScripts: request.prevoutScripts }
+	);
 };
 
 /**
