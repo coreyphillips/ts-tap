@@ -22,6 +22,7 @@ const AREAS: Record<string, string[]> = {
 	courier: ['COURIER', 'MAILBOX', 'ECIES'],
 	crypto: ['CRYPTO'],
 	encoding: ['ENCODING', 'TLV'],
+	funding: ['FUNDING'],
 	lightning: ['LIGHTNING'],
 	mssmt: ['MSSMT'],
 	proof: ['PROOF'],
