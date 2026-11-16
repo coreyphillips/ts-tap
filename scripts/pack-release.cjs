@@ -6,6 +6,8 @@
  *
  * Installs from the lockfile, builds both packages, stamps each build with
  * the source commit, and packs them into <out-dir> beside a SHA256SUMS file.
+ * The build leaves the text of src/ out of the source maps, and a tarball
+ * that carries any of it is refused: a host may publish what it vendors.
  * It then installs the tarballs with Beignet into an empty CommonJS project
  * and fails unless every entry point loads, `npm ls` is clean, and npm
  * resolved one copy of Beignet and of each library the packages share with it.
@@ -33,6 +35,12 @@ const INSTALLED_FIELDS = [
 	'peerDependencies',
 	'optionalDependencies'
 ];
+/**
+ * Passed to tsc for a release build. tsconfig.json embeds the sources in
+ * the maps so a local build can be debugged without src/; a tarball keeps
+ * the maps, which name each source file and line, and none of the text.
+ */
+const RELEASE_TSC_ARGS = ['--inlineSources', 'false'];
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
@@ -57,6 +65,51 @@ const manifestProblems = (manifest) => {
 		if (manifest.scripts?.[script] !== undefined)
 			problems.push(`${manifest.name} has a ${script} script`);
 	if (manifest.gypfile) problems.push(`${manifest.name} sets gypfile`);
+	return problems;
+};
+
+/** True when a source map carries the text of a source file. */
+const embedsSources = (map) =>
+	Array.isArray(map?.sourcesContent) &&
+	map.sourcesContent.some((text) => text !== null && text !== undefined);
+
+/**
+ * Why the unpacked files of a tarball give away the sources, one line per
+ * problem: a source map with the text of a file in it, or a TypeScript file
+ * that is not a declaration.
+ */
+const sourceProblems = (name, dir) => {
+	const embedded = [];
+	const sources = [];
+	const walk = (at) => {
+		for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+			const file = path.join(at, entry.name);
+			if (entry.isDirectory()) walk(file);
+			else if (entry.name.endsWith('.map')) {
+				let map;
+				try {
+					map = JSON.parse(fs.readFileSync(file, 'utf8'));
+				} catch {
+					map = undefined;
+				}
+				// A map that does not parse cannot be shown to be free of them.
+				if (map === undefined || embedsSources(map)) embedded.push(file);
+			} else if (
+				/\.[cm]?ts$/.test(entry.name) &&
+				!/\.d\.[cm]?ts$/.test(entry.name)
+			)
+				sources.push(file);
+		}
+	};
+	walk(dir);
+	const rel = (file) => path.relative(dir, file).split(path.sep).join('/');
+	const problems = [];
+	if (embedded.length)
+		problems.push(
+			`${name} embeds source text in ${embedded.length} source map${embedded.length === 1 ? '' : 's'}, the first ${rel(embedded.sort()[0])}`
+		);
+	for (const file of sources.sort())
+		problems.push(`${name} ships the source file ${rel(file)}`);
 	return problems;
 };
 
@@ -226,7 +279,15 @@ const main = () => {
 		readJson(path.join(PACKAGES[1], 'package.json')).devDependencies.beignet;
 
 	step('npm', ['ci']);
-	step('npm', ['run', 'build:all']);
+	// build:all, with the release arguments handed to each package's tsc.
+	step('npm', ['run', 'build', '--', ...RELEASE_TSC_ARGS]);
+	step('npm', [
+		'run',
+		'build',
+		'--workspace=@ts-tap/beignet',
+		'--',
+		...RELEASE_TSC_ARGS
+	]);
 
 	const manifests = PACKAGES.map((dir) =>
 		readJson(path.join(dir, 'package.json'))
@@ -276,6 +337,13 @@ const main = () => {
 		]);
 		if (JSON.parse(stamped).commit !== info.commit)
 			problems.push(`${manifests[i].name} is not stamped with ${info.commit}`);
+		const unpacked = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-tap-unpack-'));
+		try {
+			capture('tar', ['-xzf', file, '-C', unpacked]);
+			problems.push(...sourceProblems(manifests[i].name, unpacked));
+		} finally {
+			fs.rmSync(unpacked, { recursive: true, force: true });
+		}
 	}
 	if (problems.length) fail(problems.join('\n'));
 
@@ -304,4 +372,4 @@ if (require.main === module) {
 	}
 }
 
-module.exports = { manifestProblems, tarballName };
+module.exports = { manifestProblems, sourceProblems, tarballName };

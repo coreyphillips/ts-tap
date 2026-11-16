@@ -1,11 +1,13 @@
 import { expect } from 'chai';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { buildInfo, readBuildInfo } from '../../src';
 
 const ROOT = path.join(__dirname, '..', '..');
 const pack = require('../../scripts/pack-release.cjs') as {
 	manifestProblems(manifest: Record<string, unknown>): string[];
+	sourceProblems(name: string, dir: string): string[];
 	tarballName(manifest: { name: string; version: string }): string;
 };
 const manifest = (dir: string): Record<string, unknown> =>
@@ -94,5 +96,56 @@ describe('release tarballs', () => {
 		expect(
 			pack.manifestProblems({ name: 'x', scripts: { build: 'tsc' } })
 		).to.deep.equal([]);
+	});
+
+	it('refuses a tarball that carries the text of the sources', () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-tap-sources-'));
+		const write = (file: string, text: string): void => {
+			fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+			fs.writeFileSync(path.join(dir, file), text);
+		};
+		const map = (extra: Record<string, unknown>): string =>
+			JSON.stringify({
+				version: 3,
+				file: 'a.js',
+				sources: ['../src/a.ts'],
+				mappings: 'AAAA',
+				...extra
+			});
+		try {
+			// What a release build holds: maps that name the sources, compiled
+			// files and declarations.
+			write('package/dist/a.js', 'exports.a = 1;');
+			write('package/dist/a.js.map', map({}));
+			write('package/dist/b.js.map', map({ sourcesContent: [null] }));
+			write('package/dist/types/a.d.ts', 'export declare const a = 1;');
+			write('package/dist/types/a.d.mts', 'export declare const a = 1;');
+			expect(pack.sourceProblems('x', dir)).to.deep.equal([]);
+
+			write('package/dist/z.js.map', map({ sourcesContent: ['const a = 1;'] }));
+			write('package/dist/c.js.map', map({ sourcesContent: ['const c = 1;'] }));
+			expect(pack.sourceProblems('x', dir)).to.deep.equal([
+				'x embeds source text in 2 source maps, the first package/dist/c.js.map'
+			]);
+			fs.rmSync(path.join(dir, 'package/dist/z.js.map'));
+			expect(pack.sourceProblems('x', dir)).to.deep.equal([
+				'x embeds source text in 1 source map, the first package/dist/c.js.map'
+			]);
+			fs.rmSync(path.join(dir, 'package/dist/c.js.map'));
+
+			// A map nobody can read is not known to be free of them.
+			write('package/dist/d.js.map', '{');
+			expect(pack.sourceProblems('x', dir)).to.have.length(1);
+			fs.rmSync(path.join(dir, 'package/dist/d.js.map'));
+
+			write('package/src/a.ts', 'export const a = 1;');
+			write('package/src/b.mts', 'export const b = 1;');
+			expect(pack.sourceProblems('x', dir)).to.deep.equal([
+				'x ships the source file package/src/a.ts',
+				'x ships the source file package/src/b.mts'
+			]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
