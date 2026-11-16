@@ -1,5 +1,5 @@
 import type { Wallet } from 'beignet';
-import { TapError, proof, tapgarden, tapfreighter } from 'ts-tap';
+import { TapError, proof, tapgarden, tapfreighter, type address } from 'ts-tap';
 import {
 	BeignetErrorCode,
 	BeignetKeys,
@@ -27,6 +27,18 @@ export interface BeignetAdapterOptions extends ChainOptions, FeeLimits {
 	 * given this same `stores` object exclude each other.
 	 */
 	lock?: tapgarden.FlowLock;
+	/**
+	 * The Taproot Assets network the wallet is on. Required for a Beignet
+	 * `testnet` wallet, which may be on testnet3 or testnet4: the two have
+	 * different activation heights, and the adapter does not guess. Any other
+	 * wallet may leave it out, and one that sets it must name its own network.
+	 */
+	tapNetwork?: address.TapNetwork;
+	/**
+	 * Overrides the network's activation height, the block from which the
+	 * stricter transfer proof rules apply. Only for a chain whose height is
+	 * not in `proof.ACTIVATION_HEIGHTS`.
+	 */
 	activationHeight?: number;
 	/** Confirmations before proofs are built and delivered. 1 on regtest, 6 elsewhere. */
 	minConfirmations?: number;
@@ -40,6 +52,8 @@ export interface BeignetAdapterOptions extends ChainOptions, FeeLimits {
 }
 
 export interface BeignetAdapter {
+	/** The Taproot Assets network of the wallet, as given to both flows. */
+	network: address.TapNetwork;
 	keys: BeignetKeys;
 	anchor: BeignetWallet;
 	chain: BeignetChain;
@@ -83,6 +97,51 @@ const anchorValue = async (
 	);
 };
 
+/** The Taproot Assets networks a wallet on each Beignet network can be on. */
+const TAP_NETWORKS: Record<string, readonly address.TapNetwork[]> = {
+	bitcoin: ['mainnet'],
+	testnet: ['testnet3', 'testnet4'],
+	signet: ['signet'],
+	regtest: ['regtest']
+};
+
+/**
+ * The Taproot Assets network of a wallet on Beignet's `walletNetwork`.
+ * Beignet's `testnet` is testnet3 or testnet4 depending on the Electrum
+ * server it is pointed at, so it needs `tapNetwork` to say which. Throws
+ * BeignetErrorCode.Network when the choice is missing or impossible.
+ */
+export const resolveTapNetwork = (
+	walletNetwork: string,
+	tapNetwork?: address.TapNetwork
+): address.TapNetwork => {
+	const candidates = Object.prototype.hasOwnProperty.call(
+		TAP_NETWORKS,
+		walletNetwork
+	)
+		? TAP_NETWORKS[walletNetwork]
+		: [];
+	if (candidates.length === 0)
+		throw new TapError(
+			BeignetErrorCode.Network,
+			`no Taproot Assets network for Beignet network "${walletNetwork}"`
+		);
+	if (tapNetwork === undefined) {
+		if (candidates.length > 1)
+			throw new TapError(
+				BeignetErrorCode.Network,
+				`Beignet's "${walletNetwork}" is ${candidates.join(' or ')}: pass tapNetwork to say which`
+			);
+		return candidates[0];
+	}
+	if (!candidates.includes(tapNetwork))
+		throw new TapError(
+			BeignetErrorCode.Network,
+			`tapNetwork "${tapNetwork}" is not a network of Beignet's "${walletNetwork}" (${candidates.join(', ')})`
+		);
+	return tapNetwork;
+};
+
 /**
  * One adapter for one live wallet. Adapters given the same `stores` object
  * serialize their flows. Stores reachable another way need `lock`.
@@ -99,16 +158,12 @@ export const createBeignetAdapter = (
 			'keyIndexes is required when stores is supplied'
 		);
 	}
+	// The address prefix, activation height and confirmation depth follow it.
+	const network = resolveTapNetwork(wallet.network, options.tapNetwork);
 	const stores = options.stores ?? tapfreighter.memoryFreighterStores();
 	const keyIndexes = options.keyIndexes ?? new MemoryKeyIndexStore();
 	const keys = new BeignetKeys(wallet, keyIndexes);
 	const anchor = new BeignetWallet(wallet, keys, options);
-	const network =
-		wallet.network === 'bitcoin'
-			? 'mainnet'
-			: wallet.network === 'testnet'
-				? 'testnet3'
-				: wallet.network;
 	// The flows treat a block as safe from reorgs only at the larger of the
 	// two depths, so no shallower header is cached.
 	const chain = new BeignetChain(wallet, {
@@ -120,12 +175,6 @@ export const createBeignetAdapter = (
 				options.reorgSafeDepth ?? tapgarden.DEFAULT_REORG_SAFE_DEPTH
 			)
 	});
-	const hrp =
-		wallet.network === 'bitcoin'
-			? 'tapbc'
-			: wallet.network === 'regtest'
-				? 'taprt'
-				: 'taptb';
 	const shared = {
 		keyRing: keys,
 		signer: keys,
@@ -140,12 +189,12 @@ export const createBeignetAdapter = (
 	};
 	const freighter = new tapfreighter.Freighter({
 		...shared,
-		hrp,
 		courier: options.courier,
 		groupProofResolver: options.groupProofResolver,
 		randomBytes: options.randomBytes
 	});
 	return {
+		network,
 		keys,
 		anchor,
 		chain,

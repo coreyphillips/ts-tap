@@ -315,6 +315,7 @@ export const newEnv = (opts: Partial<MinterConfig> = {}): Env => {
 		wallet,
 		chain,
 		stores,
+		network: 'regtest',
 		...opts
 	};
 	return { keys, wallet, chain, stores, config, minter: new Minter(config) };

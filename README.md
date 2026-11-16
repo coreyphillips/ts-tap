@@ -70,8 +70,9 @@ keeps everything in memory and is only for throwaway use: after a restart it
 has forgotten its assets and hands out keys it has already used.
 
 The adapter takes its network and address prefix from `wallet.network`.
-Beignet's `testnet` is treated as testnet3; a testnet4 wallet must pass
-`activationHeight`. See [networks](docs/beignet.md#networks).
+Beignet's `testnet` is testnet3 or testnet4, so a testnet wallet must pass
+`tapNetwork: 'testnet3'` or `tapNetwork: 'testnet4'`, and the adapter throws
+`ERR_BEIGNET_NETWORK` without it. See [networks](docs/beignet.md#networks).
 
 For sends and receives, configure a courier as shown in
 [`examples/helpers.ts`](examples/helpers.ts). A courier URI names tapd's gRPC
@@ -217,8 +218,6 @@ the on-chain scope.
 - The default flow lock only excludes coordinators given the same `stores`
   object. Writers that reach one database another way need a host `lock`,
   and the stores do not detect one that bypasses it ([#42](https://github.com/coreyphillips/ts-tap/issues/42)).
-- Activation rules follow the configured network and are off when none is
-  set ([#36](https://github.com/coreyphillips/ts-tap/issues/36)).
 - V2 receipt only works through a courier running the patched tapd. See
   [Boundaries](#boundaries) ([#46](https://github.com/coreyphillips/ts-tap/issues/46)).
 - The Beignet adapter trusts its Electrum server for the best chain

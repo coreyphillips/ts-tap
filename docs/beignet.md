@@ -111,30 +111,38 @@ restart it has forgotten its assets and reuses keys.
 
 ### Networks
 
-The adapter reads `wallet.network` and sets the minter's and freighter's
-`network` and the freighter's address prefix (`hrp`) from it.
+The adapter reads `wallet.network` and gives the minter and the freighter
+their `network` from it. The address prefix (`hrp`), the activation height
+and the default confirmation depth all follow that network. `tap.network`
+is the one it chose.
 
-| `wallet.network` | `network`  | `hrp`   | Activation height |
-| ---------------- | ---------- | ------- | ----------------- |
-| `bitcoin`        | `mainnet`  | `tapbc` | 971,750           |
-| `testnet`        | `testnet3` | `taptb` | 5,183,000         |
-| `signet`         | `signet`   | `taptb` | 326,200           |
-| `regtest`        | `regtest`  | `taprt` | none              |
+| `wallet.network` | `tapNetwork` option | `network`  | `hrp`   | Activation height |
+| ---------------- | ------------------- | ---------- | ------- | ----------------- |
+| `bitcoin`        | not needed          | `mainnet`  | `tapbc` | 971,750           |
+| `testnet`        | `testnet3`          | `testnet3` | `taptb` | 5,183,000         |
+| `testnet`        | `testnet4`          | `testnet4` | `taptb` | 157,000           |
+| `signet`         | not needed          | `signet`   | `taptb` | 326,200           |
+| `regtest`        | not needed          | `regtest`  | `taprt` | none              |
+
+Beignet has a single `testnet`, which is testnet3 or testnet4 depending on
+the Electrum server the wallet is pointed at. The two have different
+activation heights, and a wallet on the wrong one accepts transfer proofs
+that tapd rejects. The adapter does not guess: with a `testnet` wallet,
+`createBeignetAdapter` throws `ERR_BEIGNET_NETWORK` unless `tapNetwork` says
+which. On any other wallet `tapNetwork` may be left out, and it throws the
+same code if it names a network the wallet is not on.
 
 The activation height is where tapd's stricter transfer proof rules start
-(`proof.ACTIVATION_HEIGHTS`). The `activationHeight` option overrides it for
-both the minter and the freighter. Beignet has a single `testnet`, which the
-adapter treats as testnet3. A testnet4 wallet must pass
-`activationHeight: proof.ACTIVATION_HEIGHTS.testnet4` (157,000). Otherwise it
-accepts transfer proofs that tapd on testnet4 rejects. Regtest has no
-height, so the rules are off there unless `activationHeight` is set.
+(`proof.ACTIVATION_HEIGHTS`). Regtest has none, so the rules are off there.
+The `activationHeight` option overrides the network's height for both the
+minter and the freighter. It is for a chain whose height is not in that
+table, such as a regtest chain that should apply the rules, and does not
+replace `tapNetwork`.
 
-A host that builds `Minter` and `Freighter` itself must set these fields. With
-neither `network` nor `activationHeight`, the activation rules are never
-applied. Without `hrp`, the freighter uses regtest's `taprt`, so it creates
-regtest addresses and refuses to send to any other network. Making these
-fields required is tracked in
-[#36](https://github.com/coreyphillips/ts-tap/issues/36).
+A host that builds `Minter` and `Freighter` itself must give each a
+`network`: one of `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest` or
+`simnet`. Both constructors throw `ERR_TAPGARDEN_UNKNOWN_NETWORK` for a
+missing or unknown one. The freighter's `hrp` option overrides the prefix.
 
 For transfers, configure `courier(uri)` and optionally `proofPublisher`.
 [`connectAdapter`](../examples/helpers.ts) is a complete runnable example:

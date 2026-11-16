@@ -16,6 +16,7 @@ import {
 	decodeAddress,
 	encodeAddress,
 	newAddress,
+	TapHrp,
 	type TapAddress
 } from '../address';
 import {
@@ -63,6 +64,7 @@ import {
 	anchorMerkleProof,
 	buriedBlock,
 	checkDepth,
+	checkNetwork,
 	DEFAULT_REORG_SAFE_DEPTH,
 	defaultMinConfirmations,
 	ReorgRepair
@@ -270,6 +272,7 @@ export class Freighter {
 	private readonly safeDepth: number;
 	private readonly verified = new VerifiedFiles();
 	constructor(private readonly cfg: FreighterConfig) {
+		checkNetwork(cfg.network);
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
 		if (
 			cfg.reservationLeaseMs !== undefined &&
@@ -295,7 +298,7 @@ export class Freighter {
 		return this.cfg.stores;
 	}
 	private get hrp(): string {
-		return this.cfg.hrp ?? 'taprt';
+		return this.cfg.hrp ?? TapHrp[this.cfg.network];
 	}
 	private save(p: SendParcel): Promise<void> {
 		stamp(p);
@@ -348,10 +351,7 @@ export class Freighter {
 	}
 	verifierContext(): VerifierContext {
 		const activationHeight =
-			this.cfg.activationHeight ??
-			(this.cfg.network
-				? networkActivationHeight(this.cfg.network)
-				: undefined);
+			this.cfg.activationHeight ?? networkActivationHeight(this.cfg.network);
 		return {
 			headerVerifier: (h, height) => this.cfg.chain.verifyHeader(h, height),
 			chainLookup: this.cfg.chain,

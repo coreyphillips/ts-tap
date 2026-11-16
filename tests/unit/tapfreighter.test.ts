@@ -168,6 +168,7 @@ const env = async (
 		wallet,
 		chain,
 		stores,
+		network: 'regtest',
 		activationHeight,
 		courier: () => courier
 	};
@@ -177,6 +178,7 @@ const env = async (
 		wallet,
 		chain,
 		stores,
+		network: 'regtest',
 		activationHeight
 	});
 	await minter.queue({

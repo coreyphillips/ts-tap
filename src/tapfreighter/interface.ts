@@ -1,4 +1,4 @@
-import type { TapAddress, NewAddressParams } from '../address';
+import type { TapAddress, NewAddressParams, TapNetwork } from '../address';
 import type { OutPoint } from '../asset/types';
 import type { KeyDescriptor, KeyRing, AssetSigner } from '../keychain';
 import type { AnchorBlock } from '../proof/create';
@@ -263,8 +263,12 @@ export interface FreighterConfig {
 	 * lock that covers them.
 	 */
 	lock?: FlowLock;
-	/** Network name, for its activation height and confirmation depth. */
-	network?: string;
+	/**
+	 * The network the wallet is on. It sets the address prefix, the
+	 * activation height and the confirmation depth, so the constructor throws
+	 * UnknownNetwork without it.
+	 */
+	network: TapNetwork;
 	/**
 	 * Confirmations a send's anchor transaction needs before its proofs are
 	 * built, stored and delivered, and a received proof's anchor needs before
@@ -277,8 +281,13 @@ export interface FreighterConfig {
 	 * than minConfirmations.
 	 */
 	reorgSafeDepth?: number;
-	/** Taproot Asset address prefix, defaults to taprt for regtest. */
+	/** Overrides the Taproot Asset address prefix of `network`. */
 	hrp?: string;
+	/**
+	 * Overrides the network's activation height, the block from which the
+	 * stricter transfer proof rules apply. Only for a chain whose height is
+	 * not in `proof.ACTIVATION_HEIGHTS`.
+	 */
 	activationHeight?: number;
 	/**
 	 * Called for every address before a send is stored, and again each time a
