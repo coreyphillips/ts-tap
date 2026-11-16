@@ -762,6 +762,13 @@ as a replacement, so the fee rate must then be above the funding's own. It
 is also the way out for an open that `cancelChannel` cannot give up because
 the engine holds its funding transaction.
 
+The spend is made of the coins the funding set aside and of nothing else.
+When they do not hold the fee at `feeRate`, `reclaimFundingInputs` refuses
+with `ERR_BEIGNET_LN_FUNDING_INPUTS` and the same `details` as an open:
+`eligibleSatoshis` is what those coins hold, `neededSatoshis` about what
+the spend needs at that rate, and `otherSatoshis` is zero. Nothing is
+published and nothing is released.
+
 A reservation that a restore brings back with no flow is settled by
 `settleFundingReservations()`, by the chain alone:
 

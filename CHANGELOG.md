@@ -12,6 +12,8 @@ published yet; both packages are at 0.0.1 and marked private.
   for it. When those coins do not suffice, the open is refused with
   `ERR_BEIGNET_LN_FUNDING_INPUTS`, whose `details` are
   `{ eligibleSatoshis, neededSatoshis, otherSatoshis }`.
+  `reclaimFundingInputs` spends only the coins the funding set aside, and
+  refuses with the same code and details when they do not hold the fee.
 - `TapError` takes and carries `details`.
 - Asset Lightning, a refused payment: the engine's reason is in the
   error's `details`. `SERVICE_DRAINING`, a node that is shutting down or

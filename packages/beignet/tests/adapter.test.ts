@@ -648,30 +648,62 @@ describe('Beignet adapter with an actual Wallet', function () {
 		});
 	}
 	describe('the funding of a channel, from a wallet that holds coins of both kinds', () => {
-		/** A coin of a legacy address beside what the wallet holds. */
+		type Refusal = {
+			code?: string;
+			message?: string;
+			details?: {
+				eligibleSatoshis: bigint;
+				neededSatoshis: bigint;
+				otherSatoshis: bigint;
+			};
+		};
+		const refusalOf = async (run: () => Promise<unknown>): Promise<Refusal> => {
+			try {
+				await run();
+			} catch (error) {
+				return error as Refusal;
+			}
+			return {};
+		};
+		/** A confirmed coin of this wallet, with the transaction that made it. */
+		const coin = (script: Buffer, value: number, salt: number): string => {
+			const tx = new Transaction();
+			tx.addInput(Buffer.alloc(32, salt), 0);
+			tx.addOutput(script, value);
+			previous.set(tx.getId(), tx);
+			return tx.getId();
+		};
+		/** Native witness coins of the values given, beside a large legacy coin. */
 		const withLegacyCoin = async (
-			witness: { value: number }[]
-		): Promise<Awaited<ReturnType<typeof foreignAnchor>>> => {
+			witness: number[]
+		): Promise<
+			Awaited<ReturnType<typeof foreignAnchor>> & { legacy: string }
+		> => {
 			const made = await foreignAnchor();
 			const src = wallet.data.addressIndex[EAddressType.p2wpkh];
-			const legacy = payments.p2pkh({
+			const p2pkh = payments.p2pkh({
 				pubkey: Buffer.from(src.publicKey, 'hex'),
 				network: networks.regtest
-			}).address!;
+			});
+			const legacy = coin(p2pkh.output!, 5_000_000, 0x40);
 			unwrap(
 				await wallet.updateData({
 					utxos: [
-						...witness.map((coin, index) => ({
+						...witness.map((value, index) => ({
 							...src,
-							tx_hash: Buffer.alloc(32, 0x30 + index).toString('hex'),
+							tx_hash: coin(
+								address.toOutputScript(src.address, networks.regtest),
+								value,
+								0x30 + index
+							),
 							tx_pos: 0,
-							value: coin.value,
+							value,
 							height: 1
 						})),
 						{
 							...src,
-							address: legacy,
-							tx_hash: Buffer.alloc(32, 0x40).toString('hex'),
+							address: p2pkh.address!,
+							tx_hash: legacy,
 							tx_pos: 0,
 							value: 5_000_000,
 							height: 1
@@ -685,69 +717,97 @@ describe('Beignet adapter with an actual Wallet', function () {
 							height: 1
 						}
 					],
-					balance: 5_000_330 + witness.reduce((sum, c) => sum + c.value, 0)
+					balance: 5_000_330 + witness.reduce((sum, value) => sum + value, 0)
 				})
 			);
 			await anchor.protectAnchor(`${made.tx.getId()}:0`);
-			return made;
+			return { ...made, legacy };
 		};
+		const spent = (psbt: string): string[] =>
+			Psbt.fromBase64(psbt).txInputs.map((input) =>
+				Buffer.from(input.hash).reverse().toString('hex')
+			);
+		const display = (hash: Buffer): string =>
+			Buffer.from(hash).reverse().toString('hex');
 
 		it('takes native witness coins only, and leaves a larger legacy coin where it is', async () => {
-			const { tpl } = await withLegacyCoin([{ value: 100_000 }]);
+			const { tpl, legacy } = await withLegacyCoin([100_000]);
 			const funded = await anchor.fundTransfer(tpl, 1, 'channel-funding', {
 				nativeWitnessOnly: true
 			});
-			const psbt = Psbt.fromBase64(funded.psbt);
-			expect(
-				psbt.txInputs.map((input) =>
-					Buffer.from(input.hash).reverse().toString('hex')
-				)
-			).to.not.include(Buffer.alloc(32, 0x40).toString('hex'));
+			expect(spent(funded.psbt)).to.not.include(legacy);
 			// Every input says what it spends, and each is a witness program:
 			// the form the node can be shown without a witness.
 			expect(
 				fundingPrevoutScripts(funded.psbt, funded.template.tx.txIn)
-			).to.have.length(psbt.txInputs.length);
+			).to.have.length(spent(funded.psbt).length);
+			// Without the limit the same wallet may reach for any coin.
+			await anchor.releaseFunding('channel-funding');
 		});
 
 		it('refuses when those coins do not suffice, and says what they hold, what is needed, and what is on the other coins', async () => {
-			const { tpl } = await withLegacyCoin([{ value: 400 }]);
-			let refusal: (Error & { code?: string; details?: unknown }) | undefined;
-			try {
-				await anchor.fundTransfer(tpl, 1, 'channel-funding', {
+			const { tpl } = await withLegacyCoin([400]);
+			const refusal = await refusalOf(() =>
+				anchor.fundTransfer(tpl, 1, 'channel-funding', {
 					nativeWitnessOnly: true
-				});
-			} catch (error) {
-				refusal = error as typeof refusal;
-			}
-			expect(refusal?.code).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
-			const details = refusal!.details as {
-				eligibleSatoshis: bigint;
-				neededSatoshis: bigint;
-				otherSatoshis: bigint;
-			};
-			expect(details.eligibleSatoshis).to.equal(400n);
-			expect(details.otherSatoshis).to.equal(5_000_000n);
-			expect(details.neededSatoshis > 400n).to.equal(true);
-			expect(refusal!.message).to.include('400 sats');
+				})
+			);
+			expect(refusal.code).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
+			expect(refusal.details!.eligibleSatoshis).to.equal(400n);
+			expect(refusal.details!.otherSatoshis).to.equal(5_000_000n);
+			expect(refusal.details!.neededSatoshis > 400n).to.equal(true);
+			expect(Object.keys(refusal.details!).sort()).to.deep.equal([
+				'eligibleSatoshis',
+				'neededSatoshis',
+				'otherSatoshis'
+			]);
+			expect(refusal.message).to.include('400 sats');
 			// Nothing was set aside for the funding that was refused: only
 			// the anchor it was to spend is held, as it was before.
-			expect(wallet.listFrozenUtxos().map((coin) => coin.value)).to.deep.equal([
-				330
-			]);
+			expect(wallet.listFrozenUtxos().map((u) => u.value)).to.deep.equal([330]);
 			// With no such coin at all, the same.
 			const none = await withLegacyCoin([]);
-			let empty: { code?: string; details?: { eligibleSatoshis?: bigint } } =
-				{};
-			try {
-				await anchor.fundTransfer(none.tpl, 1, 'channel-funding-2', {
+			const empty = await refusalOf(() =>
+				anchor.fundTransfer(none.tpl, 1, 'channel-funding-2', {
 					nativeWitnessOnly: true
-				});
-			} catch (error) {
-				empty = error as typeof empty;
-			}
+				})
+			);
 			expect(empty.code).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
-			expect(empty.details?.eligibleSatoshis).to.equal(0n);
+			expect(empty.details!.eligibleSatoshis).to.equal(0n);
+			expect(empty.details!.otherSatoshis).to.equal(5_000_000n);
+		});
+
+		it('spends a funding back from the coins it set aside only, and says in numbers when they do not hold the fee', async () => {
+			const { tpl, legacy } = await withLegacyCoin([3000]);
+			await anchor.fundTransfer(tpl, 1, 'stuck-both', {
+				nativeWitnessOnly: true
+			});
+			const reserved = (): string[] =>
+				wallet
+					.listFrozenUtxos()
+					.filter((u) => u.freezeTag?.includes('stuck-both'))
+					.map((u) => u.tx_hash)
+					.sort();
+			const held = reserved();
+			expect(held).to.have.length(1);
+			const { transaction } = await anchor.reclaimFunding('stuck-both', 1);
+			const inputs = transaction.txIn.map((input) =>
+				display(input.prevOut.hash)
+			);
+			expect(inputs).to.deep.equal(held);
+			expect(inputs).to.not.include(legacy);
+			// At a rate those coins cannot pay, nothing else is reached for.
+			const refusal = await refusalOf(() =>
+				anchor.reclaimFunding('stuck-both', 5)
+			);
+			expect(refusal.code).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
+			expect(refusal.details!.eligibleSatoshis).to.equal(3000n);
+			expect(refusal.details!.neededSatoshis > 3000n).to.equal(true);
+			expect(refusal.details!.otherSatoshis).to.equal(0n);
+			expect(refusal.message).to.include('3000 sats');
+			// The coins stay set aside: the funding may yet confirm.
+			expect(reserved()).to.deep.equal(held);
+			await anchor.releaseFunding('stuck-both');
 		});
 	});
 

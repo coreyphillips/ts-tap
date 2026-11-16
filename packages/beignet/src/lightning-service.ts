@@ -2084,6 +2084,13 @@ export class AssetLightningService {
 	 * wallet did not fund or has not signed, and for an open that ended. A
 	 * node that already has the funding transaction takes the spend only as
 	 * a replacement, so `feeRate` must then be above the funding's own.
+	 *
+	 * The spend is made of the coins the funding set aside, which are
+	 * native witness coins, and of nothing else. When they do not hold the
+	 * fee at `feeRate`, the refusal is `ERR_BEIGNET_LN_FUNDING_INPUTS` and
+	 * its `details` are `{ eligibleSatoshis, neededSatoshis, otherSatoshis }`
+	 * as for a funding: what those coins hold, and about what the spend
+	 * needs. Nothing is published and nothing is released.
 	 */
 	async reclaimFundingInputs(params: {
 		pendingChannelId: Buffer;
