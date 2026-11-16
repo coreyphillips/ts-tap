@@ -1,6 +1,5 @@
 import * as bitcoin from 'bitcoinjs-lib';
 import * as ecc from '@bitcoinerlab/secp256k1';
-import * as native from 'beignet/lightning';
 import {
 	asset,
 	commitment as commitmentTree,
@@ -11,7 +10,11 @@ import {
 	tapsend
 } from 'ts-tap';
 import { decodeAssetFunding } from './lightning-channel';
-import { scripts, type IChannelState } from './lightning-engine';
+import {
+	copyChannelState,
+	scripts,
+	type IChannelState
+} from './lightning-engine';
 
 export interface UpstreamCommitmentImportOptions {
 	/** The channel as the engine holds it: `getRawChannel(id).getFullState()`. */
@@ -59,9 +62,7 @@ export async function prepareUpstreamCommitmentImport(
 	const transactionId = transaction.getId();
 	// A copy, so nothing the caller holds changes under the checks below. An
 	// asset channel has one funding output, and the commitment must spend it.
-	const state = native.storage.deserializeChannelState(
-		native.storage.serializeChannelState(options.state as never)
-	) as unknown as IChannelState;
+	const state = copyChannelState(options.state);
 	if (
 		!state.auxiliaryState ||
 		!state.fundingTxid ||
