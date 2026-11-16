@@ -13,6 +13,24 @@ published yet; both packages are at 0.0.1 and marked private.
   ends in a request has run against an engine build. The upstream
   example's payment request was read against tapd's source at the pinned
   commit.
+- Docs: `docs/lightning-limits.md` lists in one place what asset channels
+  do and do not do: who can pay an invoice between two user wallets, no
+  forwarding, no sell quotes, one asset ID a channel, grouped assets and
+  the resolver, native SegWit funding, how many quotes a peer holds and
+  for how long, what a backup restores, what becomes of a pruned invoice,
+  and what differs with an upstream peer.
+- RFQ, fixed: an accept whose expiry is later than the one the request
+  asked for was refused. The upstream implementation answers with the
+  expiry of its own price, which its request does not bound, so a quote
+  from an upstream peer whose price lives longer than the lifetime asked
+  for could not be taken. The quote is now taken and used until the
+  expiry asked for and no longer; `AcceptedQuote.peerExpiry` says what the
+  peer answered. The peer messages were read field for field against
+  `rfqmsg` at the tapd pin, and nothing else differed.
+- Fixtures: the HTLC record of upstream's own compatibility data and the
+  seeds upstream kept from fuzzing its RFQ and channel message decoders
+  are copied in by `npm run fixtures:lightning`, which takes `--copied`
+  to fetch the copied files alone.
 - Asset Lightning, funding coins: a channel's funding takes native witness
   coins only (P2WPKH, P2TR) for its sats and its fee, and a coin of another
   address type in the wallet no longer fails an open. `fundTransfer` takes

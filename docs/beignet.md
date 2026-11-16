@@ -939,6 +939,10 @@ brought back.
 This entry has run against a fake node only. Running it against an engine
 with auxiliary channels is still to do.
 
+[lightning-limits.md](lightning-limits.md) lists in one place what asset
+channels do and do not do, in sentences for an application's own
+documentation.
+
 ### Grouped assets
 
 An asset issued with a group key, as stablecoins are, can be in a channel.
