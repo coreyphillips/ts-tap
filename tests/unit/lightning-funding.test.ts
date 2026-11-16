@@ -4,6 +4,7 @@ import { ecc } from '../../src/crypto/keys';
 import {
 	appendProof,
 	decodeFile,
+	decodeTx,
 	encodeFile,
 	fileLastProof,
 	verifyChallengeWitness,
@@ -256,7 +257,9 @@ interface ControllerPair {
 const pair = (
 	f: FundingFixture,
 	clock: () => bigint = () => now,
-	policy?: FundingControllerOptions['acceptIncoming']
+	policy?: FundingControllerOptions['acceptIncoming'],
+	/** What the side that accepts verifies with, when not what the funder does. */
+	acceptor: () => FundingVerification = () => f.verification
 ): ControllerPair => {
 	const aStore = new MemoryLightningStore();
 	const bStore = new MemoryLightningStore();
@@ -293,7 +296,7 @@ const pair = (
 		new FundingController({
 			store: bStore,
 			transport: transportB,
-			verification: f.verification,
+			verification: acceptor(),
 			now: clock,
 			acceptIncoming: policy
 		});
@@ -1630,6 +1633,158 @@ describe('asset funding from a group', () => {
 			),
 			'agreed group'
 		);
+	});
+
+	/**
+	 * A funding from a later issuance into a group, offered to a side that
+	 * has never held the group: its wallet's verifier knows none, and it has
+	 * the resolver a host gives it, which answers as a universe would.
+	 */
+	const laterTranche = async (): Promise<{
+		f: FundingFixture;
+		group: Buffer;
+		asked: Buffer[];
+		answers: { with: () => Promise<File> };
+		anchorHistory: () => Promise<File>;
+		reorganiseAnchorOut: () => Promise<void>;
+		acceptor: () => FundingVerification;
+	}> => {
+		let anchorBatch = '';
+		let anchorAsset!: { assetId: Buffer; scriptKey: Buffer };
+		const f = await fixture(false, 1000n, {
+			before: async (env) => {
+				await env.minter.queue({
+					name: 'anchor',
+					type: AssetType.Normal,
+					amount: 5n,
+					newGroup: true
+				});
+				const batch = await env.minter.finalize({ feeRate: 1 });
+				await env.minter.waitForConfirmation(batch.batchId);
+				anchorBatch = batch.batchId;
+				const [anchor] = await env.minter.listAssets();
+				anchorAsset = {
+					assetId: Buffer.from(anchor.assetId, 'hex'),
+					scriptKey: Buffer.from(anchor.scriptKey, 'hex')
+				};
+				return { groupKey: Buffer.from(anchor.groupKey!, 'hex') };
+			}
+		});
+		const group = f.inputProof.asset.groupKey!.groupPubKey;
+		f.terms = { ...f.terms, groupKey: group };
+		const anchorHistory = async (): Promise<File> =>
+			decodeFile(
+				await f.env.minter.exportProof(
+					anchorAsset.assetId,
+					anchorAsset.scriptKey
+				)
+			);
+		const asked: Buffer[] = [];
+		const answers = { with: anchorHistory };
+		return {
+			f,
+			group,
+			asked,
+			answers,
+			anchorHistory,
+			// The block of the group's first issuance is replaced, and the
+			// issuance confirms again in a later one.
+			reorganiseAnchorOut: async (): Promise<void> => {
+				const genesis = (await f.env.minter.getBatch(anchorBatch)).genesis!;
+				f.env.chain.reorgOut(decodeTx(Buffer.from(genesis.signedTx!, 'hex')));
+				expect(await f.env.minter.repairProofs()).to.deep.equal([
+					{ batchId: anchorBatch }
+				]);
+			},
+			acceptor: (): FundingVerification => ({
+				...strict(f),
+				resolveGroupProof: async (key): Promise<File> => {
+					asked.push(key);
+					return answers.with();
+				}
+			})
+		};
+	};
+	const heightOf = (file: File): number => fileLastProof(file).blockHeight;
+
+	it('is accepted from a later tranche by a side that has never held the group, through the resolver, which is asked again when the group proof it kept is reorganised out', async () => {
+		const made = await laterTranche();
+		const { f, group, asked } = made;
+		// The funded asset is a later issuance into the group: its own
+		// history does not begin with the issuance that made the group.
+		expect(f.history.proofs.length).to.equal(1);
+		expect(f.inputProof.groupKeyReveal).to.equal(undefined);
+
+		// A side that knows no group and has no resolver turns it down.
+		const alone = pair(f, undefined, undefined, () => strict(f));
+		await reject(alone.a.prepareOutgoing(f.terms, proposal(f)));
+		expect(alone.b.list().some((flow) => flow.phase === 'accepted')).to.equal(
+			false
+		);
+
+		// With a resolver it asks for the group by its key, once, verifies
+		// what it is given and keeps it with the input.
+		const p = pair(f, undefined, undefined, made.acceptor);
+		await p.a.prepareOutgoing(f.terms, proposal(f));
+		expect(p.b.get(pid).phase).to.equal('accepted');
+		expect(asked.map((key) => key.toString('hex'))).to.deep.equal([
+			group.toString('hex')
+		]);
+		const kept = p.b.groupProvenance(pid);
+		expect(kept.length).to.equal(1);
+		expect(
+			fileLastProof(kept[0]).asset.groupKey!.groupPubKey.equals(group)
+		).to.equal(true);
+
+		// After the reorg what was kept no longer verifies.
+		await made.reorganiseAnchorOut();
+		await reject(
+			verifyFile(kept[0], f.verification.context),
+			'header not on the best chain'
+		);
+		p.restart();
+		await p.a.markNegotiated(pid, f.negotiation);
+		await p.b.markNegotiated(pid, f.negotiation);
+
+		// The resolver is asked again, gives the issuance as it stands
+		// now, and the funding goes on with that in place of the old proof.
+		await p.a.sendFundingCreated(pid, {
+			outputs: f.fundingOutputs,
+			signedAnchor: f.signedAnchor
+		});
+		expect(p.b.get(pid).phase).to.equal('funding-created');
+		expect(asked.length).to.equal(2);
+		expect(asked[1].equals(group)).to.equal(true);
+		const again = p.b.groupProvenance(pid);
+		expect(again.length).to.equal(1);
+		expect(heightOf(again[0])).to.be.greaterThan(heightOf(kept[0]));
+		await verifyFile(again[0], f.verification.context);
+		// And the channel it leads to is a channel of the group.
+		expect(
+			decodeOpenChannel(p.b.channelData(pid)).groupKey!.equals(group)
+		).to.equal(true);
+	});
+
+	it('is not taken on the strength of a group proof whose block is gone, when the resolver has nothing newer', async () => {
+		const made = await laterTranche();
+		const { f } = made;
+		const p = pair(f, undefined, undefined, made.acceptor);
+		await p.a.prepareOutgoing(f.terms, proposal(f));
+		expect(p.b.get(pid).phase).to.equal('accepted');
+		const [stale] = p.b.groupProvenance(pid);
+		await made.reorganiseAnchorOut();
+		// The resolver still gives the proof under the block that is gone.
+		made.answers.with = async (): Promise<File> => stale;
+		await p.a.markNegotiated(pid, f.negotiation);
+		await p.b.markNegotiated(pid, f.negotiation);
+		await reject(
+			p.a.sendFundingCreated(pid, {
+				outputs: f.fundingOutputs,
+				signedAnchor: f.signedAnchor
+			})
+		);
+		expect(made.asked.length).to.equal(2);
+		expect(p.b.get(pid).phase).to.not.equal('funding-created');
 	});
 
 	it('funds from a later tranche only with the history of its group anchor', async () => {

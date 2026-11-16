@@ -118,6 +118,11 @@ export interface AcceptedQuote {
 	/** Asset units for a buy, millisatoshis for a sell. */
 	maxAmount: bigint;
 	scid: bigint;
+	/**
+	 * The expiry the peer answered with. `accept.expiry` is this or the
+	 * expiry asked for, whichever is sooner.
+	 */
+	peerExpiry?: bigint;
 }
 
 export interface RejectedQuote {
@@ -185,10 +190,17 @@ export class QuoteSession {
 				reject: response as QuoteReject
 			};
 		}
-		const accept = response as QuoteAccept;
-		fresh(accept.expiry, now);
-		if (accept.expiry > request.expiry)
-			constraint('accept exceeds requested lifetime');
+		const answered = response as QuoteAccept;
+		fresh(answered.expiry, now);
+		// The peer answers with the expiry of its own price. The pinned
+		// upstream does not bound that by the request: the expiry a request
+		// carries is that of its rate hint there, and without a hint nothing
+		// reads it but the check that it lies ahead. A quote is used no
+		// longer than was asked for, however long the peer holds it.
+		const accept: QuoteAccept =
+			answered.expiry > request.expiry
+				? { ...answered, expiry: request.expiry }
+				: answered;
 		requirePositiveRate(accept.inAssetRate);
 		requirePositiveRate(accept.outAssetRate);
 		const buy = request.transferType === TransferType.ReceivePayment;
@@ -230,7 +242,8 @@ export class QuoteSession {
 			accept,
 			assetRate: { ...rate },
 			maxAmount: fill,
-			scid: quoteIdToScid(request.id)
+			scid: quoteIdToScid(request.id),
+			peerExpiry: answered.expiry
 		};
 	}
 }
