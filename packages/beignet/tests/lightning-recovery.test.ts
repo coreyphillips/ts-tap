@@ -36,22 +36,25 @@ describe('the recovery service, before any close is on chain', () => {
 		const service = new AssetRecoveryService({
 			store,
 			node: {
-				getRawChannel: (id: Buffer) => {
+				getRawChannel: (id: Buffer): unknown => {
 					const found = channels.find((c) => c.info.channelId.equals(id));
 					return found && { getFullState: () => found.state };
 				},
-				getChannelMonitorState: (id: Buffer) =>
+				getChannelMonitorState: (id: Buffer): unknown =>
 					monitors.get(id.toString('hex')),
-				listChannels: () =>
+				listChannels: (): unknown[] =>
 					channels.map((c) => ({ channelId: c.info.channelId }))
 			},
 			verifier: {},
-			onError: (_id: Buffer, error: Error) => errors.push(error)
+			onError: (_id: Buffer, error: Error): void => {
+				errors.push(error);
+			}
 		} as never);
 		return {
 			service,
-			put: (key, value) => store.transaction((tx) => tx.put(ROWS + key, value)),
-			keys: () => store.transaction((tx) => tx.keys(ROWS)),
+			put: (key, value): void =>
+				store.transaction((tx) => tx.put(ROWS + key, value)),
+			keys: (): string[] => store.transaction((tx) => tx.keys(ROWS)),
 			channels,
 			monitors,
 			errors
