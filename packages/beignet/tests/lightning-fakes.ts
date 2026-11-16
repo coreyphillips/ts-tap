@@ -370,6 +370,8 @@ export interface FakeNode {
 	answer: 'take' | 'refuse' | 'fail' | 'lose';
 	/** Makes the engine put the HTLC out without the asset records. */
 	dropsRecords?: boolean;
+	/** Makes the engine put the HTLC out with other records than it was given. */
+	altersRecords?: (records: Map<bigint, Buffer>) => Map<bigint, Buffer>;
 	/**
 	 * Ends an HTLC this node offered, as the engine does: its own record
 	 * first, then the provider is told, until the hook returns.
@@ -414,7 +416,10 @@ export const fakeNode = (
 	/** When each ended payment was first seen ended, for what is forgotten. */
 	const endedAt = new Map<string, bigint>();
 	/** The HTLCs each asset payment went out as. */
-	const went = new Map<string, { channelId: Buffer; htlcId: bigint }[]>();
+	const went = new Map<
+		string,
+		{ channelId: Buffer; htlcId: bigint; amountMsat: bigint }[]
+	>();
 	const ended = (record: FakePayment): boolean =>
 		record.status === COMPLETED || record.status === FAILED;
 	let made = 0;
@@ -589,9 +594,11 @@ export const fakeNode = (
 					node.channels.find((c) => c.info.channelId.equals(sent.channelId))
 						?.state.htlcs as Map<string, FakeHtlc> | undefined
 				)?.get(`offered-${sent.htlcId}`);
+				// As the engine: each part is listed with what it is worth for as
+				// long as the payment's record is in memory, and with what it
+				// carries only while the HTLC is in its channel.
 				return {
 					...sent,
-					amountMsat: entry?.amountMsat ?? 0n,
 					...(entry
 						? {
 								htlc: {
@@ -693,7 +700,8 @@ export const fakeNode = (
 			const id = channel.info.nextLocalHtlcId;
 			const records = node.dropsRecords
 				? new Map<bigint, Buffer>()
-				: new Map(payment.customRecords);
+				: (node.altersRecords?.(new Map(payment.customRecords)) ??
+					new Map(payment.customRecords));
 			(channel.state.htlcs as Map<string, FakeHtlc>).set(`offered-${id}`, {
 				id,
 				direction: OFFERED,
@@ -711,7 +719,11 @@ export const fakeNode = (
 			channel.info.nextLocalHtlcId = id + 1n;
 			went.set(key, [
 				...(went.get(key) ?? []),
-				{ channelId: channel.info.channelId, htlcId: id }
+				{
+					channelId: channel.info.channelId,
+					htlcId: id,
+					amountMsat: payment.wireAmountMsat
+				}
 			]);
 			if (node.answer === 'lose') throw new Error('the socket closed');
 			return { ...record };

@@ -5,6 +5,15 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the read-back after a send: a payment the engine listed
+  no HTLC of was flagged `assetRecordsUnconfirmed` and its `payInvoice`
+  rejected, though an engine lists nothing of a payment whose record has
+  left its memory. The flag now needs evidence: an HTLC of the payment
+  that is in its channel without the asset records it was sent with, or
+  with other ones. An HTLC that ended before the read, which the engine
+  lists without its records, is never held against the payment, and an
+  end the host wrote while the engine's send was still running is no
+  longer written over by the row of the handover.
 - Asset Lightning, the one form of a funding: where the wallet's PSBT did
   not give a `witnessUtxo` for every input, the engine was handed the
   signed funding transaction after all. It is now only ever shown the

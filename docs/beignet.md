@@ -726,8 +726,12 @@ asset side of a payment: it is handed nothing. Once the engine has the
 payment it resolves, with `pending` while the end is not known, and the end
 arrives as an event. There is one rejection after that point, and it is not
 in the list: `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`. What went out is read
-back from the engine, and a send it does not confirm to carry the asset
-records is not taken as sent. The engine holds a payment under the hash all
+back from the engine in the same step, while the HTLC is in its channel,
+and an HTLC that is there without the asset records it was sent with, or
+with other ones, is not taken as sent. Only that is evidence: an HTLC that
+has already ended is listed without its records, and a payment the engine
+no longer remembers is not listed at all, and neither is held against the
+payment. The engine holds a payment under the hash all
 the same, so the record stays, carries `assetRecordsUnconfirmed: true`, and
 ends as the engine reports; its units are not known to have left. A payment goes over one channel: `paymentLimits()` gives, for each
 asset, the most one payment can send and can receive.

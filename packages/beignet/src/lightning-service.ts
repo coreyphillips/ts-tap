@@ -2712,14 +2712,17 @@ export class AssetLightningService {
 					admitted = took;
 				}
 			});
+			// The engine answered for this try: its record is of this try. What
+			// the host wrote of the try meanwhile stands, so one that ended
+			// inside the engine's call keeps its end.
+			const answered = this.tryRow(paymentHash, written);
 			this.store.transaction((tx) => {
 				tx.remove(prefix + key);
-				// The engine answered for this try: its record is of this try.
-				if (written)
+				if (answered)
 					tx.put(
 						SENT_PREFIX + row.paymentHash,
 						JSON.stringify({
-							...written,
+							...answered,
 							assetAmount: result.assetAmount.toString(),
 							accepted: true
 						} satisfies SentRow)
@@ -2760,12 +2763,13 @@ export class AssetLightningService {
 			// way or over, and its record says which.
 			const unconfirmed =
 				codeOf(error) === BeignetLightningErrorCode.RecordsUnconfirmed;
+			const kept = this.tryRow(paymentHash, written)!;
 			this.store.transaction((tx) => {
 				tx.remove(prefix + key);
 				tx.put(
 					SENT_PREFIX + row.paymentHash,
 					JSON.stringify({
-						...written!,
+						...kept,
 						accepted: true,
 						...(unconfirmed ? { recordsUnconfirmed: true as const } : {})
 					} satisfies SentRow)
@@ -2778,6 +2782,24 @@ export class AssetLightningService {
 			this.options.onError?.(error);
 		}
 		return this.payment(paymentHash)!;
+	}
+
+	/**
+	 * The row of the try `written` began, as it stands now. The host writes
+	 * the end of a try from the engine's hook, which can run before the
+	 * engine's send returns: that end is kept.
+	 */
+	private tryRow(
+		paymentHash: Buffer,
+		written: SentRow | undefined
+	): SentRow | undefined {
+		if (!written) return undefined;
+		const current = this.sent.get(paymentHash);
+		return current &&
+			current.attempt === written.attempt &&
+			current.htlcId === written.htlcId
+			? current
+			: written;
 	}
 
 	/**
