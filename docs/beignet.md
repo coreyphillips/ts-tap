@@ -205,6 +205,56 @@ await sender.freighter.waitForConfirmation(parcel.id);
 await receiver.freighter.receive(recipient);
 ```
 
+### Receiving an asset the wallet has never held
+
+An address commits to the asset's whole genesis, not only to its ID, so
+`createAddress` needs more than a wallet is usually told. `lookupAsset`
+turns an asset ID or a group key into what `createAddress` takes:
+
+```ts
+const known = await tap.freighter.lookupAsset({
+	assetId: Buffer.from(assetIdHex, 'hex'), // or { groupKey }
+	proofCourierAddr: 'universerpc://tapd:10029'
+});
+const recipient = await tap.freighter.createAddress({
+	genesis: known.genesis,
+	groupKey: known.groupKey,
+	amount: 250n,
+	proofCourierAddr: 'universerpc://tapd:10029'
+});
+```
+
+The wallet's own proofs are read first, so an asset it already holds needs
+no network and no `proofCourierAddr`. Otherwise the universe is asked for
+the asset's issuance proof, as tapd does when `tapcli addrs new` names an
+asset it does not know. The proof is verified in full before the call
+returns: its block header against the wallet's own chain source, its merkle
+and commitment proofs, and the genesis, metadata and group key it reveals.
+A universe can withhold an asset, but it cannot describe one that was never
+issued, rename one or move its decimal point.
+
+The result also carries what a wallet shows: `name` (the genesis tag),
+`type`, `groupKey`, `meta`, `decimalDisplay`, the units `issued` and where.
+`decimalDisplay` is `proof.displayDecimals(meta)`: the record tapd writes,
+else the `decimal_display` field of JSON metadata, else 0. It never throws,
+and gives 0 for a value outside 0 to 12. `proof.metaJson(meta)` returns
+JSON metadata as an object. Fields other than `decimal_display`, such as a
+`ticker` or `description`, are the issuer's own convention. The asset ID
+commits to them, but nothing checks what they say, so show them as the
+issuer's claims.
+
+A group key looks up the issuance that created the group. That is enough
+for a V2 address, which names only the group. A V0 or V1 address names one
+asset, so look that asset up by its ID.
+
+Each universe request of a lookup is made once. The delivery backoff of
+`retry` does not apply, because someone is waiting for the answer: a
+failure is thrown at once. `ERR_COURIER_PROOF_NOT_FOUND` means the universe
+does not list the asset. An issuance that is in a universe but not yet
+mined, or whose block the wallet's chain source has not seen, fails
+verification, so look it up again later. Nothing is stored by a lookup;
+keep the result if the application wants to show the asset again offline.
+
 V0/V1 receipt watches the predicted script. V2 receipt uses the authenticated
 mailbox to discover the anchor and per-asset script key. Use an
 `authmailbox+universerpc` courier and the mailbox configuration in the helper

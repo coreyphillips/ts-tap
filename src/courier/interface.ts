@@ -16,6 +16,15 @@ export interface ReceivedProof {
 	mailboxMessageId?: string;
 }
 
+/**
+ * Names one issuance by hex: that of the asset `assetId`, or the one that
+ * created the group `groupKey` (33 bytes). Exactly one of the two is set.
+ */
+export interface IssuanceRef {
+	assetId?: string;
+	groupKey?: string;
+}
+
 export interface Courier {
 	deliverProof(
 		locator: ProofLocator,
@@ -24,6 +33,12 @@ export interface Courier {
 	): Promise<void>;
 	receiveProof(locator: ProofLocator): Promise<Buffer>;
 	receiveGroupProof?(groupKey: string): Promise<Buffer>;
+	/**
+	 * Looks up an issuance proof by asset ID or group key alone, as a file of
+	 * that one proof. For a lookup someone waits on: it does not wait for a
+	 * proof to appear. The caller must verify the file before trusting it.
+	 */
+	receiveIssuanceProof?(ref: IssuanceRef): Promise<Buffer>;
 	deliverProofs?(proofs: ReceivedProof[], address: TapAddress): Promise<void>;
 	/** V2 addresses discover the anchor and derived script key in the mailbox. */
 	receiveAddress?(address: TapAddress): Promise<ReceivedProof>;

@@ -41,6 +41,7 @@ import type {
 	Courier,
 	CourierLogger,
 	EcdhProvider,
+	IssuanceRef,
 	MailboxSigner,
 	MailboxTransport,
 	ProofLocator,
@@ -112,10 +113,21 @@ const retryableGroupInsert = (error: unknown): boolean => {
 	return isRetryable(error);
 };
 
-/** The leaf's proof bytes if it is the issuance that reveals `groupKey`. */
-const groupAnchorLeaf = (
+/** Whether `p` is the issuance that reveals `groupKey`. */
+const isGroupAnchor = (p: Proof, groupKey: string): boolean =>
+	p.groupKeyReveal !== undefined &&
+	isGenesisAsset(p.asset) &&
+	p.asset.groupKey?.groupPubKey.toString('hex') === groupKey;
+
+/** Whether `p` is the issuance of `assetId`. */
+const isIssuanceOf = (p: Proof, assetId: string): boolean =>
+	isGenesisAsset(p.asset) &&
+	genesisId(p.asset.genesis).toString('hex') === assetId;
+
+/** The leaf's proof bytes if `wanted` accepts the proof. */
+const leafProof = (
 	item: unknown,
-	groupKey: string
+	wanted: (p: Proof) => boolean
 ): Buffer | undefined => {
 	let bytes: Buffer;
 	let p: Proof;
@@ -123,15 +135,27 @@ const groupAnchorLeaf = (
 		bytes = rpcBytes(jsonObject(item).proof);
 		p = decodeRemoteProof(bytes);
 	} catch (error) {
-		// One malformed leaf must not hide a valid anchor later in the list.
+		// One malformed leaf must not hide the wanted one later in the list.
 		if (isTapError(error)) return undefined;
 		throw error;
 	}
-	return p.groupKeyReveal &&
-		isGenesisAsset(p.asset) &&
-		p.asset.groupKey?.groupPubKey.toString('hex') === groupKey
-		? bytes
-		: undefined;
+	return wanted(p) ? bytes : undefined;
+};
+
+const checkIssuanceRef = (ref: IssuanceRef): IssuanceRef => {
+	const { assetId, groupKey } = ref;
+	if ((assetId === undefined) === (groupKey === undefined))
+		throw new TapError(
+			CourierErrorCode.LocatorMismatch,
+			'name an asset ID or a group key, not both'
+		);
+	if (assetId !== undefined) {
+		if (!/^[a-fA-F0-9]{64}$/.test(assetId))
+			throw new TapError(CourierErrorCode.LocatorMismatch, 'invalid asset ID');
+		return { assetId: assetId.toLowerCase() };
+	}
+	parseCompressedPubKey(Buffer.from(groupKey!, 'hex'));
+	return { groupKey: groupKey!.toLowerCase() };
 };
 
 const pathFor = (loc: ProofLocator, group = false): string => {
@@ -340,47 +364,131 @@ export class UniverseRpcCourier implements Courier {
 		}, retryMissing);
 	}
 
-	/** Fetches the group anchor issuance; the caller must verify it before trusting the group. */
-	async receiveGroupProof(groupKey: string): Promise<Buffer> {
-		parseCompressedPubKey(Buffer.from(groupKey, 'hex'));
-		const key = groupKey.toLowerCase();
+	/**
+	 * Pages the issuance leaves of one universe, `asset-id/<hex>` or
+	 * `group-key/<hex>`, to the first proof `wanted` accepts. Resolves to
+	 * undefined when the universe has no such leaf. With `retry`, a transient
+	 * failure is retried on the courier's backoff; without, it is thrown.
+	 */
+	private async issuanceLeaf(
+		universe: string,
+		wanted: (p: Proof) => boolean,
+		retry: boolean
+	): Promise<Buffer | undefined> {
 		for (
 			let offset = 0;
 			offset < (this.options.maxProofs ?? 420_000);
 			offset += 100
 		) {
+			const page = (): Promise<Record<string, unknown>> =>
+				this.http.request(
+					`/v1/taproot-assets/universe/leaves/${universe}?id.proof_type=PROOF_TYPE_ISSUANCE&offset=${offset}&limit=100`
+				);
 			let response: Record<string, unknown>;
 			try {
-				response = await this.http.retry(() =>
-					this.http.request(
-						`/v1/taproot-assets/universe/leaves/group-key/${key}?id.proof_type=PROOF_TYPE_ISSUANCE&offset=${offset}&limit=100`
-					)
-				);
+				response = await (retry ? this.http.retry(page) : page());
 			} catch (error) {
 				if (error instanceof CourierHttpError && error.status === 404)
-					throw new TapError(
-						CourierErrorCode.ProofNotFound,
-						'universe has no issuance leaves for the group'
-					);
+					return undefined;
 				throw error;
 			}
-			const page = response.leaves;
-			if (!Array.isArray(page))
+			const leaves = response.leaves;
+			if (!Array.isArray(leaves))
 				throw new TapError(
 					CourierErrorCode.InvalidResponse,
-					'missing group leaves'
+					'missing issuance leaves'
 				);
-			for (const item of page) {
-				const bytes = groupAnchorLeaf(item, key);
-				if (bytes) return encodeFile(newFileRaw(0, [bytes]));
+			for (const item of leaves) {
+				const bytes = leafProof(item, wanted);
+				if (bytes) return bytes;
 			}
 			// An empty page that claims more would otherwise cost a request per
 			// 100 leaves up to maxProofs.
-			if (!page.length || !(response.has_more ?? response.hasMore)) break;
+			if (!leaves.length || !(response.has_more ?? response.hasMore)) break;
+		}
+		return undefined;
+	}
+
+	private async groupAnchor(groupKey: string, retry: boolean): Promise<Buffer> {
+		parseCompressedPubKey(Buffer.from(groupKey, 'hex'));
+		const key = groupKey.toLowerCase();
+		const bytes = await this.issuanceLeaf(
+			`group-key/${key}`,
+			(p) => isGroupAnchor(p, key),
+			retry
+		);
+		if (!bytes)
+			throw new TapError(
+				CourierErrorCode.ProofNotFound,
+				'group anchor issuance not found'
+			);
+		return encodeFile(newFileRaw(0, [bytes]));
+	}
+
+	/** Fetches the group anchor issuance; the caller must verify it before trusting the group. */
+	async receiveGroupProof(groupKey: string): Promise<Buffer> {
+		return this.groupAnchor(groupKey, true);
+	}
+
+	/**
+	 * The group whose universe lists `assetId`, as the universe names it, or
+	 * undefined for an asset it lists on its own or does not know. A universe
+	 * keeps a grouped asset under its group key only, so its leaves cannot be
+	 * found by asset ID.
+	 */
+	private async issuanceGroup(assetId: string): Promise<string | undefined> {
+		let response: Record<string, unknown>;
+		try {
+			response = await this.http.request(
+				`/v1/taproot-assets/universe/roots/asset-id/${assetId}`
+			);
+		} catch (error) {
+			// A universe that answers an unknown asset with an error still
+			// serves leaves, and a universe that is down fails there too.
+			if (error instanceof CourierHttpError) return undefined;
+			throw error;
+		}
+		const root = response.issuance_root ?? response.issuanceRoot;
+		if (!root || typeof root !== 'object') return undefined;
+		const id = (root as Record<string, unknown>).id;
+		if (!id || typeof id !== 'object') return undefined;
+		const group =
+			(id as Record<string, unknown>).group_key ??
+			(id as Record<string, unknown>).groupKey;
+		// 32 bytes as tapd reports it, or 33 with the parity byte.
+		return typeof group === 'string' &&
+			/^(?:[a-fA-F0-9]{64}|[a-fA-F0-9]{66})$/.test(group)
+			? group.toLowerCase()
+			: undefined;
+	}
+
+	/**
+	 * Looks up an issuance proof by asset ID or group key alone; the caller
+	 * must verify it. A wallet that was only told an asset ID learns from it
+	 * the genesis an address has to commit to.
+	 *
+	 * Unlike the other receive calls, every request is made once: a lookup
+	 * serves someone waiting for an answer, so a failure is thrown at once
+	 * instead of retried on the delivery backoff.
+	 */
+	async receiveIssuanceProof(ref: IssuanceRef): Promise<Buffer> {
+		const { assetId, groupKey } = checkIssuanceRef(ref);
+		if (groupKey !== undefined) return this.groupAnchor(groupKey, false);
+		const group = await this.issuanceGroup(assetId!);
+		for (const universe of [
+			...(group ? [`group-key/${group}`] : []),
+			`asset-id/${assetId}`
+		]) {
+			const bytes = await this.issuanceLeaf(
+				universe,
+				(p) => isIssuanceOf(p, assetId!),
+				false
+			);
+			if (bytes) return encodeFile(newFileRaw(0, [bytes]));
 		}
 		throw new TapError(
 			CourierErrorCode.ProofNotFound,
-			'group anchor issuance not found'
+			'issuance proof not found'
 		);
 	}
 
@@ -596,19 +704,32 @@ export class MemoryCourier implements Courier {
 	async receiveGroupProof(groupKey: string): Promise<Buffer> {
 		for (const file of this.files.values()) {
 			for (const item of decodeFile(file).proofs) {
-				const p = decodeProof(item.proofBytes);
-				if (
-					p.groupKeyReveal &&
-					isGenesisAsset(p.asset) &&
-					p.asset.groupKey?.groupPubKey.toString('hex') ===
-						groupKey.toLowerCase()
-				)
+				if (isGroupAnchor(decodeProof(item.proofBytes), groupKey.toLowerCase()))
 					return encodeFile(newFileRaw(0, [item.proofBytes]));
 			}
 		}
 		throw new TapError(
 			CourierErrorCode.ProofNotFound,
 			'group anchor issuance not found'
+		);
+	}
+
+	async receiveIssuanceProof(ref: IssuanceRef): Promise<Buffer> {
+		const { assetId, groupKey } = checkIssuanceRef(ref);
+		for (const file of this.files.values()) {
+			for (const item of decodeFile(file).proofs) {
+				const p = decodeProof(item.proofBytes);
+				if (
+					assetId !== undefined
+						? isIssuanceOf(p, assetId)
+						: isGroupAnchor(p, groupKey!)
+				)
+					return encodeFile(newFileRaw(0, [item.proofBytes]));
+			}
+		}
+		throw new TapError(
+			CourierErrorCode.ProofNotFound,
+			'issuance proof not found'
 		);
 	}
 

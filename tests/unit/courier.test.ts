@@ -605,6 +605,261 @@ describe('grouped asset proofs', () => {
 			expect(server.calls).to.have.length(2);
 		});
 	});
+
+	describe('receiveIssuanceProof', () => {
+		const universe = '/v1/taproot-assets/universe';
+		/** The sample issuance, renamed into another asset or put in a group. */
+		const issuance = (tag?: string, key?: Buffer): Proof => {
+			const p = decodeProof(decodeFile(loadFile()).proofs[0].proofBytes);
+			if (tag !== undefined) p.asset.genesis = { ...p.asset.genesis, tag };
+			// A later issuance into a group carries no group key reveal.
+			if (key) p.asset.groupKey = { groupPubKey: key };
+			return p;
+		};
+		const idOf = (p: Proof): string =>
+			genesisId(p.asset.genesis).toString('hex');
+		const leaf = (p: Proof): { proof: string } => ({
+			proof: encodeProof(p).toString('hex')
+		});
+		const xOnly = groupHex.slice(2);
+		/**
+		 * Answers the root query with `root`, or an error without one, and
+		 * each universe's leaves with its list.
+		 */
+		const serve = (
+			server: MockUniverse,
+			root: unknown,
+			leaves: Record<string, unknown>
+		): void => {
+			server.route = (url): FetchResponse | undefined => {
+				const path = new URL(url).pathname.slice(universe.length);
+				if (path.startsWith('/roots/asset-id/'))
+					return root === undefined
+						? reply(500, { code: 2, message: 'no universe root' })
+						: reply(200, root);
+				if (!path.startsWith('/leaves/')) return undefined;
+				const found = leaves[path.slice('/leaves/'.length)];
+				return reply(200, found ?? { leaves: [] });
+			};
+		};
+		const paths = (server: MockUniverse): string[] =>
+			server.calls.map((c) => new URL(c.url).pathname.slice(universe.length));
+		const only = async (file: Promise<Buffer>): Promise<Buffer> => {
+			const { proofs } = decodeFile(await file);
+			expect(proofs).to.have.length(1);
+			return proofs[0].proofBytes;
+		};
+
+		it('finds an asset the universe lists under its own ID', async () => {
+			const server = new MockUniverse();
+			const wanted = issuance('wanted');
+			const id = idOf(wanted);
+			serve(
+				server,
+				{ issuance_root: { id: { asset_id: id }, asset_name: 'wanted' } },
+				{
+					[`asset-id/${id}`]: {
+						leaves: [
+							{ proof: 'zz' },
+							leaf(sampleProof()),
+							leaf(issuance('another')),
+							leaf(wanted)
+						]
+					}
+				}
+			);
+			expect(
+				await only(
+					service(server).receiveIssuanceProof({ assetId: id.toUpperCase() })
+				)
+			).to.deep.equal(encodeProof(wanted));
+			expect(paths(server)).to.deep.equal([
+				`/roots/asset-id/${id}`,
+				`/leaves/asset-id/${id}`
+			]);
+			const query = new URL(server.calls[1].url).searchParams;
+			expect(query.get('id.proof_type')).to.equal('PROOF_TYPE_ISSUANCE');
+			expect(query.get('offset')).to.equal('0');
+			expect(query.get('limit')).to.equal('100');
+		});
+		it('finds a grouped asset under the group the universe names for it', async () => {
+			const server = new MockUniverse();
+			const reissued = issuance('reissued', groupKey);
+			const id = idOf(reissued);
+			// tapd names the group by its 32-byte key and keeps no leaves under
+			// the asset ID of a grouped asset.
+			serve(
+				server,
+				{ issuanceRoot: { id: { groupKey: xOnly.toUpperCase() } } },
+				{
+					[`group-key/${xOnly}`]: { leaves: [leaf(anchor()), leaf(reissued)] }
+				}
+			);
+			expect(
+				await only(service(server).receiveIssuanceProof({ assetId: id }))
+			).to.deep.equal(encodeProof(reissued));
+			expect(paths(server)).to.deep.equal([
+				`/roots/asset-id/${id}`,
+				`/leaves/group-key/${xOnly}`
+			]);
+			// The group's own issuance is an asset like any other.
+			expect(
+				await only(
+					service(server).receiveIssuanceProof({ assetId: idOf(anchor()) })
+				)
+			).to.deep.equal(encodeProof(anchor()));
+		});
+		it('looks under the asset ID when the group has no such leaf or the root is unknown', async () => {
+			const wanted = issuance('wanted', groupKey);
+			const id = idOf(wanted);
+			const byId = { [`asset-id/${id}`]: { leaves: [leaf(wanted)] } };
+
+			const partial = new MockUniverse();
+			serve(
+				partial,
+				{ issuance_root: { id: { group_key: groupHex } } },
+				{ [`group-key/${groupHex}`]: { leaves: [leaf(anchor())] }, ...byId }
+			);
+			await only(service(partial).receiveIssuanceProof({ assetId: id }));
+			expect(paths(partial)).to.deep.equal([
+				`/roots/asset-id/${id}`,
+				`/leaves/group-key/${groupHex}`,
+				`/leaves/asset-id/${id}`
+			]);
+
+			for (const root of [
+				undefined,
+				{},
+				{ issuance_root: null },
+				{ issuance_root: { id: null } },
+				{ issuance_root: { id: { group_key: 'not a key' } } }
+			]) {
+				const server = new MockUniverse();
+				serve(server, root, byId);
+				await only(service(server).receiveIssuanceProof({ assetId: id }));
+				expect(paths(server)).to.deep.equal([
+					`/roots/asset-id/${id}`,
+					`/leaves/asset-id/${id}`
+				]);
+			}
+		});
+		it('finds the issuance that created a group by its group key', async () => {
+			const server = new MockUniverse();
+			serve(server, undefined, {
+				[`group-key/${groupHex}`]: {
+					leaves: [leaf(issuance('reissued', groupKey)), leaf(anchor())]
+				}
+			});
+			expect(
+				await only(service(server).receiveIssuanceProof({ groupKey: groupHex }))
+			).to.deep.equal(encodeProof(anchor()));
+			expect(paths(server)).to.deep.equal([`/leaves/group-key/${groupHex}`]);
+		});
+		it('asks once: a failure reaches the caller instead of the delivery backoff', async () => {
+			const id = idOf(issuance());
+			for (const ref of [{ assetId: id }, { groupKey: groupHex }]) {
+				const server = new MockUniverse();
+				serve(server, {}, {});
+				const answer = server.route!;
+				server.route = (url, method): FetchResponse | undefined =>
+					url.includes('/leaves/')
+						? reply(503, { code: 14, message: 'unavailable' })
+						: answer(url, method);
+				await assertCode(
+					() => service(server).receiveIssuanceProof(ref),
+					CourierErrorCode.Http
+				);
+				expect(
+					server.calls.filter((c) => c.url.includes('/leaves/'))
+				).to.have.length(1);
+			}
+		});
+		it('reports ProofNotFound for an asset or group the universe does not list', async () => {
+			const id = idOf(issuance('unknown'));
+			for (const ref of [{ assetId: id }, { groupKey: groupHex }]) {
+				const empty = new MockUniverse();
+				serve(empty, { issuance_root: { id: null } }, {});
+				await assertCode(
+					() => service(empty).receiveIssuanceProof(ref),
+					CourierErrorCode.ProofNotFound
+				);
+				// The default store answers 404 for a path it does not hold.
+				const missing = new MockUniverse();
+				await assertCode(
+					() => service(missing).receiveIssuanceProof(ref),
+					CourierErrorCode.ProofNotFound
+				);
+			}
+			const other = new MockUniverse();
+			serve(
+				other,
+				{},
+				{ [`asset-id/${id}`]: { leaves: [leaf(issuance('another'))] } }
+			);
+			await assertCode(
+				() => service(other).receiveIssuanceProof({ assetId: id }),
+				CourierErrorCode.ProofNotFound
+			);
+		});
+		it('refuses a response without leaves', async () => {
+			const id = idOf(issuance());
+			const server = new MockUniverse();
+			serve(server, {}, { [`asset-id/${id}`]: { leaves: 'none' } });
+			await assertCode(
+				() => service(server).receiveIssuanceProof({ assetId: id }),
+				CourierErrorCode.InvalidResponse
+			);
+		});
+		it('refuses a reference that names nothing, both, or neither an asset ID nor a key', async () => {
+			const id = idOf(issuance());
+			const server = new MockUniverse();
+			for (const ref of [
+				{},
+				{ assetId: id, groupKey: groupHex },
+				{ assetId: id.slice(2) },
+				{ assetId: 'zz'.repeat(32) }
+			])
+				for (const lookup of [service(server), new MemoryCourier()])
+					await assertCode(
+						() => lookup.receiveIssuanceProof(ref),
+						CourierErrorCode.LocatorMismatch
+					);
+			for (const lookup of [service(server), new MemoryCourier()]) {
+				let error: unknown;
+				await lookup
+					.receiveIssuanceProof({ groupKey: '05'.repeat(33) })
+					.catch((e: unknown) => (error = e));
+				expect(isTapError(error), String(error)).to.equal(true);
+			}
+			expect(server.calls).to.have.length(0);
+		});
+		it('serves issuances from the files a memory courier was given', async () => {
+			const memory = new MemoryCourier();
+			const first = anchor();
+			const second = issuance('reissued', groupKey);
+			for (const p of [first, second])
+				await memory.deliverProof(proofLocator(p), encodeFile(newFile(0, [p])));
+			expect(
+				await only(memory.receiveIssuanceProof({ assetId: idOf(second) }))
+			).to.deep.equal(encodeProof(second));
+			expect(
+				await only(memory.receiveIssuanceProof({ groupKey: groupHex }))
+			).to.deep.equal(encodeProof(first));
+			expect(await only(memory.receiveGroupProof(groupHex))).to.deep.equal(
+				encodeProof(first)
+			);
+			await assertCode(
+				() =>
+					memory.receiveIssuanceProof({ assetId: idOf(issuance('unknown')) }),
+				CourierErrorCode.ProofNotFound
+			);
+			await assertCode(
+				() =>
+					memory.receiveIssuanceProof({ groupKey: keyFor(6).toString('hex') }),
+				CourierErrorCode.ProofNotFound
+			);
+		});
+	});
 });
 
 class FakeStream implements MailboxStream {
