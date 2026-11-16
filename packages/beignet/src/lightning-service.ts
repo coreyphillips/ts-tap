@@ -38,6 +38,7 @@ import {
 } from './lightning-channel';
 import type {
 	AssetHtlcOutcome,
+	UnmatchedOutcome,
 	AssetPaymentCircuit,
 	AssetPayments
 } from './lightning-payments';
@@ -232,6 +233,16 @@ export interface AssetChannelView {
 	/** Local units held for payments that are not in the channel yet. */
 	reserved: bigint;
 	/**
+	 * How many ends of the channel's asset HTLCs the node holds that this
+	 * wallet has not taken yet. Absent when there are none, and when the
+	 * node does not say. It is above zero for a moment whenever an HTLC
+	 * ends; a number that stays or grows means the ends are not being
+	 * taken. Above 1,000 the node sends no further asset payment over the
+	 * channel (`ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED`) and fails back what
+	 * the peer offers.
+	 */
+	undeliveredOutcomes?: number;
+	/**
 	 * Set from the moment an open this wallet began selects its inputs until
 	 * its funding has confirmed: the wallet's on-chain records still list
 	 * those inputs, unspent, with this name as their `reservedBy`. They are
@@ -320,6 +331,12 @@ export interface AssetPaymentView {
 	failure?: string;
 	/** The proof of payment, once the engine gave it. */
 	preimage?: Buffer;
+	/**
+	 * True on a failed try that was recorded and never sent: the node found,
+	 * when it was restored, that the HTLC had never entered the channel.
+	 * Nothing left the wallet, and the invoice can be paid again.
+	 */
+	neverSent?: true;
 	/**
 	 * True on a pending payment the engine has no record of, while the
 	 * channel holds no HTLC of it: the engine forgets a payment that ended a
@@ -472,6 +489,8 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.InvoiceExpired,
 	BeignetLightningErrorCode.AmountRequired,
 	BeignetLightningErrorCode.AlreadyPaid,
+	BeignetLightningErrorCode.PaymentUnsupported,
+	BeignetLightningErrorCode.OutcomesUndelivered,
 	BeignetLightningErrorCode.Payment
 ];
 const specifierRow = (
@@ -748,6 +767,16 @@ export class AssetLightningService {
 			...(phase ? { phase } : {}),
 			...(extra.error ? { error: extra.error } : {})
 		});
+	}
+
+	/**
+	 * The ends of asset HTLCs the node reported that could not be applied
+	 * to what is on record here: each was taken, so the node does not hold
+	 * it, and nothing was ended on it. Oldest first, the latest 256. Each is
+	 * also said to `onError` when it is taken.
+	 */
+	unmatchedOutcomes(): UnmatchedOutcome[] {
+		return this.payments.unmatchedOutcomes();
 	}
 
 	/**
@@ -2230,6 +2259,10 @@ export class AssetLightningService {
 				localAssetBalance: info.localAssetBalance,
 				remoteAssetBalance: info.remoteAssetBalance,
 				reserved: info.state === NORMAL ? this.reserved(info) : 0n,
+				...(typeof info.undeliveredOutcomes === 'number' &&
+				info.undeliveredOutcomes > 0
+					? { undeliveredOutcomes: info.undeliveredOutcomes }
+					: {}),
 				...this.reservation(wallet),
 				recovery: this.recoveryOf(
 					status,
@@ -2923,6 +2956,7 @@ export class AssetLightningService {
 			...(row.htlcId === undefined ? {} : { htlcId: BigInt(row.htlcId) }),
 			...(row.feeMsat === undefined ? {} : { feeMsat: BigInt(row.feeMsat) }),
 			...(row.failure === undefined ? {} : { failure: row.failure }),
+			...(row.neverSent ? { neverSent: true as const } : {}),
 			...(row.preimage === undefined ? {} : { preimage: unhex(row.preimage) }),
 			...(row.engineHasNoRecord && (row.status ?? 'pending') === 'pending'
 				? { engineHasNoRecord: true as const }

@@ -42,6 +42,7 @@ export type {
 	OpenAssetChannel
 } from './lightning-service';
 export { NOMINAL_ASSET_RATE, isNominalAssetRate } from './lightning-payments';
+export type { UnmatchedOutcome } from './lightning-payments';
 export type { AssetRecoveryReport } from './lightning-recovery-service';
 export {
 	assetLightningBackup,
