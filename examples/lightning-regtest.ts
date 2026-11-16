@@ -1,0 +1,706 @@
+/**
+ * Gate 1: two Beignet nodes carry Taproot Asset channels on Bitcoin regtest,
+ * through the host object of `@ts-tap/beignet/lightning`.
+ *
+ * Mint, open, pay both ways, restart both nodes in the middle, close
+ * cooperatively, force close a second channel with an HTLC in flight, sweep,
+ * have tapd verify every proof, and punish a revoked commitment on a third.
+ *
+ * Run it with `npm run regtest:lightning`. The engine is the one
+ * `scripts/regtest-lightning.sh` puts in place: the tarball named in
+ * BEIGNET_ENGINE_TARBALL, or the installed one. An engine that states no
+ * asset channel contract ends the run at the capability check.
+ */
+import assert from 'assert/strict';
+import net from 'net';
+import { createHash, randomBytes } from 'crypto';
+import { mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { generateMnemonic, type Wallet } from 'beignet';
+import * as native from 'beignet/lightning';
+import { address, networks } from 'bitcoinjs-lib';
+import { asset, proof, tapgarden } from 'ts-tap';
+import {
+	createBeignetAdapter,
+	unwrap,
+	type BeignetAdapter
+} from '@ts-tap/beignet';
+import {
+	assetLightningSupport,
+	createAssetLightningHost,
+	lightningStore,
+	type AssetLightningHost,
+	type LightningStoreBackend
+} from '@ts-tap/beignet/lightning';
+import { bitcoin, makeWallet, mine, tapd } from './helpers';
+
+type Service = ReturnType<AssetLightningHost['start']>;
+
+/** A channel of the engine, as far as this example looks into one. */
+interface RawChannel {
+	getFullState(): {
+		htlcs: Map<string, { auxiliaryAmount?: bigint; state: unknown }>;
+		needsCommitment?: boolean;
+	};
+	isAwaitingRemoteRevocation(): boolean;
+	getSigner(): unknown;
+	prepareForceClose(signer: unknown): {
+		ok?: boolean;
+		error?: string;
+		commitmentTx?: Buffer;
+	};
+}
+
+/**
+ * What the example asks of the engine's node. Written out here because the
+ * example must type-check against an engine that has no asset channels yet.
+ */
+interface EngineNode {
+	getNodeId(): string;
+	getCurrentBlockHeight(): number;
+	listen(port: number, host?: string): Promise<void>;
+	connectPeer(
+		pubkey: string,
+		host?: string,
+		port?: number,
+		transport?: unknown,
+		options?: { timeoutMs?: number }
+	): Promise<void>;
+	listPeers(): { pubkey: string }[];
+	on(
+		event: string,
+		listener: (error: { code: string; message: string }) => void
+	): void;
+	destroy(): void;
+	getAuxiliaryChannelInfo(
+		channelId: Buffer
+	): { state: unknown; localAssetBalance: bigint } | undefined;
+	getRawChannel(channelId: Buffer): RawChannel | undefined;
+	createInvoice(request: Record<string, unknown>): unknown;
+	listHoldInvoices(): { paymentHash: string; state: string }[];
+}
+
+/** The engine's database, as far as the rows of this entry need it. */
+interface EngineStorage {
+	open(): void;
+	loadMetadata(key: string): string | null;
+	saveMetadata(key: string, value: string): void;
+	deleteMetadata(key: string): void;
+	loadMetadataByPrefix(prefix: string): { key: string; value: string }[];
+	transaction<T>(fn: () => T): T;
+}
+
+interface Host {
+	name: string;
+	mnemonic: string;
+	wallet: Wallet;
+	database: string;
+	node: EngineNode;
+	adapter: BeignetAdapter;
+	host: AssetLightningHost;
+	service: Service;
+	destination: Buffer;
+	listeningPort?: number;
+}
+
+const UNITS = 5000n;
+const CHANNEL_UNITS = 1000n;
+const hosts: Host[] = [];
+const errors: string[] = [];
+
+const delay = (milliseconds: number): Promise<void> =>
+	new Promise((resolve) => setTimeout(resolve, milliseconds));
+const until = async (
+	label: string,
+	probe: () => boolean | Promise<boolean>,
+	milliseconds = 120000
+): Promise<void> => {
+	const deadline = Date.now() + milliseconds;
+	let last: unknown;
+	while (Date.now() < deadline) {
+		try {
+			if (await probe()) return;
+		} catch (error) {
+			last = error;
+		}
+		await delay(250);
+	}
+	throw new Error(
+		`${label} timed out. ${last instanceof Error ? last.message : ''} ${errors
+			.slice(-6)
+			.join('; ')}`
+	);
+};
+const freePort = (): Promise<number> =>
+	new Promise((resolve, reject) => {
+		const server = net.createServer();
+		server.once('error', reject);
+		server.listen(0, '127.0.0.1', () => {
+			const port = (server.address() as net.AddressInfo).port;
+			server.close((error) => (error ? reject(error) : resolve(port)));
+		});
+	});
+const noted =
+	(name: string) =>
+	(error: unknown): void => {
+		const message = `${name}: ${
+			error instanceof Error ? error.message : String(error)
+		}`;
+		errors.push(message);
+		console.error(message);
+	};
+const nodeKey = (host: Host): Buffer =>
+	Buffer.from(host.node.getNodeId(), 'hex');
+const mempoolHas = async (txid: string): Promise<boolean> =>
+	(await bitcoin<string[]>('getrawmempool')).includes(txid);
+
+/**
+ * The rows of this entry in the node's own database, under a namespace of
+ * their own, as an extension of the engine holds them. One transaction is
+ * one transaction of the database, and none is opened inside another.
+ */
+const backendOf = (storage: EngineStorage): LightningStoreBackend => {
+	const space = 'x/ts-tap/';
+	let open = false;
+	return {
+		get: (key) => storage.loadMetadata(space + key),
+		set: (key, value) => storage.saveMetadata(space + key, value),
+		delete: (key) => storage.deleteMetadata(space + key),
+		list: (prefix) =>
+			storage.loadMetadataByPrefix(space + prefix).map((row) => ({
+				key: row.key.slice(space.length),
+				value: row.value
+			})),
+		transaction: <T>(fn: () => T): T => {
+			if (open) throw new Error('storage transactions do not nest');
+			open = true;
+			try {
+				return storage.transaction(fn);
+			} finally {
+				open = false;
+			}
+		}
+	};
+};
+
+/** The history of an asset a peer funds a channel with, from whoever of the two holds it. */
+const provenance = async (p: proof.Proof): Promise<proof.File> => {
+	const outpoint = proof.proofOutPoint(p);
+	const point = `${Buffer.from(outpoint.hash).reverse().toString('hex')}:${
+		outpoint.index
+	}`;
+	for (const host of hosts) {
+		const bytes = await host.adapter.stores.proofs.getProofFile(
+			asset.assetId(p.asset).toString('hex'),
+			p.asset.scriptKey.toString('hex'),
+			point
+		);
+		if (bytes) return proof.decodeFile(bytes);
+	}
+	throw new Error('The peer funding input provenance is unavailable');
+};
+
+/**
+ * Builds the node of a wallet over its database, with the asset Lightning
+ * host attached, and starts the service. Called again over the same
+ * database, wallet and asset stores, it is a restart.
+ */
+const startHost = async (
+	name: string,
+	mnemonic: string,
+	wallet: Wallet,
+	database: string,
+	kept?: Pick<BeignetAdapter, 'stores' | 'keyIndexes'>
+): Promise<Host> => {
+	const storage = new native.storage.SqliteStorage(database);
+	storage.open();
+	const adapter = createBeignetAdapter(wallet, {
+		...(kept ? { stores: kept.stores, keyIndexes: kept.keyIndexes } : {}),
+		pollIntervalMs: 300,
+		timeoutMs: 90000
+	});
+	const host = createAssetLightningHost({
+		store: lightningStore(
+			backendOf(storage as unknown as EngineStorage),
+			'tap/ln/'
+		),
+		hrp: 'taprt',
+		fixedOutputFees: {
+			storage,
+			maxFeeSatoshis: 10_000n,
+			maxTotalFeeSatoshis: 1_000_000n,
+			maxPreparationFeeSatoshis: 10_000n,
+			feeCoinCount: 4
+		},
+		onError: noted(name)
+	});
+	const destination = address.toOutputScript(
+		await wallet.getAddress(),
+		networks.regtest
+	);
+	// The configuration of a node with asset channels. It is not typed by an
+	// engine that has none, so it is handed over as it is.
+	const FundingProvider = native.wallet
+		.WalletFundingProvider as unknown as new (
+		source: Wallet,
+		options: Record<string, unknown>
+	) => unknown;
+	const fundingProvider = new FundingProvider(wallet, {
+		fixedOutputFees: host.attachment.fixedOutputFees
+	});
+	const config: Record<string, unknown> = {
+		network: native.invoice.Network.REGTEST,
+		chainHashes: [native.channel.REGTEST_CHAIN_HASH],
+		storage,
+		chainBackend: new native.chain.ElectrumBackend(wallet.electrum),
+		fundingProvider,
+		enableNetworking: true,
+		preferTaproot: true,
+		auxiliaryChannels: host.attachment.auxiliaryChannels,
+		sweepDestinationScript: destination,
+		forwardingFeeBaseMsat: 0,
+		forwardingFeePropMillionths: 0,
+		forwardingCltvDelta: 40
+	};
+	const node = native.node.LightningNode.fromMnemonic(
+		mnemonic,
+		config as never
+	) as unknown as EngineNode;
+	node.on('node:error', (error) => {
+		if (error.code !== 'NO_ROUTING_HINTS')
+			noted(name)(new Error(`${error.code}: ${error.message}`));
+	});
+	host.attachment.bind(node);
+	await until(
+		`${name} chain initialization`,
+		() => node.getCurrentBlockHeight() > 0
+	);
+	const service = host.start(adapter, {
+		fetchProvenance: provenance,
+		acceptIncoming: (proposal) =>
+			hosts.some(
+				(other) => other.node.getNodeId() === proposal.peer.toString('hex')
+			) && proposal.assets.every((balance) => balance.amount <= CHANNEL_UNITS),
+		onError: noted(name)
+	});
+	await service.resume();
+	return {
+		name,
+		mnemonic,
+		wallet,
+		database,
+		node,
+		adapter,
+		host,
+		service,
+		destination
+	};
+};
+const stopHost = (host: Host): void => {
+	host.host.close();
+	host.node.destroy();
+};
+const restart = async (host: Host): Promise<Host> => {
+	stopHost(host);
+	return startHost(host.name, host.mnemonic, host.wallet, host.database, {
+		stores: host.adapter.stores,
+		keyIndexes: host.adapter.keyIndexes
+	});
+};
+const connect = async (left: Host, right: Host): Promise<void> => {
+	const port = right.listeningPort ?? (await freePort());
+	if (right.listeningPort === undefined) {
+		await right.node.listen(port, '127.0.0.1');
+		right.listeningPort = port;
+	}
+	if (
+		left.node.listPeers().some((peer) => peer.pubkey === right.node.getNodeId())
+	)
+		return;
+	await left.node.connectPeer(
+		right.node.getNodeId(),
+		'127.0.0.1',
+		port,
+		undefined,
+		{ timeoutMs: 15000 }
+	);
+};
+
+const assetBalance = async (host: Host, id: Buffer): Promise<bigint> =>
+	(await host.adapter.freighter.listBalances()).find(
+		(balance) => balance.assetId === id.toString('hex')
+	)?.balance ?? 0n;
+const view = (
+	host: Host,
+	channelId: Buffer
+): ReturnType<Service['channels']>[number] | undefined =>
+	host.service
+		.channels()
+		.find((channel) => channel.channelId?.equals(channelId));
+const normal = (host: Host, channelId: Buffer): boolean =>
+	host.node.getAuxiliaryChannelInfo(channelId)?.state ===
+	native.channel.ChannelState.NORMAL;
+
+/** tapd verifies the proof file of every unit of the asset the host holds. */
+const verifiedByTapd = async (host: Host, id: Buffer): Promise<number> => {
+	let checked = 0;
+	for (const record of await host.adapter.freighter.listAssets()) {
+		if (record.assetId !== id.toString('hex') || record.spent) continue;
+		const file = await host.adapter.freighter.exportProof(
+			id,
+			Buffer.from(record.scriptKey, 'hex'),
+			record.anchorOutPoint
+		);
+		const { valid } = await tapd<{ valid: boolean }>(
+			'/v1/taproot-assets/proofs/verify',
+			{ raw_proof_file: file.toString('hex') }
+		);
+		assert.equal(
+			valid,
+			true,
+			`tapd refused the proof of ${record.anchorOutPoint} held by ${host.name}`
+		);
+		checked++;
+	}
+	return checked;
+};
+
+const open = async (
+	left: Host,
+	right: Host,
+	assetId: Buffer
+): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> => {
+	unwrap(await left.wallet.refreshWallet({}));
+	const opened = await left.service.openChannel({
+		pendingChannelId: randomBytes(32),
+		peer: nodeKey(right),
+		assets: [{ assetId, amount: CHANNEL_UNITS }],
+		fundingSatoshis: 2_000_000n,
+		pushMsat: 500_000_000n,
+		feeRate: 1,
+		maxFee: 10_000n
+	});
+	// The node was shown the funding transaction without a witness and
+	// publishes nothing of it: this wallet does, once the peer has signed.
+	await until('asset funding broadcast', async () => {
+		const txid = view(left, opened.channelId)?.fundingTxid;
+		return !!txid && (await mempoolHas(txid));
+	});
+	assert.equal(view(left, opened.channelId)?.signed, true);
+	await mine(6);
+	await until(
+		'asset channel ready',
+		() =>
+			[left, right].every((host) => normal(host, opened.channelId)) &&
+			view(left, opened.channelId)?.confirmed === true
+	);
+	return opened;
+};
+
+/** One asset payment from an invoice of `to`, settled. Returns its payment hash. */
+const pay = async (
+	from: Host,
+	to: Host,
+	channelId: Buffer,
+	assetId: Buffer,
+	amount: bigint
+): Promise<Buffer> => {
+	const quoted = await to.service.quoteInvoice({
+		asset: { assetId },
+		amount,
+		peer: nodeKey(from)
+	});
+	const invoice = await to.service.createInvoice({ quoteId: quoted.quoteId });
+	const priced = await from.service.quotePayment({
+		invoice: invoice.bolt11,
+		asset: { assetId },
+		channelId
+	});
+	const sent = await from.service.payInvoice({
+		quoteId: priced.quoteId,
+		maxAssetAmount: priced.assetAmount
+	});
+	assert.equal(sent.assetAmount, amount);
+	await until(
+		'asset payment settlement',
+		() => from.service.payment(invoice.paymentHash)?.status !== 'pending'
+	);
+	assert.equal(from.service.payment(invoice.paymentHash)?.status, 'complete');
+	await until('the invoice reads paid', () =>
+		to.service
+			.invoices()
+			.some(
+				(item) =>
+					item.paymentHash.equals(invoice.paymentHash) &&
+					item.status === 'paid' &&
+					item.receivedAssetAmount >= amount - 1n
+			)
+	);
+	await until('durable HTLC removal', () =>
+		[from, to].every(
+			(host) =>
+				host.node.getRawChannel(channelId)!.getFullState().htlcs.size === 0
+		)
+	);
+	return invoice.paymentHash;
+};
+
+/**
+ * An asset payment that stays in flight: the payee's node is asked for a
+ * hold invoice under a hash whose preimage it is never given. The service
+ * has no hold invoices of its own, so the one call it makes into its node
+ * for this invoice is given the two fields that make it one.
+ */
+const payHeld = async (
+	from: Host,
+	to: Host,
+	channelId: Buffer,
+	assetId: Buffer,
+	amount: bigint
+): Promise<Buffer> => {
+	const paymentHash = createHash('sha256').update(randomBytes(32)).digest();
+	const quoted = await to.service.quoteInvoice({
+		asset: { assetId },
+		amount,
+		peer: nodeKey(from)
+	});
+	const make = to.node.createInvoice;
+	to.node.createInvoice = (request): unknown =>
+		make.call(to.node, { ...request, hold: true, paymentHash });
+	let bolt11: string;
+	try {
+		bolt11 = (await to.service.createInvoice({ quoteId: quoted.quoteId }))
+			.bolt11;
+	} finally {
+		to.node.createInvoice = make;
+	}
+	const priced = await from.service.quotePayment({
+		invoice: bolt11,
+		asset: { assetId },
+		channelId
+	});
+	assert.equal(priced.paymentHash.equals(paymentHash), true);
+	const sent = await from.service.payInvoice({
+		quoteId: priced.quoteId,
+		maxAssetAmount: priced.assetAmount
+	});
+	assert.equal(sent.status, 'pending');
+	await until('the held HTLC is committed on both sides', () =>
+		[from, to].every((host) => {
+			const channel = host.node.getRawChannel(channelId)!;
+			return (
+				[...channel.getFullState().htlcs.values()].some(
+					(htlc) => htlc.auxiliaryAmount === amount
+				) &&
+				!channel.isAwaitingRemoteRevocation() &&
+				!channel.getFullState().needsCommitment
+			);
+		})
+	);
+	await until('the hold invoice has accepted the HTLC', () =>
+		to.node
+			.listHoldInvoices()
+			.some(
+				(held) =>
+					held.paymentHash === paymentHash.toString('hex') &&
+					held.state === 'ACCEPTED'
+			)
+	);
+	return paymentHash;
+};
+
+/** Mines until the close of a channel has brought both wallets to these balances. */
+const recovered = async (
+	label: string,
+	channelId: Buffer,
+	assetId: Buffer,
+	expected: [Host, bigint][]
+): Promise<void> => {
+	await until(
+		label,
+		async () => {
+			await mine(1);
+			for (const [host] of expected) {
+				await host.service.resume();
+				await host.service.recovery.resume(channelId);
+			}
+			for (const [host, amount] of expected)
+				if ((await assetBalance(host, assetId)) !== amount) return false;
+			return true;
+		},
+		600000
+	);
+};
+
+const check = (): boolean => {
+	const support = assetLightningSupport();
+	console.log(
+		`Asset channels: ${support.supported ? 'supported' : 'not supported'}` +
+			` (engine ${support.engineVersion ?? 'unknown'}, contract version ${
+				support.apiVersion ?? 'not stated'
+			})`
+	);
+	for (const missing of support.missing) console.log(`  missing: ${missing}`);
+	return support.supported;
+};
+
+const main = async (): Promise<void> => {
+	if (!check())
+		throw new Error(
+			'This Beignet cannot carry asset channels. Give a build that can in BEIGNET_ENGINE_TARBALL.'
+		);
+	if (process.argv.includes('--check')) return;
+	const chain = await bitcoin<{ chain: string }>('getblockchaininfo');
+	assert.equal(
+		chain.chain,
+		'regtest',
+		'This example only runs on Bitcoin regtest'
+	);
+	const directory = mkdtempSync(join(tmpdir(), 'ts-tap-lightning-'));
+	try {
+		const mnemonicA = generateMnemonic(),
+			mnemonicB = generateMnemonic();
+		let alice = await startHost(
+			'alice',
+			mnemonicA,
+			await makeWallet('lightningA', mnemonicA),
+			join(directory, 'alice.sqlite')
+		);
+		hosts.push(alice);
+		let bob = await startHost(
+			'bob',
+			mnemonicB,
+			await makeWallet('lightningB', mnemonicB),
+			join(directory, 'bob.sqlite')
+		);
+		hosts.push(bob);
+		await connect(alice, bob);
+		for (const host of hosts) {
+			const said = host.service.advertisement();
+			assert.equal(
+				said?.advertised,
+				true,
+				`${host.name} does not advertise asset channels: ${said?.reason}`
+			);
+		}
+
+		// 1. Mint.
+		await alice.adapter.minter.queue({
+			name: 'Channel credits',
+			type: asset.AssetType.Normal,
+			amount: UNITS
+		});
+		const batch = await alice.adapter.minter.finalize({ feeRate: 1 });
+		await mine();
+		const mint = await alice.adapter.minter.waitForConfirmation(batch.batchId);
+		assert.equal(mint.state, tapgarden.BatchState.Finalized);
+		const minted = (await alice.adapter.minter.listAssets()).find(
+			(record) => record.name === 'Channel credits'
+		)!;
+		const assetId = Buffer.from(minted.assetId, 'hex');
+		assert.equal(await verifiedByTapd(alice, assetId), 1);
+		console.log('1. Minted, and tapd verified the proof.');
+
+		// 2. Open, and pay both ways.
+		const first = await open(alice, bob, assetId);
+		await pay(alice, bob, first.channelId, assetId, 75n);
+		await pay(bob, alice, first.channelId, assetId, 25n);
+		assert.equal(view(alice, first.channelId)!.localAssetBalance, 950n);
+		assert.equal(view(bob, first.channelId)!.localAssetBalance, 50n);
+		console.log('2. Opened a channel and paid in both directions.');
+
+		// 3. Restart both nodes in the middle, and pay again.
+		alice = hosts[0] = await restart(alice);
+		bob = hosts[1] = await restart(bob);
+		await connect(alice, bob);
+		await until('the channel is back after both restarts', () =>
+			[alice, bob].every((host) => normal(host, first.channelId))
+		);
+		assert.equal(view(alice, first.channelId)!.localAssetBalance, 950n);
+		assert.equal(view(bob, first.channelId)!.localAssetBalance, 50n);
+		await pay(alice, bob, first.channelId, assetId, 10n);
+		await pay(bob, alice, first.channelId, assetId, 5n);
+		assert.equal(view(alice, first.channelId)!.localAssetBalance, 945n);
+		assert.equal(view(bob, first.channelId)!.localAssetBalance, 55n);
+		console.log('3. Both nodes restarted, and payments went on.');
+
+		// 4. Cooperative close.
+		await alice.service.closeChannel({ channelId: first.channelId });
+		await recovered('cooperative close', first.channelId, assetId, [
+			[alice, UNITS - CHANNEL_UNITS + 945n],
+			[bob, 55n]
+		]);
+		await verifiedByTapd(alice, assetId);
+		assert.equal(await verifiedByTapd(bob, assetId), 1);
+		console.log(
+			'4. Cooperative close returned both balances, and tapd verified them.'
+		);
+
+		// 5. A second channel, force closed with an HTLC in flight.
+		const second = await open(alice, bob, assetId);
+		await pay(alice, bob, second.channelId, assetId, 50n);
+		await payHeld(alice, bob, second.channelId, assetId, 40n);
+		await alice.service.closeChannel({
+			channelId: second.channelId,
+			force: true
+		});
+		// The 40 units in flight come back to alice when the HTLC times out:
+		// bob was never given the preimage.
+		await recovered('force close and sweeps', second.channelId, assetId, [
+			[alice, UNITS - CHANNEL_UNITS + 945n - 50n],
+			[bob, 55n + 50n]
+		]);
+		await verifiedByTapd(alice, assetId);
+		assert.equal(await verifiedByTapd(bob, assetId), 2);
+		console.log(
+			'5. Force close with an HTLC in flight was swept, and tapd verified every proof.'
+		);
+
+		// 6. A revoked commitment is punished.
+		const third = await open(alice, bob, assetId);
+		await pay(alice, bob, third.channelId, assetId, 100n);
+		const revoked = bob.node.getRawChannel(third.channelId)!;
+		const plan = revoked.prepareForceClose(revoked.getSigner());
+		assert(plan.commitmentTx, `no commitment to keep: ${plan.error}`);
+		// Bob pays 60 units back, which revokes the commitment kept above:
+		// the one in which he still holds 100.
+		await pay(bob, alice, third.channelId, assetId, 60n);
+		const before = await assetBalance(alice, assetId);
+		const breach = await bitcoin<string>('sendrawtransaction', [
+			plan.commitmentTx.toString('hex')
+		]);
+		// Everything in the channel is alice's now, bob's 40 included.
+		await recovered(
+			'justice for the revoked commitment',
+			third.channelId,
+			assetId,
+			[[alice, before + CHANNEL_UNITS]]
+		);
+		await verifiedByTapd(alice, assetId);
+		assert.equal(await assetBalance(bob, assetId), 105n);
+		console.log(
+			`6. The revoked commitment ${breach} was punished, and tapd verified the proofs.`
+		);
+
+		assert.equal(
+			(await assetBalance(alice, assetId)) + (await assetBalance(bob, assetId)),
+			UNITS
+		);
+		console.log(
+			`Gate 1 passed: all ${UNITS} units are with the two wallets, the 40 the cheater held in the channel with alice.`
+		);
+	} finally {
+		for (const host of hosts) {
+			stopHost(host);
+			await host.wallet.stop();
+		}
+		if (process.env.KEEP_LIGHTNING_REGTEST_STATE !== '1')
+			rmSync(directory, { recursive: true, force: true });
+	}
+};
+
+void main().catch((error) => {
+	console.error(error instanceof Error ? error.stack : error);
+	process.exitCode = 1;
+});

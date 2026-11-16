@@ -5,6 +5,14 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the regtest run: `npm run regtest:lightning` runs
+  `examples/lightning-regtest.ts`, two Beignet nodes with asset channels
+  through the host object: mint, open, pay both ways, restart both nodes,
+  cooperative close, force close with an HTLC in flight, tapd verifying
+  every proof, and a revoked commitment punished. The engine is taken from
+  the tarball named in `BEIGNET_ENGINE_TARBALL`; with an engine that has
+  no asset channels the run stops at the capability check. It uses the
+  Compose project `ts-tap-regtest-ln` and ports of its own.
 - Asset Lightning, the read-back after a send: a payment the engine listed
   no HTLC of was flagged `assetRecordsUnconfirmed` and its `payInvoice`
   rejected, though an engine lists nothing of a payment whose record has

@@ -24,6 +24,27 @@ executes the examples and interoperability assertions. The stack builds
 tapd from `0ab6c01c0885b7ffb850efd142b17a1eabe39439`, the exact vector pin.
 It uses Bitcoin Core 31.0, Electrs 0.10.10 and lnd v0.20.0-beta.
 
+Asset channels have a run of their own, between two Beignet nodes:
+
+```sh
+BEIGNET_ENGINE_TARBALL=/path/to/beignet-x.y.z.tgz npm run regtest:lightning
+```
+
+It mints, opens a channel through the host object of
+`@ts-tap/beignet/lightning`, pays in both directions, restarts both nodes
+in the middle, closes cooperatively, force closes a second channel with an
+HTLC in flight, has tapd verify the proof of every unit after each close,
+and punishes a revoked commitment on a third channel
+(`examples/lightning-regtest.ts`). The engine is the tarball named in
+`BEIGNET_ENGINE_TARBALL`, installed into a scratch directory and never
+into the repository; without the variable the installed engine is used,
+and the run stops at the capability check, before any container starts,
+when that engine has no asset channels. The stack runs under the Compose
+project `ts-tap-regtest-ln` with ports of its own (`TAP_BITCOIND_PORT`
+18743, `TAP_ELECTRUM_PORT` 60701, `TAPD_REST_PORT` 18389, `TAPD_RPC_PORT`
+10329), reuses a tapd image built for the default project, and removes its
+volumes when the run passes.
+
 tapd has a WebSocket routing defect, at the pinned commit and on upstream
 `main`. Its REST proxy is not told that mailbox receipt is bidirectional, so
 it closes the request after the initial message, before the client can
@@ -647,8 +668,8 @@ the peer has committed. The proofs the peer is offered carry the transaction
 without its witnesses, as tapd's do, every input of a funding transaction
 must be a witness spend so its ID cannot change, and a peer that offers
 proofs with witnesses in them before a commitment is refused. The signed
-transaction is handed to the engine alone, which keeps it until the peer's
-signature is stored.
+transaction stays with this wallet, which publishes it once the peer's
+signature is stored; the engine is shown it without a witness.
 
 Before that point an open that fails, or that `cancelChannel` gives up, is
 ended and its inputs released, whatever was signed here. `resume()` does the
