@@ -76,11 +76,14 @@ jobs:
         with:
           # The tapd pin's Go version; the scripts refuse any other.
           go-version: 1.27.3
-          cache-dependency-path: scripts/allocation-check/go.sum
+          cache-dependency-path: |
+            scripts/allocation-check/go.sum
+            scripts/lightning-check/go.sum
 
       - run: npm ci
       - run: npm run build
       - run: npm run check:uri
       - run: npm run fixtures:allocation
-      - name: Check the allocation fixture is current
+      - run: npm run fixtures:lightning
+      - name: Check the Go fixtures are current
         run: git diff --exit-code -- tests/fixtures

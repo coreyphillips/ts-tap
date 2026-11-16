@@ -26,6 +26,7 @@ const AREAS: Record<string, string[]> = {
 	proof: ['PROOF'],
 	script: ['SCRIPT'],
 	store: ['STORE'],
+	tapchannelmsg: ['TAPCHANNELMSG'],
 	tapfreighter: ['TAPFREIGHTER'],
 	tapgarden: ['TAPGARDEN'],
 	tappsbt: ['TAPPSBT'],

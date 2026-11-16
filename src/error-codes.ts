@@ -8,6 +8,7 @@ import { WalletErrorCode } from './errors';
 import { MssmtErrorCode } from './mssmt/errors';
 import { ProofErrorCode } from './proof/errors';
 import { StoreConformanceErrorCode } from './store/conformance';
+import { TapchannelmsgErrorCode } from './tapchannelmsg/errors';
 import { TapfreighterErrorCode } from './tapfreighter/errors';
 import { TapgardenErrorCode } from './tapgarden/errors';
 import { TappsbtErrorCode } from './tappsbt/errors';
@@ -35,6 +36,7 @@ export const ERROR_CODE_TABLES = {
 	proof: ProofErrorCode,
 	script: ScriptErrorCode,
 	store: { Conformance: StoreConformanceErrorCode },
+	tapchannelmsg: TapchannelmsgErrorCode,
 	tapfreighter: TapfreighterErrorCode,
 	tapgarden: TapgardenErrorCode,
 	tappsbt: TappsbtErrorCode,

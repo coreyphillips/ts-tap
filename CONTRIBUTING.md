@@ -31,10 +31,11 @@ Every checked-in test file can be rebuilt:
 | --- | --- | --- |
 | `tests/testdata/*` | `npm run fixtures:testdata` | Network |
 | `tests/fixtures/allocation-tapscript-go.json` | `npm run fixtures:allocation` | Docker, or `TAP_GO` set to Go 1.27.3 |
+| `tests/fixtures/tapchannelmsg/*` | `npm run fixtures:lightning` | Network, and Docker or `TAP_GO` set to Go 1.27.3 |
 
-Both pin taproot-assets commit `0ab6c01c0885b7ffb850efd142b17a1eabe39439`,
-and both should leave `git status` clean. CI regenerates the allocation fixture
-with Go and fails if it changes. Do not edit these files by hand.
+All three pin taproot-assets commit `0ab6c01c0885b7ffb850efd142b17a1eabe39439`,
+and all should leave `git status` clean. CI regenerates the Go fixtures and
+fails if one changes. Do not edit these files by hand.
 
 `fixtures:testdata` copies the vendored vectors from the commit named in
 [`tests/testdata/README.md`](tests/testdata/README.md). To move the pin, pass
@@ -44,6 +45,14 @@ the new commit as an argument, then update that README and the digests in
 `fixtures:allocation` runs [`scripts/allocation-check`](scripts/allocation-check)
 against the tapd module required in its `go.mod`. That version must match
 `TAPD_COMMIT` in `docker/tapd.Dockerfile`; the script refuses to run if not.
+
+`fixtures:lightning` rebuilds the asset Lightning fixtures. Files that are
+copies of upstream test data are fetched from the pinned commit, and the rest
+are printed by the Go programs in
+[`scripts/lightning-check`](scripts/lightning-check), one package per fixture,
+under the same `go.mod` rule. A fixture set's name as an argument rebuilds
+that set alone, and `TAP_GO_MODCACHE` names a directory to keep Go's module
+cache in between Docker runs.
 
 ## Regtest stack
 
