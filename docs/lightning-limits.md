@@ -189,10 +189,24 @@ more has passed (`invoiceRetentionSeconds`).
 
 ## With an upstream peer
 
-An upstream peer is a node that runs lnd with tapd. The messages a wallet
-and such a peer exchange for a quote were read field for field against
-tapd at the commit this library pins, and they are the same on both sides.
-What differs is what the peer does with them:
+An upstream peer is a node that runs lnd with tapd. Its channels differ
+from a channel between two Beignet nodes in two ways:
+
+- **It signs HTLCs the older way.** Such a peer does not advertise fixed
+  HTLC outputs. The engine refuses an asset channel with it unless the
+  wallet allows that peer, which the host does by the peer's public key
+  (`allowLegacyHtlcSignatures`). A peer that does advertise fixed HTLC
+  outputs is never treated the older way, and a channel keeps the way it
+  was opened in.
+- **Both sides wait the same time after a force close.** Upstream signs
+  the second-level HTLC transactions of both sides with one CSV delay, so
+  a channel opened the older way has the same delay on both sides. The
+  host picks it per peer within `legacyCsvDelay`, and it is never shorter
+  than the delay the engine is configured with.
+
+The messages a wallet and such a peer exchange for a quote were read field
+for field against tapd at the commit this library pins, and they are the
+same on both sides. What differs is what the peer does with them:
 
 - **The peer needs a price oracle.** Without one it refuses every quote
   request, and the wallet reports `ERR_BEIGNET_LN_NO_QUOTE`.
@@ -230,4 +244,10 @@ is sent are checked byte for byte against upstream's own test data. Nothing
 of it has run against a build of the engine with auxiliary channels yet,
 and no channel has been opened with an upstream peer by this library. The
 two runs that will show it, `npm run regtest:lightning` between two Beignet
-nodes and the run against an upstream peer, both wait for that build.
+nodes and `npm run regtest:lightning:upstream` against an upstream peer,
+both wait for that build.
+
+After a force close of a channel with an upstream peer, the upstream node
+has to be told of the commitment before it can spend its side. The step
+that prepares this is written and its refusals are tested, but it is not
+part of the package until it has run to the end against such a node.

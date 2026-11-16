@@ -5,6 +5,9 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Docs: `docs/lightning-limits.md` says what differs in a channel with an
+  upstream peer: HTLCs signed the older way for a peer the wallet allows,
+  and one CSV delay for both sides.
 - Asset Lightning, upstream: what the import of a commitment for an
   upstream node refuses has a code, `ERR_BEIGNET_LN_UPSTREAM_IMPORT_STATE`,
   `ERR_BEIGNET_LN_UPSTREAM_IMPORT_HISTORY` or
