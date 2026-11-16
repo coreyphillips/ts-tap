@@ -8,7 +8,9 @@
     // into a native ESM import in the emitted code.
     "moduleResolution": "bundler",
     "sourceMap": true,
-    // Embed the sources: src/ is not part of the published packages.
+    // Embed the sources, so a local build can be debugged without src/.
+    // `npm run pack:release` turns this off: a release tarball carries no
+    // source text.
     "inlineSources": true,
     "rootDir": "./src",
     "declarationDir": "./dist/types",
