@@ -291,11 +291,18 @@ describe('the asset Lightning host', () => {
 			fundingSatoshis: 100_000n,
 			reserveSatoshis: 1000n,
 			localAssetBalance: 5n,
-			remoteAssetBalance: 0n,
+			// The two balances add up to what the channel is funded with.
+			remoteAssetBalance: 295n,
 			reserved: 0n,
 			recovery: 'none',
 			decimalDisplay: 2,
 			fundingTxid: '07'.repeat(32)
+		});
+		expect(held.assets).to.have.length(1);
+		expect(held.assets[0]).to.deep.include({
+			amount: 300n,
+			local: 5n,
+			remote: 295n
 		});
 		expect(held.channelId!.equals(channel.info.channelId)).to.equal(true);
 		expect(held.peer.equals(KEY)).to.equal(true);

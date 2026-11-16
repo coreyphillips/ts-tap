@@ -11,6 +11,9 @@ import { encodeAssetFunding } from '../src/lightning-channel';
 import type { IAuxiliaryIncomingHtlc } from '../src/lightning-engine';
 import {
 	AssetPayments,
+	fewestInvoiceUnits,
+	requireFineRate,
+	unitsAfterRoundTrip,
 	type AssetPaymentsOptions
 } from '../src/lightning-payments';
 import {
@@ -238,6 +241,53 @@ describe('what the engine is told about an incoming HTLC', () => {
 		expect(exact.value(htlc({ customRecords: carrying(500n) }))).to.equal(
 			exact.face
 		);
+	});
+
+	it('never takes fewer units than the invoiced amount less one, however coarse the rate the invoice fixed', () => {
+		// 2,500.001 units a millisatoshi: 5,000 units have a face of one
+		// millisatoshi, and so have 2,501. The face says nothing of the amount.
+		const coarse = { coefficient: 250_000_100_000_000n, scale: 0 };
+		expect(setup({}, coarse).face).to.equal(1n);
+		for (const units of [2499n, 2500n, 2501n, 3000n, 4998n])
+			expect(
+				codeOf(() =>
+					setup({}, coarse).value(htlc({ customRecords: carrying(units) }))
+				),
+				`${units} units`
+			).to.equal('ERR_BEIGNET_LN_PAYMENT');
+		for (const units of [4999n, 5000n]) {
+			const fresh = setup({}, coarse);
+			expect(
+				fresh.value(htlc({ customRecords: carrying(units) })),
+				`${units} units`
+			).to.equal(fresh.face);
+		}
+	});
+
+	it('says how few units settle an invoice, and which rates are too coarse for an amount', () => {
+		expect(unitsAfterRoundTrip(5000n, NOMINAL_ASSET_RATE)).to.equal(5000n);
+		expect(fewestInvoiceUnits(5000n, NOMINAL_ASSET_RATE)).to.equal(5000n);
+		expect(() => requireFineRate(5000n, NOMINAL_ASSET_RATE)).not.to.throw();
+		// A rate that rounds a payer down by one unit is fine, and one is all.
+		const rounding = { coefficient: 6_500_000n, scale: 0 };
+		expect(unitsAfterRoundTrip(500n, rounding)).to.equal(499n);
+		expect(fewestInvoiceUnits(500n, rounding)).to.equal(499n);
+		expect(() => requireFineRate(500n, rounding)).not.to.throw();
+		const coarse = { coefficient: 250_000_100_000_000n, scale: 0 };
+		expect(unitsAfterRoundTrip(5000n, coarse)).to.equal(2500n);
+		expect(fewestInvoiceUnits(5000n, coarse)).to.equal(4999n);
+		expect(codeOf(() => requireFineRate(5000n, coarse))).to.equal(
+			'ERR_BEIGNET_LN_RATE_TOO_COARSE'
+		);
+		// An amount worth less than a millisatoshi comes back as nothing.
+		expect(unitsAfterRoundTrip(2000n, coarse)).to.equal(0n);
+		expect(codeOf(() => requireFineRate(2000n, coarse))).to.equal(
+			'ERR_BEIGNET_LN_RATE_TOO_COARSE'
+		);
+		// Two units that come back as one are within the one unit of rounding.
+		const half = { coefficient: 150_000_000_000n, scale: 0 };
+		expect(unitsAfterRoundTrip(2n, half)).to.equal(1n);
+		expect(() => requireFineRate(2n, half)).not.to.throw();
 	});
 
 	it('refuses asset records that carry no amount or no quote', () => {

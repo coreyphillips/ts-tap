@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { asset, proof, type tapgarden } from 'ts-tap';
+import { assetLightningBackup } from '../src/lightning';
 import {
 	codeOf,
 	innards,
@@ -9,7 +10,8 @@ import {
 	startedService,
 	tick,
 	withAssetEngine,
-	type Started
+	type Started,
+	rejection
 } from './lightning-fakes';
 
 const ID = Buffer.alloc(32, 0x42);
@@ -46,6 +48,17 @@ const B: asset.OutPoint = { hash: Buffer.alloc(32, 8), index: 0 };
 const FUNDING = tx([A, B], 1);
 /** Another transaction that takes one of them. */
 const OTHER = tx([A], 2);
+
+/** What a backup carries of the funding transaction to rebuild its change from. */
+const CHANGE_ROW = 'tap/ln/tap/channel/v1/funding-change/' + ID.toString('hex');
+const CHANGE = {
+	version: 1,
+	pendingChannelId: ID.toString('hex'),
+	fundingTxid: display(proof.txid(FUNDING)),
+	stxo: true,
+	template: '{}',
+	packets: []
+};
 
 type Spent = { transaction: proof.MsgTx; height: number };
 /** A chain the test moves: what spent each outpoint, and the tip. */
@@ -106,6 +119,8 @@ describe('a funding that cannot confirm, and a reservation with no flow', () => 
 					terms,
 					initiator: true,
 					phase: 'broadcast',
+					// The peer signed: a broadcast funding is past the point of no return.
+					commitmentState: Buffer.alloc(1),
 					fundingOutputs: [],
 					signedAnchor: FUNDING
 				},
@@ -277,6 +292,189 @@ describe('a funding that cannot confirm, and a reservation with no flow', () => 
 		});
 	});
 
+	describe('reclaimFundingInputs, the way out for a funding that will not confirm', () => {
+		const terms = {
+			peer: KEY,
+			pendingChannelId: ID,
+			assets: [{ assetId: Buffer.from(ASSET, 'hex'), amount: 5n }]
+		};
+		/** The Bitcoin input the wallet froze for the funding: the second of its two. */
+		const CONFLICT = tx([B], 7);
+		interface Stuck extends Started {
+			chain: Chain;
+			held: Record<string, unknown>;
+			flow: Record<string, unknown>;
+			published: proof.MsgTx[];
+			reclaims: unknown[][];
+			abandons: unknown[];
+		}
+		const stuck = (reclaim: proof.MsgTx | false = CONFLICT): Stuck => {
+			const started = startedService();
+			const made: Stuck = {
+				...started,
+				chain: withChain(started),
+				held: {
+					terms,
+					stage: 'offered',
+					fundingSatoshis: 100_000n,
+					inputs: [{ assetId: ASSET, amount: '5' }],
+					packets: [],
+					signedAnchor: FUNDING
+				},
+				flow: {
+					terms,
+					initiator: true,
+					phase: 'broadcast',
+					commitmentState: Buffer.alloc(1),
+					fundingOutputs: [],
+					signedAnchor: FUNDING
+				},
+				published: [],
+				reclaims: [],
+				abandons: []
+			};
+			const { funding, fundingWallet } = innards(started.service);
+			funding.list = (): unknown[] => [made.flow];
+			funding.resume = async (): Promise<void> => undefined;
+			fundingWallet.list = (): unknown[] => [made.held];
+			fundingWallet.abandon = async (
+				_id: Buffer,
+				given: { reason: string }
+			): Promise<unknown> => {
+				made.abandons.push(given);
+				made.held = {
+					...made.held,
+					stage: 'cancelled',
+					abandoned: given.reason
+				};
+				made.flow = { ...made.flow, phase: 'failed', error: given.reason };
+				return made.held;
+			};
+			Object.assign(started.wallet.freighter, {
+				reconcile: async (): Promise<unknown[]> => []
+			});
+			Object.assign(started.wallet.anchor, {
+				broadcast: async (transaction: proof.MsgTx): Promise<void> => {
+					made.published.push(transaction);
+				},
+				...(reclaim
+					? {
+							reclaimFunding: async (
+								...args: unknown[]
+							): Promise<{ transaction: proof.MsgTx; fee: bigint }> => {
+								made.reclaims.push(args);
+								return { transaction: reclaim, fee: 420n };
+							}
+						}
+					: {})
+			});
+			return made;
+		};
+		const look = async (made: Stuck): Promise<void> => {
+			await made.service.resume();
+			await tick();
+		};
+		const call = (made: Stuck, feeRate = 9): Promise<unknown> =>
+			made.service.reclaimFundingInputs({ pendingChannelId: ID, feeRate });
+
+		it('publishes a spend of a funding input back to the wallet, and releases nothing by itself', async () => {
+			const made = stuck();
+			const result = (await call(made)) as {
+				txid: Buffer;
+				transaction: proof.MsgTx;
+				feeSat: bigint;
+			};
+			expect(made.reclaims).to.deep.equal([[OWNER, 9]]);
+			expect(made.published).to.deep.equal([CONFLICT]);
+			expect(result.txid.equals(proof.txid(CONFLICT))).to.equal(true);
+			expect(result.feeSat).to.equal(420n);
+			expect(made.abandons).to.deep.equal([]);
+			const [view] = made.service.channels();
+			expect(view).to.deep.include({ signed: true, phase: 'broadcast' });
+			expect(view.fundingReservation).to.equal(OWNER);
+		});
+
+		it('ends the open once the conflicting spend is buried: the first order of confirmation', async () => {
+			const made = stuck();
+			await call(made);
+			// In the mempool, then short of the depth: the funding could still win.
+			for (const height of [0, 96]) {
+				made.chain.spent.set(point(B), { transaction: CONFLICT, height });
+				await look(made);
+				expect(made.abandons).to.deep.equal([]);
+			}
+			made.chain.tip = 101;
+			await look(made);
+			expect(made.abandons).to.have.length(1);
+			const [view] = made.service.channels();
+			expect(view).to.deep.include({ phase: 'failed', engine: 'absent' });
+			expect(view.error).to.contain('cannot confirm');
+			expect(view.error).to.contain(display(proof.txid(CONFLICT)));
+			// Ended: there is nothing left to spend back.
+			expect(await rejection(call(made))).to.equal('ERR_BEIGNET_LN_FUNDING');
+			expect(made.published).to.have.length(1);
+		});
+
+		it('changes nothing when the funding transaction confirms instead: the other order', async () => {
+			const made = stuck();
+			await call(made);
+			// The funding transaction took both inputs, and is buried.
+			made.chain.spent.set(point(A), { transaction: FUNDING, height: 90 });
+			made.chain.spent.set(point(B), { transaction: FUNDING, height: 90 });
+			await look(made);
+			made.chain.tip = 200;
+			await look(made);
+			expect(made.abandons).to.deep.equal([]);
+			const [view] = made.service.channels();
+			expect(view).to.deep.include({ signed: true, phase: 'broadcast' });
+			expect(view.fundingReservation).to.equal(OWNER);
+			// And it is refused from here on: the funding is confirmed.
+			expect(await rejection(call(made))).to.equal('ERR_BEIGNET_LN_FUNDING');
+			expect(made.published).to.have.length(1);
+		});
+
+		it('is refused while the funding is confirmed, unsigned, ended or unknown, and publishes nothing', async () => {
+			const confirmed = stuck();
+			confirmed.held = { ...confirmed.held, stage: 'confirmed' };
+			const active = stuck();
+			active.flow = { ...active.flow, phase: 'active' };
+			const mined = stuck();
+			mined.chain.spent.set(point(A), { transaction: FUNDING, height: 100 });
+			const unsigned = stuck();
+			unsigned.held = { ...unsigned.held, signedAnchor: undefined };
+			const ended = stuck();
+			ended.held = { ...ended.held, stage: 'cancelled' };
+			const unable = stuck(false);
+			// A wallet that answers with a transaction that conflicts with nothing.
+			const stray = stuck(tx([{ hash: Buffer.alloc(32, 3), index: 0 }], 8));
+			for (const made of [
+				confirmed,
+				active,
+				mined,
+				unsigned,
+				ended,
+				unable,
+				stray
+			]) {
+				expect(await rejection(call(made))).to.equal('ERR_BEIGNET_LN_FUNDING');
+				expect(made.published).to.deep.equal([]);
+			}
+			// In the mempool is not confirmed: the spend is still made.
+			const pending = stuck();
+			pending.chain.spent.set(point(A), { transaction: FUNDING, height: 0 });
+			await call(pending);
+			expect(pending.published).to.have.length(1);
+			const unknown = stuck();
+			unknown.held = {
+				...unknown.held,
+				terms: { ...terms, pendingChannelId: CHANNEL }
+			};
+			expect(await rejection(call(unknown))).to.equal(
+				'ERR_BEIGNET_LN_UNKNOWN_CHANNEL'
+			);
+		});
+	});
+
 	describe('settleFundingReservations', () => {
 		const record = (
 			anchor: asset.OutPoint,
@@ -356,23 +554,73 @@ describe('a funding that cannot confirm, and a reservation with no flow', () => 
 			expect((await assets.listAssets())[0].reservedBy).to.equal('parcel-1');
 		});
 
-		it('releases a reservation whose anchors nothing has spent', async () => {
-			const made = await restored();
+		it('releases a reservation whose anchors nothing has spent, when no funding transaction is on record', async () => {
+			const made = await restored(false);
 			const [report, ...rest] = await made.service.settleFundingReservations();
 			expect(rest).to.deep.equal([]);
 			expect(report).to.deep.include({
 				reservation: OWNER,
-				outcome: 'released',
-				fundingTxid: display(proof.txid(FUNDING))
+				outcome: 'released'
 			});
 			expect(report.pendingChannelId.equals(ID)).to.equal(true);
-			expect(report.channelId!.equals(CHANNEL)).to.equal(true);
+			expect(report.fundingTxid).to.equal(undefined);
 			expect(report.assets).to.deep.equal([
 				{ assetId: Buffer.from(ASSET, 'hex'), amount: 7n }
 			]);
 			expect(await made.reserved()).to.deep.equal([]);
 			expect((await made.all()).every((item) => !item.spent)).to.equal(true);
 			// Settled: a second run finds nothing.
+			expect(await made.service.settleFundingReservations()).to.deep.equal([]);
+		});
+
+		it('keeps a reservation whose funding transaction is on record while nothing has spent its inputs: it can still confirm', async () => {
+			// On record through the channel as it was last seen, or through
+			// what a backup carries to rebuild the funding's change.
+			const seen = await restored();
+			const signedOnly = await restored(false);
+			signedOnly.backend.set(CHANGE_ROW, JSON.stringify(CHANGE));
+			for (const made of [seen, signedOnly]) {
+				for (let run = 0; run < 2; run++) {
+					const [report, ...rest] =
+						await made.service.settleFundingReservations();
+					expect(rest).to.deep.equal([]);
+					expect(report).to.deep.include({
+						outcome: 'kept',
+						fundingTxid: display(proof.txid(FUNDING))
+					});
+					expect(report.reason).to.contain('may still confirm');
+				}
+				expect(await made.reserved()).to.have.length(2);
+			}
+		});
+
+		it('releases it on the one proof that the funding cannot confirm: an anchor spent by another transaction, buried', async () => {
+			const made = await restored();
+			let reconciles = 0;
+			Object.assign(made.wallet.freighter, {
+				reconcile: async (): Promise<unknown[]> => {
+					reconciles++;
+					return [];
+				}
+			});
+			// In the mempool, then one block short: it proves nothing yet.
+			for (const height of [0, 96]) {
+				made.chain.spent.set(point(A), { transaction: OTHER, height });
+				const [waiting] = await made.service.settleFundingReservations();
+				expect(waiting.outcome).to.equal('kept');
+				expect(waiting.reason).to.contain('not buried deep enough');
+				expect(await made.reserved()).to.have.length(2);
+			}
+			expect(reconciles).to.equal(0);
+			made.chain.tip = 101;
+			const [report, ...rest] = await made.service.settleFundingReservations();
+			expect(rest).to.deep.equal([]);
+			expect(report.outcome).to.equal('released');
+			expect(report.reason).to.contain('cannot confirm');
+			expect(report.reason).to.contain(display(proof.txid(OTHER)));
+			expect(await made.reserved()).to.deep.equal([]);
+			// The anchor the other transaction took is for reconcile to find.
+			expect(reconciles).to.equal(1);
 			expect(await made.service.settleFundingReservations()).to.deep.equal([]);
 		});
 
@@ -397,6 +645,9 @@ describe('a funding that cannot confirm, and a reservation with no flow', () => 
 				{ assetId: Buffer.from(ASSET, 'hex'), amount: 2n }
 			]);
 			expect(report.reason).to.equal(undefined);
+			// No record of the funding transaction came with the backup, so
+			// its outputs could not be rebuilt, and the report says so.
+			expect(report.changeRestored).to.equal(false);
 			expect(await made.reserved()).to.deep.equal([]);
 			expect((await made.all()).every((item) => item.spent)).to.equal(true);
 			// The units are the channel's, which the engine does not hold.
@@ -410,13 +661,6 @@ describe('a funding that cannot confirm, and a reservation with no flow', () => 
 
 		it('keeps what it cannot judge, with the reason', async () => {
 			const cases: [string, Restored, string][] = [];
-			const other = await restored();
-			both(other, { transaction: OTHER, height: 10 });
-			cases.push([
-				'another',
-				other,
-				'is not the funding transaction on record'
-			]);
 			const unknown = await restored(false);
 			both(unknown, { transaction: FUNDING, height: 10 });
 			cases.push(['no look', unknown, 'no funding transaction is on record']);
@@ -447,6 +691,83 @@ describe('a funding that cannot confirm, and a reservation with no flow', () => 
 					name
 				).to.equal(false);
 			}
+		});
+
+		it('brings the outputs of the funding transaction back with what the backup carried of it, in the write that marks the inputs spent', async () => {
+			const made = await restored();
+			made.backend.set(CHANGE_ROW, JSON.stringify(CHANGE));
+			const calls: unknown[][] = [];
+			let fault: Error | undefined = new Error('the proof store is away');
+			innards(made.service).fundingWallet.restoreTransition = async (
+				...args: unknown[]
+			): Promise<unknown[]> => {
+				calls.push(args);
+				if (fault) throw fault;
+				// As the wallet does: inputs spent and outputs stored, one write.
+				const stores = made.wallet.stores;
+				expect(
+					await stores.commitAssetTransition!({
+						reservationId: OWNER,
+						inputs: await made.reserved(),
+						outputs: [
+							{
+								record: {
+									...record({ hash: proof.txid(FUNDING), index: 1 }, '2'),
+									anchorOutPoint: `${display(proof.txid(FUNDING))}:1`
+								},
+								file: Buffer.from('a proof file')
+							}
+						]
+					})
+				).to.equal(true);
+				return [];
+			};
+			both(made, { transaction: FUNDING, height: 95 });
+			// Not while it cannot be done: nothing is marked spent without it.
+			const [failed] = await made.service.settleFundingReservations();
+			expect(failed.outcome).to.equal('kept');
+			expect(failed.reason).to.contain('the proof store is away');
+			expect(await made.reserved()).to.have.length(2);
+			expect(made.backend.rows.has(CHANGE_ROW)).to.equal(true);
+			fault = undefined;
+			const [report, ...rest] = await made.service.settleFundingReservations();
+			expect(rest).to.deep.equal([]);
+			expect(report).to.deep.include({
+				outcome: 'moved',
+				changeRestored: true,
+				fundingTxid: display(proof.txid(FUNDING))
+			});
+			expect(report.change).to.deep.equal([
+				{ assetId: Buffer.from(ASSET, 'hex'), amount: 2n }
+			]);
+			// Called with the record, the transaction as the chain has it, and
+			// the depth the wallet takes as final.
+			expect(calls[1][0]).to.deep.equal(CHANGE);
+			expect(
+				proof.txid(calls[1][1] as proof.MsgTx).equals(proof.txid(FUNDING))
+			).to.equal(true);
+			expect(calls[1][2]).to.equal(6);
+			const all = await made.all();
+			expect(all.filter((item) => !item.spent)).to.have.length(1);
+			expect(all.find((item) => !item.spent)).to.include({
+				amount: '2',
+				anchorOutPoint: `${display(proof.txid(FUNDING))}:1`
+			});
+			expect(made.backend.rows.has(CHANGE_ROW)).to.equal(false);
+			expect(await made.service.settleFundingReservations()).to.deep.equal([]);
+		});
+
+		it('carries what rebuilds a funding change in the backup, and nothing else new', () => {
+			const started = startedService();
+			started.backend.set(CHANGE_ROW, JSON.stringify(CHANGE));
+			started.backend.set(
+				'tap/ln/tap/channel/v1/sent/' + 'ab'.repeat(32),
+				'{}'
+			);
+			const backup = assetLightningBackup(started.store);
+			expect(backup.rows.map((row) => row.key)).to.deep.equal([
+				'tap/channel/v1/funding-change/' + ID.toString('hex')
+			]);
 		});
 
 		it('leaves a reservation to its flow while the wallet has one', async () => {

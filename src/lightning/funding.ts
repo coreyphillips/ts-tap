@@ -98,6 +98,8 @@ interface StoredFunding {
 	};
 	signedAnchor?: string;
 	commitmentState?: string;
+	/** Ended for good by `giveUp`: no commitment of the peer revives it. */
+	givenUp?: boolean;
 	ack?: boolean;
 	outbox: StoredWire[];
 	error?: string;
@@ -229,8 +231,53 @@ const snapshot = (record: StoredFunding): FundingSnapshot => ({
 	commitmentState: record.commitmentState
 		? unhex(record.commitmentState)
 		: undefined,
+	...(record.givenUp ? { givenUp: true } : {}),
 	error: record.error
 });
+
+/**
+ * Whether a script signature is the one push of a witness program, as an
+ * input nested in P2SH carries. It holds no signature.
+ */
+export const nestedWitnessProgram = (script: Buffer): boolean =>
+	(script.length === 23 &&
+		script[0] === 0x16 &&
+		script[1] === 0x00 &&
+		script[2] === 0x14) ||
+	(script.length === 35 &&
+		script[0] === 0x22 &&
+		script[1] === 0x00 &&
+		script[2] === 0x20);
+
+/**
+ * `tx` with the witness of every input removed. Its ID is the ID of `tx`.
+ * This is what a peer is shown of a funding transaction before it has
+ * signed a commitment: with the witnesses it could publish the transaction
+ * and never sign.
+ */
+export const withoutWitnesses = (tx: MsgTx): MsgTx => ({
+	...tx,
+	txIn: tx.txIn.map((input) => ({ ...input, witness: [] })),
+	txOut: tx.txOut.map((output) => ({ ...output }))
+});
+
+/**
+ * Refuses a funding transaction with an input that is not a witness spend.
+ * Such an input is signed in its script signature, which is part of the
+ * transaction ID: the ID the channel is built on could change, and the
+ * signature could not be kept from the peer.
+ */
+const requireWitnessInputs = (tx: MsgTx, code: TapErrorCode): void => {
+	if (
+		!tx.txIn.length ||
+		tx.txIn.some(
+			(input) =>
+				input.signatureScript.length > 0 &&
+				!nestedWitnessProgram(input.signatureScript)
+		)
+	)
+		fail(code, 'every input of a funding transaction must be a witness spend');
+};
 
 /**
  * Durable custom-message funding negotiation for a native Lightning host.
@@ -976,6 +1023,17 @@ export class FundingController {
 						E.InvalidState,
 						'funding proofs arrived before native channel negotiation'
 					);
+				// Nothing is committed yet. A funder shows its transaction without
+				// witnesses here, as tapd does, which builds these proofs over
+				// the unsigned transaction.
+				for (const output of message.message.fundingOutputs) {
+					if (output.proof.anchorTx.txIn.some((input) => input.witness.length))
+						fail(
+							E.InvalidProof,
+							'funding proofs carry transaction witnesses before any commitment'
+						);
+					requireWitnessInputs(output.proof.anchorTx, E.InvalidProof);
+				}
 				await this.validateSuffixes(record, message.message.fundingOutputs);
 				record.fundingOutputs = hex(
 					encodeAssetOutputList(message.message.fundingOutputs)
@@ -1036,6 +1094,13 @@ export class FundingController {
 			confirmed
 		);
 	}
+	/**
+	 * Sends the funding proofs to the peer and keeps the signed transaction.
+	 * The proofs must carry the transaction without its witnesses: the peer
+	 * has signed no commitment yet, and a transaction it could publish would
+	 * put the assets and the funding amount in an output nothing can spend
+	 * back. The signed transaction leaves through `broadcast` only.
+	 */
 	async sendFundingCreated(
 		id: Buffer,
 		funding: { outputs: readonly AssetOutput[]; signedAnchor: MsgTx }
@@ -1069,11 +1134,19 @@ export class FundingController {
 				);
 			if (
 				!signedAnchor.txIn.length ||
-				signedAnchor.txIn.some(
-					(input) => !input.witness.length && !input.signatureScript.length
-				)
+				signedAnchor.txIn.some((input) => !input.witness.length)
 			)
 				fail(E.InvalidState, 'funding transaction is not signed');
+			requireWitnessInputs(signedAnchor, E.InvalidState);
+			if (
+				outputs.some((output) =>
+					output.proof.anchorTx.txIn.some((input) => input.witness.length)
+				)
+			)
+				fail(
+					E.InvalidState,
+					'funding proofs must not carry the witnesses of the funding transaction'
+				);
 			record.signedAnchor = hex(encodeTx(signedAnchor));
 			record.fundingOutputs = hex(encodeAssetOutputList(outputs));
 			record.phase = 'funding-created';
@@ -1098,6 +1171,11 @@ export class FundingController {
 			fail(E.InvalidState, 'recoverable native commitment state is required');
 		await this.exclusive(() => {
 			const record = this.load(id);
+			if (record.givenUp)
+				fail(
+					E.InvalidState,
+					'the funding was given up and its inputs released'
+				);
 			if (!record.fundingOutputs)
 				fail(E.InvalidState, 'funding suffixes have not been validated');
 			const anchor = decodeAssetOutputList(unhex(record.fundingOutputs!))[0]
@@ -1129,6 +1207,7 @@ export class FundingController {
 			const record = this.load(id);
 			if (
 				!record.initiator ||
+				record.givenUp ||
 				!record.signedAnchor ||
 				!record.commitmentState ||
 				!['committed', 'broadcasting', 'broadcast'].includes(record.phase)
@@ -1215,6 +1294,41 @@ export class FundingController {
 			fundedAssets: decodeAssetOutputList(unhex(record.fundingOutputs)),
 			decimalDisplay: record.terms.decimalDisplay,
 			groupKey: record.terms.groupKey ? unhex(record.terms.groupKey) : undefined
+		});
+	}
+	/**
+	 * Whether the peer's commitment is on record for the flow. From then on
+	 * the funding transaction may be published, and the flow is not given up.
+	 */
+	committed(id: Buffer): boolean {
+		const record = this.load(id);
+		return !!record.commitmentState || binding.includes(record.phase);
+	}
+	/**
+	 * Ends a flow for good, in any phase before the peer's commitment is on
+	 * record, whatever was signed locally. Refused afterwards. The caller
+	 * releases what the flow reserved: nothing of the funding transaction
+	 * has left with a witness, so nobody else can publish it, and the host
+	 * must see that its own engine no longer can. A commitment arriving
+	 * later is refused. Nothing is sent to the peer.
+	 */
+	async giveUp(id: Buffer, reason: string): Promise<void> {
+		await this.exclusive(() => {
+			const record = this.load(id);
+			if (record.givenUp) return;
+			if (record.commitmentState || binding.includes(record.phase))
+				fail(
+					E.InvalidState,
+					'the peer committed to this funding: it can no longer be given up'
+				);
+			record.givenUp = true;
+			if (record.phase !== 'rejected' && record.phase !== 'failed') {
+				record.phase = 'failed';
+				record.error = reason;
+			}
+			record.streams = [];
+			record.outbox = [];
+			this.save(record);
 		});
 	}
 	/** Permanently stop an accepted proposal before funding negotiation or signing. */

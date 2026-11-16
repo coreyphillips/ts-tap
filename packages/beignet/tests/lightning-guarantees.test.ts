@@ -4,7 +4,6 @@ import { join } from 'path';
 import { asset, proof } from 'ts-tap';
 import * as entry from '../src/lightning';
 import { encodeAssetFunding } from '../src/lightning-channel';
-import { native } from '../src/lightning-engine';
 import {
 	codeOf,
 	fakeBackend,
@@ -20,8 +19,6 @@ import {
 } from './lightning-fakes';
 
 const PEER = KEY.toString('hex');
-const HASH = Buffer.alloc(32, 4);
-const ROWS = 'tap/ln/tap/channel/v1/';
 const fetchProvenance = async (): Promise<never> => {
 	throw new Error('not reached in this test');
 };
@@ -60,157 +57,6 @@ describe('what the host of the Lightning entry can rely on', () => {
 	afterEach(() => restore());
 
 	const start = startedService;
-	const sentRow = (over: object = {}): string =>
-		JSON.stringify({
-			assetAmount: '25',
-			channelId: Buffer.alloc(32, 1).toString('hex'),
-			at: '1000',
-			status: 'pending',
-			...over
-		});
-	const { OUTGOING } = native.node.PaymentDirection;
-	const { COMPLETED, FAILED, PENDING } = native.node.PaymentStatus;
-	const engineRecord = (status: unknown, more: object = {}): object => ({
-		paymentHash: HASH,
-		direction: OUTGOING,
-		status,
-		...more
-	});
-
-	describe('the payment record', () => {
-		it('is the wallet own, pending until the engine says how it ended, then final', () => {
-			const { backend, node, service } = start();
-			const key = ROWS + 'sent/' + HASH.toString('hex');
-			expect(service.payment(HASH)).to.equal(undefined);
-			backend.set(key, sentRow());
-			expect(service.payment(HASH)).to.deep.include({
-				status: 'pending',
-				assetAmount: 25n
-			});
-			node.payments.set(HASH.toString('hex'), engineRecord(PENDING));
-			expect(service.payment(HASH)!.status).to.equal('pending');
-			node.payments.set(
-				HASH.toString('hex'),
-				engineRecord(COMPLETED, { route: { totalFeeMsat: 7n } })
-			);
-			expect(service.payment(HASH)).to.deep.include({
-				status: 'complete',
-				feeMsat: 7n
-			});
-			// The end is on the wallet's own record: the engine may forget it.
-			node.payments.clear();
-			expect(service.payment(HASH)!.status).to.equal('complete');
-			node.payments.set(HASH.toString('hex'), engineRecord(FAILED));
-			expect(service.payment(HASH)!.status).to.equal('complete');
-		});
-
-		it('takes its end from the HTLC, says it in an event, and keeps a failure final', async () => {
-			const { backend, node, service, events } = start();
-			backend.set(ROWS + 'sent/' + HASH.toString('hex'), sentRow());
-			service.htlcResolved({
-				direction: 'sent',
-				channelId: Buffer.alloc(32, 1),
-				peer: KEY,
-				paymentHash: HASH,
-				assetAmount: 25n,
-				outcome: 'failed'
-			});
-			await tick();
-			expect(events).to.have.length(1);
-			expect(events[0]).to.deep.include({
-				type: 'payment',
-				status: 'failed',
-				assetAmount: 25n
-			});
-			expect(service.payment(HASH)).to.deep.include({
-				status: 'failed',
-				failure: 'the payment failed'
-			});
-			node.payments.set(HASH.toString('hex'), engineRecord(COMPLETED));
-			expect(service.payment(HASH)!.status).to.equal('failed');
-		});
-
-		it('refuses to pay what is pending or complete, before anything is sent', async () => {
-			const { backend, service } = start();
-			const quote = Buffer.alloc(32, 9).toString('hex');
-			const payQuote = JSON.stringify({
-				invoice: 'lnbcrt1nothing',
-				asset: { assetId: ASSET.toString('hex') },
-				channelId: Buffer.alloc(32, 1).toString('hex'),
-				paymentHash: HASH.toString('hex'),
-				assetAmount: '25',
-				expiresAt: '2000'
-			});
-			const pay = (): Promise<unknown> =>
-				service.payInvoice({
-					quoteId: Buffer.from(quote, 'hex'),
-					maxAssetAmount: 25n
-				});
-			expect(await rejection(pay())).to.equal('ERR_BEIGNET_LN_QUOTE_EXPIRED');
-			backend.set(ROWS + 'pay-quote/' + quote, payQuote);
-			const sent = ROWS + 'sent/' + HASH.toString('hex');
-			for (const status of ['pending', 'complete']) {
-				backend.set(sent, sentRow({ status }));
-				expect(await rejection(pay()), status).to.equal(
-					'ERR_BEIGNET_LN_ALREADY_PAID'
-				);
-			}
-			// A failed payment may be tried again. This try is refused before
-			// anything is sent, with a code that says so, and the record of the
-			// earlier try stands.
-			backend.set(sent, sentRow({ status: 'failed', failure: 'no route' }));
-			const refused = await rejection(pay());
-			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(refused);
-			expect(service.payment(HASH)).to.deep.include({
-				status: 'failed',
-				failure: 'no route'
-			});
-			// With no earlier try, a refusal leaves no record at all.
-			backend.delete(sent);
-			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(await rejection(pay()));
-			expect(service.payment(HASH)).to.equal(undefined);
-		});
-
-		it('fails a payment that was written down and never handed over, and keeps one it cannot judge', async () => {
-			const { backend, node, service, events, clock } = start();
-			const channel = fakeChannel(1, PEER, 'NORMAL', 50n);
-			node.channels.push(channel);
-			const sent = ROWS + 'sent/' + HASH.toString('hex');
-			backend.set(sent, sentRow());
-			// Too fresh to judge.
-			await service.resume();
-			expect(service.payment(HASH)!.status).to.equal('pending');
-			clock.now += 61n;
-			// The channel still carries an HTLC of it: not judged.
-			const htlcs = channel.state.htlcs as Map<string, unknown>;
-			htlcs.set('0', { paymentHash: HASH });
-			await service.resume();
-			expect(service.payment(HASH)!.status).to.equal('pending');
-			htlcs.clear();
-			await service.resume();
-			await tick();
-			expect(service.payment(HASH)).to.deep.include({
-				status: 'failed',
-				failure: 'the payment never left this wallet'
-			});
-			expect(events.filter((event) => event.type === 'payment')).to.have.length(
-				1
-			);
-			// A pending record on a channel the engine does not hold is kept,
-			// however old.
-			const other = Buffer.alloc(32, 6);
-			backend.set(
-				ROWS + 'sent/' + other.toString('hex'),
-				sentRow({ channelId: Buffer.alloc(32, 77).toString('hex') })
-			);
-			clock.now += 10_000_000n;
-			await service.resume();
-			expect(service.payment(other)!.status).to.equal('pending');
-			// And an ended one is dropped a week on.
-			expect(service.payment(HASH)).to.equal(undefined);
-		});
-	});
-
 	describe('an open that is given up', () => {
 		it('spends its ID: opening under it again is refused as cancelled', async () => {
 			const { service } = start();

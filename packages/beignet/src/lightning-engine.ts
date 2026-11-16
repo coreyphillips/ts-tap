@@ -347,6 +347,28 @@ export interface IAuxiliaryPayment {
 	customRecords: CustomRecords;
 }
 
+/** One HTLC in flight on an asset channel, as the engine shows it. */
+export interface IAuxiliaryChannelHtlc {
+	htlcId: bigint;
+	direction: 'offered' | 'received';
+	paymentHash: Buffer;
+	wireAmountMsat: bigint;
+	cltvExpiry: number;
+	/** The asset units the HTLC carries. Absent for a plain bitcoin HTLC. */
+	auxiliaryAmount?: bigint;
+	/** The custom records the HTLC was added with. Empty for a plain HTLC. */
+	customRecords: CustomRecords;
+}
+
+/** One HTLC an asset payment went out as. */
+export interface IAuxiliaryPaymentHtlc {
+	channelId: Buffer;
+	htlcId: bigint;
+	amountMsat: bigint;
+	/** The HTLC as its channel holds it, while it is in flight there. */
+	htlc?: IAuxiliaryChannelHtlc;
+}
+
 /** An incoming asset HTLC, for the host to value against its quote. */
 export interface IAuxiliaryIncomingHtlc {
 	state: IChannelState;
@@ -521,7 +543,26 @@ export interface IAssetNode {
 		outputIndex: number,
 		channelData: Buffer
 	): Buffer;
+	/**
+	 * Drops an open this node funded whose peer has not signed the first
+	 * commitment. True when the engine can no longer take the peer's
+	 * `funding_signed` for it, so it will never publish the funding
+	 * transaction it was handed. False, with nothing changed, once it holds
+	 * the peer's signature. An engine without this call drops such an open
+	 * only by itself, when the peer disconnects.
+	 */
+	abandonAuxiliaryChannel?(
+		peerPubkey: string,
+		temporaryChannelId: Buffer
+	): boolean;
 	getChannelMonitorState(channelId: Buffer): IChainMonitorState | undefined;
+	/**
+	 * The HTLCs an asset payment went out as, in the order they were sent:
+	 * the channel and HTLC id of each and, while it is in its channel, what
+	 * it carries there. Empty for a hash that is no asset payment of this
+	 * node, and for one whose record the engine has pruned.
+	 */
+	getAuxiliaryPaymentHtlcs?(paymentHash: Buffer): IAuxiliaryPaymentHtlc[];
 	getPayment(paymentHash: Buffer): IPaymentInfo | undefined;
 	getInvoice(paymentHash: string):
 		| {

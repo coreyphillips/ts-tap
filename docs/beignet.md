@@ -623,30 +623,56 @@ Beignet subpath (`beignet/lightning`, from one module).
   `recovery.resume()`, `rebroadcastFunding()`, `quoteInvoice()`,
   `createInvoice()`, `invoices()`, `quotePayment()`, `payInvoice()`,
   `payment()`, `paymentLimits()`, `forgetChannel()`,
-  `settleFundingReservations()` and `close()`. It funds channels through
+  `settleFundingReservations()`, `reclaimFundingInputs()` and `close()`. It funds channels through
   the adapter's own `Freighter`, stores and lock, so a send and a channel
   open never select the same assets. Each call refuses with one of the
   `ERR_BEIGNET_LN_*` codes of [error-codes.md](error-codes.md).
 
 A channel is opened under a pending channel ID the host chooses, and the
-same ID carries the same open on after a restart. An open that fails before
-the funding transaction is signed is cancelled and its inputs released.
-Once it is signed nothing is released: `resume()` carries it on, publishes
-the same bytes again once the peer's commitment signature is held, and
-`channels()` lists it with `signed`, `committed` and `confirmed`. Each entry
-also says whether the engine holds the channel (`engine` is `held`,
-`absent` or `missing`), and names the reservation its funding inputs still
-sit under in the on-chain records until the funding confirms
-(`fundingReservation`).
+same ID carries the same open on after a restart.
+
+An open has one point of no return: the engine holding the peer's signature
+on the first commitment, which is the moment the engine may publish the
+funding transaction. `signed` on a `channels()` entry means exactly that the
+open is past this point. It does not mean that this wallet signed the
+funding transaction. The wallet signs earlier, and that binds nothing: no
+Bitcoin-level witness of the funding transaction leaves the process before
+the peer has committed. The proofs the peer is offered carry the transaction
+without its witnesses, as tapd's do, every input of a funding transaction
+must be a witness spend so its ID cannot change, and a peer that offers
+proofs with witnesses in them before a commitment is refused. The signed
+transaction is handed to the engine alone, which keeps it until the peer's
+signature is stored.
+
+Before that point an open that fails, or that `cancelChannel` gives up, is
+ended and its inputs released, whatever was signed here. `resume()` does the
+same for an open the engine dropped before the peer signed, as the engine
+does when the peer disconnects. After that point nothing is released and the
+open is never listed as failed or cancelled: `resume()` carries it on,
+publishes the same bytes again while the engine holds the channel, and
+`channels()` lists it with `signed`, `committed` and `confirmed`. With no
+channel in the engine nothing is published from here, since a funding that
+confirmed without its channel could not be spent: such an open is listed
+with `engine: 'missing'` and stays reserved. Each entry also says whether
+the engine holds the channel (`engine` is `held`, `absent` or `missing`),
+and names the reservation its funding inputs still sit under in the on-chain
+records until the funding confirms (`fundingReservation`).
 
 `openChannel` takes `maxFee`, in satoshis, and refuses with
 `ERR_BEIGNET_LN_FEE_BOUND` before anything is signed when the funding
-transaction would cost more. `cancelChannel` gives an unsigned open up: an
-`openChannel` still running under the ID stops at its next step and rejects
-with `ERR_BEIGNET_LN_CANCELLED`, and the ID is spent. A signed funding is
-never listed as cancelled, and as failed only once it is proven unable to
-confirm.
+transaction would cost more. `cancelChannel` resolves to true when nothing
+is left of the open: an `openChannel` still running under the ID stops at
+its next step and rejects with `ERR_BEIGNET_LN_CANCELLED`, the ID is spent,
+and the entry reads `cancelled`. It resolves to false, and changes nothing,
+once the open is past its point of no return. It also resolves to false
+while the engine holds the funding transaction and waits for the peer's
+signature, unless the engine can be made to drop the open first
+(`abandonAuxiliaryChannel` on the node, where the engine has it): an engine
+that still holds the transaction would publish it the moment the peer
+signs. Such an open can be given up once the engine has dropped it.
 
+Past its point of no return an open ends in one way only: on the proof
+that its funding transaction cannot confirm.
 That proof is one thing only: an input of the funding transaction spent by
 another transaction that is buried `confirmationDepth` blocks deep, six
 unless `start` is given another depth. `resume()` looks for it on every
@@ -656,6 +682,46 @@ holds, the reservation is released, the flow ends, the channel is listed
 with `phase: 'failed'` and the reason in `error`, and a channel event says
 so once. `forgetChannel(pendingChannelId)` then drops it from the list, as
 it does an open that was cancelled or turned down.
+
+`reclaimFundingInputs({ pendingChannelId, feeRate })` is the way out for an
+open whose funding transaction will not confirm. It publishes a transaction
+that spends Bitcoin inputs of the funding transaction back to the wallet at
+the fee rate given, so that the two conflict, and it releases nothing by
+itself. Whichever is buried decides. Once the conflicting spend is
+`confirmationDepth` deep, `resume()` holds the proof above and ends the
+open. If the funding transaction confirms instead, the open carries on as
+if the call had never been made. The call is refused with
+`ERR_BEIGNET_LN_FUNDING` while the funding transaction is confirmed, for an
+open that is not signed (which `cancelChannel` gives up) and for one that
+ended. A node that already has the funding transaction takes the spend only
+as a replacement, so the fee rate must then be above the funding's own. It
+is also the way out for an open that `cancelChannel` cannot give up because
+the engine holds its funding transaction.
+
+A reservation that a restore brings back with no flow is settled by
+`settleFundingReservations()`, by the chain alone:
+
+- With no funding transaction on record for the open, it is released when
+  nothing spent its anchors.
+- With a signed funding transaction on record, it is released only on the
+  same proof that ends a flow: an anchor spent by another transaction,
+  buried `confirmationDepth` deep. While nothing has spent the anchors it
+  is `kept`, because the funding can still confirm.
+- When the funding transaction on record spent the anchors and is buried,
+  it is `moved`: the inputs are marked spent, and the outputs of the
+  funding transaction that are the wallet's, the change among them, are
+  stored with their proofs in the same write. `changeRestored` says whether
+  that could be done.
+
+The funding transaction is on record through the channel as it was last
+seen, or through a row the service writes when the funding is signed and
+before the transaction can leave: the virtual packets and the anchor
+template it was built from (`lightning.FundingChangeRecord`). That row
+signs, opens and publishes nothing, so `assetLightningBackup` carries it,
+and `lightning.FundingWallet.restoreTransition` rebuilds and verifies the
+proofs from it and the confirmed transaction. A backup made before the
+funding was signed has no such row: `moved` then reports
+`changeRestored: false` with the units in `change`.
 
 A close pays its Bitcoin to a taproot key of the Bitcoin wallet itself, so
 the wallet finds the coins in its own scan, and its assets to keys of the
@@ -673,14 +739,38 @@ no asset for Bitcoin and forwards nothing. Paying is two steps:
 maxAssetAmount })` refuses before anything is sent when it would take more.
 
 A payment has a record of the wallet's own, read with `payment(hash)`. It
-is written before the payment is handed to the engine, kept across a
-restart, and reads `pending`, `complete` or `failed`; an end does not
-change again. `payInvoice` rejects only while nothing has left the wallet,
-with one of the codes in `ASSET_PAYMENT_REFUSALS`. Once the engine has the
-payment it resolves, with `pending` while the end is not known, and the end
-arrives as an event. An invoice whose payment is pending or complete is not
-paid again. A payment goes over one channel: `paymentLimits()` gives, for
-each asset, the most one payment can send and can receive.
+reads `pending`, `complete` or `failed`, and an end does not change again.
+`payInvoice` rejects only while nothing has left the wallet, with one of the
+codes in `ASSET_PAYMENT_REFUSALS`. Once the engine has the payment it
+resolves, with `pending` while the end is not known, and the end arrives as
+an event. A payment goes over one channel: `paymentLimits()` gives, for each
+asset, the most one payment can send and can receive.
+
+Each call of `payInvoice` is one try, and the record stands for the latest:
+
+- The record is written in the one write that precedes the engine call, and
+  already says that the try was handed over, which try it is (`attempt`,
+  from 1), and the circuit it leaves on (`channelId` and `htlcId`). If that
+  write fails, nothing is sent.
+- The end of an HTLC is written to the record by the host object itself, in
+  the engine's resolution hook and before the hook returns, whether or not
+  a service is running. The engine delivers an outcome again until the hook
+  has returned, so none is lost to a wallet that was closed.
+- An outcome is applied only to the try it belongs to: the end of the HTLC
+  an earlier try went out as changes nothing of a later one.
+- A record becomes `complete` only with the preimage (`preimage`), or on
+  the engine's report that the HTLC of the try was fulfilled. It becomes
+  `failed` only on a failure the engine reports of that very try. Nothing
+  else ends it, and time does not.
+- The engine forgets a payment a day after it ended. A pending record the
+  engine has no record of, on a channel that holds no HTLC of it, stays
+  `pending` and carries `engineHasNoRecord: true`: nothing can say any more
+  how it ended, and it may have been paid.
+- An invoice is tried again only once the failure of the try before is on
+  record from the engine. While a record is pending, for whatever reason,
+  `quotePayment` and `payInvoice` refuse with `ERR_BEIGNET_LN_ALREADY_PAID`,
+  so an invoice is never handed to the engine a second time from a record
+  whose end is not known.
 
 An incoming HTLC is the wallet's asset business when its payment hash is
 that of an invoice made here or when it carries an asset record. Such an
@@ -694,10 +784,28 @@ wallet's asset business, which the engine then treats as it would with no
 provider. While its rows cannot be read the hook refuses every HTLC, and
 while the service is not running it refuses the ones that are its business.
 
+An invoice is for an amount of the asset, and its face in millisatoshis is
+that amount at the rate the peer gave. The peer names the rate, so the
+wallet holds it to the amount:
+
+- `quoteInvoice` refuses with `ERR_BEIGNET_LN_RATE_TOO_COARSE` a rate under
+  which the amount does not come back within one unit once it was turned
+  into millisatoshis and back. At such a rate the face is worth far fewer
+  units than were invoiced. Nothing of the peer's answer is kept.
+- An HTLC settles an invoice only when it carries the invoiced amount, or
+  one unit less where the rate rounds a payer who reads the face down by
+  one. It is never less, whatever the face comes to.
+- `invoices()` gives `assetAmount`, the amount invoiced, and
+  `receivedAssetAmount`, the units actually received: the sum over the
+  HTLCs that settled the invoice, written down by the host object when the
+  engine reports each one settled. The `invoice` event carries both. A paid
+  invoice keeps reading `paid` after the engine has forgotten the payment.
+
 `assetLightningBackup(store)` returns the rows a backup may carry: which
 channels there were, the keys their payouts go to, the proofs of what
-funded them, and the record of each close seen. It leaves out funding
-flows, quotes, invoices and payment records.
+funded them, the record of each close seen, and what rebuilds the asset
+change of a signed funding transaction. It leaves out funding flows,
+quotes, invoices and payment records.
 `restoreAssetLightningBackup(store, backup)` writes them into a store that
 holds no Lightning rows, and refuses any other. A wallet restored this way
 knows its channels and lists them as not held by the engine. It can finish
@@ -710,16 +818,13 @@ that held the channel, and in no backup.
 
 A backup carries no funding flows, so assets a funding had reserved come
 back reserved with nothing to settle them. Call
-`settleFundingReservations()` after a restore. For each such reservation it
-asks the chain: anchors nothing has spent are released; anchors spent by
-the funding transaction on record for the channel, buried
-`confirmationDepth` deep, are marked spent, their units now being the
-channel's; anything else stays reserved. Each report names the reservation,
-what it held, the `outcome` (`released`, `moved` or `kept`) and, for
-`kept`, the `reason`. A funding transaction that is seen and not buried
-deep enough yet is `kept`: call again later. For `moved`, `change` gives
-the units that went into the funding transaction and not into the channel.
-Their new outputs are not restored by this call.
+`settleFundingReservations()` after a restore, and again later for what it
+kept. The rules it settles by are given above, with the open they belong
+to. Each report names the reservation, what it held, the `outcome`
+(`released`, `moved` or `kept`) and, for `kept`, the `reason`. For `moved`,
+`change` gives the units that went into the funding transaction and not
+into the channel, and `changeRestored` says whether their outputs were
+brought back.
 
 This entry has run against a fake node only. Running it against an engine
 with auxiliary channels is still to do.

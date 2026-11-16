@@ -619,6 +619,61 @@ describe('Beignet adapter with an actual Wallet', function () {
 		await anchor.fundTransfer(tpl, 1, 'draft-transfer');
 		expect(JSON.stringify(wallet.transaction.data)).to.equal(draft);
 	});
+	it('spends the coins a funding reserved back to the wallet in a transaction that conflicts with it', async () => {
+		const { tpl } = await foreignAnchor();
+		const funded = await anchor.fundTransfer(tpl, 1, 'stuck-open');
+		const reserved = new Set(
+			wallet
+				.listFrozenUtxos()
+				.filter((u) => u.freezeTag?.includes('stuck-open'))
+				.map((u) => `${u.tx_hash}:${u.tx_pos}`)
+		);
+		expect(reserved.size).to.be.greaterThan(0);
+		const display = (hash: Buffer): string =>
+			Buffer.from(hash).reverse().toString('hex');
+		const { transaction, fee } = await anchor.reclaimFunding('stuck-open', 5);
+		// Every input is one of the reserved coins, so it conflicts with the
+		// funding transaction, and it is signed.
+		expect(transaction.txIn.length).to.be.greaterThan(0);
+		for (const input of transaction.txIn) {
+			expect(
+				reserved.has(`${display(input.prevOut.hash)}:${input.prevOut.index}`)
+			).to.equal(true);
+			expect(input.witness.length).to.be.greaterThan(0);
+		}
+		const fundingInputs = new Set(
+			Psbt.fromBase64(funded.psbt).txInputs.map(
+				(input) => `${display(Buffer.from(input.hash))}:${input.index}`
+			)
+		);
+		expect(
+			transaction.txIn.some((input) =>
+				fundingInputs.has(
+					`${display(input.prevOut.hash)}:${input.prevOut.index}`
+				)
+			)
+		).to.equal(true);
+		// It pays this wallet, at about the rate asked for, and nobody else.
+		expect(fee > 0n).to.equal(true);
+		for (const output of transaction.txOut)
+			expect(
+				wallet.data.addresses !== undefined &&
+					address.fromOutputScript(output.pkScript, networks.regtest).length
+			).to.be.greaterThan(0);
+		// The coins stay reserved: the funding transaction may yet confirm.
+		expect(
+			wallet
+				.listFrozenUtxos()
+				.filter((u) => u.freezeTag?.includes('stuck-open'))
+		).to.have.length(reserved.size);
+		// Nothing reserved under a name, nothing to spend back.
+		let refused = '';
+		await anchor.reclaimFunding('no-such-open', 5).catch((error) => {
+			refused = error.code;
+		});
+		expect(refused).to.equal('ERR_BEIGNET_FUNDING');
+		await anchor.releaseFunding('stuck-open');
+	});
 	it('refuses a signing request with a forged previous output amount', async () => {
 		const funded = await anchor.fundGenesis({
 			anchorValue: 330n,

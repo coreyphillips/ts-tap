@@ -5,6 +5,76 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, a funding that will not confirm and what a restore does
+  with its reservation: `settleFundingReservations()` no longer releases a
+  reservation whose signed funding transaction is on record while nothing
+  has spent its inputs, because that transaction can still confirm. It is
+  released only on the proof that ends a flow, an anchor spent by another
+  transaction buried at `confirmationDepth`, and `kept` with the reason
+  until then. Asset change is no longer lost: when a funding is signed, and
+  before its transaction can leave, the service writes what rebuilds the
+  transaction's asset outputs (the new `lightning.FundingChangeRecord`,
+  from `FundingWallet.changeRecord`), `assetLightningBackup` carries that
+  row, and `moved` stores the wallet's outputs with their proofs in the
+  write that marks the inputs spent, through the new
+  `FundingWallet.restoreTransition`. `AssetReservationReport` gains
+  `changeRestored`. The new `reclaimFundingInputs({ pendingChannelId,
+  feeRate })` is the way out for a stuck open: it publishes a spend of the
+  funding's Bitcoin inputs back to the wallet (the adapter wallet's new
+  `reclaimFunding`), is refused while the funding is confirmed, and leaves
+  the end to the chain: the buried conflict ends the open through
+  `resume()`, and a funding that confirms first carries on untouched.
+- Asset Lightning, what an invoice is paid with: an invoice no longer
+  reads paid in full for fewer units than it asked for. `quoteInvoice`
+  refuses, with the new `ERR_BEIGNET_LN_RATE_TOO_COARSE`, a rate of the
+  peer under which the invoiced amount does not survive the way to
+  millisatoshis and back within one unit, and keeps nothing of such an
+  answer. An incoming HTLC settles an invoice only with the invoiced amount
+  less that one unit of rounding, never less: the floor used to be the
+  smaller of the amount and what the face came to, which a coarse rate
+  could halve. `invoices()` and the `invoice` event gain
+  `receivedAssetAmount`, the units actually received, summed over the
+  HTLCs that settled the invoice and written down by the host when the
+  engine reports each settled; `assetAmount` stays the amount invoiced. A
+  paid invoice reads `paid` from that record, so it still does once the
+  engine has forgotten the payment. `unitsAfterRoundTrip`,
+  `fewestInvoiceUnits` and `requireFineRate` say the rule.
+- Asset Lightning, the payment record: a payment that was handed to the
+  engine is never read as failed for want of news. The record is written
+  in the write that precedes the engine call and says that the try was
+  handed over, which try it is (`attempt`) and the circuit it leaves on
+  (`channelId`, `htlcId`). The end of an HTLC is written by the host object
+  in the engine's resolution hook, with or without a running service, and
+  only onto the try it belongs to. `complete` needs the preimage or the
+  engine's report that the HTLC of the try was fulfilled; `failed` needs a
+  failure the engine reports of that try. A pending payment the engine no
+  longer knows, on a channel that holds no HTLC of it, stays `pending`
+  with `engineHasNoRecord: true`, and its invoice is never handed to the
+  engine again. A new try starts only once the failure of the one before
+  is on record from the engine. `AssetPaymentView` gains `attempt`,
+  `channelId`, `htlcId`, `preimage` and `engineHasNoRecord`, the `payment`
+  event gains `attempt`, and `AssetHtlcOutcome` gains `htlcId`. The rule
+  that failed a payment the engine had no record of after 60 seconds is
+  gone.
+- Asset Lightning, the point of no return of an open: no Bitcoin-level
+  witness of a funding transaction leaves the process before the peer has
+  signed the first commitment. `FundingWallet.fund` offers the peer proofs
+  over the transaction without its witnesses, as tapd does; the controller
+  refuses to send or to take pre-commitment proofs that carry a witness,
+  and a funding transaction with an input that is not a witness spend,
+  since its ID could change. `FundingController.giveUp(id, reason)` ends a
+  flow the peer has not committed to, and no commitment is taken for it
+  afterwards; `FundingWallet.cancel` now releases a funding this wallet
+  signed as long as the peer has not committed. In the adapter, `signed` on
+  a `channels()` entry now means exactly "past the point of no return": the
+  engine holds the peer's signature on the first commitment. Before it,
+  `cancelChannel` and a failed open release the inputs whatever was signed
+  locally, and `resume()` ends an open the engine dropped; after it nothing
+  is released. `resume()` and `rebroadcastFunding()` publish a funding only
+  while the engine holds its channel. The engine seam gains the optional
+  `abandonAuxiliaryChannel(peerPubkey, temporaryChannelId)`, which
+  `cancelChannel` needs to give up an open the engine already holds the
+  funding transaction for.
 - Asset Lightning, a funding that cannot confirm and a reservation with no
   flow: `lightning.FundingWallet.abandon(id, { conflict, minConfirmations })`
   gives up a signed funding on one proof, another transaction that spends

@@ -780,6 +780,42 @@ export class BeignetWallet implements AnchorWallet {
 			throw error;
 		}
 	}
+	/**
+	 * A transaction that spends Bitcoin reserved under `reservationId` back
+	 * to this wallet at `feeRate`, signed and not broadcast. It conflicts
+	 * with whatever else spends those coins, which is its use: the way out
+	 * for a funding transaction that will not confirm. The coins stay
+	 * reserved.
+	 */
+	async reclaimFunding(
+		reservationId: string,
+		feeRate: number
+	): Promise<{ transaction: proof.MsgTx; fee: bigint }> {
+		this.checkFeeRate(feeRate);
+		const tag = fundingTag(reservationId);
+		if (!this.wallet.listFrozenUtxos().some((u) => u.freezeTag === tag))
+			throw new TapError(
+				BeignetErrorCode.Funding,
+				'no Bitcoin input of this wallet is reserved under that reservation'
+			);
+		const to = unwrap(await this.wallet.getChangeAddress());
+		const { psbt, fee } = await this.fundOutputs(
+			[
+				{
+					pkScript: address.toOutputScript(to.address, this.network),
+					value: 1000n
+				}
+			],
+			feeRate,
+			0,
+			0,
+			reservationId
+		);
+		return {
+			transaction: await this.signTransfer(psbt.toBase64()),
+			fee: BigInt(fee)
+		};
+	}
 	async releaseFunding(reservationId: string): Promise<void> {
 		const tag = fundingTag(reservationId);
 		for (const coin of this.wallet

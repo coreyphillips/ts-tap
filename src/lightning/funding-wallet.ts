@@ -82,7 +82,11 @@ import {
 	encodeAssetOutputList,
 	type AssetOutput
 } from '../tapchannelmsg';
-import type { FundingController } from './funding';
+import {
+	nestedWitnessProgram,
+	withoutWitnesses,
+	type FundingController
+} from './funding';
 import { FundingErrorCode as E, type FundingTerms } from './funding-types';
 import { signFundingOwnershipProof } from './funding-verify';
 import type { LightningStore } from './store';
@@ -143,6 +147,11 @@ export interface FundingWalletSnapshot extends FundingWalletRequest {
 	stage: FundingWalletStage;
 	inputs: OwnedAssetRecord[];
 	packets: VPacket[];
+	/**
+	 * The funding transaction as this wallet signed it. Signing binds
+	 * nothing: the peer is shown the transaction without its witnesses, and
+	 * the flow can be cancelled until the peer's commitment is on record.
+	 */
 	signedAnchor?: MsgTx;
 	fundingOutputs: AssetOutput[];
 	/** Why a signed funding was given up, once it was proven unable to confirm. */
@@ -156,6 +165,24 @@ export interface FundingConflict {
 	minConfirmations: number;
 	/** Kept with the flow. A description of the conflict when left out. */
 	reason?: string;
+}
+/**
+ * What brings the asset outputs of a signed funding transaction into the
+ * on-chain records with no flow on record, as after a restore from a
+ * backup: the virtual packets and the anchor template the transaction was
+ * built from. It signs nothing, opens nothing and can publish nothing: all
+ * it yields is proofs of outputs a confirmed transaction made, each of
+ * which is verified before it is stored. A backup may carry it.
+ */
+export interface FundingChangeRecord {
+	version: 1;
+	/** Hex of the pending channel ID, which names the reservation. */
+	pendingChannelId: string;
+	/** The funding transaction's ID, as a block explorer shows it. */
+	fundingTxid: string;
+	stxo: boolean;
+	template: string;
+	packets: string[];
 }
 interface Flow {
 	version: 1;
@@ -209,6 +236,8 @@ const recordKey = (
 	record: Pick<OwnedAssetRecord, 'assetId' | 'scriptKey' | 'anchorOutPoint'>
 ): string => `${record.assetId}:${record.scriptKey}:${record.anchorOutPoint}`;
 const ownerOf = (id: string): string => `funding:${id}`;
+const displayHash = (hash: Buffer): string =>
+	Buffer.from(hash).reverse().toString('hex');
 /** The records of a flow that can be spent, and so are reserved for it. */
 const spendable = (records: readonly OwnedAssetRecord[]): OwnedAssetRecord[] =>
 	records.filter((record) => !isPrunable(decodeAsset(unhex(record.asset))));
@@ -658,7 +687,16 @@ export class FundingWallet {
 		flow.stage = 'signed';
 		this.save(flow);
 	}
-	/** Native open/accept negotiation must already have been persisted by the controller. */
+	/**
+	 * Funds and signs the transaction, and offers the peer its proofs. Native
+	 * open/accept negotiation must already have been persisted by the
+	 * controller.
+	 *
+	 * The proofs offered carry the transaction without its witnesses, as
+	 * tapd's do. The peer has signed no commitment at this point, so the
+	 * signed transaction stays here: it leaves through the controller's
+	 * `broadcast`, which waits for the peer's commitment.
+	 */
 	async fund(id: Buffer): Promise<FundingWalletSnapshot> {
 		return this.locked(hex(id), async () => {
 			const flow = this.load(id);
@@ -687,10 +725,8 @@ export class FundingWallet {
 			}
 			if (flow.stage !== 'signed-anchor')
 				fail(E.InvalidState, 'funding wallet is not ready to offer an anchor');
-			const outputs = this.suffixes(
-				flow,
-				provisionalBlock(decodeTx(unhex(flow.signedTx!)))
-			);
+			const shown = withoutWitnesses(decodeTx(unhex(flow.signedTx!)));
+			const outputs = this.suffixes(flow, provisionalBlock(shown), shown);
 			flow.fundingOutputs = hex(encodeAssetOutputList(outputs));
 			this.save(flow);
 			await this.cfg.funding.sendFundingCreated(id, {
@@ -821,13 +857,21 @@ export class FundingWallet {
 				(a.signatureScript.length &&
 					!a.signatureScript.equals(b.signatureScript)) ||
 				(anchors.has(formatOutPoint(a.prevOut)) && b.signatureScript.length) ||
-				(!b.witness.length && !b.signatureScript.length)
+				// A witness spend only: a signature in the script signature
+				// would change the transaction ID and could not be withheld.
+				!b.witness.length ||
+				(b.signatureScript.length > 0 &&
+					!nestedWitnessProgram(b.signatureScript))
 			)
 				fail(E.Conflict, 'signed funding input changed or is unsigned');
 		}
 		validateAnchorOutputs({ ...template, tx: signed }, this.packets(flow));
 	}
-	private suffixes(flow: Flow, block: AnchorBlock): AssetOutput[] {
+	private suffixes(
+		flow: Flow,
+		block: AnchorBlock,
+		finalTx: MsgTx = decodeTx(unhex(flow.signedTx!))
+	): AssetOutput[] {
 		const packets = this.packets(flow);
 		const commitments = createOutputCommitments(packets, {
 			noSTXOProofs: true
@@ -839,7 +883,7 @@ export class FundingWallet {
 				(output) => output.anchorOutputIndex === 0
 			);
 			const p = createProofSuffix({
-				finalTx: decodeTx(unhex(flow.signedTx!)),
+				finalTx,
 				template,
 				block,
 				vPkt: packet,
@@ -849,6 +893,187 @@ export class FundingWallet {
 				noSTXOProofs: !request.terms.stxo
 			});
 			return { assetId: assetId(p.asset), amount: p.asset.amount, proof: p };
+		});
+	}
+	/**
+	 * The record and the whole proof file of every output the packets made,
+	 * as the confirmed transaction anchors them. Each file is verified.
+	 */
+	private async transitionOutputs(
+		parts: {
+			packets: VPacket[];
+			template: AnchorTemplate;
+			stxo: boolean;
+			inputs: readonly OwnedAssetRecord[];
+		},
+		transaction: MsgTx,
+		block: AnchorBlock
+	): Promise<{ record: OwnedAssetRecord; file: Buffer }[]> {
+		const { packets, template } = parts;
+		const commitments = createOutputCommitments(packets, {
+			noSTXOProofs: true
+		});
+		const results: { record: OwnedAssetRecord; file: Buffer }[] = [];
+		for (const packet of packets) {
+			const files: File[] = [];
+			for (const input of packet.inputs) {
+				const prior = parts.inputs.find(
+					(record) =>
+						record.anchorOutPoint === formatOutPoint(input.prevId.outPoint) &&
+						record.assetId === hex(input.prevId.id) &&
+						record.scriptKey === hex(input.prevId.scriptKey)
+				);
+				if (!prior) fail(E.InvalidProof, 'funding history input is missing');
+				files.push(await this.file(prior!));
+			}
+			for (let index = 0; index < packet.outputs.length; index++) {
+				const output = packet.outputs[index];
+				const p = createProofSuffix({
+					finalTx: transaction,
+					template,
+					block,
+					vPkt: packet,
+					outputCommitments: commitments,
+					outIndex: index,
+					additionalInputs: files.slice(1),
+					allPackets: packets,
+					noSTXOProofs: !parts.stxo
+				});
+				const file = decodeFile(encodeFile(files[0]));
+				appendProof(file, p);
+				await verifyFile(file, this.cfg.verifierContext);
+				const loc = locator(p);
+				const prior = parts.inputs.find(
+					(record) =>
+						record.assetId === loc.assetId && record.scriptKey === loc.scriptKey
+				);
+				const script = output.scriptKey.tweakedScriptKey?.rawKey;
+				const anchor = output.anchorOutputBip32Derivation[0];
+				const scriptKeyDescriptor = script
+					? keyRecord(fromPsbtKeyDescriptor(script))
+					: prior?.scriptKeyDescriptor;
+				const anchorKeyDescriptor = anchor
+					? keyRecord(fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor)))
+					: undefined;
+				results.push({
+					file: encodeFile(file),
+					record: {
+						...loc,
+						name: p.asset.genesis.tag,
+						type: p.asset.genesis.type,
+						amount: p.asset.amount.toString(),
+						asset: hex(encodeAsset(p.asset)),
+						scriptKeyDescriptor,
+						anchorKeyDescriptor,
+						watchOnly: !scriptKeyDescriptor || !anchorKeyDescriptor,
+						spent: isBurn(p.asset) || isUnSpendable(p.asset),
+						...(output.scriptKey.tweakedScriptKey?.tweak.length
+							? {
+									scriptKeyTweak: hex(output.scriptKey.tweakedScriptKey.tweak)
+								}
+							: prior?.scriptKeyTweak
+								? { scriptKeyTweak: prior.scriptKeyTweak }
+								: {})
+					}
+				});
+			}
+		}
+		return results;
+	}
+	/**
+	 * What a backup may carry of a signed funding so that its asset change
+	 * is not lost with the flow: see `FundingChangeRecord`. Undefined while
+	 * the funding is not signed.
+	 */
+	changeRecord(id: Buffer): FundingChangeRecord | undefined {
+		const flow = this.load(id);
+		if (!flow.signedTx || !flow.template) return undefined;
+		const { terms } = decode<FundingWalletRequest>(flow.request);
+		return {
+			version: 1,
+			pendingChannelId: flow.id,
+			fundingTxid: displayHash(txid(decodeTx(unhex(flow.signedTx)))),
+			stxo: !!terms.stxo,
+			template: flow.template,
+			packets: [...flow.packets]
+		};
+	}
+	/**
+	 * Stores what a confirmed funding transaction did to the on-chain
+	 * records when this wallet holds no flow for it, as after a restore:
+	 * the inputs it reserved are marked spent, and every asset output it
+	 * made, the change among them, is stored with its whole proof file. One
+	 * write. `transaction` is the funding transaction as the chain has it,
+	 * and it must be buried `minConfirmations` deep on the best chain.
+	 * Resolves to the records stored. A repeat changes nothing.
+	 */
+	async restoreTransition(
+		record: FundingChangeRecord,
+		transaction: MsgTx,
+		minConfirmations = 1
+	): Promise<OwnedAssetRecord[]> {
+		if (
+			record?.version !== 1 ||
+			typeof record.pendingChannelId !== 'string' ||
+			!/^[0-9a-f]{64}$/.test(record.pendingChannelId) ||
+			!Array.isArray(record.packets) ||
+			typeof record.template !== 'string'
+		)
+			return fail(E.InvalidState, 'unknown funding change record');
+		if (!Number.isSafeInteger(minConfirmations) || minConfirmations < 1)
+			fail(E.InvalidState, 'invalid confirmation depth');
+		return this.locked(record.pendingChannelId, async () => {
+			if (displayHash(txid(transaction)) !== record.fundingTxid)
+				fail(
+					E.InvalidState,
+					'the transaction is not the funding transaction on record'
+				);
+			const block = await this.cfg.chain.waitForConfirmation(
+				transaction,
+				minConfirmations
+			);
+			await this.cfg.chain.verifyHeader(block.header, block.height);
+			const packets = record.packets.map((packet) =>
+				decodePacket(unhex(packet))
+			);
+			const anchors = new Set(
+				packets.flatMap((packet) =>
+					packet.inputs.map((input) => formatOutPoint(input.prevId.outPoint))
+				)
+			);
+			const inputs = (await this.cfg.stores.assets.listAssets()).filter(
+				(item) => anchors.has(item.anchorOutPoint)
+			);
+			const results = await this.transitionOutputs(
+				{
+					packets,
+					template: decode<AnchorTemplate>(record.template),
+					stxo: !!record.stxo,
+					inputs
+				},
+				transaction,
+				block
+			);
+			const owner = ownerOf(record.pendingChannelId);
+			const committed = await this.cfg.lock('wallet', () =>
+				this.cfg.stores.commitAssetTransition!({
+					reservationId: owner,
+					inputs: spendable(inputs),
+					outputs: results
+				})
+			);
+			if (!committed)
+				fail(
+					E.Conflict,
+					'the on-chain records changed before the funding outputs were stored'
+				);
+			for (const { record: made } of results)
+				if (!made.watchOnly && !made.spent)
+					await this.cfg.wallet.protectAnchor?.(made.anchorOutPoint);
+			for (const anchor of anchors)
+				await this.cfg.wallet.releaseAnchor?.(anchor);
+			await this.cfg.wallet.releaseFunding?.(owner);
+			return results.map((item) => item.record);
 		});
 	}
 	/** Confirm through the chain backend and retain full provenance for every output. */
@@ -864,80 +1089,17 @@ export class FundingWallet {
 			const block = await this.cfg.chain.waitForConfirmation(transaction);
 			await this.cfg.chain.verifyHeader(block.header, block.height);
 			const fundingOutputs = this.suffixes(flow, block);
-			const packets = this.packets(flow);
-			const commitments = createOutputCommitments(packets, {
-				noSTXOProofs: true
-			});
-			const template = decode<AnchorTemplate>(flow.template!);
 			const { terms } = decode<FundingWalletRequest>(flow.request);
-			const results: { record: OwnedAssetRecord; file: Buffer }[] = [];
-			for (const packet of packets) {
-				const files: File[] = [];
-				for (const input of packet.inputs) {
-					const prior = flow.inputs.find(
-						(record) =>
-							record.anchorOutPoint === formatOutPoint(input.prevId.outPoint) &&
-							record.assetId === hex(input.prevId.id) &&
-							record.scriptKey === hex(input.prevId.scriptKey)
-					);
-					if (!prior) fail(E.InvalidProof, 'funding history input is missing');
-					files.push(await this.file(prior!));
-				}
-				for (let index = 0; index < packet.outputs.length; index++) {
-					const output = packet.outputs[index];
-					const p = createProofSuffix({
-						finalTx: transaction,
-						template,
-						block,
-						vPkt: packet,
-						outputCommitments: commitments,
-						outIndex: index,
-						additionalInputs: files.slice(1),
-						allPackets: packets,
-						noSTXOProofs: !terms.stxo
-					});
-					const file = decodeFile(encodeFile(files[0]));
-					appendProof(file, p);
-					await verifyFile(file, this.cfg.verifierContext);
-					const loc = locator(p);
-					const prior = flow.inputs.find(
-						(record) =>
-							record.assetId === loc.assetId &&
-							record.scriptKey === loc.scriptKey
-					);
-					const script = output.scriptKey.tweakedScriptKey?.rawKey;
-					const anchor = output.anchorOutputBip32Derivation[0];
-					const scriptKeyDescriptor = script
-						? keyRecord(fromPsbtKeyDescriptor(script))
-						: prior?.scriptKeyDescriptor;
-					const anchorKeyDescriptor = anchor
-						? keyRecord(
-								fromPsbtKeyDescriptor(keyDescFromBip32Derivation(anchor))
-							)
-						: undefined;
-					results.push({
-						file: encodeFile(file),
-						record: {
-							...loc,
-							name: p.asset.genesis.tag,
-							type: p.asset.genesis.type,
-							amount: p.asset.amount.toString(),
-							asset: hex(encodeAsset(p.asset)),
-							scriptKeyDescriptor,
-							anchorKeyDescriptor,
-							watchOnly: !scriptKeyDescriptor || !anchorKeyDescriptor,
-							spent: isBurn(p.asset) || isUnSpendable(p.asset),
-							...(output.scriptKey.tweakedScriptKey?.tweak.length
-								? {
-										scriptKeyTweak: hex(output.scriptKey.tweakedScriptKey.tweak)
-									}
-								: prior?.scriptKeyTweak
-									? { scriptKeyTweak: prior.scriptKeyTweak }
-									: {})
-						}
-					});
-				}
-			}
+			const results = await this.transitionOutputs(
+				{
+					packets: this.packets(flow),
+					template: decode<AnchorTemplate>(flow.template!),
+					stxo: !!terms.stxo,
+					inputs: flow.inputs
+				},
+				transaction,
+				block
+			);
 			await this.cfg.funding.confirm(id, fundingOutputs);
 			// Inputs spent, outputs and their proof files stored: one write,
 			// under the scope a send selects in. A repeat changes nothing.
@@ -968,16 +1130,37 @@ export class FundingWallet {
 			return this.get(id);
 		});
 	}
-	/** A persisted signed transaction is never unlocked by timeout or cancellation. */
-	async cancel(id: Buffer): Promise<FundingWalletSnapshot> {
+	/**
+	 * Gives the funding up and releases what it reserved. Allowed until the
+	 * peer's commitment is on record with the controller, whatever was
+	 * signed here: the peer was never shown a witness, so only this process
+	 * could publish the transaction. The host must see that its own engine
+	 * no longer can before it calls this. Once the peer committed, the
+	 * transaction may be published and the reservation stays until the
+	 * chain resolves it.
+	 */
+	async cancel(
+		id: Buffer,
+		reason = 'cancelled'
+	): Promise<FundingWalletSnapshot> {
 		return this.locked(hex(id), async () => {
 			const flow = this.load(id);
 			if (flow.stage === 'cancelled') return this.get(id);
-			if (flow.signedTx)
+			if (flow.stage === 'confirmed')
+				fail(E.InvalidState, 'a confirmed funding cannot be cancelled');
+			const known = this.cfg.funding
+				.list()
+				.some((item) => item.terms.pendingChannelId.equals(id));
+			if (known ? this.cfg.funding.committed(id) : !!flow.signedTx)
 				fail(
 					E.InvalidState,
-					'signed funding inputs must remain reserved until chain resolution'
+					known
+						? 'the peer committed to this funding: its inputs must remain reserved until chain resolution'
+						: 'a signed funding with no flow on record must remain reserved until chain resolution'
 				);
+			// Ended with the controller first: a commitment that arrives from
+			// here on is refused, so nothing can publish what is released.
+			if (known) await this.cfg.funding.giveUp(id, reason);
 			flow.stage = 'cancelling';
 			this.save(flow);
 			// Only this flow's reservations, and only what is still reserved.
