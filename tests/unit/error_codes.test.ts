@@ -18,6 +18,7 @@ const AREAS: Record<string, string[]> = {
 	allocation: ['ALLOCATION'],
 	asset: ['ASSET'],
 	beignet: ['BEIGNET'],
+	beignetLightning: ['BEIGNET'],
 	commitment: ['COMMITMENT'],
 	courier: ['COURIER', 'MAILBOX', 'ECIES'],
 	crypto: ['CRYPTO'],

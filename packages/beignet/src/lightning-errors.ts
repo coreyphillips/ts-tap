@@ -1,0 +1,72 @@
+import { TapError } from 'ts-tap';
+
+/**
+ * What the asset Lightning entry refuses with. The codes of the library's
+ * own Lightning modules (`ERR_LIGHTNING_*`, `ERR_FUNDING_*`) and of the
+ * on-chain adapter (`ERR_BEIGNET_FUNDING`, `ERR_BEIGNET_FEE` and the rest)
+ * pass through unchanged where one of these does not say it better.
+ */
+export const BeignetLightningErrorCode = {
+	/** The engine beside the adapter cannot carry asset channels. */
+	Unsupported: 'ERR_BEIGNET_LN_UNSUPPORTED',
+	/** The node is not bound yet, or the service has not started or was closed. */
+	NotReady: 'ERR_BEIGNET_LN_NOT_READY',
+	/** An argument is malformed. */
+	Invalid: 'ERR_BEIGNET_LN_INVALID',
+	/** The peer is not connected. */
+	PeerOffline: 'ERR_BEIGNET_LN_PEER_OFFLINE',
+	/** The peer's features allow no asset channel with this wallet. */
+	PeerUnsupported: 'ERR_BEIGNET_LN_PEER_UNSUPPORTED',
+	/** The peer, or this wallet's own policy, turned the channel down. */
+	FundingRejected: 'ERR_BEIGNET_LN_FUNDING_REJECTED',
+	/** No answer came in time. The open is kept and can be carried on. */
+	Timeout: 'ERR_BEIGNET_LN_TIMEOUT',
+	/** No asset channel, and no open, has this ID. */
+	UnknownChannel: 'ERR_BEIGNET_LN_UNKNOWN_CHANNEL',
+	/** The peer gave no price. */
+	NoQuote: 'ERR_BEIGNET_LN_NO_QUOTE',
+	/** The quote is used up, too old, or was never given. */
+	QuoteExpired: 'ERR_BEIGNET_LN_QUOTE_EXPIRED',
+	/** Paying would take more of the asset than the bound the caller gave. */
+	PriceBound: 'ERR_BEIGNET_LN_PRICE_BOUND',
+	/** No channel can send that much of the asset. */
+	InsufficientOutbound: 'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND',
+	/** No channel can receive that much of the asset. */
+	InsufficientInbound: 'ERR_BEIGNET_LN_INSUFFICIENT_INBOUND',
+	/** The invoice cannot be read, or cannot be paid with an asset. */
+	BadInvoice: 'ERR_BEIGNET_LN_BAD_INVOICE',
+	/** The invoice, or the quote it names, is past its time. */
+	InvoiceExpired: 'ERR_BEIGNET_LN_INVOICE_EXPIRED',
+	/** The invoice names no amount and none was given. */
+	AmountRequired: 'ERR_BEIGNET_LN_AMOUNT_REQUIRED',
+	/** This wallet has paid the invoice, or is paying it. */
+	AlreadyPaid: 'ERR_BEIGNET_LN_ALREADY_PAID',
+	/** The asset state of a channel does not hold together. */
+	Channel: 'ERR_BEIGNET_LN_CHANNEL',
+	/** A step of a channel open cannot be taken. */
+	Funding: 'ERR_BEIGNET_LN_FUNDING',
+	/** An asset payment or invoice cannot be made as asked. */
+	Payment: 'ERR_BEIGNET_LN_PAYMENT',
+	/** The assets of a closed channel cannot be brought back yet. */
+	Recovery: 'ERR_BEIGNET_LN_RECOVERY'
+} as const;
+export type BeignetLightningErrorCode =
+	(typeof BeignetLightningErrorCode)[keyof typeof BeignetLightningErrorCode];
+
+declare module 'ts-tap' {
+	interface TapErrorCodes {
+		beignetLightning: BeignetLightningErrorCode;
+	}
+}
+
+export const refuse = (
+	code: BeignetLightningErrorCode,
+	message: string,
+	cause?: unknown
+): never => {
+	throw new TapError(
+		code,
+		message,
+		cause === undefined ? undefined : { cause }
+	);
+};

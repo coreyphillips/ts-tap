@@ -13,6 +13,11 @@ const ADAPTERS = [
 		table: 'beignet',
 		file: 'packages/beignet/src/keys.ts',
 		name: 'BeignetErrorCode'
+	},
+	{
+		table: 'beignetLightning',
+		file: 'packages/beignet/src/lightning-errors.ts',
+		name: 'BeignetLightningErrorCode'
 	}
 ];
 

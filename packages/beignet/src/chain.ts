@@ -32,6 +32,22 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		this.timeoutMs = options.timeoutMs ?? 600000;
 		this.headerCacheDepth = options.headerCacheDepth ?? 6;
 	}
+	/** A transaction by ID, refused unless the bytes returned hash to that ID. */
+	async getTransaction(txid: string): Promise<proof.MsgTx> {
+		if (typeof txid !== 'string' || !/^[0-9a-f]{64}$/i.test(txid))
+			throw new TapError(BeignetErrorCode.Chain, 'invalid transaction ID');
+		const details = unwrap(await this.wallet.fetchTransactionDetails(txid));
+		const transaction = proof.decodeTx(Buffer.from(details.hex, 'hex'));
+		if (
+			Buffer.from(proof.txid(transaction)).reverse().toString('hex') !==
+			txid.toLowerCase()
+		)
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				'requested transaction ID differs from returned bytes'
+			);
+		return transaction;
+	}
 	async currentHeight(): Promise<number> {
 		// Beignet 0.36.1 has no tip read that does not subscribe: this registers
 		// the header subscription and reconciles stored headers on first use.

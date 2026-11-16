@@ -10,6 +10,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./lightning": {
+      "types": "./dist/lightning.d.ts",
+      "default": "./dist/lightning.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -36,7 +40,7 @@
   },
   "homepage": "https://github.com/coreyphillips/ts-tap/blob/main/docs/beignet.md",
   "peerDependencies": {
-    "beignet": ">=0.41.0 <0.43.0",
+    "beignet": ">=0.41.0 <0.44.0",
     "ts-tap": "0.0.1"
   },
   "dependencies": {

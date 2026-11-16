@@ -51,7 +51,7 @@ const load = (
 describe('adapter runtime constraints', function () {
 	this.timeout(60000);
 
-	it('src/ imports no Node built-in module and no Beignet subpath', () => {
+	it('src/ imports no Node built-in module, and a Beignet subpath only in the one module the Lightning entry reaches the engine through', () => {
 		const builtins = new Set(
 			builtinModules.flatMap((m) => [m, `node:${m}`, m.split('/')[0]])
 		);
@@ -63,6 +63,13 @@ describe('adapter runtime constraints', function () {
 			const src = fs.readFileSync(path.join(dir, file), 'utf8');
 			for (const m of src.matchAll(spec)) {
 				const name = m[1] ?? m[2] ?? m[3] ?? m[4];
+				// The Lightning entry is for a host that runs the engine's own
+				// Lightning node, and this module is its only way to it.
+				if (
+					file === 'lightning-engine.ts' &&
+					(name === 'beignet/lightning' || name === 'beignet/package.json')
+				)
+					continue;
 				if (
 					builtins.has(name) ||
 					name.startsWith('node:') ||

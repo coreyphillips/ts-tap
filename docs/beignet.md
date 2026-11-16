@@ -2,7 +2,7 @@
 
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
 is built and tested on Beignet 0.41.0, accepts any Beignet from 0.41.0 up to
-but not including 0.43.0 as its peer, and uses the public APIs of `ts-tap`.
+but not including 0.44.0 as its peer, and uses the public APIs of `ts-tap`.
 Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core
 library's `src/` imports Node built-ins, and the adapter loads none beyond
@@ -592,10 +592,71 @@ belong to the async stores at state-machine boundaries, not to each of the
 256 tree levels. This also keeps proof verification and the pinned codecs
 compatible with React Native.
 
+## Asset channels
+
+`@ts-tap/beignet/lightning` is a second entry of the adapter, for a host
+that runs Beignet's own Lightning node and extends it. The on-chain entry
+does not load it, and it is the only part of the adapter that imports a
+Beignet subpath (`beignet/lightning`, from one module).
+
+- `assetLightningSupport()` returns `{ supported, engineVersion, missing }`
+  by looking at what the installed engine exports. It never throws. On an
+  engine without auxiliary channels, which is every release up to 0.42.0,
+  `supported` is false and `createAssetLightningHost` refuses with
+  `ERR_BEIGNET_LN_UNSUPPORTED`.
+- `lightningStore(backend, prefix)` is the library's Lightning store over an
+  extension's rows in the node's database: `backend` has the shape of the
+  engine's `IExtensionStorage`. Every key is written under `prefix`, a
+  transaction is one transaction of the backend, and one opened inside
+  another is refused.
+- `createAssetLightningHost({ store, hrp, fixedOutputFees })` needs no wallet
+  and no node. It returns `{ attachment, start, service, close }`.
+  `attachment` is `{ auxiliaryChannels, fixedOutputFees, bind(node) }`, what
+  the engine is handed when the extension attaches; `fixedOutputFees` is the
+  value given, untouched. The channel provider in it works from the moment
+  the node is bound, so a channel stays enforceable whether or not the
+  wallet's service runs. The hooks that need the wallet refuse until `start`
+  has run: a peer's channel is turned down and its quote request refused.
+- `start(adapter, options)` takes what `createBeignetAdapter` returned and
+  returns the service: `channels()`, `peerSupports()`, `quoteFunding()`,
+  `openChannel()`, `cancelChannel()`, `closeChannel()`, `resume()`,
+  `recovery.resume()`, `rebroadcastFunding()`, `quoteInvoice()`,
+  `createInvoice()`, `invoices()`, `quotePayment()`, `payInvoice()`,
+  `payment()`, `forgetChannel()` and `close()`. It funds channels through
+  the adapter's own `Freighter`, stores and lock, so a send and a channel
+  open never select the same assets. Each call refuses with one of the
+  `ERR_BEIGNET_LN_*` codes of [error-codes.md](error-codes.md).
+
+A channel is opened under a pending channel ID the host chooses, and the
+same ID carries the same open on after a restart. An open that fails before
+the funding transaction is signed is cancelled and its inputs released.
+Once it is signed nothing is released: `resume()` carries it on, publishes
+the same bytes again once the peer's commitment signature is held, and
+`channels()` lists it with `signed`, `committed` and `confirmed`. Each entry
+also says whether the engine holds the channel (`engine` is `held`,
+`absent` or `missing`), and names the reservation its funding inputs still
+sit under in the on-chain records until the funding confirms
+(`fundingReservation`).
+
+A close pays its Bitcoin to a taproot key of the Bitcoin wallet itself, so
+the wallet finds the coins in its own scan, and its assets to keys of the
+asset key ring: `recovery.resume()` brings those back once the close and
+its sweeps confirm.
+
+The wallet prices as one that only pays and is paid. It answers a peer's
+request to be paid over a channel the two share at one unit a satoshi, sells
+no asset for Bitcoin and forwards nothing. Paying is two steps:
+`quotePayment` shows what an invoice takes, and `payInvoice({ quoteId,
+maxAssetAmount })` refuses before anything is sent when it would take more.
+
+This entry has run against a fake node only. Running it against an engine
+with auxiliary channels is still to do.
+
 ## Scope
 
-The implementation covers the on-chain lifecycle. Channels, RFQ, channel-only
-allocations, operating a universe server, federation synchronization and npm
+The implementation covers the on-chain lifecycle, and the asset channels
+above on an engine that carries them. Routing other people's payments,
+channel-only allocations, operating a universe server, federation synchronization and npm
 publication are separate projects
 ([#57](https://github.com/coreyphillips/ts-tap/issues/57)). The README lists
 the [known limitations](../README.md#known-limitations) within the on-chain

@@ -1,5 +1,5 @@
 import type { ISendTransaction, Wallet } from 'beignet';
-import { EBoostType, EFeeId, toBitcoinJsNetwork } from 'beignet';
+import { EAddressType, EBoostType, EFeeId, toBitcoinJsNetwork } from 'beignet';
 import {
 	Psbt,
 	Transaction,
@@ -182,6 +182,89 @@ export class BeignetWallet implements AnchorWallet {
 			'maxFeeRate'
 		);
 		this.maxFee = positive(limits.maxFee ?? DEFAULT_MAX_FEE, 'maxFee');
+	}
+	/**
+	 * The internal key of one of the Bitcoin wallet's own taproot addresses.
+	 * A channel close pays its Bitcoin to this key, so the wallet finds the
+	 * coins in its own scan with no asset key involved. Refused when the
+	 * wallet does not watch taproot addresses.
+	 */
+	async taprootInternalKey(): Promise<Buffer> {
+		if (!this.wallet.addressTypesToMonitor.includes(EAddressType.p2tr))
+			throw new TapError(
+				BeignetErrorCode.Key,
+				'the Bitcoin wallet does not watch taproot addresses'
+			);
+		const own = unwrap(await this.wallet.getChangeAddress(EAddressType.p2tr));
+		const key = Buffer.from(own.publicKey, 'hex');
+		const script =
+			key.length === 33
+				? payments.p2tr({
+						internalPubkey: key.subarray(1),
+						network: this.network
+					}).output
+				: undefined;
+		if (
+			!script ||
+			!address.toOutputScript(own.address, this.network).equals(script)
+		)
+			throw new TapError(
+				BeignetErrorCode.Key,
+				'the wallet taproot address does not match its public key'
+			);
+		return key;
+	}
+	/**
+	 * The wallet's own taproot outputs of a transaction, as outputs that
+	 * carry no assets. Built from public keys only.
+	 */
+	noAssetAllocations(transaction: proof.MsgTx): tapsend.Allocation[] {
+		const known = new Map<string, Buffer>();
+		const wanted = new Set(
+			transaction.txOut.map((output) => output.pkScript.toString('hex'))
+		);
+		const data = this.wallet.data;
+		for (const addresses of [
+			...Object.values(data.addresses),
+			...Object.values(data.changeAddresses)
+		]) {
+			for (const record of Object.values(addresses)) {
+				const recordedScript = address.toOutputScript(
+					record.address,
+					this.network
+				);
+				if (
+					recordedScript.length !== 34 ||
+					recordedScript[0] !== 0x51 ||
+					!wanted.has(recordedScript.toString('hex'))
+				)
+					continue;
+				const publicNode = this.wallet.derivePublicNode(record.path);
+				if (publicNode.isErr()) continue;
+				const internal = Buffer.from(publicNode.value.publicKey),
+					script = payments.p2tr({
+						internalPubkey: internal.subarray(1),
+						network: this.network
+					}).output!;
+				if (recordedScript.equals(script))
+					known.set(script.toString('hex'), internal);
+			}
+		}
+		return transaction.txOut.flatMap((output, outputIndex) => {
+			const internalKey = known.get(output.pkScript.toString('hex'));
+			return internalKey
+				? [
+						{
+							type: tapsend.AllocationType.NoAssets,
+							amount: 0n,
+							outputIndex,
+							internalKey,
+							sortTaprootKeyBytes: Buffer.from(output.pkScript.subarray(2)),
+							btcAmount: output.value
+						}
+					]
+				: [];
+		});
 	}
 	/** Runs before fundingAttempt, so a refused rate leaves any reservation as it was. */
 	private checkFeeRate(feeRate: number): void {

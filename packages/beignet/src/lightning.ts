@@ -1,0 +1,42 @@
+/**
+ * Taproot Asset channels on a Beignet node: `@ts-tap/beignet/lightning`.
+ *
+ * `assetLightningSupport()` says whether the engine beside the adapter can
+ * carry them. `createAssetLightningHost()` makes what the engine's
+ * extension hands it when it attaches, and its `start()` returns the
+ * service the wallet's own host calls.
+ */
+export {
+	assetLightningSupport,
+	requireAssetLightningSupport
+} from './lightning-engine';
+export type {
+	AssetLightningAttachment,
+	AssetLightningSupport,
+	IAuxiliaryChannelConfig
+} from './lightning-engine';
+export { lightningStore } from './lightning-store';
+export type { LightningStoreBackend } from './lightning-store';
+export { createAssetLightningHost } from './lightning-host';
+export type {
+	AssetLightningHost,
+	AssetLightningHostOptions
+} from './lightning-host';
+export { userNodeAcceptIncoming } from './lightning-service';
+export type {
+	AssetChannelView,
+	AssetFundingQuote,
+	AssetInvoiceQuoteView,
+	AssetInvoiceStatusView,
+	AssetInvoiceView,
+	AssetLightningEvent,
+	AssetLightningService,
+	AssetLightningStartOptions,
+	AssetLightningWallet,
+	AssetPaymentQuoteView,
+	AssetPaymentView,
+	OpenAssetChannel
+} from './lightning-service';
+export { NOMINAL_ASSET_RATE, isNominalAssetRate } from './lightning-payments';
+export type { AssetRecoveryReport } from './lightning-recovery-service';
+export { BeignetLightningErrorCode } from './lightning-errors';

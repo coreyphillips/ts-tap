@@ -5,6 +5,25 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the adapter entry: `@ts-tap/beignet/lightning` carries
+  Taproot Asset channels on a Beignet node that has auxiliary channels.
+  `assetLightningSupport()` says whether the installed engine does, and the
+  entry loads on one that does not. `lightningStore(backend, prefix)` keeps
+  the library's Lightning rows in an extension's storage.
+  `createAssetLightningHost({ store, hrp, fixedOutputFees })` returns what
+  the engine is handed at attach, with a provider that works from the
+  moment the node is bound and wallet hooks that refuse until
+  `start(adapter, options)` has run. The service opens a channel under an
+  ID the host chooses, through the adapter's own Freighter, stores and
+  lock; lists channels with whether the engine holds them and what their
+  funding still reserves on-chain; publishes a signed funding again; closes
+  to keys of the wallet; brings assets back after a close; and quotes
+  before it makes an invoice or pays one, with a bound on what a payment
+  may take. Its refusals are the `ERR_BEIGNET_LN_*` codes. The adapter
+  gains `lock` on what `createBeignetAdapter` returns,
+  `BeignetWallet.taprootInternalKey()` and `noAssetAllocations()`, and
+  `BeignetChain.getTransaction()`. Its peer range is now
+  `beignet >=0.41.0 <0.44.0`.
 - Asset Lightning, the funding wallet: `lightning.FundingWallet` is the
   wallet side of funding a channel with assets, around a
   `FundingController`. `prepare` selects and reserves the assets, with every

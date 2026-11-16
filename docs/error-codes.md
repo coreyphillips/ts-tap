@@ -97,6 +97,34 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_BEIGNET_TIMEOUT` | `Timeout` |  |
 | `ERR_BEIGNET_NETWORK` | `Network` | The wallet's network does not say which Taproot Assets network it is on, or `tapNetwork` names one the wallet cannot be on. |
 
+## beignetLightning
+
+`BeignetLightningErrorCode` in `packages/beignet/src/lightning-errors.ts`.
+
+| Code | Key | Meaning |
+| --- | --- | --- |
+| `ERR_BEIGNET_LN_UNSUPPORTED` | `Unsupported` | The engine beside the adapter cannot carry asset channels. |
+| `ERR_BEIGNET_LN_NOT_READY` | `NotReady` | The node is not bound yet, or the service has not started or was closed. |
+| `ERR_BEIGNET_LN_INVALID` | `Invalid` | An argument is malformed. |
+| `ERR_BEIGNET_LN_PEER_OFFLINE` | `PeerOffline` | The peer is not connected. |
+| `ERR_BEIGNET_LN_PEER_UNSUPPORTED` | `PeerUnsupported` | The peer's features allow no asset channel with this wallet. |
+| `ERR_BEIGNET_LN_FUNDING_REJECTED` | `FundingRejected` | The peer, or this wallet's own policy, turned the channel down. |
+| `ERR_BEIGNET_LN_TIMEOUT` | `Timeout` | No answer came in time. The open is kept and can be carried on. |
+| `ERR_BEIGNET_LN_UNKNOWN_CHANNEL` | `UnknownChannel` | No asset channel, and no open, has this ID. |
+| `ERR_BEIGNET_LN_NO_QUOTE` | `NoQuote` | The peer gave no price. |
+| `ERR_BEIGNET_LN_QUOTE_EXPIRED` | `QuoteExpired` | The quote is used up, too old, or was never given. |
+| `ERR_BEIGNET_LN_PRICE_BOUND` | `PriceBound` | Paying would take more of the asset than the bound the caller gave. |
+| `ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND` | `InsufficientOutbound` | No channel can send that much of the asset. |
+| `ERR_BEIGNET_LN_INSUFFICIENT_INBOUND` | `InsufficientInbound` | No channel can receive that much of the asset. |
+| `ERR_BEIGNET_LN_BAD_INVOICE` | `BadInvoice` | The invoice cannot be read, or cannot be paid with an asset. |
+| `ERR_BEIGNET_LN_INVOICE_EXPIRED` | `InvoiceExpired` | The invoice, or the quote it names, is past its time. |
+| `ERR_BEIGNET_LN_AMOUNT_REQUIRED` | `AmountRequired` | The invoice names no amount and none was given. |
+| `ERR_BEIGNET_LN_ALREADY_PAID` | `AlreadyPaid` | This wallet has paid the invoice, or is paying it. |
+| `ERR_BEIGNET_LN_CHANNEL` | `Channel` | The asset state of a channel does not hold together. |
+| `ERR_BEIGNET_LN_FUNDING` | `Funding` | A step of a channel open cannot be taken. |
+| `ERR_BEIGNET_LN_PAYMENT` | `Payment` | An asset payment or invoice cannot be made as asked. |
+| `ERR_BEIGNET_LN_RECOVERY` | `Recovery` | The assets of a closed channel cannot be brought back yet. |
+
 ## commitment
 
 `CommitmentErrorCode` in `src/commitment/errors.ts`.
