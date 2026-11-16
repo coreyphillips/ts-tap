@@ -145,6 +145,17 @@ export interface FundingWalletSnapshot extends FundingWalletRequest {
 	packets: VPacket[];
 	signedAnchor?: MsgTx;
 	fundingOutputs: AssetOutput[];
+	/** Why a signed funding was given up, once it was proven unable to confirm. */
+	abandoned?: string;
+}
+/** The proof that a signed funding transaction can never confirm. */
+export interface FundingConflict {
+	/** Another transaction that spends an input of the funding transaction. */
+	conflict: MsgTx;
+	/** How deep `conflict` must be buried. The depth the wallet takes as final. */
+	minConfirmations: number;
+	/** Kept with the flow. A description of the conflict when left out. */
+	reason?: string;
 }
 interface Flow {
 	version: 1;
@@ -161,6 +172,7 @@ interface Flow {
 	psbt?: string;
 	signedTx?: string;
 	fundingOutputs?: string;
+	abandoned?: string;
 }
 const PREFIX = 'tap/funding-wallet/v1/';
 const stages: readonly FundingWalletStage[] = [
@@ -297,7 +309,8 @@ export class FundingWallet {
 			signedAnchor: flow.signedTx ? decodeTx(unhex(flow.signedTx)) : undefined,
 			fundingOutputs: flow.fundingOutputs
 				? decodeAssetOutputList(unhex(flow.fundingOutputs))
-				: []
+				: [],
+			...(flow.abandoned === undefined ? {} : { abandoned: flow.abandoned })
 		};
 	}
 	list(): FundingWalletSnapshot[] {
@@ -972,6 +985,88 @@ export class FundingWallet {
 			await this.cfg.wallet.releaseFunding?.(ownerOf(flow.id));
 			flow.stage = 'cancelled';
 			this.save(flow);
+			return this.get(id);
+		});
+	}
+	/**
+	 * Gives up a signed funding that can never confirm, and releases what it
+	 * reserved. `cancel` refuses a signed funding, because its transaction
+	 * may still confirm. This takes one proof that it cannot: another
+	 * transaction that spends one of its inputs, in a block on the best
+	 * chain, buried `minConfirmations` deep. Nothing else releases a signed
+	 * funding.
+	 *
+	 * The input the other transaction spent is released with the rest: the
+	 * Freighter's `reconcile()` then finds it spent. The controller's record
+	 * of the flow ends as failed with the reason. Calling this again carries
+	 * a release that was interrupted on to its end.
+	 */
+	async abandon(
+		id: Buffer,
+		proof: FundingConflict
+	): Promise<FundingWalletSnapshot> {
+		return this.locked(hex(id), async () => {
+			const flow = this.load(id);
+			if (flow.abandoned === undefined) {
+				if (!flow.signedTx)
+					return fail(
+						E.InvalidState,
+						'an unsigned funding is cancelled, not abandoned'
+					);
+				if (flow.stage === 'confirmed')
+					fail(E.InvalidState, 'the funding transaction confirmed');
+				if (
+					!Number.isSafeInteger(proof.minConfirmations) ||
+					proof.minConfirmations < 1
+				)
+					fail(E.InvalidState, 'invalid confirmation depth');
+				const signed = decodeTx(unhex(flow.signedTx));
+				const other = txid(proof.conflict);
+				if (other.equals(txid(signed)))
+					fail(
+						E.InvalidState,
+						'the funding transaction does not conflict with itself'
+					);
+				const shared = signed.txIn.find((mine) =>
+					proof.conflict.txIn.some(
+						(theirs) =>
+							theirs.prevOut.index === mine.prevOut.index &&
+							theirs.prevOut.hash.equals(mine.prevOut.hash)
+					)
+				);
+				if (!shared)
+					return fail(
+						E.InvalidState,
+						'the transaction spends no input of the funding transaction'
+					);
+				// Resolves only once the transaction is buried that deep, and the
+				// header is then checked against the best chain.
+				const block = await this.cfg.chain.waitForConfirmation(
+					proof.conflict,
+					proof.minConfirmations
+				);
+				await this.cfg.chain.verifyHeader(block.header, block.height);
+				const display = (hash: Buffer): string =>
+					Buffer.from(hash).reverse().toString('hex');
+				flow.abandoned =
+					proof.reason ??
+					`funding input ${display(shared.prevOut.hash)}:${shared.prevOut.index} was spent by ${display(other)}`;
+				flow.stage = 'cancelling';
+				this.save(flow);
+			}
+			if (flow.stage !== 'cancelled') {
+				await this.cfg.stores.assets.releaseAssets!(ownerOf(flow.id));
+				await this.cfg.wallet.releaseFunding?.(ownerOf(flow.id));
+				flow.stage = 'cancelled';
+				this.save(flow);
+			}
+			// The controller may hold no record of the flow any more.
+			if (
+				this.cfg.funding
+					.list()
+					.some((item) => item.terms.pendingChannelId.equals(id))
+			)
+				await this.cfg.funding.abandon(id, flow.abandoned!);
 			return this.get(id);
 		});
 	}

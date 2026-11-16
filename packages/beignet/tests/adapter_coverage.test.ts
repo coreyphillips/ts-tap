@@ -316,6 +316,66 @@ describe('Beignet adapter coverage', function () {
 		> => ({ merkle: [], block_height: height, pos: 0 });
 	};
 
+	describe('spender', () => {
+		it('finds the transaction that spends an outpoint, and none while nothing does', async () => {
+			const id = funding.getId();
+			const script = funding.outs[1].script;
+			const outPoint = { hash: funding.getHash(), index: 1 };
+			const table = new Map<string, HistoryEntry[]>([
+				[scriptHashOf(script), [{ tx_hash: id, height: 5 }]]
+			]);
+			serveHistory(table);
+			const chain = new BeignetChain(wallet);
+			expect(await chain.spender(outPoint)).to.equal(undefined);
+			// Pays the same script again and spends nothing of it.
+			const paying = new Transaction();
+			paying.addInput(Buffer.alloc(32, 3), 0);
+			paying.addOutput(script, 330);
+			// Spends the other output of the same transaction.
+			const sibling = new Transaction();
+			sibling.addInput(funding.getHash(), 0);
+			sibling.addOutput(script, 330);
+			const spend = new Transaction();
+			spend.addInput(funding.getHash(), 1);
+			spend.addOutput(Buffer.from([0x51]), 300);
+			for (const tx of [paying, sibling, spend]) previous.set(tx.getId(), tx);
+			table.set(scriptHashOf(script), [
+				{ tx_hash: id, height: 5 },
+				{ tx_hash: paying.getId(), height: 6 },
+				{ tx_hash: sibling.getId(), height: 6 }
+			]);
+			expect(await chain.spender(outPoint)).to.equal(undefined);
+			// In the mempool: found, at no height.
+			table.get(scriptHashOf(script))!.push({
+				tx_hash: spend.getId(),
+				height: -1
+			});
+			const unconfirmed = await chain.spender(outPoint);
+			expect(unconfirmed!.height).to.equal(0);
+			expect(
+				Buffer.from(proof.txid(unconfirmed!.transaction))
+					.reverse()
+					.toString('hex')
+			).to.equal(spend.getId());
+			table.get(scriptHashOf(script))!.pop();
+			table.get(scriptHashOf(script))!.push({
+				tx_hash: spend.getId(),
+				height: 9
+			});
+			expect((await chain.spender(outPoint))!.height).to.equal(9);
+		});
+		it('refuses an outpoint its transaction does not have', async () => {
+			serveHistory(new Map());
+			const chain = new BeignetChain(wallet);
+			try {
+				await chain.spender({ hash: funding.getHash(), index: 9 });
+				expect.fail('expected a refusal');
+			} catch (error) {
+				expect(isTapError(error, BeignetErrorCode.Chain)).to.equal(true);
+			}
+		});
+	});
+
 	describe('txBlockHeight', () => {
 		it('reads the height from the history of any output of the transaction', async () => {
 			const id = funding.getId();

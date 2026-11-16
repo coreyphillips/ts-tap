@@ -4,6 +4,7 @@ import {
 	TapError,
 	tapgarden,
 	type address,
+	type asset,
 	type keychain,
 	type rfq,
 	type tapchannelmsg,
@@ -50,6 +51,14 @@ export interface AssetLightningWallet {
 	};
 	chain: tapfreighter.TransferChain & {
 		getTransaction?(txid: string): Promise<proof.MsgTx>;
+		/**
+		 * The transaction that spends an outpoint, with the height of its
+		 * block, 0 while unconfirmed, or undefined while nothing spends it.
+		 * Without it a funding is never proven unable to confirm.
+		 */
+		spender?(
+			outPoint: asset.OutPoint
+		): Promise<{ transaction: proof.MsgTx; height: number } | undefined>;
 	};
 	stores: tapfreighter.FreighterStores;
 	freighter: tapfreighter.Freighter;
@@ -93,6 +102,12 @@ export interface AssetLightningStartOptions {
 	/** The complete confirmed history of an asset a peer funds a channel with. */
 	fetchProvenance: lightning.FundingVerification['fetchProvenance'];
 	groupProofResolver?: (groupKey: string) => Promise<Buffer>;
+	/**
+	 * How many confirmations bury a transaction deep enough for this wallet
+	 * to take it as final. Six when left out. Give the depth the wallet's
+	 * own flows use.
+	 */
+	confirmationDepth?: number;
 	/**
 	 * Decides whether a peer may open a channel to this wallet. Called after
 	 * the peer's assets are verified. Left out, a peer may open a channel
@@ -266,6 +281,30 @@ export interface AssetPaymentView {
 	status: 'pending' | 'complete' | 'failed';
 	feeMsat?: bigint;
 	failure?: string;
+}
+
+/** What became of one funding reservation that had no flow on record. */
+export interface AssetReservationReport {
+	/** The reservation, as the on-chain records name it: `funding:<id hex>`. */
+	reservation: string;
+	pendingChannelId: Buffer;
+	/**
+	 * `released`: nothing spent the anchors, and the assets are back among
+	 * the on-chain holdings. `moved`: the funding transaction on record
+	 * spent them, so they are marked spent and the units are the channel's.
+	 * `kept`: left reserved, for the reason given.
+	 */
+	outcome: 'released' | 'moved' | 'kept';
+	/** What the reservation held, summed per asset. */
+	assets: { assetId: Buffer; amount: bigint }[];
+	channelId?: Buffer;
+	fundingTxid?: string;
+	/**
+	 * For `moved`: the units that went into the funding transaction and not
+	 * into the channel. Their outputs are not brought back by this call.
+	 */
+	change?: { assetId: Buffer; amount: bigint }[];
+	reason?: string;
 }
 
 /**
@@ -478,6 +517,7 @@ export class AssetLightningService {
 	private readonly noted = new Set<string>();
 	private recoveryKnown?: Map<string, AssetChannelView['recovery']>;
 	private readonly now: () => bigint;
+	private readonly depth: number;
 	private stopped = false;
 
 	constructor(
@@ -490,6 +530,12 @@ export class AssetLightningService {
 	) {
 		this.now =
 			options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)));
+		this.depth = options.confirmationDepth ?? 6;
+		if (!Number.isSafeInteger(this.depth) || this.depth < 1)
+			fail(
+				'confirmationDepth must be a whole number of confirmations',
+				BeignetLightningErrorCode.Invalid
+			);
 		this.transport = new BeignetFundingTransport(node);
 		const accept =
 			options.acceptIncoming ??
@@ -1325,6 +1371,13 @@ export class AssetLightningService {
 				this.options.onError?.(error);
 			}
 		}
+		for (const wallet of this.fundingWallet.list()) {
+			try {
+				await this.releaseDead(wallet);
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		}
 		for (const flow of this.funding.list()) {
 			const id = flow.terms.pendingChannelId;
 			try {
@@ -1349,8 +1402,215 @@ export class AssetLightningService {
 		this.recoveryChanged();
 	}
 
+	/**
+	 * Ends a signed funding that is proven unable to confirm, and releases
+	 * what it reserved. The one proof taken: an input of the funding
+	 * transaction spent by another transaction that is buried at the depth
+	 * this wallet takes as final. An input spent in the mempool, or in a
+	 * block not deep enough yet, proves nothing.
+	 */
+	private async releaseDead(
+		wallet: lightning.FundingWalletSnapshot
+	): Promise<boolean> {
+		const id = wallet.terms.pendingChannelId;
+		const chain = this.wallet.chain;
+		const flow = this.flow(id);
+		if (
+			!wallet.signedAnchor ||
+			wallet.stage === 'confirmed' ||
+			flow?.phase === 'active'
+		)
+			return false;
+		if (wallet.abandoned !== undefined) {
+			// Proven before, and the release or the flow's end was cut short:
+			// carried on to its end, with no second proof.
+			if (wallet.stage === 'cancelled' && (!flow || flow.phase === 'failed'))
+				return false;
+			await this.fundingWallet.abandon(id, {
+				conflict: wallet.signedAnchor,
+				minConfirmations: this.depth
+			});
+			this.announce(id, { error: wallet.abandoned });
+			return true;
+		}
+		if (!chain.spender || wallet.stage === 'cancelled') return false;
+		const funding = proof.txid(wallet.signedAnchor);
+		const tip = await chain.currentHeight();
+		for (const input of wallet.signedAnchor.txIn) {
+			const found = await chain.spender(input.prevOut);
+			if (!found) continue;
+			const other = proof.txid(found.transaction);
+			// Spent by the funding transaction itself: it is on its way.
+			if (other.equals(funding)) return false;
+			if (found.height <= 0 || tip - found.height + 1 < this.depth) continue;
+			const reason = `the funding transaction cannot confirm: its input ${displayTxid(
+				input.prevOut.hash
+			)}:${input.prevOut.index} was spent by ${displayTxid(other)}`;
+			// The wallet checks the proof against the chain again itself.
+			await this.fundingWallet.abandon(id, {
+				conflict: found.transaction,
+				minConfirmations: this.depth,
+				reason
+			});
+			try {
+				// The input the other transaction took is found spent here.
+				await this.wallet.freighter.reconcile();
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+			this.announce(id, { error: reason });
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Settles what a funding left reserved in the on-chain records when its
+	 * flow is not on record, as after a restore from a backup, which carries
+	 * no flows. Run it after a restore, and again later for what it kept. A
+	 * reservation whose flow this wallet still has is left to that flow.
+	 *
+	 * The chain alone decides. Anchors nothing has spent are released.
+	 * Anchors spent by the funding transaction on record for the channel,
+	 * buried at the depth the wallet takes as final, are marked spent: the
+	 * units are in the channel, which `channels()` lists as not held by the
+	 * engine. Anything else stays reserved, with the reason in the report.
+	 */
+	async settleFundingReservations(): Promise<AssetReservationReport[]> {
+		this.active();
+		const owners = new Set<string>();
+		for (const record of await this.wallet.stores.assets.listAssets({
+			unspentOnly: true
+		}))
+			if (record.reservedBy && /^funding:[0-9a-f]{64}$/.test(record.reservedBy))
+				owners.add(record.reservedBy);
+		const flows = new Set(
+			this.fundingWallet.list().map((flow) => hex(flow.terms.pendingChannelId))
+		);
+		const reports: AssetReservationReport[] = [];
+		for (const owner of owners) {
+			const id = owner.slice('funding:'.length);
+			if (flows.has(id)) continue;
+			reports.push(
+				await this.wallet.lock(owner, () => this.settleReservation(owner, id))
+			);
+		}
+		return reports;
+	}
+
+	private async settleReservation(
+		owner: string,
+		id: string
+	): Promise<AssetReservationReport> {
+		const { stores, chain, lock } = this.wallet;
+		const records = (
+			await stores.assets.listAssets({ unspentOnly: true })
+		).filter((record) => record.reservedBy === owner);
+		const sums = new Map<string, bigint>();
+		for (const record of records)
+			sums.set(
+				record.assetId,
+				(sums.get(record.assetId) ?? 0n) + BigInt(record.amount)
+			);
+		const assets = [...sums].map(([assetId, amount]) => ({
+			assetId: unhex(assetId),
+			amount
+		}));
+		// The channel on record for this open, if a look at it was ever kept.
+		const scope = prefix + 'last/';
+		let channelId: string | undefined;
+		let seen: LastSeen | undefined;
+		for (const key of this.store.transaction((tx) => tx.keys(scope))) {
+			const row = this.row<LastSeen>('last/' + key.slice(scope.length));
+			if (row?.version === 1 && row.pendingChannelId === id) {
+				seen = row;
+				channelId = key.slice(scope.length);
+			}
+		}
+		const report = (
+			outcome: AssetReservationReport['outcome'],
+			more: Partial<AssetReservationReport> = {}
+		): AssetReservationReport => ({
+			reservation: owner,
+			pendingChannelId: unhex(id),
+			outcome,
+			assets,
+			...(channelId ? { channelId: unhex(channelId) } : {}),
+			...(seen?.fundingTxid ? { fundingTxid: seen.fundingTxid } : {}),
+			...more
+		});
+		const kept = (reason: string): AssetReservationReport =>
+			report('kept', { reason });
+		if (!records.length) return report('released');
+		if (!chain.spender)
+			return kept('the chain cannot say what spent an anchor');
+		const spenders: (
+			{ transaction: proof.MsgTx; height: number } | undefined
+		)[] = [];
+		for (const anchor of new Set(records.map((item) => item.anchorOutPoint))) {
+			const [created, index] = anchor.split(':');
+			spenders.push(
+				await chain.spender({
+					hash: Buffer.from(created, 'hex').reverse(),
+					index: Number(index)
+				})
+			);
+		}
+		if (spenders.every((item) => !item)) {
+			await lock('wallet', () => stores.assets.releaseAssets!(owner));
+			return report('released');
+		}
+		const by = new Set(
+			spenders.map((item) =>
+				item ? displayTxid(proof.txid(item.transaction)) : ''
+			)
+		);
+		const [spentBy] = by;
+		if (by.size !== 1 || !spentBy)
+			return kept('its anchors were not all spent by one transaction');
+		if (!seen?.fundingTxid)
+			return kept(
+				`its anchors were spent by ${spentBy}, and no funding transaction is on record for this open`
+			);
+		if (seen.fundingTxid !== spentBy)
+			return kept(
+				`its anchors were spent by ${spentBy}, which is not the funding transaction on record`
+			);
+		const height = Math.min(...spenders.map((item) => item!.height));
+		if (height <= 0 || (await chain.currentHeight()) - height + 1 < this.depth)
+			return kept(
+				'the funding transaction is not buried deep enough yet: look again later'
+			);
+		// Every input spent and the reservation cleared, in one write.
+		const moved = await lock('wallet', () =>
+			stores.commitAssetTransition!({
+				reservationId: owner,
+				inputs: records,
+				outputs: []
+			})
+		);
+		if (!moved)
+			return kept(
+				'the on-chain records could not be marked spent: they changed, or an anchor holds a record this reservation does not cover'
+			);
+		// What went into the funding transaction and not into the channel:
+		// change, and assets that only shared an anchor with what was funded.
+		const funded = new Map(
+			seen.assets.map((item) => [item.assetId, BigInt(item.amount)])
+		);
+		const change = assets
+			.map((item) => ({
+				assetId: item.assetId,
+				amount: item.amount - (funded.get(hex(item.assetId)) ?? 0n)
+			}))
+			.filter((item) => item.amount > 0n);
+		return report('moved', change.length ? { change } : {});
+	}
+
 	private async resumeFlow(flow: lightning.FundingSnapshot): Promise<void> {
 		const id = flow.terms.pendingChannelId;
+		// Given up as unable to confirm: nothing of it is carried on.
+		if (flow.initiator && this.walletFlow(id)?.abandoned !== undefined) return;
 		const channel = this.findChannel(id);
 		if (!channel) {
 			const wallet = flow.initiator ? this.walletFlow(id) : undefined;
@@ -1580,6 +1840,9 @@ export class AssetLightningService {
 		wallet: lightning.FundingWalletSnapshot | undefined,
 		signed: boolean
 	): AssetChannelView['phase'] {
+		// Proven unable to confirm and given up: the one way a signed
+		// funding ends.
+		if (wallet?.abandoned !== undefined) return 'failed';
 		const over = flow.phase === 'failed' || flow.phase === 'rejected';
 		if (signed)
 			return !over
@@ -1998,20 +2261,26 @@ export class AssetLightningService {
 	}
 
 	/**
-	 * Drops a closed or missing channel the engine does not hold from the
-	 * list. Refused, with false, while the engine holds it or assets of it
-	 * are still coming back.
+	 * Drops from the list what is over and the engine does not hold: a
+	 * closed or lost channel, by its channel ID, or an open that ended, by
+	 * its pending channel ID. Refused, with false, while the engine holds
+	 * it, while assets of it are still coming back, and for a signed funding
+	 * that may still confirm.
 	 */
-	forgetChannel(channelId: Buffer): boolean {
+	forgetChannel(id: Buffer): boolean {
 		this.active();
-		const id = hex(channelId);
-		const view = this.channels().find((item) =>
-			item.channelId?.equals(channelId)
+		const view = this.channels().find(
+			(item) => item.channelId?.equals(id) || item.pendingChannelId.equals(id)
 		);
 		if (!view || view.engine === 'held' || view.recovery === 'pending')
 			return false;
+		const channel = view.channelId ? hex(view.channelId) : undefined;
+		const onRecord =
+			channel !== undefined && this.read('last/' + channel) !== undefined;
+		if (!onRecord && !['failed', 'rejected', 'cancelled'].includes(view.phase))
+			return false;
 		this.store.transaction((tx) => {
-			tx.remove(prefix + 'last/' + id);
+			if (channel !== undefined) tx.remove(prefix + 'last/' + channel);
 			tx.put(prefix + 'forgotten/' + hex(view.pendingChannelId), '1');
 		});
 		return true;

@@ -48,6 +48,34 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			);
 		return transaction;
 	}
+	/**
+	 * The transaction that spends `outPoint`, with the height of its block,
+	 * 0 while it is unconfirmed. Undefined while nothing spends it.
+	 */
+	async spender(
+		outPoint: asset.OutPoint
+	): Promise<{ transaction: proof.MsgTx; height: number } | undefined> {
+		const created = Buffer.from(outPoint.hash).reverse().toString('hex');
+		const output = (await this.getTransaction(created)).txOut[outPoint.index];
+		if (!output)
+			throw new TapError(
+				BeignetErrorCode.Chain,
+				`transaction ${created} has no output ${outPoint.index}`
+			);
+		for (const entry of await this.history(output.pkScript)) {
+			if (entry.tx_hash === created) continue;
+			const transaction = await this.getTransaction(entry.tx_hash);
+			if (
+				transaction.txIn.some(
+					(input) =>
+						input.prevOut.index === outPoint.index &&
+						input.prevOut.hash.equals(outPoint.hash)
+				)
+			)
+				return { transaction, height: entry.height > 0 ? entry.height : 0 };
+		}
+		return undefined;
+	}
 	async currentHeight(): Promise<number> {
 		// Beignet 0.36.1 has no tip read that does not subscribe: this registers
 		// the header subscription and reconciles stored headers on first use.

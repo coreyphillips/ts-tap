@@ -39,6 +39,7 @@ export type {
 	AssetPaymentLimit,
 	AssetPaymentQuoteView,
 	AssetPaymentView,
+	AssetReservationReport,
 	OpenAssetChannel
 } from './lightning-service';
 export { NOMINAL_ASSET_RATE, isNominalAssetRate } from './lightning-payments';

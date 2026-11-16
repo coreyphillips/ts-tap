@@ -5,6 +5,21 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, a funding that cannot confirm and a reservation with no
+  flow: `lightning.FundingWallet.abandon(id, { conflict, minConfirmations })`
+  gives up a signed funding on one proof, another transaction that spends
+  one of its inputs and is buried that deep on the best chain, releases
+  what it reserved and ends the controller's flow through the new
+  `FundingController.abandon`. Nothing else releases a signed funding. The
+  adapter's service looks for that proof in `resume()`, at the
+  `confirmationDepth` given to `start` (six by default), through the new
+  `BeignetChain.spender(outPoint)`, lists the channel as `failed` with the
+  reason and says so in one channel event. `settleFundingReservations()`
+  settles the funding reservations a restore brings back with no flow:
+  released when nothing spent the anchors, marked spent when the funding
+  transaction on record spent them and is buried, and kept, with the
+  reason, otherwise. `forgetChannel` also drops an open that ended, by its
+  pending channel ID.
 - Asset Lightning, the adapter entry: `@ts-tap/beignet/lightning` carries
   Taproot Asset channels on a Beignet node that has auxiliary channels.
   `assetLightningSupport()` says whether the installed engine does, and the

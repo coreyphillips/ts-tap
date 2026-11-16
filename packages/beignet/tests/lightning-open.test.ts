@@ -240,6 +240,24 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 			expect(made.funds).to.equal(0);
 		});
 
+		it('lets an open that ended be dropped from the list by its pending ID, and not one under way', async () => {
+			const made = rig();
+			const opening = rejection(made.service.openChannel(made.request));
+			await settle();
+			expect(made.service.channels()).to.have.length(1);
+			expect(made.service.forgetChannel(ID)).to.equal(false);
+			expect(await made.service.cancelChannel(ID)).to.equal(true);
+			await opening;
+			// Listed under the end its flow record has, with why.
+			const [ended, ...rest] = made.service.channels();
+			expect(rest).to.deep.equal([]);
+			expect(ended).to.deep.include({ phase: 'rejected', error: 'cancelled' });
+			expect(made.service.forgetChannel(Buffer.alloc(32, 1))).to.equal(false);
+			expect(made.service.forgetChannel(ID)).to.equal(true);
+			expect(made.service.channels()).to.deep.equal([]);
+			expect(made.service.forgetChannel(ID)).to.equal(false);
+		});
+
 		it('loses to a signature: the open stays, and the cancel says so', async () => {
 			const made = rig();
 			let signed!: () => void;

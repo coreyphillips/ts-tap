@@ -622,7 +622,8 @@ Beignet subpath (`beignet/lightning`, from one module).
   `openChannel()`, `cancelChannel()`, `closeChannel()`, `resume()`,
   `recovery.resume()`, `rebroadcastFunding()`, `quoteInvoice()`,
   `createInvoice()`, `invoices()`, `quotePayment()`, `payInvoice()`,
-  `payment()`, `paymentLimits()`, `forgetChannel()` and `close()`. It funds channels through
+  `payment()`, `paymentLimits()`, `forgetChannel()`,
+  `settleFundingReservations()` and `close()`. It funds channels through
   the adapter's own `Freighter`, stores and lock, so a send and a channel
   open never select the same assets. Each call refuses with one of the
   `ERR_BEIGNET_LN_*` codes of [error-codes.md](error-codes.md).
@@ -643,7 +644,18 @@ sit under in the on-chain records until the funding confirms
 transaction would cost more. `cancelChannel` gives an unsigned open up: an
 `openChannel` still running under the ID stops at its next step and rejects
 with `ERR_BEIGNET_LN_CANCELLED`, and the ID is spent. A signed funding is
-never listed as failed or cancelled.
+never listed as cancelled, and as failed only once it is proven unable to
+confirm.
+
+That proof is one thing only: an input of the funding transaction spent by
+another transaction that is buried `confirmationDepth` blocks deep, six
+unless `start` is given another depth. `resume()` looks for it on every
+call, through the adapter chain's `spender(outPoint)`. A conflict in the
+mempool, or in a block not that deep yet, changes nothing. Once the proof
+holds, the reservation is released, the flow ends, the channel is listed
+with `phase: 'failed'` and the reason in `error`, and a channel event says
+so once. `forgetChannel(pendingChannelId)` then drops it from the list, as
+it does an open that was cancelled or turned down.
 
 A close pays its Bitcoin to a taproot key of the Bitcoin wallet itself, so
 the wallet finds the coins in its own scan, and its assets to keys of the
@@ -695,6 +707,19 @@ by itself bring home the assets of a channel that was still open when the
 backup was made, or of a force close: the balance at the close and the
 state the sweeps are signed from are in the node's database on the machine
 that held the channel, and in no backup.
+
+A backup carries no funding flows, so assets a funding had reserved come
+back reserved with nothing to settle them. Call
+`settleFundingReservations()` after a restore. For each such reservation it
+asks the chain: anchors nothing has spent are released; anchors spent by
+the funding transaction on record for the channel, buried
+`confirmationDepth` deep, are marked spent, their units now being the
+channel's; anything else stays reserved. Each report names the reservation,
+what it held, the `outcome` (`released`, `moved` or `kept`) and, for
+`kept`, the `reason`. A funding transaction that is seen and not buried
+deep enough yet is `kept`: call again later. For `moved`, `change` gives
+the units that went into the funding transaction and not into the channel.
+Their new outputs are not restored by this call.
 
 This entry has run against a fake node only. Running it against an engine
 with auxiliary channels is still to do.

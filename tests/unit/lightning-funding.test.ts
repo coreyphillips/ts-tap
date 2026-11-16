@@ -457,6 +457,10 @@ describe('durable native asset funding', () => {
 			await p.a.markPeerCommitted(pid, evidence);
 			expect(p.a.get(pid).phase).to.equal('active');
 			expect(p.b.get(pid).phase).to.equal('active');
+			// A funding that confirmed is never given up as unable to confirm.
+			await reject(p.a.abandon(pid, 'too late'), E.InvalidState);
+			expect(p.a.get(pid).phase).to.equal('active');
+			await reject(p.a.abandon(Buffer.alloc(32, 1), 'unknown'), E.InvalidState);
 			expect(p.b.get(pid).fundingOutputs[0].proof.blockHeight).to.equal(
 				block.height
 			);
