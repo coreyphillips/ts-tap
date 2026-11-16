@@ -19,7 +19,14 @@ published yet; both packages are at 0.0.1 and marked private.
   funding still reserves on-chain; publishes a signed funding again; closes
   to keys of the wallet; brings assets back after a close; and quotes
   before it makes an invoice or pays one, with a bound on what a payment
-  may take. Its refusals are the `ERR_BEIGNET_LN_*` codes. The adapter
+  may take. A payment has a record of the wallet's own that outlives a
+  restart, and `payInvoice` rejects only while nothing has left the wallet.
+  Bitcoin never settles an asset invoice: the incoming HTLC hook accepts
+  only the invoiced asset under the invoice's quote, and answers
+  `undefined` for an HTLC that is none of the wallet's asset business.
+  `paymentLimits()` gives the most one payment can move, and
+  `assetLightningBackup()` and `restoreAssetLightningBackup()` carry what
+  a backup may carry and nothing that could run a channel. Its refusals are the `ERR_BEIGNET_LN_*` codes. The adapter
   gains `lock` on what `createBeignetAdapter` returns,
   `BeignetWallet.taprootInternalKey()` and `noAssetAllocations()`, and
   `BeignetChain.getTransaction()`. Its peer range is now

@@ -24,13 +24,16 @@ const connected = () => [
 describe('@ts-tap/beignet/lightning on an engine without asset channels', () => {
 	it('exports the host, the store, the detection and the error codes', () => {
 		expect(Object.keys(entry).sort()).to.deep.equal([
+			'ASSET_PAYMENT_REFUSALS',
 			'BeignetLightningErrorCode',
 			'NOMINAL_ASSET_RATE',
+			'assetLightningBackup',
 			'assetLightningSupport',
 			'createAssetLightningHost',
 			'isNominalAssetRate',
 			'lightningStore',
 			'requireAssetLightningSupport',
+			'restoreAssetLightningBackup',
 			'userNodeAcceptIncoming'
 		]);
 	});
@@ -351,10 +354,15 @@ describe('the asset Lightning host', () => {
 			)
 		).to.equal('ERR_BEIGNET_LN_CHANNEL');
 		await tick();
+		// Each close asked for is said, and recovery turns pending once.
 		expect(
-			events.map((event) => [event.type, 'phase' in event && event.phase])
+			events.map((event) => [
+				event.type,
+				event.type === 'channel' ? event.phase : event.status
+			])
 		).to.deep.equal([
 			['channel', 'closing'],
+			['recovery', 'pending'],
 			['channel', 'closing']
 		]);
 	});

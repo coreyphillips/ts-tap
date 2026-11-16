@@ -622,7 +622,7 @@ Beignet subpath (`beignet/lightning`, from one module).
   `openChannel()`, `cancelChannel()`, `closeChannel()`, `resume()`,
   `recovery.resume()`, `rebroadcastFunding()`, `quoteInvoice()`,
   `createInvoice()`, `invoices()`, `quotePayment()`, `payInvoice()`,
-  `payment()`, `forgetChannel()` and `close()`. It funds channels through
+  `payment()`, `paymentLimits()`, `forgetChannel()` and `close()`. It funds channels through
   the adapter's own `Freighter`, stores and lock, so a send and a channel
   open never select the same assets. Each call refuses with one of the
   `ERR_BEIGNET_LN_*` codes of [error-codes.md](error-codes.md).
@@ -638,16 +638,63 @@ also says whether the engine holds the channel (`engine` is `held`,
 sit under in the on-chain records until the funding confirms
 (`fundingReservation`).
 
+`openChannel` takes `maxFee`, in satoshis, and refuses with
+`ERR_BEIGNET_LN_FEE_BOUND` before anything is signed when the funding
+transaction would cost more. `cancelChannel` gives an unsigned open up: an
+`openChannel` still running under the ID stops at its next step and rejects
+with `ERR_BEIGNET_LN_CANCELLED`, and the ID is spent. A signed funding is
+never listed as failed or cancelled.
+
 A close pays its Bitcoin to a taproot key of the Bitcoin wallet itself, so
 the wallet finds the coins in its own scan, and its assets to keys of the
 asset key ring: `recovery.resume()` brings those back once the close and
-its sweeps confirm.
+its sweeps confirm. A channel's `recovery` is `pending` from the moment a
+close is asked for or seen until everything of the wallet's is back, then
+`complete`; a closed channel that held nothing of the wallet's is `complete`
+at once. `recovery.resume()` does not reject: what went wrong is in each
+report's `errors`, and a job that failed is tried again on the next call.
 
 The wallet prices as one that only pays and is paid. It answers a peer's
 request to be paid over a channel the two share at one unit a satoshi, sells
 no asset for Bitcoin and forwards nothing. Paying is two steps:
 `quotePayment` shows what an invoice takes, and `payInvoice({ quoteId,
 maxAssetAmount })` refuses before anything is sent when it would take more.
+
+A payment has a record of the wallet's own, read with `payment(hash)`. It
+is written before the payment is handed to the engine, kept across a
+restart, and reads `pending`, `complete` or `failed`; an end does not
+change again. `payInvoice` rejects only while nothing has left the wallet,
+with one of the codes in `ASSET_PAYMENT_REFUSALS`. Once the engine has the
+payment it resolves, with `pending` while the end is not known, and the end
+arrives as an event. An invoice whose payment is pending or complete is not
+paid again. A payment goes over one channel: `paymentLimits()` gives, for
+each asset, the most one payment can send and can receive.
+
+An incoming HTLC is the wallet's asset business when its payment hash is
+that of an invoice made here or when it carries an asset record. Such an
+HTLC is accepted only when it pays the invoice with the invoiced asset,
+under the quote the invoice names, in the amount the invoice comes to, over
+a channel funded with that asset. Bitcoin never settles an asset invoice,
+at any amount and on any channel, and an asset HTLC that is to be forwarded
+is refused. The engine's hook has three answers: a value in millisatoshis
+accepts, a throw refuses, and `undefined` says the HTLC is none of the
+wallet's asset business, which the engine then treats as it would with no
+provider. While its rows cannot be read the hook refuses every HTLC, and
+while the service is not running it refuses the ones that are its business.
+
+`assetLightningBackup(store)` returns the rows a backup may carry: which
+channels there were, the keys their payouts go to, the proofs of what
+funded them, and the record of each close seen. It leaves out funding
+flows, quotes, invoices and payment records.
+`restoreAssetLightningBackup(store, backup)` writes them into a store that
+holds no Lightning rows, and refuses any other. A wallet restored this way
+knows its channels and lists them as not held by the engine. It can finish
+bringing home the assets of a cooperative close that was on record when the
+backup was made. It cannot run, close or sign for a channel, and it cannot
+by itself bring home the assets of a channel that was still open when the
+backup was made, or of a force close: the balance at the close and the
+state the sweeps are signed from are in the node's database on the machine
+that held the channel, and in no backup.
 
 This entry has run against a fake node only. Running it against an engine
 with auxiliary channels is still to do.

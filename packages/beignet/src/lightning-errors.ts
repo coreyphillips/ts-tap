@@ -21,6 +21,8 @@ export const BeignetLightningErrorCode = {
 	FundingRejected: 'ERR_BEIGNET_LN_FUNDING_REJECTED',
 	/** No answer came in time. The open is kept and can be carried on. */
 	Timeout: 'ERR_BEIGNET_LN_TIMEOUT',
+	Cancelled: 'ERR_BEIGNET_LN_CANCELLED',
+	FeeBound: 'ERR_BEIGNET_LN_FEE_BOUND',
 	/** No asset channel, and no open, has this ID. */
 	UnknownChannel: 'ERR_BEIGNET_LN_UNKNOWN_CHANNEL',
 	/** The peer gave no price. */

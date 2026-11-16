@@ -110,6 +110,8 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_BEIGNET_LN_PEER_UNSUPPORTED` | `PeerUnsupported` | The peer's features allow no asset channel with this wallet. |
 | `ERR_BEIGNET_LN_FUNDING_REJECTED` | `FundingRejected` | The peer, or this wallet's own policy, turned the channel down. |
 | `ERR_BEIGNET_LN_TIMEOUT` | `Timeout` | No answer came in time. The open is kept and can be carried on. |
+| `ERR_BEIGNET_LN_CANCELLED` | `Cancelled` |  |
+| `ERR_BEIGNET_LN_FEE_BOUND` | `FeeBound` |  |
 | `ERR_BEIGNET_LN_UNKNOWN_CHANNEL` | `UnknownChannel` | No asset channel, and no open, has this ID. |
 | `ERR_BEIGNET_LN_NO_QUOTE` | `NoQuote` | The peer gave no price. |
 | `ERR_BEIGNET_LN_QUOTE_EXPIRED` | `QuoteExpired` | The quote is used up, too old, or was never given. |

@@ -22,7 +22,10 @@ export type {
 	AssetLightningHost,
 	AssetLightningHostOptions
 } from './lightning-host';
-export { userNodeAcceptIncoming } from './lightning-service';
+export {
+	ASSET_PAYMENT_REFUSALS,
+	userNodeAcceptIncoming
+} from './lightning-service';
 export type {
 	AssetChannelView,
 	AssetFundingQuote,
@@ -33,10 +36,16 @@ export type {
 	AssetLightningService,
 	AssetLightningStartOptions,
 	AssetLightningWallet,
+	AssetPaymentLimit,
 	AssetPaymentQuoteView,
 	AssetPaymentView,
 	OpenAssetChannel
 } from './lightning-service';
 export { NOMINAL_ASSET_RATE, isNominalAssetRate } from './lightning-payments';
 export type { AssetRecoveryReport } from './lightning-recovery-service';
+export {
+	assetLightningBackup,
+	restoreAssetLightningBackup
+} from './lightning-backup';
+export type { AssetLightningBackup } from './lightning-backup';
 export { BeignetLightningErrorCode } from './lightning-errors';
