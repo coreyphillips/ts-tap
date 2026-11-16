@@ -319,6 +319,21 @@ the module that throws it. Branch on the code, not the message.
 | --- | --- | --- |
 | `ERR_STORE_CONFORMANCE` | `Conformance` |  |
 
+## tapchannelmsg
+
+`TapchannelmsgErrorCode` in `src/tapchannelmsg/errors.ts`.
+
+| Code | Key | Meaning |
+| --- | --- | --- |
+| `ERR_TAPCHANNELMSG_RECORD` | `InvalidRecord` | A channel record or message is malformed, or a required field is missing. |
+| `ERR_TAPCHANNELMSG_LIMIT` | `LimitExceeded` | A record, list, map or proof is larger than the channel protocol allows. |
+| `ERR_TAPCHANNELMSG_DUPLICATE_INDEX` | `DuplicateIndex` | A map names the same HTLC index or asset ID twice. |
+| `ERR_TAPCHANNELMSG_CHUNK` | `InvalidChunk` | A proof chunk is empty, too large, or does not fit the proof it belongs to. |
+| `ERR_TAPCHANNELMSG_DIGEST` | `DigestMismatch` | The assembled proof does not hash to the digest its chunks named. |
+| `ERR_TAPCHANNELMSG_CHUNK_COMPLETE` | `ChunkComplete` | A chunk arrived after the last chunk of its proof. |
+| `ERR_TAPCHANNELMSG_AMOUNT` | `InvalidAmount` | An amount is not a uint64, or a sum of amounts overflows one. |
+| `ERR_TAPCHANNELMSG_TYPE` | `UnknownMessage` | The message type is not one of the four asset funding messages. |
+
 ## tapfreighter
 
 `TapfreighterErrorCode` in `src/tapfreighter/errors.ts`.

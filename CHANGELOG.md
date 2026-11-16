@@ -5,6 +5,16 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, channel messages: the new `tapchannelmsg` module encodes
+  and decodes what tapd puts in a channel's custom records and peer
+  messages: the funding, commitment, HTLC, signature, shutdown and contract
+  resolution blobs, the four funding messages (53140 to 53143), and proof
+  chunks with `createProofChunks` and `ProofChunkAssembler`. Every codec
+  matches Go byte for byte at the pinned tapd commit, keeps unknown records,
+  and bounds lists, maps and proofs before allocating. Its errors are
+  `ERR_TAPCHANNELMSG_*`. `tappsbt.decodePacketPrefix` decodes the packet at
+  the start of a buffer and reports its length; `decodePacket` still rejects
+  trailing bytes. `npm run fixtures:lightning` rebuilds the fixtures.
 - Packaging: `npm run pack:release -- <out-dir>` builds a tarball of each
   package with a `SHA256SUMS` file, for a host that vendors them, and
   installs them with Beignet into an empty project to check they load with

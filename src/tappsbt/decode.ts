@@ -45,6 +45,10 @@ class Reader {
 		return this.off === this.b.length;
 	}
 
+	get offset(): number {
+		return this.off;
+	}
+
 	bytes(n: number): Buffer {
 		if (n > this.b.length - this.off) throw invalid('unexpected end of data');
 		const out = this.b.subarray(this.off, this.off + n);
@@ -559,10 +563,13 @@ const readUnsignedTx = (
 };
 
 /**
- * Decodes a virtual packet from BIP 174 bytes, as Go's tappsbt.Decode. Unlike
- * Go, bytes after the last output map are rejected.
+ * Decodes the virtual packet at the start of `b` and reports how many bytes
+ * it took. A contract resolution record concatenates packets with no length
+ * prefix, so its reader needs the boundary.
  */
-export const decodePacket = (b: Buffer): VPacket => {
+export const decodePacketPrefix = (
+	b: Buffer
+): { packet: VPacket; bytesRead: number } => {
 	if (b.length < PSBT_MAGIC.length || !b.subarray(0, 5).equals(PSBT_MAGIC)) {
 		throw invalid('missing PSBT magic');
 	}
@@ -600,8 +607,21 @@ export const decodePacket = (b: Buffer): VPacket => {
 	for (const out of txOut) {
 		outputs.push(decodeOutput(readMap(r), out, chainParamsHrp));
 	}
-	if (!r.done) throw invalid('trailing bytes after the last output');
-	return { inputs, outputs, chainParamsHrp, version };
+	return {
+		packet: { inputs, outputs, chainParamsHrp, version },
+		bytesRead: PSBT_MAGIC.length + r.offset
+	};
+};
+
+/**
+ * Decodes a virtual packet from BIP 174 bytes, as Go's tappsbt.Decode. Unlike
+ * Go, bytes after the last output map are rejected.
+ */
+export const decodePacket = (b: Buffer): VPacket => {
+	const result = decodePacketPrefix(b);
+	if (result.bytesRead !== b.length)
+		throw invalid('trailing bytes after the last output');
+	return result.packet;
 };
 
 const BASE64 =
