@@ -240,6 +240,65 @@ describe('the asset Lightning host', () => {
 		);
 	});
 
+	it('leaves a peer of the upstream implementation to the engine, which refuses it, unless the wallet allows one', () => {
+		const { host } = make();
+		const hooks = host.attachment.auxiliaryChannels;
+		expect(hooks.allowLegacyHtlcSignatures).to.equal(undefined);
+		expect(hooks.openingCsvPolicy).to.equal(undefined);
+		expect(
+			codeOf(() =>
+				entry.createAssetLightningHost({
+					store: entry.lightningStore(fakeBackend(), 'tap/ln/'),
+					hrp: 'taprt',
+					allowLegacyHtlcSignatures: true as never
+				})
+			)
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+	});
+
+	it('gives a peer the engine finds in the legacy mode one delay for both sides, and every other peer the rule of the engine', () => {
+		const other = '03' + 'ab'.repeat(32);
+		const host = entry.createAssetLightningHost({
+			store: entry.lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt',
+			allowLegacyHtlcSignatures: (peer) => peer === PEER,
+			legacyCsvDelay: { maximumDelay: 1008, mode: 'other' } as never
+		});
+		const hooks = host.attachment.auxiliaryChannels;
+		const policy = (peer: string): unknown => hooks.openingCsvPolicy!(peer);
+		// No node yet: there is nothing to go by.
+		expect(policy(PEER)).to.equal(undefined);
+		const node = fakeNode(connected());
+		// As the engine does it: a peer without fixed outputs needs the
+		// wallet's allowance, and the policy is consulted on the way.
+		let mode: 'fixed' | 'legacy' = 'legacy';
+		const nested: unknown[] = [];
+		(
+			node as unknown as { getAuxiliaryHtlcMode: (peer: string) => string }
+		).getAuxiliaryHtlcMode = (peer): string => {
+			if (mode === 'legacy' && hooks.allowLegacyHtlcSignatures!(peer) !== true)
+				throw new Error('New asset channels require fixed HTLC outputs');
+			nested.push(policy(peer));
+			return mode;
+		};
+		host.attachment.bind(node);
+		expect(policy(PEER)).to.deep.equal({
+			mode: 'symmetric',
+			maximumDelay: 1008
+		});
+		expect(nested).to.deep.equal([undefined]);
+		mode = 'fixed';
+		expect(policy(PEER)).to.equal(undefined);
+		mode = 'legacy';
+		expect(hooks.allowLegacyHtlcSignatures!(other)).to.equal(false);
+		expect(policy(other)).to.equal(undefined);
+		// The answer inside an answer left nothing set: the next is whole.
+		expect(policy(PEER)).to.deep.equal({
+			mode: 'symmetric',
+			maximumDelay: 1008
+		});
+	});
+
 	it('starts one service, and another only after the first is closed', () => {
 		const { host, node } = make();
 		host.attachment.bind(node);

@@ -1,0 +1,169 @@
+--- a/tapchannel/aux_funding_controller.go
++++ b/tapchannel/aux_funding_controller.go
+@@ -1443,6 +1443,9 @@
+ 			// Only include outputs destined for the funding
+ 			// output.
+ 			if isFundingOutput(vPkt.Outputs[vOutIdx]) {
++				if _, err := proofSuffix.VerifyProofs(); err != nil {
++					return nil, fmt.Errorf("invalid generated funding proof: %w", err)
++				}
+ 				fundingProofs = append(
+ 					fundingProofs, proofSuffix,
+ 				)
+@@ -1580,10 +1583,19 @@
+ 		)
+ 	}
+ 
++	// Prepare passive packets before the Bitcoin template so their
++	// output indexes cannot collide with later wallet change.
++	signedPkts, activePkts, passivePkts, err := f.signAllVPackets(
++		ctx, fundedVpkt,
++	)
++	if err != nil {
++		return nil, fmt.Errorf("unable to sign vPackets: %w", err)
++	}
++
+ 	// Given the asset inputs selected in the prior step, we'll now
+ 	// construct a template packet that maps our asset inputs to actual
+ 	// inputs in the PSBT packet.
+-	fundingPsbt, err := tapsend.PrepareAnchoringTemplate(fundingPackets)
++	fundingPsbt, err := tapsend.PrepareAnchoringTemplate(signedPkts)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1617,15 +1629,6 @@
+ 	fundingState.lockedInputs = finalFundedPsbt.LockedUTXOs
+ 
+ 	// TODO(roasbeef): verify the PSBT matches up
+-
+-	// With the PSBT fully funded, we'll now sign all the vPackets before
+-	// we finalize anchor them concretely into our PSBt.
+-	signedPkts, activePkts, passivePkts, err := f.signAllVPackets(
+-		ctx, fundedVpkt,
+-	)
+-	if err != nil {
+-		return nil, fmt.Errorf("unable to sign vPackets: %w", err)
+-	}
+ 
+ 	// With all the vPackets signed, we'll now anchor them to the funding
+ 	// PSBT. This'll update all the pkScripts for our funding output and
+--- a/tapchannel/aux_leaf_creator.go
++++ b/tapchannel/aux_leaf_creator.go
+@@ -103,6 +103,11 @@
+ 
+ 	type returnType = lnwl.CommitDiffAuxResult
+ 
++	// Second-level leaves use the commitment owner's negotiated delay.
++	if whoseCommit == lntypes.Remote {
++		chanState.LocalChanCfg = chanState.RemoteChanCfg
++	}
++
+ 	// If the commitment has no custom blob, we don't need to do anything.
+ 	if com.CustomBlob.IsNone() {
+ 		return lfn.Ok(lnwl.CommitDiffAuxResult{})
+--- a/tapchannel/aux_leaf_signer.go
++++ b/tapchannel/aux_leaf_signer.go
+@@ -523,6 +523,12 @@
+ 	signDesc input.SignDescriptor,
+ 	baseJob lnwallet.BaseAuxJob) (lnwallet.AuxSigJobResp, error) {
+ 
++	// Feature 450 binds the Bitcoin anchor output set. Asset virtual packet
++	// signatures retain the existing Taproot Assets wire sighash semantics.
++	if chanState.ChanType.HasAssetFixedHtlcOutputs() {
++		signDesc.HashType = txscript.SigHashSingle | txscript.SigHashAnyOneCanPay
++	}
++
+ 	// If we're generating a signature for an incoming HTLC, then it's an
+ 	// outgoing HTLC for the remote party, so we'll need to sign it with the
+ 	// proper lock time.
+@@ -531,6 +537,8 @@
+ 		htlcTimeout = fn.Some(baseJob.HTLC.Timeout)
+ 	}
+ 
++	// We sign the remote owner's second-level transaction.
++	chanState.LocalChanCfg = chanState.RemoteChanCfg
+ 	vPackets, err := htlcSecondLevelPacketsFromCommit(
+ 		s.cfg.ChainParams, chanState, commitTx, baseJob.KeyRing,
+ 		htlcOutputs, baseJob, htlcTimeout, baseJob.HTLC.HtlcIndex,
+--- a/tapchannel/aux_sweeper.go
++++ b/tapchannel/aux_sweeper.go
+@@ -1245,6 +1245,17 @@
+ // outputs of the real commitment transaction. This lets force-close exclusion
+ // proofs match the transaction that is on chain instead of assuming the first
+ // two outputs are always anchors.
++// commitmentCsvDelay separates the HTLC input sequence from the owner delay.
++func commitmentCsvDelay(req lnwallet.ResolutionReq) uint32 {
++	if req.CloseType == lnwallet.Breach {
++		return req.BreachCsvDelay.UnwrapOr(req.CsvDelay)
++	}
++	if req.HtlcID.IsSome() {
++		return req.CommitCsvDelay
++	}
++	return req.CsvDelay
++}
++
+ func commitOutputAllocations(req lnwallet.ResolutionReq,
+ 	vPackets []*tappsbt.VPacket) lfn.Result[[]*tapsend.Allocation] {
+ 
+@@ -1309,7 +1320,7 @@
+ 	}
+ 
+ 	toLocalTree, err := input.NewLocalCommitScriptTree(
+-		req.CsvDelay, req.KeyRing.ToLocalKey, req.KeyRing.RevocationKey,
++		commitmentCsvDelay(req), req.KeyRing.ToLocalKey, req.KeyRing.RevocationKey,
+ 		input.NoneTapLeaf(),
+ 	)
+ 	if err != nil {
+@@ -1410,7 +1421,7 @@
+ 	// output is the remote output and their output is local here.
+ 	// Therefore, we'll try to use the BreachCsvDelay if present,
+ 	// otherwise, we'll stick with the main one specified.
+-	toLocalCsvDelay := req.BreachCsvDelay.UnwrapOr(req.CsvDelay)
++	toLocalCsvDelay := commitmentCsvDelay(req)
+ 	localScriptTree, err := localCommitScriptKey(
+ 		req.KeyRing.ToLocalKey, req.KeyRing.RevocationKey,
+ 		toLocalCsvDelay,
+--- /dev/null
++++ b/tapchannel/native_interop_repair_test.go
+@@ -0,0 +1,41 @@
++package tapchannel
++
++import (
++	"bytes"
++	"testing"
++
++	"github.com/btcsuite/btcd/btcec/v2"
++	"github.com/btcsuite/btcd/txscript/v2"
++	"github.com/btcsuite/btcd/wire/v2"
++	"github.com/lightningnetwork/lnd/fn/v2"
++	"github.com/lightningnetwork/lnd/input"
++	"github.com/lightningnetwork/lnd/lnwallet"
++	"github.com/stretchr/testify/require"
++)
++
++// A remote HTLC has a one-block input delay, while its owner's Bitcoin-only
++// commitment output still requires the separately negotiated 144-block delay.
++func TestNativeInteropCommitmentExclusionDelay(t *testing.T) {
++	key := func(value byte) *btcec.PublicKey {
++		_, pub := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{value}, 32))
++		return pub
++	}
++	keys := &lnwallet.CommitmentKeyRing{
++		ToLocalKey: key(1), ToRemoteKey: key(2), RevocationKey: key(3),
++	}
++	tree, err := input.NewLocalCommitScriptTree(144, keys.ToLocalKey,
++		keys.RevocationKey, input.NoneTapLeaf())
++	require.NoError(t, err)
++	script, err := txscript.PayToTaprootScript(tree.TaprootKey)
++	require.NoError(t, err)
++	tx := wire.NewMsgTx(2)
++	tx.AddTxOut(wire.NewTxOut(40000, script))
++	allocations, err := commitOutputAllocations(lnwallet.ResolutionReq{
++		CommitTx: tx, KeyRing: keys, CsvDelay: 1, CommitCsvDelay: 144,
++		HtlcID: fn.Some(uint64(1)), CloseType: lnwallet.RemoteForceClose,
++	}, nil).Unpack()
++	require.NoError(t, err)
++	require.Len(t, allocations, 1)
++	require.Equal(t, uint32(0), allocations[0].OutputIndex)
++	require.Equal(t, tree.InternalKey, allocations[0].InternalKey)
++}

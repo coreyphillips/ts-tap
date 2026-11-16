@@ -24,8 +24,6 @@ export TAP_ELECTRUM_PORT="${TAP_ELECTRUM_PORT:-60701}"
 export TAPD_REST_PORT="${TAPD_REST_PORT:-18389}"
 export TAPD_RPC_PORT="${TAPD_RPC_PORT:-10329}"
 compose=(docker compose -f docker/compose.yml)
-run=(node -r ./scripts/engine-from-tarball.cjs -r ./scripts/register-ts.cjs)
-export TS_REGISTER_PROJECT=examples/tsconfig.json
 scratch=
 up=
 finish() {
@@ -40,16 +38,7 @@ finish() {
 trap finish EXIT
 scratch=$(mktemp -d)
 
-if [ -n "${BEIGNET_ENGINE_TARBALL:-}" ]; then
-	if [ ! -f "$BEIGNET_ENGINE_TARBALL" ]; then
-		echo "BEIGNET_ENGINE_TARBALL names no file: $BEIGNET_ENGINE_TARBALL" >&2
-		exit 2
-	fi
-	tarball=$(cd "$(dirname "$BEIGNET_ENGINE_TARBALL")" && pwd)/$(basename "$BEIGNET_ENGINE_TARBALL")
-	mkdir "$scratch/engine"
-	npm install --prefix "$scratch/engine" --no-audit --no-fund --omit=dev "$tarball"
-	export BEIGNET_ENGINE_DIR="$scratch/engine"
-fi
+. scripts/regtest-engine.sh
 
 npm run build:all
 # Before any container is started: an engine without asset channels ends

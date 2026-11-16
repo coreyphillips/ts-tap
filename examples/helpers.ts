@@ -143,7 +143,8 @@ export const tapd = async <T = Record<string, unknown>>(
 	return value;
 };
 
-export const bootstrap = async (): Promise<void> => {
+/** The mining wallet of the chain, and enough blocks to spend from it. */
+export const bootstrapChain = async (): Promise<void> => {
 	const loaded = await bitcoin<string[]>('listwallets', [], '');
 	if (!loaded.includes('mining')) {
 		const wallets = await bitcoin<{ wallets: { name: string }[] }>(
@@ -161,6 +162,10 @@ export const bootstrap = async (): Promise<void> => {
 	}
 	const height = await bitcoin<number>('getblockcount');
 	if (height < 101) await mine(101 - height);
+};
+
+export const bootstrap = async (): Promise<void> => {
+	await bootstrapChain();
 	const lnd = JSON.parse(
 		execFileSync(
 			'docker',

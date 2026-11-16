@@ -5,6 +5,15 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the upstream implementation: `createAssetLightningHost`
+  takes `allowLegacyHtlcSignatures(peerPubkey)`, which the engine asks
+  about a peer that does not advertise fixed HTLC outputs, and
+  `legacyCsvDelay`. The host picks the opening CSV policy per peer from
+  the mode the engine reports for it: one delay for both sides with a peer
+  in the legacy mode, the engine's rule with every other. Without the
+  allowance nothing changes. `docker/native-interop` (images pinned by
+  digest) and `npm run regtest:lightning:upstream` are carried over as far
+  as type-checking; nothing of it has run against an engine build yet.
 - Asset Lightning, the regtest run: `npm run regtest:lightning` runs
   `examples/lightning-regtest.ts`, two Beignet nodes with asset channels
   through the host object: mint, open, pay both ways, restart both nodes,
