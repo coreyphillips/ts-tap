@@ -17,5 +17,7 @@ export * as tapsend from './tapsend';
 export * as tapfreighter from './tapfreighter';
 export * as tapchannelmsg from './tapchannelmsg';
 export * as rfq from './rfq';
+export * as tapchannel from './tapchannel';
+export * as lightning from './lightning';
 export * as store from './store';
 export * as courier from './courier';

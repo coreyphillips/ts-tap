@@ -12,7 +12,8 @@ const ALLOWED = new Set([
 	'KeyDescriptor', // keychain locator form and the vPSBT form
 	'ProofLocator', // courier and tapfreighter lookups
 	'SplitCommitment', // asset witness field and commitment split result
-	'TapLeaf' // tap commitment leaf and allocation sibling leaf
+	'TapLeaf', // tap commitment leaf and allocation sibling leaf
+	'AssetBalance' // wallet balance view and the balance record of an HTLC
 ]);
 
 const files = (dir: string): string[] =>

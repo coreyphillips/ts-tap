@@ -4,11 +4,13 @@ import { CommitmentErrorCode } from './commitment/errors';
 import { CourierErrorCode } from './courier/errors';
 import { KeyErrorCode } from './crypto/keys';
 import { EncodingErrorCode } from './encoding/errors';
+import { LightningErrorCode } from './lightning/errors';
 import { WalletErrorCode } from './errors';
 import { MssmtErrorCode } from './mssmt/errors';
 import { ProofErrorCode } from './proof/errors';
 import { RfqErrorCode } from './rfq/errors';
 import { StoreConformanceErrorCode } from './store/conformance';
+import { TapchannelErrorCode } from './tapchannel/errors';
 import { TapchannelmsgErrorCode } from './tapchannelmsg/errors';
 import { TapfreighterErrorCode } from './tapfreighter/errors';
 import { TapgardenErrorCode } from './tapgarden/errors';
@@ -33,11 +35,13 @@ export const ERROR_CODE_TABLES = {
 	courier: CourierErrorCode,
 	crypto: KeyErrorCode,
 	encoding: EncodingErrorCode,
+	lightning: LightningErrorCode,
 	mssmt: MssmtErrorCode,
 	proof: ProofErrorCode,
 	rfq: RfqErrorCode,
 	script: ScriptErrorCode,
 	store: { Conformance: StoreConformanceErrorCode },
+	tapchannel: TapchannelErrorCode,
 	tapchannelmsg: TapchannelmsgErrorCode,
 	tapfreighter: TapfreighterErrorCode,
 	tapgarden: TapgardenErrorCode,

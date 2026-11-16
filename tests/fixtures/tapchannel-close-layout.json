@@ -1,0 +1,120 @@
+{
+  "upstream": "0ab6c01c0885b7ffb850efd142b17a1eabe39439",
+  "cases": [
+    {
+      "localDust": "354",
+      "localValue": "1400",
+      "outputs": [
+        {
+          "bitcoinValue": "400",
+          "index": 0,
+          "internalKey": "02552c630b64b54bf50210c9e253d38bd4949c72e22873500f6285c2bede312a84",
+          "sortKey": "3f2520e87f91d97f85f7d1853f2948fdbd26539e0e59ec3d5561767e1945981e",
+          "type": 0
+        },
+        {
+          "bitcoinValue": "400",
+          "index": 1,
+          "internalKey": "0299c2aa85d2b21a62f396907a802a58e521dafd5bddaccbd72786eea189bc4dc9",
+          "sortKey": "8bcab1d3e0b5b1dd1cf8cafc6265c8e0ea878990da6b896268283a0607b36c83",
+          "type": 0
+        },
+        {
+          "bitcoinValue": "1000",
+          "index": 2,
+          "internalKey": "021a7a569e91dbf60581509c7fc946d1003b60c7dee85299538db6353538d59574",
+          "sortKey": "028fbe472c23713a856b33848c7d9f5377d662f14965e193a697e966c456489f42",
+          "type": 2
+        },
+        {
+          "bitcoinValue": "1000",
+          "index": 3,
+          "internalKey": "030f0fb9a244ad31a369ee02b7abfbbb0bfa3812b9a39ed93346d03d67d412d177",
+          "sortKey": "034f78821f08f119333f981396ec5941b9f67a05c5302ecb7031861a879bbb0fbb",
+          "type": 1
+        }
+      ]
+    },
+    {
+      "localDust": "400",
+      "localValue": "1400",
+      "outputs": [
+        {
+          "bitcoinValue": "400",
+          "index": 0,
+          "internalKey": "0299c2aa85d2b21a62f396907a802a58e521dafd5bddaccbd72786eea189bc4dc9",
+          "sortKey": "8bcab1d3e0b5b1dd1cf8cafc6265c8e0ea878990da6b896268283a0607b36c83",
+          "type": 0
+        },
+        {
+          "bitcoinValue": "1000",
+          "index": 1,
+          "internalKey": "021a7a569e91dbf60581509c7fc946d1003b60c7dee85299538db6353538d59574",
+          "sortKey": "028fbe472c23713a856b33848c7d9f5377d662f14965e193a697e966c456489f42",
+          "type": 2
+        },
+        {
+          "bitcoinValue": "1400",
+          "index": 2,
+          "internalKey": "030f0fb9a244ad31a369ee02b7abfbbb0bfa3812b9a39ed93346d03d67d412d177",
+          "sortKey": "034f78821f08f119333f981396ec5941b9f67a05c5302ecb7031861a879bbb0fbb",
+          "type": 1
+        }
+      ]
+    },
+    {
+      "localDust": "354",
+      "localValue": "355",
+      "outputs": [
+        {
+          "bitcoinValue": "355",
+          "index": 0,
+          "internalKey": "030f0fb9a244ad31a369ee02b7abfbbb0bfa3812b9a39ed93346d03d67d412d177",
+          "sortKey": "034f78821f08f119333f981396ec5941b9f67a05c5302ecb7031861a879bbb0fbb",
+          "type": 1
+        },
+        {
+          "bitcoinValue": "400",
+          "index": 1,
+          "internalKey": "0299c2aa85d2b21a62f396907a802a58e521dafd5bddaccbd72786eea189bc4dc9",
+          "sortKey": "8bcab1d3e0b5b1dd1cf8cafc6265c8e0ea878990da6b896268283a0607b36c83",
+          "type": 0
+        },
+        {
+          "bitcoinValue": "1000",
+          "index": 2,
+          "internalKey": "021a7a569e91dbf60581509c7fc946d1003b60c7dee85299538db6353538d59574",
+          "sortKey": "028fbe472c23713a856b33848c7d9f5377d662f14965e193a697e966c456489f42",
+          "type": 2
+        }
+      ]
+    },
+    {
+      "localDust": "400",
+      "localValue": "355",
+      "outputs": [
+        {
+          "bitcoinValue": "355",
+          "index": 0,
+          "internalKey": "030f0fb9a244ad31a369ee02b7abfbbb0bfa3812b9a39ed93346d03d67d412d177",
+          "sortKey": "034f78821f08f119333f981396ec5941b9f67a05c5302ecb7031861a879bbb0fbb",
+          "type": 1
+        },
+        {
+          "bitcoinValue": "400",
+          "index": 1,
+          "internalKey": "0299c2aa85d2b21a62f396907a802a58e521dafd5bddaccbd72786eea189bc4dc9",
+          "sortKey": "8bcab1d3e0b5b1dd1cf8cafc6265c8e0ea878990da6b896268283a0607b36c83",
+          "type": 0
+        },
+        {
+          "bitcoinValue": "1000",
+          "index": 2,
+          "internalKey": "021a7a569e91dbf60581509c7fc946d1003b60c7dee85299538db6353538d59574",
+          "sortKey": "028fbe472c23713a856b33848c7d9f5377d662f14965e193a697e966c456489f42",
+          "type": 2
+        }
+      ]
+    }
+  ]
+}

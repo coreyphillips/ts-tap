@@ -179,6 +179,16 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_ENCODING_TRAILING_BYTES` | `TrailingBytes` | Bytes were left over after a value was fully decoded. |
 | `ERR_ENCODING_INTEGER_OVERFLOW` | `IntegerOverflow` | A value does not fit the integer type it is encoded as. |
 
+## lightning
+
+`LightningErrorCode` in `src/lightning/errors.ts`.
+
+| Code | Key | Meaning |
+| --- | --- | --- |
+| `ERR_LIGHTNING_INVALID_RECORD` | `InvalidRecord` | A custom record is malformed, shadows a known type, or is below 65536. |
+| `ERR_LIGHTNING_INVALID_AMOUNT` | `InvalidAmount` | An asset amount is not a uint64, or a sum of amounts overflows one. |
+| `ERR_LIGHTNING_RECORD_TOO_LARGE` | `RecordTooLarge` | A record is over 65535 bytes, or lists more entries than tapd allows. |
+
 ## mssmt
 
 `MssmtErrorCode` in `src/mssmt/errors.ts`.
@@ -334,6 +344,22 @@ the module that throws it. Branch on the code, not the message.
 | Code | Key | Meaning |
 | --- | --- | --- |
 | `ERR_STORE_CONFORMANCE` | `Conformance` |  |
+
+## tapchannel
+
+`TapchannelErrorCode` in `src/tapchannel/errors.ts`.
+
+| Code | Key | Meaning |
+| --- | --- | --- |
+| `ERR_TAPCHANNEL_STATE` | `InvalidState` | A packet, sweep or proof is not in the state the step needs. |
+| `ERR_TAPCHANNEL_AMOUNT` | `InvalidAmount` | A channel balance is not a uint64, or an update would take it out of range. |
+| `ERR_TAPCHANNEL_FUNDING` | `InvalidFunding` | The funding proofs, outpoint, script key or feature flags do not fit one channel. |
+| `ERR_TAPCHANNEL_SCRIPT` | `InvalidScript` | A script tree, leaf version or key tweak cannot be used in a channel. |
+| `ERR_TAPCHANNEL_OUTPUT` | `InvalidOutput` | A transaction output differs from the allocation or proof that describes it. |
+| `ERR_TAPCHANNEL_HTLC` | `InvalidHtlc` | An HTLC index, removal or second-level spend is invalid or duplicated. |
+| `ERR_TAPCHANNEL_SIGNATURE` | `InvalidSignature` | A virtual signature, its key, sighash type or witness count is wrong. |
+| `ERR_TAPCHANNEL_PENDING_HTLCS` | `PendingHtlcs` | A cooperative close was asked for while asset HTLCs are pending. |
+| `ERR_TAPCHANNEL_ASSET` | `AssetMismatch` | An HTLC names an asset the channel does not hold. |
 
 ## tapchannelmsg
 

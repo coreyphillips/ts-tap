@@ -4,10 +4,12 @@
  *
  * Copied files come byte for byte from taproot-assets at the tapd pin.
  * Generated files are printed by the Go programs in scripts/lightning-check,
- * which run against the tapd module its go.mod requires. Go runs in the
- * pinned Docker image, or with TAP_GO when it points to Go 1.27.3. Set
- * TAP_GO_MODCACHE to a directory to keep the Go module cache between Docker
- * runs. A name as an argument limits the run to that fixture set.
+ * which run against the tapd module its go.mod requires. A fixture that
+ * needs a function tapd does not export is printed by a test file run
+ * inside a checkout of taproot-assets at the pin. Go runs in the pinned Docker
+ * image, or with TAP_GO when it points to Go 1.27.3. Set TAP_GO_MODCACHE to
+ * a directory to keep the Go module cache between Docker runs. A name as an
+ * argument limits the run to that fixture set.
  */
 const fs = require('fs');
 const path = require('path');
@@ -18,13 +20,22 @@ const testdata = path.join(root, 'tests/testdata');
 const IMAGE =
 	'golang:1.27.3@sha256:e519d3b0a5b285e5aa53ab9eef02bc6bbb9cb04608389b743a136a9ce75f0d1e';
 
-/* Each set: files copied from the pin, and files a Go package prints. */
+/*
+ * Each set: files copied from the pin, and files Go prints. A generated file
+ * names a package of scripts/lightning-check to run, or a test file under
+ * its testdata to run inside a package of the tapd checkout, where `marker`
+ * starts the line that carries the JSON and `wrap` builds the file from it.
+ */
 const SETS = {
 	tapchannelmsg: {
 		copied: {
 			from: 'tapchannelmsg/testdata/compat/v0.8',
 			to: 'tests/fixtures/tapchannelmsg',
-			names: ['funding-blob.hexdump', 'commitment-blob.hexdump']
+			names: [
+				'funding-blob.hexdump',
+				'commitment-blob.hexdump',
+				'htlc-blob.hexdump'
+			]
 		},
 		generated: [
 			{
@@ -42,6 +53,29 @@ const SETS = {
 		generated: [
 			{ package: './rfqmath', output: 'tests/fixtures/rfq/math-go.json' }
 		]
+	},
+	htlc: {
+		generated: [
+			{ package: './htlc', output: 'tests/fixtures/lightning-htlc-go.json' }
+		]
+	},
+	tapchannel: {
+		generated: [
+			{
+				package: './allocation',
+				output: 'tests/fixtures/channel-allocation-go.json'
+			},
+			{
+				upstreamTest: {
+					file: 'testdata/close_allocation_test.go',
+					package: 'tapchannel',
+					run: 'TestExportCloseAllocation',
+					marker: 'close-vectors:'
+				},
+				wrap: (cases) => ({ upstream: commit, cases }),
+				output: 'tests/fixtures/tapchannel-close-layout.json'
+			}
+		]
 	}
 };
 
@@ -56,18 +90,40 @@ if (!required || !commit.startsWith(required[1]))
 		`scripts/lightning-check/go.mod must require taproot-assets at ${commit}`
 	);
 
-const runGo = (pkg) => {
+/*
+ * Runs in scripts/lightning-check with $GO set: fetches taproot-assets at
+ * the pin into a temporary directory, adds the test file to the package and
+ * runs that one test. The module cache cannot stand in for the checkout,
+ * because tapd's go.mod replaces taprpc with a directory a module zip omits.
+ */
+const UPSTREAM_TEST = [
+	'set -e',
+	'tmp=$(mktemp -d)',
+	'trap \'rm -rf "$tmp"\' EXIT',
+	'git -C "$tmp" init -q',
+	`git -C "$tmp" fetch -q --depth 1 https://github.com/lightninglabs/taproot-assets ${commit}`,
+	'git -C "$tmp" checkout -q FETCH_HEAD',
+	'cp "$1" "$tmp/$2/ts_tap_fixture_test.go"',
+	'cd "$tmp"',
+	'"$GO" test "./$2" -run "^$3$" -count=1 -v'
+].join('\n');
+
+/* Runs `go <args>`, or the shell script `sh`, in scripts/lightning-check. */
+const runGo = ({ args, sh }) => {
 	const go = process.env.TAP_GO;
 	const options = { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 };
 	if (go) {
 		const version = childProcess.spawnSync(go, ['version'], options);
 		if (version.status !== 0 || !/go1\.27\.3\b/.test(version.stdout))
 			throw new Error('TAP_GO must point to Go 1.27.3, the tapd pin');
-		return childProcess.spawnSync(go, ['run', pkg], {
-			...options,
-			cwd: generator,
-			env: { ...process.env, TS_TAP_TESTDATA: testdata }
-		});
+		const env = { ...process.env, TS_TAP_TESTDATA: testdata, GO: go };
+		return sh
+			? childProcess.spawnSync('sh', ['-c', sh.script, 'sh', ...sh.args], {
+					...options,
+					cwd: generator,
+					env
+				})
+			: childProcess.spawnSync(go, args, { ...options, cwd: generator, env });
 	}
 	const cache = process.env.TAP_GO_MODCACHE;
 	return childProcess.spawnSync(
@@ -82,15 +138,40 @@ const runGo = (pkg) => {
 			...(cache ? ['-v', `${path.resolve(cache)}:/go/pkg/mod`] : []),
 			'-e',
 			'TS_TAP_TESTDATA=/testdata',
+			'-e',
+			'GO=go',
 			'-w',
 			'/work',
 			IMAGE,
-			'go',
-			'run',
-			pkg
+			...(sh ? ['sh', '-c', sh.script, 'sh', ...sh.args] : ['go', ...args])
 		],
 		options
 	);
+};
+
+/* The JSON a generated file is built from. */
+const generate = ({ package: pkg, upstreamTest }) => {
+	const result = upstreamTest
+		? runGo({
+				sh: {
+					script: UPSTREAM_TEST,
+					args: [upstreamTest.file, upstreamTest.package, upstreamTest.run]
+				}
+			})
+		: runGo({ args: ['run', pkg] });
+	if (result.status !== 0) {
+		process.stderr.write(
+			(result.stdout || '') + (result.stderr || String(result.error))
+		);
+		process.exit(1);
+	}
+	if (!upstreamTest) return JSON.parse(result.stdout);
+	const line = result.stdout
+		.split('\n')
+		.find((row) => row.startsWith(upstreamTest.marker));
+	if (!line)
+		throw new Error(`${upstreamTest.run} printed no ${upstreamTest.marker}`);
+	return JSON.parse(line.slice(upstreamTest.marker.length));
 };
 
 const main = async () => {
@@ -108,17 +189,13 @@ const main = async () => {
 				Buffer.from(await response.arrayBuffer())
 			);
 		}
-		for (const { package: pkg, output } of set.generated ?? []) {
-			const result = runGo(pkg);
-			if (result.status !== 0) {
-				process.stderr.write(result.stderr || String(result.error));
-				process.exit(1);
-			}
+		for (const file of set.generated ?? []) {
+			const data = generate(file);
 			fs.writeFileSync(
-				path.join(root, output),
-				JSON.stringify(JSON.parse(result.stdout), null, 2) + '\n'
+				path.join(root, file.output),
+				JSON.stringify(file.wrap ? file.wrap(data) : data, null, 2) + '\n'
 			);
-			console.log(`Wrote ${output}.`);
+			console.log(`Wrote ${file.output}.`);
 		}
 	}
 };

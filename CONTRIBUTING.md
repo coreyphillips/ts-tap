@@ -31,7 +31,7 @@ Every checked-in test file can be rebuilt:
 | --- | --- | --- |
 | `tests/testdata/*` | `npm run fixtures:testdata` | Network |
 | `tests/fixtures/allocation-tapscript-go.json` | `npm run fixtures:allocation` | Docker, or `TAP_GO` set to Go 1.27.3 |
-| `tests/fixtures/tapchannelmsg/*`, `tests/fixtures/rfq/*` | `npm run fixtures:lightning` | Network, and Docker or `TAP_GO` set to Go 1.27.3 |
+| `tests/fixtures/tapchannelmsg/*`, `tests/fixtures/rfq/*`, `tests/fixtures/lightning-htlc-go.json`, `tests/fixtures/channel-allocation-go.json`, `tests/fixtures/tapchannel-close-layout.json` | `npm run fixtures:lightning` | Network, and Docker or `TAP_GO` set to Go 1.27.3 |
 
 All three pin taproot-assets commit `0ab6c01c0885b7ffb850efd142b17a1eabe39439`,
 and all should leave `git status` clean. CI regenerates the Go fixtures and
@@ -50,9 +50,11 @@ against the tapd module required in its `go.mod`. That version must match
 copies of upstream test data are fetched from the pinned commit, and the rest
 are printed by the Go programs in
 [`scripts/lightning-check`](scripts/lightning-check), one package per fixture,
-under the same `go.mod` rule. A fixture set's name as an argument rebuilds
-that set alone, and `TAP_GO_MODCACHE` names a directory to keep Go's module
-cache in between Docker runs.
+under the same `go.mod` rule. The close layout needs a function tapd does not
+export, so its generator is a test file under `testdata` that the script runs
+inside a checkout of taproot-assets that it fetches at the pin. A fixture set's
+name as an argument rebuilds that set alone, and `TAP_GO_MODCACHE` names a
+directory to keep Go's module cache in between Docker runs.
 
 ## Regtest stack
 
