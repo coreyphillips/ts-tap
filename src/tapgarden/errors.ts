@@ -29,7 +29,10 @@ export const TapgardenErrorCode = {
 	DecDisplayMismatch: 'ERR_TAPGARDEN_DEC_DISPLAY_MISMATCH',
 	/** There is no pending batch to finalize. */
 	EmptyBatch: 'ERR_TAPGARDEN_EMPTY_BATCH',
-	/** A fee rate is not a finite number of sat/vB greater than zero. */
+	/**
+	 * A fee rate is not a finite number of sat/vB greater than zero, or a
+	 * `maxFee` is not a bigint of sats greater than zero.
+	 */
 	InvalidFeeRate: 'ERR_TAPGARDEN_INVALID_FEE_RATE',
 	/** No batch has the given ID. */
 	BatchNotFound: 'ERR_TAPGARDEN_BATCH_NOT_FOUND',

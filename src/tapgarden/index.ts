@@ -1,4 +1,5 @@
 export * from './errors';
+export * from './fee';
 export * from './interface';
 export * from './seedling';
 export * from './genesis';

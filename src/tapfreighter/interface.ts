@@ -33,6 +33,30 @@ export const SendState = {
 } as const;
 export type SendState = (typeof SendState)[keyof typeof SendState];
 
+/** What a send asks the wallet to hold a funded transaction to. */
+export interface FundingLimits {
+	/**
+	 * The most the transaction may pay in miner fee, in sats. A wallet that
+	 * can tell before it reserves coins throws WalletErrorCode.FeeAboveLimit.
+	 * The send checks the `fee` the wallet reports either way.
+	 */
+	maxFee?: bigint;
+}
+
+export interface FundedTransfer {
+	/** The funded, unsigned transaction. Opaque to ts-tap. */
+	psbt: string;
+	template: AnchorTemplate;
+	/**
+	 * Miner fee of the funded transaction in sats: what its inputs, the
+	 * asset anchors included, hold beyond its outputs. A send with a `maxFee`
+	 * is refused without it.
+	 */
+	fee?: bigint;
+	/** The wallet's estimate of the transaction's virtual size once signed, in vB. */
+	vsize?: number;
+}
+
 export interface TransferWallet {
 	/**
 	 * Preserve all existing inputs and fixed outputs, including their order.
@@ -42,8 +66,9 @@ export interface TransferWallet {
 	fundTransfer(
 		template: AnchorTemplate,
 		feeRate: number,
-		reservationId?: string
-	): Promise<{ psbt: string; template: AnchorTemplate }>;
+		reservationId?: string,
+		limits?: FundingLimits
+	): Promise<FundedTransfer>;
 	/**
 	 * Signs both wallet inputs and asset anchor inputs from the funded PSBT.
 	 * Throw WalletErrorCode.FundingLost when it can never be signed, and the
@@ -114,6 +139,12 @@ export interface SendParcel {
 	amounts?: string[];
 	/** sat/vB, not tapd's sat/kw. */
 	feeRate: number;
+	/** The most the anchor transaction may pay in miner fee, in sats, decimal. */
+	maxFee?: string;
+	/** Miner fee in sats the wallet reported when it funded, decimal. */
+	fee?: string;
+	/** The wallet's estimate of the signed transaction's virtual size, in vB. */
+	vsize?: number;
 	burn?: { assetId: string; amount: string };
 	/** Set for a consolidation: a self-send merging UTXOs of one asset. */
 	consolidate?: { assetId: string; maxInputs?: number };
@@ -178,6 +209,13 @@ export interface ReceiveRecord {
 	/** Milliseconds since the Unix epoch, set by the Freighter on each write. */
 	createdAt?: number;
 	updatedAt?: number;
+}
+/** Which parcels Freighter.resume() carries on with. All of them by default. */
+export interface ResumeParcelsOptions {
+	/** Only parcels with one of these IDs. An empty list resumes none. */
+	ids?: readonly string[];
+	/** Only parcels this returns true for, called with each stored parcel. */
+	filter?: (parcel: SendParcel) => boolean;
 }
 /** What resume() did with one parcel. */
 export interface ParcelOutcome {
@@ -342,6 +380,13 @@ export interface SendRequest {
 	amounts?: bigint[];
 	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
+	/**
+	 * The most the anchor transaction may pay in miner fee, in sats. Funding
+	 * above it throws WalletErrorCode.FeeAboveLimit before the transaction is
+	 * signed, and so does a wallet that reports no fee. It is stored with the
+	 * parcel, so funding again after a restart keeps to it.
+	 */
+	maxFee?: bigint;
 	selection?: CoinSelection;
 }
 export interface BurnRequest {
@@ -349,6 +394,8 @@ export interface BurnRequest {
 	amount: bigint;
 	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
+	/** As SendRequest.maxFee. */
+	maxFee?: bigint;
 	selection?: CoinSelection;
 }
 export interface ConsolidateRequest {
@@ -357,6 +404,8 @@ export interface ConsolidateRequest {
 	maxInputs?: number;
 	/** sat/vB, not tapd's sat/kw. Finite and above zero. */
 	feeRate: number;
+	/** As SendRequest.maxFee. */
+	maxFee?: bigint;
 }
 export interface Ownership {
 	scriptKey: KeyDescriptor;

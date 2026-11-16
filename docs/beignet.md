@@ -242,6 +242,58 @@ A send the adapter refuses is cancelled, as any send that fails before
 broadcast is. A refused mint stays frozen with the rate it was given. Cancel
 it and queue its seedlings again, or raise the limit and call `resume`.
 
+### A ceiling for one transaction
+
+`finalize`, `freeze`, `send`, `burn`, `consolidate` and their `queue` forms
+take `maxFee`, a bigint of sats: the most that one anchor transaction may
+pay. It is stored with the batch or parcel, so funding again after a restart
+keeps to it. The adapter checks it before it reserves a coin, and the flow
+checks the fee the wallet reports before the transaction is signed. Either
+throws `ERR_WALLET_FEE_ABOVE_LIMIT`, as does a wallet that reports no fee
+for a transaction with a ceiling. `send` and `burn` cancel the parcel, and a
+mint stays frozen until it is cancelled, as above. The adapter's own
+`maxFee` limit still applies, so the lower of the two decides.
+
+### Showing the fee before paying it
+
+A flow can stop after funding, so a host can show its user the exact fee
+and let them back out.
+
+```ts
+// A mint: funded, nothing signed.
+const { batchId } = await tap.minter.queue(seedling);
+await tap.minter.freeze({ feeRate, maxFee });
+const batch = await tap.minter.advance(batchId, tapgarden.BatchState.Committed);
+const { fee, vsize } = tapgarden.batchFee(batch)!;
+// Then either:
+await tap.minter.advance(batchId, tapgarden.BatchState.Broadcast);
+await tap.minter.cancel(batchId); // releases the fee inputs
+
+// A send or burn: funded and signed, not broadcast.
+const { id } = await tap.freighter.queueSend({ addresses, feeRate, maxFee });
+const parcel = await tap.freighter.advance(
+  id,
+  tapfreighter.SendState.StorePreBroadcast
+);
+const paid = tapfreighter.parcelFee(parcel)!;
+// Then either:
+await tap.freighter.advance(id, tapfreighter.SendState.WaitTxConf);
+await tap.freighter.cancel(id); // releases the assets and the fee inputs
+```
+
+`fee` is exact: what the inputs hold beyond the outputs. `vsize` is exact
+once `signed` is true, which a send prepared this way is. A mint is signed
+and broadcast in one stage, so its `vsize` at Committed is the adapter's
+estimate, which counts each ECDSA signature at its longest and is at most a
+vbyte per fee input above the signed size.
+
+`resume()` carries every unfinished batch and parcel to the end, including
+one held like this, so it would broadcast a transaction the user has not
+agreed to. A host that prepares transactions ahead of a decision keeps the
+IDs the user confirmed and calls `resume({ ids })` with those, or passes a
+`filter`. A batch still pending is never resumed, because it has no fee
+rate until it is frozen.
+
 ## Interface mapping
 
 | Core capability                | Beignet implementation                                                                               |
@@ -419,7 +471,9 @@ is harmless, and repeats the releases if a crash interrupted the first call.
 batch at the same time, so one confirmation wait does not hold up another.
 Each returns one outcome per item, in store order, with its id and stored
 state. One that failed carries the error in `error` and does not stop the
-others, so check every outcome rather than relying on a rejection.
+others, so check every outcome rather than relying on a rejection. Both take
+`{ ids, filter }` to resume only some: see
+[showing the fee before paying it](#showing-the-fee-before-paying-it).
 `freighter.resumeReceives()` does the same for receives that located their
 transfer but have not imported it. A receive still waiting for its payment is
 not resumed; call `receive(address)` for it.

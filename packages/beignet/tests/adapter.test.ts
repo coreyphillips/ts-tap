@@ -522,6 +522,19 @@ describe('Beignet adapter with an actual Wallet', function () {
 			expect(
 				ecc.verifySchnorr(hash, outputKey, bitcoinTx.ins[0].witness[0])
 			).to.equal(true);
+			// The reported fee is what the inputs hold beyond the outputs. The
+			// estimated size is the signed size, or at most a vbyte per input
+			// above it for the longest signatures.
+			expect(funded.fee).to.equal(
+				BigInt(
+					prevOutputs.reduce((sum, o) => sum + o.value, 0) -
+						bitcoinTx.outs.reduce((sum, o) => sum + o.value, 0)
+				)
+			);
+			const vsize = proof.txVsize(signed);
+			expect(vsize).to.equal(bitcoinTx.virtualSize());
+			expect(funded.vsize).to.be.at.least(vsize);
+			expect(funded.vsize).to.be.at.most(vsize + bitcoinTx.ins.length);
 			const feeInput = bitcoinTx.ins[1];
 			if (addressType === EAddressType.p2tr) {
 				const feeHash = bitcoinTx.hashForWitnessV1(
@@ -716,6 +729,113 @@ describe('Beignet adapter with an actual Wallet', function () {
 			);
 			expect(wallet.listFrozenUtxos()).to.have.length(0);
 		}
+	});
+	it('refuses a mint or transfer above the fee ceiling of that one call before it reserves a coin', async () => {
+		const { tpl } = await foreignAnchor();
+		type Funded = { psbt: string; fee?: bigint; vsize?: number };
+		const funders = [
+			{
+				id: 'mint:ceiling',
+				fund: (maxFee?: bigint): Promise<Funded> =>
+					anchor.fundGenesis({
+						anchorValue: 330n,
+						feeRate: 3,
+						reservationId: 'mint:ceiling',
+						...(maxFee !== undefined ? { maxFee } : {})
+					})
+			},
+			{
+				id: 'send:ceiling',
+				fund: (maxFee?: bigint): Promise<Funded> =>
+					anchor.fundTransfer(
+						tpl,
+						3,
+						'send:ceiling',
+						maxFee !== undefined ? { maxFee } : undefined
+					)
+			}
+		];
+		for (const { id, fund } of funders) {
+			const open = await fund();
+			expect(open.fee).to.equal(BigInt(feeOf(open.psbt)));
+			expect(open.vsize).to.be.above(100);
+			// The rate asked for is what the estimated size pays, within the
+			// rounding of the fee and the padding of the estimate.
+			expect(Number(open.fee) / open.vsize!).to.be.within(2.5, 3.5);
+			await anchor.releaseFunding(id);
+			const atCeiling = await fund(open.fee);
+			expect(atCeiling.fee).to.equal(open.fee);
+			await anchor.releaseFunding(id);
+			try {
+				await fund(open.fee! - 1n);
+				throw new Error('accepted');
+			} catch (error) {
+				expect(
+					isTapError(error, WalletErrorCode.FeeAboveLimit),
+					String(error)
+				).to.equal(true);
+				expect((error as Error).message).to.contain(
+					`fee of ${open.fee} sat is above the ${open.fee! - 1n} sat limit`
+				);
+			}
+			expect(wallet.listFrozenUtxos()).to.have.length(0);
+		}
+	});
+	it('previews a mint: funds it to show the fee, signs nothing, and frees the coins on cancel', async () => {
+		const tap = createBeignetAdapter(wallet);
+		const { batchId } = await tap.minter.queue({
+			name: 'preview',
+			type: asset.AssetType.Normal,
+			amount: 21n
+		});
+		let broadcasts = 0;
+		wallet.broadcastTransaction = async (): ReturnType<
+			Wallet['broadcastTransaction']
+		> => {
+			broadcasts++;
+			return err('offline');
+		};
+		await tap.minter.freeze({ feeRate: 2, maxFee: 10_000n });
+		const committed = await tap.minter.advance(
+			batchId,
+			tapgarden.BatchState.Committed
+		);
+		const fee = tapgarden.batchFee(committed)!;
+		expect(fee.signed).to.equal(false);
+		expect(fee.fee).to.equal(BigInt(feeOf(committed.genesis!.psbt)));
+		expect(fee.fee > 0n && fee.fee <= 10_000n).to.equal(true);
+		expect(fee.vsize).to.be.above(100);
+		expect(wallet.listFrozenUtxos().map((u) => u.freezeTag)).to.deep.equal([
+			`ts-tap-fee:mint:${batchId}`
+		]);
+		// resume() told to leave the preview alone does so.
+		expect(await tap.minter.resume({ ids: [] })).to.deep.equal([]);
+		expect(broadcasts).to.equal(0);
+		const cancelled = await tap.minter.cancel(batchId);
+		expect(cancelled.state).to.equal(tapgarden.BatchState.SproutCancelled);
+		expect(wallet.listFrozenUtxos()).to.have.length(0);
+		expect(broadcasts).to.equal(0);
+
+		// A ceiling below the fee stops the mint before any coin stays frozen.
+		const second = await tap.minter.queue({
+			name: 'capped',
+			type: asset.AssetType.Normal,
+			amount: 1n
+		});
+		try {
+			await tap.minter.finalize({ feeRate: 2, maxFee: fee.fee - 1n });
+			throw new Error('accepted');
+		} catch (error) {
+			expect(
+				isTapError(error, WalletErrorCode.FeeAboveLimit),
+				String(error)
+			).to.equal(true);
+		}
+		expect(wallet.listFrozenUtxos()).to.have.length(0);
+		expect(broadcasts).to.equal(0);
+		expect((await tap.minter.getBatch(second.batchId)).state).to.equal(
+			tapgarden.BatchState.Frozen
+		);
 	});
 	it('refuses fee limits that are not positive', () => {
 		for (const limits of [

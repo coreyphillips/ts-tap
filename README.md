@@ -60,8 +60,12 @@ console.log(await tap.freighter.listBalances());
 Every `feeRate` in ts-tap is in sat/vB. tapd's RPC `fee_rate` fields are in
 sat/kw, and 1 sat/vB is 250 sat/kw, so divide a rate taken from tapd by 250.
 `finalize`, `send` and `burn` refuse a rate that is not finite and above
-zero. The Beignet adapter also refuses rates and fees above its limits; see
-[fees](docs/beignet.md#fees).
+zero. Each also takes `maxFee`, the most sats that one transaction may pay,
+and throws `ERR_WALLET_FEE_ABOVE_LIMIT` before signing when funding would
+cost more. The Beignet adapter also refuses rates and fees above its limits;
+see [fees](docs/beignet.md#fees), which also shows how to stop a mint or send
+after funding to [show its fee](docs/beignet.md#showing-the-fee-before-paying-it)
+before anything is broadcast.
 
 Pass the same `stores` and `keyIndexes` every time the adapter is rebuilt.
 Parcel and batch ids are derived keys, so the adapter throws if `stores` is

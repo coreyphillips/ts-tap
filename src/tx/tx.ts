@@ -225,6 +225,13 @@ const doubleSha256 = (b: Uint8Array): Buffer => sha256(sha256(b));
 /** The txid in wire byte order (reverse of the usual display). */
 export const txid = (tx: MsgTx): Buffer => doubleSha256(encodeTx(tx, false));
 
+/**
+ * The virtual size of a transaction in vB, as BIP 141: a quarter of its
+ * weight, rounded up. Only a signed transaction has its final size.
+ */
+export const txVsize = (tx: MsgTx): number =>
+	Math.ceil((encodeTx(tx, false).length * 3 + encodeTx(tx, true).length) / 4);
+
 export const encodeBlockHeader = (h: BlockHeader): Buffer => {
 	const b = Buffer.alloc(BLOCK_HEADER_SIZE);
 	b.writeInt32LE(h.version, 0);

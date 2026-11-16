@@ -53,6 +53,7 @@ import { verifyFile } from '../proof/verify';
 import { computeTaprootScript } from '../tapscript/tx';
 import { exportAnchors } from './anchors';
 import { TapgardenErrorCode } from './errors';
+import { maxFeeRecord } from './fee';
 import { storesLock, type FlowLock } from './lock';
 import {
 	anchorMerkleProof,
@@ -176,6 +177,14 @@ export interface BatchRepair {
 	error?: unknown;
 }
 
+/** Which batches {@link Minter.resume} carries on with. All of them by default. */
+export interface ResumeBatchesOptions {
+	/** Only batches with one of these IDs. An empty list resumes none. */
+	ids?: readonly string[];
+	/** Only batches this returns true for, called with each stored batch. */
+	filter?: (batch: MintBatch) => boolean;
+}
+
 /** What resume() did with one batch. */
 export interface BatchOutcome {
 	batchId: string;
@@ -199,6 +208,12 @@ const checkFeeRate = (feeRate: unknown): number =>
 	typeof feeRate === 'number' && Number.isFinite(feeRate) && feeRate > 0
 		? feeRate
 		: fail(TapgardenErrorCode.InvalidFeeRate, `${feeRate} sat/vB`);
+
+const checkMaxFee = (maxFee: unknown): string | undefined =>
+	maxFee === undefined
+		? undefined
+		: (maxFeeRecord(maxFee) ??
+			fail(TapgardenErrorCode.InvalidFeeRate, `maxFee of ${String(maxFee)}`));
 
 const p2tr = (outputKey: Buffer): Buffer =>
 	computeTaprootScript(outputKey.subarray(1));
@@ -227,6 +242,13 @@ export interface FinalizeOptions {
 	 * `preimageFromBranch`.
 	 */
 	tapscriptSibling?: TapscriptPreimage;
+	/**
+	 * The most the genesis transaction may pay in miner fee, in sats. Funding
+	 * above it throws WalletErrorCode.FeeAboveLimit before anything is signed,
+	 * and so does a wallet that reports no fee. It is stored with the batch,
+	 * so funding again after a restart keeps to it.
+	 */
+	maxFee?: bigint;
 }
 
 /** Lock key of the pending batch; batch IDs are hex and cannot clash. */
@@ -413,12 +435,28 @@ export class Minter {
 	 * batch pending.
 	 */
 	async finalize(opts: FinalizeOptions): Promise<MintResult> {
-		const id = await this.locked(PENDING, () => this.freeze(opts));
+		const { id } = await this.freeze(opts);
 		return this.result(await this.advance(id, BatchState.Broadcast));
 	}
 
-	private async freeze(opts: FinalizeOptions): Promise<string> {
+	/**
+	 * Closes the pending batch to new seedlings and stores its fee rate,
+	 * sibling and fee ceiling, the first step of finalize(). Nothing is
+	 * funded, signed or broadcast. advance() takes the batch on from here one
+	 * stage at a time, so a host can stop at Committed, show batchFee() of
+	 * the funded transaction, and then either advance() or cancel().
+	 *
+	 * resume() carries every frozen batch to the end. A host that holds a
+	 * batch back for its user must leave it out with resume()'s `ids` or
+	 * `filter`.
+	 */
+	freeze(opts: FinalizeOptions): Promise<MintBatch> {
+		return this.locked(PENDING, () => this.freezePending(opts));
+	}
+
+	private async freezePending(opts: FinalizeOptions): Promise<MintBatch> {
 		checkFeeRate(opts.feeRate);
+		const maxFee = checkMaxFee(opts.maxFee);
 		const sibling = opts.tapscriptSibling
 			? checkSibling(opts.tapscriptSibling)
 			: undefined;
@@ -428,9 +466,10 @@ export class Minter {
 		}
 		batch.state = BatchState.Frozen;
 		batch.feeRate = opts.feeRate;
+		if (maxFee !== undefined) batch.maxFee = maxFee;
 		if (sibling) batch.tapscriptSibling = hex(sibling);
 		await this.save(batch);
-		return batch.id;
+		return batch;
 	}
 
 	/** Waits for the genesis transaction to confirm, then builds and stores the proofs. */
@@ -479,10 +518,20 @@ export class Minter {
 	 * transaction is broadcast again before the wait. Returns one outcome per
 	 * batch in store order. A batch that fails carries its error and stored
 	 * state there, and does not stop the others.
+	 *
+	 * A pending batch is never touched: it has no fee rate until it is
+	 * frozen. A batch frozen or committed for a preview is carried on like
+	 * any other, so a host that waits for its user names the batches to
+	 * resume with `ids`, or leaves some out with `filter`.
 	 */
-	async resume(): Promise<BatchOutcome[]> {
+	async resume(opts: ResumeBatchesOptions = {}): Promise<BatchOutcome[]> {
+		const ids = opts.ids && new Set(opts.ids);
 		const live = (await this.stores.batches.listBatches()).filter(
-			(b) => b.state >= BatchState.Frozen && b.state < BatchState.Finalized
+			(b) =>
+				b.state >= BatchState.Frozen &&
+				b.state < BatchState.Finalized &&
+				(!ids || ids.has(b.id)) &&
+				(!opts.filter || opts.filter(b))
 		);
 		const out = await Promise.all(
 			live.map(async (b): Promise<BatchOutcome | undefined> => {
@@ -591,11 +640,37 @@ export class Minter {
 		};
 	}
 
-	// The batch is read under its lock, so a caller that waited carries on
-	// from what the one before it stored.
-	private advance(id: string, target: BatchState): Promise<MintBatch> {
+	/**
+	 * Carries a frozen batch forward until it reaches `target`, Finalized by
+	 * default, and returns it as stored. A batch already at or past `target`
+	 * is returned unchanged, and a cancelled one throws BatchCancelled.
+	 *
+	 * Each stage is stored before the next starts:
+	 * - Committed: funded and the assets built. The fee is known, nothing is
+	 *   signed by the wallet, and cancel() releases the fee inputs.
+	 * - Broadcast: signed and sent. cancel() refuses from here on.
+	 * - Confirmed, then Finalized: mined, then proofs built and stored.
+	 *
+	 * The batch is read under its lock, so a caller that waited carries on
+	 * from what the one before it stored.
+	 */
+	advance(
+		id: string,
+		target: BatchState = BatchState.Finalized
+	): Promise<MintBatch> {
 		return this.locked(id, async () => {
+			if (
+				!Number.isInteger(target) ||
+				target < BatchState.Frozen ||
+				target > BatchState.Finalized
+			)
+				fail(TapgardenErrorCode.InvalidBatchState, `target ${target}`);
 			const b = await this.getBatch(id);
+			if (b.state === BatchState.Pending)
+				fail(
+					TapgardenErrorCode.InvalidBatchState,
+					'a pending batch has no fee rate: freeze() it first'
+				);
 			await this.advanceTo(b, target);
 			return b;
 		});
@@ -698,13 +773,29 @@ export class Minter {
 		// Frozen has no authoritative funded PSBT, so a restart can safely
 		// reclaim fee coins left by an interrupted funding attempt.
 		await wallet.releaseFunding?.(`mint:${b.id}`);
+		const maxFee = b.maxFee === undefined ? undefined : BigInt(b.maxFee);
 		const funded = await wallet.fundGenesis({
 			reservationId: `mint:${b.id}`,
 			anchorValue: this.cfg.anchorValue ?? DUMMY_ANCHOR_VALUE,
 			// A batch stored before freeze() checked the rate may hold anything.
 			// Failing beats paying a rate the caller never chose.
-			feeRate: checkFeeRate(b.feeRate)
+			feeRate: checkFeeRate(b.feeRate),
+			...(maxFee !== undefined ? { maxFee } : {})
 		});
+		// The wallet may not enforce the ceiling, so its report is checked
+		// here, before the batch can reach the stage that signs.
+		if (
+			maxFee !== undefined &&
+			(funded.fee === undefined || funded.fee > maxFee)
+		) {
+			await wallet.releaseFunding?.(`mint:${b.id}`);
+			fail(
+				WalletErrorCode.FeeAboveLimit,
+				funded.fee === undefined
+					? `the wallet reported no fee to hold to ${maxFee} sat`
+					: `fee of ${funded.fee} sat is above the ${maxFee} sat limit`
+			);
+		}
 		const sprouts = await this.sprouts(
 			b,
 			funded.genesisPoint,
@@ -751,7 +842,9 @@ export class Minter {
 						]
 					: []
 			),
-			newGroups: sprouts.flatMap((s) => (s.newGroup ? [s.newGroup] : []))
+			newGroups: sprouts.flatMap((s) => (s.newGroup ? [s.newGroup] : [])),
+			...(funded.fee !== undefined ? { fee: funded.fee.toString() } : {}),
+			...(funded.vsize !== undefined ? { vsize: funded.vsize } : {})
 		};
 		b.state = BatchState.Committed;
 		await this.save(b);

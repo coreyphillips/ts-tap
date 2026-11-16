@@ -115,6 +115,50 @@ export interface FeeLimits {
 	maxFee?: number;
 }
 
+/** Witness bytes of a signed input, item count included, by what it spends. */
+const KEY_SPEND_WITNESS = 1 + 1 + 64;
+const P2WPKH_WITNESS = 1 + 1 + 73 + 1 + 33;
+/** scriptSig bytes of a signed P2PKH input: a signature and a public key. */
+const P2PKH_SCRIPT_SIG = 1 + 73 + 1 + 33;
+/** scriptSig bytes of a P2SH-P2WPKH input: one push of the witness program. */
+const NESTED_SCRIPT_SIG = 1 + 22;
+
+/**
+ * The virtual size the transaction will have once every input is signed,
+ * from what each input spends. An ECDSA signature is counted at its longest,
+ * so the estimate is never below the real size and at most a vbyte per
+ * ECDSA input above it.
+ */
+const estimateVsize = (psbt: Psbt): number => {
+	const base = (
+		psbt.data.globalMap.unsignedTx as unknown as { toBuffer(): Buffer }
+	).toBuffer().length;
+	let scriptSigs = 0;
+	let witnesses = 0;
+	psbt.data.inputs.forEach((input, i) => {
+		const script =
+			input.witnessUtxo?.script ??
+			(input.nonWitnessUtxo &&
+				Transaction.fromBuffer(input.nonWitnessUtxo).outs[
+					psbt.txInputs[i].index
+				]?.script);
+		if (script?.length === 34 && script[0] === 0x51)
+			witnesses += KEY_SPEND_WITNESS;
+		else if (script?.length === 22 && script[0] === 0)
+			witnesses += P2WPKH_WITNESS;
+		else if (script?.length === 23 && script[0] === 0xa9) {
+			scriptSigs += NESTED_SCRIPT_SIG;
+			witnesses += P2WPKH_WITNESS;
+		} else {
+			scriptSigs += P2PKH_SCRIPT_SIG;
+			// An input without a witness still has an item count.
+			witnesses += 1;
+		}
+	});
+	// The marker and flag bytes come with the first witness.
+	return Math.ceil(((base + scriptSigs) * 4 + 2 + witnesses) / 4);
+};
+
 const positive = (value: number, name: string): number => {
 	if (typeof value !== 'number' || !(value > 0))
 		throw new TapError(BeignetErrorCode.Fee, `${name} must be positive`);
@@ -168,12 +212,13 @@ export class BeignetWallet implements AnchorWallet {
 				internalPubkey: key.pubKey.subarray(1),
 				network: this.network
 			});
-			const psbt = await this.fundOutputs(
+			const { psbt, fee } = await this.fundOutputs(
 				[{ pkScript: placeholder.output!, value: req.anchorValue }],
 				req.feeRate,
 				0,
 				0,
-				req.reservationId!
+				req.reservationId!,
+				req.maxFee
 			);
 			if (!psbt.txOutputs[0].script.equals(placeholder.output!)) {
 				throw new TapError(
@@ -188,7 +233,9 @@ export class BeignetWallet implements AnchorWallet {
 					index: psbt.txInputs[0].index
 				},
 				anchorOutputIndex: 0,
-				p2trOutputs: this.p2trOutputs(psbt, 1)
+				p2trOutputs: this.p2trOutputs(psbt, 1),
+				fee: BigInt(fee),
+				vsize: estimateVsize(psbt)
 			};
 		});
 	}
@@ -197,8 +244,9 @@ export class BeignetWallet implements AnchorWallet {
 		feeRate: number,
 		anchorValue = 0,
 		extraFee: number,
-		reservationId: string
-	): Promise<Psbt> {
+		reservationId: string,
+		maxFee?: bigint
+	): Promise<{ psbt: Psbt; fee: number }> {
 		// The lock still matters: it keeps an ordinary send from selecting the
 		// same coins before they are frozen below.
 		return this.wallet.withSendLock(async () => {
@@ -335,6 +383,13 @@ export class BeignetWallet implements AnchorWallet {
 					BeignetErrorCode.Fee,
 					`fee of ${fee} sat is above the ${this.maxFee} sat limit`
 				);
+			// The caller's own ceiling for this transaction. Nothing is frozen
+			// yet, so refusing here leaves no reservation behind.
+			if (maxFee !== undefined && BigInt(fee) > maxFee)
+				throw new TapError(
+					WalletErrorCode.FeeAboveLimit,
+					`fee of ${fee} sat is above the ${maxFee} sat limit`
+				);
 			const reservation: FundingReservation = {
 				id: reservationId,
 				coins: psbt.txInputs.map(inputPoint)
@@ -354,7 +409,7 @@ export class BeignetWallet implements AnchorWallet {
 				value: Buffer.from(JSON.stringify(reservation))
 			});
 			this.checkFunding(psbt);
-			return psbt;
+			return { psbt, fee };
 		});
 	}
 	private p2trOutputs(
@@ -403,8 +458,9 @@ export class BeignetWallet implements AnchorWallet {
 	async fundTransfer(
 		template: tapsend.AnchorTemplate,
 		feeRate: number,
-		reservationId?: string
-	): Promise<{ psbt: string; template: tapsend.AnchorTemplate }> {
+		reservationId?: string,
+		limits: tapfreighter.FundingLimits = {}
+	): Promise<tapfreighter.FundedTransfer> {
 		this.checkFeeRate(feeRate);
 		return this.fundingAttempt(reservationId, async () => {
 			for (const input of template.inputs)
@@ -417,12 +473,13 @@ export class BeignetWallet implements AnchorWallet {
 				(sum, i) => sum + i.anchor.value,
 				0n
 			);
-			const walletPsbt = await this.fundOutputs(
+			const { psbt: walletPsbt, fee } = await this.fundOutputs(
 				template.tx.txOut,
 				feeRate,
 				sat(anchorValue),
 				Math.ceil(60 * template.inputs.length * feeRate),
-				reservationId!
+				reservationId!,
+				limits.maxFee
 			);
 			const combined = new Psbt({ network: this.network });
 			for (const item of walletPsbt.data.globalMap.unknownKeyVals ?? [])
@@ -491,7 +548,9 @@ export class BeignetWallet implements AnchorWallet {
 			this.p2trOutputs(combined, template.outputs.length);
 			return {
 				psbt: combined.toBase64(),
-				template: { ...template, tx, outputs }
+				template: { ...template, tx, outputs },
+				fee: BigInt(fee),
+				vsize: estimateVsize(combined)
 			};
 		});
 	}
