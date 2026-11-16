@@ -5,6 +5,12 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Docs: `docs/lightning-limits.md` lists in one place what asset channels
+  do and do not do: who can pay an invoice between two user wallets, no
+  forwarding, no sell quotes, one asset ID a channel, grouped assets and
+  the resolver, native SegWit funding, how many quotes a peer holds and
+  for how long, what a backup restores, what becomes of a pruned invoice,
+  and what differs with an upstream peer.
 - RFQ, fixed: an accept whose expiry is later than the one the request
   asked for was refused. The upstream implementation answers with the
   expiry of its own price, which its request does not bound, so a quote
