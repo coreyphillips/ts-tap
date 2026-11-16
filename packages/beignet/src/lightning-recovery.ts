@@ -54,7 +54,18 @@ const blockPlaceholder = (): proof.AnchorBlock => ({
 	txMerkleProof: { nodes: [], bits: [] }
 });
 
-function channelKeys(context: Context, commitment: tapchannelmsg.Commitment) {
+/** The keys of one commitment, as its holder and its peer derive them. */
+interface ChannelKeys {
+	revocation: Buffer;
+	delayed: Buffer;
+	holderHtlc: Buffer;
+	peerHtlc: Buffer;
+	csv: number;
+}
+function channelKeys(
+	context: Context,
+	commitment: tapchannelmsg.Commitment
+): ChannelKeys {
 	const state = context.state,
 		remote = state.remoteBasepoints;
 	if (!remote) return fail('remote basepoints are unavailable');
@@ -96,7 +107,6 @@ function channelKeys(context: Context, commitment: tapchannelmsg.Commitment) {
 		csv: ours ? state.remoteConfig.toSelfDelay : state.localConfig.toSelfDelay
 	};
 }
-type ChannelKeys = ReturnType<typeof channelKeys>;
 
 function selectedAssets(
 	commitment: tapchannelmsg.Commitment,

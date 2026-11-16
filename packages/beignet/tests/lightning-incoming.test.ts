@@ -13,7 +13,13 @@ import {
 	AssetPayments,
 	type AssetPaymentsOptions
 } from '../src/lightning-payments';
-import { codeOf, fakeBackend, KEY, withAssetEngine } from './lightning-fakes';
+import {
+	codeOf,
+	fakeBackend,
+	KEY,
+	withAssetEngine,
+	type FakeBackend
+} from './lightning-fakes';
 
 const OTHER_ASSET = Buffer.alloc(32, 0x22);
 const QUOTE = Buffer.alloc(32, 3);
@@ -90,7 +96,10 @@ const invoiceIn = (
 		{ coefficient: units, scale: 0 },
 		quote.assetRate
 	);
-	new lightning.QuoteBook(store, { now: () => 100n }).put(quote, 'peer');
+	new lightning.QuoteBook(store, { now: (): bigint => 100n }).put(
+		quote,
+		'peer'
+	);
 	new lightning.AssetInvoiceBook(store).put({
 		paymentHash: HASH,
 		asset: { assetId: ASSET },
@@ -106,14 +115,19 @@ const setup = (
 	options: Partial<AssetPaymentsOptions> = {},
 	rate: rfq.FixedPoint = NOMINAL_ASSET_RATE,
 	units = UNITS
-) => {
+): {
+	backend: FakeBackend;
+	payments: AssetPayments;
+	face: bigint;
+	value: (context: IAuxiliaryIncomingHtlc) => bigint | undefined;
+} => {
 	const backend = fakeBackend();
 	const store = lightningStore(backend);
 	const face = invoiceIn(store, rate, units);
 	const payments = new AssetPayments({
 		store,
 		chainParamsHrp: 'taprt',
-		now: () => 100n,
+		now: (): bigint => 100n,
 		...options
 	});
 	return {

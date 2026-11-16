@@ -553,10 +553,11 @@ export class AssetLightningService {
 		};
 		this.recoveryService = new AssetRecoveryService(recovery);
 		this.recovery = {
-			resume: (channelId) => this.recover(channelId)
+			resume: (channelId): Promise<AssetRecoveryReport[]> =>
+				this.recover(channelId)
 		};
 		this.hooks = {
-			resolveIncoming: (peer, id) => {
+			resolveIncoming: (peer, id): IAuxiliaryFundingDescriptor | undefined => {
 				const state = this.flow(id);
 				if (
 					this.stopped ||
@@ -568,8 +569,9 @@ export class AssetLightningService {
 					return undefined;
 				return this.fundingDescriptor(state);
 			},
-			beforeAccept: (channel, peer) => this.negotiate(channel, peer),
-			beforeFundingCreated: async (channel, peer) => {
+			beforeAccept: (channel, peer): Promise<void> =>
+				this.negotiate(channel, peer),
+			beforeFundingCreated: async (channel, peer): Promise<void> => {
 				this.active();
 				const id = channel.getFullState().temporaryChannelId;
 				await this.funding.waitForPhase(id, fundingPhases, 115_000);
@@ -578,7 +580,7 @@ export class AssetLightningService {
 					fail('the peer of the asset funding changed');
 				this.node.setAuxiliaryFundingData(peer, id, this.channelData(state));
 			},
-			onAccepted: (channel, peer) => {
+			onAccepted: (channel, peer): void => {
 				void this.negotiate(channel, peer)
 					.then(() =>
 						this.finishOutgoing(channel.getFullState().temporaryChannelId)
@@ -1135,22 +1137,43 @@ export class AssetLightningService {
 			// the next resume.
 			const phase = this.flow(id)?.phase;
 			const feeBound = codeOf(error) === FEE_ABOVE_LIMIT;
-			const cancelled = this.cancelled.has(key);
+			const asked = this.cancelled.has(key);
 			const over =
-				cancelled ||
+				asked ||
 				feeBound ||
 				phase === undefined ||
 				phase === 'rejected' ||
 				phase === 'failed';
-			const wallet = this.walletFlow(id);
-			if (over && wallet && !wallet.signedAnchor) {
-				if (wallet.stage !== 'cancelled') await this.fundingWallet.cancel(id);
-				this.cancelled.add(key);
+			let wallet = this.walletFlow(id);
+			let released = false;
+			if (
+				over &&
+				wallet &&
+				!wallet.signedAnchor &&
+				wallet.stage !== 'cancelled'
+			) {
+				try {
+					await this.fundingWallet.cancel(id);
+					released = true;
+				} catch (failure) {
+					// Signed meanwhile, or the stores are away. What ended the
+					// open is still what the caller hears.
+					this.options.onError?.(failure);
+				}
+				wallet = this.walletFlow(id);
+			}
+			// A signed funding stays, whatever was asked of it meanwhile.
+			const signed = !!wallet?.signedAnchor;
+			if (signed) this.cancelled.delete(key);
+			const cancelled = asked && !signed;
+			// The ID of an open that ended is spent. Said here only when it
+			// ended here: a cancel says its own.
+			if (over && wallet?.stage === 'cancelled') this.cancelled.add(key);
+			if (released)
 				this.announce(
 					id,
 					cancelled ? { phase: 'cancelled' } : { error: message(error) }
 				);
-			}
 			if (cancelled)
 				refuse(
 					BeignetLightningErrorCode.Cancelled,
@@ -1524,9 +1547,11 @@ export class AssetLightningService {
 			try {
 				await this.fundingWallet.cancel(pendingChannelId);
 			} catch (error) {
-				// Signed while the cancel waited its turn: the open stays.
+				// Signed while the cancel waited its turn: the open stays, and is
+				// followed like any other.
 				if (this.walletFlow(pendingChannelId)?.signedAnchor) {
 					this.cancelled.delete(key);
+					this.watch(pendingChannelId);
 					return false;
 				}
 				throw error;
@@ -1876,6 +1901,7 @@ export class AssetLightningService {
 			const signed = wallet?.signedAnchor ?? flow.signedAnchor;
 			const total = lightning.sumAssetBalances(flow.terms.assets);
 			const local = flow.initiator ? total : 0n;
+			const shown = this.phaseOf(flow, wallet, !!signed);
 			views.push({
 				pendingChannelId: Buffer.from(id),
 				...(state?.channelId
@@ -1883,11 +1909,13 @@ export class AssetLightningService {
 					: {}),
 				peer: Buffer.from(flow.terms.peer),
 				initiator: flow.initiator,
-				phase: this.phaseOf(flow, wallet, !!signed),
-				// From `negotiated` on the engine held a channel for the open.
+				phase: shown,
+				// From `negotiated` on the engine held a channel for the open,
+				// and a signed funding has one coming whatever its flow says.
 				engine: state
 					? 'held'
-					: flow.phase === 'negotiated' || fundingPhases.includes(flow.phase)
+					: shown === 'negotiated' ||
+						  (fundingPhases as readonly string[]).includes(shown)
 						? 'missing'
 						: 'absent',
 				signed: !!signed,

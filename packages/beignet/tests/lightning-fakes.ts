@@ -1,8 +1,15 @@
 import * as native from 'beignet/lightning';
 import { tapfreighter, tapgarden } from 'ts-tap';
-import type {
-	AssetLightningWallet,
-	LightningStoreBackend
+import type { lightning } from 'ts-tap';
+import {
+	createAssetLightningHost,
+	lightningStore,
+	type AssetLightningEvent,
+	type AssetLightningHost,
+	type AssetLightningService,
+	type AssetLightningStartOptions,
+	type AssetLightningWallet,
+	type LightningStoreBackend
 } from '../src/lightning';
 import { encodeAssetFunding } from '../src/lightning-channel';
 
@@ -180,11 +187,25 @@ export interface FakePeer {
 }
 
 /** A node with every method the adapter calls, and nothing behind most. */
-export const fakeNode = (peers: FakePeer[] = []) => {
+/**
+ * The fake node: what the tests read and replace is named, and every other
+ * method the adapter calls is there under its engine name.
+ */
+export interface FakeNode {
+	peers: FakePeer[];
+	channels: FakeChannel[];
+	payments: Map<string, unknown>;
+	closed: unknown[][];
+	listChannels: () => { channelId: Buffer }[];
+	forceCloseChannel: (...args: unknown[]) => { ok: boolean };
+	[method: string]: unknown;
+}
+
+export const fakeNode = (peers: FakePeer[] = []): FakeNode => {
 	const unreached = (): never => {
 		throw new Error('not reached in this test');
 	};
-	const node = {
+	const node: FakeNode = {
 		peers,
 		channels: [] as FakeChannel[],
 		payments: new Map<string, unknown>(),
@@ -261,6 +282,58 @@ export const fakeWallet = (): AssetLightningWallet => {
 		lock: tapgarden.storesLock(stores)
 	} as unknown as AssetLightningWallet;
 };
+
+/** A bound host with its service running over fakes, and what the tests watch. */
+export interface Started {
+	backend: FakeBackend;
+	store: lightning.LightningStore;
+	host: AssetLightningHost<unknown>;
+	node: FakeNode;
+	wallet: AssetLightningWallet;
+	events: AssetLightningEvent[];
+	errors: unknown[];
+	clock: { now: bigint };
+	service: AssetLightningService;
+}
+
+/** Call inside `withAssetEngine()`. */
+export const startedService = (
+	peers: FakePeer[] = [{ pubkey: KEY.toString('hex'), remoteInit: {} }],
+	options: Partial<AssetLightningStartOptions> = {}
+): Started => {
+	const backend = fakeBackend();
+	const store = lightningStore(backend, 'tap/ln/');
+	const host = createAssetLightningHost<unknown>({ store, hrp: 'taprt' });
+	const node = fakeNode(peers);
+	host.attachment.bind(node);
+	const events: AssetLightningEvent[] = [];
+	const errors: unknown[] = [];
+	const clock = { now: 1_000n };
+	const wallet = fakeWallet();
+	const service = host.start(wallet, {
+		fetchProvenance: async (): Promise<never> => {
+			throw new Error('not reached in this test');
+		},
+		now: (): bigint => clock.now,
+		onEvent: (event): number => events.push(event),
+		onError: (error): number => errors.push(error),
+		...options
+	});
+	return { backend, store, host, node, wallet, events, errors, clock, service };
+};
+
+/**
+ * The service's own collaborators, for a test to stand in for: the funding
+ * controller and wallet, which need a peer and real assets to run, and the
+ * payments, which need a route.
+ */
+export const innards = (
+	service: AssetLightningService
+): {
+	funding: Record<string, unknown>;
+	fundingWallet: Record<string, unknown>;
+	payments: Record<string, unknown>;
+} => service as never;
 
 export const codeOf = (run: () => unknown): string | undefined => {
 	try {

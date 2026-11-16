@@ -13,8 +13,10 @@ import {
 	fakeWallet,
 	KEY,
 	rejection,
+	startedService,
 	tick,
-	withAssetEngine
+	withAssetEngine,
+	type Started
 } from './lightning-fakes';
 
 const PEER = KEY.toString('hex');
@@ -57,21 +59,7 @@ describe('what the host of the Lightning entry can rely on', () => {
 	});
 	afterEach(() => restore());
 
-	const start = (peers = [{ pubkey: PEER, remoteInit: {} }]) => {
-		const backend = fakeBackend();
-		const store = entry.lightningStore(backend, 'tap/ln/');
-		const host = entry.createAssetLightningHost({ store, hrp: 'taprt' });
-		const node = fakeNode(peers as never);
-		host.attachment.bind(node);
-		const events: entry.AssetLightningEvent[] = [];
-		const clock = { now: 1_000n };
-		const service = host.start(fakeWallet(), {
-			fetchProvenance,
-			now: () => clock.now,
-			onEvent: (event) => events.push(event)
-		});
-		return { backend, store, host, node, events, clock, service };
-	};
+	const start = startedService;
 	const sentRow = (over: object = {}): string =>
 		JSON.stringify({
 			assetAmount: '25',
@@ -336,7 +324,7 @@ describe('what the host of the Lightning entry can rely on', () => {
 	});
 
 	describe('a backup', () => {
-		const filled = () => {
+		const filled = (): Started & { carried: string[]; id: string } => {
 			const made = start();
 			const put = (key: string, value = '{}'): void =>
 				made.backend.set('tap/ln/' + key, value);

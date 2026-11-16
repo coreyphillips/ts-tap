@@ -10,14 +10,17 @@ import {
 	KEY,
 	rejection,
 	tick,
-	withAssetEngine
+	withAssetEngine,
+	type FakeBackend,
+	type FakeNode,
+	type FakePeer
 } from './lightning-fakes';
 
 const PEER = KEY.toString('hex');
 const fetchProvenance = async (): Promise<never> => {
 	throw new Error('no proof server in this test');
 };
-const connected = () => [
+const connected = (): FakePeer[] => [
 	{ pubkey: PEER, remoteInit: {}, records: lightning.nativeAssetFeatures() }
 ];
 
@@ -81,7 +84,14 @@ describe('the asset Lightning host', () => {
 	});
 	afterEach(() => restore());
 
-	const make = (peers = connected()) => {
+	const make = (
+		peers = connected()
+	): {
+		backend: FakeBackend;
+		fees: { maxFeeSatoshis: bigint };
+		host: entry.AssetLightningHost<{ maxFeeSatoshis: bigint }>;
+		node: FakeNode;
+	} => {
 		const backend = fakeBackend();
 		const fees = { maxFeeSatoshis: 10_000n };
 		const host = entry.createAssetLightningHost({
@@ -209,7 +219,10 @@ describe('the asset Lightning host', () => {
 		expect(service.peerSupports(KEY)).to.equal(true);
 		expect(service.peerSupports(Buffer.from(bare, 'hex'))).to.equal(false);
 		expect(service.peerSupports(absent)).to.equal(false);
-		const open = (peer: Buffer, pendingChannelId = Buffer.alloc(32, 9)) =>
+		const open = (
+			peer: Buffer,
+			pendingChannelId = Buffer.alloc(32, 9)
+		): Promise<string | undefined> =>
 			rejection(
 				service.openChannel({
 					peer,
@@ -347,7 +360,8 @@ describe('the asset Lightning host', () => {
 			expect(script).to.have.length(34);
 			expect(script.subarray(0, 2).toString('hex')).to.equal('5120');
 		}
-		node.forceCloseChannel = () => ({ ok: false, error: 'not now' }) as never;
+		node.forceCloseChannel = (): never =>
+			({ ok: false, error: 'not now' }) as never;
 		expect(
 			await rejection(
 				service.closeChannel({ channelId: channel.info.channelId, force: true })
