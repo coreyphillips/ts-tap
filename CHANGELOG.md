@@ -5,6 +5,24 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, channel commitments: the new `tapchannel` module builds
+  the asset side of a channel from the allocations its host decides.
+  `buildCommitment` turns funding proofs and allocations into the virtual
+  packets, auxiliary leaves and proofs of one commitment, and
+  `finalizeCommitmentProofs` and `reanchorCommitment` anchor them to the
+  confirmed transaction. `prepareSecondLevelHtlc`, `buildCooperativeClose`,
+  `buildCooperativeCloseLayout` and `prepareAssetSweep` do the same for an
+  HTLC's second-level spend, a cooperative close and a sweep.
+  `virtualSigningRequest` hands a host-owned signer one digest, so no key
+  crosses the API, and `computeView` keeps the asset balances of a
+  commitment as HTLCs are added and removed. Its errors are
+  `ERR_TAPCHANNEL_*`. `lightning` starts with the custom records of an asset
+  HTLC (`encodeHtlc`, `htlcToCustomRecords`), with `ERR_LIGHTNING_*` errors.
+  `tapsend.AllocationType` gains `HtlcIncoming`, `HtlcOutgoing` and
+  `SecondLevelHtlc`, an `Allocation` can carry `btcAmount`,
+  `sortTaprootKeyBytes`, `sortCltv`, `sequence` and `htlcIndex`, and
+  `distributeCoins` checks every allocation with the new
+  `validateAllocation`. Sends and receives build the same packets as before.
 - Asset Lightning, quotes: the new `rfq` module speaks tapd's request for
   quote protocol. It encodes and decodes the request, accept and reject
   messages (52884 to 52886) byte for byte with Go, converts between

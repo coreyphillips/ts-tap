@@ -17,6 +17,7 @@ import {
 	decodePacketPrefix,
 	encodePacket
 } from '../../src/tappsbt';
+import { decodeHtlc, encodeHtlc } from '../../src/lightning/htlc';
 import vectors from '../fixtures/tapchannelmsg/records-go.json';
 
 const read = (name: string): Buffer =>
@@ -197,6 +198,11 @@ describe('tapchannelmsg pinned Go interoperability', () => {
 			'commitment',
 			'a0f3630309433ebb72d5ef4c577139a50d95afb4a1f1084589b3ad7651e0ea09',
 			roundtrips.commitment
+		],
+		[
+			'htlc',
+			'aed13163a52c0176322d00f4e8c2cd7057c6b455f3abb5d1ff6b4f4be3de196f',
+			(b: Buffer): Buffer => encodeHtlc(decodeHtlc(b))
 		]
 	] as const;
 	for (const [name, checksum, roundtrip] of historical) {
