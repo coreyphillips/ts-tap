@@ -179,15 +179,44 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_ENCODING_TRAILING_BYTES` | `TrailingBytes` | Bytes were left over after a value was fully decoded. |
 | `ERR_ENCODING_INTEGER_OVERFLOW` | `IntegerOverflow` | A value does not fit the integer type it is encoded as. |
 
+## funding
+
+`FundingErrorCode` in `src/lightning/funding-types.ts`.
+
+| Code | Key | Meaning |
+| --- | --- | --- |
+| `ERR_FUNDING_INVALID_STATE` | `InvalidState` | The funding flow is not in a phase the step can start from. |
+| `ERR_FUNDING_PEER_MISMATCH` | `PeerMismatch` | A funding message came from a peer other than the one the flow is with. |
+| `ERR_FUNDING_INVALID_PROOF` | `InvalidProof` | An input, output or suffix proof of the funding does not verify. |
+| `ERR_FUNDING_ASSET_MISMATCH` | `AssetMismatch` | The assets or amounts differ from the agreed funding terms. |
+| `ERR_FUNDING_LIMIT_EXCEEDED` | `LimitExceeded` | The terms, a message or the stored flow is over a size or count limit. |
+| `ERR_FUNDING_EXPIRED` | `Expired` | The funding terms expired before both sides were bound to them. |
+| `ERR_FUNDING_CONFLICT` | `Conflict` | A pending channel ID or a message repeats with different content. |
+| `ERR_FUNDING_STORAGE` | `Storage` | The stored funding flow is corrupt, or the store broke its contract. |
+| `ERR_FUNDING_REJECTED` | `Rejected` | The peer, or the local policy, declined the funding. |
+
 ## lightning
 
 `LightningErrorCode` in `src/lightning/errors.ts`.
 
 | Code | Key | Meaning |
 | --- | --- | --- |
-| `ERR_LIGHTNING_INVALID_RECORD` | `InvalidRecord` | A custom record is malformed, shadows a known type, or is below 65536. |
-| `ERR_LIGHTNING_INVALID_AMOUNT` | `InvalidAmount` | An asset amount is not a uint64, or a sum of amounts overflows one. |
+| `ERR_LIGHTNING_STORAGE` | `Storage` | The store broke its contract, or a stored record is corrupt. |
+| `ERR_LIGHTNING_QUOTE_NOT_FOUND` | `QuoteNotFound` | No quote with this ID was negotiated with this peer, or the HTLC has no reservation. |
+| `ERR_LIGHTNING_QUOTE_CONFLICT` | `QuoteConflict` | A quote ID, alias or HTLC circuit is already bound to other terms. |
+| `ERR_LIGHTNING_QUOTE_EXHAUSTED` | `QuoteExhausted` | The HTLCs reserved against a quote would exceed the amount it covers. |
+| `ERR_LIGHTNING_INVALID_STATE` | `InvalidState` | The quote, reservation or invoice is not in a state the operation can start from. |
+| `ERR_LIGHTNING_ASSET_MISMATCH` | `AssetMismatch` | The assets of an HTLC are not the ones its quote or invoice names. |
+| `ERR_LIGHTNING_INVALID_INVOICE` | `InvalidInvoice` | An asset invoice has invalid terms, or an HTLC may not pay it or be forwarded. |
+| `ERR_LIGHTNING_INVALID_RECORD` | `InvalidRecord` | A custom record or an option is malformed, shadows a known type, or is below 65536. |
+| `ERR_LIGHTNING_INVALID_AMOUNT` | `InvalidAmount` | An asset amount is not a uint64, a sum overflows one, or it has no value at the quoted price. |
 | `ERR_LIGHTNING_RECORD_TOO_LARGE` | `RecordTooLarge` | A record is over 65535 bytes, or lists more entries than tapd allows. |
+| `ERR_LIGHTNING_UNSUPPORTED_HOST` | `UnsupportedHost` | The peer requires an asset channel feature this library does not have. |
+| `ERR_LIGHTNING_TRANSPORT_CLOSED` | `TransportClosed` | The quote client or server was closed. |
+| `ERR_LIGHTNING_DUPLICATE_REQUEST` | `DuplicateRequest` | This quote ID was already sent to this peer. |
+| `ERR_LIGHTNING_TOO_MANY_REQUESTS` | `TooManyRequests` | Too many quotes, invoices, reservations or requests are held at once. |
+| `ERR_LIGHTNING_CANCELLED` | `Cancelled` | The caller cancelled the wait for a quote. |
+| `ERR_LIGHTNING_TIMEOUT` | `Timeout` | The peer did not answer a quote request in time. |
 
 ## mssmt
 

@@ -5,6 +5,7 @@ import { CourierErrorCode } from './courier/errors';
 import { KeyErrorCode } from './crypto/keys';
 import { EncodingErrorCode } from './encoding/errors';
 import { LightningErrorCode } from './lightning/errors';
+import { FundingErrorCode } from './lightning/funding-types';
 import { WalletErrorCode } from './errors';
 import { MssmtErrorCode } from './mssmt/errors';
 import { ProofErrorCode } from './proof/errors';
@@ -35,6 +36,7 @@ export const ERROR_CODE_TABLES = {
 	courier: CourierErrorCode,
 	crypto: KeyErrorCode,
 	encoding: EncodingErrorCode,
+	funding: FundingErrorCode,
 	lightning: LightningErrorCode,
 	mssmt: MssmtErrorCode,
 	proof: ProofErrorCode,

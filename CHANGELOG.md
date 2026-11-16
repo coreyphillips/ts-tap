@@ -5,6 +5,26 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the core: `lightning` gains what a host needs between
+  its channels and its wallet, each piece over a `LightningStore` the host
+  supplies (synchronous transactions, as a persist-before-send boundary
+  needs). `QuoteBook` keeps accepted quotes and reserves a budget for each
+  HTLC against them. `RfqClient` asks a peer for a quote and `RfqServer`
+  answers one from the host's `price` policy, storing the accept before it
+  is sent. `AssetInvoiceBook` keeps what an asset invoice may be paid with,
+  and `valueIncomingAssetPayment` prices an incoming asset HTLC and reserves
+  its quote before the host settles or forwards it. A hop that forwards
+  must hold a quote it issued for a peer to pay an invoice
+  (`TransferType.PayInvoice`): a quote it issued for a peer to receive
+  prices the other direction and is refused. `negotiateAssetFeatures` reads
+  a peer's asset channel features. `FundingController` runs the four asset
+  funding messages for both sides of a channel open, verifies every input,
+  output and suffix proof, and survives a restart at any step; the host
+  tells it when the Bitcoin side negotiated, committed, broadcast and
+  confirmed. Its errors are `ERR_FUNDING_*`. `proof.verifyChallengeWitness`
+  is exported, and `proof.verifyFile` lets a group genesis proof it has
+  verified in a block vouch for that group in the later proofs of the same
+  file, without telling the caller's `groupVerifier`.
 - Asset Lightning, channel commitments: the new `tapchannel` module builds
   the asset side of a channel from the allocations its host decides.
   `buildCommitment` turns funding proofs and allocations into the virtual
@@ -114,7 +134,7 @@ published yet; both packages are at 0.0.1 and marked private.
   `innerCode` `ERR_VM_INVALID_SIG_HASH_FLAG`.
 - Error codes (breaking): every code is `ERR_<AREA>_<NAME>`, `TapError.code`
   is typed as the `TapErrorCode` union, and `new TapError(code, message, {
-  cause })` keeps the wrapped error. Adapters add their codes to the union by
+cause })` keeps the wrapped error. Adapters add their codes to the union by
   augmenting `TapErrorCodes`, as `@ts-tap/beignet` does. Sends whose assets
   another unfinished send holds now throw
   `ERR_TAPFREIGHTER_RESERVATION_CONFLICT` rather than insufficient balance, as
@@ -146,7 +166,7 @@ published yet; both packages are at 0.0.1 and marked private.
 - Query calls for history: `freighter.listTransfers`, `listReceives`,
   `listAddresses`, `listBurns`, and on both coordinators `listUtxos`,
   `listGroups`, `fetchMeta` and `listBalances({ groupBy: 'groupKey',
-  includeReserved })`. `minter.listBatches(query)` now returns `BatchView`
+includeReserved })`. `minter.listBatches(query)` now returns `BatchView`
   rather than the stored record. Parcels, batches and receives record
   `createdAt` and `updatedAt`, and a send that fails and is cancelled keeps
   its `error`.

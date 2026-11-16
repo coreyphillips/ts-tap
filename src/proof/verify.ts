@@ -165,7 +165,11 @@ const verifyAssetStateTransition = async (
 	return splitAsset !== undefined;
 };
 
-const verifyChallengeWitness = async (
+/**
+ * Verifies the ownership witness of a proof, and nothing else: not its
+ * provenance and not that it is in a block.
+ */
+export const verifyChallengeWitness = async (
 	p: Proof,
 	ctx: VerifierContext,
 	challengeBytes?: Buffer
@@ -325,17 +329,35 @@ export const verifyFileFrom = async (
 		}
 	});
 
+	// A group genesis verified here, in a block, vouches for its group in
+	// the later proofs of this file. The set never leaves this call, so a
+	// file that fails further on teaches the caller's verifier nothing.
+	const verifiedGroups = new Set<string>();
+	const scoped: VerifierContext = {
+		...ctx,
+		groupVerifier: async (key): Promise<void> => {
+			if (!verifiedGroups.has(key.toString('hex')))
+				await ctx.groupVerifier(key);
+		}
+	};
 	for (let i = 0; i < proofs.length; i++) {
 		const p = proofs[i];
 		const last = i === proofs.length - 1;
 		const usesTimeLock = assetUsesTimeLock(p.asset);
-		prev = await verifyProof(p, prev, ctx, {
+		prev = await verifyProof(p, prev, scoped, {
 			skipChainVerification: last && opts.skipChainVerificationForFinalProof,
 			skipTimeLockValidation:
 				usesTimeLock &&
 				((opts.skipTimeLockValidationForAllProofs ?? false) ||
 					(last && (opts.skipTimeLockValidationForFinalProof ?? false)))
 		});
+		if (
+			p.groupKeyReveal &&
+			p.asset.groupKey &&
+			isGenesisAsset(p.asset) &&
+			!(last && opts.skipChainVerificationForFinalProof)
+		)
+			verifiedGroups.add(p.asset.groupKey.groupPubKey.toString('hex'));
 	}
 	// validateFile rejects an empty file, so the loop ran at least once.
 	return prev!;

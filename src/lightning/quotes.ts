@@ -1,0 +1,417 @@
+import { parseCompressedPubKey } from '../crypto/keys';
+import { expectLength } from '../encoding';
+import { TapError, type TapErrorCode } from '../errors';
+import {
+	decodeAccept,
+	decodeRequest,
+	encodeAccept,
+	encodeRequest,
+	QuoteSession,
+	RFQ_ACCEPT_TYPE,
+	TransferType,
+	checkAmount,
+	quoteIdToScid,
+	milliSatoshiToUnits,
+	unitsToMilliSatoshi,
+	scaleFixedPoint,
+	type AcceptedQuote,
+	type QuoteAccept,
+	type QuoteRequest,
+	type AssetSpecifier
+} from '../rfq';
+import { LightningErrorCode as E } from './errors';
+import type { AssetBalance, AssetHtlc } from './htlc';
+import { sumAssetBalances } from './htlc';
+import type { LightningStore, LightningStoreTransaction } from './store';
+
+export type QuoteOrigin = 'local' | 'peer';
+export type QuoteReservationState = 'reserved' | 'settled' | 'failed';
+export interface QuoteReservation {
+	/** Stable channel/direction/HTLC circuit identifier. Never reuse it. */
+	circuit: string;
+	paymentHash: string;
+	/** Quote budget unit: asset units for buys, millisatoshis for sells. */
+	amount: string;
+	assetAmount: string;
+	milliSatoshi: string;
+	state: QuoteReservationState;
+}
+export interface StoredQuote {
+	version: 1;
+	peer: string;
+	id: string;
+	origin: QuoteOrigin;
+	request: string;
+	accept: string;
+	createdAt: string;
+	reservations: QuoteReservation[];
+}
+export interface QuoteBookOptions {
+	now?: () => bigint;
+	maxQuotes?: number;
+	maxReservationsPerQuote?: number;
+}
+
+const prefix = 'tap/quotes/';
+const fail = (code: TapErrorCode, message: string): never => {
+	throw new TapError(code, message);
+};
+const key = (peer: Buffer, id: Buffer): string =>
+	`${prefix}${parseCompressedPubKey(peer).toString('hex')}/${expectLength(
+		id,
+		32,
+		'quote ID'
+	).toString('hex')}`;
+const parse = (raw: string): StoredQuote => {
+	let value: StoredQuote;
+	try {
+		value = JSON.parse(raw) as StoredQuote;
+	} catch {
+		return fail(E.Storage, 'invalid stored quote');
+	}
+	if (
+		value.version !== 1 ||
+		!['local', 'peer'].includes(value.origin) ||
+		!Array.isArray(value.reservations)
+	)
+		return fail(E.Storage, 'invalid stored quote schema');
+	const request = decodeRequest(Buffer.from(value.request, 'hex'));
+	const accept = decodeAccept(Buffer.from(value.accept, 'hex'));
+	if (request.id.toString('hex') !== value.id || !accept.id.equals(request.id))
+		return fail(E.Storage, 'stored quote identity mismatch');
+	parseCompressedPubKey(Buffer.from(value.peer, 'hex'));
+	for (const reservation of value.reservations) {
+		if (
+			!['reserved', 'settled', 'failed'].includes(reservation.state) ||
+			!reservation.circuit ||
+			!/^[0-9a-f]{64}$/.test(reservation.paymentHash)
+		)
+			return fail(E.Storage, 'invalid stored quote reservation');
+		for (const amount of [
+			reservation.amount,
+			reservation.assetAmount,
+			reservation.milliSatoshi
+		])
+			checkAmount(BigInt(amount));
+	}
+	return value;
+};
+
+export const quoteAssetSpecifier = (request: QuoteRequest): AssetSpecifier =>
+	request.transferType === TransferType.ReceivePayment
+		? request.inAsset
+		: request.outAsset;
+
+export const quoteAssetRate = (
+	request: QuoteRequest,
+	accept: QuoteAccept
+): import('../rfq').FixedPoint =>
+	request.transferType === TransferType.ReceivePayment
+		? accept.inAssetRate
+		: accept.outAssetRate;
+
+/** Converts invoice value to whole asset units with the pinned sender rounding. */
+export const quotePaymentUnits = (
+	request: QuoteRequest,
+	accept: QuoteAccept,
+	milliSatoshi: bigint
+): bigint => {
+	const result = scaleFixedPoint(
+		milliSatoshiToUnits(milliSatoshi, quoteAssetRate(request, accept)),
+		0
+	).coefficient;
+	checkAmount(result);
+	if (result === 0n)
+		fail(E.InvalidAmount, 'payment rounds to zero asset units');
+	return result;
+};
+
+/**
+ * Durable accepted quotes and atomically reserved per-HTLC budgets. A settled
+ * reservation never releases capacity; a durable failure or proof of no admission does. Keep
+ * uncertain reservations through restart until channel recovery resolves them.
+ */
+export class QuoteBook {
+	private readonly now: () => bigint;
+	private readonly maxQuotes: number;
+	private readonly maxReservations: number;
+	constructor(
+		readonly store: LightningStore,
+		options: QuoteBookOptions = {}
+	) {
+		this.now =
+			options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)));
+		this.maxQuotes = options.maxQuotes ?? 4096;
+		this.maxReservations = options.maxReservationsPerQuote ?? 1024;
+		if (
+			![this.maxQuotes, this.maxReservations].every(
+				(n) => Number.isSafeInteger(n) && n > 0 && n <= 65536
+			)
+		)
+			fail(E.Storage, 'invalid quote storage limits');
+	}
+
+	put(quote: AcceptedQuote, origin: QuoteOrigin): StoredQuote {
+		const now = this.now();
+		// Revalidate the actual wire terms, not caller-supplied derived fields.
+		const session = new QuoteSession(quote.peer, quote.request, now);
+		session.receive(
+			quote.peer,
+			RFQ_ACCEPT_TYPE,
+			encodeAccept(quote.accept),
+			now
+		);
+		const record: StoredQuote = {
+			version: 1,
+			peer: quote.peer.toString('hex'),
+			id: quote.request.id.toString('hex'),
+			origin,
+			request: encodeRequest(quote.request).toString('hex'),
+			accept: encodeAccept(quote.accept).toString('hex'),
+			createdAt: now.toString(),
+			reservations: []
+		};
+		if (!['local', 'peer'].includes(origin))
+			fail(E.Storage, 'invalid quote origin');
+		return this.store.transaction((tx) => {
+			const storageKey = key(quote.peer, quote.request.id);
+			const previous = tx.get(storageKey);
+			if (previous !== undefined) {
+				const old = parse(previous);
+				if (
+					old.request !== record.request ||
+					old.accept !== record.accept ||
+					old.origin !== origin
+				)
+					fail(E.QuoteConflict, 'quote ID already has different terms');
+				return old;
+			}
+			if (tx.keys(prefix).length >= this.maxQuotes)
+				fail(E.TooManyRequests, 'quote store is full');
+			tx.put(storageKey, JSON.stringify(record));
+			return record;
+		});
+	}
+
+	get(peer: Buffer, id: Buffer): StoredQuote | undefined {
+		return this.store.transaction((tx) => {
+			const raw = tx.get(key(peer, id));
+			return raw === undefined ? undefined : parse(raw);
+		});
+	}
+
+	list(): StoredQuote[] {
+		return this.store.transaction((tx) =>
+			tx.keys(prefix).map((k) => parse(tx.get(k)!))
+		);
+	}
+
+	findByScid(scid: bigint, peer?: Buffer): StoredQuote | undefined {
+		checkAmount(scid);
+		const peerHex = peer && parseCompressedPubKey(peer).toString('hex');
+		const found = this.list().filter(
+			(q) =>
+				(!peerHex || q.peer === peerHex) &&
+				quoteIdToScid(Buffer.from(q.id, 'hex')) === scid
+		);
+		if (found.length > 1) fail(E.QuoteConflict, 'ambiguous RFQ alias');
+		return found[0];
+	}
+
+	reserve(
+		peer: Buffer,
+		id: Buffer,
+		reservation: Omit<QuoteReservation, 'state' | 'amount'>
+	): QuoteReservation {
+		if (
+			!reservation.circuit ||
+			reservation.circuit.length > 256 ||
+			!/^[0-9a-f]{64}$/.test(reservation.paymentHash)
+		)
+			fail(E.InvalidRecord, 'invalid HTLC circuit or payment hash');
+		const assetAmount = BigInt(reservation.assetAmount),
+			milliSatoshi = BigInt(reservation.milliSatoshi);
+		checkAmount(assetAmount);
+		checkAmount(milliSatoshi);
+		if (!assetAmount || !milliSatoshi)
+			fail(E.InvalidAmount, 'HTLC value must be positive');
+		return this.store.transaction((tx) => {
+			const record = this.require(tx, peer, id);
+			const request = decodeRequest(Buffer.from(record.request, 'hex'));
+			const accept = decodeAccept(Buffer.from(record.accept, 'hex'));
+			const budgetAmount =
+				request.transferType === TransferType.ReceivePayment
+					? assetAmount
+					: milliSatoshi;
+			const candidate: QuoteReservation = {
+				...reservation,
+				amount: budgetAmount.toString(),
+				state: 'reserved'
+			};
+			const old = record.reservations.find(
+				(r) => r.circuit === reservation.circuit
+			);
+			if (old) {
+				if (
+					old.paymentHash !== reservation.paymentHash ||
+					old.assetAmount !== candidate.assetAmount ||
+					old.milliSatoshi !== candidate.milliSatoshi
+				)
+					fail(E.QuoteConflict, 'HTLC circuit was reused');
+				if (old.state === 'failed')
+					fail(E.InvalidState, 'failed HTLC circuit cannot be reused');
+				return old;
+			}
+			if (accept.expiry <= this.now()) fail(E.InvalidState, 'quote expired');
+			if (record.reservations.length >= this.maxReservations)
+				fail(E.TooManyRequests, 'quote reservation limit reached');
+			const maximum = accept.maxInAsset || request.maxInAsset;
+			const used = record.reservations
+				.filter((r) => r.state !== 'failed')
+				.reduce((sum, r) => sum + BigInt(r.amount), 0n);
+			if (used + budgetAmount > maximum)
+				fail(E.QuoteExhausted, 'HTLCs exceed accepted quote capacity');
+			// Buy quotes start with units, sell quotes start with millisatoshis.
+			// Reversing either rounded conversion can incorrectly lose one unit.
+			const matchesPrice =
+				request.transferType === TransferType.ReceivePayment
+					? milliSatoshi ===
+						unitsToMilliSatoshi(
+							{ coefficient: assetAmount, scale: 0 },
+							quoteAssetRate(request, accept)
+						)
+					: assetAmount === quotePaymentUnits(request, accept, milliSatoshi);
+			if (!matchesPrice)
+				fail(E.InvalidAmount, 'asset amount does not match quote price');
+			record.reservations.push(candidate);
+			tx.put(key(peer, id), JSON.stringify(record));
+			return candidate;
+		});
+	}
+
+	resolve(
+		peer: Buffer,
+		id: Buffer,
+		circuit: string,
+		state: 'settled' | 'failed'
+	): QuoteReservation {
+		return this.store.transaction((tx) => {
+			const record = this.require(tx, peer, id);
+			const reservation = record.reservations.find(
+				(r) => r.circuit === circuit
+			);
+			if (!reservation)
+				return fail(E.QuoteNotFound, 'HTLC reservation not found');
+			if (reservation.state !== 'reserved' && reservation.state !== state)
+				fail(E.InvalidState, 'cannot change a terminal HTLC outcome');
+			reservation.state = state;
+			tx.put(key(peer, id), JSON.stringify(record));
+			return reservation;
+		});
+	}
+	/** Only after the native host proves this exact circuit was never admitted. */
+	releaseUnadmitted(
+		peer: Buffer,
+		id: Buffer,
+		circuit: string,
+		expectedPaymentHash: string
+	): void {
+		this.store.transaction((tx) => {
+			const record = this.require(tx, peer, id);
+			const index = record.reservations.findIndex(
+				(reservation) => reservation.circuit === circuit
+			);
+			if (index < 0) return;
+			const current = record.reservations[index];
+			if (
+				current.state !== 'reserved' ||
+				current.paymentHash !== expectedPaymentHash
+			)
+				fail(E.QuoteConflict, 'unadmitted reservation no longer matches');
+			record.reservations.splice(index, 1);
+			tx.put(key(peer, id), JSON.stringify(record));
+		});
+	}
+
+	/** Expired quotes with unresolved HTLCs remain available to recovery. */
+	prune(): number {
+		return this.store.transaction((tx) => {
+			let removed = 0;
+			for (const storageKey of tx.keys(prefix)) {
+				const quote = parse(tx.get(storageKey)!);
+				if (
+					decodeAccept(Buffer.from(quote.accept, 'hex')).expiry > this.now() ||
+					quote.reservations.some((r) => r.state === 'reserved')
+				)
+					continue;
+				// Keep until the request's expiry, even if the accepted lifetime was shorter.
+				if (
+					decodeRequest(Buffer.from(quote.request, 'hex')).expiry > this.now()
+				)
+					continue;
+				tx.remove(storageKey);
+				removed++;
+			}
+			return removed;
+		});
+	}
+
+	private require(
+		tx: LightningStoreTransaction,
+		peer: Buffer,
+		id: Buffer
+	): StoredQuote {
+		const raw = tx.get(key(peer, id));
+		if (raw === undefined) return fail(E.QuoteNotFound, 'quote not found');
+		return parse(raw);
+	}
+}
+
+export type AssetGroupResolver = (assetId: Buffer) => Buffer | undefined;
+
+/** Identity is checked against actual asset IDs, not an untrusted quote hint. */
+export const balancesMatchSpecifier = (
+	balances: readonly AssetBalance[],
+	specifier: AssetSpecifier,
+	group: AssetGroupResolver
+): boolean =>
+	balances.length > 0 &&
+	balances.every((balance) =>
+		specifier.assetId !== undefined
+			? balance.assetId.equals(specifier.assetId)
+			: group(balance.assetId)?.equals(specifier.groupKey) === true
+	);
+
+/** Invoice valuation rejects BTC-only, empty, wrong-peer and wrong-asset HTLCs. */
+export const valueAssetHtlc = (params: {
+	htlc: AssetHtlc;
+	quote: StoredQuote;
+	peer: Buffer;
+	expectedAsset: AssetSpecifier;
+	group: AssetGroupResolver;
+	now: bigint;
+}): bigint => {
+	const { htlc, quote, peer, expectedAsset, group, now } = params;
+	if (
+		!htlc.rfqId ||
+		htlc.rfqId.toString('hex') !== quote.id ||
+		parseCompressedPubKey(peer).toString('hex') !== quote.peer
+	)
+		fail(E.InvalidInvoice, 'HTLC does not match its quote or peer');
+	const request = decodeRequest(Buffer.from(quote.request, 'hex'));
+	const accept = decodeAccept(Buffer.from(quote.accept, 'hex'));
+	if (accept.expiry <= now) fail(E.InvalidInvoice, 'HTLC quote expired');
+	if (
+		!balancesMatchSpecifier(htlc.balances, expectedAsset, group) ||
+		!balancesMatchSpecifier(htlc.balances, quoteAssetSpecifier(request), group)
+	)
+		fail(E.AssetMismatch, 'HTLC asset does not match invoice and quote');
+	const units = sumAssetBalances(htlc.balances);
+	const result = unitsToMilliSatoshi(
+		{ coefficient: units, scale: 0 },
+		quoteAssetRate(request, accept)
+	);
+	if (!units || !result)
+		fail(E.InvalidInvoice, 'HTLC has no creditable asset value');
+	return result;
+};
