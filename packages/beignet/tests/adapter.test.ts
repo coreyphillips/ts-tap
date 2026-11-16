@@ -46,6 +46,7 @@ import {
 	BeignetChain,
 	BeignetErrorCode,
 	MemoryKeyIndexStore,
+	buildInfo,
 	tapKeyPath,
 	unwrap
 } from '../src';
@@ -132,6 +133,9 @@ describe('Beignet adapter with an actual Wallet', function () {
 		expect(
 			a.pubKey.equals(root.derivePath("m/1017'/1'/212'/0/0").publicKey)
 		).to.equal(false);
+	});
+	it('reports no build info unless pack:release stamped the build', () => {
+		expect(buildInfo()).to.equal(undefined);
 	});
 	it('refuses durable stores without their key index store', () => {
 		const stores = tapfreighter.memoryFreighterStores();

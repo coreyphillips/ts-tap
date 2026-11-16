@@ -1,7 +1,9 @@
 # Using Taproot Assets with Beignet
 
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
-uses Beignet 0.36.1 and the public APIs of `ts-tap`. Private keys remain in
+is built and tested on Beignet 0.41.0, accepts any Beignet from 0.41.0 up to
+but not including 0.43.0 as its peer, and uses the public APIs of `ts-tap`.
+Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core
 library's `src/` imports Node built-ins, and the adapter loads none beyond
 those Beignet's own entry point loads. The adapter never touches the wallet's
@@ -265,7 +267,8 @@ beside the BTC balance. It counts only anchors holding a live asset. An
 anchor left holding just a tombstone or a burn after a full send or burn
 still holds wallet bitcoin, but is not counted.
 
-Three chain calls work around Beignet 0.36.1 and are marked in
+Three chain calls work around Beignet behaviour first met in 0.36.1, pass
+the adapter's tests unchanged on 0.41.0, and are marked in
 `packages/beignet/src/chain.ts`: the tip height comes from
 `subscribeToHeader()`, which registers a header subscription; script hash
 queries pass placeholder address rows; and the merkle response is accepted in

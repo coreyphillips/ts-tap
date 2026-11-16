@@ -24,6 +24,7 @@
     "build": "node scripts/clean.cjs dist && tsc",
     "prepublishOnly": "npm run build",
     "build:all": "npm run build && npm run build --workspace=@ts-tap/beignet",
+    "pack:release": "node scripts/pack-release.cjs",
     "test:beignet": "npm test --workspace=@ts-tap/beignet",
     "check:uri": "node scripts/check-uri.cjs",
     "check:audit": "node scripts/audit.cjs",
