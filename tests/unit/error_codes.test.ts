@@ -117,4 +117,13 @@ describe('error codes', () => {
 		// @ts-expect-error a code outside the tables does not compile
 		new TapError('ERR_NOT_A_CODE');
 	});
+
+	it('carries the details it was given, and none otherwise', () => {
+		const code: TapErrorCode = 'ERR_TAPFREIGHTER_RESERVATION_CONFLICT';
+		const details = { eligibleSatoshis: 400n, reason: 'a reason' };
+		const error = new TapError(code, 'refused', { details });
+		expect(error.details).to.equal(details);
+		expect(error.cause).to.equal(undefined);
+		expect('details' in new TapError(code, 'refused')).to.equal(false);
+	});
 });

@@ -5,6 +5,8 @@
  * Mint, open, pay both ways, restart both nodes in the middle, close
  * cooperatively, force close a second channel with an HTLC in flight, sweep,
  * have tapd verify every proof, and punish a revoked commitment on a third.
+ * The second channel is of a grouped asset, minted with a group key as a
+ * stablecoin is: tapd verifies the grouped proofs after its force close.
  *
  * Run it with `npm run regtest:lightning`. The engine is the one
  * `scripts/regtest-lightning.sh` puts in place: the tarball named in
@@ -118,6 +120,9 @@ export interface Host {
 }
 
 const UNITS = 5000n;
+const GROUPED_UNITS = 2000n;
+/** How a quote and an invoice name what is paid: an asset of no group by its ID, a grouped one by its group. */
+type Named = { assetId: Buffer } | { groupKey: Buffer };
 const CHANNEL_UNITS = 1000n;
 export const hosts: Host[] = [];
 const errors: string[] = [];
@@ -425,18 +430,18 @@ const pay = async (
 	from: Host,
 	to: Host,
 	channelId: Buffer,
-	assetId: Buffer,
+	named: Named,
 	amount: bigint
 ): Promise<Buffer> => {
 	const quoted = await to.service.quoteInvoice({
-		asset: { assetId },
+		asset: named,
 		amount,
 		peer: nodeKey(from)
 	});
 	const invoice = await to.service.createInvoice({ quoteId: quoted.quoteId });
 	const priced = await from.service.quotePayment({
 		invoice: invoice.bolt11,
-		asset: { assetId },
+		asset: named,
 		channelId
 	});
 	const sent = await from.service.payInvoice({
@@ -478,12 +483,12 @@ const payHeld = async (
 	from: Host,
 	to: Host,
 	channelId: Buffer,
-	assetId: Buffer,
+	named: Named,
 	amount: bigint
 ): Promise<Buffer> => {
 	const paymentHash = createHash('sha256').update(randomBytes(32)).digest();
 	const quoted = await to.service.quoteInvoice({
-		asset: { assetId },
+		asset: named,
 		amount,
 		peer: nodeKey(from)
 	});
@@ -499,7 +504,7 @@ const payHeld = async (
 	}
 	const priced = await from.service.quotePayment({
 		invoice: bolt11,
-		asset: { assetId },
+		asset: named,
 		channelId
 	});
 	assert.equal(priced.paymentHash.equals(paymentHash), true);
@@ -613,6 +618,13 @@ const main = async (): Promise<void> => {
 			type: asset.AssetType.Normal,
 			amount: UNITS
 		});
+		// A second asset with a group key, as a stablecoin is issued.
+		await alice.adapter.minter.queue({
+			name: 'Grouped credits',
+			type: asset.AssetType.Normal,
+			amount: GROUPED_UNITS,
+			newGroup: true
+		});
 		const batch = await alice.adapter.minter.finalize({ feeRate: 1 });
 		await mine();
 		const mint = await alice.adapter.minter.waitForConfirmation(batch.batchId);
@@ -622,12 +634,19 @@ const main = async (): Promise<void> => {
 		)!;
 		const assetId = Buffer.from(minted.assetId, 'hex');
 		assert.equal(await verifiedByTapd(alice, assetId), 1);
-		console.log('1. Minted, and tapd verified the proof.');
+		const grouped = (await alice.adapter.minter.listAssets()).find(
+			(record) => record.name === 'Grouped credits'
+		)!;
+		assert(grouped.groupKey, 'the grouped asset was minted without a group');
+		const groupedId = Buffer.from(grouped.assetId, 'hex');
+		const groupKey = Buffer.from(grouped.groupKey, 'hex');
+		assert.equal(await verifiedByTapd(alice, groupedId), 1);
+		console.log('1. Minted both assets, and tapd verified the proofs.');
 
 		// 2. Open, and pay both ways.
 		const first = await open(alice, bob, assetId);
-		await pay(alice, bob, first.channelId, assetId, 75n);
-		await pay(bob, alice, first.channelId, assetId, 25n);
+		await pay(alice, bob, first.channelId, { assetId }, 75n);
+		await pay(bob, alice, first.channelId, { assetId }, 25n);
 		assert.equal(view(alice, first.channelId)!.localAssetBalance, 950n);
 		assert.equal(view(bob, first.channelId)!.localAssetBalance, 50n);
 		console.log('2. Opened a channel and paid in both directions.');
@@ -641,8 +660,8 @@ const main = async (): Promise<void> => {
 		);
 		assert.equal(view(alice, first.channelId)!.localAssetBalance, 950n);
 		assert.equal(view(bob, first.channelId)!.localAssetBalance, 50n);
-		await pay(alice, bob, first.channelId, assetId, 10n);
-		await pay(bob, alice, first.channelId, assetId, 5n);
+		await pay(alice, bob, first.channelId, { assetId }, 10n);
+		await pay(bob, alice, first.channelId, { assetId }, 5n);
 		assert.equal(view(alice, first.channelId)!.localAssetBalance, 945n);
 		assert.equal(view(bob, first.channelId)!.localAssetBalance, 55n);
 		console.log('3. Both nodes restarted, and payments went on.');
@@ -659,35 +678,46 @@ const main = async (): Promise<void> => {
 			'4. Cooperative close returned both balances, and tapd verified them.'
 		);
 
-		// 5. A second channel, force closed with an HTLC in flight.
-		const second = await open(alice, bob, assetId);
-		await pay(alice, bob, second.channelId, assetId, 50n);
-		await payHeld(alice, bob, second.channelId, assetId, 40n);
+		// 5. A second channel, of the grouped asset, force closed with an
+		// HTLC in flight. Opened by its asset ID, it is a channel of its
+		// group on both sides, and is paid over by the name of the group.
+		// Bob has never held the group: the asset is the group's first
+		// issuance, so its own history shows the group to be real, and no
+		// groupProofResolver is asked.
+		const second = await open(alice, bob, groupedId);
+		for (const host of [alice, bob])
+			assert.equal(
+				view(host, second.channelId)!.groupKey?.equals(groupKey),
+				true,
+				`${host.name} does not hold the channel as one of the group`
+			);
+		await pay(alice, bob, second.channelId, { groupKey }, 50n);
+		await payHeld(alice, bob, second.channelId, { groupKey }, 40n);
 		await alice.service.closeChannel({
 			channelId: second.channelId,
 			force: true
 		});
 		// The 40 units in flight come back to alice when the HTLC times out:
 		// bob was never given the preimage.
-		await recovered('force close and sweeps', second.channelId, assetId, [
-			[alice, UNITS - CHANNEL_UNITS + 945n - 50n],
-			[bob, 55n + 50n]
+		await recovered('force close and sweeps', second.channelId, groupedId, [
+			[alice, GROUPED_UNITS - 50n],
+			[bob, 50n]
 		]);
-		await verifiedByTapd(alice, assetId);
-		assert.equal(await verifiedByTapd(bob, assetId), 2);
+		await verifiedByTapd(alice, groupedId);
+		assert.equal(await verifiedByTapd(bob, groupedId), 1);
 		console.log(
-			'5. Force close with an HTLC in flight was swept, and tapd verified every proof.'
+			'5. Force close of a grouped channel with an HTLC in flight was swept, and tapd verified every grouped proof.'
 		);
 
 		// 6. A revoked commitment is punished.
 		const third = await open(alice, bob, assetId);
-		await pay(alice, bob, third.channelId, assetId, 100n);
+		await pay(alice, bob, third.channelId, { assetId }, 100n);
 		const revoked = bob.node.getRawChannel(third.channelId)!;
 		const plan = revoked.prepareForceClose(revoked.getSigner());
 		assert(plan.commitmentTx, `no commitment to keep: ${plan.error}`);
 		// Bob pays 60 units back, which revokes the commitment kept above:
 		// the one in which he still holds 100.
-		await pay(bob, alice, third.channelId, assetId, 60n);
+		await pay(bob, alice, third.channelId, { assetId }, 60n);
 		const before = await assetBalance(alice, assetId);
 		const breach = await bitcoin<string>('sendrawtransaction', [
 			plan.commitmentTx.toString('hex')
@@ -700,7 +730,7 @@ const main = async (): Promise<void> => {
 			[[alice, before + CHANNEL_UNITS]]
 		);
 		await verifiedByTapd(alice, assetId);
-		assert.equal(await assetBalance(bob, assetId), 105n);
+		assert.equal(await assetBalance(bob, assetId), 55n);
 		console.log(
 			`6. The revoked commitment ${breach} was punished, and tapd verified the proofs.`
 		);
@@ -709,8 +739,13 @@ const main = async (): Promise<void> => {
 			(await assetBalance(alice, assetId)) + (await assetBalance(bob, assetId)),
 			UNITS
 		);
+		assert.equal(
+			(await assetBalance(alice, groupedId)) +
+				(await assetBalance(bob, groupedId)),
+			GROUPED_UNITS
+		);
 		console.log(
-			`Gate 1 passed: all ${UNITS} units are with the two wallets, the 40 the cheater held in the channel with alice.`
+			`Gate 1 passed: all ${UNITS} units and all ${GROUPED_UNITS} grouped units are with the two wallets, the 40 the cheater held in the channel with alice.`
 		);
 	} finally {
 		for (const host of hosts) {

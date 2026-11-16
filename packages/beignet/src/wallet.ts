@@ -24,6 +24,8 @@ import {
 	tweakedKey,
 	unwrap
 } from './keys';
+import { BeignetLightningErrorCode } from './lightning-errors';
+import { isWitnessProgram } from './witness';
 
 initEccLib(ecc);
 // Beignet 0.36.1 keeps its defaults in a module its root entry does not export.
@@ -328,8 +330,11 @@ export class BeignetWallet implements AnchorWallet {
 		anchorValue = 0,
 		extraFee: number,
 		reservationId: string,
-		maxFee?: bigint
+		maxFee?: bigint,
+		/** Set for a channel's funding and for its reclaim: native witness coins only. */
+		channel?: 'funding' | 'reclaim'
 	): Promise<{ psbt: Psbt; fee: number }> {
+		const nativeWitnessOnly = channel !== undefined;
 		// The lock still matters: it keeps an ordinary send from selecting the
 		// same coins before they are frozen below.
 		return this.wallet.withSendLock(async () => {
@@ -351,12 +356,47 @@ export class BeignetWallet implements AnchorWallet {
 			);
 			const blocked = new Set(frozen.map(key));
 			// A retry reuses its own reserved coins, and only those.
-			const inputs = this.wallet
+			const spendable = this.wallet
 				.listUtxos()
 				.filter((u) =>
 					reserved.size ? reserved.has(key(u)) : !blocked.has(key(u))
 				);
-			if (reserved.size && inputs.length !== reserved.size)
+			// The funding of a channel takes native witness coins only, and
+			// leaves every other kind where it is.
+			const native = (u: { address: string }): boolean =>
+				isWitnessProgram(address.toOutputScript(u.address, this.network));
+			const inputs = nativeWitnessOnly ? spendable.filter(native) : spendable;
+			/** Said when those coins do not suffice, with what the caller needs for a sentence. */
+			const short = (cause?: unknown): TapError => {
+				const held = (coins: { value: number }[]): bigint =>
+					BigInt(coins.reduce((sum, u) => sum + u.value, 0));
+				const eligibleSatoshis = held(inputs);
+				const otherSatoshis = held(spendable.filter((u) => !native(u)));
+				// The outputs, and the fee of a transaction that spends every
+				// such coin to them and to one change output.
+				const neededSatoshis = BigInt(
+					txs.reduce((sum, o) => sum + o.amount, 0) +
+						Math.ceil(
+							(11 + 68 * Math.max(1, inputs.length) + 43 * (txs.length + 1)) *
+								feeRate
+						)
+				);
+				return new TapError(
+					BeignetLightningErrorCode.FundingInputs,
+					(channel === 'reclaim'
+						? `the coins set aside for the funding hold ${eligibleSatoshis} sats, and spending them back at this fee rate needs about ${neededSatoshis}`
+						: `the wallet holds ${eligibleSatoshis} sats on coins that can fund a channel (native witness: P2WPKH, P2TR), and this funding needs about ${neededSatoshis}`) +
+						(otherSatoshis > 0n
+							? `; ${otherSatoshis} more sats are on coins of other address types, which cannot be used`
+							: ''),
+					{
+						details: { eligibleSatoshis, neededSatoshis, otherSatoshis },
+						...(cause === undefined ? {} : { cause })
+					}
+				);
+			};
+			if (nativeWitnessOnly && !inputs.length) throw short();
+			if (reserved.size && spendable.length !== reserved.size)
 				throw new TapError(
 					BeignetErrorCode.Funding,
 					'reserved fee input is no longer available'
@@ -372,15 +412,15 @@ export class BeignetWallet implements AnchorWallet {
 				value: o.amount,
 				index
 			}));
-			const selection = unwrap(
-				this.wallet.transaction.autoCoinSelect({
-					inputs,
-					outputs: targets,
-					changeAddress: changeTo.address,
-					satsPerByte: feeRate,
-					coinSelectPreference: this.wallet.coinSelectPreference
-				})
-			);
+			const picked = this.wallet.transaction.autoCoinSelect({
+				inputs,
+				outputs: targets,
+				changeAddress: changeTo.address,
+				satsPerByte: feeRate,
+				coinSelectPreference: this.wallet.coinSelectPreference
+			});
+			if (nativeWitnessOnly && picked.isErr()) throw short(picked.error);
+			const selection = unwrap(picked);
 			// Built from explicit data rather than through buildPsbt, which resets
 			// the wallet's one shared staged send and so wipes a send the host is
 			// still composing.
@@ -424,10 +464,12 @@ export class BeignetWallet implements AnchorWallet {
 						? sat(outputs[i].value)
 						: o.value + (i === changeIndex ? refund : 0);
 				if (value < 330)
-					throw new TapError(
-						BeignetErrorCode.Funding,
-						'insufficient wallet change for the anchor fee'
-					);
+					throw nativeWitnessOnly
+						? short()
+						: new TapError(
+								BeignetErrorCode.Funding,
+								'insufficient wallet change for the anchor fee'
+							);
 				psbt.addOutput({
 					script: o.script,
 					value,
@@ -436,10 +478,12 @@ export class BeignetWallet implements AnchorWallet {
 			});
 			if (changeIndex < 0) {
 				if (refund < 0)
-					throw new TapError(
-						BeignetErrorCode.Funding,
-						'insufficient funds for additional anchor fees'
-					);
+					throw nativeWitnessOnly
+						? short()
+						: new TapError(
+								BeignetErrorCode.Funding,
+								'insufficient funds for additional anchor fees'
+							);
 				// Charge for a new output only when there is enough refundable value
 				// to create it. An exact-funding transaction needs no extra output fee.
 				const changeValue = refund - Math.ceil(44 * feeRate);
@@ -562,7 +606,8 @@ export class BeignetWallet implements AnchorWallet {
 				sat(anchorValue),
 				Math.ceil(60 * template.inputs.length * feeRate),
 				reservationId!,
-				limits.maxFee
+				limits.maxFee,
+				limits.nativeWitnessOnly === true ? 'funding' : undefined
 			);
 			const combined = new Psbt({ network: this.network });
 			for (const item of walletPsbt.data.globalMap.unknownKeyVals ?? [])
@@ -785,7 +830,9 @@ export class BeignetWallet implements AnchorWallet {
 	 * to this wallet at `feeRate`, signed and not broadcast. It conflicts
 	 * with whatever else spends those coins, which is its use: the way out
 	 * for a funding transaction that will not confirm. The coins stay
-	 * reserved.
+	 * reserved. Only those coins are spent: when they do not hold the fee
+	 * at `feeRate`, the refusal is `ERR_BEIGNET_LN_FUNDING_INPUTS` with the
+	 * same `details` as a funding they do not suffice for.
 	 */
 	async reclaimFunding(
 		reservationId: string,
@@ -809,7 +856,11 @@ export class BeignetWallet implements AnchorWallet {
 			feeRate,
 			0,
 			0,
-			reservationId
+			reservationId,
+			undefined,
+			// The coins of a channel's funding are native witness coins, and
+			// nothing else is reached for when they do not hold the fee.
+			'reclaim'
 		);
 		return {
 			transaction: await this.signTransfer(psbt.toBase64()),

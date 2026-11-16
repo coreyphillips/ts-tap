@@ -5,6 +5,35 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, funding coins: a channel's funding takes native witness
+  coins only (P2WPKH, P2TR) for its sats and its fee, and a coin of another
+  address type in the wallet no longer fails an open. `fundTransfer` takes
+  `nativeWitnessOnly` in its limits, and the funding wallet always asks
+  for it. When those coins do not suffice, the open is refused with
+  `ERR_BEIGNET_LN_FUNDING_INPUTS`, whose `details` are
+  `{ eligibleSatoshis, neededSatoshis, otherSatoshis }`.
+  `reclaimFundingInputs` spends only the coins the funding set aside, and
+  refuses with the same code and details when they do not hold the fee.
+- `TapError` takes and carries `details`.
+- Asset Lightning, a refused payment: the engine's reason is in the
+  error's `details`. `SERVICE_DRAINING`, a node that is shutting down or
+  draining, has the new code `ERR_BEIGNET_LN_SERVICE_DRAINING`, listed in
+  `ASSET_PAYMENT_REFUSALS`; `ERR_BEIGNET_LN_SPENDING_LIMIT` is kept for
+  `SPENDING_LIMIT_EXCEEDED` and for an engine that gives no reason.
+- Asset Lightning, grouped assets: a channel of a grouped asset is a
+  channel of its group on both sides. `openChannel` declares the group
+  from the wallet's record of the asset, the side that accepts from the
+  funding output it verified, and `acceptIncoming` is shown it. One asset
+  ID a channel: several asset IDs, a collectible, or a `groupKey` the
+  asset is not of are refused with the new `ERR_BEIGNET_LN_CHANNEL_ASSETS`
+  before anything is written or funded, and a peer's proposal of several
+  asset IDs is turned down before the wallet's policy is asked. A group
+  that cannot be shown to be real, for want of `groupProofResolver` or
+  because it failed, says so with the new `ERR_BEIGNET_LN_GROUP_PROOF`.
+  Fixed: an incoming HTLC whose units are written under the group key, as
+  upstream writes them for a channel of a group, was refused by the
+  payment check although the channel provider took it. The regtest run's
+  second channel is now of an asset minted with a group key.
 - Asset Lightning, the upstream implementation: `createAssetLightningHost`
   takes `allowLegacyHtlcSignatures(peerPubkey)`, which the engine asks
   about a peer that does not advertise fixed HTLC outputs, and
