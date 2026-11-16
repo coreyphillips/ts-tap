@@ -43,6 +43,14 @@ export interface FundingLimits {
 	 * The send checks the `fee` the wallet reports either way.
 	 */
 	maxFee?: bigint;
+	/**
+	 * Take the sats and the fee from coins of a native witness program only
+	 * (P2WPKH, P2TR), whatever else the wallet holds: for a transaction
+	 * whose ID must not change when it is signed, as the funding of a
+	 * channel. A wallet whose such coins do not suffice refuses, and never
+	 * reaches for another kind.
+	 */
+	nativeWitnessOnly?: boolean;
 }
 
 export interface FundedTransfer {

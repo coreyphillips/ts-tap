@@ -44,6 +44,13 @@ export const BeignetLightningErrorCode = {
 	 * witness spend, or the wallet gave no PSBT that says what each input
 	 * spends. Such a transaction cannot be shown to the node without a
 	 * witness, so the open is refused and what it had set aside is released.
+	 *
+	 * Also what the wallet says when its native witness coins (P2WPKH,
+	 * P2TR) do not hold the sats a channel's funding or a reclaim needs:
+	 * coins of other address types are never used for either. `details`
+	 * then has `eligibleSatoshis` (on coins that can be used),
+	 * `neededSatoshis` (the outputs and about the fee) and `otherSatoshis`
+	 * (on coins that cannot), each a bigint.
 	 */
 	FundingInputs: 'ERR_BEIGNET_LN_FUNDING_INPUTS',
 	/**
@@ -61,8 +68,18 @@ export const BeignetLightningErrorCode = {
 	 * could not fetch it. The peer's channel is not accepted.
 	 */
 	GroupProof: 'ERR_BEIGNET_LN_GROUP_PROOF',
-	/** The wallet's spending limits refused the payment, before anything was recorded or sent. */
+	/**
+	 * The wallet's spending limits refused the payment, before anything was
+	 * recorded or sent. `details.reason` is the engine's own:
+	 * `SPENDING_LIMIT_EXCEEDED`.
+	 */
 	SpendingLimit: 'ERR_BEIGNET_LN_SPENDING_LIMIT',
+	/**
+	 * The node is shutting down or draining and takes no new payments.
+	 * Nothing was recorded or sent, and the same quote pays once the node
+	 * is back. `details.reason` is the engine's own: `SERVICE_DRAINING`.
+	 */
+	ServiceDraining: 'ERR_BEIGNET_LN_SERVICE_DRAINING',
 	/** No channel can send that much of the asset. */
 	InsufficientOutbound: 'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND',
 	/** No channel can receive that much of the asset. */

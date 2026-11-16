@@ -708,9 +708,26 @@ say so with a `witnessUtxo` on each input: the engine is never handed a
 signed transaction. A funding with a legacy coin, with a coin wrapped in a
 script hash, or with no readable PSBT for exactly its inputs is refused
 with `ERR_BEIGNET_LN_FUNDING_INPUTS` before anything is signed or offered
-to the peer, and what the open had set aside is released. A Beignet wallet
-of address type `p2pkh` or `p2sh` therefore cannot fund an asset channel
-with its own coins; one of type `p2wpkh` or `p2tr` can.
+to the peer, and what the open had set aside is released.
+
+A wallet may hold coins of other kinds beside them, and no open fails
+because it does. The funding wallet asks for native witness coins only
+(`nativeWitnessOnly` in the limits of `fundTransfer`), for the channel's
+sats and for the fee, so a coin of a legacy or script-hash address is never
+picked. When the native witness coins do not hold what the funding needs,
+the open is refused with `ERR_BEIGNET_LN_FUNDING_INPUTS` and the error's
+`details` say it in numbers, each a bigint of sats:
+
+```ts
+{
+	eligibleSatoshis, // on coins that can fund a channel (P2WPKH, P2TR)
+	neededSatoshis, // the funding's outputs and about its fee
+	otherSatoshis // on coins of other address types, which cannot
+}
+```
+
+A Beignet wallet of address type `p2pkh` or `p2sh` can therefore fund an
+asset channel only with native witness coins it also holds.
 
 `advertisement()` on the service says whether the node advertises asset
 channels to its peers, and why not when it does not: a node whose feature
@@ -741,7 +758,10 @@ A payment has a record of the wallet's own, read with `payment(hash)`. It
 reads `pending`, `complete` or `failed`, and an end does not change again.
 `payInvoice` rejects only while nothing has left the wallet, with one of the
 codes in `ASSET_PAYMENT_REFUSALS`. Among them, `ERR_BEIGNET_LN_SPENDING_LIMIT`
-is the wallet's own spending limits refusing the payment, and
+is the wallet's own spending limits refusing the payment,
+`ERR_BEIGNET_LN_SERVICE_DRAINING` a node that is shutting down or draining
+and takes no new payments (the engine's `reason`, `SPENDING_LIMIT_EXCEEDED`
+or `SERVICE_DRAINING`, is in the error's `details` of both), and
 `ERR_BEIGNET_LN_UNSUPPORTED` an engine that does not state how it takes the
 asset side of a payment: it is handed nothing. Once the engine has the
 payment it resolves, with `pending` while the end is not known, and the end

@@ -400,27 +400,40 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 			expect(sent[8]).to.have.property('assetPayment');
 		});
 
-		it("refuses with a code of its own when the wallet's spending limits refuse the payment, with nothing on record", async () => {
-			const made = ready();
-			const send = made.node.sendPaymentToRoute;
-			made.node.sendPaymentToRoute = (): never => {
-				throw Object.assign(new Error('over the daily limit'), {
-					name: 'AuxiliaryPaymentError',
-					code: 'ASSET_PAYMENT_REFUSED'
-				});
-			};
-			expect(await rejection(made.pay())).to.equal(
-				'ERR_BEIGNET_LN_SPENDING_LIMIT'
-			);
-			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(
-				'ERR_BEIGNET_LN_SPENDING_LIMIT'
-			);
-			expect(made.service.payment(made.paymentHash)).to.equal(undefined);
-			expect(made.service.channels()[0]).to.deep.include({ reserved: 0n });
-			// The same quote pays once the limit allows it.
-			made.node.sendPaymentToRoute = send;
-			expect(await made.pay()).to.deep.include({ status: 'pending' });
-		});
+		for (const [reason, code] of [
+			[undefined, 'ERR_BEIGNET_LN_SPENDING_LIMIT'],
+			['SPENDING_LIMIT_EXCEEDED', 'ERR_BEIGNET_LN_SPENDING_LIMIT'],
+			['SERVICE_DRAINING', 'ERR_BEIGNET_LN_SERVICE_DRAINING'],
+			['A_REASON_OF_LATER', 'ERR_BEIGNET_LN_PAYMENT']
+		] as const)
+			it(`refuses with ${code} when the engine refuses the payment${
+				reason ? ` for ${reason}` : ' and gives no reason'
+			}, with the reason in the details and nothing on record`, async () => {
+				const made = ready();
+				const send = made.node.sendPaymentToRoute;
+				made.node.sendPaymentToRoute = (): never => {
+					throw Object.assign(new Error('not now'), {
+						name: 'AuxiliaryPaymentError',
+						code: 'ASSET_PAYMENT_REFUSED',
+						...(reason ? { reason } : {})
+					});
+				};
+				let refusal: { code?: string; details?: unknown } = {};
+				try {
+					await made.pay();
+				} catch (error) {
+					refusal = error as typeof refusal;
+				}
+				expect(refusal.code).to.equal(code);
+				expect(refusal.details).to.deep.equal(reason ? { reason } : {});
+				// Each of them means that nothing left this wallet.
+				expect(entry.ASSET_PAYMENT_REFUSALS).to.include(code);
+				expect(made.service.payment(made.paymentHash)).to.equal(undefined);
+				expect(made.service.channels()[0]).to.deep.include({ reserved: 0n });
+				// The same invoice pays once the engine takes payments again.
+				made.node.sendPaymentToRoute = send;
+				expect(await made.pay()).to.deep.include({ status: 'pending' });
+			});
 
 		it('resolves failed when the engine took the payment and failed it at once, with nothing in the channel', async () => {
 			const made = ready();

@@ -408,8 +408,10 @@ describe('native funding wallet', () => {
 		await env.receiver.markNegotiated(pid, env.negotiation());
 		const releases = env.wallet.fundingReleases.length;
 		await reject(funding.fund(pid), 'an input is no witness spend');
-		// Asked once, with what the wallet funded.
+		// Asked once, with what the wallet funded: from native witness coins
+		// only, which is all a channel's funding may spend.
 		expect(seen).to.have.length(1);
+		expect(env.wallet.limits).to.deep.equal([{ nativeWitnessOnly: true }]);
 		expect(seen[0].psbt).to.equal(
 			encodeTx(seen[0].template.tx).toString('hex')
 		);
@@ -1182,9 +1184,10 @@ describe('funding wallet guards', () => {
 		await reject(funding.fund(pid), 'ERR_WALLET_FEE_ABOVE_LIMIT');
 		expect(env.wallet.transferSigns).to.equal(0);
 		expect(funding.get(pid).stage).to.equal('proposed');
+		// Asked for native witness coins only, each time, with the ceiling.
 		expect(env.wallet.limits).to.deep.equal([
-			{ maxFee: 500n },
-			{ maxFee: 500n }
+			{ nativeWitnessOnly: true, maxFee: 500n },
+			{ nativeWitnessOnly: true, maxFee: 500n }
 		]);
 		env.wallet.fee = 500n;
 		expect((await funding.fund(pid)).stage).to.equal('offered');

@@ -466,6 +466,7 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.QuoteExpired,
 	BeignetLightningErrorCode.PriceBound,
 	BeignetLightningErrorCode.SpendingLimit,
+	BeignetLightningErrorCode.ServiceDraining,
 	BeignetLightningErrorCode.InsufficientOutbound,
 	BeignetLightningErrorCode.BadInvoice,
 	BeignetLightningErrorCode.InvoiceExpired,

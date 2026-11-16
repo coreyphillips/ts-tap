@@ -5,6 +5,19 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, funding coins: a channel's funding takes native witness
+  coins only (P2WPKH, P2TR) for its sats and its fee, and a coin of another
+  address type in the wallet no longer fails an open. `fundTransfer` takes
+  `nativeWitnessOnly` in its limits, and the funding wallet always asks
+  for it. When those coins do not suffice, the open is refused with
+  `ERR_BEIGNET_LN_FUNDING_INPUTS`, whose `details` are
+  `{ eligibleSatoshis, neededSatoshis, otherSatoshis }`.
+- `TapError` takes and carries `details`.
+- Asset Lightning, a refused payment: the engine's reason is in the
+  error's `details`. `SERVICE_DRAINING`, a node that is shutting down or
+  draining, has the new code `ERR_BEIGNET_LN_SERVICE_DRAINING`, listed in
+  `ASSET_PAYMENT_REFUSALS`; `ERR_BEIGNET_LN_SPENDING_LIMIT` is kept for
+  `SPENDING_LIMIT_EXCEEDED` and for an engine that gives no reason.
 - Asset Lightning, grouped assets: a channel of a grouped asset is a
   channel of its group on both sides. `openChannel` declares the group
   from the wallet's record of the asset, the side that accepts from the
