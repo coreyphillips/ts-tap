@@ -1766,6 +1766,14 @@ export class AssetPayments {
  * other request. The rate only gives an invoice its face value. Nobody
  * converts at it, since the wallet forwards no payments.
  */
+/**
+ * How long a quote lives that this wallet gave because a peer asked: an
+ * hour, the life of an invoice of this entry. The peer's invoice cannot
+ * outlive the quote it names, and a peer holds few of them at a time
+ * (`lightning.MAX_ISSUED_QUOTES_PER_PEER`).
+ */
+export const PEER_QUOTE_LIFETIME_SECONDS = 3600;
+
 export const userNodePrice =
 	(
 		payments: Pick<AssetPayments, 'selectChannel'>,
@@ -1790,7 +1798,8 @@ export const userNodePrice =
 		const now = (
 			options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)))
 		)();
-		const limit = now + BigInt(options.lifetimeSeconds ?? 86400);
+		const limit =
+			now + BigInt(options.lifetimeSeconds ?? PEER_QUOTE_LIFETIME_SECONDS);
 		return {
 			assetRate: NOMINAL_ASSET_RATE,
 			expiry: request.expiry < limit ? request.expiry : limit

@@ -276,6 +276,47 @@ describe('quote book guards', () => {
 		);
 	});
 
+	it('bounds the quotes one peer holds that were issued at its request, and never refuses an asked-for quote because of them', () => {
+		const now = 100n;
+		const fresh = new lightning.MemoryLightningStore();
+		const bounded = new lightning.QuoteBook(fresh, {
+			now: (): bigint => now,
+			maxQuotes: 10
+		});
+		expect(lightning.MAX_ISSUED_QUOTES_PER_PEER).to.equal(8);
+		// The peer picks the IDs and asks as often as it likes.
+		for (let i = 0; i < 8; i++)
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x20 + i) }), 'local');
+		expect(() =>
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x40) }), 'local')
+		).to.throw('ERR_LIGHTNING_TOO_MANY_REQUESTS');
+		// Asked again for one it holds, it is given the same one.
+		expect(
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x20) }), 'local').id
+		).to.equal(Buffer.alloc(32, 0x20).toString('hex'));
+		// The quotes this node asked that peer for have the book's whole
+		// room to themselves, issued ones or not.
+		for (let i = 0; i < 10; i++)
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x60 + i) }), 'peer');
+		expect(() =>
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x80) }), 'peer')
+		).to.throw('quote store is full');
+		expect(bounded.list()).to.have.length(18);
+		// A smaller bound of the caller's is kept to.
+		const two = new lightning.QuoteBook(new lightning.MemoryLightningStore(), {
+			now: (): bigint => now,
+			maxIssuedQuotesPerPeer: 2
+		});
+		two.put(quoted({ id: Buffer.alloc(32, 1) }), 'local');
+		two.put(quoted({ id: Buffer.alloc(32, 2) }), 'local');
+		expect(() =>
+			two.put(quoted({ id: Buffer.alloc(32, 3) }), 'local')
+		).to.throw('as many quotes of this node as one peer may');
+		expect(
+			() => new lightning.QuoteBook(fresh, { maxIssuedQuotesPerPeer: 0 })
+		).to.throw('ERR_LIGHTNING_STORAGE');
+	});
+
 	it('uses the wall clock when none is given', () => {
 		const live = new lightning.QuoteBook(new lightning.MemoryLightningStore());
 		// The quote expired long before today, so it cannot be stored.

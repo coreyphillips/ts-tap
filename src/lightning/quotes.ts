@@ -48,9 +48,26 @@ export interface StoredQuote {
 }
 export interface QuoteBookOptions {
 	now?: () => bigint;
+	/**
+	 * How many quotes of each origin the book holds. The two are counted
+	 * apart: quotes issued here at a peer's request never take the room of
+	 * the quotes this node asked a peer for.
+	 */
 	maxQuotes?: number;
 	maxReservationsPerQuote?: number;
+	/**
+	 * How many live quotes one peer may hold that this node issued at its
+	 * request. `MAX_ISSUED_QUOTES_PER_PEER` by default.
+	 */
+	maxIssuedQuotesPerPeer?: number;
 }
+
+/**
+ * The live quotes one peer may hold that this node issued at its request.
+ * The peer picks the ID and asks as often as it likes, so without a bound
+ * one peer could fill the book.
+ */
+export const MAX_ISSUED_QUOTES_PER_PEER = 8;
 
 const prefix = 'tap/quotes/';
 const fail = (code: TapErrorCode, message: string): never => {
@@ -135,6 +152,7 @@ export class QuoteBook {
 	private readonly now: () => bigint;
 	private readonly maxQuotes: number;
 	private readonly maxReservations: number;
+	private readonly maxIssuedPerPeer: number;
 	constructor(
 		readonly store: LightningStore,
 		options: QuoteBookOptions = {}
@@ -143,8 +161,10 @@ export class QuoteBook {
 			options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)));
 		this.maxQuotes = options.maxQuotes ?? 4096;
 		this.maxReservations = options.maxReservationsPerQuote ?? 1024;
+		this.maxIssuedPerPeer =
+			options.maxIssuedQuotesPerPeer ?? MAX_ISSUED_QUOTES_PER_PEER;
 		if (
-			![this.maxQuotes, this.maxReservations].every(
+			![this.maxQuotes, this.maxReservations, this.maxIssuedPerPeer].every(
 				(n) => Number.isSafeInteger(n) && n > 0 && n <= 65536
 			)
 		)
@@ -186,7 +206,38 @@ export class QuoteBook {
 					fail(E.QuoteConflict, 'quote ID already has different terms');
 				return old;
 			}
-			if (tx.keys(prefix).length >= this.maxQuotes)
+			// An issued quote whose accepted time is over, with nothing
+			// reserved under it, is no longer live and makes room. The peer
+			// picks the request's own expiry, so that is not waited for here.
+			const over = (stored: StoredQuote): boolean =>
+				decodeAccept(Buffer.from(stored.accept, 'hex')).expiry <= now &&
+				!stored.reservations.some((r) => r.state === 'reserved');
+			if (origin === 'local') {
+				// Issued here because a peer asked: bounded for each peer, so
+				// one peer cannot use the book up.
+				let held = 0;
+				for (const other of tx.keys(
+					`${prefix}${quote.peer.toString('hex')}/`
+				)) {
+					const stored = parse(tx.get(other)!);
+					if (stored.origin !== 'local') continue;
+					if (over(stored)) tx.remove(other);
+					else held++;
+				}
+				if (held >= this.maxIssuedPerPeer)
+					fail(
+						E.TooManyRequests,
+						'the peer holds as many quotes of this node as one peer may'
+					);
+			}
+			// Each origin has the book's room to itself: the quotes this node
+			// asked for are never refused because of ones a peer asked for.
+			const all = tx.keys(prefix);
+			if (
+				all.length >= this.maxQuotes &&
+				all.filter((other) => parse(tx.get(other)!).origin === origin).length >=
+					this.maxQuotes
+			)
 				fail(E.TooManyRequests, 'quote store is full');
 			tx.put(storageKey, JSON.stringify(record));
 			return record;

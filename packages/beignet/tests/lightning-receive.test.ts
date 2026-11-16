@@ -171,6 +171,89 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 		});
 	});
 
+	describe('the quotes a peer asks this wallet for', () => {
+		type Sent = { type: number; payload: Buffer };
+		/** What this wallet answers the peer, and the peer asking for a quote to be paid under. */
+		const peerAsks = (
+			made: Made
+		): { sent: Sent[]; ask(seed: number): Promise<Sent> } => {
+			const sent: Sent[] = [];
+			const answer = made.node.sendRawCustomMessage as (
+				...args: unknown[]
+			) => void;
+			made.node.sendRawCustomMessage = (
+				peer: string,
+				type: number,
+				payload: Buffer
+			): void => {
+				sent.push({ type, payload });
+				answer(peer, type, payload);
+			};
+			return {
+				sent,
+				ask: async (seed: number): Promise<Sent> => {
+					made.node.emit('raw-custom-message', {
+						peerPubkey: PEER,
+						type: rfq.RFQ_REQUEST_TYPE,
+						payload: rfq.encodeRequest({
+							version: 1,
+							id: Buffer.alloc(32, seed),
+							transferType: rfq.TransferType.ReceivePayment,
+							expiry: made.clock.now + 86_400n,
+							inAsset: { assetId: FUNDED_ASSET },
+							outAsset: { assetId: Buffer.alloc(32) },
+							maxInAsset: 10n
+						})
+					});
+					await settle();
+					return sent[sent.length - 1];
+				}
+			};
+		};
+		const issued = (made: Made): lightning.StoredQuote[] =>
+			new lightning.QuoteBook(made.store, {
+				now: (): bigint => made.clock.now
+			})
+				.list()
+				.filter((quote) => quote.origin === 'local');
+
+		it('are priced at one unit a satoshi and live an hour, however long the peer asks for', async () => {
+			const made = ready();
+			const peer = peerAsks(made);
+			const answer = await peer.ask(0x31);
+			expect(answer.type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			const accept = rfq.decodeAccept(answer.payload);
+			expect(accept.expiry).to.equal(made.clock.now + 3_600n);
+			expect(accept.inAssetRate).to.deep.equal(NOMINAL);
+			expect(issued(made)).to.have.length(1);
+		});
+
+		it('are bounded for each peer, and never keep the wallet from a quote of its own', async () => {
+			const made = ready();
+			const peer = peerAsks(made);
+			for (let i = 0; i < 8; i++)
+				expect((await peer.ask(0x31 + i)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			// The ninth is turned down: the peer holds as many as one peer may.
+			expect((await peer.ask(0x50)).type).to.equal(rfq.RFQ_REJECT_TYPE);
+			expect(issued(made)).to.have.length(8);
+			// One it holds is answered again, as it was.
+			expect((await peer.ask(0x31)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			// The wallet's own quotes are not counted with them.
+			const quote = await made.service.quoteInvoice({
+				asset: { assetId: FUNDED_ASSET },
+				amount: 250n
+			});
+			const invoice = await made.service.createInvoice({
+				quoteId: quote.quoteId
+			});
+			expect(invoice.assetAmount).to.equal(250n);
+			// An hour on they are over, and the peer is given quotes again.
+			made.clock.now += 3_601n;
+			expect((await peer.ask(0x51)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			expect(issued(made).length).to.be.lessThan(9);
+		});
+	});
+
 	describe('an invoice whose record could not be written', () => {
 		/** The engine makes the invoice, and the record's write then fails. */
 		const halfMade = async (

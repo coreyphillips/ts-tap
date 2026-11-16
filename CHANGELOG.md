@@ -5,6 +5,17 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the quote book: one channel peer could fill it. The
+  peer picks the ID of a quote it asks for and could ask 4,096 times for
+  quotes that lived a day, after which `quoteInvoice` and `quotePayment`
+  failed for want of room. `lightning.QuoteBook` now holds at most
+  `MAX_ISSUED_QUOTES_PER_PEER` (8, or `maxIssuedQuotesPerPeer`) live quotes
+  that were issued at one peer's request, drops such a quote once it is
+  over with nothing reserved under it, and counts the quotes of each origin
+  apart, so a quote this node asked for is never refused because of ones a
+  peer asked for. `RfqServer` bounds one peer's requests in flight the same
+  way. The adapter's `userNodePrice` gives a peer's quote an hour
+  (`PEER_QUOTE_LIFETIME_SECONDS`) in place of a day.
 - Asset Lightning, a payment hash made here is never called someone
   else's: the engine keeps an invoice past its expiry and checks no expiry
   on receive, so once the record of an asset invoice was pruned, plain

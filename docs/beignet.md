@@ -681,7 +681,12 @@ report's `errors`, and a job that failed is tried again on the next call.
 
 The wallet prices as one that only pays and is paid. It answers a peer's
 request to be paid over a channel the two share at one unit a satoshi, sells
-no asset for Bitcoin and forwards nothing. Paying is two steps:
+no asset for Bitcoin and forwards nothing. A quote it gives a peer lives an
+hour (`PEER_QUOTE_LIFETIME_SECONDS`), however long the peer asks for, and
+one peer holds at most eight live ones (`lightning.MAX_ISSUED_QUOTES_PER_PEER`):
+the ninth request is turned down until one is over. The quotes the wallet
+asks a peer for, in `quoteInvoice` and `quotePayment`, are counted apart and
+are never refused because of quotes a peer asked for. Paying is two steps:
 `quotePayment` shows what an invoice takes, and `payInvoice({ quoteId,
 maxAssetAmount })` refuses before anything is sent when it would take more.
 
