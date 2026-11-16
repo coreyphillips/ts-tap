@@ -5,6 +5,25 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the point of no return of an open: no Bitcoin-level
+  witness of a funding transaction leaves the process before the peer has
+  signed the first commitment. `FundingWallet.fund` offers the peer proofs
+  over the transaction without its witnesses, as tapd does; the controller
+  refuses to send or to take pre-commitment proofs that carry a witness,
+  and a funding transaction with an input that is not a witness spend,
+  since its ID could change. `FundingController.giveUp(id, reason)` ends a
+  flow the peer has not committed to, and no commitment is taken for it
+  afterwards; `FundingWallet.cancel` now releases a funding this wallet
+  signed as long as the peer has not committed. In the adapter, `signed` on
+  a `channels()` entry now means exactly "past the point of no return": the
+  engine holds the peer's signature on the first commitment. Before it,
+  `cancelChannel` and a failed open release the inputs whatever was signed
+  locally, and `resume()` ends an open the engine dropped; after it nothing
+  is released. `resume()` and `rebroadcastFunding()` publish a funding only
+  while the engine holds its channel. The engine seam gains the optional
+  `abandonAuxiliaryChannel(peerPubkey, temporaryChannelId)`, which
+  `cancelChannel` needs to give up an open the engine already holds the
+  funding transaction for.
 - Asset Lightning, the adapter entry: `@ts-tap/beignet/lightning` carries
   Taproot Asset channels on a Beignet node that has auxiliary channels.
   `assetLightningSupport()` says whether the installed engine does, and the

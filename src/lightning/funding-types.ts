@@ -88,6 +88,11 @@ export interface FundingSnapshot {
 	negotiation?: FundingNegotiation;
 	signedAnchor?: MsgTx;
 	commitmentState?: Buffer;
+	/**
+	 * The flow was ended for good and what it reserved was released. No
+	 * commitment of the peer is taken for it afterwards.
+	 */
+	givenUp?: boolean;
 	error?: string;
 }
 

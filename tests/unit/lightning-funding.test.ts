@@ -48,6 +48,7 @@ import type {
 } from '../../src/lightning/store';
 import {
 	FundingController,
+	withoutWitnesses,
 	verifyFundingInput,
 	verifyFundingOutputs,
 	signFundingOwnershipProof,
@@ -86,7 +87,7 @@ interface FundingFixture {
 	history: File;
 	fundingOutputs: AssetOutput[];
 	signedAnchor: MsgTx;
-	suffix(block: AnchorBlock): Proof;
+	suffix(block: AnchorBlock, finalTx?: MsgTx): Proof;
 	verification: FundingVerification;
 	terms: FundingTerms;
 	negotiation: FundingNegotiation;
@@ -189,9 +190,11 @@ const fixture = async (
 		transactions: [signedAnchor],
 		txIndex: 0
 	};
-	const suffix = (block: AnchorBlock): Proof =>
+	// What the peer is shown before it commits: no witnesses.
+	const shown = withoutWitnesses(signedAnchor);
+	const suffix = (block: AnchorBlock, finalTx: MsgTx = signedAnchor): Proof =>
 		createProofSuffix({
-			finalTx: signedAnchor,
+			finalTx,
 			template,
 			block,
 			vPkt: packet,
@@ -199,7 +202,7 @@ const fixture = async (
 			outIndex: fundingIndex,
 			noSTXOProofs: !stxo
 		});
-	const proof = suffix(pendingBlock);
+	const proof = suffix(pendingBlock, shown);
 	const fundingOutputs: AssetOutput[] = [
 		{ assetId: assetId(proof.asset), amount: proof.asset.amount, proof }
 	];
@@ -854,6 +857,261 @@ const rewrite = (
 		const next = change(record);
 		tx.put(key, typeof next === 'string' ? next : JSON.stringify(record));
 	});
+
+describe('what a peer holds of a funding before it commits', () => {
+	/** A pair at the point the funder is about to offer its transaction. */
+	const negotiated = async (): Promise<{
+		f: FundingFixture;
+		p: ControllerPair;
+	}> => {
+		const f = await fixture();
+		const p = pair(f);
+		await p.a.prepareOutgoing(f.terms, {
+			inputProofs: [f.inputProof],
+			outputs: [f.output]
+		});
+		await p.a.markNegotiated(pid, f.negotiation);
+		await p.b.markNegotiated(pid, f.negotiation);
+		return { f, p };
+	};
+	const evidence = (
+		f: FundingFixture
+	): {
+		anchorTxId: Buffer;
+		commitmentState: Buffer;
+	} => ({
+		anchorTxId: txid(f.signedAnchor),
+		commitmentState: Buffer.from('the-peer-signed-our-commitment')
+	});
+
+	it('is shown the funding transaction without a witness, under the same ID', async () => {
+		const { f, p } = await negotiated();
+		const before = p.messages.length;
+		await p.a.sendFundingCreated(pid, {
+			outputs: f.fundingOutputs,
+			signedAnchor: f.signedAnchor
+		});
+		// Every byte that left for the peer, in every message of the offer.
+		const sent = p.messages.slice(before);
+		expect(sent.map((message) => message.type)).to.deep.equal([
+			M.AssetFundingCreated
+		]);
+		const witness = f.signedAnchor.txIn[0].witness[0];
+		for (const message of sent)
+			expect(message.payload.includes(witness)).to.equal(false);
+		const held = p.b.get(pid).fundingOutputs[0].proof.anchorTx;
+		expect(held.txIn.every((input) => input.witness.length === 0)).to.equal(
+			true
+		);
+		expect(txid(held).equals(txid(f.signedAnchor))).to.equal(true);
+		expect(encodeTx(held).equals(encodeTx(f.signedAnchor))).to.equal(false);
+		// The signed transaction stays with the funder.
+		expect(p.a.get(pid).signedAnchor).to.deep.equal(f.signedAnchor);
+		expect(
+			p.a
+				.get(pid)
+				.fundingOutputs[0].proof.anchorTx.txIn.every(
+					(input) => input.witness.length === 0
+				)
+		).to.equal(true);
+		// The channel data handed to the native host carries no witness either.
+		expect(p.a.channelData(pid).includes(witness)).to.equal(false);
+		expect(p.b.get(pid).commitmentState).to.equal(undefined);
+	});
+
+	it('refuses to offer proofs that carry the witnesses', async () => {
+		const { f, p } = await negotiated();
+		const before = p.messages.length;
+		const signed = f.suffix(
+			{
+				header: f.fundingOutputs[0].proof.blockHeader,
+				height: 0,
+				transactions: [f.signedAnchor],
+				txIndex: 0
+			},
+			f.signedAnchor
+		);
+		await reject(
+			p.a.sendFundingCreated(pid, {
+				outputs: [{ ...f.fundingOutputs[0], proof: signed }],
+				signedAnchor: f.signedAnchor
+			}),
+			'must not carry the witnesses'
+		);
+		expect(p.messages.length).to.equal(before);
+		expect(p.a.get(pid).phase).to.equal('negotiated');
+		expect(p.a.get(pid).signedAnchor).to.equal(undefined);
+	});
+
+	it('refuses a funding transaction with an input that is not a witness spend', async () => {
+		const { f, p } = await negotiated();
+		const before = p.messages.length;
+		// A signature in the script signature: the ID would not be the one
+		// the proofs name, and the signature could not be withheld.
+		const legacy: MsgTx = {
+			...f.signedAnchor,
+			txIn: f.signedAnchor.txIn.map((input) => ({
+				...input,
+				signatureScript: Buffer.concat([
+					Buffer.from([0x47]),
+					Buffer.alloc(71, 3)
+				])
+			}))
+		};
+		await reject(
+			p.a.sendFundingCreated(pid, {
+				outputs: f.fundingOutputs,
+				signedAnchor: legacy
+			}),
+			'differs from funding proofs'
+		);
+		const shown = withoutWitnesses(legacy);
+		const proofs = [
+			{
+				...f.fundingOutputs[0],
+				proof: { ...f.fundingOutputs[0].proof, anchorTx: shown }
+			}
+		];
+		await reject(
+			p.a.sendFundingCreated(pid, { outputs: proofs, signedAnchor: legacy }),
+			'must be a witness spend'
+		);
+		// An input with no witness at all is not signed.
+		await reject(
+			p.a.sendFundingCreated(pid, {
+				outputs: f.fundingOutputs,
+				signedAnchor: withoutWitnesses(f.signedAnchor)
+			}),
+			'is not signed'
+		);
+		expect(p.messages.length).to.equal(before);
+		expect(p.a.get(pid).signedAnchor).to.equal(undefined);
+	});
+
+	it('is refused when it sends witnesses, or an input that is not a witness spend, before any commitment', async () => {
+		for (const mutate of [
+			(tx: MsgTx): MsgTx => ({
+				...tx,
+				txIn: tx.txIn.map((input) => ({
+					...input,
+					witness: [Buffer.alloc(64, 8)]
+				}))
+			}),
+			(tx: MsgTx): MsgTx => ({
+				...tx,
+				txIn: tx.txIn.map((input) => ({
+					...input,
+					signatureScript: Buffer.alloc(72, 3)
+				}))
+			})
+		]) {
+			const { f, p } = await negotiated();
+			const shown = f.fundingOutputs[0].proof.anchorTx;
+			const message: FundingMessage = {
+				type: M.AssetFundingCreated,
+				message: {
+					pendingChannelId: pid,
+					fundingOutputs: [
+						{
+							...f.fundingOutputs[0],
+							proof: { ...f.fundingOutputs[0].proof, anchorTx: mutate(shown) }
+						}
+					]
+				}
+			};
+			let refusal = '';
+			await p.b.receive(incoming(message)).catch((error: Error) => {
+				refusal = error.message;
+			});
+			expect(refusal).to.match(
+				/carry transaction witnesses before any commitment|must be a witness spend/
+			);
+			expect(p.b.get(pid).fundingOutputs).to.deep.equal([]);
+			expect(p.b.get(pid).phase).to.equal('failed');
+		}
+	});
+
+	it('lets the funder give the flow up until the peer committed, whatever was signed', async () => {
+		const { f, p } = await negotiated();
+		await p.a.sendFundingCreated(pid, {
+			outputs: f.fundingOutputs,
+			signedAnchor: f.signedAnchor
+		});
+		expect(p.a.committed(pid)).to.equal(false);
+		const waiting = reject(p.a.waitForPhase(pid, ['active']), 'cancelled');
+		await p.a.giveUp(pid, 'cancelled');
+		await waiting;
+		expect(p.a.get(pid)).to.deep.include({
+			phase: 'failed',
+			error: 'cancelled',
+			givenUp: true
+		});
+		// Asked again, nothing changes.
+		await p.a.giveUp(pid, 'again');
+		expect(p.a.get(pid).error).to.equal('cancelled');
+		// A commitment that arrives now is refused, and nothing is published.
+		await reject(p.a.markPeerCommitted(pid, evidence(f)), 'was given up');
+		let published = 0;
+		await reject(
+			p.a.broadcast(pid, async () => {
+				published++;
+			}),
+			'cannot broadcast'
+		);
+		expect(published).to.equal(0);
+		expect(p.a.get(pid).commitmentState).to.equal(undefined);
+		// It survives a restart.
+		p.restart();
+		expect(p.a.get(pid).givenUp).to.equal(true);
+		await reject(p.a.markPeerCommitted(pid, evidence(f)), 'was given up');
+	});
+
+	it('gives a flow up before the channel is negotiated, and keeps the end a peer gave it', async () => {
+		const f = await fixture();
+		const p = pair(f);
+		await p.a.prepareOutgoing(f.terms, {
+			inputProofs: [f.inputProof],
+			outputs: [f.output]
+		});
+		expect(p.a.get(pid).phase).to.equal('accepted');
+		await p.a.giveUp(pid, 'cancelled');
+		expect(p.a.get(pid)).to.deep.include({
+			phase: 'failed',
+			error: 'cancelled',
+			givenUp: true
+		});
+		await reject(p.a.markNegotiated(pid, f.negotiation), 'is failed');
+		// Turned down by the peer: it stays turned down, and is closed for good.
+		const q = pair(f, undefined, async () => false);
+		await q.a.prepareOutgoing(f.terms, {
+			inputProofs: [f.inputProof],
+			outputs: [f.output]
+		});
+		expect(q.a.get(pid).phase).to.equal('rejected');
+		await q.a.giveUp(pid, 'cancelled');
+		expect(q.a.get(pid)).to.deep.include({
+			phase: 'rejected',
+			error: 'peer rejected asset funding',
+			givenUp: true
+		});
+	});
+
+	it('does not let a flow go once the peer committed', async () => {
+		const { f, p } = await negotiated();
+		await p.a.sendFundingCreated(pid, {
+			outputs: f.fundingOutputs,
+			signedAnchor: f.signedAnchor
+		});
+		await p.a.markPeerCommitted(pid, evidence(f));
+		expect(p.a.committed(pid)).to.equal(true);
+		await reject(p.a.giveUp(pid, 'cancelled'), 'can no longer be given up');
+		expect(p.a.get(pid).phase).to.equal('committed');
+		expect(p.a.get(pid).givenUp).to.equal(undefined);
+		await p.a.broadcast(pid, async () => undefined);
+		await reject(p.a.giveUp(pid, 'cancelled'), 'can no longer be given up');
+		await reject(p.a.giveUp(Buffer.alloc(32, 1), 'unknown'), 'unknown funding');
+	});
+});
 
 describe('asset funding guards', () => {
 	let f: FundingFixture;

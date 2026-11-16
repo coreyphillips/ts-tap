@@ -145,9 +145,10 @@ export interface AssetChannelView {
 	peer: Buffer;
 	initiator: boolean;
 	/**
-	 * The funding phase. A signed funding is never `failed` or `rejected`
-	 * here: it shows the furthest phase its records prove. `cancelled` is an
-	 * open this wallet gave up before it signed.
+	 * The funding phase. An open past its point of no return (see `signed`)
+	 * is never `failed` or `rejected` here: it shows the furthest phase its
+	 * records prove. `cancelled` is an open this wallet gave up before that
+	 * point.
 	 */
 	phase: lightning.FundingPhase | 'cancelled';
 	/**
@@ -163,16 +164,24 @@ export interface AssetChannelView {
 	 */
 	engine: 'held' | 'absent' | 'missing';
 	/**
-	 * True once the funding transaction is signed. From then on
-	 * `cancelChannel` refuses and the inputs stay reserved until the
-	 * transaction confirms.
+	 * True once the open is past its point of no return, and only then: the
+	 * engine holds the peer's signature on the first commitment, so the
+	 * funding transaction may be published. From then on `cancelChannel`
+	 * refuses and the inputs stay reserved until the chain resolves them.
+	 *
+	 * It does not say that this wallet signed the funding transaction. The
+	 * wallet signs earlier, and that binds nothing: the peer is shown the
+	 * transaction without its witnesses, so until it signs a commitment
+	 * nobody else can publish it, and the open can still be cancelled and
+	 * its inputs released. For an open the peer funds, the point is this
+	 * node's own signature on the peer's commitment.
 	 */
 	signed: boolean;
 	/** True once the peer's signature on the first commitment is held. */
 	committed: boolean;
 	/** True once the funding has confirmed and its proofs are stored. */
 	confirmed: boolean;
-	/** The funding transaction's ID, once signed. */
+	/** The funding transaction's ID, once this wallet or the engine has the transaction. */
 	fundingTxid?: string;
 	/** The engine's channel state word. Set only while `engine` is `held`, or of a closed channel. */
 	state?: string;
@@ -381,6 +390,15 @@ const fail = (
 	message: string,
 	code: BeignetLightningErrorCode = BeignetLightningErrorCode.Funding
 ): never => refuse(code, message);
+/** The reason a flow carries when the host itself gave the open up. */
+const CANCELLED = 'cancelled';
+/** The phases in which the peer's commitment is on record with the flow. */
+const committedPhases: readonly lightning.FundingPhase[] = [
+	'committed',
+	'broadcasting',
+	'broadcast',
+	'active'
+];
 const message = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
 const codeOf = (error: unknown): unknown => (error as { code?: unknown })?.code;
@@ -473,6 +491,8 @@ export class AssetLightningService {
 	/** Opens the host gave up, by pending channel ID: they stop at their next step. */
 	private readonly cancelled = new Set<string>();
 	private readonly watching = new Set<string>();
+	/** Releases under way, by pending channel ID: one at a time for an open. */
+	private readonly releasing = new Map<string, Promise<unknown>>();
 	/** Channels a close was asked for here, until the engine says so itself. */
 	private readonly closing = new Set<string>();
 	private readonly noted = new Set<string>();
@@ -556,6 +576,7 @@ export class AssetLightningService {
 			resume: (channelId): Promise<AssetRecoveryReport[]> =>
 				this.recover(channelId)
 		};
+		node.on('channel:opening', this.opening);
 		this.hooks = {
 			resolveIncoming: (peer, id): IAuxiliaryFundingDescriptor | undefined => {
 				const state = this.flow(id);
@@ -1044,9 +1065,11 @@ export class AssetLightningService {
 	 * Calling it again with the same ID and terms carries the same open on
 	 * from where it stopped, with the inputs it already selected.
 	 *
-	 * An open that fails before the wallet signed is cancelled here and its
-	 * inputs released; start again under a new ID. After signing nothing is
-	 * released: `resume()` carries the open on, and `channels()` shows it.
+	 * An open that fails before the peer signed the first commitment is
+	 * cancelled here and its inputs released, whatever this wallet signed;
+	 * start again under a new ID. Once the engine holds the peer's signature
+	 * nothing is released: `resume()` carries the open on, and `channels()`
+	 * shows it with `signed`.
 	 */
 	async openChannel(
 		request: OpenAssetChannel
@@ -1132,9 +1155,9 @@ export class AssetLightningService {
 			return { pendingChannelId: id, channelId: await this.finishOutgoing(id) };
 		} catch (error) {
 			// A refusal, a cancel, a fee above the bound, or a failure before
-			// the peer was asked ends the open: nothing is signed, so the
-			// inputs go back. A timeout or a lost connection keeps the flow for
-			// the next resume.
+			// the peer was asked ends the open. The peer has signed nothing,
+			// so the inputs go back. A timeout or a lost connection keeps the
+			// flow for the next resume.
 			const phase = this.flow(id)?.phase;
 			const feeBound = codeOf(error) === FEE_ABOVE_LIMIT;
 			const asked = this.cancelled.has(key);
@@ -1144,28 +1167,28 @@ export class AssetLightningService {
 				phase === undefined ||
 				phase === 'rejected' ||
 				phase === 'failed';
-			let wallet = this.walletFlow(id);
 			let released = false;
-			if (
-				over &&
-				wallet &&
-				!wallet.signedAnchor &&
-				wallet.stage !== 'cancelled'
-			) {
+			if (over) {
 				try {
-					await this.fundingWallet.cancel(id);
-					released = true;
+					released =
+						(await this.release(id, asked ? CANCELLED : message(error))) ===
+						'released';
 				} catch (failure) {
-					// Signed meanwhile, or the stores are away. What ended the
-					// open is still what the caller hears.
+					// The peer committed meanwhile, or the stores are away. What
+					// ended the open is still what the caller hears.
 					this.options.onError?.(failure);
 				}
-				wallet = this.walletFlow(id);
 			}
-			// A signed funding stays, whatever was asked of it meanwhile.
-			const signed = !!wallet?.signedAnchor;
-			if (signed) this.cancelled.delete(key);
-			const cancelled = asked && !signed;
+			const wallet = this.walletFlow(id);
+			// An open past its point of no return stays, whatever was asked of
+			// it meanwhile.
+			const stays = this.past(
+				this.flow(id),
+				wallet,
+				this.findChannel(id)?.getFullState()
+			);
+			if (stays) this.cancelled.delete(key);
+			const cancelled = asked && !stays;
 			// The ID of an open that ended is spent. Said here only when it
 			// ended here: a cancel says its own.
 			if (over && wallet?.stage === 'cancelled') this.cancelled.add(key);
@@ -1207,7 +1230,8 @@ export class AssetLightningService {
 	/**
 	 * Follows an open the caller of `openChannel` is no longer waiting on: a
 	 * peer that turns it down later, or a funding that confirms, is said in
-	 * an event, and what an open that ended unsigned had set aside goes back.
+	 * an event, and what an open that ended before the peer committed had set
+	 * aside goes back.
 	 */
 	private watch(id: Buffer): void {
 		const key = hex(id);
@@ -1238,24 +1262,129 @@ export class AssetLightningService {
 						codeOf(error) !== lightning.FundingErrorCode.Rejected
 					)
 						return;
-					await this.endUnsigned(id, message(error));
+					await this.endUncommitted(id, message(error));
 				}
 			)
 			.catch((error) => this.options.onError?.(error))
 			.finally(() => this.watching.delete(key));
 	}
 
-	/** Releases what an open that ended before signing had set aside, once. */
-	private async endUnsigned(id: Buffer, error: string): Promise<boolean> {
-		const wallet = this.walletFlow(id);
+	/**
+	 * The engine says a channel is opening: it took the peer's signature on
+	 * the first commitment and now watches for the funding. That is the
+	 * point of no return, so it is put on record with the flow at once and
+	 * not left for the next look: were the engine to lose the channel in
+	 * between, nothing here would say the funding may be out.
+	 */
+	private readonly opening = (data: { channelId?: Buffer }): void => {
+		if (this.stopped || !data?.channelId) return;
+		try {
+			const info = this.node.getAuxiliaryChannelInfo(data.channelId);
+			if (!info || !this.flow(info.temporaryChannelId)) return;
+			void this.markCommitted(
+				info.temporaryChannelId,
+				this.node.getRawChannel(info.channelId)?.getFullState()
+			).then(
+				() => this.remember(info),
+				(error) => this.options.onError?.(error)
+			);
+		} catch (error) {
+			this.options.onError?.(error);
+		}
+	};
+
+	/**
+	 * Whether an open is past its point of no return: the engine holds, or
+	 * held, the peer's signature on the first commitment, so the funding
+	 * transaction may be published. What this wallet signed does not count:
+	 * the peer was shown no witness. For an open the peer funds, the point
+	 * is this node's signature on the peer's commitment, which the engine
+	 * gives as it takes the funding. A funding this wallet signed with no
+	 * flow on record to say the peer has not committed counts as past.
+	 */
+	private past(
+		flow: lightning.FundingSnapshot | undefined,
+		wallet: lightning.FundingWalletSnapshot | undefined,
+		state: IChannelState | undefined
+	): boolean {
+		if (flow?.givenUp) return false;
 		if (
-			!wallet ||
-			wallet.signedAnchor ||
-			wallet.stage === 'cancelled' ||
-			wallet.stage === 'confirmed'
+			flow?.commitmentState ||
+			(flow && committedPhases.includes(flow.phase)) ||
+			wallet?.stage === 'confirmed' ||
+			state?.remoteCommitmentSignature
 		)
+			return true;
+		if (flow) return !flow.initiator && !!state?.fundingTxid;
+		return !!wallet?.signedAnchor;
+	}
+
+	/**
+	 * Makes the engine drop an open it was handed the funding transaction
+	 * for, before the peer's signature arrives. True when the engine can no
+	 * longer publish it, also when it holds no such open.
+	 */
+	private dropFromEngine(id: Buffer, peer: Buffer): boolean {
+		const state = this.findChannel(id)?.getFullState();
+		if (!state?.fundingTxid) return true;
+		if (state.remoteCommitmentSignature) return false;
+		try {
+			return this.node.abandonAuxiliaryChannel?.(hex(peer), id) === true;
+		} catch (error) {
+			this.options.onError?.(error);
 			return false;
-		await this.fundingWallet.cancel(id);
+		}
+	}
+
+	/**
+	 * Gives back what an open that ended before its point of no return had
+	 * set aside. `released` when this call did. `kept`, with nothing
+	 * changed, for an open past that point, and for one the engine still
+	 * holds the funding transaction for and cannot be made to drop: the
+	 * engine would publish it the moment the peer signs. `nothing` when
+	 * there was nothing to release, or another call was releasing it.
+	 */
+	private async release(
+		id: Buffer,
+		reason: string
+	): Promise<'released' | 'kept' | 'nothing'> {
+		const key = hex(id);
+		const running = this.releasing.get(key);
+		if (running) {
+			await running.catch(() => undefined);
+			return 'nothing';
+		}
+		const stays = (): boolean =>
+			this.past(
+				this.flow(id),
+				this.walletFlow(id),
+				this.findChannel(id)?.getFullState()
+			);
+		const wallet = this.walletFlow(id);
+		if (!wallet || wallet.stage === 'cancelled' || wallet.stage === 'confirmed')
+			return 'nothing';
+		if (stays()) return 'kept';
+		// In this same step, with nothing awaited in between: from here on
+		// no signature of the peer can reach the engine for this open.
+		if (!this.dropFromEngine(id, wallet.terms.peer)) return 'kept';
+		const task = this.fundingWallet.cancel(id, reason);
+		this.releasing.set(key, task);
+		try {
+			await task;
+			return 'released';
+		} catch (error) {
+			// The peer's commitment was put on record while the cancel waited
+			// its turn: the open stays.
+			if (stays()) return 'kept';
+			throw error;
+		} finally {
+			this.releasing.delete(key);
+		}
+	}
+
+	/** Releases an open that ended before its point of no return, and says so, once. */
+	private async endUncommitted(id: Buffer, error: string): Promise<boolean> {
+		if ((await this.release(id, error)) !== 'released') return false;
 		this.announce(id, { error });
 		return true;
 	}
@@ -1273,9 +1402,19 @@ export class AssetLightningService {
 					'the channel open was cancelled',
 					BeignetLightningErrorCode.Cancelled
 				);
+			// Signs, and offers the peer the proofs over the transaction without
+			// its witnesses. The signed transaction goes to the engine alone,
+			// which publishes it once it holds the peer's signature.
 			const funded = await this.fundingWallet.fund(id);
 			if (!funded.signedAnchor)
 				return fail('the signed funding transaction is missing');
+			// A cancel that came while the wallet signed: the engine is not
+			// handed the transaction.
+			if (this.cancelled.has(hex(id)))
+				return fail(
+					'the channel open was cancelled',
+					BeignetLightningErrorCode.Cancelled
+				);
 			const channelId = this.node.fundAuxiliaryChannel(
 				hex(funded.terms.peer),
 				id,
@@ -1300,7 +1439,9 @@ export class AssetLightningService {
 
 	/**
 	 * Carries every unfinished open on after a restart or a reconnection,
-	 * publishes again a signed funding that has not confirmed, confirms the
+	 * publishes again a funding the peer committed to that has not confirmed
+	 * while the engine holds its channel, ends an open the engine dropped
+	 * before the peer signed, confirms the
 	 * ones that have, and notes each channel's balances. One look, with no
 	 * timer left running: run it when the node comes up and on each new
 	 * block. It does not bring assets back: see `recovery.resume()`.
@@ -1329,11 +1470,12 @@ export class AssetLightningService {
 			const id = flow.terms.pendingChannelId;
 			try {
 				// An open the peer turned down, or that ran out, while nobody
-				// waited on it: unsigned, so what it set aside goes back.
+				// waited on it: the peer signed nothing, so what it set aside
+				// goes back.
 				if (
 					flow.initiator &&
 					(flow.phase === 'rejected' || flow.phase === 'failed') &&
-					(await this.endUnsigned(id, flow.error ?? `funding ${flow.phase}`))
+					(await this.endUncommitted(id, flow.error ?? `funding ${flow.phase}`))
 				)
 					continue;
 				await this.resumeFlow(flow);
@@ -1354,23 +1496,27 @@ export class AssetLightningService {
 		const channel = this.findChannel(id);
 		if (!channel) {
 			const wallet = flow.initiator ? this.walletFlow(id) : undefined;
+			if (flow.phase !== 'active' && this.past(flow, wallet, undefined))
+				// The funding transaction may be out. Nothing is released, and
+				// `channels()` lists the open as missing. With no channel in the
+				// engine nothing is published from here either: a funding that
+				// confirms without the channel it funds could not be spent.
+				return fail(
+					'a funding the peer committed to has no channel in the engine'
+				);
 			if (
-				(wallet?.signedAnchor ?? flow.signedAnchor) &&
-				flow.phase !== 'active'
+				flow.initiator &&
+				!flow.givenUp &&
+				['negotiated', 'funding-created'].includes(flow.phase)
 			) {
-				// The peer may hold a copy of the signed funding transaction, so
-				// nothing is released and `channels()` lists it as missing. What
-				// this wallet published before goes out again. What it never
-				// published stays unpublished without the channel it funds.
-				if (
-					flow.initiator &&
-					flow.commitmentState &&
-					['broadcasting', 'broadcast'].includes(flow.phase)
-				)
-					await this.rebroadcastFunding(id).catch((error) =>
-						this.options.onError?.(error)
-					);
-				return fail('a signed asset funding has no channel in the engine');
+				// The engine dropped the open before the peer signed, and the
+				// keys it was negotiated under went with it. Nothing left this
+				// wallet that anyone could publish.
+				await this.endUncommitted(
+					id,
+					'the engine dropped the channel open before the peer signed'
+				);
+				return;
 			}
 			if (!flow.initiator || flow.phase !== 'accepted') return;
 			if (!wallet || wallet.stage === 'cancelled') return;
@@ -1405,11 +1551,16 @@ export class AssetLightningService {
 			return;
 		if (
 			flow.initiator &&
+			!flow.givenUp &&
 			['negotiated', 'funding-created'].includes(flow.phase) &&
 			!state.fundingTxid
 		)
 			void this.finishOutgoing(id).catch((error) =>
 				this.options.onError?.(error)
+			);
+		if (flow.givenUp && state.fundingTxid && state.remoteCommitmentSignature)
+			return fail(
+				'the engine holds a commitment for a funding that was given up'
 			);
 		if (
 			state.channelId &&
@@ -1418,8 +1569,9 @@ export class AssetLightningService {
 			flow.fundingOutputs.length &&
 			flow.phase !== 'active'
 		) {
-			// Signed and safe to publish, and not confirmed yet: the same bytes
-			// go out again, so a funding the node never got out is not left.
+			// The peer committed, the engine holds the channel, and the funding
+			// is not confirmed yet: the same bytes go out again, so a funding
+			// the node never got out is not left.
 			if (flow.initiator)
 				await this.rebroadcastFunding(id).catch((error) =>
 					this.options.onError?.(error)
@@ -1504,8 +1656,9 @@ export class AssetLightningService {
 	/**
 	 * Publishes the signed funding transaction of an open again, and resolves
 	 * to its ID. Allowed only once the peer's signature on the first
-	 * commitment is held: before that, the funds of a confirmed funding could
-	 * not be taken back out. The bytes are the ones first signed.
+	 * commitment is held, and only while the engine holds the channel:
+	 * without either, the funds of a confirmed funding could not be taken
+	 * back out. The bytes are the ones first signed.
 	 */
 	async rebroadcastFunding(pendingChannelId: Buffer): Promise<string> {
 		this.active();
@@ -1514,10 +1667,12 @@ export class AssetLightningService {
 				'no channel open is on record under this ID',
 				BeignetLightningErrorCode.UnknownChannel
 			);
-		await this.markCommitted(
-			pendingChannelId,
-			this.findChannel(pendingChannelId)?.getFullState()
-		);
+		const channel = this.findChannel(pendingChannelId);
+		if (!channel)
+			fail(
+				'the engine holds no channel for this funding, so it is not published'
+			);
+		await this.markCommitted(pendingChannelId, channel?.getFullState());
 		let txid = '';
 		// Refused by the controller unless the peer's commitment is stored.
 		await this.funding.broadcast(pendingChannelId, async (transaction) => {
@@ -1529,8 +1684,16 @@ export class AssetLightningService {
 
 	/**
 	 * Gives an open up and releases what it had set aside. Resolves to true
-	 * when nothing is left of it, also for an ID never seen, and to false
-	 * once the funding transaction is signed: from then on it stays.
+	 * when nothing is left of it, also for an ID never seen.
+	 *
+	 * An open can be given up until its point of no return: the engine
+	 * holding the peer's signature on the first commitment. What this wallet
+	 * signed before that binds nothing, since the peer was shown no witness.
+	 * Resolves to false, with the open left as it is, once that point is
+	 * passed, and while the engine holds the funding transaction and cannot
+	 * be made to drop the open (an engine without
+	 * `abandonAuxiliaryChannel`): it would publish the moment the peer
+	 * signs. Such an open can be given up once the engine has dropped it.
 	 *
 	 * An `openChannel` still running under the ID stops at its next step and
 	 * rejects with `ERR_BEIGNET_LN_CANCELLED`. The ID is spent: open again
@@ -1540,29 +1703,43 @@ export class AssetLightningService {
 		this.active();
 		const key = hex(pendingChannelId);
 		const wallet = this.walletFlow(pendingChannelId);
-		if (wallet?.signedAnchor) return false;
-		// Set before anything is awaited, so the open cannot sign past it.
-		this.cancelled.add(key);
-		if (wallet && wallet.stage !== 'cancelled') {
-			try {
-				await this.fundingWallet.cancel(pendingChannelId);
-			} catch (error) {
-				// Signed while the cancel waited its turn: the open stays, and is
-				// followed like any other.
-				if (this.walletFlow(pendingChannelId)?.signedAnchor) {
-					this.cancelled.delete(key);
-					this.watch(pendingChannelId);
-					return false;
-				}
-				throw error;
-			}
-		}
 		const flow = this.flow(pendingChannelId);
+		const stays = (): boolean =>
+			this.past(
+				this.flow(pendingChannelId),
+				this.walletFlow(pendingChannelId),
+				this.findChannel(pendingChannelId)?.getFullState()
+			);
+		if (stays()) return false;
+		const had = this.cancelled.has(key);
+		// Set before anything is awaited, so the open is not handed to the
+		// engine past it.
+		this.cancelled.add(key);
+		let outcome: 'released' | 'kept' | 'nothing';
 		try {
-			if (flow && ['receiving', 'awaiting-ack'].includes(flow.phase))
-				await this.funding.reject(pendingChannelId, 'cancelled');
-			else if (flow?.phase === 'accepted')
-				await this.funding.failNegotiation(pendingChannelId, 'cancelled');
+			outcome = await this.release(pendingChannelId, CANCELLED);
+		} catch (error) {
+			if (!had) this.cancelled.delete(key);
+			throw error;
+		}
+		if (outcome === 'kept') {
+			// The open stays, and is followed like any other.
+			if (!had) this.cancelled.delete(key);
+			this.watch(pendingChannelId);
+			return false;
+		}
+		const current = this.flow(pendingChannelId);
+		try {
+			// An open the peer began is turned down to the peer while it still
+			// waits for an answer, and ended here otherwise.
+			if (
+				current &&
+				!current.initiator &&
+				['receiving', 'awaiting-ack'].includes(current.phase)
+			)
+				await this.funding.reject(pendingChannelId, CANCELLED);
+			else if (current && !current.givenUp)
+				await this.funding.giveUp(pendingChannelId, CANCELLED);
 		} catch (error) {
 			// The inputs are released either way; the flow runs out by itself.
 			this.options.onError?.(error);
@@ -1572,21 +1749,23 @@ export class AssetLightningService {
 	}
 
 	/**
-	 * The phase a flow is listed under. A signed funding is never listed as
-	 * failed: it shows the furthest phase its records prove.
+	 * The phase a flow is listed under. An open past its point of no return
+	 * is never listed as failed: it shows the furthest phase its records
+	 * prove. One the host gave up is `cancelled`, whatever phase it was in.
 	 */
 	private phaseOf(
 		flow: lightning.FundingSnapshot,
 		wallet: lightning.FundingWalletSnapshot | undefined,
-		signed: boolean
+		past: boolean
 	): AssetChannelView['phase'] {
 		const over = flow.phase === 'failed' || flow.phase === 'rejected';
-		if (signed)
+		if (past)
 			return !over
 				? flow.phase
 				: flow.commitmentState
 					? 'committed'
 					: 'funding-created';
+		if (flow.givenUp && flow.error === CANCELLED) return 'cancelled';
 		return !over &&
 			(wallet?.stage === 'cancelled' ||
 				this.cancelled.has(hex(flow.terms.pendingChannelId)))
@@ -1683,6 +1862,9 @@ export class AssetLightningService {
 		const pending = info.temporaryChannelId;
 		const flow = this.flow(pending);
 		const state = this.node.getRawChannel(info.channelId)?.getFullState();
+		// An open the peer has not signed is no channel yet: were the engine
+		// to drop it, nothing of it would be owed a place in the list.
+		if (state && !state.remoteCommitmentSignature) return;
 		const data = decodeAssetFunding(info.channelData).channel;
 		const seen: LastSeen = {
 			version: 1,
@@ -1795,7 +1977,7 @@ export class AssetLightningService {
 			const wallet = wallets.get(pending);
 			const state = this.node.getRawChannel(info.channelId)?.getFullState();
 			const data = decodeAssetFunding(info.channelData).channel;
-			const signed = wallet?.signedAnchor ?? flow?.signedAnchor;
+			const signed = this.past(flow, wallet, state);
 			const status = statuses.get(hex(info.channelId));
 			listed.add(pending);
 			held.add(hex(info.channelId));
@@ -1807,11 +1989,9 @@ export class AssetLightningService {
 					flow?.initiator ??
 					(state as { isInitiator?: boolean } | undefined)?.isInitiator ??
 					false,
-				phase: flow
-					? this.phaseOf(flow, wallet, !!signed || !!state?.fundingTxid)
-					: 'active',
+				phase: flow ? this.phaseOf(flow, wallet, signed) : 'active',
 				engine: 'held',
-				signed: !!signed || !!state?.fundingTxid,
+				signed,
 				committed:
 					!!flow?.commitmentState || !!state?.remoteCommitmentSignature,
 				confirmed: flow ? flow.phase === 'active' : true,
@@ -1890,7 +2070,10 @@ export class AssetLightningService {
 				recovery: over
 					? (statuses.get(id) ??
 						(BigInt(seen.local) > 0n ? 'pending' : 'complete'))
-					: 'none'
+					: 'none',
+				// What the open still holds in the on-chain records: a funding
+				// the engine no longer follows has not been seen to confirm.
+				...this.reservation(wallets.get(seen.pendingChannelId))
 			});
 		}
 		for (const [pending, flow] of flows) {
@@ -1898,10 +2081,11 @@ export class AssetLightningService {
 			const id = flow.terms.pendingChannelId;
 			const wallet = flow.initiator ? wallets.get(pending) : undefined;
 			const state = this.findChannel(id)?.getFullState();
-			const signed = wallet?.signedAnchor ?? flow.signedAnchor;
+			const transaction = wallet?.signedAnchor ?? flow.signedAnchor;
+			const signed = this.past(flow, wallet, state);
 			const total = lightning.sumAssetBalances(flow.terms.assets);
 			const local = flow.initiator ? total : 0n;
-			const shown = this.phaseOf(flow, wallet, !!signed);
+			const shown = this.phaseOf(flow, wallet, signed);
 			views.push({
 				pendingChannelId: Buffer.from(id),
 				...(state?.channelId
@@ -1911,17 +2095,20 @@ export class AssetLightningService {
 				initiator: flow.initiator,
 				phase: shown,
 				// From `negotiated` on the engine held a channel for the open,
-				// and a signed funding has one coming whatever its flow says.
+				// and one past its point of no return has a channel coming
+				// whatever its flow says.
 				engine: state
 					? 'held'
 					: shown === 'negotiated' ||
 						  (fundingPhases as readonly string[]).includes(shown)
 						? 'missing'
 						: 'absent',
-				signed: !!signed,
+				signed,
 				committed: !!flow.commitmentState || !!state?.remoteCommitmentSignature,
 				confirmed: flow.phase === 'active',
-				...(signed ? { fundingTxid: displayTxid(proof.txid(signed)) } : {}),
+				...(transaction
+					? { fundingTxid: displayTxid(proof.txid(transaction)) }
+					: {}),
 				...(state ? { state: String(state.state) } : {}),
 				fundingSatoshis:
 					state?.fundingSatoshis ?? wallet?.fundingSatoshis ?? 0n,
@@ -1953,8 +2140,9 @@ export class AssetLightningService {
 				...(flow.error ? { error: flow.error } : {})
 			});
 		}
-		// A signed funding whose flow record is gone is still listed: its
-		// inputs are reserved, and its transaction may confirm.
+		// A funding this wallet signed whose flow record is gone is still
+		// listed, as past its point of no return: nothing on record says the
+		// peer did not commit, so its inputs stay reserved.
 		for (const [pending, wallet] of wallets) {
 			if (
 				listed.has(pending) ||
@@ -2527,6 +2715,7 @@ export class AssetLightningService {
 	close(): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		this.node.off('channel:opening', this.opening);
 		this.recoveryService.stop();
 		this.funding.stop();
 		this.transport.close();

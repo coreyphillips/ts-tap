@@ -33,9 +33,11 @@ export async function reconstructAssetFundingProofs(
 			BeignetLightningErrorCode.Funding,
 			'Funding negotiation and proof suffixes are required'
 		);
-	const transaction =
+	// What this side holds of the funding transaction. The peer that did not
+	// fund holds it without its witnesses: none is shown before a commitment.
+	const offered =
 		snapshot.signedAnchor ?? snapshot.fundingOutputs[0].proof.anchorTx;
-	const hash = proof.txid(transaction);
+	const hash = proof.txid(offered);
 	for (const output of snapshot.fundingOutputs) {
 		if (!proof.txid(output.proof.anchorTx).equals(hash))
 			throw new TapError(
@@ -44,8 +46,15 @@ export async function reconstructAssetFundingProofs(
 			);
 	}
 	const block =
-		options.block ?? (await options.chain.waitForConfirmation(transaction));
+		options.block ?? (await options.chain.waitForConfirmation(offered));
 	await options.chain.verifyHeader(block.header, block.height);
+	// The transaction as it confirmed, when the block gives it: the proofs
+	// then carry what the chain holds, as a funder's do.
+	const mined =
+		block.txIndex === undefined
+			? undefined
+			: block.transactions?.[block.txIndex];
+	const transaction = mined && proof.txid(mined).equals(hash) ? mined : offered;
 	const merkle =
 		block.txMerkleProof ??
 		(block.transactions && block.txIndex !== undefined

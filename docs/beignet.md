@@ -628,22 +628,47 @@ Beignet subpath (`beignet/lightning`, from one module).
   `ERR_BEIGNET_LN_*` codes of [error-codes.md](error-codes.md).
 
 A channel is opened under a pending channel ID the host chooses, and the
-same ID carries the same open on after a restart. An open that fails before
-the funding transaction is signed is cancelled and its inputs released.
-Once it is signed nothing is released: `resume()` carries it on, publishes
-the same bytes again once the peer's commitment signature is held, and
-`channels()` lists it with `signed`, `committed` and `confirmed`. Each entry
-also says whether the engine holds the channel (`engine` is `held`,
-`absent` or `missing`), and names the reservation its funding inputs still
-sit under in the on-chain records until the funding confirms
-(`fundingReservation`).
+same ID carries the same open on after a restart.
+
+An open has one point of no return: the engine holding the peer's signature
+on the first commitment, which is the moment the engine may publish the
+funding transaction. `signed` on a `channels()` entry means exactly that the
+open is past this point. It does not mean that this wallet signed the
+funding transaction. The wallet signs earlier, and that binds nothing: no
+Bitcoin-level witness of the funding transaction leaves the process before
+the peer has committed. The proofs the peer is offered carry the transaction
+without its witnesses, as tapd's do, every input of a funding transaction
+must be a witness spend so its ID cannot change, and a peer that offers
+proofs with witnesses in them before a commitment is refused. The signed
+transaction is handed to the engine alone, which keeps it until the peer's
+signature is stored.
+
+Before that point an open that fails, or that `cancelChannel` gives up, is
+ended and its inputs released, whatever was signed here. `resume()` does the
+same for an open the engine dropped before the peer signed, as the engine
+does when the peer disconnects. After that point nothing is released and the
+open is never listed as failed or cancelled: `resume()` carries it on,
+publishes the same bytes again while the engine holds the channel, and
+`channels()` lists it with `signed`, `committed` and `confirmed`. With no
+channel in the engine nothing is published from here, since a funding that
+confirmed without its channel could not be spent: such an open is listed
+with `engine: 'missing'` and stays reserved. Each entry also says whether
+the engine holds the channel (`engine` is `held`, `absent` or `missing`),
+and names the reservation its funding inputs still sit under in the on-chain
+records until the funding confirms (`fundingReservation`).
 
 `openChannel` takes `maxFee`, in satoshis, and refuses with
 `ERR_BEIGNET_LN_FEE_BOUND` before anything is signed when the funding
-transaction would cost more. `cancelChannel` gives an unsigned open up: an
-`openChannel` still running under the ID stops at its next step and rejects
-with `ERR_BEIGNET_LN_CANCELLED`, and the ID is spent. A signed funding is
-never listed as failed or cancelled.
+transaction would cost more. `cancelChannel` resolves to true when nothing
+is left of the open: an `openChannel` still running under the ID stops at
+its next step and rejects with `ERR_BEIGNET_LN_CANCELLED`, the ID is spent,
+and the entry reads `cancelled`. It resolves to false, and changes nothing,
+once the open is past its point of no return. It also resolves to false
+while the engine holds the funding transaction and waits for the peer's
+signature, unless the engine can be made to drop the open first
+(`abandonAuxiliaryChannel` on the node, where the engine has it): an engine
+that still holds the transaction would publish it the moment the peer
+signs. Such an open can be given up once the engine has dropped it.
 
 A close pays its Bitcoin to a taproot key of the Bitcoin wallet itself, so
 the wallet finds the coins in its own scan, and its assets to keys of the

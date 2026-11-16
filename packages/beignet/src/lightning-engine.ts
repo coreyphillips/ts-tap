@@ -521,6 +521,18 @@ export interface IAssetNode {
 		outputIndex: number,
 		channelData: Buffer
 	): Buffer;
+	/**
+	 * Drops an open this node funded whose peer has not signed the first
+	 * commitment. True when the engine can no longer take the peer's
+	 * `funding_signed` for it, so it will never publish the funding
+	 * transaction it was handed. False, with nothing changed, once it holds
+	 * the peer's signature. An engine without this call drops such an open
+	 * only by itself, when the peer disconnects.
+	 */
+	abandonAuxiliaryChannel?(
+		peerPubkey: string,
+		temporaryChannelId: Buffer
+	): boolean;
 	getChannelMonitorState(channelId: Buffer): IChainMonitorState | undefined;
 	getPayment(paymentHash: Buffer): IPaymentInfo | undefined;
 	getInvoice(paymentHash: string):

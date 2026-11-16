@@ -166,16 +166,35 @@ export const fakeChannel = (
 			dustLimitSatoshis: 354n
 		},
 		state: {
+			// The engine's own state of an opener, so that what the engine
+			// does with a state (it serializes one whole) works on this one.
+			...native.channel.createOpenerState({
+				temporaryChannelId,
+				fundingSatoshis: 100_000n,
+				pushMsat: 10_000_000n,
+				localConfig: {
+					...native.channel.DEFAULT_CHANNEL_CONFIG,
+					channelReserveSatoshis: 1000n
+				},
+				localBasepoints: {
+					fundingPubkey: KEY,
+					revocationBasepoint: KEY,
+					paymentBasepoint: KEY,
+					delayedPaymentBasepoint: KEY,
+					htlcBasepoint: KEY,
+					firstPerCommitmentPoint: KEY
+				},
+				localPerCommitmentSeed: Buffer.alloc(32, seed)
+			} as never),
 			channelId,
-			temporaryChannelId,
 			state,
 			isInitiator: true,
-			htlcs: new Map(),
-			fundingSatoshis: 100_000n,
 			fundingTxid: Buffer.alloc(32, 7),
 			remoteCommitmentSignature: Buffer.alloc(64, 1),
-			localConfig: { channelReserveSatoshis: 1000n },
-			remoteConfig: { channelReserveSatoshis: 1000n }
+			remoteConfig: {
+				...native.channel.DEFAULT_CHANNEL_CONFIG,
+				channelReserveSatoshis: 1000n
+			}
 		}
 	};
 };
@@ -196,6 +215,8 @@ export interface FakeNode {
 	channels: FakeChannel[];
 	payments: Map<string, unknown>;
 	closed: unknown[][];
+	/** Says an event to whoever listens, as the engine does. */
+	emit: (event: string, ...args: unknown[]) => void;
 	listChannels: () => { channelId: Buffer }[];
 	forceCloseChannel: (...args: unknown[]) => { ok: boolean };
 	[method: string]: unknown;
@@ -205,6 +226,7 @@ export const fakeNode = (peers: FakePeer[] = []): FakeNode => {
 	const unreached = (): never => {
 		throw new Error('not reached in this test');
 	};
+	const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
 	const node: FakeNode = {
 		peers,
 		channels: [] as FakeChannel[],
@@ -212,8 +234,16 @@ export const fakeNode = (peers: FakePeer[] = []): FakeNode => {
 		closed: [] as unknown[][],
 		registerRawCustomMessageTypes: (): (() => void) => () => undefined,
 		sendRawCustomMessage: (): void => undefined,
-		on: (): void => undefined,
-		off: (): void => undefined,
+		on: (event: string, listener: (...args: unknown[]) => void): void => {
+			listeners.set(event, (listeners.get(event) ?? new Set()).add(listener));
+		},
+		off: (event: string, listener: (...args: unknown[]) => void): void => {
+			listeners.get(event)?.delete(listener);
+		},
+		emit: (event: string, ...args: unknown[]): void => {
+			for (const listener of [...(listeners.get(event) ?? [])])
+				listener(...args);
+		},
 		getNodeId: (): string => KEY.toString('hex'),
 		getNodeInfo: (): { network: string } => ({ network: 'regtest' }),
 		getCurrentBlockHeight: (): number => 100,

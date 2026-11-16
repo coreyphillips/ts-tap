@@ -82,7 +82,11 @@ import {
 	encodeAssetOutputList,
 	type AssetOutput
 } from '../tapchannelmsg';
-import type { FundingController } from './funding';
+import {
+	nestedWitnessProgram,
+	withoutWitnesses,
+	type FundingController
+} from './funding';
 import { FundingErrorCode as E, type FundingTerms } from './funding-types';
 import { signFundingOwnershipProof } from './funding-verify';
 import type { LightningStore } from './store';
@@ -143,6 +147,11 @@ export interface FundingWalletSnapshot extends FundingWalletRequest {
 	stage: FundingWalletStage;
 	inputs: OwnedAssetRecord[];
 	packets: VPacket[];
+	/**
+	 * The funding transaction as this wallet signed it. Signing binds
+	 * nothing: the peer is shown the transaction without its witnesses, and
+	 * the flow can be cancelled until the peer's commitment is on record.
+	 */
 	signedAnchor?: MsgTx;
 	fundingOutputs: AssetOutput[];
 }
@@ -645,7 +654,16 @@ export class FundingWallet {
 		flow.stage = 'signed';
 		this.save(flow);
 	}
-	/** Native open/accept negotiation must already have been persisted by the controller. */
+	/**
+	 * Funds and signs the transaction, and offers the peer its proofs. Native
+	 * open/accept negotiation must already have been persisted by the
+	 * controller.
+	 *
+	 * The proofs offered carry the transaction without its witnesses, as
+	 * tapd's do. The peer has signed no commitment at this point, so the
+	 * signed transaction stays here: it leaves through the controller's
+	 * `broadcast`, which waits for the peer's commitment.
+	 */
 	async fund(id: Buffer): Promise<FundingWalletSnapshot> {
 		return this.locked(hex(id), async () => {
 			const flow = this.load(id);
@@ -674,10 +692,8 @@ export class FundingWallet {
 			}
 			if (flow.stage !== 'signed-anchor')
 				fail(E.InvalidState, 'funding wallet is not ready to offer an anchor');
-			const outputs = this.suffixes(
-				flow,
-				provisionalBlock(decodeTx(unhex(flow.signedTx!)))
-			);
+			const shown = withoutWitnesses(decodeTx(unhex(flow.signedTx!)));
+			const outputs = this.suffixes(flow, provisionalBlock(shown), shown);
 			flow.fundingOutputs = hex(encodeAssetOutputList(outputs));
 			this.save(flow);
 			await this.cfg.funding.sendFundingCreated(id, {
@@ -808,13 +824,21 @@ export class FundingWallet {
 				(a.signatureScript.length &&
 					!a.signatureScript.equals(b.signatureScript)) ||
 				(anchors.has(formatOutPoint(a.prevOut)) && b.signatureScript.length) ||
-				(!b.witness.length && !b.signatureScript.length)
+				// A witness spend only: a signature in the script signature
+				// would change the transaction ID and could not be withheld.
+				!b.witness.length ||
+				(b.signatureScript.length > 0 &&
+					!nestedWitnessProgram(b.signatureScript))
 			)
 				fail(E.Conflict, 'signed funding input changed or is unsigned');
 		}
 		validateAnchorOutputs({ ...template, tx: signed }, this.packets(flow));
 	}
-	private suffixes(flow: Flow, block: AnchorBlock): AssetOutput[] {
+	private suffixes(
+		flow: Flow,
+		block: AnchorBlock,
+		finalTx: MsgTx = decodeTx(unhex(flow.signedTx!))
+	): AssetOutput[] {
 		const packets = this.packets(flow);
 		const commitments = createOutputCommitments(packets, {
 			noSTXOProofs: true
@@ -826,7 +850,7 @@ export class FundingWallet {
 				(output) => output.anchorOutputIndex === 0
 			);
 			const p = createProofSuffix({
-				finalTx: decodeTx(unhex(flow.signedTx!)),
+				finalTx,
 				template,
 				block,
 				vPkt: packet,
@@ -955,16 +979,37 @@ export class FundingWallet {
 			return this.get(id);
 		});
 	}
-	/** A persisted signed transaction is never unlocked by timeout or cancellation. */
-	async cancel(id: Buffer): Promise<FundingWalletSnapshot> {
+	/**
+	 * Gives the funding up and releases what it reserved. Allowed until the
+	 * peer's commitment is on record with the controller, whatever was
+	 * signed here: the peer was never shown a witness, so only this process
+	 * could publish the transaction. The host must see that its own engine
+	 * no longer can before it calls this. Once the peer committed, the
+	 * transaction may be published and the reservation stays until the
+	 * chain resolves it.
+	 */
+	async cancel(
+		id: Buffer,
+		reason = 'cancelled'
+	): Promise<FundingWalletSnapshot> {
 		return this.locked(hex(id), async () => {
 			const flow = this.load(id);
 			if (flow.stage === 'cancelled') return this.get(id);
-			if (flow.signedTx)
+			if (flow.stage === 'confirmed')
+				fail(E.InvalidState, 'a confirmed funding cannot be cancelled');
+			const known = this.cfg.funding
+				.list()
+				.some((item) => item.terms.pendingChannelId.equals(id));
+			if (known ? this.cfg.funding.committed(id) : !!flow.signedTx)
 				fail(
 					E.InvalidState,
-					'signed funding inputs must remain reserved until chain resolution'
+					known
+						? 'the peer committed to this funding: its inputs must remain reserved until chain resolution'
+						: 'a signed funding with no flow on record must remain reserved until chain resolution'
 				);
+			// Ended with the controller first: a commitment that arrives from
+			// here on is refused, so nothing can publish what is released.
+			if (known) await this.cfg.funding.giveUp(id, reason);
 			flow.stage = 'cancelling';
 			this.save(flow);
 			// Only this flow's reservations, and only what is still reserved.
