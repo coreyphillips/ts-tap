@@ -54,6 +54,11 @@ export const TapgardenErrorCode = {
 	/** A confirmation depth that is not a whole number of at least 1. */
 	InvalidConfirmations: 'ERR_TAPGARDEN_INVALID_CONFIRMATIONS',
 	/**
+	 * A Minter or Freighter was built with no network, or with a name that is
+	 * not a Taproot Assets network.
+	 */
+	UnknownNetwork: 'ERR_TAPGARDEN_UNKNOWN_NETWORK',
+	/**
 	 * The chain bridge resolved before the anchor transaction reached the
 	 * configured depth. The flow stays where it was and can be resumed.
 	 */

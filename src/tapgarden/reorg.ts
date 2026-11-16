@@ -1,3 +1,4 @@
+import { isTapNetwork, TapHrp, type TapNetwork } from '../address/params';
 import { TapError } from '../errors';
 import type { AnchorBlock } from '../proof/create';
 import {
@@ -12,13 +13,25 @@ import { TapgardenErrorCode } from './errors';
 import type { ChainBridge } from './interface';
 
 /**
- * Confirmations a flow waits for before it builds and delivers proofs: 6 on
- * any named public network, 1 on regtest or when no network is given.
+ * The network a flow was configured with. The address prefix, the activation
+ * height and the confirmation depth all follow it, so a flow given none, or
+ * a name it does not know, throws rather than guess.
  */
-export const defaultMinConfirmations = (network?: string): number =>
-	network === undefined || network === 'regtest' || network === 'simnet'
-		? 1
-		: 6;
+export const checkNetwork = (network: unknown): TapNetwork => {
+	if (!isTapNetwork(network))
+		throw new TapError(
+			TapgardenErrorCode.UnknownNetwork,
+			`network must be one of ${Object.keys(TapHrp).join(', ')}, not ${JSON.stringify(network) ?? 'undefined'}`
+		);
+	return network;
+};
+
+/**
+ * Confirmations a flow waits for before it builds and delivers proofs: 6 on
+ * a public network, 1 on regtest and simnet.
+ */
+export const defaultMinConfirmations = (network: TapNetwork): number =>
+	network === 'regtest' || network === 'simnet' ? 1 : 6;
 
 /** Proofs whose block has fewer confirmations than this are re-checked by the reorg pass. */
 export const DEFAULT_REORG_SAFE_DEPTH = 6;

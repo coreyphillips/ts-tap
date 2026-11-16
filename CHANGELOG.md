@@ -14,6 +14,19 @@ published yet; both packages are at 0.0.1 and marked private.
   dependency is the range `>=0.41.0 <0.43.0` in place of the exact 0.36.1.
   Its `bitcoinjs-lib` moves from 6.1.4 to Beignet's 6.1.10, which ends the
   audit exception for `GHSA-8vv3-6qpc-gpw6`.
+- Networks (breaking): `MinterConfig.network` and `FreighterConfig.network`
+  are required and typed as `address.TapNetwork` (`mainnet`, `testnet3`,
+  `testnet4`, `signet`, `regtest` or `simnet`). Both constructors throw
+  `ERR_TAPGARDEN_UNKNOWN_NETWORK` for a missing or unknown one. Before, a
+  flow built without a network never applied the activation rules, and a
+  freighter built without `hrp` used regtest's `taprt`. The address prefix
+  now follows the network unless `hrp` overrides it.
+  `createBeignetAdapter` takes `tapNetwork`, which a Beignet `testnet`
+  wallet must set to `testnet3` or `testnet4`; it threw nothing before and
+  treated every such wallet as testnet3, so a testnet4 wallet accepted
+  proofs tapd rejects. It throws `ERR_BEIGNET_NETWORK` when the choice is
+  missing or names a network the wallet is not on, and returns the network
+  it chose as `tap.network`. `defaultMinConfirmations` requires a network.
 - V2 receives: a fixed-amount receive that has only part of a payment's
   proofs now keeps them and fetches the rest on the next `receive()` or
   `resumeReceives()`. Before, it failed with `ERR_TAPFREIGHTER_INVALID_PROOF`

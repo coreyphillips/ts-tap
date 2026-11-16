@@ -38,6 +38,7 @@ import {
 	BeignetChain,
 	BeignetErrorCode,
 	MemoryKeyIndexStore,
+	resolveTapNetwork,
 	unwrap
 } from '../src';
 
@@ -61,6 +62,15 @@ const openWallet = async (network: Network): Promise<Wallet> =>
 		})
 	);
 
+const thrown = (fn: () => unknown): unknown => {
+	try {
+		fn();
+	} catch (error) {
+		return error;
+	}
+	throw new Error('accepted');
+};
+
 const rejection = async (pending: Promise<unknown>): Promise<unknown> => {
 	try {
 		await pending;
@@ -78,41 +88,71 @@ describe('createBeignetAdapter network mapping', function () {
 	this.timeout(30000);
 	const cases: {
 		network: Network;
+		tapNetwork?: tapAddress.TapNetwork;
+		is: tapAddress.TapNetwork;
 		hrp: string;
 		coinType: number;
 		activationHeight: number | undefined;
 	}[] = [
 		{
 			network: Network.bitcoin,
+			is: 'mainnet',
+			hrp: 'tapbc',
+			coinType: 0,
+			activationHeight: 971_750
+		},
+		{
+			network: Network.bitcoin,
+			tapNetwork: 'mainnet',
+			is: 'mainnet',
 			hrp: 'tapbc',
 			coinType: 0,
 			activationHeight: 971_750
 		},
 		{
 			network: Network.testnet,
+			tapNetwork: 'testnet3',
+			is: 'testnet3',
 			hrp: 'taptb',
 			coinType: 1,
 			activationHeight: 5_183_000
 		},
 		{
+			network: Network.testnet,
+			tapNetwork: 'testnet4',
+			is: 'testnet4',
+			hrp: 'taptb',
+			coinType: 1,
+			activationHeight: 157_000
+		},
+		{
 			network: Network.signet,
+			is: 'signet',
 			hrp: 'taptb',
 			coinType: 1,
 			activationHeight: 326_200
 		},
 		{
 			network: Network.regtest,
+			is: 'regtest',
 			hrp: 'taprt',
 			coinType: 1,
 			activationHeight: undefined
 		}
 	];
 	for (const c of cases) {
-		it(`maps ${c.network} to its address prefix, coin type and activation height`, async () => {
+		it(`maps ${c.network}${c.tapNetwork ? ` with tapNetwork ${c.tapNetwork}` : ''} to ${c.is}: its address prefix, coin type and activation height`, async () => {
 			const wallet = await openWallet(c.network);
 			try {
-				const tap = createBeignetAdapter(wallet);
+				const tap = createBeignetAdapter(
+					wallet,
+					c.tapNetwork ? { tapNetwork: c.tapNetwork } : {}
+				);
+				expect(tap.network).to.equal(c.is);
 				expect(tap.keys.coinType).to.equal(c.coinType);
+				expect(tap.minter.verifierContext().activationHeight).to.equal(
+					c.activationHeight
+				);
 				expect(tap.freighter.verifierContext().activationHeight).to.equal(
 					c.activationHeight
 				);
@@ -135,6 +175,57 @@ describe('createBeignetAdapter network mapping', function () {
 			}
 		});
 	}
+	it('refuses to guess which testnet a Beignet testnet wallet is on', async () => {
+		const wallet = await openWallet(Network.testnet);
+		try {
+			const error = thrown(() => createBeignetAdapter(wallet));
+			expect(isTapError(error, BeignetErrorCode.Network)).to.equal(true);
+			expect((error as Error).message).to.include('testnet3 or testnet4');
+			// An explicit height does not say which network either.
+			expect(
+				isTapError(
+					thrown(() =>
+						createBeignetAdapter(wallet, { activationHeight: 157_000 })
+					),
+					BeignetErrorCode.Network
+				)
+			).to.equal(true);
+		} finally {
+			await wallet.stop();
+		}
+	});
+	it('refuses a tapNetwork the wallet cannot be on, and a wallet network it does not know', () => {
+		const impossible: [string, tapAddress.TapNetwork][] = [
+			['bitcoin', 'testnet3'],
+			['bitcoin', 'regtest'],
+			['testnet', 'mainnet'],
+			['testnet', 'signet'],
+			['signet', 'testnet4'],
+			['regtest', 'mainnet'],
+			['regtest', 'simnet']
+		];
+		for (const [walletNetwork, tapNetwork] of impossible)
+			expect(
+				isTapError(
+					thrown(() => resolveTapNetwork(walletNetwork, tapNetwork)),
+					BeignetErrorCode.Network
+				),
+				`${walletNetwork} ${tapNetwork}`
+			).to.equal(true);
+		for (const unknown of ['testnet4', 'mainnet', '', 'toString'])
+			for (const tapNetwork of [undefined, 'mainnet'] as const)
+				expect(
+					isTapError(
+						thrown(() => resolveTapNetwork(unknown, tapNetwork)),
+						BeignetErrorCode.Network
+					),
+					unknown
+				).to.equal(true);
+		expect(resolveTapNetwork('bitcoin')).to.equal('mainnet');
+		expect(resolveTapNetwork('signet')).to.equal('signet');
+		expect(resolveTapNetwork('regtest')).to.equal('regtest');
+		expect(resolveTapNetwork('testnet', 'testnet4')).to.equal('testnet4');
+	});
 });
 
 describe('Beignet adapter coverage', function () {

@@ -13,7 +13,12 @@ export const BeignetErrorCode = {
 	 */
 	Fee: 'ERR_BEIGNET_FEE',
 	Chain: 'ERR_BEIGNET_CHAIN',
-	Timeout: 'ERR_BEIGNET_TIMEOUT'
+	Timeout: 'ERR_BEIGNET_TIMEOUT',
+	/**
+	 * The wallet's network does not say which Taproot Assets network it is
+	 * on, or `tapNetwork` names one the wallet cannot be on.
+	 */
+	Network: 'ERR_BEIGNET_NETWORK'
 } as const;
 
 export type BeignetErrorCode =

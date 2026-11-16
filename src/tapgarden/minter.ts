@@ -4,6 +4,7 @@ import {
 	WalletErrorCode,
 	type TapErrorCode
 } from '../errors';
+import type { TapNetwork } from '../address/params';
 import { assetId as idOf } from '../asset/commitment';
 import { decodeAsset, encodeAsset } from '../asset/codec';
 import { formatOutPoint, parseOutPoint } from '../asset/genesis';
@@ -57,6 +58,7 @@ import {
 	anchorMerkleProof,
 	buriedBlock,
 	checkDepth,
+	checkNetwork,
 	DEFAULT_REORG_SAFE_DEPTH,
 	defaultMinConfirmations
 } from './reorg';
@@ -117,9 +119,16 @@ export interface MinterConfig {
 	 * object or process can also reach should pass a lock that covers them.
 	 */
 	lock?: FlowLock;
-	/** Network name, for its activation height and confirmation depth. */
-	network?: string;
-	/** Overrides the network's activation height. */
+	/**
+	 * The network the wallet is on. It sets the activation height and the
+	 * confirmation depth, so the constructor throws UnknownNetwork without it.
+	 */
+	network: TapNetwork;
+	/**
+	 * Overrides the network's activation height, the block from which the
+	 * stricter transfer proof rules apply. Only for a chain whose height is
+	 * not in `proof.ACTIVATION_HEIGHTS`.
+	 */
 	activationHeight?: number;
 	/**
 	 * Confirmations the genesis transaction needs before proofs are built,
@@ -256,6 +265,7 @@ export class Minter {
 	private readonly safeDepth: number;
 
 	constructor(cfg: MinterConfig) {
+		checkNetwork(cfg.network);
 		this.cfg = cfg;
 		this.lock = cfg.lock ?? storesLock(cfg.stores);
 		this.depth = checkDepth(
@@ -568,8 +578,7 @@ export class Minter {
 	verifierContext(): VerifierContext {
 		const { chain, stores, network } = this.cfg;
 		const activationHeight =
-			this.cfg.activationHeight ??
-			(network ? networkActivationHeight(network) : undefined);
+			this.cfg.activationHeight ?? networkActivationHeight(network);
 		return {
 			headerVerifier: (h, height) => chain.verifyHeader(h, height),
 			groupVerifier: async (groupKey): Promise<void> => {

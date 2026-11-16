@@ -95,6 +95,7 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_BEIGNET_FEE` | `Fee` | A fee rate is not a finite sat/vB value above zero, or a fee rate or absolute fee is above the adapter's limit. |
 | `ERR_BEIGNET_CHAIN` | `Chain` |  |
 | `ERR_BEIGNET_TIMEOUT` | `Timeout` |  |
+| `ERR_BEIGNET_NETWORK` | `Network` | The wallet's network does not say which Taproot Assets network it is on, or `tapNetwork` names one the wallet cannot be on. |
 
 ## commitment
 
@@ -378,6 +379,7 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_TAPGARDEN_BATCH_CANCELLED` | `BatchCancelled` | The batch was cancelled and will never be minted. |
 | `ERR_TAPGARDEN_NOT_CANCELLABLE` | `NotCancellable` | The batch's genesis transaction is signed, so it may be on the network. |
 | `ERR_TAPGARDEN_INVALID_CONFIRMATIONS` | `InvalidConfirmations` | A confirmation depth that is not a whole number of at least 1. |
+| `ERR_TAPGARDEN_UNKNOWN_NETWORK` | `UnknownNetwork` | A Minter or Freighter was built with no network, or with a name that is not a Taproot Assets network. |
 | `ERR_TAPGARDEN_NOT_BURIED` | `NotBuried` | The chain bridge resolved before the anchor transaction reached the configured depth. The flow stays where it was and can be resumed. |
 
 ## tappsbt
