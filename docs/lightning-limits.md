@@ -90,14 +90,14 @@ Bitcoin payment into assets for someone else, or assets into an outgoing
 Bitcoin payment for someone else. The engine asks the wallet for no forward
 either: the host object hands it no hook for one.
 
-## One form of HTLC signatures
+## One form of HTLC signatures, and it is asked for
 
 Every asset channel is opened with its asset HTLC outputs signed the way
 tapd signs them. The engine has a second form of its own, fixed HTLC
 outputs, which it uses only with a peer that offers it too: no engine
 offers it yet, and no tapd knows it. Until one does, the engine opens a
-channel only with a peer the wallet allows the first form for, and the
-host object allows it for every peer unless it is told otherwise
+channel only with a peer the wallet allows the first form for, and a
+wallet that gives no answer opens and accepts no asset channel
 (`allowLegacyHtlcSignatures`).
 
 ## No sell quotes

@@ -235,6 +235,10 @@ const startHost = async (
 			'tap/ln/'
 		),
 		hrp: 'taprt',
+		// The engine offers no fixed HTLC outputs yet, so it opens a channel
+		// only with a peer the wallet allows the tapd form of HTLC signatures
+		// for. The two nodes of this example are each other's only peers.
+		allowLegacyHtlcSignatures: (): boolean => true,
 		fixedOutputFees: {
 			storage,
 			maxFeeSatoshis: 10_000n,

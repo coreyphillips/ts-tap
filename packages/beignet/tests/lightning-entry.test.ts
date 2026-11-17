@@ -94,7 +94,10 @@ describe('the asset Lightning host', () => {
 
 	const make = (
 		peers = connected(),
-		allowLegacyHtlcSignatures?: (peer: string) => boolean
+		// Every peer, as a wallet that opens channels on today's engine
+		// answers. `null` is a wallet that gives no answer.
+		allowLegacyHtlcSignatures:
+			((peer: string) => boolean) | null = (): boolean => true
 	): {
 		backend: FakeBackend;
 		fees: { maxFeeSatoshis: bigint };
@@ -271,17 +274,25 @@ describe('the asset Lightning host', () => {
 		expect(host.service()).to.equal(undefined);
 	});
 
-	it('allows the engine the tapd form of HTLC signatures, which is the only form there is', () => {
+	it('hands the engine an answer on the tapd form of HTLC signatures only when the wallet gives one', () => {
+		const none = make(connected(), null);
+		expect(
+			none.host.attachment.auxiliaryChannels.allowLegacyHtlcSignatures
+		).to.equal(undefined);
+		none.host.attachment.bind(none.node);
+		// The fake answers as the engine does: it offers no fixed HTLC
+		// outputs, so it opens no channel with a peer it has no answer for.
+		expect(
+			none.host.start(fakeWallet(), { fetchProvenance }).peerSupports(KEY)
+		).to.equal(false);
 		const { host, node } = make();
-		const hooks = host.attachment.auxiliaryChannels;
-		expect(hooks.allowLegacyHtlcSignatures?.(PEER)).to.equal(true);
+		expect(
+			host.attachment.auxiliaryChannels.allowLegacyHtlcSignatures?.(PEER)
+		).to.equal(true);
 		host.attachment.bind(node);
-		const service = host.start(fakeWallet(), { fetchProvenance });
-		// The fake answers as the engine does: no channel with a peer the
-		// host did not allow that form for.
-		expect(service.peerSupports(KEY)).to.equal(true);
-		node.hooks = { ...hooks, allowLegacyHtlcSignatures: undefined };
-		expect(service.peerSupports(KEY)).to.equal(false);
+		expect(
+			host.start(fakeWallet(), { fetchProvenance }).peerSupports(KEY)
+		).to.equal(true);
 	});
 
 	it('opens no channel with a peer the wallet does not allow that form for', async () => {

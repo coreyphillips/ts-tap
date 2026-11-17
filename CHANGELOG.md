@@ -5,13 +5,12 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
-- Asset Lightning, host object: the engine is handed
-  `allowLegacyHtlcSignatures`, which it asks before every asset channel
-  open while it and the peer have not both offered fixed HTLC outputs. No
-  engine offers those yet, so without the answer every open was refused
-  (`ERR_BEIGNET_LN_PEER_UNSUPPORTED`). Every peer is allowed unless
-  `createAssetLightningHost` is given
-  `allowLegacyHtlcSignatures(peerPubkey)`.
+- Asset Lightning, host object: `createAssetLightningHost` takes
+  `allowLegacyHtlcSignatures(peerPubkey)` and hands it to the engine, which
+  asks it before every asset channel open while it and the peer have not
+  both offered fixed HTLC outputs. No engine offers those yet, so a wallet
+  that gives no answer opens no asset channel
+  (`ERR_BEIGNET_LN_PEER_UNSUPPORTED`): there was no way to give one.
 - Asset Lightning, host object: `fixedOutputFeeStatus(forFeeSatoshis?)`
   hands through the engine's read of its fee coin pool, and an engine that
   refused its fee policy opens no channel:
