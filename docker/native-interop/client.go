@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
+	"flag"
 	"fmt"
 	"github.com/lightninglabs/taproot-assets/taprpc"
 	"github.com/lightninglabs/taproot-assets/taprpc/assetwalletrpc"
@@ -13,6 +15,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"io"
@@ -30,9 +33,15 @@ func output(message proto.Message) error {
 }
 
 func run() error {
-	if len(os.Args) != 2 {
+	// A daemon that checks macaroons, Lightning Terminal for one, is sent
+	// the macaroon at this path on every call. None is sent without it.
+	macaroonPath := flag.String("macaroon", os.Getenv("NATIVE_INTEROP_MACAROON"),
+		"macaroon file sent on every call (default $NATIVE_INTEROP_MACAROON)")
+	flag.Parse()
+	if flag.NArg() != 1 {
 		return fmt.Errorf("expected RPC method")
 	}
+	method := flag.Arg(0)
 	tls, err := credentials.NewClientTLSFromFile("/data/lnd/tls.cert", "localhost")
 	if err != nil {
 		return err
@@ -48,8 +57,16 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
+	if *macaroonPath != "" {
+		macaroon, err := os.ReadFile(*macaroonPath)
+		if err != nil {
+			return err
+		}
+		ctx = metadata.AppendToOutgoingContext(ctx, "macaroon",
+			hex.EncodeToString(macaroon))
+	}
 	client := tchrpc.NewTaprootAssetChannelsClient(conn)
-	switch os.Args[1] {
+	switch method {
 	case "track-payment":
 		var request routerrpc.TrackPaymentRequest
 		if err := protojson.Unmarshal(data, &request); err != nil {
@@ -298,7 +315,7 @@ func run() error {
 			}
 		}
 	default:
-		return fmt.Errorf("unknown method %q", os.Args[1])
+		return fmt.Errorf("unknown method %q", method)
 	}
 }
 

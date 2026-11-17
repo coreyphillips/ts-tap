@@ -7,11 +7,33 @@
 #
 # NATIVE_INTEROP_REPAIR_UPSTREAM=1 runs against the peer with the patches of
 # docker/native-interop/repairs applied, which advertises fixed HTLC
-# outputs. Each profile has a compose project and volumes of its own.
+# outputs. NATIVE_INTEROP_PEER=litd runs against Lightning Terminal
+# v0.17.11 as published, which checks macaroons. Each profile has a compose
+# project and volumes of its own.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 compose=(docker compose -f docker/native-interop/compose.yml)
-if [ "${NATIVE_INTEROP_REPAIR_UPSTREAM:-0}" = 1 ]; then
+peer="${NATIVE_INTEROP_PEER:-tapd}"
+case "$peer" in
+	tapd | litd) ;;
+	*)
+		echo "NATIVE_INTEROP_PEER is tapd or litd, not $peer" >&2
+		exit 2
+		;;
+esac
+# lncli and tapcli as the peer lets them in.
+lnd_auth=--no-macaroons
+tapd_auth=--no-macaroons
+if [ "$peer" = litd ]; then
+	if [ "${NATIVE_INTEROP_REPAIR_UPSTREAM:-0}" = 1 ]; then
+		echo "The repairs are to tapd-integrated, and litd is run as published" >&2
+		exit 2
+	fi
+	export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-ts-tap-native-interop-litd}"
+	compose+=(-f docker/native-interop/compose.litd.yml)
+	lnd_auth=--macaroonpath=/data/lnd/data/chain/bitcoin/regtest/admin.macaroon
+	tapd_auth=--macaroonpath=/data/tapd/data/regtest/admin.macaroon
+elif [ "${NATIVE_INTEROP_REPAIR_UPSTREAM:-0}" = 1 ]; then
 	export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-ts-tap-native-interop-repaired}"
 	compose+=(-f docker/native-interop/compose.repaired.yml)
 	export NATIVE_INTEROP_CSV_DELAY="${NATIVE_INTEROP_CSV_DELAY:-4}"
@@ -59,10 +81,10 @@ up=1
 field() {
 	node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>process.stdout.write(String(JSON.parse(d)[process.argv[1]])))' "$1"
 }
-lncli=("${compose[@]}" exec -T integrated lncli --lnddir=/data/lnd --network=regtest --no-macaroons)
+lncli=("${compose[@]}" exec -T integrated lncli --lnddir=/data/lnd --network=regtest "$lnd_auth")
 for proof_type in issuance transfer; do
 	"${compose[@]}" exec -T integrated tapcli --network=regtest --rpcserver=127.0.0.1:10009 \
-		--tlscertpath=/data/lnd/tls.cert --no-macaroons universe federation config global \
+		--tlscertpath=/data/lnd/tls.cert "$tapd_auth" universe federation config global \
 		--proof_type="$proof_type" --allow_insert=true --allow_export=true > /dev/null
 done
 LND_PUBKEY="$("${lncli[@]}" getinfo | field identity_pubkey)"
