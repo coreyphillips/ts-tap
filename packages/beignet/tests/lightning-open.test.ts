@@ -408,6 +408,39 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 	});
 	afterEach(() => restore());
 
+	describe('a funding the controller holds confirmed and the wallet does not', () => {
+		it('is confirmed by the wallet again on resume, once, with nothing published again', async () => {
+			const made = await handedOver();
+			// As a confirmation left it whose books failed after the controller
+			// had taken it: the controller active, the wallet's flow offered.
+			Object.assign(made.channel!.state, {
+				channelId: made.channel!.info.channelId,
+				fundingTxid: proof.proofOutPoint(FUNDED).hash,
+				remoteCommitmentSignature: Buffer.alloc(64, 1)
+			});
+			made.flow!.commitmentState = Buffer.from('state');
+			made.flow!.phase = 'active';
+			expect(made.held!.stage).to.equal('offered');
+			const confirms: Buffer[] = [];
+			innards(made.service).fundingWallet.confirm = async (
+				id: Buffer
+			): Promise<unknown> => {
+				confirms.push(id);
+				made.held!.stage = 'confirmed';
+				return made.held;
+			};
+			const published = made.published;
+			await made.service.resume();
+			await settle();
+			expect(confirms).to.deep.equal([ID]);
+			expect(made.published).to.equal(published);
+			// Confirmed in the books: a repeat drives nothing.
+			await made.service.resume();
+			await settle();
+			expect(confirms).to.deep.equal([ID]);
+		});
+	});
+
 	describe('the point of no return', () => {
 		it('is not this wallet signing: the open has not answered, the engine is shown the transaction without a witness, and nothing is binding', async () => {
 			const made = await handedOver();

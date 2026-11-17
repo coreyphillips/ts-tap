@@ -172,7 +172,10 @@ export interface ConfirmAssetFundingOptions extends AssetFundingProofOptions {
 	recovery: Pick<AssetRecoveryService, 'registerFunding'>;
 }
 
-/** Idempotent confirmation, watch-only provenance import and recovery registration. */
+/**
+ * Idempotent confirmation, watch-only provenance import and recovery
+ * registration. The controller takes the funding as confirmed last.
+ */
 export async function confirmAssetFunding(
 	options: ConfirmAssetFundingOptions
 ): Promise<ConfirmedAssetFunding> {
@@ -180,14 +183,17 @@ export async function confirmAssetFunding(
 		options.controller.get(options.pendingChannelId),
 		options
 	);
-	// Stores the flow's copy of an input that moved, as it moved here.
+	for (const file of result.files)
+		await options.freighter.importProof(file, undefined, result.groupProofs);
+	await options.recovery.registerFunding(options.channelId, result.files);
+	// Last: a host confirms a funding the controller holds active no
+	// further, so an import or a registration that failed is tried again.
+	// This also stores the flow's copy of an input that moved, as it moved
+	// here.
 	await options.controller.confirm(
 		options.pendingChannelId,
 		result.fundingOutputs,
 		options.chain
 	);
-	for (const file of result.files)
-		await options.freighter.importProof(file, undefined, result.groupProofs);
-	await options.recovery.registerFunding(options.channelId, result.files);
 	return result;
 }

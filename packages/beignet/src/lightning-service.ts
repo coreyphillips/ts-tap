@@ -2658,17 +2658,24 @@ export class AssetLightningService {
 			return fail(
 				'the engine holds a commitment for a funding that was given up'
 			);
+		// The controller holds the funding confirmed, and this wallet's books
+		// do not: a confirmation stopped between the two, as one before the
+		// books were written ahead of the controller could.
+		const unbooked =
+			flow.phase === 'active' &&
+			flow.initiator &&
+			this.walletFlow(id)?.stage === 'offered';
 		if (
 			state.channelId &&
 			state.fundingTxid &&
 			state.remoteCommitmentSignature &&
 			flow.fundingOutputs.length &&
-			flow.phase !== 'active'
+			(flow.phase !== 'active' || unbooked)
 		) {
 			// The peer committed, the engine holds the channel, and the funding
 			// is not confirmed yet: the same bytes go out again, so a funding
 			// the node never got out is not left.
-			if (flow.initiator)
+			if (flow.initiator && !unbooked)
 				await this.rebroadcastFunding(id).catch((error) =>
 					this.options.onError?.(error)
 				);
