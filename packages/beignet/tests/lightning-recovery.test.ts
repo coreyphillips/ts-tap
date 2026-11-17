@@ -399,7 +399,7 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 		service: AssetRecoveryService;
 		channelId: Buffer;
 		/** What the engine's monitor says of the channel. */
-		seen: { broadcast?: unknown };
+		seen: { broadcast?: unknown; tracked?: unknown[]; refused?: string[] };
 		aux: Record<string, unknown>;
 		put: (key: string, value: unknown) => void;
 		jobs: () => Job[];
@@ -413,7 +413,11 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 			localCommitments: new Map([[NUMBER, { customData: VIEW }]]),
 			remoteCommitments: new Map()
 		});
-		const seen: { broadcast?: unknown } = {};
+		const seen: {
+			broadcast?: unknown;
+			tracked?: unknown[];
+			refused?: string[];
+		} = {};
 		const errors: Error[] = [];
 		const service = new AssetRecoveryService({
 			store,
@@ -423,8 +427,11 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 						? { getFullState: () => channel.state }
 						: undefined,
 				getChannelMonitorState: (): unknown =>
-					seen.broadcast
-						? { commitmentBroadcast: seen.broadcast, trackedOutputs: [] }
+					seen.broadcast || seen.tracked
+						? {
+								commitmentBroadcast: seen.broadcast,
+								trackedOutputs: seen.tracked ?? []
+							}
 						: undefined,
 				listChannels: (): unknown[] => [{ channelId: channel.info.channelId }]
 			},
@@ -444,10 +451,20 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 								height: 121,
 								txMerkleProof: { nodes: [], bits: [] }
 							})
-						: new Promise(() => undefined),
+						: seen.refused?.includes(idOf(tx))
+							? Promise.reject(new Error('not on this chain'))
+							: new Promise(() => undefined),
 				verifyHeader: async (): Promise<void> => undefined
 			},
 			verifier: {},
+			// No asset of a superseded job is in the wallet in these tests.
+			stores: {
+				assets: {
+					listAssets: async (): Promise<unknown[]> => [],
+					putAsset: async (): Promise<void> => undefined
+				}
+			},
+			sweepRecheckMs: 20,
 			onError: (_id: Buffer, error: Error): void => {
 				errors.push(error);
 			}
@@ -558,5 +575,84 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 		const again = await made.service.recover(made.channelId);
 		expect(again.superseded).to.include(idOf(FORCED));
 		expect(of(idOf(FORCED)).status).to.equal('superseded');
+	});
+
+	it('ends the wait for a sweep the engine built twice as soon as the engine says the other one spent the output', async () => {
+		const made = rig();
+		const id = made.channelId.toString('hex');
+		const { SPEND_CONFIRMED } = native.chain.OutputStatus;
+		// Two sweeps of output 0 of the commitment: the one the engine built
+		// last, which can never confirm, and the one that did.
+		const sweep = (lockTime: number): proof.MsgTx => ({
+			...FORCED,
+			txIn: [
+				{
+					...FORCED.txIn[0],
+					prevOut: { hash: proof.txid(FORCED), index: 0 }
+				}
+			],
+			lockTime
+		});
+		const LOST = sweep(1),
+			WON = sweep(2);
+		const data = tapchannelmsg.encodeContractResolution({
+			firstLevelSweepPackets: [],
+			stxoLeaves: true,
+			spenderLeaves: true
+		});
+		const tracked = {
+			txid: idOf(FORCED),
+			outputIndex: 0,
+			sweepTxHex: proof.encodeTx(LOST).toString('hex'),
+			auxiliaryData: data
+		};
+		made.put(`channel/${id}`, {
+			version: 1,
+			channelId: id,
+			fundingKeys: ['none']
+		});
+		made.seen.tracked = [tracked];
+		// The pass that follows is not what this test is about.
+		made.seen.refused = [idOf(WON)];
+		const started = Date.now();
+		const waiting = made.service.recover(made.channelId);
+		await tick();
+		expect(made.jobs().map((job) => [job.txid, job.status])).to.deep.equal([
+			[idOf(LOST), 'pending']
+		]);
+		// The engine learns which transaction spent the output.
+		made.seen.tracked = [
+			{
+				...tracked,
+				status: SPEND_CONFIRMED,
+				resolutionTxid: idOf(WON),
+				auxiliarySweepAttempts: {
+					[idOf(LOST)]: {
+						transaction: tracked.sweepTxHex,
+						auxiliaryData: data
+					},
+					[idOf(WON)]: {
+						transaction: proof.encodeTx(WON).toString('hex'),
+						auxiliaryData: data
+					}
+				}
+			}
+		];
+		// The wait for the lost sweep would never end by itself.
+		const report = await waiting;
+		expect(Date.now() - started).to.be.below(5000);
+		expect(report.superseded).to.deep.equal([idOf(LOST)]);
+		const stored = new Map(made.jobs().map((job) => [job.txid, job]));
+		expect(stored.get(idOf(LOST))).to.include({
+			status: 'superseded',
+			replacement: idOf(WON)
+		});
+		// The one that spent the output is the work of the pass that follows.
+		expect(stored.get(idOf(WON))?.kind).to.equal('sweep');
+		expect([
+			...report.pending,
+			...report.completed,
+			...report.errors.map((e) => e.txid)
+		]).to.include(idOf(WON));
 	});
 });

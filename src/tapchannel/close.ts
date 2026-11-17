@@ -306,12 +306,18 @@ export const buildCooperativeCloseLayout = (
 			allocations.push(asset);
 		}
 		const remainder = output.bitcoinValue - (asset?.btcAmount ?? 0n);
-		// No Bitcoin output for what is dust by the channel's limit, or by
-		// the script's own whatever limit was handed in: a taproot output
-		// under 330 satoshis is in a transaction no node relays. A party
-		// with units keeps the amount on its asset output; one without is
-		// paid nothing.
-		if (remainder <= output.dustLimit || remainder < TAPROOT_DUST_SATS) {
+		// A party without units has a Bitcoin output if and only if its
+		// amount is at or above the channel's dust limit, the rule of an
+		// ordinary close. A party with units has one beside its asset
+		// output only when what is left is above the limit, and keeps it on
+		// the asset output otherwise: upstream's rule for that split, which
+		// the close layout vectors pin. Neither has one under 330 satoshis,
+		// whatever limit was handed in: a taproot output that small is in a
+		// transaction no node relays.
+		const dust = asset
+			? remainder <= output.dustLimit
+			: remainder < output.dustLimit;
+		if (dust || remainder < TAPROOT_DUST_SATS) {
 			if (asset) asset.btcAmount = output.bitcoinValue;
 			return { asset };
 		}

@@ -16,6 +16,50 @@ published yet; both packages are at 0.0.1 and marked private.
   ends in a request has run against an engine build. The upstream
   example's payment request was read against tapd's source at the pinned
   commit.
+- Asset Lightning, the Bitcoin side of a channel: every asset payment
+  carries 354 satoshis or more from the payer's side of the channel to the
+  payee's for good, so a side can run out of Bitcoin to pay with while it
+  holds units. `payInvoice` now refuses with the new
+  `ERR_BEIGNET_LN_CARRIER_UNFUNDED` before anything is reserved or sent,
+  with the missing satoshis in `details`; before, the engine's refusal
+  came back as a payment that failed with nothing to tell it by.
+  `createInvoice` refuses an invoice the peer has no Bitcoin left to pay
+  through with the new `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`. The entry
+  of `channels()` has `carrierSatoshis`, `spendableSatoshis`,
+  `sendablePayments`, `peerSpendableSatoshis` and `receivablePayments`.
+  Both refusals leave the quote usable.
+
+- Asset Lightning: `payInvoice` and `createInvoice` refuse with
+  `ERR_BEIGNET_LN_PEER_OFFLINE` when the peer went away after the quote
+  was given, before anything is written or sent. A payment made then used
+  to end as one that failed. The quote stays usable.
+
+- Asset Lightning, recovery: the wait for a sweep's confirmation ends when
+  the engine says another transaction spent the output. The engine can
+  build a sweep of one output twice; the second cannot confirm, and
+  `recovery.resume()` used to wait for it until the chain wait ran out,
+  which held back the report of the whole channel. The service now reads
+  the engine's record again every `sweepRecheckMs` (2 seconds by default)
+  while a sweep waits.
+
+- `npm run regtest:lightning`: the step of the revoked commitment with an
+  HTLC output asserts that the output was taken by the revocation key
+  within a few blocks and that the units are at that transaction. Three
+  more things run: the swept units of the force close are sent on and the
+  Bitcoin of their outputs is checked to be back in the Bitcoin wallets, a
+  channel is force closed by the payee with two HTLCs in flight, and a
+  channel with little Bitcoin on the peer's side is paid over until that
+  side cannot carry a payment. `LIGHTNING_REGTEST_RECORD` names a
+  directory to write every kind of sweep into, as the engine asked for it
+  and as the provider answered.
+
+- Asset Lightning, cooperative close: a side without units has an output
+  if and only if its amount is at or above the channel's dust limit and at
+  or above 330 satoshis. An amount of exactly the limit is paid now, as an
+  ordinary close pays it; before, it was left out. The split of a side
+  with units between its asset output and a Bitcoin output is upstream's
+  and has not changed.
+
 - Asset Lightning, funding: an open asked for again with the same pending
   channel ID, peer, assets and fee rate is no longer refused with
   "funding wallet terms changed". The funding wallet compared the saved

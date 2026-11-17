@@ -16,13 +16,13 @@
 import assert from 'assert/strict';
 import net from 'net';
 import { createHash, randomBytes } from 'crypto';
-import { mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { generateMnemonic, type Wallet } from 'beignet';
 import * as native from 'beignet/lightning';
-import { address, networks } from 'bitcoinjs-lib';
-import { asset, proof, tapgarden } from 'ts-tap';
+import { address, networks, Transaction } from 'bitcoinjs-lib';
+import { asset, proof, tapfreighter, tapgarden } from 'ts-tap';
 import { unwrap, type BeignetAdapter } from '@ts-tap/beignet';
 import {
 	assetLightningSupport,
@@ -34,6 +34,7 @@ import {
 } from '@ts-tap/beignet/lightning';
 import {
 	bitcoin,
+	COURIER_URI,
 	configureTapd,
 	connectAdapter,
 	makeWallet,
@@ -308,6 +309,7 @@ export const startHost = async (
 			noted(name)(new Error(`${error.code}: ${error.message}`));
 	});
 	host.attachment.bind(node);
+	watch(name, wallet, host);
 	await until(
 		`${name} chain initialization`,
 		() => node.getCurrentBlockHeight() > 0
@@ -335,6 +337,260 @@ export const startHost = async (
 		destination,
 		extra
 	};
+};
+const VERBOSE = process.env.LIGHTNING_REGTEST_VERBOSE === '1';
+/**
+ * A directory to write every kind of sweep the engine asks for into, once
+ * each, as the engine asked it and as the provider answered: what the
+ * adapter's tests of the sweep kinds replay. Not set in the gate.
+ */
+const RECORD = process.env.LIGHTNING_REGTEST_RECORD;
+const say = (line: string): void => {
+	if (VERBOSE) console.log(line);
+};
+/** What the engine hands the provider to prepare a sweep with. */
+interface SweepAsked {
+	state: Record<string, unknown>;
+	side: string;
+	commitmentNumber: bigint;
+	transaction: Transaction;
+	inputs: { kind: string; transactionInputIndex: number; htlcId?: bigint }[];
+	sign(request: unknown): unknown;
+}
+interface SweepAnswered {
+	outputScripts: ReadonlyMap<number, Buffer>;
+	customData?: Buffer;
+}
+/** A value of the engine's as JSON: integers, bytes, maps and transactions by a tag. */
+const plain = (value: unknown, above: object[] = []): unknown => {
+	if (typeof value === 'bigint') return { $n: value.toString() };
+	if (typeof value === 'function') return undefined;
+	if (!value || typeof value !== 'object') return value;
+	if (value instanceof Uint8Array)
+		return { $b: Buffer.from(value).toString('hex') };
+	if (above.includes(value)) return undefined;
+	const under = [...above, value];
+	if (value instanceof Map)
+		return {
+			$m: [...value].map(([key, item]) => [
+				plain(key, under),
+				plain(item, under)
+			])
+		};
+	if (value instanceof Set)
+		return { $s: [...value].map((item) => plain(item, under)) };
+	if (Array.isArray(value)) return value.map((item) => plain(item, under));
+	const tx = value as { toHex?: () => string; ins?: unknown };
+	if (typeof tx.toHex === 'function' && Array.isArray(tx.ins))
+		return { $tx: tx.toHex() };
+	return Object.fromEntries(
+		Object.entries(value)
+			.map(([key, item]) => [key, plain(item, under)])
+			.filter(([, item]) => item !== undefined)
+	);
+};
+/**
+ * Prepares a sweep and writes down what it took: the parts of the channel
+ * state the provider read, each signature it asked the engine for, and its
+ * answer.
+ */
+const recorded = (
+	context: SweepAsked,
+	prepare: (context: SweepAsked) => SweepAnswered
+): SweepAnswered => {
+	const touched = new Set<string>();
+	const secrets: [string, string | null][] = [];
+	const signed: unknown[] = [];
+	const answer = prepare({
+		...context,
+		state: new Proxy(context.state, {
+			ownKeys: (target): (string | symbol)[] => {
+				for (const key of Object.keys(target)) touched.add(key);
+				return Reflect.ownKeys(target);
+			},
+			get: (target, key): unknown => {
+				const value = Reflect.get(target, key) as unknown;
+				if (typeof key !== 'string') return value;
+				touched.add(key);
+				if (key !== 'shaChainStore' || !value) return value;
+				const store = value as {
+					getSecret(index: bigint): Buffer | undefined;
+				};
+				return new Proxy(store, {
+					get: (inner, name): unknown => {
+						if (name === 'getSecret')
+							return (index: bigint): Buffer | undefined => {
+								const secret = inner.getSecret(index);
+								secrets.push([
+									String(index),
+									secret ? Buffer.from(secret).toString('hex') : null
+								]);
+								return secret;
+							};
+						const member = Reflect.get(inner, name) as unknown;
+						return typeof member === 'function'
+							? (member as (...args: unknown[]) => unknown).bind(inner)
+							: member;
+					}
+				});
+			}
+		}),
+		sign: (request: unknown): unknown => {
+			const signature = context.sign(request);
+			signed.push(plain({ request, signature }));
+			return signature;
+		}
+	});
+	const file = join(
+		RECORD!,
+		`${context.side}-${context.inputs.map((input) => input.kind).join('+')}.json`
+	);
+	if (!existsSync(file)) {
+		mkdirSync(RECORD!, { recursive: true });
+		writeFileSync(
+			file,
+			JSON.stringify({
+				...(plain({ ...context, state: undefined, sign: undefined }) as object),
+				state: Object.fromEntries(
+					[...touched].map((key) => [
+						key,
+						key === 'shaChainStore'
+							? { $sha: secrets }
+							: plain(context.state[key])
+					])
+				),
+				signed,
+				answer: plain({
+					outputScripts: [...answer.outputScripts],
+					customData: answer.customData
+				})
+			})
+		);
+	}
+	return answer;
+};
+const watched = new WeakSet<object>();
+/**
+ * With `LIGHTNING_REGTEST_VERBOSE=1`: every transaction a wallet hands to
+ * the chain, with the node's own reason when it is refused, and every sweep
+ * the engine asks the provider about, with what the provider answered.
+ */
+const watch = (name: string, wallet: Wallet, host: unknown): void => {
+	if (!VERBOSE && !RECORD) return;
+	const electrum = wallet.electrum as unknown as {
+		broadcastTransaction(request: {
+			rawTx: string;
+		}): Promise<{ isErr(): boolean; error?: unknown }>;
+	};
+	if (VERBOSE && !watched.has(electrum)) {
+		watched.add(electrum);
+		const send = electrum.broadcastTransaction.bind(electrum);
+		electrum.broadcastTransaction = async (
+			request
+		): Promise<{ isErr(): boolean; error?: unknown }> => {
+			const result = await send(request);
+			const id = Transaction.fromHex(request.rawTx).getId();
+			if (!result.isErr()) console.log(`   ${name} broadcast ${id}`);
+			else {
+				const why = await bitcoin<unknown>('testmempoolaccept', [
+					[request.rawTx]
+				]).catch((error: unknown) => String(error));
+				console.log(
+					`   ${name} broadcast of ${id} refused: ${String(result.error)}\n` +
+						`      node: ${JSON.stringify(why)}\n      raw: ${request.rawTx}`
+				);
+			}
+			return result;
+		};
+	}
+	const provider = (
+		host as {
+			attachment: {
+				auxiliaryChannels: {
+					provider: {
+						prepareSweep(context: SweepAsked): SweepAnswered;
+					};
+				};
+			};
+		}
+	).attachment.auxiliaryChannels.provider;
+	const prepare = provider.prepareSweep.bind(provider);
+	provider.prepareSweep = (context): SweepAnswered => {
+		const asked =
+			`${context.side} commitment ${context.commitmentNumber}, ` +
+			context.inputs
+				.map((input) => {
+					const vin = context.transaction.ins[input.transactionInputIndex];
+					return `${input.kind}${
+						input.htlcId === undefined ? '' : ` of HTLC ${input.htlcId}`
+					} at ${Buffer.from(vin.hash).reverse().toString('hex')}:${vin.index}`;
+				})
+				.join(', ') +
+			`, outputs of ${context.transaction.outs
+				.map((out) => String(out.value))
+				.join('/')} sat`;
+		try {
+			const answer = RECORD ? recorded(context, prepare) : prepare(context);
+			say(
+				`   ${name} sweep asked: ${asked}; answered ${[...answer.outputScripts]
+					.map(([index, script]) => `${index}: ${script.toString('hex')}`)
+					.join(', ')}`
+			);
+			return answer;
+		} catch (error) {
+			say(
+				`   ${name} sweep asked: ${asked}; refused: ${
+					error instanceof Error ? error.message : String(error)
+				}`
+			);
+			throw error;
+		}
+	};
+};
+/** One output of a transaction, and what spent it. */
+interface Spend {
+	vout: number;
+	satoshis: number;
+	script: string;
+	/** The transaction that spent it, how many blocks after, and its witness. */
+	spender?: string;
+	blocks?: number;
+	witness?: string[];
+}
+/** What became of each output of a transaction broadcast after block `from`. */
+const spendsOf = async (rawTx: string, from: number): Promise<Spend[]> => {
+	const tx = Transaction.fromHex(rawTx);
+	const id = tx.getId();
+	const outputs: Spend[] = tx.outs.map((out, vout) => ({
+		vout,
+		satoshis: Number(out.value),
+		script: Buffer.from(out.script).toString('hex')
+	}));
+	let confirmed: number | undefined;
+	const tip = await bitcoin<number>('getblockcount');
+	for (let height = from + 1; height <= tip; height++) {
+		const block = await bitcoin<{
+			tx: {
+				txid: string;
+				vin: { txid?: string; vout?: number; txinwitness?: string[] }[];
+			}[];
+		}>('getblock', [await bitcoin<string>('getblockhash', [height]), 2]);
+		for (const candidate of block.tx) {
+			if (candidate.txid === id) confirmed = height;
+			for (const vin of candidate.vin)
+				if (
+					vin.txid === id &&
+					vin.vout !== undefined &&
+					confirmed !== undefined
+				)
+					Object.assign(outputs[vin.vout], {
+						spender: candidate.txid,
+						blocks: height - confirmed,
+						witness: vin.txinwitness ?? []
+					});
+		}
+	}
+	return outputs;
 };
 export const stopHost = (host: Host): void => {
 	host.host.close();
@@ -374,6 +630,90 @@ export const assetBalance = async (host: Host, id: Buffer): Promise<bigint> =>
 	(await host.adapter.freighter.listBalances()).find(
 		(balance) => balance.assetId === id.toString('hex')
 	)?.balance ?? 0n;
+/**
+ * The anchor outputs a wallet holds assets at, of one asset or of all, each
+ * with the Bitcoin the chain says it holds.
+ */
+const anchorsOf = async (
+	host: Host,
+	id?: Buffer
+): Promise<{ outPoint: string; units: bigint; satoshis: bigint }[]> => {
+	const found: { outPoint: string; units: bigint; satoshis: bigint }[] = [];
+	for (const utxo of await host.adapter.freighter.listUtxos()) {
+		const held = utxo.assets.filter(
+			(item) => !id || item.assetId === id.toString('hex')
+		);
+		if (!held.length) continue;
+		const [txid, index] = utxo.outPoint.split(':');
+		const out = await bitcoin<{ value: number } | null>('gettxout', [
+			txid,
+			Number(index)
+		]);
+		assert(
+			out,
+			`${host.name} holds a record at ${utxo.outPoint}, which is spent`
+		);
+		found.push({
+			outPoint: utxo.outPoint,
+			units: held.reduce((sum, item) => sum + item.amount, 0n),
+			satoshis: BigInt(Math.round(out.value * 1e8))
+		});
+	}
+	return found;
+};
+/**
+ * Sends units of an asset on, on chain, to an address of `to` that `to`
+ * has not looked at yet. `released` is the Bitcoin that left the sender's
+ * asset outputs, and `returned` what of it came back to the sender's
+ * Bitcoin wallet.
+ */
+const sendOn = async (
+	from: Host,
+	to: Host,
+	genesis: ReturnType<typeof asset.decodeAsset>['genesis'],
+	amount: bigint,
+	// Of a grouped asset: its address commits to the group.
+	groupKey?: Buffer
+): Promise<{
+	to: Host;
+	receive: Awaited<ReturnType<BeignetAdapter['freighter']['createAddress']>>;
+	anchorTxid: string;
+	released: bigint;
+	returned: bigint;
+	/** The miner fee, as the wallet said it when it funded the transfer. */
+	fee: bigint;
+}> => {
+	unwrap(await from.wallet.refreshWallet({}));
+	const walletBefore = BigInt(from.wallet.getBalance());
+	const lockedBefore = await from.adapter.tapLockedSats();
+	const receive = await to.adapter.freighter.createAddress({
+		genesis,
+		amount,
+		version: 1,
+		...(groupKey ? { groupKey } : {}),
+		proofCourierAddr: COURIER_URI
+	});
+	const parcel = await from.adapter.freighter.send({
+		addresses: [receive],
+		feeRate: 1
+	});
+	await mine();
+	const sent = await from.adapter.freighter.advance(parcel.id);
+	assert.equal(sent.state, tapfreighter.SendState.Complete);
+	unwrap(await from.wallet.refreshWallet({}));
+	const transfer = (await from.adapter.freighter.listTransfers()).find(
+		(item) => item.id === parcel.id
+	);
+	assert(transfer?.anchorTxid, 'the transfer has no anchor transaction');
+	return {
+		to,
+		receive,
+		anchorTxid: transfer.anchorTxid,
+		fee: BigInt(sent.fee ?? '0'),
+		returned: BigInt(from.wallet.getBalance()) - walletBefore,
+		released: lockedBefore - (await from.adapter.tapLockedSats())
+	};
+};
 export const view = (
 	host: Host,
 	channelId: Buffer
@@ -438,15 +778,17 @@ const stateOf = (host: Host, channelId: Buffer): string => {
 const open = async (
 	left: Host,
 	right: Host,
-	assetId: Buffer
+	assetId: Buffer,
+	// The Bitcoin of the channel and how much of it starts on the peer's side.
+	terms: { fundingSatoshis?: bigint; pushMsat?: bigint } = {}
 ): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> => {
 	unwrap(await left.wallet.refreshWallet({}));
 	const opened = await left.service.openChannel({
 		pendingChannelId: randomBytes(32),
 		peer: nodeKey(right),
 		assets: [{ assetId, amount: CHANNEL_UNITS }],
-		fundingSatoshis: 2_000_000n,
-		pushMsat: 500_000_000n,
+		fundingSatoshis: terms.fundingSatoshis ?? 2_000_000n,
+		pushMsat: terms.pushMsat ?? 500_000_000n,
 		feeRate: 1,
 		maxFee: 10_000n
 	});
@@ -618,13 +960,26 @@ const recovered = async (
 		}
 	})();
 	const held = new Map<string, bigint>();
+	const told = new Map<string, string>();
 	try {
 		await until(
 			label,
 			async () => {
 				for (const [host] of expected) {
 					await host.service.resume();
-					await host.service.recovery.resume(channelId);
+					const reports = await host.service.recovery.resume(channelId);
+					if (VERBOSE)
+						for (const report of reports) {
+							const said = JSON.stringify(
+								{ errors: report.errors, superseded: report.superseded },
+								(_key, value: unknown) =>
+									typeof value === 'bigint' ? value.toString() : value
+							);
+							if (said !== told.get(host.name)) {
+								told.set(host.name, said);
+								console.log(`   ${host.name} recovery: ${said}`);
+							}
+						}
 				}
 				for (const [host] of expected)
 					held.set(host.name, await assetBalance(host, assetId));
@@ -856,46 +1211,169 @@ const main = async (): Promise<void> => {
 			);
 			await verifiedByTapd(alice, groupedId);
 			assert.equal(await verifiedByTapd(bob, groupedId), 1);
+			// Where the Bitcoin of the channel went. The sweep of a side with
+			// units puts the whole of that side's Bitcoin on the asset output:
+			// bob's 500,000 pushed satoshis, and the rest of the 2,000,000 on
+			// alice's. The records carry those outputs at their real value,
+			// and a send of the units gives back what is above the new anchor
+			// output to the Bitcoin wallet, as change.
+			for (const host of [alice, bob]) {
+				const onChain = (await anchorsOf(host)).reduce(
+					(sum, anchor) => sum + anchor.satoshis,
+					0n
+				);
+				const recordedSats = await host.adapter.tapLockedSats();
+				console.log(
+					`   ${host.name} holds the grouped units at ${(
+						await anchorsOf(host, groupedId)
+					)
+						.map(
+							(anchor) => `${anchor.units} units with ${anchor.satoshis} sat`
+						)
+						.join(
+							', '
+						)}; its records say ${recordedSats} sat are with its assets and the chain says ${onChain}`
+				);
+				assert.equal(
+					recordedSats,
+					onChain,
+					`${host.name}'s records do not carry the real value of its anchor outputs`
+				);
+			}
+			const bobAt = await anchorsOf(bob, groupedId);
+			assert.equal(bobAt.length, 1);
+			assert(
+				bobAt[0].satoshis > 400_000n,
+				`bob's swept output holds ${bobAt[0].satoshis} sat, not his side of the channel`
+			);
+			const aliceAt = await anchorsOf(alice, groupedId);
+			assert(
+				aliceAt.some((anchor) => anchor.satoshis > 1_400_000n),
+				"none of alice's outputs holds her side of the channel"
+			);
+			const groupedGenesis = asset.decodeAsset(
+				Buffer.from(grouped.asset, 'hex')
+			).genesis;
+			// Each sends everything it holds, which is what it swept, before
+			// either looks at what it was sent.
+			const sends = [
+				{
+					from: bob,
+					amount: 50n,
+					sent: await sendOn(bob, alice, groupedGenesis, 50n, groupKey)
+				},
+				{
+					from: alice,
+					amount: GROUPED_UNITS - 50n,
+					sent: await sendOn(
+						alice,
+						bob,
+						groupedGenesis,
+						GROUPED_UNITS - 50n,
+						groupKey
+					)
+				}
+			];
+			for (const { from, amount, sent } of sends) {
+				await sent.to.adapter.freighter.receive(sent.receive);
+				const anchored = (await anchorsOf(sent.to, groupedId))
+					.filter((anchor) => anchor.outPoint.startsWith(`${sent.anchorTxid}:`))
+					.reduce((sum, anchor) => sum + anchor.satoshis, 0n);
+				const rest = sent.released - sent.returned - anchored;
+				console.log(
+					`   ${from.name} sent its ${amount} swept units on in ${sent.anchorTxid}: ${sent.released} sat left its asset outputs, ${sent.returned} came back to its Bitcoin wallet, ${anchored} are with the receiver's output, ${sent.fee} were the miner fee, and ${rest - sent.fee} are in an output of its own that holds no units`
+				);
+				assert(
+					sent.released > 400_000n,
+					`${from.name}'s send did not spend its swept output`
+				);
+				assert(
+					rest >= 0n && rest <= 3_000n,
+					`${from.name} did not get the Bitcoin of its swept output back: ${rest} sat are unaccounted for`
+				);
+			}
+			assert.equal(await assetBalance(alice, groupedId), 50n);
+			assert.equal(await assetBalance(bob, groupedId), GROUPED_UNITS - 50n);
+			await verifiedByTapd(alice, groupedId);
+			await verifiedByTapd(bob, groupedId);
+			// Not the gate: units whose histories reach one funding output
+			// through the records of both sides, spent in one transfer.
+			if (process.env.LIGHTNING_REGTEST_MIXED_SEND === '1')
+				try {
+					const back = await sendOn(alice, bob, groupedGenesis, 50n, groupKey);
+					await bob.adapter.freighter.receive(back.receive);
+					const all = await sendOn(
+						bob,
+						alice,
+						groupedGenesis,
+						GROUPED_UNITS,
+						groupKey
+					);
+					await alice.adapter.freighter.receive(all.receive);
+					console.log(
+						'   A transfer of units from both sides of the channel was delivered.'
+					);
+					const again = await sendOn(
+						alice,
+						bob,
+						groupedGenesis,
+						GROUPED_UNITS - 50n,
+						groupKey
+					);
+					await bob.adapter.freighter.receive(again.receive);
+				} catch (error) {
+					const said = error as {
+						code?: string;
+						message?: string;
+						details?: unknown;
+					};
+					console.log(
+						`   A transfer of units from both sides of the channel ended as ${said.code}: ${said.message} ${JSON.stringify(said.details)}`
+					);
+					throw error;
+				}
 			console.log(
-				'5. Force close of a grouped channel with an HTLC in flight was swept, and tapd verified every grouped proof.'
+				'5. Force close of a grouped channel with an HTLC in flight was swept, tapd verified every grouped proof, and the swept units were sent on with the Bitcoin of their outputs back in the Bitcoin wallets.'
 			);
 		}
 
 		// 6. A revoked commitment is punished.
-		const bobHeld = await assetBalance(bob, assetId);
-		const third = await open(alice, bob, assetId);
-		await pay(alice, bob, third.channelId, { assetId }, 100n);
-		const revoked = bob.node.getRawChannel(third.channelId)!;
-		const plan = revoked.prepareForceClose(revoked.getSigner());
-		assert(plan.commitmentTx, `no commitment to keep: ${plan.error}`);
-		// Bob pays 60 units back, which revokes the commitment kept above:
-		// the one in which he still holds 100.
-		await pay(bob, alice, third.channelId, { assetId }, 60n);
-		const before = await assetBalance(alice, assetId);
-		const breach = await bitcoin<string>('sendrawtransaction', [
-			plan.commitmentTx.toString('hex')
-		]);
-		// Everything in the channel is alice's now, bob's 40 included.
-		await timed('justice for the revoked commitment', () =>
-			recovered(
-				'justice for the revoked commitment',
-				third.channelId,
-				assetId,
-				[[alice, before + CHANNEL_UNITS]]
-			)
-		);
-		await verifiedByTapd(alice, assetId);
-		assert.equal(await assetBalance(bob, assetId), bobHeld);
-		console.log(
-			`6. The revoked commitment ${breach} was punished, and tapd verified the proofs.`
-		);
+		if (FROM <= 6) {
+			const bobHeld = await assetBalance(bob, assetId);
+			const third = await open(alice, bob, assetId);
+			await pay(alice, bob, third.channelId, { assetId }, 100n);
+			const revoked = bob.node.getRawChannel(third.channelId)!;
+			const plan = revoked.prepareForceClose(revoked.getSigner());
+			assert(plan.commitmentTx, `no commitment to keep: ${plan.error}`);
+			// Bob pays 60 units back, which revokes the commitment kept above:
+			// the one in which he still holds 100.
+			await pay(bob, alice, third.channelId, { assetId }, 60n);
+			const before = await assetBalance(alice, assetId);
+			const breach = await bitcoin<string>('sendrawtransaction', [
+				plan.commitmentTx.toString('hex')
+			]);
+			// Everything in the channel is alice's now, bob's 40 included.
+			await timed('justice for the revoked commitment', () =>
+				recovered(
+					'justice for the revoked commitment',
+					third.channelId,
+					assetId,
+					[[alice, before + CHANNEL_UNITS]]
+				)
+			);
+			await verifiedByTapd(alice, assetId);
+			assert.equal(await assetBalance(bob, assetId), bobHeld);
+			console.log(
+				`6. The revoked commitment ${breach} was punished, and tapd verified the proofs.`
+			);
+		}
 
 		// 7. A channel force closed with an HTLC in flight that its payee
 		// claims on the chain. Bob holds the HTLC of an invoice whose
 		// preimage he knows. Alice closes on her own commitment, and bob
 		// settles: the 40 units are his by a spend of the HTLC output, which
 		// his fee coins pay for.
-		{
+		if (FROM <= 7) {
 			const aliceHad = await assetBalance(alice, assetId);
 			const bobHad = await assetBalance(bob, assetId);
 			const fourth = await timed('open, for a claim by preimage', () =>
@@ -942,7 +1420,7 @@ const main = async (): Promise<void> => {
 		// output included. Bob keeps the commitment in which he holds 100
 		// units and 40 more are in flight to him, then gives the HTLC up,
 		// which revokes it.
-		{
+		if (FROM <= 8) {
 			const bobHad = await assetBalance(bob, assetId);
 			const fifth = await timed(
 				'open, for a revoked commitment with an HTLC',
@@ -967,6 +1445,7 @@ const main = async (): Promise<void> => {
 				})
 			);
 			const had = await assetBalance(alice, assetId);
+			const from = await bitcoin<number>('getblockcount');
 			const spent = await bitcoin<string>('sendrawtransaction', [
 				old.commitmentTx.toString('hex')
 			]);
@@ -982,10 +1461,259 @@ const main = async (): Promise<void> => {
 						[[alice, had + CHANNEL_UNITS]]
 					)
 			);
+			const outputs = await spendsOf(old.commitmentTx.toString('hex'), from);
+			for (const output of outputs)
+				console.log(
+					`   output ${output.vout} of the revoked commitment, ${output.satoshis} sat to ${output.script}: ` +
+						(output.spender
+							? `spent ${output.blocks} blocks later by ${output.spender}, witness of ${
+									output.witness!.length
+								} (${output.witness!.map((item) => item.length / 2).join('/')} bytes)`
+							: 'unspent')
+				);
+			// The HTLC output is the one that is neither an anchor of 330
+			// satoshis nor a balance. A penalty takes it by the revocation
+			// key: one signature and nothing else, where a claim by timeout or
+			// by preimage shows a script and a control block. It has to come
+			// within a few blocks, and not after the HTLC has expired.
+			const htlcOutputs = outputs.filter(
+				(output) => output.satoshis > 330 && output.satoshis < 1_000
+			);
+			assert.equal(
+				htlcOutputs.length,
+				1,
+				'the revoked commitment does not have one HTLC output'
+			);
+			const [htlc] = htlcOutputs;
+			assert(
+				htlc.spender,
+				'the HTLC output of the revoked commitment is unspent'
+			);
+			assert(
+				htlc.blocks! <= 6,
+				`the HTLC output was spent ${htlc.blocks} blocks after the commitment: no penalty takes that long`
+			);
+			assert.equal(
+				htlc.witness!.length === 1 &&
+					[64, 65].includes(htlc.witness![0].length / 2),
+				true,
+				`the HTLC output was not spent by the revocation key: its witness has ${htlc.witness!.length} items`
+			);
+			for (const output of outputs.filter((item) => item.satoshis >= 1_000))
+				assert(
+					output.spender && output.blocks! <= 6,
+					`output ${output.vout} of the revoked commitment was not swept within a few blocks`
+				);
+			// The 40 units of the HTLC are alice's at the penalty transaction.
+			const taken = (await anchorsOf(alice, assetId)).find((anchor) =>
+				anchor.outPoint.startsWith(`${htlc.spender}:`)
+			);
+			assert.equal(
+				taken?.units,
+				40n,
+				`alice does not hold the 40 units at the penalty ${htlc.spender}`
+			);
 			await verifiedByTapd(alice, assetId);
 			assert.equal(await assetBalance(bob, assetId), bobHad);
+			const penalty = `${htlc.spender}, ${htlc.blocks} blocks after the commitment`;
 			console.log(
-				`8. The revoked commitment ${spent}, with an HTLC output, was punished, the HTLC output included, and tapd verified the proofs.`
+				`8. The revoked commitment ${spent} was punished: its HTLC output was taken by the revocation key in ${penalty}, the 40 units are alice's there, and tapd verified the proofs.`
+			);
+		}
+
+		// 9. The Bitcoin side of a channel. Every asset payment carries a
+		// few hundred satoshis from the payer's side to the payee's for
+		// good, so a side can run out of Bitcoin to pay with while it still
+		// holds units. A channel as a wallet opens one for a peer that
+		// brings no Bitcoin: 100,000 satoshis, of which the peer is given
+		// its reserve and two carriers.
+		if (FROM <= 9) {
+			const aliceHad = await assetBalance(alice, assetId);
+			const bobHad = await assetBalance(bob, assetId);
+			const small = await timed(
+				'open, with little Bitcoin on the peer side',
+				() =>
+					open(alice, bob, assetId, {
+						fundingSatoshis: 100_000n,
+						pushMsat: 1_708_000n
+					})
+			);
+			const side = (host: Host): NonNullable<ReturnType<typeof view>> =>
+				view(host, small.channelId)!;
+			const start = side(bob).sendablePayments;
+			assert(
+				start !== undefined && start >= 1,
+				`bob's Bitcoin carries ${start} payments at the start: ${side(bob).spendableSatoshis} sat for a carrier of ${side(bob).carrierSatoshis}`
+			);
+			// Bob is paid once, which brings him one carrier.
+			await pay(alice, bob, small.channelId, { assetId }, 30n);
+			assert.equal(side(bob).sendablePayments, start + 1);
+			// An invoice of alice's that bob prices while he can still pay.
+			const spareQuote = await alice.service.quoteInvoice({
+				asset: { assetId },
+				amount: 5n,
+				peer: nodeKey(bob)
+			});
+			const spare = await alice.service.createInvoice({
+				quoteId: spareQuote.quoteId
+			});
+			const priced = await bob.service.quotePayment({
+				invoice: spare.bolt11,
+				asset: { assetId },
+				channelId: small.channelId
+			});
+			// He pays back in more parts than he received.
+			for (let part = 0; part <= start; part++)
+				await pay(bob, alice, small.channelId, { assetId }, 5n);
+			assert.equal(side(bob).sendablePayments, 0);
+			assert.equal(side(alice).receivablePayments, 0);
+			assert(side(bob).localAssetBalance >= 5n, 'bob has no units left');
+			type Refusal =
+				| { code?: string; message?: string; details?: Record<string, unknown> }
+				| undefined;
+			const refused = await bob.service
+				.payInvoice({
+					quoteId: priced.quoteId,
+					maxAssetAmount: priced.assetAmount
+				})
+				.then(
+					(): Refusal => undefined,
+					(error: Refusal) => error
+				);
+			assert.equal(
+				refused?.code,
+				'ERR_BEIGNET_LN_CARRIER_UNFUNDED',
+				`paying without Bitcoin to carry it ended as ${refused?.code}: ${refused?.message}`
+			);
+			assert((refused.details?.missingSatoshis as bigint) > 0n);
+			// Alice makes no invoice bob has no Bitcoin left to pay through.
+			const again = await alice.service.quoteInvoice({
+				asset: { assetId },
+				amount: 5n,
+				peer: nodeKey(bob)
+			});
+			const unmade = await alice.service
+				.createInvoice({ quoteId: again.quoteId })
+				.then(
+					(): Refusal => undefined,
+					(error: Refusal) => error
+				);
+			assert.equal(
+				unmade?.code,
+				'ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED',
+				`an invoice the peer cannot pay through ended as ${unmade?.code}: ${unmade?.message}`
+			);
+			// One payment the other way, and both go through with the quotes
+			// that were refused.
+			await pay(alice, bob, small.channelId, { assetId }, 5n);
+			assert.equal(side(bob).sendablePayments, 1);
+			await alice.service.createInvoice({ quoteId: again.quoteId });
+			await bob.service.payInvoice({
+				quoteId: priced.quoteId,
+				maxAssetAmount: priced.assetAmount
+			});
+			await until(
+				'the payment the carrier came back for settles',
+				() => bob.service.payment(spare.paymentHash)?.status === 'complete'
+			);
+			await until('durable HTLC removal', () =>
+				[alice, bob].every(
+					(host) =>
+						host.node.getRawChannel(small.channelId)!.getFullState().htlcs
+							.size === 0
+				)
+			);
+			const moved = 30n - 5n * BigInt(start + 1);
+			await alice.service.closeChannel({ channelId: small.channelId });
+			await recovered(
+				'cooperative close of the small channel',
+				small.channelId,
+				assetId,
+				[
+					[alice, aliceHad - moved],
+					[bob, bobHad + moved]
+				]
+			);
+			await verifiedByTapd(alice, assetId);
+			await verifiedByTapd(bob, assetId);
+			console.log(
+				`9. A side with units and no Bitcoin left to carry a payment was refused for that, ${String(
+					refused.details?.missingSatoshis
+				)} sat short, its peer made no invoice it could not pay through, and one payment the other way made both possible again.`
+			);
+		}
+
+		// 10. The payee force closes with two HTLCs in flight to it. It claims
+		// one on its own commitment, through its second-level transaction
+		// and with the preimage. The payer takes the other back from the
+		// payee's commitment once it has expired.
+		if (FROM <= 10) {
+			const aliceHad = await assetBalance(alice, assetId);
+			const bobHad = await assetBalance(bob, assetId);
+			const sixth = await timed('open, for a force close by the payee', () =>
+				open(alice, bob, assetId)
+			);
+			// What each Bitcoin wallet can spend and what is set aside in it,
+			// said at three points of the step.
+			const bitcoinOf = async (when: string): Promise<void> => {
+				for (const host of [alice, bob]) {
+					unwrap(await host.wallet.refreshWallet({}));
+					const held = host.wallet.getBalanceBreakdown();
+					console.log(
+						`   ${host.name}'s Bitcoin wallet ${when}: ${held.spendable} sat spendable, ${held.frozen} set aside`
+					);
+				}
+			};
+			await bitcoinOf('with the channel open');
+			await pay(alice, bob, sixth.channelId, { assetId }, 100n);
+			const preimage = randomBytes(32);
+			const claimed = await payHeld(
+				alice,
+				bob,
+				sixth.channelId,
+				{ assetId },
+				40n,
+				preimage
+			);
+			await payHeld(alice, bob, sixth.channelId, { assetId }, 30n);
+			// Alice goes away first, so that the HTLC bob settles stays in
+			// his commitment: he has the preimage and nobody to hand it to.
+			const away = alice;
+			stopHost(away);
+			assert.equal(
+				bob.node.settleHeldHtlc(claimed, preimage),
+				true,
+				'bob could not settle the HTLC he held'
+			);
+			await bob.service.closeChannel({
+				channelId: sixth.channelId,
+				force: true
+			});
+			alice = hosts[0] = await startHost(
+				away.name,
+				away.mnemonic,
+				away.wallet,
+				away.database,
+				{ stores: away.adapter.stores, keyIndexes: away.adapter.keyIndexes }
+			);
+			await bitcoinOf('after alice is back');
+			// She is not connected to bob again: the chain tells her of the
+			// close. Told by bob that the channel is closed, her node would
+			// publish its own commitment as well, with a fee bump that
+			// cannot confirm.
+			await timed(
+				'force close by the payee, one HTLC claimed and one expired',
+				() =>
+					recovered('force close by the payee', sixth.channelId, assetId, [
+						[alice, aliceHad - 140n],
+						[bob, bobHad + 140n]
+					])
+			);
+			await verifiedByTapd(alice, assetId);
+			await verifiedByTapd(bob, assetId);
+			await bitcoinOf('after the close');
+			console.log(
+				'10. Force close by the payee with two HTLCs in flight: it claimed one through its second-level transaction, the payer took the other back after its expiry, and tapd verified the proofs.'
 			);
 		}
 

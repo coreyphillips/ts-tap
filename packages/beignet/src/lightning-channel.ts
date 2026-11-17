@@ -817,10 +817,12 @@ export class AssetChannelProvider implements AuxiliaryProvider {
 		// holds none, and its Bitcoin to its own script and no other.
 		const mine = outputs.filter((output) => output.side === 'local');
 		const paid = mine.reduce((sum, output) => sum + output.value, 0n);
-		const dust =
-			context.localDustLimit >= tapchannel.TAPROOT_DUST_SATS
+		// The least an output of this wallet's Bitcoin holds: the channel's
+		// dust limit, or the script's own when that is more.
+		const least =
+			context.localDustLimit > tapchannel.TAPROOT_DUST_SATS
 				? context.localDustLimit
-				: tapchannel.TAPROOT_DUST_SATS - 1n;
+				: tapchannel.TAPROOT_DUST_SATS;
 		if (
 			outputs.some(
 				(output) =>
@@ -833,7 +835,7 @@ export class AssetChannelProvider implements AuxiliaryProvider {
 				!(
 					paid === 0n &&
 					!commitment.localAssets.length &&
-					context.localAmount <= dust
+					context.localAmount < least
 				))
 		)
 			throw this.closeRefused(
