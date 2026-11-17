@@ -15,6 +15,11 @@ published yet; both packages are at 0.0.1 and marked private.
   the funding, and nothing confirmed it again. A failed step now leaves
   the funding to be confirmed again on the next pass, and every step
   repeats without changing anything.
+- Asset Lightning, a store left in that state: on resume, the service
+  drives `FundingWallet.confirm()` again for an open it funded whose
+  controller holds the funding confirmed while the wallet's flow is still
+  offered, and publishes nothing again.
+
 - Asset Lightning, an import over a funding input: a proof import no
   longer marks a record spent because its anchor is spent on chain when
   the record is reserved. A parcel or a channel funding that reserved it is
