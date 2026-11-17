@@ -37,7 +37,15 @@ HTLC in flight, has tapd verify the proof of every unit after each close,
 punishes a revoked commitment on a third channel, force closes a fourth
 whose HTLC in flight the payee claims on chain by the preimage, and
 punishes a revoked commitment that has an HTLC output, the HTLC output
-included (`examples/lightning-regtest.ts`). The engine is the tarball named in
+included, and checks that this output was taken by the revocation key
+within a few blocks. After the force close of the second channel it sends
+the swept units on and checks that the Bitcoin of the swept outputs is
+back in the Bitcoin wallets. A fifth channel, opened with little Bitcoin
+on the peer's side, is paid over until that side has none left to carry a
+payment, which is refused for that, and one payment the other way makes it
+possible again. A last one is force closed by the payee with two HTLCs in
+flight, one it claims through its second-level transaction and one the
+payer takes back after its expiry (`examples/lightning-regtest.ts`). The engine is the tarball named in
 `BEIGNET_ENGINE_TARBALL`, installed into a scratch directory and never
 into the repository; without the variable the installed engine is used,
 and the run stops at the capability check, before any container starts,
@@ -670,7 +678,9 @@ Beignet subpath (`beignet/lightning`, from one module).
 - `quotePayment()` and `quoteInvoice()` refuse with
   `ERR_BEIGNET_LN_PEER_OFFLINE` when a channel could carry the amount and
   its peer is not connected, and with their insufficient balance codes only
-  when no channel could.
+  when no channel could. `payInvoice()` and `createInvoice()` refuse with
+  it too when the peer went away after the quote was given: nothing is
+  written or sent, and the quote stays usable for when the peer is back.
 - `fixedOutputFeeStatus(forFeeSatoshis?)` of the host object is the
   engine's read of its fee coin pool, which pays the fees of a channel's
   fixed outputs, handed through unchanged: `available: true` with `budget`,
@@ -832,10 +842,12 @@ from the two amounts and the two shutdown messages. It reads nothing of the
 output indexes or of the outputs the engine hands it. Every output is
 taproot: the Bitcoin of each side goes to the BIP 86 script of the key in
 that side's shutdown, its units to an output of their own that holds 1000
-satoshis of its amount. A side without units whose amount is at or under
-its dust limit, or under 330 satoshis whatever the limit, gets no output.
-A side with units keeps its whole amount on the asset output when what is
-left after the 1000 satoshis would be dust. What the wallet names in its
+satoshis of its amount. A side without units has an output if and only if
+its amount is at or above its dust limit and at or above 330 satoshis, the
+rule of an ordinary close with the least a taproot output may hold as its
+floor. A side with units keeps its whole amount on the asset output when
+what is left after the 1000 satoshis is at or under its dust limit, or
+under 330 satoshis: that split is upstream's. What the wallet names in its
 shutdown is made from the keys stored with the channel before it was
 opened and from nothing else: asked again, in the same process or after a
 restart, it names the same script and the same records, and the script the
@@ -863,7 +875,12 @@ A channel can be reported closed twice: by the commitment the wallet
 published, and by the cooperative transaction that confirmed instead. Each
 is a job of its own. The one whose transaction confirms ends the wait for
 the other, which the report lists under `superseded` and which is not
-taken up again. The same transaction reported twice is one job. A
+taken up again. The same holds for a sweep the engine built twice for one
+output: while a sweep waits for its confirmation, the service reads the
+engine's record of the output again every `sweepRecheckMs` (2 seconds
+unless the option says otherwise), so the wait for the one that cannot
+confirm ends when the other has spent the output, and not when the wait
+for a confirmation runs out. The same transaction reported twice is one job. A
 cooperative close the wallet holds no asset record for, as after the
 node's row was restored from an older copy, makes no job: the report's
 `errors` say it with `code: 'ERR_BEIGNET_LN_CLOSE_UNKNOWN'`, and `onError`
@@ -895,6 +912,15 @@ and takes no new payments (the engine's `reason`, `SPENDING_LIMIT_EXCEEDED`
 or `SERVICE_DRAINING`, is in the error's `details` of both), and
 `ERR_BEIGNET_LN_UNSUPPORTED` an engine that does not state how it takes the
 asset side of a payment: it is handed nothing.
+`ERR_BEIGNET_LN_CARRIER_UNFUNDED` is this side of the channel without the
+Bitcoin a payment carries, though it has the units: every asset payment
+moves a few hundred satoshis to the payee's side for good. Its `details`
+say how many satoshis are missing, and the channel's entry of `channels()`
+says how many payments the side's Bitcoin still carries
+(`sendablePayments`) and how many the peer's does (`receivablePayments`).
+`createInvoice` refuses an invoice the peer has no Bitcoin left to pay
+through with `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`. See
+[the Bitcoin a payment carries](./lightning-limits.md#the-bitcoin-a-payment-carries).
 `ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED` is the node refusing to send the
 payment as an asset payment, which it does for one that would go out in
 several parts, and `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` a channel that

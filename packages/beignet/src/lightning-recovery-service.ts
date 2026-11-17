@@ -58,6 +58,12 @@ export interface AssetRecoveryOptions {
 		transaction: proof.MsgTx
 	): Promise<readonly tapsend.Allocation[]>;
 	onError?(channelId: Buffer, error: Error): void;
+	/**
+	 * How often, in milliseconds, the wait for a sweep's confirmation asks
+	 * the engine whether another transaction spent the output: 2000 when
+	 * not given.
+	 */
+	sweepRecheckMs?: number;
 }
 export interface AssetRecoveryReport {
 	channelId: string;
@@ -120,6 +126,8 @@ const listed = (
 export class AssetRecoveryService {
 	private readonly running = new Map<string, Promise<AssetRecoveryReport>>();
 	private timer?: ReturnType<typeof setInterval>;
+	/** Channels a wait found new work for while a pass was under way. */
+	private readonly again = new Set<string>();
 	private readonly confirmations = new Map<
 		string,
 		Set<(error: Error) => void>
@@ -718,6 +726,43 @@ export class AssetRecoveryService {
 				end(other);
 	}
 
+	/**
+	 * The wait for the confirmation of a job's transaction. The wait for a
+	 * sweep is looked at again while it lasts: an engine can build the sweep
+	 * of one output more than once, and the one on record here may be the
+	 * one that lost. The engine's word that another transaction spent the
+	 * output ends the wait at once, where the wait alone would last until
+	 * the chain gives up on a transaction that cannot confirm.
+	 */
+	private async awaited(
+		job: RecoveryJob,
+		channelId: Buffer,
+		transaction: proof.MsgTx
+	): Promise<proof.AnchorBlock> {
+		if (job.kind !== 'sweep') return this.confirmation(transaction);
+		let looking = false;
+		const timer = setInterval(() => {
+			const state = looking ? undefined : this.state(channelId);
+			if (!state?.auxiliaryState) return;
+			looking = true;
+			this.observe(channelId, state)
+				.then((changed) => {
+					if (changed) this.again.add(job.channelId);
+				})
+				// What an observation cannot read is said by the pass itself.
+				.catch(() => undefined)
+				.finally(() => {
+					looking = false;
+				});
+		}, this.options.sweepRecheckMs ?? 2000);
+		timer.unref?.();
+		try {
+			return await this.confirmation(transaction);
+		} finally {
+			clearInterval(timer);
+		}
+	}
+
 	private async confirmation(
 		transaction: proof.MsgTx
 	): Promise<proof.AnchorBlock> {
@@ -869,7 +914,7 @@ export class AssetRecoveryService {
 		delete job.error;
 		this.write(this.jobKey(job.channelId, job.txid), job);
 		const transaction = proof.decodeTx(Buffer.from(job.transaction, 'hex'));
-		const block = await this.confirmation(transaction);
+		const block = await this.awaited(job, channelId, transaction);
 		if (job.kind === 'commitment') this.supersedeConflicting(job, transaction);
 		if (
 			this.read<RecoveryJob>(this.jobKey(job.channelId, job.txid))?.status ===
@@ -1039,9 +1084,14 @@ export class AssetRecoveryService {
 				changed ? running.then(() => this.recover(channelId)) : running
 			);
 		}
-		const operation = this.recoverOne(channelId).finally(() =>
-			this.running.delete(id)
-		);
+		// A pass during which a wait found other work on record is followed
+		// by one that does that work.
+		const pass = (): Promise<AssetRecoveryReport> =>
+			this.recoverOne(channelId).then((report) =>
+				this.again.delete(id) ? pass() : report
+			);
+		this.again.delete(id);
+		const operation = pass().finally(() => this.running.delete(id));
 		this.running.set(id, operation);
 		return operation;
 	}

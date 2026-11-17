@@ -243,6 +243,39 @@ export interface AssetChannelView {
 	/** Local units held for payments that are not in the channel yet. */
 	reserved: bigint;
 	/**
+	 * The Bitcoin one asset payment carries, in satoshis. A payment that
+	 * settles moves it from the payer's side of the channel to the payee's
+	 * for good, so a side can run out of Bitcoin to pay with while it still
+	 * holds units. Set, with the four fields below, while the engine holds
+	 * the channel open.
+	 */
+	carrierSatoshis?: bigint;
+	/**
+	 * The Bitcoin this side can send: its balance less its reserve and,
+	 * when it funded the channel, the commitment fee, as the engine counts
+	 * it. Absent when the engine does not say.
+	 */
+	spendableSatoshis?: bigint;
+	/**
+	 * How many more payments this side's Bitcoin carries, one after
+	 * another: `spendableSatoshis` over `carrierSatoshis`. At 0,
+	 * `payInvoice` refuses with `ERR_BEIGNET_LN_CARRIER_UNFUNDED` whatever
+	 * units the side holds, until a payment comes in.
+	 */
+	sendablePayments?: number;
+	/**
+	 * The Bitcoin the peer's side can send, from the commitment this node
+	 * holds: its balance less the reserve asked of it. An upper bound for a
+	 * peer that funded the channel, which also pays the commitment fee.
+	 */
+	peerSpendableSatoshis?: bigint;
+	/**
+	 * How many more payments the peer's Bitcoin carries to this wallet. At
+	 * 0, `createInvoice` refuses with
+	 * `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`, until a payment goes out.
+	 */
+	receivablePayments?: number;
+	/**
 	 * How many ends of the channel's asset HTLCs the node holds that this
 	 * wallet has not taken yet. Absent when there are none, and when the
 	 * node does not say. It is above zero for a moment whenever an HTLC
@@ -500,6 +533,8 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.SpendingLimit,
 	BeignetLightningErrorCode.ServiceDraining,
 	BeignetLightningErrorCode.InsufficientOutbound,
+	BeignetLightningErrorCode.CarrierUnfunded,
+	BeignetLightningErrorCode.PeerOffline,
 	BeignetLightningErrorCode.BadInvoice,
 	BeignetLightningErrorCode.InvoiceExpired,
 	BeignetLightningErrorCode.AmountRequired,
@@ -1111,6 +1146,37 @@ export class AssetLightningService {
 					channel?.getFullState().temporaryChannelId.equals(id)
 				) ?? undefined
 		);
+	}
+
+	/** The Bitcoin side of an open channel, as its view says it. */
+	private bitcoinOf(
+		info: IAuxiliaryChannelInfo
+	): Pick<
+		AssetChannelView,
+		| 'carrierSatoshis'
+		| 'spendableSatoshis'
+		| 'sendablePayments'
+		| 'peerSpendableSatoshis'
+		| 'receivablePayments'
+	> {
+		const side = this.payments.bitcoinSide(info);
+		return {
+			carrierSatoshis: side.carrierMsat / 1000n,
+			...(side.spendableMsat === undefined
+				? {}
+				: {
+						spendableSatoshis: side.spendableMsat / 1000n,
+						sendablePayments: Number(side.spendableMsat / side.carrierMsat)
+					}),
+			...(side.peerSpendableMsat === undefined
+				? {}
+				: {
+						peerSpendableSatoshis: side.peerSpendableMsat / 1000n,
+						receivablePayments: Number(
+							side.peerSpendableMsat / side.carrierMsat
+						)
+					})
+		};
 	}
 
 	private connected(peer: Buffer): boolean {
@@ -2556,6 +2622,7 @@ export class AssetLightningService {
 				localAssetBalance: info.localAssetBalance,
 				remoteAssetBalance: info.remoteAssetBalance,
 				reserved: info.state === NORMAL ? this.reserved(info) : 0n,
+				...(info.state === NORMAL ? this.bitcoinOf(info) : {}),
 				...(typeof info.undeliveredOutcomes === 'number' &&
 				info.undeliveredOutcomes > 0
 					? { undeliveredOutcomes: info.undeliveredOutcomes }
@@ -2965,6 +3032,12 @@ export class AssetLightningService {
 				'the invoice quote is used up or too old: ask for a new one',
 				BeignetLightningErrorCode.QuoteExpired
 			);
+		// The quote is the peer's price, and stays for when it is back.
+		if (!this.connected(unhex(row.peer)))
+			return fail(
+				"the channel's peer is not connected",
+				BeignetLightningErrorCode.PeerOffline
+			);
 		const invoice = await this.payments.createInvoice({
 			peer: unhex(row.peer),
 			asset: specifierOf(row.asset),
@@ -3153,6 +3226,15 @@ export class AssetLightningService {
 		const paymentHash = unhex(row.paymentHash);
 		this.refusePaid(paymentHash);
 		const channelId = unhex(row.channelId);
+		// With the peer away the engine could only fail the payment, and a
+		// failed payment does not say why. Refused before anything is
+		// written or sent: the quote pays once the peer is back.
+		const through = this.node.getAuxiliaryChannelInfo(channelId);
+		if (through && !this.connected(unhex(through.peerPubkey)))
+			return fail(
+				"the channel's peer is not connected",
+				BeignetLightningErrorCode.PeerOffline
+			);
 		/** What the engine knew before: the failed try of an earlier payment. */
 		const earlier = this.node.getPayment(paymentHash);
 		/** The record of the try before this one, which stands if nothing leaves. */

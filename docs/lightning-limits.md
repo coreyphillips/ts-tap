@@ -214,6 +214,43 @@ Quotes this wallet asks a peer for:
   the room. After that its ID is one the wallet never agreed to:
   `ERR_LIGHTNING_QUOTE_NOT_FOUND`.
 
+## The Bitcoin a payment carries
+
+Every asset payment carries a small amount of Bitcoin: 354 satoshis, or
+one above the channel's dust limit when that is more (355 on a channel
+with a limit of 354). When the payment settles, that Bitcoin has moved
+from the payer's side of the channel to the payee's, for good. So a side
+can hold units and have no Bitcoin left to pay with. The side that
+accepted a channel starts with what the opener pushed to it, and gains one
+carrier with each payment it receives.
+
+The entry of `channels()` says where a channel stands, while the engine
+holds it open: `carrierSatoshis`; `spendableSatoshis`, this side's balance
+less its reserve and, for the side that funded, the commitment fee, as the
+engine counts it for its own refusal; `sendablePayments`, the one over the
+other; and `peerSpendableSatoshis` and `receivablePayments` for the peer's
+side, read from the commitment this node holds. An application shows no
+units as sendable while `sendablePayments` is 0.
+
+`quotePayment` and `payInvoice` refuse with
+`ERR_BEIGNET_LN_CARRIER_UNFUNDED` before anything is reserved or sent, the
+second with a quote given while the side could still pay, with
+`details.carrierSatoshis`,
+`details.spendableSatoshis` and `details.missingSatoshis`. `createInvoice`
+refuses with `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED` when no channel that
+could take the units has a peer with the Bitcoin to carry them: an invoice
+whose payment could only fail is not made. Both leave the quote usable.
+The way out of either is one payment in the other direction, or a channel
+opened with more pushed to the peer.
+
+What is not covered: the figure for the peer leaves out the commitment fee
+that a peer who funded the channel pays out of its side. For such a peer
+it is an upper bound, and an invoice can still be made that the peer's
+engine refuses to pay; the peer's own wallet says so then. An engine that
+does not say what its side can send (`getSpendableOutboundMsat` of its
+channel) is asked nothing: `spendableSatoshis` and `sendablePayments` are
+absent and the engine's own refusal is what a payment ends with.
+
 ## A payment that never left, and outcomes that were not taken
 
 A payment is recorded before its HTLC enters the channel. When the node

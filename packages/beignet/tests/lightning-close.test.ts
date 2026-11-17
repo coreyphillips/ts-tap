@@ -398,12 +398,12 @@ describe('the cooperative close the provider lays out', () => {
 		});
 	});
 
-	it('gives a side without units its amount or nothing, never an output at or under the dust limit', () => {
+	it('gives a side without units its amount at or above the dust limit and nothing under it', () => {
 		// This wallet holds no unit: at nothing, under, at and over the limit.
 		for (const [amount, expected] of [
 			[0n, []],
 			[DUST - 1n, []],
-			[DUST, []],
+			[DUST, [`${DUST}:bitcoin`]],
 			[DUST + 1n, [`${DUST + 1n}:bitcoin`]]
 		] as const) {
 			const local = closing({ units: 0n, localAmount: amount }).build();

@@ -115,6 +115,26 @@ export const BeignetLightningErrorCode = {
 	InsufficientOutbound: 'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND',
 	/** No channel can receive that much of the asset. */
 	InsufficientInbound: 'ERR_BEIGNET_LN_INSUFFICIENT_INBOUND',
+	/**
+	 * This wallet's side of the channel has too little Bitcoin left to
+	 * carry a payment, though it has the units. Every asset payment moves a
+	 * small amount of Bitcoin (`details.carrierSatoshis`) from the payer's
+	 * side of the channel to the payee's for good. `details.spendableSatoshis`
+	 * is what this side can send above its reserve and its share of the
+	 * commitment fee, as the engine counts it, and `details.missingSatoshis`
+	 * how much more a payment needs. Nothing was reserved or sent and the
+	 * quote stays usable: a payment received over the channel brings the
+	 * Bitcoin for the next one.
+	 */
+	CarrierUnfunded: 'ERR_BEIGNET_LN_CARRIER_UNFUNDED',
+	/**
+	 * The peer's side of the channel has too little Bitcoin left to carry a
+	 * payment to this wallet. It is the peer's Bitcoin side that is short,
+	 * not the units. The details are those of `CarrierUnfunded`, of the
+	 * peer's side. No invoice was made and the quote stays usable: a payment
+	 * to the peer over the channel brings it the Bitcoin.
+	 */
+	PeerCarrierUnfunded: 'ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED',
 	/** The invoice cannot be read, or cannot be paid with an asset. */
 	BadInvoice: 'ERR_BEIGNET_LN_BAD_INVOICE',
 	/** The invoice, or the quote it names, is past its time. */

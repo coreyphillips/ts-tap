@@ -188,6 +188,75 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 			]);
 		});
 
+		it('refuses a payment this side has no Bitcoin left to carry, says how much is missing, and pays with the same quote once it has', async () => {
+			const made = ready();
+			const channel = made.channel as typeof made.channel & {
+				spendableMsat?: bigint;
+			};
+			// An engine that does not say is asked nothing.
+			expect(made.service.channels()[0]).to.include({ carrierSatoshis: 355n });
+			expect(made.service.channels()[0].sendablePayments).to.equal(undefined);
+			// One millisatoshi short of the 355 satoshis a payment carries.
+			channel.spendableMsat = 354_999n;
+			expect(made.service.channels()[0]).to.include({
+				carrierSatoshis: 355n,
+				spendableSatoshis: 354n,
+				sendablePayments: 0
+			});
+			let refused:
+				{ code?: string; details?: Record<string, unknown> } | undefined;
+			await made.pay().catch((error: typeof refused) => {
+				refused = error;
+			});
+			expect(refused?.code).to.equal('ERR_BEIGNET_LN_CARRIER_UNFUNDED');
+			expect(refused?.details).to.deep.equal({
+				channelId: made.channel.info.channelId.toString('hex'),
+				carrierSatoshis: 355n,
+				spendableSatoshis: 354n,
+				missingSatoshis: 1n
+			});
+			expect(String(refused)).to.contain('1 sat are missing');
+			// A price is not given either, for the same reason.
+			expect(
+				await rejection(
+					made.service.quotePayment({
+						invoice: made.invoice,
+						asset: { assetId: FUNDED_ASSET },
+						channelId: made.channel.info.channelId
+					})
+				)
+			).to.equal('ERR_BEIGNET_LN_CARRIER_UNFUNDED');
+			// Nothing was sent, written or set aside.
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.service.payment(made.paymentHash)).to.equal(undefined);
+			expect(made.service.channels()[0]).to.deep.include({ reserved: 0n });
+			// Exactly what a payment carries: one payment, and the quote that
+			// was refused pays it.
+			channel.spendableMsat = 355_000n;
+			expect(made.service.channels()[0]).to.include({ sendablePayments: 1 });
+			await made.pay();
+			expect(made.node.sends).to.have.length(1);
+			expect(entry.ASSET_PAYMENT_REFUSALS).to.include.members([
+				'ERR_BEIGNET_LN_CARRIER_UNFUNDED',
+				'ERR_BEIGNET_LN_PEER_OFFLINE'
+			]);
+		});
+
+		it('refuses to pay while the peer of the channel is away, and pays with the same quote once it is back', async () => {
+			const made = ready();
+			const peers = made.node.peers;
+			made.node.peers = [];
+			expect(await rejection(made.pay())).to.equal(
+				'ERR_BEIGNET_LN_PEER_OFFLINE'
+			);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.service.payment(made.paymentHash)).to.equal(undefined);
+			expect(made.service.channels()[0]).to.deep.include({ reserved: 0n });
+			made.node.peers = peers;
+			await made.pay();
+			expect(made.node.sends).to.have.length(1);
+		});
+
 		it('refuses an invoice of another network, one that expired, and a channel that does not carry the asset', async () => {
 			const made = ready();
 			made.node.getNodeInfo = (): { network: string } => ({

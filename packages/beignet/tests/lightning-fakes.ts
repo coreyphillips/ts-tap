@@ -577,10 +577,17 @@ export const fakeNode = (
 		listPeers: (): FakePeer[] => node.peers,
 		getRawChannel: (id: Buffer): unknown => {
 			const found = node.channels.find((c) => c.info.channelId.equals(id));
+			// An engine says what a side can still add in HTLCs. A fake
+			// channel says it once a test gave it the figure.
+			const spendable = (found as { spendableMsat?: bigint } | undefined)
+				?.spendableMsat;
 			return found
 				? {
 						getFullState: () => found.state,
-						getFundingPubkeys: () => undefined
+						getFundingPubkeys: () => undefined,
+						...(spendable === undefined
+							? {}
+							: { getSpendableOutboundMsat: (): bigint => spendable })
 					}
 				: null;
 		},
