@@ -5,6 +5,14 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, funding: an open asked for again with the same pending
+  channel ID, peer, assets and fee rate is no longer refused with
+  "funding wallet terms changed". The funding wallet compared the saved
+  request as text, and the terms a host hands over after a restart are the
+  ones its funding controller reads back from the store, with their fields
+  in another order and an empty list of unknown records on each asset. The
+  comparison is by value now. Every retry after a restart was refused.
+
 - `npm run regtest:lightning` has two more steps: a force close with an
   HTLC in flight that its payee claims on chain by the preimage, and a
   revoked commitment with an HTLC output that is punished, the HTLC output
