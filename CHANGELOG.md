@@ -5,6 +5,12 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, payments: the final expiry of a payment's route is three
+  blocks over the delta the invoice asks for (`FINAL_CLTV_PADDING`), as lnd
+  pays. A payee one block ahead of the wallet's chain refuses an expiry of
+  exactly its minimum: lnd answered `incorrect_or_unknown_payment_details`
+  to the first payment of a bitcoin invoice a wallet made in units through
+  an upstream peer that forwards.
 - Asset Lightning, opens with the upstream implementation: an open's
   funding messages went out again on every look of
   `AssetLightningService.resume()`, which a host makes on each block. A

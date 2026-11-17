@@ -91,6 +91,23 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 	};
 
 	describe('the send', () => {
+		it('asks for a route whose final expiry is three blocks over the delta the invoice asks for, as lnd pays', async () => {
+			const made = ready();
+			const route = made.node.queryAuxiliaryRoute as (
+				...a: unknown[]
+			) => unknown;
+			const asked: unknown[] = [];
+			made.node.queryAuxiliaryRoute = (...args: unknown[]): unknown => {
+				asked.push(args[4]);
+				return route(...args);
+			};
+			await made.pay();
+			// The test invoice asks for 18. A payee one block ahead of this
+			// wallet's chain refuses an expiry of exactly its minimum.
+			expect(asked).to.not.deep.equal([]);
+			expect(asked.every((delta) => delta === 21)).to.equal(true);
+		});
+
 		it('goes out as one HTLC that carries the asset records, under the quote, over the channel named', async () => {
 			const made = ready();
 			const view = await made.pay();
