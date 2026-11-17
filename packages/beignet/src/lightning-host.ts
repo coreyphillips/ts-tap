@@ -31,10 +31,12 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 * signed the way tapd signs them. The engine asks for every open, this
 	 * wallet's or the peer's, unless it and the peer both offered the
 	 * engine's own fixed HTLC outputs, and refuses a peer this does not
-	 * answer `true` for. No engine offers fixed HTLC outputs yet and no
-	 * tapd knows them: with nothing given here the engine is handed no
-	 * answer, and it opens and accepts no asset channel. A throw is a
-	 * `false`, and is said to `onError`.
+	 * answer `true` for. An engine offers fixed HTLC outputs when its
+	 * wallet keeps a pool of fee coins, as Beignet does from 0.43.0 given
+	 * `fixedOutputFees`, and no tapd knows them: with nothing given here
+	 * the engine is handed no answer, and it opens and accepts an asset
+	 * channel only with a peer that offers them too. A throw is a `false`,
+	 * and is said to `onError`.
 	 */
 	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
 	now?: () => bigint;
