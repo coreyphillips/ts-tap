@@ -421,6 +421,11 @@ same on both sides. What differs is what the peer does with them:
   and upstream at the pinned commit neither signs nor checks it. The
   wallet takes an answer only from the peer it asked, over its connection
   with that peer, and does not rely on the field.
+- **The peer judges the wallet's price too.** When the peer makes an
+  invoice that names this wallet as its channel peer, it asks this wallet
+  for the price, and refuses an answer further from its own oracle than
+  its tolerance (5% unless set). A wallet that prices one unit to the sat
+  is refused by a peer whose oracle is further from that.
 - **A grouped asset goes by its group key.** Name the group in
   `quoteInvoice` and `quotePayment`. The peer writes the units of such a
   channel under the group key, and an invoice that names the group is paid
@@ -450,18 +455,27 @@ The run:
 Every channel of that run had fixed HTLC outputs, since both nodes kept
 fee coins.
 
+Against an upstream peer it has run on regtest too, on Beignet 0.43.0 as
+published: `npm run regtest:lightning:upstream`
+(`examples/lightning-upstream.ts`, `docker/native-interop/`) drives one
+node of that engine and one node of `tapd-integrated` (lnd with tapd)
+built from taproot-assets `0ab6c01c` with no patch. The run:
+
+- opens a channel in the form of HTLC signatures tapd signs, with one CSV
+  delay (144) on both sides, and pays the peer's asset invoice;
+- is paid by the peer;
+- restarts both and takes the channel up again;
+- closes a channel with the peer, and force closes another, every unit
+  accounted for on both implementations.
+
 Not run outside the tests:
 
-- **A channel with an upstream peer.** No channel has been opened by this
-  library with a node that runs lnd with tapd. "With an upstream peer"
-  above rests on the tests and on upstream's test data.
-- **The form of HTLC signatures tapd signs,** on Beignet 0.43.0. It is
-  the form such a peer needs.
-- **Anything on testnet or mainnet.**
-
-The run against an upstream peer is `npm run regtest:lightning:upstream`
-(`examples/lightning-upstream.ts`, `docker/native-interop/`): one node of
-the engine and one upstream node built from a pinned taproot-assets commit.
+- **A payment through the peer to or from a third node,** priced by the
+  peer: the path a wallet needs to pay a bitcoin invoice with the asset, or
+  be paid in bitcoin, through an edge node.
+- **The peer with the repairs** of `docker/native-interop/repairs`, which
+  offers fixed HTLC outputs.
+- **Anything on testnet or mainnet** with an upstream peer.
 
 After a force close of a channel with an upstream peer, the upstream node
 has to be told of the commitment before it can spend its side. The step

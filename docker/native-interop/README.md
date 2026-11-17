@@ -1,25 +1,18 @@
 # Integrated native asset channel interoperability
 
 > **Where this stands.** This directory is carried over from the branch
-> on which asset channels were first built, and so is the text below. One
-> run exists against the current host object:
+> on which asset channels were first built, and so is most of the text
+> below. One run exists against the current host object:
 > `npm run regtest:lightning:upstream` (`examples/lightning-upstream.ts`),
-> with `NATIVE_INTEROP_REPAIR_UPSTREAM=1` for the repaired peer. It
-> type-checks and stops at the capability check with an engine that has
-> no asset channels; it has not run against an engine build yet. The
-> other profiles described below (the matrix, the RPC workarounds, the
-> verified commitment import, blinded invoices, small amounts, upstream
-> recovery) are not carried over, `scripts/lightning-native-tapd.sh` does
-> not exist here, and the results in the tables are those of the earlier
-> branch.
->
-> Of upstream recovery, the module that rebuilds a confirmed commitment as
-> the request the peer's public transfer RPC takes
-> (`packages/beignet/src/lightning-upstream-recovery.ts`,
-> `prepareUpstreamCommitmentImport`) is carried over and type-checks
-> against the adapter's view of a channel. It is not exported from the
-> package and has no test here: its test drives two engine channels with
-> assets and comes over with an engine that has them.
+> with `NATIVE_INTEROP_REPAIR_UPSTREAM=1` for the repaired peer. On
+> Beignet 0.43.0 as published it passes whole against the unmodified peer
+> at the pinned commit (open, a payment each way, both restarted, a
+> cooperative close and a force close, every unit accounted for); the
+> repaired peer has not been run. The other profiles described below (the
+> matrix, the RPC workarounds, the verified commitment import, blinded
+> invoices, small amounts, upstream recovery) are not carried over,
+> `scripts/lightning-native-tapd.sh` does not exist here, and the results
+> in the tables are those of the earlier branch.
 
 
 This isolated regtest project runs Bitcoin Core, Electrs and the upstream Taproot Assets integration harness. The harness embeds LND and installs the real asset funding, commitment, signing, traffic shaping, close and sweep hooks. A standalone tapd connected to an ordinary LND process cannot run this channel test.

@@ -5,6 +5,28 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, opens with the upstream implementation: an open's
+  funding messages went out again on every look of
+  `AssetLightningService.resume()`, which a host makes on each block. A
+  Beignet peer drops the repeat. tapd takes a second input proof as an
+  error (`duplicate input proof`), fails the funding and sends an error on
+  the channel, which the engine then force closes.
+  `FundingController.resume(peer, { replay })` now sends the outbox again
+  from its first message only with `replay` (a new connection), otherwise
+  only what never went out, and nothing at all to a peer that committed.
+  The service replays to a peer once for each connection: on its first
+  look and after the engine's `peer:connect`.
+- Asset Lightning, the upstream run: `npm run regtest:lightning:upstream`
+  passes whole on Beignet 0.43.0 as published, against `tapd-integrated`
+  at taproot-assets `0ab6c01c` with no patch: open with the form of HTLC
+  signatures tapd signs and CSV 144 on both sides, a payment each way, both
+  restarted, a cooperative close and a force close, every unit accounted
+  for. The example no longer publishes a mint to a tapd the stack lacks,
+  asks the service to look as a host does on each block, waits for the
+  channel and both policies in the peer's graph before the peer invoices
+  (tapd at that commit answers `edge not found` before, or panics on a
+  missing policy), waits for a payment on both sides, and mines on its own
+  through the 144-block delay.
 - Docs: `docs/lightning-limits.md` says what differs in a channel with an
   upstream peer: HTLCs signed the older way for a peer the wallet allows,
   and one CSV delay for both sides.
@@ -264,8 +286,8 @@ published yet; both packages are at 0.0.1 and marked private.
   the mode the engine reports for it: one delay for both sides with a peer
   in the legacy mode, the engine's rule with every other. Without the
   allowance nothing changes. `docker/native-interop` (images pinned by
-  digest) and `npm run regtest:lightning:upstream` are carried over as far
-  as type-checking; nothing of it has run against an engine build yet.
+  digest) and `npm run regtest:lightning:upstream` are carried over (see
+  above for the run on Beignet 0.43.0).
 - Asset Lightning, the regtest run: `npm run regtest:lightning` runs
   `examples/lightning-regtest.ts`, two Beignet nodes with asset channels
   through the host object: mint, open, pay both ways, restart both nodes,

@@ -1232,9 +1232,24 @@ against the peer `docker/native-interop` builds at the pinned tapd commit
 `docker/native-interop/repairs`, which advertises fixed HTLC outputs). It
 takes the engine from `BEIGNET_ENGINE_TARBALL` as the run between two
 Beignet nodes does, and stops at the capability check with an engine that
-has no asset channels. Its images are pinned by digest. It has not run
-against an engine build yet; the other profiles
+has no asset channels. Its images are pinned by digest. On Beignet 0.43.0
+as published it passes whole against the unmodified peer at taproot-assets
+`0ab6c01c`: open, a payment each way, both restarted, a cooperative close
+and a force close, every unit accounted for. The other profiles
 `docker/native-interop/README.md` describes are not carried over.
+
+What such a peer needs beyond a Beignet peer:
+
+- Its graph has to hold the channel, with this node's policy on it, before
+  it can make an invoice over the channel: tapd at the pinned commit answers
+  `edge not found` until then, after asking this node for a quote it keeps,
+  or panics on a missing policy. A host that lets such a peer invoice right
+  after the open waits for the edge.
+- It prices a quote this wallet gives against its own oracle and refuses
+  one further off than its tolerance (5% unless set). A wallet that prices
+  as `userNodePrice` does, one unit to the sat, is refused by a peer whose
+  oracle is further from that: such a peer cannot make an invoice that
+  names this wallet as its channel peer.
 
 `prepareUpstreamCommitmentImport`, in `lightning-upstream-recovery.ts`,
 makes a confirmed commitment of such a channel ready for the upstream
