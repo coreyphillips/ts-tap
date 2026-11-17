@@ -161,6 +161,17 @@ export const ENGINE_API: { version: number; surfaces: string[] } = {
 	]
 };
 
+/**
+ * Whether the engine under test states a contract of its own. That one is
+ * frozen, so a test that rewrites what the engine states of itself, or
+ * that needs an engine without asset channels, has nothing to run on.
+ */
+export const engineStatesItsOwnContract = (): boolean => {
+	const stated = (native.channel as { AUXILIARY_CHANNELS_API?: unknown })
+		.AUXILIARY_CHANNELS_API;
+	return stated !== undefined && stated !== ENGINE_API;
+};
+
 export const withAssetEngine = (): (() => void) => {
 	const undo: (() => void)[] = [];
 	const add = (target: object, name: string, value: unknown): void => {
@@ -223,10 +234,19 @@ export const fakeChannel = (
 		funded
 	);
 	// The asset state rides in the channel's own state, as in the engine.
+	// An engine stores an asset channel whole or not at all: the funding
+	// root goes with the asset state.
+	Object.assign(channel.state, {
+		fundingTaprootMerkleRoot: Buffer.alloc(32, 9)
+	});
 	channel.state.auxiliaryState = {
 		channelData: channel.info.channelData,
 		localBalance: channel.info.localAssetBalance,
-		remoteBalance: channel.info.remoteAssetBalance
+		remoteBalance: channel.info.remoteAssetBalance,
+		// What an engine with asset channels keeps besides: the asset side
+		// of each commitment, none yet.
+		localCommitments: new Map(),
+		remoteCommitments: new Map()
 	};
 	return channel;
 };

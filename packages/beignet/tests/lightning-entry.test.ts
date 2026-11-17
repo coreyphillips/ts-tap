@@ -11,6 +11,7 @@ import {
 	rejection,
 	tick,
 	ENGINE_API,
+	engineStatesItsOwnContract,
 	withAssetEngine,
 	type FakeBackend,
 	type FakeNode,
@@ -42,14 +43,16 @@ describe('@ts-tap/beignet/lightning on an engine without asset channels', () => 
 		]);
 	});
 
-	it('counts an engine that states no contract as one without asset channels', () => {
+	it('counts an engine that states no contract as one without asset channels', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
 		const support = entry.assetLightningSupport();
 		expect(support.supported).to.equal(false);
 		expect(support.apiVersion).to.equal(undefined);
 		expect(support.missing).to.include('channel.AUXILIARY_CHANNELS_API');
 	});
 
-	it('says what the engine lacks, without throwing', () => {
+	it('says what the engine lacks, without throwing', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
 		const support = entry.assetLightningSupport();
 		expect(support.supported).to.equal(false);
 		expect(support.engineVersion).to.match(/^\d+\.\d+\.\d+/);
@@ -57,7 +60,8 @@ describe('@ts-tap/beignet/lightning on an engine without asset channels', () => 
 		expect(support.missing).to.include('script.createTaprootFundingScript');
 	});
 
-	it('refuses to make a host, with a code a caller can read', () => {
+	it('refuses to make a host, with a code a caller can read', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
 		expect(codeOf(() => entry.requireAssetLightningSupport())).to.equal(
 			'ERR_BEIGNET_LN_UNSUPPORTED'
 		);
@@ -125,7 +129,8 @@ describe('the asset Lightning host', () => {
 		});
 	});
 
-	it('goes by what the engine states of itself: version 1 of the contract, with every surface the adapter uses', () => {
+	it('goes by what the engine states of itself: version 1 of the contract, with every surface the adapter uses', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
 		expect(entry.assetLightningSupport().apiVersion).to.equal(1);
 		const { version, surfaces } = ENGINE_API;
 		try {
