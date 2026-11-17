@@ -34,8 +34,10 @@ It mints, opens a channel through the host object of
 `@ts-tap/beignet/lightning`, pays in both directions, restarts both nodes
 in the middle, closes cooperatively, force closes a second channel with an
 HTLC in flight, has tapd verify the proof of every unit after each close,
-and punishes a revoked commitment on a third channel
-(`examples/lightning-regtest.ts`). The engine is the tarball named in
+punishes a revoked commitment on a third channel, force closes a fourth
+whose HTLC in flight the payee claims on chain by the preimage, and
+punishes a revoked commitment that has an HTLC output, the HTLC output
+included (`examples/lightning-regtest.ts`). The engine is the tarball named in
 `BEIGNET_ENGINE_TARBALL`, installed into a scratch directory and never
 into the repository; without the variable the installed engine is used,
 and the run stops at the capability check, before any container starts,

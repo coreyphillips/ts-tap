@@ -5,6 +5,11 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- `npm run regtest:lightning` has two more steps: a force close with an
+  HTLC in flight that its payee claims on chain by the preimage, and a
+  revoked commitment with an HTLC output that is punished, the HTLC output
+  included. It prints how long each close took and how many blocks.
+
 - Asset Lightning, cooperative close: the provider checks a close before
   it answers and refuses with the new `ERR_BEIGNET_LN_CLOSE`
   (`details.reason`, `details.permanent`, `details.channelId`), which the
