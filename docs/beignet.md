@@ -661,13 +661,17 @@ Beignet subpath (`beignet/lightning`, from one module).
 - The engine opens an asset channel in one of two forms of HTLC signatures:
   its own fixed HTLC outputs, when it and the peer both offer them, and
   otherwise the form tapd signs, which it asks the wallet to allow peer by
-  peer. No engine offers the first yet and no tapd knows it, so on the
-  engine as it is a wallet opens and accepts an asset channel only with a
-  peer that `allowLegacyHtlcSignatures(peerPubkey)`, given to
-  `createAssetLightningHost`, answers `true` for. Without it the engine is
-  handed no answer: `peerSupports()` is false for every peer and
-  `openChannel()` refuses with `ERR_BEIGNET_LN_MODE_UNAVAILABLE`. A throw
-  of the answer is a `false`.
+  peer. An engine offers the first when its wallet keeps a pool of fee
+  coins, which Beignet does from 0.43.0 once `fixedOutputFees` is given
+  and the wallet has taken the policy. No tapd knows it. So two wallets on
+  such engines open a channel between them with nothing more given. With
+  any other peer, a node that runs lnd with tapd among them, a wallet
+  opens and accepts an asset channel only when
+  `allowLegacyHtlcSignatures(peerPubkey)`, given to
+  `createAssetLightningHost`, answers `true` for that peer. Without it the
+  engine is handed no answer: for such a peer `peerSupports()` is false
+  and `openChannel()` refuses with `ERR_BEIGNET_LN_MODE_UNAVAILABLE`. A
+  throw of the answer is a `false`.
 - `peerRefusal(peer)` says why no channel can be opened with a peer, and
   is `undefined` when one can. Its `code` tells whose refusal it is:
   `ERR_BEIGNET_LN_PEER_OFFLINE`, `ERR_BEIGNET_LN_PEER_UNSUPPORTED` when

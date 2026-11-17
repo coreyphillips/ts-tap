@@ -28,13 +28,17 @@ export interface AssetLightningHostOptions<F = unknown> {
 	/** Seconds a paid or expired invoice is kept. A day by default. */
 	invoiceRetentionSeconds?: number;
 	/**
-	 * Whether a peer that signs HTLCs the way the upstream implementation
-	 * (lnd with tapd) does may have an asset channel here. The engine asks
-	 * only about a peer that does not advertise fixed HTLC outputs, and
-	 * refuses one this does not return `true` for: with nothing given, it
-	 * refuses every such peer. No engine offers fixed HTLC outputs yet, so
-	 * today that is every peer. A channel keeps the mode it was opened in.
-	 * A throw is a `false`, and is said to `onError`.
+	 * Whether a new channel with this peer may have its asset HTLC outputs
+	 * signed the way tapd signs them. The engine asks for every open, this
+	 * wallet's or the peer's, unless it and the peer both offered the
+	 * engine's own fixed HTLC outputs, and refuses a peer this does not
+	 * answer `true` for. An engine offers fixed HTLC outputs when its
+	 * wallet keeps a pool of fee coins, as Beignet does from 0.43.0 given
+	 * `fixedOutputFees`, and no tapd knows them: with nothing given here
+	 * the engine is handed no answer, and it opens and accepts an asset
+	 * channel only with a peer that offers them too. A channel keeps the
+	 * mode it was opened in. A throw is a `false`, and is said to
+	 * `onError`.
 	 */
 	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
 	/**
