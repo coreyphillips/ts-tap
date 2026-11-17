@@ -815,7 +815,6 @@ export const requireAssetLightningSupport = (): void => {
 		);
 };
 
-/** The engine's taproot channel scripts, or `Unsupported`. */
 /**
  * A copy of a channel's state, made by the engine's own encoding of it, so
  * that nothing a caller holds changes under whoever works on the copy.
@@ -827,6 +826,7 @@ export const copyChannelState = (
 		native.storage.serializeChannelState(state as never)
 	) as unknown as IChannelState;
 
+/** The engine's taproot channel scripts, or `Unsupported`. */
 export const scripts = (): IAssetScripts => {
 	const script = scriptModule();
 	const missing = SCRIPT_FUNCTIONS.filter(
