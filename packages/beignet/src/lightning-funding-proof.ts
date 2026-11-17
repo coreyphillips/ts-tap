@@ -11,7 +11,11 @@ import { BeignetLightningErrorCode } from './lightning-errors';
 import type { AssetRecoveryService } from './lightning-recovery-service';
 
 export interface AssetFundingProofOptions {
-	chain: Pick<tapgarden.ChainBridge, 'waitForConfirmation' | 'verifyHeader'>;
+	/**
+	 * Also what moves an input whose proof names a block that left the best
+	 * chain to the block that holds its anchor transaction now.
+	 */
+	chain: tapgarden.ReorgChain;
 	verification: lightning.FundingVerification;
 	/** A previously obtained confirmation, still checked against the best chain. */
 	block?: proof.AnchorBlock;
@@ -68,9 +72,16 @@ export async function reconstructAssetFundingProofs(
 			BeignetLightningErrorCode.Funding,
 			'Funding confirmation has an invalid transaction merkle proof'
 		);
+	// The funding confirmed, so every input's anchor transaction is in a
+	// block: an input whose proof names one that left the best chain is
+	// moved to the block that holds it now.
 	const inputs = await Promise.all(
 		snapshot.inputProofs.map((input) =>
-			lightning.verifyFundingInput(input, options.verification)
+			lightning.verifyConfirmedFundingInput(
+				input,
+				options.verification,
+				options.chain
+			)
 		)
 	);
 	await lightning.verifyFundingOutputs(
@@ -169,9 +180,11 @@ export async function confirmAssetFunding(
 		options.controller.get(options.pendingChannelId),
 		options
 	);
+	// Stores the flow's copy of an input that moved, as it moved here.
 	await options.controller.confirm(
 		options.pendingChannelId,
-		result.fundingOutputs
+		result.fundingOutputs,
+		options.chain
 	);
 	for (const file of result.files)
 		await options.freighter.importProof(file, undefined, result.groupProofs);

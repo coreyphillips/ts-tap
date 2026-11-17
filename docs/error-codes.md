@@ -515,6 +515,7 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_TAPGARDEN_INVALID_CONFIRMATIONS` | `InvalidConfirmations` | A confirmation depth that is not a whole number of at least 1. |
 | `ERR_TAPGARDEN_UNKNOWN_NETWORK` | `UnknownNetwork` | A Minter or Freighter was built with no network, or with a name that is not a Taproot Assets network. |
 | `ERR_TAPGARDEN_NOT_BURIED` | `NotBuried` | The chain bridge resolved before the anchor transaction reached the configured depth. The flow stays where it was and can be resumed. |
+| `ERR_TAPGARDEN_ANCHOR_LEFT_CHAIN` | `AnchorLeftChain` | A proof names a block that left the best chain, and its anchor transaction is in no block of the best chain now, so the proof cannot be moved to one. Nothing that holds the proof is changed. Once the transaction confirms again, the same call moves it. |
 
 ## tappsbt
 

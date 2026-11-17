@@ -212,6 +212,21 @@ export class FakeChain implements ChainBridge {
 		this.headers.clear();
 	}
 
+	/**
+	 * Replaces the block that holds `tx` with another at the same height that
+	 * holds it too, as a reorg of one block may. Proofs that name the old
+	 * block no longer verify, and the next wait for `tx` answers with the new
+	 * one.
+	 */
+	replace(tx: MsgTx): void {
+		const height = this.heights.get(txid(tx).toString('hex'));
+		if (height === undefined)
+			throw new Error('replacing the block of an unconfirmed transaction');
+		this.reorgs++;
+		for (const [hash, h] of this.headers)
+			if (h === height) this.headers.delete(hash);
+	}
+
 	/** Forgets every unconfirmed transaction, as an eviction or node restart would. */
 	evictMempool(): void {
 		this.mempoolStart = this.wallet.broadcasts.length;

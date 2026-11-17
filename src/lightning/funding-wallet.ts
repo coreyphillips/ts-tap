@@ -40,6 +40,8 @@ import { TapHrp, type TapNetwork } from '../address';
 import {
 	keyFromRecord,
 	keyRecord,
+	refreshChainInclusion,
+	ReorgRepair,
 	type FlowLock,
 	type MintStores,
 	type OwnedAssetRecord
@@ -391,16 +393,37 @@ export class FundingWallet {
 		);
 		return ids.map((id) => this.get(id));
 	}
-	private async file(record: OwnedAssetRecord): Promise<File> {
-		const raw = await this.cfg.stores.proofs.getProofFile(
-			record.assetId,
-			record.scriptKey,
-			record.anchorOutPoint
-		);
+	/**
+	 * The record's stored proof file, verified. With `refresh`, a file that
+	 * does not verify because a proof of it names a block that left the best
+	 * chain moves to the block that holds that proof's anchor transaction now
+	 * (`refreshChainInclusion`), is verified, and is stored again as the
+	 * reorg repair stores one: under the wallet's lock, and only over the
+	 * bytes it was read from. The next read finds it moved.
+	 */
+	private async file(record: OwnedAssetRecord, refresh = false): Promise<File> {
+		const get = (): Promise<Buffer | undefined> =>
+			this.cfg.stores.proofs.getProofFile(
+				record.assetId,
+				record.scriptKey,
+				record.anchorOutPoint
+			);
+		const raw = await get();
 		if (!raw)
 			return fail(E.InvalidProof, 'funding input provenance is missing');
 		const file = decodeFile(raw);
-		await verifyFile(file, this.cfg.verifierContext);
+		let moved = false;
+		try {
+			await verifyFile(file, this.cfg.verifierContext);
+		} catch (error) {
+			if (
+				!refresh ||
+				!(await refreshChainInclusion(this.cfg.chain, { files: [file] }))
+			)
+				throw error;
+			await verifyFile(file, this.cfg.verifierContext);
+			moved = true;
+		}
 		const proof = fileLastProof(file);
 		if (
 			recordKey(locator(proof)) !== recordKey(record) ||
@@ -408,7 +431,48 @@ export class FundingWallet {
 			proof.asset.amount.toString() !== record.amount
 		)
 			fail(E.InvalidProof, 'funding asset record differs from its provenance');
+		if (moved)
+			await this.cfg.lock('wallet', async () => {
+				if ((await get())?.equals(raw))
+					await this.cfg.stores.proofs.putProofFile(
+						record.assetId,
+						record.scriptKey,
+						encodeFile(file),
+						record.anchorOutPoint
+					);
+			});
 		return file;
+	}
+	/**
+	 * The verified file of a record that selection may take, or undefined
+	 * when a proof of it names a block that left the best chain. The peer
+	 * and a universe refuse such a proof, so the record is passed over until
+	 * the reorg repair moves it. Any other failure fails the selection.
+	 */
+	private async selectable(
+		record: OwnedAssetRecord
+	): Promise<File | undefined> {
+		try {
+			return await this.file(record);
+		} catch (error) {
+			let stale = false;
+			try {
+				const raw = await this.cfg.stores.proofs.getProofFile(
+					record.assetId,
+					record.scriptKey,
+					record.anchorOutPoint
+				);
+				stale =
+					!!raw &&
+					(await new ReorgRepair(this.cfg.chain, 1).offBestChain(
+						decodeFile(raw)
+					));
+			} catch {
+				// Not shown to be stale: the first failure stands.
+			}
+			if (stale) return undefined;
+			throw error;
+		}
 	}
 	private derivation(record: OwnedAssetRecord): TweakedScriptKey {
 		if (!record.scriptKeyDescriptor)
@@ -513,8 +577,10 @@ export class FundingWallet {
 		const owner = ownerOf(flow.id);
 		const all = await this.cfg.stores.assets.listAssets();
 		const selected: OwnedAssetRecord[] = [];
+		const files = new Map<OwnedAssetRecord, File>();
 		for (const wanted of terms.assets) {
 			let total = 0n;
+			let stale = 0n;
 			for (const record of all) {
 				if (
 					record.assetId !== hex(wanted.assetId) ||
@@ -524,6 +590,14 @@ export class FundingWallet {
 					isPrunable(decodeAsset(unhex(record.asset)))
 				)
 					continue;
+				// Verified as it is taken: a wallet checks the proofs of what it
+				// funds with, and of what it passes over, no others.
+				const file = await this.selectable(record);
+				if (!file) {
+					stale += BigInt(record.amount);
+					continue;
+				}
+				files.set(record, file);
 				selected.push(record);
 				total += BigInt(record.amount);
 				if (total >= wanted.amount) break;
@@ -531,12 +605,14 @@ export class FundingWallet {
 			if (total < wanted.amount)
 				fail(
 					E.AssetMismatch,
-					'insufficient spendable assets for channel funding'
+					stale
+						? `insufficient spendable assets for channel funding: ${stale} more are held by proofs that name a block that left the best chain, until the reorg repair moves them`
+						: 'insufficient spendable assets for channel funding'
 				);
 		}
 		const chosen: FundingInput[] = [];
 		for (const record of selected) {
-			const input = fileLastProof(await this.file(record));
+			const input = fileLastProof(files.get(record)!);
 			if (
 				terms.groupKey &&
 				!input.asset.groupKey?.groupPubKey.equals(terms.groupKey)
@@ -983,7 +1059,7 @@ export class FundingWallet {
 						record.scriptKey === hex(input.prevId.scriptKey)
 				);
 				if (!prior) fail(E.InvalidProof, 'funding history input is missing');
-				files.push(await this.file(prior!));
+				files.push(await this.file(prior!, true));
 			}
 			for (let index = 0; index < packet.outputs.length; index++) {
 				const output = packet.outputs[index];
@@ -1064,7 +1140,9 @@ export class FundingWallet {
 	 * made, the change among them, is stored with its whole proof file. One
 	 * write. `transaction` is the funding transaction as the chain has it,
 	 * and it must be buried `minConfirmations` deep on the best chain.
-	 * Resolves to the records stored. A repeat changes nothing.
+	 * Resolves to the records stored. A repeat changes nothing. An input
+	 * whose proof names a block that left the best chain is moved first, as
+	 * `confirm` moves one.
 	 */
 	async restoreTransition(
 		record: FundingChangeRecord,
@@ -1135,7 +1213,15 @@ export class FundingWallet {
 			return results.map((item) => item.record);
 		});
 	}
-	/** Confirm through the chain backend and retain full provenance for every output. */
+	/**
+	 * Confirm through the chain backend and retain full provenance for every
+	 * output. An input whose stored proof names a block that left the best
+	 * chain, as after a reorg its history went through while the funding
+	 * waited, is moved to the block that holds its anchor transaction now
+	 * and stored so, in the wallet's proof store and with the controller's
+	 * flow: the funding transaction confirmed, so that transaction is in a
+	 * block. A proof whose block is on the best chain is not touched.
+	 */
 	async confirm(id: Buffer): Promise<FundingWalletSnapshot> {
 		return this.locked(hex(id), async () => {
 			const flow = this.load(id);
@@ -1159,7 +1245,7 @@ export class FundingWallet {
 				transaction,
 				block
 			);
-			await this.cfg.funding.confirm(id, fundingOutputs);
+			await this.cfg.funding.confirm(id, fundingOutputs, this.cfg.chain);
 			// Inputs spent, outputs and their proof files stored: one write,
 			// under the scope a send selects in. A repeat changes nothing.
 			const owner = ownerOf(flow.id);
