@@ -331,8 +331,10 @@ export class BeignetWallet implements AnchorWallet {
 		extraFee: number,
 		reservationId: string,
 		maxFee?: bigint,
-		nativeWitnessOnly = false
+		/** Set for a channel's funding and for its reclaim: native witness coins only. */
+		channel?: 'funding' | 'reclaim'
 	): Promise<{ psbt: Psbt; fee: number }> {
+		const nativeWitnessOnly = channel !== undefined;
 		// The lock still matters: it keeps an ordinary send from selecting the
 		// same coins before they are frozen below.
 		return this.wallet.withSendLock(async () => {
@@ -381,9 +383,11 @@ export class BeignetWallet implements AnchorWallet {
 				);
 				return new TapError(
 					BeignetLightningErrorCode.FundingInputs,
-					`the wallet holds ${eligibleSatoshis} sats on coins that can fund a channel (native witness: P2WPKH, P2TR), and this funding needs about ${neededSatoshis}` +
+					(channel === 'reclaim'
+						? `the coins set aside for the funding hold ${eligibleSatoshis} sats, and spending them back at this fee rate needs about ${neededSatoshis}`
+						: `the wallet holds ${eligibleSatoshis} sats on coins that can fund a channel (native witness: P2WPKH, P2TR), and this funding needs about ${neededSatoshis}`) +
 						(otherSatoshis > 0n
-							? `; ${otherSatoshis} more sats are on coins of other address types, which cannot fund one`
+							? `; ${otherSatoshis} more sats are on coins of other address types, which cannot be used`
 							: ''),
 					{
 						details: { eligibleSatoshis, neededSatoshis, otherSatoshis },
@@ -392,7 +396,7 @@ export class BeignetWallet implements AnchorWallet {
 				);
 			};
 			if (nativeWitnessOnly && !inputs.length) throw short();
-			if (reserved.size && inputs.length !== reserved.size)
+			if (reserved.size && spendable.length !== reserved.size)
 				throw new TapError(
 					BeignetErrorCode.Funding,
 					'reserved fee input is no longer available'
@@ -460,10 +464,12 @@ export class BeignetWallet implements AnchorWallet {
 						? sat(outputs[i].value)
 						: o.value + (i === changeIndex ? refund : 0);
 				if (value < 330)
-					throw new TapError(
-						BeignetErrorCode.Funding,
-						'insufficient wallet change for the anchor fee'
-					);
+					throw nativeWitnessOnly
+						? short()
+						: new TapError(
+								BeignetErrorCode.Funding,
+								'insufficient wallet change for the anchor fee'
+							);
 				psbt.addOutput({
 					script: o.script,
 					value,
@@ -472,10 +478,12 @@ export class BeignetWallet implements AnchorWallet {
 			});
 			if (changeIndex < 0) {
 				if (refund < 0)
-					throw new TapError(
-						BeignetErrorCode.Funding,
-						'insufficient funds for additional anchor fees'
-					);
+					throw nativeWitnessOnly
+						? short()
+						: new TapError(
+								BeignetErrorCode.Funding,
+								'insufficient funds for additional anchor fees'
+							);
 				// Charge for a new output only when there is enough refundable value
 				// to create it. An exact-funding transaction needs no extra output fee.
 				const changeValue = refund - Math.ceil(44 * feeRate);
@@ -599,7 +607,7 @@ export class BeignetWallet implements AnchorWallet {
 				Math.ceil(60 * template.inputs.length * feeRate),
 				reservationId!,
 				limits.maxFee,
-				limits.nativeWitnessOnly === true
+				limits.nativeWitnessOnly === true ? 'funding' : undefined
 			);
 			const combined = new Psbt({ network: this.network });
 			for (const item of walletPsbt.data.globalMap.unknownKeyVals ?? [])
@@ -816,6 +824,48 @@ export class BeignetWallet implements AnchorWallet {
 			await this.releaseFunding(id!);
 			throw error;
 		}
+	}
+	/**
+	 * A transaction that spends Bitcoin reserved under `reservationId` back
+	 * to this wallet at `feeRate`, signed and not broadcast. It conflicts
+	 * with whatever else spends those coins, which is its use: the way out
+	 * for a funding transaction that will not confirm. The coins stay
+	 * reserved. Only those coins are spent: when they do not hold the fee
+	 * at `feeRate`, the refusal is `ERR_BEIGNET_LN_FUNDING_INPUTS` with the
+	 * same `details` as a funding they do not suffice for.
+	 */
+	async reclaimFunding(
+		reservationId: string,
+		feeRate: number
+	): Promise<{ transaction: proof.MsgTx; fee: bigint }> {
+		this.checkFeeRate(feeRate);
+		const tag = fundingTag(reservationId);
+		if (!this.wallet.listFrozenUtxos().some((u) => u.freezeTag === tag))
+			throw new TapError(
+				BeignetErrorCode.Funding,
+				'no Bitcoin input of this wallet is reserved under that reservation'
+			);
+		const to = unwrap(await this.wallet.getChangeAddress());
+		const { psbt, fee } = await this.fundOutputs(
+			[
+				{
+					pkScript: address.toOutputScript(to.address, this.network),
+					value: 1000n
+				}
+			],
+			feeRate,
+			0,
+			0,
+			reservationId,
+			undefined,
+			// The coins of a channel's funding are native witness coins, and
+			// nothing else is reached for when they do not hold the fee.
+			'reclaim'
+		);
+		return {
+			transaction: await this.signTransfer(psbt.toBase64()),
+			fee: BigInt(fee)
+		};
 	}
 	async releaseFunding(reservationId: string): Promise<void> {
 		const tag = fundingTag(reservationId);

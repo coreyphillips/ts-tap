@@ -9,7 +9,9 @@ export interface AssetLightningBackup {
 
 /**
  * What a backup carries: which channels there were, the keys their payouts
- * go to, the proofs of what funded them, and the record of each close seen.
+ * go to, the proofs of what funded them, the record of each close seen, and
+ * what brings the asset change of a signed funding transaction back into
+ * the on-chain records, which signs and opens nothing.
  * Nothing else is carried. A funding flow, a quote, an invoice or a payment
  * record restored from an old backup could sign, publish or settle
  * something that is no longer true.
@@ -19,6 +21,7 @@ const CARRIED: readonly string[] = [
 	'tap/channel/v1/destination/',
 	'tap/channel/v1/destinations/',
 	'tap/channel/v1/last/',
+	'tap/channel/v1/funding-change/',
 	'tap/recovery/v1/channel/',
 	'tap/recovery/v1/proof/',
 	'tap/recovery/v1/job/'

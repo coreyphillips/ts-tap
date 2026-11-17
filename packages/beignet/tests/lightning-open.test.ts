@@ -248,6 +248,20 @@ const rig = (
 	};
 	funding.resume = async (): Promise<void> => undefined;
 	fundingWallet.list = (): unknown[] => (made.held ? [made.held] : []);
+	// What the wallet gives a backup to rebuild the funding's change from.
+	fundingWallet.changeRecord = (): unknown =>
+		made.held?.signedAnchor
+			? {
+					version: 1,
+					pendingChannelId: ID.toString('hex'),
+					fundingTxid: Buffer.from(proof.txid(SIGNED))
+						.reverse()
+						.toString('hex'),
+					stxo: true,
+					template: '{}',
+					packets: []
+				}
+			: undefined;
 	fundingWallet.prepare = async (request: {
 		terms: Record<string, unknown>;
 	}): Promise<unknown> => {
@@ -674,6 +688,24 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 			await settle();
 			expect(made.funds).to.equal(0);
 			expect(made.handed).to.deep.equal([]);
+		});
+
+		it('lets an open that ended be dropped from the list by its pending ID, and not one under way', async () => {
+			const made = rig();
+			const opening = rejection(made.service.openChannel(made.request));
+			await settle();
+			expect(made.service.channels()).to.have.length(1);
+			expect(made.service.forgetChannel(ID)).to.equal(false);
+			expect(await made.service.cancelChannel(ID)).to.equal(true);
+			await opening;
+			// Listed as cancelled, whatever phase the cancel found it in.
+			const [ended, ...rest] = made.service.channels();
+			expect(rest).to.deep.equal([]);
+			expect(ended).to.deep.include({ phase: 'cancelled', signed: false });
+			expect(made.service.forgetChannel(Buffer.alloc(32, 1))).to.equal(false);
+			expect(made.service.forgetChannel(ID)).to.equal(true);
+			expect(made.service.channels()).to.deep.equal([]);
+			expect(made.service.forgetChannel(ID)).to.equal(false);
 		});
 
 		it('lets an open that ended be dropped from the list by nothing but its end, and lists the cancel as one', async () => {

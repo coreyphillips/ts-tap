@@ -224,6 +224,8 @@ published yet; both packages are at 0.0.1 and marked private.
   for it. When those coins do not suffice, the open is refused with
   `ERR_BEIGNET_LN_FUNDING_INPUTS`, whose `details` are
   `{ eligibleSatoshis, neededSatoshis, otherSatoshis }`.
+  `reclaimFundingInputs` spends only the coins the funding set aside, and
+  refuses with the same code and details when they do not hold the fee.
 - `TapError` takes and carries `details`.
 - Asset Lightning, a refused payment: the engine's reason is in the
   error's `details`. `SERVICE_DRAINING`, a node that is shutting down or
@@ -317,6 +319,25 @@ published yet; both packages are at 0.0.1 and marked private.
   asked, an HTLC for an engine invoice that names that quote's hint is
   treated as the asset invoice it is, and the record is written then or on
   the next `resume()`. `IAssetNode` gains the optional `listInvoices`.
+- Asset Lightning, a funding that will not confirm and what a restore does
+  with its reservation: `settleFundingReservations()` no longer releases a
+  reservation whose signed funding transaction is on record while nothing
+  has spent its inputs, because that transaction can still confirm. It is
+  released only on the proof that ends a flow, an anchor spent by another
+  transaction buried at `confirmationDepth`, and `kept` with the reason
+  until then. Asset change is no longer lost: when a funding is signed, and
+  before its transaction can leave, the service writes what rebuilds the
+  transaction's asset outputs (the new `lightning.FundingChangeRecord`,
+  from `FundingWallet.changeRecord`), `assetLightningBackup` carries that
+  row, and `moved` stores the wallet's outputs with their proofs in the
+  write that marks the inputs spent, through the new
+  `FundingWallet.restoreTransition`. `AssetReservationReport` gains
+  `changeRestored`. The new `reclaimFundingInputs({ pendingChannelId,
+  feeRate })` is the way out for a stuck open: it publishes a spend of the
+  funding's Bitcoin inputs back to the wallet (the adapter wallet's new
+  `reclaimFunding`), is refused while the funding is confirmed, and leaves
+  the end to the chain: the buried conflict ends the open through
+  `resume()`, and a funding that confirms first carries on untouched.
 - Asset Lightning, what an invoice is paid with: an invoice no longer
   reads paid in full for fewer units than it asked for. `quoteInvoice`
   refuses, with the new `ERR_BEIGNET_LN_RATE_TOO_COARSE`, a rate of the
@@ -367,6 +388,25 @@ published yet; both packages are at 0.0.1 and marked private.
   while the engine holds its channel. `cancelChannel` gives up an open
   the engine already holds the funding transaction for through the
   engine's `abandonAuxiliaryOpen(id, reason)`.
+  while the engine holds its channel. The engine seam gains the optional
+  `abandonAuxiliaryChannel(peerPubkey, temporaryChannelId)`, which
+  `cancelChannel` needs to give up an open the engine already holds the
+  funding transaction for.
+- Asset Lightning, a funding that cannot confirm and a reservation with no
+  flow: `lightning.FundingWallet.abandon(id, { conflict, minConfirmations })`
+  gives up a signed funding on one proof, another transaction that spends
+  one of its inputs and is buried that deep on the best chain, releases
+  what it reserved and ends the controller's flow through the new
+  `FundingController.abandon`. Nothing else releases a signed funding. The
+  adapter's service looks for that proof in `resume()`, at the
+  `confirmationDepth` given to `start` (six by default), through the new
+  `BeignetChain.spender(outPoint)`, lists the channel as `failed` with the
+  reason and says so in one channel event. `settleFundingReservations()`
+  settles the funding reservations a restore brings back with no flow:
+  released when nothing spent the anchors, marked spent when the funding
+  transaction on record spent them and is buried, and kept, with the
+  reason, otherwise. `forgetChannel` also drops an open that ended, by its
+  pending channel ID.
 - Asset Lightning, the adapter entry: `@ts-tap/beignet/lightning` carries
   Taproot Asset channels on a Beignet node that has auxiliary channels.
   `assetLightningSupport()` says whether the installed engine does, and the

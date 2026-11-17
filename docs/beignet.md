@@ -702,7 +702,8 @@ Beignet subpath (`beignet/lightning`, from one module).
   `openChannel()`, `cancelChannel()`, `closeChannel()`, `resume()`,
   `recovery.resume()`, `rebroadcastFunding()`, `quoteInvoice()`,
   `createInvoice()`, `invoices()`, `quotePayment()`, `payInvoice()`,
-  `payment()`, `paymentLimits()`, `unmatchedOutcomes()`, `forgetChannel()` and `close()`. It funds channels through
+  `payment()`, `paymentLimits()`, `unmatchedOutcomes()`, `forgetChannel()`,
+  `settleFundingReservations()`, `reclaimFundingInputs()` and `close()`. It funds channels through
   the adapter's own `Freighter`, stores and lock, so a send and a channel
   open never select the same assets. Each call refuses with one of the
   `ERR_BEIGNET_LN_*` codes of [error-codes.md](error-codes.md).
@@ -830,6 +831,65 @@ asset channel only with native witness coins it also holds.
 channels to its peers, and why not when it does not: a node whose feature
 set lacks something the overlay depends on advertises none of it, and no
 peer opens an asset channel with it.
+
+Past its point of no return an open ends in one way only: on the proof
+that its funding transaction cannot confirm.
+That proof is one thing only: an input of the funding transaction spent by
+another transaction that is buried `confirmationDepth` blocks deep, six
+unless `start` is given another depth. `resume()` looks for it on every
+call, through the adapter chain's `spender(outPoint)`. A conflict in the
+mempool, or in a block not that deep yet, changes nothing. Once the proof
+holds, the reservation is released, the flow ends, the channel is listed
+with `phase: 'failed'` and the reason in `error`, and a channel event says
+so once. `forgetChannel(pendingChannelId)` then drops it from the list, as
+it does an open that was cancelled or turned down.
+
+`reclaimFundingInputs({ pendingChannelId, feeRate })` is the way out for an
+open whose funding transaction will not confirm. It publishes a transaction
+that spends Bitcoin inputs of the funding transaction back to the wallet at
+the fee rate given, so that the two conflict, and it releases nothing by
+itself. Whichever is buried decides. Once the conflicting spend is
+`confirmationDepth` deep, `resume()` holds the proof above and ends the
+open. If the funding transaction confirms instead, the open carries on as
+if the call had never been made. The call is refused with
+`ERR_BEIGNET_LN_FUNDING` while the funding transaction is confirmed, for an
+open that is not signed (which `cancelChannel` gives up) and for one that
+ended. A node that already has the funding transaction takes the spend only
+as a replacement, so the fee rate must then be above the funding's own. It
+is also the way out for an open that `cancelChannel` cannot give up because
+the engine holds its funding transaction.
+
+The spend is made of the coins the funding set aside and of nothing else.
+When they do not hold the fee at `feeRate`, `reclaimFundingInputs` refuses
+with `ERR_BEIGNET_LN_FUNDING_INPUTS` and the same `details` as an open:
+`eligibleSatoshis` is what those coins hold, `neededSatoshis` about what
+the spend needs at that rate, and `otherSatoshis` is zero. Nothing is
+published and nothing is released.
+
+A reservation that a restore brings back with no flow is settled by
+`settleFundingReservations()`, by the chain alone:
+
+- With no funding transaction on record for the open, it is released when
+  nothing spent its anchors.
+- With a signed funding transaction on record, it is released only on the
+  same proof that ends a flow: an anchor spent by another transaction,
+  buried `confirmationDepth` deep. While nothing has spent the anchors it
+  is `kept`, because the funding can still confirm.
+- When the funding transaction on record spent the anchors and is buried,
+  it is `moved`: the inputs are marked spent, and the outputs of the
+  funding transaction that are the wallet's, the change among them, are
+  stored with their proofs in the same write. `changeRestored` says whether
+  that could be done.
+
+The funding transaction is on record through the channel as it was last
+seen, or through a row the service writes when the funding is signed and
+before the transaction can leave: the virtual packets and the anchor
+template it was built from (`lightning.FundingChangeRecord`). That row
+signs, opens and publishes nothing, so `assetLightningBackup` carries it,
+and `lightning.FundingWallet.restoreTransition` rebuilds and verifies the
+proofs from it and the confirmed transaction. A backup made before the
+funding was signed has no such row: `moved` then reports
+`changeRestored: false` with the units in `change`.
 
 A close pays its Bitcoin to a taproot key of the Bitcoin wallet itself, so
 the wallet finds the coins in its own scan, and its assets to keys of the
@@ -1042,8 +1102,9 @@ face, and a payment hash made here is never answered `undefined`:
 
 `assetLightningBackup(store)` returns the rows a backup may carry: which
 channels there were, the keys their payouts go to, the proofs of what
-funded them, and the record of each close seen. It leaves out funding
-flows, quotes, invoices and payment records.
+funded them, the record of each close seen, and what rebuilds the asset
+change of a signed funding transaction. It leaves out funding flows,
+quotes, invoices and payment records.
 `restoreAssetLightningBackup(store, backup)` writes them into a store that
 holds no Lightning rows, and refuses any other. A wallet restored this way
 knows its channels and lists them as not held by the engine. It can finish
@@ -1053,6 +1114,16 @@ by itself bring home the assets of a channel that was still open when the
 backup was made, or of a force close: the balance at the close and the
 state the sweeps are signed from are in the node's database on the machine
 that held the channel, and in no backup.
+
+A backup carries no funding flows, so assets a funding had reserved come
+back reserved with nothing to settle them. Call
+`settleFundingReservations()` after a restore, and again later for what it
+kept. The rules it settles by are given above, with the open they belong
+to. Each report names the reservation, what it held, the `outcome`
+(`released`, `moved` or `kept`) and, for `kept`, the `reason`. For `moved`,
+`change` gives the units that went into the funding transaction and not
+into the channel, and `changeRestored` says whether their outputs were
+brought back.
 
 This entry has run against a fake node only. Running it against an engine
 with auxiliary channels is still to do.

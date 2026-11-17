@@ -1383,6 +1383,25 @@ export class FundingController {
 			this.save(record);
 		});
 	}
+	/**
+	 * Ends a flow whose funding transaction can never confirm, in whatever
+	 * phase it is short of active. This controller cannot see the chain, so
+	 * the caller holds the proof: `FundingWallet.abandon` checks one and then
+	 * calls this. Nothing is sent to the peer.
+	 */
+	async abandon(id: Buffer, reason: string): Promise<void> {
+		await this.exclusive(() => {
+			const record = this.load(id);
+			if (record.phase === 'failed') return;
+			if (record.phase === 'active')
+				fail(E.InvalidState, 'cannot abandon a funding that confirmed');
+			record.phase = 'failed';
+			record.error = reason;
+			record.streams = [];
+			record.outbox = [];
+			this.save(record);
+		});
+	}
 	async reject(id: Buffer, reason: string): Promise<void> {
 		await this.exclusive(() => {
 			const record = this.load(id);

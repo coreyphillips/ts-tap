@@ -954,6 +954,331 @@ describe('native funding wallet', () => {
 	});
 });
 
+describe('the asset outputs of a funding transaction, brought back with no flow on record', () => {
+	const owner = `funding:${pid.toString('hex')}`;
+	for (const stxo of [true, false])
+		it(`stores from the change record alone what confirm stores, with STXO ${stxo}`, async () => {
+			const env = await setup(stxo);
+			const funding = new FundingWallet(env.cfg);
+			await funding.prepare(env.request);
+			// Nothing is signed yet, so there is nothing to carry.
+			expect(funding.changeRecord(pid)).to.equal(undefined);
+			await env.controller.markNegotiated(pid, env.negotiation());
+			await env.receiver.markNegotiated(pid, env.negotiation());
+			const signed = (await funding.fund(pid)).signedAnchor!;
+			const record = funding.changeRecord(pid)!;
+			expect(record).to.include({
+				version: 1,
+				pendingChannelId: pid.toString('hex'),
+				fundingTxid: Buffer.from(txid(signed)).reverse().toString('hex'),
+				stxo
+			});
+			// It survives the way through a backup, which is JSON.
+			const carried = JSON.parse(JSON.stringify(record));
+			const evidence = {
+				anchorTxId: txid(signed),
+				commitmentState: Buffer.from('native-peer-signature-state')
+			};
+			await env.controller.markPeerCommitted(pid, evidence);
+			await env.controller.broadcast(pid, (tx) => env.wallet.broadcast(tx));
+			// A wallet as a restore leaves it: the on-chain records, with the
+			// inputs still reserved, and no flow.
+			const restored = new FundingWallet({
+				...env.cfg,
+				stateStore: new MemoryLightningStore()
+			});
+			expect(restored.list()).to.deep.equal([]);
+			// Another transaction is not the funding transaction on record.
+			await reject(
+				restored.restoreTransition(carried, {
+					...signed,
+					lockTime: signed.lockTime + 1
+				}),
+				'not the funding transaction on record'
+			);
+			await reject(
+				restored.restoreTransition({ ...carried, version: 2 }, signed),
+				'unknown funding change record'
+			);
+			const before = await env.cfg.stores.assets.listAssets();
+			expect(before.every((item) => item.reservedBy === owner)).to.equal(true);
+			const stored = await restored.restoreTransition(carried, signed);
+			const after = await env.cfg.stores.assets.listAssets();
+			// Every input is spent and no longer reserved.
+			for (const input of before) {
+				const current = after.find(
+					(item) =>
+						item.anchorOutPoint === input.anchorOutPoint &&
+						item.assetId === input.assetId &&
+						item.scriptKey === input.scriptKey
+				)!;
+				expect(current.spent).to.equal(true);
+				expect(current.reservedBy).to.equal(undefined);
+			}
+			// The wallet's own outputs are back, each with a proof file.
+			const mine = stored.filter((item) => !item.watchOnly && !item.spent);
+			expect(mine.length).to.be.greaterThan(0);
+			for (const item of mine)
+				expect(
+					await env.cfg.stores.proofs.getProofFile(
+						item.assetId,
+						item.scriptKey,
+						item.anchorOutPoint
+					)
+				).to.not.equal(undefined);
+			const total = (records: OwnedAssetRecord[]): bigint =>
+				records.reduce((sum, item) => sum + BigInt(item.amount), 0n);
+			// What went in is the channel's 750 and the rest, which came back.
+			expect(total(mine)).to.equal(total(before) - 750n);
+			// A repeat changes nothing, and neither does the flow's own
+			// confirm: it stores exactly what was stored from the record.
+			const written = JSON.stringify(after);
+			await restored.restoreTransition(carried, signed);
+			expect(JSON.stringify(await env.cfg.stores.assets.listAssets())).to.equal(
+				written
+			);
+			await funding.confirm(pid);
+			expect(JSON.stringify(await env.cfg.stores.assets.listAssets())).to.equal(
+				written
+			);
+			expect(env.wallet.fundingReleases).to.include(owner);
+		});
+});
+
+describe('giving up a signed funding that cannot confirm', () => {
+	const owner = `funding:${pid.toString('hex')}`;
+	/** A funding signed and offered, and another transaction that takes one of its inputs. */
+	const signedFlow = async (): Promise<{
+		env: Setup;
+		funding: FundingWallet;
+		signed: MsgTx;
+		conflict: MsgTx;
+	}> => {
+		const env = await setup();
+		const funding = new FundingWallet(env.cfg);
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const signed = (await funding.fund(pid)).signedAnchor!;
+		const conflict: MsgTx = {
+			version: 2,
+			txIn: [{ ...signed.txIn[0], witness: [] }],
+			txOut: [{ value: 1n, pkScript: Buffer.from('51', 'hex') }],
+			lockTime: 0
+		};
+		return { env, funding, signed, conflict };
+	};
+	const reserved = async (env: Setup): Promise<number> =>
+		(await env.cfg.stores.assets.listAssets()).filter(
+			(record) => record.reservedBy === owner
+		).length;
+
+	it('releases what the funding reserved once a transaction that took one of its inputs is buried', async () => {
+		const { env, funding, signed, conflict } = await signedFlow();
+		expect(await reserved(env)).to.be.greaterThan(0);
+		// In the mempool: the wait mines it and buries it as deep as asked.
+		env.wallet.broadcasts.push(conflict);
+		const done = await funding.abandon(pid, { conflict, minConfirmations: 3 });
+		expect(done.stage).to.equal('cancelled');
+		expect(done.abandoned).to.contain('was spent by');
+		expect(done.abandoned).to.contain(
+			Buffer.from(txid(conflict)).reverse().toString('hex')
+		);
+		// The signed transaction stays on record.
+		expect(encodeTx(done.signedAnchor!)).to.deep.equal(encodeTx(signed));
+		expect((env.cfg.chain as unknown as FakeChain).depths).to.include(3);
+		expect(await reserved(env)).to.equal(0);
+		expect(
+			(await env.cfg.stores.assets.listAssets()).some((record) => record.spent)
+		).to.equal(false);
+		expect(env.wallet.fundingReleases).to.include(owner);
+		// The flow is over for the controller too, with the reason.
+		expect(env.controller.get(pid).phase).to.equal('failed');
+		expect(env.controller.get(pid).error).to.equal(done.abandoned);
+		await reject(env.controller.waitForPhase(pid, ['active']), done.abandoned!);
+		// Asked again, it answers the same and changes nothing.
+		const again = await new FundingWallet(env.cfg).abandon(pid, {
+			conflict,
+			minConfirmations: 3
+		});
+		expect(again.stage).to.equal('cancelled');
+		expect(again.abandoned).to.equal(done.abandoned);
+		// Nothing of the flow can be carried on.
+		await reject(funding.confirm(pid), 'has not been offered');
+		await reject(funding.prepare(env.request), '');
+		expect(env.wallet.transferSigns).to.equal(1);
+	});
+
+	it('keeps the reason it is given', async () => {
+		const { env, funding, conflict } = await signedFlow();
+		env.wallet.broadcasts.push(conflict);
+		const done = await funding.abandon(pid, {
+			conflict,
+			minConfirmations: 1,
+			reason: 'an input was spent elsewhere'
+		});
+		expect(done.abandoned).to.equal('an input was spent elsewhere');
+		expect(env.controller.get(pid).error).to.equal(
+			'an input was spent elsewhere'
+		);
+	});
+
+	it('takes nothing short of that proof, and leaves the funding reserved', async () => {
+		const { env, funding, signed, conflict } = await signedFlow();
+		const before = await reserved(env);
+		const stays = async (): Promise<void> => {
+			expect(funding.get(pid).stage).to.equal('offered');
+			expect(funding.get(pid).abandoned).to.equal(undefined);
+			expect(await reserved(env)).to.equal(before);
+			expect(env.controller.get(pid).phase).to.not.equal('failed');
+		};
+		// The funding transaction is no proof against itself.
+		env.wallet.broadcasts.push(signed);
+		await reject(
+			funding.abandon(pid, { conflict: signed, minConfirmations: 1 }),
+			'does not conflict with itself'
+		);
+		await stays();
+		// A transaction that takes none of its inputs proves nothing.
+		const unrelated: MsgTx = {
+			...conflict,
+			txIn: [
+				{
+					...conflict.txIn[0],
+					prevOut: { hash: Buffer.alloc(32, 0x77), index: 0 }
+				}
+			]
+		};
+		env.wallet.broadcasts.push(unrelated);
+		await reject(
+			funding.abandon(pid, { conflict: unrelated, minConfirmations: 1 }),
+			'spends no input of the funding transaction'
+		);
+		// The same outpoint hash with another index is another outpoint.
+		const sibling: MsgTx = {
+			...conflict,
+			txIn: [
+				{
+					...conflict.txIn[0],
+					prevOut: {
+						hash: signed.txIn[0].prevOut.hash,
+						index: signed.txIn[0].prevOut.index + 7
+					}
+				}
+			]
+		};
+		await reject(
+			funding.abandon(pid, { conflict: sibling, minConfirmations: 1 }),
+			'spends no input of the funding transaction'
+		);
+		for (const minConfirmations of [0, 1.5, -1])
+			await reject(
+				funding.abandon(pid, { conflict, minConfirmations }),
+				'invalid confirmation depth'
+			);
+		// A conflict the chain does not hold is no proof.
+		await reject(
+			funding.abandon(pid, { conflict, minConfirmations: 1 }),
+			'not in the mempool'
+		);
+		await stays();
+		// Nor is one in a block that is not on the best chain.
+		env.wallet.broadcasts.push(conflict);
+		const chain = env.cfg.chain;
+		const verify = chain.verifyHeader.bind(chain);
+		chain.verifyHeader = async (): Promise<void> => {
+			throw new Error('header not on the best chain');
+		};
+		await reject(
+			funding.abandon(pid, { conflict, minConfirmations: 1 }),
+			'header not on the best chain'
+		);
+		await stays();
+		chain.verifyHeader = verify;
+		expect(
+			(await funding.abandon(pid, { conflict, minConfirmations: 1 })).stage
+		).to.equal('cancelled');
+	});
+
+	it('refuses an unsigned funding, which is cancelled, and a confirmed one', async () => {
+		const env = await setup();
+		const funding = new FundingWallet(env.cfg);
+		await funding.prepare(env.request);
+		const any: MsgTx = {
+			version: 2,
+			txIn: [],
+			txOut: [],
+			lockTime: 0
+		};
+		await reject(
+			funding.abandon(pid, { conflict: any, minConfirmations: 1 }),
+			'an unsigned funding is cancelled, not abandoned'
+		);
+		expect((await funding.cancel(pid)).abandoned).to.equal(undefined);
+
+		const other = await signedFlow();
+		const evidence = {
+			anchorTxId: txid(other.signed),
+			commitmentState: Buffer.from('native-peer-signature-state')
+		};
+		await other.env.controller.markPeerCommitted(pid, evidence);
+		await other.env.controller.broadcast(pid, (tx) =>
+			other.env.wallet.broadcast(tx)
+		);
+		expect((await other.funding.confirm(pid)).stage).to.equal('confirmed');
+		other.env.wallet.broadcasts.push(other.conflict);
+		await reject(
+			other.funding.abandon(pid, {
+				conflict: other.conflict,
+				minConfirmations: 1
+			}),
+			'the funding transaction confirmed'
+		);
+		expect(other.funding.get(pid).stage).to.equal('confirmed');
+	});
+
+	it('carries a release that was interrupted on to its end, with no second proof', async () => {
+		const { env, funding, signed, conflict } = await signedFlow();
+		env.wallet.broadcasts.push(conflict);
+		const assets = env.cfg.stores.assets;
+		const release = assets.releaseAssets!.bind(assets);
+		let failed = false;
+		assets.releaseAssets = async (id): Promise<void> => {
+			if (!failed) {
+				failed = true;
+				throw new Error('the disk is away');
+			}
+			return release(id);
+		};
+		await reject(
+			funding.abandon(pid, { conflict, minConfirmations: 2 }),
+			'the disk is away'
+		);
+		// The proof was checked before it was written down.
+		expect(funding.get(pid).stage).to.equal('cancelling');
+		expect(funding.get(pid).abandoned).to.contain('was spent by');
+		expect(await reserved(env)).to.be.greaterThan(0);
+		const done = await new FundingWallet(env.cfg).abandon(pid, {
+			conflict: signed,
+			minConfirmations: 0
+		});
+		expect(done.stage).to.equal('cancelled');
+		expect(await reserved(env)).to.equal(0);
+		expect(env.controller.get(pid).phase).to.equal('failed');
+	});
+
+	it('ends without the controller when the controller holds no record of the flow', async () => {
+		const { env, funding, conflict } = await signedFlow();
+		env.wallet.broadcasts.push(conflict);
+		const phase = env.controller.get(pid).phase;
+		env.controller.list = (): ReturnType<FundingController['list']> => [];
+		const done = await funding.abandon(pid, { conflict, minConfirmations: 1 });
+		expect(done.stage).to.equal('cancelled');
+		expect(await reserved(env)).to.equal(0);
+		expect(env.controller.get(pid).phase).to.equal(phase);
+	});
+});
+
 describe('a funding the peer has not committed to', () => {
 	const owner = `funding:${pid.toString('hex')}`;
 	const funded = async (): Promise<{
