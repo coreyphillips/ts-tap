@@ -1,10 +1,13 @@
 import { expect } from 'chai';
+import { asset, proof, tapchannelmsg } from 'ts-tap';
 import * as entry from '../src/lightning';
+import { AssetChannelProvider } from '../src/lightning-channel';
 import { native } from '../src/lightning-engine';
 import { AssetRecoveryService } from '../src/lightning-recovery-service';
 import {
 	fakeBackend,
 	fakeChannel,
+	FUNDED,
 	KEY,
 	rejection,
 	tick
@@ -212,5 +215,139 @@ describe('the recovery service, before any close is on chain', () => {
 			made.service.stop();
 			expect(made.errors).to.deep.equal([]);
 		});
+	});
+});
+
+describe('a revoked commitment of the peer that reached the chain', () => {
+	const { THEIR_REVOKED_COMMITMENT } = native.chain.CommitmentType;
+	const NUMBER = 3n;
+	const TXID = Buffer.from(proof.txid(FUNDED.anchorTx))
+		.reverse()
+		.toString('hex');
+	/** The asset view of the commitment, as it was signed. */
+	const VIEW = tapchannelmsg.encodeCommitment({
+		localAssets: [
+			{
+				assetId: asset.assetId(FUNDED.asset),
+				amount: FUNDED.asset.amount,
+				proof: FUNDED
+			}
+		],
+		remoteAssets: [],
+		outgoingHtlcAssets: new Map(),
+		incomingHtlcAssets: new Map(),
+		auxLeaves: {
+			outgoingHtlcLeaves: new Map(),
+			incomingHtlcLeaves: new Map()
+		},
+		stxo: true,
+		spender: true
+	});
+	/**
+	 * A channel as the engine holds it after the peer revoked commitment 3:
+	 * the view of it is no longer among the peer's current commitments. It
+	 * is among the revoked ones, unless the test takes it away.
+	 */
+	const channelOf = (kept: boolean): ReturnType<typeof fakeChannel> => {
+		const channel = fakeChannel(1, PEER);
+		Object.assign(channel.state.auxiliaryState as object, {
+			localCommitments: new Map(),
+			remoteCommitments: new Map(),
+			...(kept
+				? { revokedCommitments: new Map([[NUMBER, { customData: VIEW }]]) }
+				: {})
+		});
+		return channel;
+	};
+	/** A recovery service over a node that saw the commitment on chain. */
+	const observed = (
+		kept: boolean
+	): {
+		service: AssetRecoveryService;
+		channelId: Buffer;
+		jobs: () => Record<string, unknown>[];
+		errors: Error[];
+	} => {
+		const backend = fakeBackend();
+		const store = entry.lightningStore(backend, 'tap/ln/');
+		const channel = channelOf(kept);
+		const errors: Error[] = [];
+		const service = new AssetRecoveryService({
+			store,
+			node: {
+				getRawChannel: (id: Buffer): unknown =>
+					id.equals(channel.info.channelId)
+						? { getFullState: () => channel.state }
+						: undefined,
+				getChannelMonitorState: (): unknown => ({
+					commitmentBroadcast: {
+						commitmentType: THEIR_REVOKED_COMMITMENT,
+						txid: TXID,
+						blockHeight: 120,
+						commitmentNumber: NUMBER
+					},
+					trackedOutputs: []
+				}),
+				listChannels: (): unknown[] => [{ channelId: channel.info.channelId }]
+			},
+			verifier: {},
+			onError: (_id: Buffer, error: Error): void => {
+				errors.push(error);
+			}
+		} as never);
+		return {
+			service,
+			channelId: channel.info.channelId,
+			jobs: () =>
+				store
+					.transaction((tx) =>
+						tx.keys(ROWS + 'job/').map((key) => tx.get(key) ?? 'null')
+					)
+					.map((row) => JSON.parse(row) as Record<string, unknown>),
+			errors
+		};
+	};
+	const said = (report: { errors: unknown[] }, errors: Error[]): string =>
+		[...report.errors, ...errors].map(String).join('; ');
+
+	it('is found by the recovery service among the revoked views, and put on record as a commitment to recover from', async () => {
+		const made = observed(true);
+		const report = await made.service.recover(made.channelId);
+		expect(said(report, made.errors)).to.not.contain('no persisted asset view');
+		expect(made.jobs()).to.have.length(1);
+		expect(made.jobs()[0]).to.include({
+			kind: 'commitment',
+			txid: TXID,
+			customData: VIEW.toString('hex'),
+			status: 'pending'
+		});
+		// Without the revoked view there is nothing to recover from, and the
+		// service says so.
+		const without = observed(false);
+		expect(
+			said(await without.service.recover(without.channelId), without.errors)
+		).to.contain('Observed commitment has no persisted asset view');
+		expect(without.jobs()).to.deep.equal([]);
+	});
+
+	it('is found by the sweep the engine asks the provider for', () => {
+		const provider = new AssetChannelProvider('taprt');
+		const sweep = (kept: boolean): string => {
+			try {
+				provider.prepareSweep({
+					state: channelOf(kept).state,
+					side: 'remote',
+					commitmentNumber: NUMBER,
+					inputs: []
+				} as never);
+				return 'prepared';
+			} catch (error) {
+				return error instanceof Error ? error.message : String(error);
+			}
+		};
+		expect(sweep(false)).to.contain('signed commitment data is unavailable');
+		// With the view read and its flags checked, the sweep goes on to the
+		// keys of the channel, which this fake channel does not have.
+		expect(sweep(true)).to.contain('remote basepoints are unavailable');
 	});
 });

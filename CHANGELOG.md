@@ -5,6 +5,30 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, service: `openChannel()` resolves once the peer signed
+  the first commitment and the flow is stored as `committed`, and no longer
+  when the engine was shown the funding transaction. An open that was
+  answered is carried on by `resume()` after a restart; one a process
+  stopped on earlier is found by `resume()` and carried on or ended with a
+  reason. [beignet.md](docs/beignet.md) has what it does at each phase.
+- Asset Lightning, service: an open a peer began whose funding never
+  confirmed is ended, said once with the reason and taken off the list,
+  when the engine no longer holds the channel or holds it as failed and the
+  funding transaction is in neither the mempool nor the chain; when the
+  engine says it removed the channel (`channel:voided`); when the engine
+  dropped it before the peer named a funding; when its terms ran out; and
+  when the peer proposes the same inputs again. `engine: 'missing'` is now
+  only a channel this wallet funded and the peer signed for, or one a peer
+  funded whose funding confirmed.
+- Beignet adapter: `BeignetChain.transactionStatus(txid, pkScript)` says
+  whether a transaction that pays a script is `confirmed`, `unconfirmed`
+  or `absent`, and throws when the server gave no answer.
+- Lightning: `FundingController.endUnfunded(id, reason)` ends a flow the
+  peer began whose funding never confirmed, also once commitments are on
+  record, so it no longer counts against the peer's open flows.
+- Lightning regtest example: `LIGHTNING_REGTEST_GROUP_PAYMENTS` above 1
+  makes the group-key payment of step 5 that many times and ends the run
+  there.
 - Asset Lightning, service: a refusal to open that is this node's own (its
   engine and the peer agree no HTLC mode, or its own advertisement is off)
   is `ERR_BEIGNET_LN_MODE_UNAVAILABLE` with the engine's reason in
