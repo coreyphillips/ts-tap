@@ -5,6 +5,15 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, peers that do not say how they derive a channel's first
+  commitment: `createAssetLightningHost` takes
+  `assumeNegotiatedChannelConfig(peerPubkey)`, and
+  `negotiateAssetFeatures(records, { assumeNegotiatedChannelConfig })` its
+  flag. A peer that sets neither asset feature bit 6 nor bit 7 was refused
+  as one that derives it from zeroed configs. Lightning Terminal v0.17.11
+  sets neither and derives it from the negotiated configs, as this wallet
+  does. Answering `true` for such a peer takes it as doing so; without the
+  option nothing changes.
 - Asset Lightning, payments: the final expiry of a payment's route is three
   blocks over the delta the invoice asks for (`FINAL_CLTV_PADDING`), as lnd
   pays. A payee one block ahead of the wallet's chain refuses an expiry of

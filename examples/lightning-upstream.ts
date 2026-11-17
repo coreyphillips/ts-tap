@@ -15,6 +15,12 @@
  * (NATIVE_INTEROP_REPAIR_UPSTREAM=1) advertises them, and nothing is
  * allowed or changed for it.
  *
+ * NATIVE_INTEROP_PEER=litd runs against Lightning Terminal v0.17.11 as
+ * published (docker/native-interop/compose.litd.yml). It signals neither
+ * asset feature bit 6 nor 7 and derives the first commitment from the
+ * negotiated configs: the wallet assumes so for its key. It checks
+ * macaroons, so each call is given lnd's or tapd's.
+ *
  * Run it with `npm run regtest:lightning:upstream`.
  */
 import assert from 'assert/strict';
@@ -43,10 +49,39 @@ import {
 } from './lightning-regtest';
 
 const execute = promisify(execFile);
-const COMPOSE = ['compose', '-f', 'docker/native-interop/compose.yml'];
+const litd = process.env.NATIVE_INTEROP_PEER === 'litd';
+const COMPOSE = [
+	'compose',
+	'-f',
+	'docker/native-interop/compose.yml',
+	...(litd ? ['-f', 'docker/native-interop/compose.litd.yml'] : [])
+];
 const UNITS = 2000n;
 const CHANNEL_UNITS = 1000n;
 const repaired = process.env.NATIVE_INTEROP_REPAIR_UPSTREAM === '1';
+/** The client's methods that lnd answers; tapd answers the others. */
+const LND_METHODS = new Set([
+	'track-payment',
+	'send-payment',
+	'send-route',
+	'sign-message',
+	'close-channel',
+	'lookup-invoice',
+	'channels',
+	'channel-info'
+]);
+/** The macaroon a call to litd needs: lnd's or tapd's admin macaroon. */
+const macaroon = (method: string): string[] =>
+	litd
+		? [
+				'-e',
+				`NATIVE_INTEROP_MACAROON=${
+					LND_METHODS.has(method)
+						? '/data/lnd/data/chain/bitcoin/regtest/admin.macaroon'
+						: '/data/tapd/data/regtest/admin.macaroon'
+				}`
+			]
+		: [];
 
 /** One call of the client inside the peer's container: its last answer. */
 export const integratedRpc = <T>(
@@ -58,6 +93,7 @@ export const integratedRpc = <T>(
 			...COMPOSE,
 			'exec',
 			'-T',
+			...macaroon(method),
 			'integrated',
 			'native-interop-client',
 			method
@@ -152,7 +188,17 @@ const main = async (): Promise<void> => {
 			join(directory, 'node.sqlite'),
 			undefined,
 			{
-				host: { allowLegacyHtlcSignatures: (peer) => peer === remoteHex },
+				host: {
+					allowLegacyHtlcSignatures: (peer) => peer === remoteHex,
+					// litd v0.17.11 signals neither bit 6 nor 7 and derives the
+					// first commitment from the negotiated configs.
+					...(litd
+						? {
+								assumeNegotiatedChannelConfig: (peer): boolean =>
+									peer === remoteHex
+							}
+						: {})
+				},
 				accepts: (peer) => peer === remoteHex,
 				// This stack's only tapd is inside the peer, whose universe
 				// is reached through its own client: the history of what a
@@ -162,6 +208,13 @@ const main = async (): Promise<void> => {
 		);
 		hosts.push(host);
 		await dial(host);
+		// Bits 6 and 7 say how the peer derives a channel's first commitment.
+		console.log(
+			`The peer's asset features (init record 65545): ${host.node
+				.getPeerCustomRecords(remoteHex)
+				.get(lightning.AUXILIARY_FEATURES_RECORD)
+				?.toString('hex')}`
+		);
 		assert.equal(
 			host.service.peerSupports(remote),
 			true,
@@ -177,7 +230,7 @@ const main = async (): Promise<void> => {
 			repaired ? undefined : { mode: 'symmetric' }
 		);
 		console.log(
-			`The peer takes asset channels, with ${
+			`The peer${litd ? ', litd v0.17.11,' : ''} takes asset channels, with ${
 				repaired ? 'fixed HTLC outputs' : 'the legacy HTLC signatures'
 			}.`
 		);

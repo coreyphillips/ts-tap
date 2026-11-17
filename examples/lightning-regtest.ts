@@ -66,6 +66,8 @@ interface RawChannel {
 interface EngineNode {
 	getNodeId(): string;
 	getAuxiliaryHtlcMode(peerPubkey: string): 'fixed' | 'legacy';
+	/** The custom records of the peer's init, by type. */
+	getPeerCustomRecords(peerPubkey: string): Map<bigint, Buffer>;
 	getCurrentBlockHeight(): number;
 	listen(port: number, host?: string): Promise<void>;
 	connectPeer(
@@ -109,7 +111,9 @@ interface EngineStorage {
 export interface HostExtras {
 	host?: Pick<
 		AssetLightningHostOptions,
-		'allowLegacyHtlcSignatures' | 'legacyCsvDelay'
+		| 'allowLegacyHtlcSignatures'
+		| 'assumeNegotiatedChannelConfig'
+		| 'legacyCsvDelay'
 	>;
 	/** Whether a channel a peer proposes is taken, by the peer's key. */
 	accepts?: (peerPubkey: string) => boolean;

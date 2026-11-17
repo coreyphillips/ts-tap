@@ -183,6 +183,16 @@ export interface AssetLightningStartOptions {
 	onEvent?: (event: AssetLightningEvent) => void;
 }
 
+/** The start options, with what the host adds to them. */
+export interface AssetLightningServiceOptions extends AssetLightningStartOptions {
+	/**
+	 * The host's `assumeNegotiatedChannelConfig`, which answers `true` or
+	 * `false` and never throws. Asked with a peer's pubkey each time the
+	 * peer's asset features are read.
+	 */
+	assumeNegotiatedChannelConfig?: (peerPubkey: string) => boolean;
+}
+
 export interface OpenAssetChannel {
 	peer: Buffer;
 	/** Chosen by the host, 32 bytes. The same ID carries the same open on. */
@@ -681,7 +691,7 @@ export class AssetLightningService {
 		private readonly wallet: AssetLightningWallet,
 		private readonly store: lightning.LightningStore,
 		private readonly payments: AssetPayments,
-		private readonly options: AssetLightningStartOptions,
+		private readonly options: AssetLightningServiceOptions,
 		private readonly onClose: () => void = () => undefined
 	) {
 		this.now =
@@ -731,9 +741,7 @@ export class AssetLightningService {
 				);
 				if (!(await accept(proposal))) return false;
 				const features = this.findChannel(proposal.pendingChannelId)
-					? lightning.negotiateAssetFeatures(
-							node.getPeerCustomRecords(hex(proposal.peer))
-						)
+					? this.peerFeatures(proposal.peer)
 					: this.requirePeer(proposal.peer);
 				await this.prepareDestination(
 					proposal.pendingChannelId,
@@ -1295,6 +1303,23 @@ export class AssetLightningService {
 	}
 
 	/**
+	 * The asset features agreed with a peer, from the record of its init. A
+	 * peer that signals neither way of deriving the first commitment is
+	 * taken as one that derives it from the negotiated configs only when
+	 * the host says so for its pubkey.
+	 */
+	private peerFeatures(peer: Buffer): lightning.AssetChannelFeatures {
+		const pubkey = hex(peer);
+		return lightning.negotiateAssetFeatures(
+			this.node.getPeerCustomRecords(pubkey),
+			{
+				assumeNegotiatedChannelConfig:
+					this.options.assumeNegotiatedChannelConfig?.(pubkey) === true
+			}
+		);
+	}
+
+	/**
 	 * The features agreed with a connected peer that takes asset channels.
 	 * What this node lacks is said as this node's, with the engine's reason,
 	 * and never as the peer's.
@@ -1309,9 +1334,7 @@ export class AssetLightningService {
 			);
 		let features: lightning.AssetChannelFeatures;
 		try {
-			features = lightning.negotiateAssetFeatures(
-				this.node.getPeerCustomRecords(hex(peer))
-			);
+			features = this.peerFeatures(peer);
 		} catch (error) {
 			return refuse(
 				BeignetLightningErrorCode.PeerUnsupported,
