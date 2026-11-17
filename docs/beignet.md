@@ -45,7 +45,10 @@ on the peer's side, is paid over until that side has none left to carry a
 payment, which is refused for that, and one payment the other way makes it
 possible again. A last one is force closed by the payee with two HTLCs in
 flight, one it claims through its second-level transaction and one the
-payer takes back after its expiry (`examples/lightning-regtest.ts`). The engine is the tarball named in
+payer takes back after its expiry; at its end each node's Bitcoin wallet
+can spend what it could with the channel open, less the coins of its fee
+pool and the fees paid, with nothing else holding a coin back
+(`examples/lightning-regtest.ts`). The engine is the tarball named in
 `BEIGNET_ENGINE_TARBALL`, installed into a scratch directory and never
 into the repository; without the variable the installed engine is used,
 and the run stops at the capability check, before any container starts,

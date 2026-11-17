@@ -16,6 +16,18 @@ published yet; both packages are at 0.0.1 and marked private.
   ends in a request has run against an engine build. The upstream
   example's payment request was read against tapd's source at the pinned
   commit.
+- Sends, units from both sides of a closed channel in one transfer: the
+  universe courier refused the proof of such a transfer with
+  `ERR_COURIER_LOCATOR_MISMATCH` ("conflicting proofs for one locator")
+  after its anchor transaction had confirmed, so the receiver could not
+  take the units. The two histories meet in the channel's funding output,
+  and the side that signed the funding transaction holds that proof with
+  the transaction's witnesses while the other side holds it without. Two
+  copies of a proof that differ in nothing but the witnesses of the anchor
+  transaction are now one proof, and the copy that carries them is the one
+  uploaded. Copies that differ in anything else are refused as before,
+  and the refusal now says in `details` where each copy sits in the file
+  (`first`, `second`) besides the `locator`.
 - Asset Lightning, the Bitcoin side of a channel: every asset payment
   carries 354 satoshis or more from the payer's side of the channel to the
   payee's for good, so a side can run out of Bitcoin to pay with while it

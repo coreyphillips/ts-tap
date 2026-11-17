@@ -16,6 +16,7 @@ import {
 	type Payable,
 	type Started
 } from './lightning-fakes';
+import { engineStatesItsOwnContract } from './lightning-fakes';
 
 const ROWS = 'tap/ln/tap/channel/v1/';
 const fetchProvenance = async (): Promise<never> => {
@@ -444,7 +445,8 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 				expect(made.errors).to.deep.equal([]);
 			});
 
-		it('hands nothing to an engine that does not state how it takes the asset side of a payment', async () => {
+		it('hands nothing to an engine that does not state how it takes the asset side of a payment', async function (this: Mocha.Context): Promise<void> {
+			if (engineStatesItsOwnContract()) this.skip();
 			const made = ready();
 			const surfaces = ENGINE_API.surfaces.slice();
 			ENGINE_API.surfaces = surfaces.filter(
