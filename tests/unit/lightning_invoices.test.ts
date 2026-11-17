@@ -675,4 +675,43 @@ describe('asset HTLC valuation guards', () => {
 				lightning.negotiateAssetFeatures(features(...bytes))
 			).to.throw('ERR_LIGHTNING_INVALID_RECORD');
 	});
+
+	it('takes a peer that signals neither way of deriving the first commitment only when told it uses the negotiated configs', () => {
+		const features = (...bytes: number[]): Map<bigint, Buffer> =>
+			new Map([[lightning.AUXILIARY_FEATURES_RECORD, Buffer.from(bytes)]]);
+		const assumed = { assumeNegotiatedChannelConfig: true };
+		// Lightning Terminal v0.17.11 sends bits 1, 3 and 5, and neither 6 nor 7.
+		const litd = features(0, 1, 0x2a);
+		expect(() => lightning.negotiateAssetFeatures(litd)).to.throw(
+			'legacy initial asset commitment parameters'
+		);
+		expect(() =>
+			lightning.negotiateAssetFeatures(litd, {
+				assumeNegotiatedChannelConfig: false
+			})
+		).to.throw('ERR_LIGHTNING_UNSUPPORTED_HOST');
+		expect(lightning.negotiateAssetFeatures(litd, assumed)).to.deep.equal({
+			stxo: true,
+			spender: true,
+			negotiatedChannelConfig: true
+		});
+		// Nothing else is assumed: bits it does not set are not taken, and a
+		// required bit this side lacks or a spender without STXO still ends it.
+		expect(
+			lightning.negotiateAssetFeatures(features(0, 1, 0x02), assumed)
+		).to.deep.equal({
+			stxo: false,
+			spender: false,
+			negotiatedChannelConfig: true
+		});
+		expect(() =>
+			lightning.negotiateAssetFeatures(features(0, 1, 0x01), assumed)
+		).to.throw('unsupported required asset feature 0');
+		expect(() =>
+			lightning.negotiateAssetFeatures(features(0, 1, 0x20), assumed)
+		).to.throw('spender feature requires STXO');
+		expect(() => lightning.negotiateAssetFeatures(new Map(), assumed)).to.throw(
+			'ERR_LIGHTNING_INVALID_RECORD'
+		);
+	});
 });

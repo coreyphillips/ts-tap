@@ -1225,6 +1225,18 @@ const host = createAssetLightningHost({
   than its configured one.
 - Without `allowLegacyHtlcSignatures` the engine is handed neither hook,
   and every channel is one with fixed HTLC outputs.
+- A peer says in its init (record 65545) how it derives a channel's first
+  commitment: bit 6 or 7 for the negotiated channel configs, which is how
+  this wallet derives it. tapd on taproot-assets main sets bit 7.
+  Lightning Terminal v0.17.11 (taproot-assets v0.8.8 with lnd v0.21.8)
+  sets neither, yet derives it from the negotiated configs; tapd built on
+  lnd v0.21.3 or older sets neither and derives it from zeroed configs.
+  Nothing a peer sends tells those two apart, so a peer that sets neither
+  takes no asset channel (`ERR_BEIGNET_LN_PEER_UNSUPPORTED`) unless
+  `assumeNegotiatedChannelConfig(peerPubkey)`, given to
+  `createAssetLightningHost`, answers `true` for it. The service asks it
+  each time it reads the peer's features, for an open of either side. A
+  throw is a `false`, and is said to `onError`.
 
 `npm run regtest:lightning:upstream` runs `examples/lightning-upstream.ts`
 against the peer `docker/native-interop` builds at the pinned tapd commit

@@ -42,6 +42,20 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 */
 	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
 	/**
+	 * Whether a peer that signals neither asset feature bit 6 nor bit 7
+	 * derives the first commitment of a channel from the negotiated channel
+	 * configs, as this wallet does. Lightning Terminal v0.17.11
+	 * (taproot-assets v0.8.8 with lnd v0.21.8) does and signals neither
+	 * bit; tapd built on lnd v0.21.3 or older signals neither and derives it
+	 * from zeroed configs, and nothing a peer sends tells the two apart.
+	 * Asked with the peer's pubkey each time the service reads its asset
+	 * features, for an open of this wallet's and for one of the peer's.
+	 * Without it, or where it does not answer `true`, such a peer takes no
+	 * asset channel (`ERR_BEIGNET_LN_PEER_UNSUPPORTED`). A throw is a
+	 * `false`, and is said to `onError`.
+	 */
+	assumeNegotiatedChannelConfig?: (peerPubkey: string) => boolean;
+	/**
 	 * Bounds of the CSV delay of a channel with such a peer. The upstream
 	 * implementation signs both sides' second-level HTLCs with one delay,
 	 * so a channel in the legacy mode has the same delay on both sides. It
@@ -110,6 +124,22 @@ export const createAssetLightningHost = <F = unknown>(
 			BeignetLightningErrorCode.Invalid,
 			'allowLegacyHtlcSignatures must be a function'
 		);
+	const assume = options.assumeNegotiatedChannelConfig;
+	if (assume !== undefined && typeof assume !== 'function')
+		refuse(
+			BeignetLightningErrorCode.Invalid,
+			'assumeNegotiatedChannelConfig must be a function'
+		);
+	const assumeNegotiatedChannelConfig = assume
+		? (peer: string): boolean => {
+				try {
+					return assume(peer) === true;
+				} catch (error) {
+					options.onError?.(error);
+					return false;
+				}
+			}
+		: undefined;
 	let node: IAssetNode | undefined;
 	let service: AssetLightningService | undefined;
 	let reading = false;
@@ -227,7 +257,8 @@ export const createAssetLightningHost = <F = unknown>(
 				{
 					...startOptions,
 					now,
-					onError: startOptions.onError ?? options.onError
+					onError: startOptions.onError ?? options.onError,
+					assumeNegotiatedChannelConfig
 				},
 				() => {
 					if (service === started) {

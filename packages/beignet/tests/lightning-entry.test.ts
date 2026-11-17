@@ -7,6 +7,7 @@ import {
 	fakeChannel,
 	fakeNode,
 	fakeWallet,
+	innards,
 	KEY,
 	rejection,
 	tick,
@@ -549,6 +550,102 @@ describe('the asset Lightning host', () => {
 			'the configured feature set lacks a feature'
 		);
 		expect(service.peerSupports(KEY)).to.equal(false);
+	});
+
+	it('takes a peer that signals neither bit 6 nor bit 7, as Lightning Terminal v0.17.11 does, only where the wallet says it derives from the negotiated configs, for an open of either side', async () => {
+		const litd = new Map([
+			[lightning.AUXILIARY_FEATURES_RECORD, Buffer.from([0, 1, 0x2a])]
+		]);
+		const other = '03' + 'ab'.repeat(32);
+		const peers = [
+			{ pubkey: PEER, remoteInit: {}, records: litd },
+			{ pubkey: other, remoteInit: {}, records: litd }
+		];
+		const proposal = (peer: Buffer): lightning.IncomingFundingProposal =>
+			({
+				peer,
+				pendingChannelId: Buffer.alloc(32, 0x43),
+				expiresAt: 5_000n,
+				assets: [{ assetId: Buffer.alloc(32, 7), amount: 5n }],
+				inputProofs: [],
+				outputs: []
+			}) as never;
+		const incoming = (
+			service: entry.AssetLightningService
+		): ((offered: lightning.IncomingFundingProposal) => Promise<unknown>) => {
+			// What the funding needs of the wallet is not this test's.
+			(
+				service as unknown as { prepareDestination: () => Promise<void> }
+			).prepareDestination = async (): Promise<void> => undefined;
+			return (
+				innards(service).funding as {
+					options: {
+						acceptIncoming: (
+							offered: lightning.IncomingFundingProposal
+						) => Promise<unknown>;
+					};
+				}
+			).options.acceptIncoming;
+		};
+		// Without the answer such a peer is one that takes no asset channel.
+		const none = make(peers);
+		none.host.attachment.bind(none.node);
+		const refused = none.host.start(fakeWallet(), {
+			fetchProvenance,
+			acceptIncoming: () => true
+		});
+		expect(refused.peerSupports(KEY)).to.equal(false);
+		expect(refused.peerRefusal(KEY)?.code).to.equal(
+			'ERR_BEIGNET_LN_PEER_UNSUPPORTED'
+		);
+		expect(await rejection(incoming(refused)(proposal(KEY)))).to.equal(
+			'ERR_BEIGNET_LN_PEER_UNSUPPORTED'
+		);
+		expect(
+			codeOf(() =>
+				entry.createAssetLightningHost({
+					store: entry.lightningStore(fakeBackend(), 'tap/ln/'),
+					hrp: 'taprt',
+					assumeNegotiatedChannelConfig: true as never
+				})
+			)
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+		const asked: string[] = [];
+		const errors: unknown[] = [];
+		const host = entry.createAssetLightningHost({
+			store: entry.lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt',
+			allowLegacyHtlcSignatures: (): boolean => true,
+			assumeNegotiatedChannelConfig: (peer): boolean => {
+				asked.push(peer);
+				if (peer === other) throw new Error('no list to read');
+				return peer === PEER;
+			},
+			onError: (error): number => errors.push(error)
+		});
+		const node = fakeNode(peers);
+		node.hooks = host.attachment.auxiliaryChannels;
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), {
+			fetchProvenance,
+			acceptIncoming: () => true
+		});
+		expect(service.peerSupports(KEY)).to.equal(true);
+		expect(asked).to.deep.equal([PEER]);
+		// The peer's own open is read the same way, and gets what it offers.
+		expect(await incoming(service)(proposal(KEY))).to.deep.equal({
+			stxo: true,
+			spender: true
+		});
+		expect(asked).to.deep.equal([PEER, PEER]);
+		// A throw of the wallet's answer is a no, and is said.
+		expect(service.peerRefusal(Buffer.from(other, 'hex'))?.code).to.equal(
+			'ERR_BEIGNET_LN_PEER_UNSUPPORTED'
+		);
+		expect(asked).to.deep.equal([PEER, PEER, other]);
+		expect(errors.map((error) => (error as Error).message)).to.deep.equal([
+			'no list to read'
+		]);
 	});
 
 	it('tells an offline peer from one that takes no asset channels', async () => {
