@@ -1331,6 +1331,37 @@ export class FundingController {
 			this.save(record);
 		});
 	}
+	/**
+	 * Ends a flow the peer began whose funding never confirmed, in any
+	 * phase short of `active`, also once commitments are on record. For the
+	 * host to call when its node no longer holds the channel, or holds it
+	 * as failed, and the funding transaction is in neither the mempool nor
+	 * the chain: this side put nothing into the funding, so nothing of its
+	 * own is left behind, and the flow no longer counts against the peer.
+	 * Refused for a flow this side began, which has inputs to see back, and
+	 * for one that confirmed. Nothing is sent to the peer.
+	 */
+	async endUnfunded(id: Buffer, reason: string): Promise<void> {
+		await this.exclusive(() => {
+			const record = this.load(id);
+			if (record.initiator)
+				fail(
+					E.InvalidState,
+					'a funding this side began is not ended as unfunded'
+				);
+			if (record.phase === 'active')
+				fail(E.InvalidState, 'the funding confirmed: its flow is not ended');
+			if (record.givenUp) return;
+			record.givenUp = true;
+			if (record.phase !== 'rejected' && record.phase !== 'failed') {
+				record.phase = 'failed';
+				record.error = reason;
+			}
+			record.streams = [];
+			record.outbox = [];
+			this.save(record);
+		});
+	}
 	/** Permanently stop an accepted proposal before funding negotiation or signing. */
 	async failNegotiation(id: Buffer, reason: string): Promise<void> {
 		await this.exclusive(() => {

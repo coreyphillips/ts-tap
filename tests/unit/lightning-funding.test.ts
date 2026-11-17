@@ -1114,6 +1114,37 @@ describe('what a peer holds of a funding before it commits', () => {
 		await reject(p.a.giveUp(pid, 'cancelled'), 'can no longer be given up');
 		await reject(p.a.giveUp(Buffer.alloc(32, 1), 'unknown'), 'unknown funding');
 	});
+
+	it('ends a flow the peer began as unfunded, also once commitments are on record, and no flow this side began', async () => {
+		const { f, p } = await negotiated();
+		await p.a.sendFundingCreated(pid, {
+			outputs: f.fundingOutputs,
+			signedAnchor: f.signedAnchor
+		});
+		await p.a.markPeerCommitted(pid, evidence(f));
+		await p.b.markPeerCommitted(pid, evidence(f));
+		expect(p.b.get(pid).phase).to.equal('committed');
+		// The side that funds has inputs to see back: not this way.
+		await reject(p.a.endUnfunded(pid, 'never funded'), 'this side began');
+		expect(p.a.get(pid).phase).to.equal('committed');
+		const waiting = reject(p.b.waitForPhase(pid, ['active']), 'never funded');
+		await p.b.endUnfunded(pid, 'never funded');
+		await waiting;
+		expect(p.b.get(pid)).to.deep.include({
+			phase: 'failed',
+			error: 'never funded',
+			givenUp: true
+		});
+		// Asked again, nothing changes, and it survives a restart.
+		await p.b.endUnfunded(pid, 'again');
+		expect(p.b.get(pid).error).to.equal('never funded');
+		p.restart();
+		expect(p.b.get(pid)).to.deep.include({ phase: 'failed', givenUp: true });
+		await reject(
+			p.b.endUnfunded(Buffer.alloc(32, 1), 'unknown'),
+			'unknown funding'
+		);
+	});
 });
 
 describe('asset funding guards', () => {

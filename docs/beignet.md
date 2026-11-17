@@ -726,6 +726,46 @@ the engine holds the channel (`engine` is `held`, `absent` or `missing`),
 and names the reservation its funding inputs still sit under in the on-chain
 records until the funding confirms (`fundingReservation`).
 
+`openChannel()` answers at the point of no return and not before: the peer
+has signed, the engine keeps the channel from then on, and the flow is
+stored as `committed`. That write is what makes an open one that a restart
+carries on, so an open that was answered is not lost to a crash. A process
+that stops earlier leaves a flow that `resume()` finds. It is carried on or
+ended with a reason, and `channels()` lists it either way:
+
+| The flow is at | The engine | What `resume()` does |
+| --- | --- | --- |
+| `awaiting-ack` | holds nothing yet | Waits for the peer. The proofs are sent again once it is connected. When the terms run out, 30 minutes after the open began, the open is ended and its inputs released. |
+| `accepted` | holds nothing | Carried on: with the peer connected, the engine is asked for the channel again, with the inputs already selected. |
+| `negotiated`, `funding-created` | holds the open | Carried on: the funding is signed and shown to the engine if it was not. |
+| `negotiated`, `funding-created` | holds nothing | Ended with "the engine dropped the channel open before the peer signed", and its inputs released. The engine keeps an open in memory alone until the peer signs, so this is what a restart finds. No witness of the funding left the wallet. |
+| `committed`, `broadcasting`, `broadcast` | holds the channel | Carried on: the same funding bytes are published again, and its confirmation is followed. |
+| `committed`, `broadcasting`, `broadcast` | holds nothing | Nothing is published and nothing released. Said once to `onError`, and listed with `engine: 'missing'`. |
+| `rejected`, `failed` | | Ended: what it set aside goes back, unless the peer had signed. |
+| `active` | | Nothing: the channel is open. |
+
+An open that a peer began sets nothing of this wallet aside. It is ended,
+said once in a `channel` event with the reason, and taken off the list when
+it is over with nothing to close on chain:
+
+- the engine no longer holds its channel, or holds it as failed (`ERRORED`,
+  as after the peer answered that it does not know the channel), and the
+  funding transaction is in neither the mempool nor the chain. The chain is
+  asked through `transactionStatus(txid, pkScript)` of the on-chain
+  adapter's chain, and a chain source that gives no answer ends nothing;
+- the engine says that it removed the channel (`channel:voided`). It says so
+  once and keeps no record of it, so a service that was not running then
+  learns the same from the chain at its next `resume()`;
+- the engine dropped the open before the peer named a funding transaction;
+- its terms ran out before the peer opened the channel;
+- the same peer proposes a channel from the same inputs again, as a peer
+  does that lost its first request.
+
+`engine: 'missing'` is kept for a channel this wallet funded and the peer
+signed for, and for a channel a peer funded whose funding confirmed. An
+open a peer began whose funding has not confirmed, with no channel in the
+engine, reads `engine: 'absent'` until one of the above ends it.
+
 `openChannel` takes `maxFee`, in satoshis, and refuses with
 `ERR_BEIGNET_LN_FEE_BOUND` before anything is signed when the funding
 transaction would cost more. `cancelChannel` resolves to true when nothing

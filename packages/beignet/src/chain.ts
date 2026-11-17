@@ -276,6 +276,22 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			return this.block(tx, match.height);
 		});
 	}
+	/**
+	 * Where a transaction that pays `pkScript` stands, by the history of
+	 * the script as the server answers it now: `confirmed` in a block,
+	 * `unconfirmed` in the mempool, and `absent` when the server answered
+	 * and its history of the script has no such transaction. A server that
+	 * cannot be asked throws: no answer is never `absent`.
+	 */
+	async transactionStatus(
+		txid: Buffer,
+		pkScript: Buffer
+	): Promise<'confirmed' | 'unconfirmed' | 'absent'> {
+		const id = Buffer.from(txid).reverse().toString('hex');
+		const match = (await this.history(pkScript)).find((h) => h.tx_hash === id);
+		if (!match) return 'absent';
+		return match.height > 0 ? 'confirmed' : 'unconfirmed';
+	}
 	async waitForOutput(pkScript: Buffer): Promise<{
 		tx: proof.MsgTx;
 		outputIndex: number;

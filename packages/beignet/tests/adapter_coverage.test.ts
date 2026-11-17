@@ -339,6 +339,35 @@ describe('Beignet adapter coverage', function () {
 				funding.outs.map((o) => scriptHashOf(o.script))
 			);
 		});
+		it('says where a transaction that pays a script stands, and absent only when the server answered', async () => {
+			const id = funding.getId();
+			const script = funding.outs[0].script;
+			const chain = new BeignetChain(wallet);
+			const stands = (
+				entries: HistoryEntry[]
+			): Promise<'confirmed' | 'unconfirmed' | 'absent'> => {
+				serveHistory(new Map([[scriptHashOf(script), entries]]));
+				return chain.transactionStatus(funding.getHash(), script);
+			};
+			expect(await stands([{ tx_hash: id, height: 7 }])).to.equal('confirmed');
+			expect(await stands([{ tx_hash: id, height: 0 }])).to.equal(
+				'unconfirmed'
+			);
+			expect(await stands([{ tx_hash: id, height: -1 }])).to.equal(
+				'unconfirmed'
+			);
+			expect(await stands([{ tx_hash: '00'.repeat(32), height: 3 }])).to.equal(
+				'absent'
+			);
+			expect(await stands([])).to.equal('absent');
+			// A server that cannot be asked gave no answer.
+			wallet.electrum.getAddressHistory = async (): Promise<never> => {
+				throw new Error('offline');
+			};
+			expect(
+				await rejection(chain.transactionStatus(funding.getHash(), script))
+			).to.be.instanceOf(Error);
+		});
 		it('refuses a transaction no output history shows confirmed', async () => {
 			serveHistory(
 				new Map([
