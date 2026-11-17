@@ -893,6 +893,69 @@ export interface Payable {
 	pay(maxAssetAmount?: bigint): Promise<unknown>;
 }
 
+/** The fake node finds the one hop to the channel's peer, at no fee. */
+const routes = (started: Started): void => {
+	started.node.queryAuxiliaryRoute = (
+		_channelId: Buffer,
+		destination: Buffer,
+		amount: bigint
+	): unknown => ({
+		hops: [
+			{
+				pubkey: destination,
+				shortChannelId: Buffer.alloc(8, 1),
+				amountToForwardMsat: amount,
+				outgoingCltvValue: 118
+			}
+		],
+		totalFeeMsat: 0n
+	});
+};
+
+/**
+ * An invoice of the channel's peer for `units`, naming the quote this wallet
+ * gave the peer under `quoteId` as a peer's wallet names it: by the alias of
+ * the quote, in a hint that begins at this node.
+ */
+export const peerInvoice = (
+	started: Started,
+	quoteId: Buffer,
+	units: bigint,
+	seed: number
+): { invoice: string; preimage: Buffer; paymentHash: Buffer } => {
+	const preimage = Buffer.alloc(32, seed);
+	const paymentHash = createHash('sha256').update(preimage).digest();
+	const scid = Buffer.alloc(8);
+	scid.writeBigUInt64BE(rfq.quoteIdToScid(quoteId));
+	routes(started);
+	return {
+		preimage,
+		paymentHash,
+		invoice: native.invoice.encode({
+			network: native.invoice.Network.REGTEST,
+			amountMsat: units * 1000n,
+			timestamp: Number(started.clock.now),
+			paymentHash,
+			paymentSecret: Buffer.alloc(32, 7),
+			description: 'a test',
+			expiry: 2_592_000,
+			minFinalCltvExpiry: 18,
+			routingHints: [
+				[
+					{
+						pubkey: KEY,
+						shortChannelId: scid,
+						feeBaseMsat: 0,
+						feeProportionalMillionths: 0,
+						cltvExpiryDelta: 40
+					}
+				]
+			],
+			privateKey: ONE
+		})
+	};
+};
+
 /**
  * Sets a started service up to pay an invoice for real: a channel funded
  * with the asset, a route, an invoice of the channel's peer, and a quote of
@@ -924,21 +987,7 @@ export const payable = (
 		minFinalCltvExpiry: 18,
 		privateKey: ONE
 	});
-	started.node.queryAuxiliaryRoute = (
-		_channelId: Buffer,
-		destination: Buffer,
-		amount: bigint
-	): unknown => ({
-		hops: [
-			{
-				pubkey: destination,
-				shortChannelId: Buffer.alloc(8, 1),
-				amountToForwardMsat: amount,
-				outgoingCltvValue: 118
-			}
-		],
-		totalFeeMsat: 0n
-	});
+	routes(started);
 	const book = new lightning.QuoteBook(started.store, {
 		now: (): bigint => started.clock.now
 	});

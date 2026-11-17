@@ -1125,6 +1125,12 @@ export class AssetPayments {
 				});
 			}
 		}
+		// An invoice the engine has as cancelled is over, and so are the
+		// quotes it names: no HTLC is taken under them any more.
+		for (const invoice of this.invoices.list())
+			if (node.getInvoice(invoice.paymentHash.toString('hex'))?.cancelledAt)
+				for (const quote of invoice.quotes)
+					this.quotes.spend(quote.peer, quote.id);
 		this.settleMakings(node);
 		result.quotesPruned = this.quotes.prune();
 		return result;
@@ -1510,6 +1516,7 @@ export class AssetPayments {
 			if (
 				!stored ||
 				!request ||
+				stored.spent ||
 				stored.origin !== 'peer' ||
 				request.transferType !== rfq.TransferType.ReceivePayment
 			)
@@ -1762,6 +1769,13 @@ export class AssetPayments {
 		const direct = [...directQuotes.values()][0];
 		if (direct && (route.hops.length !== 1 || routed !== amountMsat))
 			fail('Direct asset invoice requires a direct peer route');
+		// The quote this wallet gave for an invoice is spent by the payment
+		// that settled under it, and by nothing else on this side.
+		if (direct?.spent)
+			throw new TapError(
+				BeignetLightningErrorCode.AlreadyPaid,
+				'the invoice was paid: the quote it names is spent'
+			);
 		return { invoice, amountMsat, route, routed, selected, direct };
 	}
 
@@ -1876,6 +1890,11 @@ export class AssetPayments {
 			throw new TapError(
 				BeignetLightningErrorCode.QuoteExpired,
 				'the payment quote is gone: ask for a new one'
+			);
+		if (stored.spent)
+			throw new TapError(
+				BeignetLightningErrorCode.QuoteExpired,
+				'the payment quote was used: ask for a new one'
 			);
 		if (plan.direct ? plan.direct.id !== stored.id : stored.origin !== 'peer')
 			fail('the quote is not the one this invoice is paid under');
