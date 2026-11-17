@@ -235,10 +235,14 @@ const startHost = async (
 			'tap/ln/'
 		),
 		hrp: 'taprt',
-		// The engine offers no fixed HTLC outputs yet, so it opens a channel
-		// only with a peer the wallet allows the tapd form of HTLC signatures
-		// for. The two nodes of this example are each other's only peers.
-		allowLegacyHtlcSignatures: (): boolean => true,
+		// An engine that offers no fixed HTLC outputs opens a channel only
+		// with a peer the wallet allows the tapd form of HTLC signatures
+		// for. That is asked for by name (LIGHTNING_REGTEST_LEGACY_HTLC=1),
+		// so that a run without it shows whether the engine offers its own
+		// form, and stops at the first open when it does not.
+		...(process.env.LIGHTNING_REGTEST_LEGACY_HTLC === '1'
+			? { allowLegacyHtlcSignatures: (): boolean => true }
+			: {}),
 		fixedOutputFees: {
 			storage,
 			maxFeeSatoshis: 10_000n,

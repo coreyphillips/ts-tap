@@ -5,12 +5,25 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, service: a refusal to open that is this node's own (its
+  engine and the peer agree no HTLC mode, or its own advertisement is off)
+  is `ERR_BEIGNET_LN_MODE_UNAVAILABLE` with the engine's reason in
+  `details.reason`, and no longer "the peer does not take asset channels".
+  `peerRefusal(peer)` says whose refusal it is, and this node's own
+  reaches `onError` once.
+- Asset Lightning, service: `quotePayment()` and `quoteInvoice()` refuse
+  with `ERR_BEIGNET_LN_PEER_OFFLINE` when the channel's peer is not
+  connected, and no longer as an amount that cannot be carried.
+- Lightning regtest example: the tapd form of HTLC signatures between its
+  two nodes is asked for with `LIGHTNING_REGTEST_LEGACY_HTLC=1`, which an
+  engine without fixed HTLC outputs needs. Without it the run shows
+  whether the engine offers its own form.
 - Asset Lightning, host object: `createAssetLightningHost` takes
   `allowLegacyHtlcSignatures(peerPubkey)` and hands it to the engine, which
   asks it before every asset channel open while it and the peer have not
   both offered fixed HTLC outputs. No engine offers those yet, so a wallet
   that gives no answer opens no asset channel
-  (`ERR_BEIGNET_LN_PEER_UNSUPPORTED`): there was no way to give one.
+  (`ERR_BEIGNET_LN_MODE_UNAVAILABLE`): there was no way to give one.
 - Asset Lightning, host object: `fixedOutputFeeStatus(forFeeSatoshis?)`
   hands through the engine's read of its fee coin pool, and an engine that
   refused its fee policy opens no channel:

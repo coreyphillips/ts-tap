@@ -218,6 +218,11 @@ It cannot:
   the state the sweeps are signed from are in the node's database on the
   machine that held the channel, and in no backup.
 
+A channel the peer force closes after such a restore stays listed as
+missing, with its last balance, for ever: nothing here learns of the
+close, and only `forgetChannel()` takes the channel off the list. The
+units are not recoverable by this wallet.
+
 A backup is restored only into a store that holds no Lightning rows.
 
 ## An invoice after it is pruned

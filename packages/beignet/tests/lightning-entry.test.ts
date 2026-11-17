@@ -331,7 +331,7 @@ describe('the asset Lightning host', () => {
 					feeRate: 1
 				})
 			)
-		).to.equal('ERR_BEIGNET_LN_PEER_UNSUPPORTED');
+		).to.equal('ERR_BEIGNET_LN_MODE_UNAVAILABLE');
 	});
 
 	it('hands the engine no hook for a forward, which it no longer asks for', () => {
@@ -414,6 +414,77 @@ describe('the asset Lightning host', () => {
 		expect(caught?.cause).to.equal(refusal);
 		expect(rows()).to.equal(before);
 		expect(service.channels()).to.deep.equal([]);
+	});
+
+	it("says a refusal of this node's own as its own, with the engine's reason", async () => {
+		const bare = '03' + 'ab'.repeat(32);
+		const errors: unknown[] = [];
+		const { host, node } = make(
+			[...connected(), { pubkey: bare, remoteInit: {}, records: new Map() }],
+			null
+		);
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), {
+			fetchProvenance,
+			onError: (error): number => errors.push(error)
+		});
+		// What the engine says while it offers no fixed HTLC outputs and the
+		// wallet gave no answer on the tapd form.
+		const reason =
+			'New asset channels require fixed HTLC outputs or explicit peer compatibility';
+		const logged = (): number =>
+			errors.filter((error) =>
+				String((error as Error).message).includes(reason)
+			).length;
+		// The peer's asset features are in order: the refusal is not its own.
+		const refusal = service.peerRefusal(KEY);
+		expect(refusal?.code).to.equal('ERR_BEIGNET_LN_MODE_UNAVAILABLE');
+		expect(refusal?.reason).to.equal(reason);
+		expect(refusal?.message).to.contain(reason);
+		expect(service.peerSupports(KEY)).to.equal(false);
+		// In the log once, however often it is asked.
+		expect(logged()).to.equal(1);
+		// A peer without asset features is the peer's, and an absent one is absent.
+		expect(service.peerRefusal(Buffer.from(bare, 'hex'))?.code).to.equal(
+			'ERR_BEIGNET_LN_PEER_UNSUPPORTED'
+		);
+		expect(
+			service.peerRefusal(Buffer.from('02' + 'cd'.repeat(32), 'hex'))?.code
+		).to.equal('ERR_BEIGNET_LN_PEER_OFFLINE');
+		expect(logged()).to.equal(1);
+		// An open is refused the same way, with the reason in its details.
+		let caught:
+			(Error & { code?: string; details?: { reason?: string } }) | undefined;
+		try {
+			await service.openChannel({
+				pendingChannelId: Buffer.alloc(32, 9),
+				peer: KEY,
+				assets: [{ assetId: Buffer.alloc(32, 7), amount: 10n }],
+				fundingSatoshis: 100_000n,
+				feeRate: 1
+			});
+		} catch (error) {
+			caught = error as typeof caught;
+		}
+		expect(caught?.code).to.equal('ERR_BEIGNET_LN_MODE_UNAVAILABLE');
+		expect(caught?.details?.reason).to.equal(reason);
+	});
+
+	it('says an advertisement of its own that is off as its own', () => {
+		const { host, node } = make();
+		(node as unknown as Record<string, unknown>).getAuxiliaryAdvertisement =
+			(): unknown => ({
+				advertised: false,
+				reason: 'the configured feature set lacks a feature'
+			});
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		const refusal = service.peerRefusal(KEY);
+		expect(refusal?.code).to.equal('ERR_BEIGNET_LN_MODE_UNAVAILABLE');
+		expect(refusal?.reason).to.equal(
+			'the configured feature set lacks a feature'
+		);
+		expect(service.peerSupports(KEY)).to.equal(false);
 	});
 
 	it('tells an offline peer from one that takes no asset channels', async () => {
