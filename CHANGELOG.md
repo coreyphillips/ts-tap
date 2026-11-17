@@ -26,6 +26,9 @@ published yet; both packages are at 0.0.1 and marked private.
 - Lightning: `FundingController.endUnfunded(id, reason)` ends a flow the
   peer began whose funding never confirmed, also once commitments are on
   record, so it no longer counts against the peer's open flows.
+- Lightning regtest example: `LIGHTNING_REGTEST_GROUP_PAYMENTS` above 1
+  makes the group-key payment of step 5 that many times and ends the run
+  there.
 - Asset Lightning, service: a refusal to open that is this node's own (its
   engine and the peer agree no HTLC mode, or its own advertisement is off)
   is `ERR_BEIGNET_LN_MODE_UNAVAILABLE` with the engine's reason in

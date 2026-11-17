@@ -173,6 +173,29 @@ describe('the end of an asset HTLC, as the engine reports it', () => {
 			expect(made.row()).to.include({ status: 'complete', attempt: 2 });
 		});
 
+		it('ends a later try that was written down under the same id and never reached the channel either: the notice is as true of it', async () => {
+			const made = ready();
+			await stopsBetween(made);
+			restored(made);
+			// The next try is written down under the id the first one had, and
+			// the process stops again before its HTLC enters the channel.
+			await stopsBetween(made);
+			expect(made.row()).to.include({
+				status: 'pending',
+				htlcId: '0',
+				attempt: 2
+			});
+			expect(made.channel.state.htlcs).to.have.property('size', 0);
+			restored(made);
+			expect(made.row()).to.include({
+				status: 'failed',
+				neverSent: true,
+				attempt: 2
+			});
+			expect(made.reservations()).to.deep.equal([]);
+			expect(made.service.unmatchedOutcomes()).to.deep.equal([]);
+		});
+
 		it('ends nothing of a try prepared for another id, or of a payment that has ended', async () => {
 			const made = ready();
 			await made.pay();

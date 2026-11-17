@@ -190,6 +190,13 @@ it had reserved is free, and the invoice can be paid again. Until the node
 has said so the payment reads `pending`, and the invoice is not handed to
 it a second time.
 
+The node's notice names the channel and the HTLC id, and the channel gives
+that id to the next try, since nothing used it. The notice of an earlier
+try cannot arrive for a later one: the node keeps it with its record of
+the payment, and a later try at the invoice replaces that record in the
+step in which it is given the id. Until then no try written down under the
+id reached the channel, so the notice is true of whichever is on record.
+
 The node keeps the end of each asset HTLC until the wallet has taken it.
 `channels()` shows how many it holds for a channel as
 `undeliveredOutcomes`. The number is above zero only for a moment in
