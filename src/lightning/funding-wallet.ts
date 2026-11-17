@@ -41,6 +41,7 @@ import {
 	keyFromRecord,
 	keyRecord,
 	refreshChainInclusion,
+	ReorgRepair,
 	type FlowLock,
 	type MintStores,
 	type OwnedAssetRecord
@@ -442,6 +443,37 @@ export class FundingWallet {
 			});
 		return file;
 	}
+	/**
+	 * The verified file of a record that selection may take, or undefined
+	 * when a proof of it names a block that left the best chain. The peer
+	 * and a universe refuse such a proof, so the record is passed over until
+	 * the reorg repair moves it. Any other failure fails the selection.
+	 */
+	private async selectable(
+		record: OwnedAssetRecord
+	): Promise<File | undefined> {
+		try {
+			return await this.file(record);
+		} catch (error) {
+			let stale = false;
+			try {
+				const raw = await this.cfg.stores.proofs.getProofFile(
+					record.assetId,
+					record.scriptKey,
+					record.anchorOutPoint
+				);
+				stale =
+					!!raw &&
+					(await new ReorgRepair(this.cfg.chain, 1).offBestChain(
+						decodeFile(raw)
+					));
+			} catch {
+				// Not shown to be stale: the first failure stands.
+			}
+			if (stale) return undefined;
+			throw error;
+		}
+	}
 	private derivation(record: OwnedAssetRecord): TweakedScriptKey {
 		if (!record.scriptKeyDescriptor)
 			return fail(E.InvalidState, 'funding input has no script key derivation');
@@ -545,8 +577,10 @@ export class FundingWallet {
 		const owner = ownerOf(flow.id);
 		const all = await this.cfg.stores.assets.listAssets();
 		const selected: OwnedAssetRecord[] = [];
+		const files = new Map<OwnedAssetRecord, File>();
 		for (const wanted of terms.assets) {
 			let total = 0n;
+			let stale = 0n;
 			for (const record of all) {
 				if (
 					record.assetId !== hex(wanted.assetId) ||
@@ -556,6 +590,14 @@ export class FundingWallet {
 					isPrunable(decodeAsset(unhex(record.asset)))
 				)
 					continue;
+				// Verified as it is taken: a wallet checks the proofs of what it
+				// funds with, and of what it passes over, no others.
+				const file = await this.selectable(record);
+				if (!file) {
+					stale += BigInt(record.amount);
+					continue;
+				}
+				files.set(record, file);
 				selected.push(record);
 				total += BigInt(record.amount);
 				if (total >= wanted.amount) break;
@@ -563,12 +605,14 @@ export class FundingWallet {
 			if (total < wanted.amount)
 				fail(
 					E.AssetMismatch,
-					'insufficient spendable assets for channel funding'
+					stale
+						? `insufficient spendable assets for channel funding: ${stale} more are held by proofs that name a block that left the best chain, until the reorg repair moves them`
+						: 'insufficient spendable assets for channel funding'
 				);
 		}
 		const chosen: FundingInput[] = [];
 		for (const record of selected) {
-			const input = fileLastProof(await this.file(record));
+			const input = fileLastProof(files.get(record)!);
 			if (
 				terms.groupKey &&
 				!input.asset.groupKey?.groupPubKey.equals(terms.groupKey)

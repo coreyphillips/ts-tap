@@ -1239,6 +1239,24 @@ describe('a funding whose input proof names a block that left the best chain', (
 			env.freighter.verifierContext()
 		);
 	});
+
+	it('is passed over at selection, and the open says so when nothing else covers it', async () => {
+		const env = await setup();
+		const primary = primaryOf(env);
+		chainOf(env).replace(
+			fileLastProof(decodeFile(await storedFile(env, primary))).anchorTx
+		);
+		await reject(
+			new FundingWallet(env.cfg).prepare(env.request),
+			`insufficient spendable assets for channel funding: ${primary.amount} more are held by proofs that name a block that left the best chain`
+		);
+		expect(
+			(await env.cfg.stores.assets.listAssets()).every(
+				(record) => !record.reservedBy
+			)
+		).to.equal(true);
+		expect(env.wallet.transferSigns).to.equal(0);
+	});
 });
 
 describe('giving up a signed funding that cannot confirm', () => {

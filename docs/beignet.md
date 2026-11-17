@@ -452,7 +452,8 @@ flow, on both sides, where the repair does not look. When the funding
 confirms, an input whose block was replaced is moved to the block that
 holds it now, in those copies and in the proof store, so the channel
 confirms; an input whose transaction is in no block fails the confirmation
-with `ERR_TAPGARDEN_ANCHOR_LEFT_CHAIN` and nothing is stored.
+with `ERR_TAPGARDEN_ANCHOR_LEFT_CHAIN` and nothing is stored. An open
+passes over an input whose block was replaced until the repair moves it.
 
 ## Key paths and recovery
 

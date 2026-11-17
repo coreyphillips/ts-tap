@@ -22,6 +22,12 @@ published yet; both packages are at 0.0.1 and marked private.
   Only a proof whose block fails the header check moves. An anchor
   transaction in no block fails the confirmation with
   `ERR_TAPGARDEN_ANCHOR_LEFT_CHAIN`, and nothing is stored.
+- Asset Lightning, selection: `FundingWallet` passes over an input whose
+  proof names a block that left the best chain, which the peer and a
+  universe refuse, instead of failing the open; the reorg repair moves it,
+  and it can be selected again. When nothing else covers the funding, the
+  error says how many units wait on such proofs. Selection verifies the
+  proofs of what it takes, and of what it passes over, as before.
 
 - Asset Lightning, peers that do not say how they derive a channel's first
   commitment: `createAssetLightningHost` takes

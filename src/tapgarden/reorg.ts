@@ -171,6 +171,21 @@ export class ReorgRepair {
 		}
 		return moved;
 	}
+
+	/**
+	 * Whether a proof of `f`, or of the files of its additional inputs, names
+	 * a block that is not on the best chain at its height. Moves nothing.
+	 */
+	async offBestChain(f: File): Promise<boolean> {
+		// The last proof first: a reorg takes the newest blocks.
+		for (let i = f.proofs.length - 1; i >= 0; i--) {
+			const p = fileProofAt(f, i);
+			if (!(await this.onBestChain(p.blockHeader, p.blockHeight))) return true;
+			for (const input of p.additionalInputs)
+				if (await this.offBestChain(input)) return true;
+		}
+		return false;
+	}
 }
 
 /** A ReorgRepair that says which anchor transaction it found in no block. */
