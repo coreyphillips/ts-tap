@@ -467,6 +467,14 @@ export class AssetPayments {
 				context,
 				'a payment that never left is one this wallet offered'
 			);
+		// The channel gives the id of a part that never left to the next
+		// try. The engine keeps this notice with its record of the payment,
+		// and a later try at the payment hash replaces that record in the
+		// step in which it is given the id: a notice of an earlier try does
+		// not outlive it. Until then no try written down here under the id
+		// reached the channel, so the notice is true of whichever is on
+		// record. One delivered again while the later try's HTLC is in the
+		// channel is of the earlier try, and ends nothing.
 		const there = context.state?.htlcs?.get(`offered-${context.htlcId}`);
 		if (there?.paymentHash?.equals(context.paymentHash)) return;
 		const identity = circuit(context.channelId, OFFERED, context.htlcId);

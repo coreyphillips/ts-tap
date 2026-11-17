@@ -124,6 +124,8 @@ interface Rig extends Started {
 	channel?: FakeChannel;
 	/** Held while the wallet signs, as its flow lock holds a cancel back. */
 	signing?: Promise<void>;
+	/** How the open of `handedOver` ended: `answered`, or the code it refused with. */
+	opening?: Promise<string>;
 	request: {
 		pendingChannelId: Buffer;
 		peer: Buffer;
@@ -215,6 +217,25 @@ const rig = (
 		made.flow!.commitmentState = Buffer.from('state');
 		made.flow!.phase = 'committed';
 		made.flow!.error = undefined;
+		// The controller answers every wait for a phase the flow reached.
+		for (const wait of made.waits.filter((item) =>
+			item.targets.includes('committed')
+		)) {
+			made.waits.splice(made.waits.indexOf(wait), 1);
+			wait.resolve();
+		}
+	};
+	// As the controller does: only for a flow the peer began, in any phase
+	// short of a confirmed funding.
+	funding.endUnfunded = async (_id: Buffer, reason: string): Promise<void> => {
+		if (made.flow!.initiator || made.flow!.phase === 'active')
+			throw coded(
+				lightning.FundingErrorCode.InvalidState,
+				'the flow is not ended as unfunded'
+			);
+		if (made.flow!.givenUp) return;
+		made.flow!.givenUp = true;
+		over('failed', reason);
 	};
 	// As the controller does: nothing is published before the peer committed.
 	funding.broadcast = async (): Promise<void> => {
@@ -328,8 +349,11 @@ const rig = (
 	};
 	if (options.abandon)
 		started.node.abandonAuxiliaryOpen = (): void => {
-			// As the engine: irrevocable once the peer's signature is verified.
-			if (made.channel!.state.remoteCommitmentSignature)
+			// As the engine: unknown for an open it does not hold, as after a
+			// restart, and irrevocable once the peer's signature is verified.
+			if (!made.channel || !started.node.channels.includes(made.channel))
+				throw coded('ASSET_OPEN_UNKNOWN', 'no such opening');
+			if (made.channel.state.remoteCommitmentSignature)
 				throw coded('ASSET_OPEN_IRREVOCABLE', 'the peer has signed');
 			made.engineDrops();
 		};
@@ -345,18 +369,36 @@ const advance = async (made: Rig, phase: string): Promise<void> => {
 	made.waits.shift()!.resolve();
 	await settle();
 };
-/** An open run until the engine was handed the funding transaction. */
+/**
+ * An open run until the engine was handed the funding transaction. The
+ * peer has not signed, so the open has not answered: `opening` says how it
+ * ends.
+ */
 const handedOver = async (
 	options: { abandon?: boolean; psbt?: string | null } = {}
 ): Promise<Rig> => {
 	const made = rig(options);
-	const opening = made.service.openChannel(made.request);
+	made.opening = made.service.openChannel(made.request).then(
+		() => 'answered',
+		(error) => String((error as { code?: unknown }).code ?? error)
+	);
 	await settle();
 	await advance(made, 'accepted');
 	await advance(made, 'negotiated');
-	await opening;
 	await settle();
 	return made;
+};
+/** `pending` while the open of `handedOver` has not answered. */
+const answer = (made: Rig): Promise<string> =>
+	Promise.race([made.opening!, settle().then(() => 'pending')]);
+/** The engine takes the peer's signature and says the channel is opening. */
+const signedByPeer = async (made: Rig): Promise<void> => {
+	made.peerSigns();
+	made.node.emit('channel:opening', {
+		channelId: made.channel!.info.channelId,
+		fundingTxid: Buffer.alloc(32, 7)
+	});
+	await settle();
 };
 
 describe('an open of the Lightning entry, while it runs and after', () => {
@@ -367,8 +409,9 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 	afterEach(() => restore());
 
 	describe('the point of no return', () => {
-		it('is not this wallet signing: the open resolves, the engine is shown the transaction without a witness, and nothing is binding', async () => {
+		it('is not this wallet signing: the open has not answered, the engine is shown the transaction without a witness, and nothing is binding', async () => {
 			const made = await handedOver();
+			expect(await answer(made)).to.equal('pending');
 			expect(made.handed).to.deep.equal([UNSIGNED]);
 			expect(made.handedOptions).to.deep.equal([{ prevoutScripts: [SPENT] }]);
 			const [view, ...rest] = made.service.channels();
@@ -909,11 +952,13 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 
 		it('says when an open becomes a channel', async () => {
 			const made = await handedOver();
+			await signedByPeer(made);
+			expect(await made.opening).to.equal('answered');
+			await settle();
 			const before = made.channelEvents().length;
 			expect(made.waits.map((wait) => wait.targets)).to.deep.equal([
 				['active']
 			]);
-			made.peerSigns();
 			await advance(made, 'active');
 			const events = made.channelEvents();
 			expect(events).to.have.length(before + 1);
@@ -1036,6 +1081,561 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 					// Reserved in both cases, until the open is released.
 					expect(view.fundingReservation).to.be.a('string');
 				}
+		});
+	});
+	describe('an open that was answered, and a process that stops', () => {
+		const reason = 'the engine dropped the channel open before the peer signed';
+
+		it('answers only once the peer signed and the flow says so in the store', async () => {
+			const made = await handedOver();
+			expect(await answer(made)).to.equal('pending');
+			// The engine has the signature, and the flow does not say so yet.
+			made.peerSigns();
+			expect(await answer(made)).to.equal('pending');
+			expect(made.flow!.commitmentState).to.equal(undefined);
+			made.node.emit('channel:opening', {
+				channelId: made.channel!.info.channelId,
+				fundingTxid: Buffer.alloc(32, 7)
+			});
+			expect(await made.opening).to.equal('answered');
+			expect(made.flow).to.deep.include({ phase: 'committed' });
+			expect(made.flow!.commitmentState).to.not.equal(undefined);
+			await settle();
+			expect(made.published).to.equal(1);
+			expect(made.errors).to.deep.equal([]);
+		});
+
+		it('refuses, with the open ended and its inputs back, when the engine drops it before the peer signs', async () => {
+			const made = await handedOver();
+			made.engineDrops();
+			await made.service.resume();
+			expect(await made.opening).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+			expect(made.cancels).to.deep.equal([reason]);
+			expect(made.held!.stage).to.equal('cancelled');
+			expect(made.published).to.equal(0);
+		});
+
+		it('says a peer that does not sign in time, and keeps the open for the next look', async () => {
+			const made = await handedOver();
+			expect(
+				made.waits.map((wait) => wait.targets.includes('committed'))
+			).to.deep.equal([true]);
+			made.waits
+				.shift()!
+				.reject(
+					coded(
+						lightning.FundingErrorCode.Expired,
+						'timed out waiting for funding phase'
+					)
+				);
+			expect(await made.opening).to.equal('ERR_BEIGNET_LN_TIMEOUT');
+			await settle();
+			expect(made.cancels).to.deep.equal([]);
+			expect(made.held!.stage).to.equal('offered');
+			// The peer signs after all: the open goes on.
+			await signedByPeer(made);
+			expect(made.flow).to.deep.include({ phase: 'committed' });
+			expect(made.service.channels()[0]).to.deep.include({
+				signed: true,
+				engine: 'held'
+			});
+		});
+
+		type Boundary =
+			| 'awaiting-ack'
+			| 'accepted'
+			| 'negotiated'
+			| 'funding-created'
+			| 'signed'
+			| 'committed';
+		/** What a process that stopped left behind: the store, and what the engine keeps. */
+		interface Left {
+			rows: Map<string, string>;
+			flow?: FlowRow;
+			held?: Rig['held'];
+			channel?: FakeChannel;
+			answered: string;
+		}
+		/** An open run up to the write that begins a phase, and stopped there. */
+		const stoppedAt = async (boundary: Boundary): Promise<Left> => {
+			const made = rig({ abandon: true });
+			made.opening = made.service.openChannel(made.request).then(
+				() => 'answered',
+				(error) => String((error as { code?: unknown }).code ?? error)
+			);
+			await settle();
+			const steps: Record<
+				Exclude<Boundary, 'awaiting-ack'>,
+				() => Promise<void>
+			> = {
+				accepted: () => advance(made, 'accepted'),
+				negotiated: async () => {
+					// The wallet has not signed yet.
+					made.signing = new Promise(() => undefined);
+					await advance(made, 'negotiated');
+				},
+				'funding-created': async () => {
+					made.signing = undefined;
+					await advance(made, 'negotiated');
+				},
+				signed: async () => made.peerSigns(),
+				committed: async () => {
+					made.node.emit('channel:opening', {
+						channelId: made.channel!.info.channelId,
+						fundingTxid: Buffer.alloc(32, 7)
+					});
+					await settle();
+				}
+			};
+			const order: Boundary[] = [
+				'awaiting-ack',
+				'accepted',
+				'negotiated',
+				'funding-created',
+				'signed',
+				'committed'
+			];
+			for (const step of order.slice(1, order.indexOf(boundary) + 1)) {
+				// A wallet that signs passes the boundary before it.
+				if (step === 'negotiated' && boundary !== 'negotiated') continue;
+				await steps[step as Exclude<Boundary, 'awaiting-ack'>]();
+			}
+			expect(made.flow!.phase).to.equal(
+				boundary === 'signed' ? 'funding-created' : boundary
+			);
+			return {
+				rows: new Map(made.backend.rows),
+				flow: { ...made.flow! },
+				held: { ...made.held! },
+				channel: made.channel,
+				answered: await answer(made)
+			};
+		};
+		/** A new process over what the stopped one left. */
+		const restarted = (left: Left): Rig => {
+			const made = rig({ abandon: true });
+			for (const [key, value] of left.rows) made.backend.rows.set(key, value);
+			made.flow = left.flow && { ...left.flow };
+			made.held = left.held && { ...left.held };
+			// The engine keeps a channel from the peer's signature on, and
+			// nothing of an open before it.
+			if (left.channel?.state.remoteCommitmentSignature) {
+				made.channel = left.channel;
+				made.node.channels.push(left.channel);
+			}
+			return made;
+		};
+
+		for (const [boundary, answered, outcome] of [
+			['awaiting-ack', 'pending', 'waits'],
+			['accepted', 'pending', 'asked again'],
+			['negotiated', 'pending', 'ended'],
+			['funding-created', 'pending', 'ended'],
+			['signed', 'pending', 'carried on'],
+			['committed', 'answered', 'carried on']
+		] as const)
+			it(`finds an open stopped at ${boundary} again: ${outcome}, and ${answered === 'answered' ? 'it had answered' : 'it had not answered'}`, async () => {
+				const left = await stoppedAt(boundary);
+				expect(left.answered).to.equal(answered);
+				const made = restarted(left);
+				await made.service.resume();
+				await settle();
+				// Never nothing: the open is on the list, going on or ended.
+				const views = made.service.channels();
+				expect(views).to.have.length(1);
+				if (outcome === 'ended') {
+					expect(made.cancels).to.deep.equal([reason]);
+					expect(made.held!.stage).to.equal('cancelled');
+					expect(views[0]).to.deep.include({
+						phase: 'failed',
+						error: reason,
+						signed: false,
+						engine: 'absent'
+					});
+					expect(views[0].fundingReservation).to.equal(undefined);
+					expect(
+						made
+							.channelEvents()
+							.filter((event) => 'error' in event && event.error === reason)
+					).to.have.length(1);
+					expect(made.published).to.equal(0);
+					return;
+				}
+				expect(made.cancels).to.deep.equal([]);
+				expect(views[0].fundingReservation).to.be.a('string');
+				expect(views[0].phase).to.not.equal('failed');
+				if (outcome === 'waits') {
+					expect(views[0]).to.deep.include({ phase: 'awaiting-ack' });
+					expect(made.opened).to.deep.equal([]);
+				} else if (outcome === 'asked again') {
+					// The engine is asked for the channel once more.
+					expect(made.opened).to.have.length(1);
+				} else {
+					expect(views[0]).to.deep.include({ signed: true, engine: 'held' });
+					expect(made.flow!.commitmentState).to.not.equal(undefined);
+					expect(made.published).to.be.greaterThan(0);
+				}
+			});
+	});
+
+	describe('an open the peer began whose funding never confirmed', () => {
+		const SCRIPT = Buffer.from('5120' + '0a'.repeat(32), 'hex');
+		/** Where the service keeps its rows in the node's storage. */
+		const ROWS = 'tap/ln/tap/channel/v1/';
+		const TXID = proof.proofOutPoint(FUNDED).hash;
+		const gone =
+			'the engine no longer holds the channel, and its funding transaction is in neither the mempool nor the chain';
+		type Stands = 'confirmed' | 'unconfirmed' | 'absent';
+		interface Proposed extends Rig {
+			/** What the chain answers, or an error it fails with. */
+			stands: Stands | Error;
+			asked: Buffer[];
+			keys(prefix: string): string[];
+		}
+		/** A rig whose flow is one the peer began, in the phase given. */
+		const proposed = (phase: string, funded = true, chain = true): Proposed => {
+			const made = Object.assign(rig(), {
+				stands: 'absent' as Stands | Error,
+				asked: [] as Buffer[],
+				keys: (prefix: string): string[] =>
+					[...made.backend.rows.keys()].filter((key) =>
+						key.startsWith(ROWS + prefix)
+					)
+			}) as Proposed;
+			made.flow = {
+				terms: {
+					peer: KEY,
+					pendingChannelId: ID,
+					assets: [{ assetId: ASSET, amount: 5n }],
+					expiresAt: 5_000n,
+					stxo: true,
+					spender: true
+				},
+				initiator: false,
+				phase,
+				proposalPending: false,
+				inputProofs: [FUNDED],
+				outputs: [],
+				fundingOutputs: funded
+					? [
+							{
+								assetId: asset.assetId(FUNDED.asset),
+								amount: FUNDED.asset.amount,
+								proof: FUNDED
+							}
+						]
+					: [],
+				negotiation: {
+					fundingInternalKey: KEY,
+					fundingScript: SCRIPT,
+					channelData: Buffer.alloc(0)
+				},
+				...(binding.includes(phase)
+					? { commitmentState: Buffer.from('state') }
+					: {})
+			};
+			const { funding } = innards(made.service);
+			funding.provenance = (): Map<string, unknown> => new Map();
+			funding.groupProvenance = (): unknown[] => [];
+			Object.assign(made.wallet.chain, {
+				// A funding that is followed is not seen to confirm here.
+				waitForConfirmation: (): Promise<never> => new Promise(() => undefined),
+				...(chain
+					? {
+							transactionStatus: async (
+								txid: Buffer,
+								script: Buffer
+							): Promise<Stands> => {
+								expect(script.equals(SCRIPT)).to.equal(true);
+								made.asked.push(txid);
+								if (made.stands instanceof Error) throw made.stands;
+								return made.stands;
+							}
+						}
+					: {})
+			});
+			return made;
+		};
+		/** The engine holds the channel of the flow, in the state given. */
+		const engineHolds = (made: Proposed, state: string): void => {
+			const channel = made.channel ?? fakeChannel(1, PEER, state);
+			channel.info.temporaryChannelId = ID;
+			channel.info.state = state as never;
+			Object.assign(channel.state, {
+				state,
+				temporaryChannelId: ID,
+				fundingTxid: TXID,
+				remoteCommitmentSignature: Buffer.alloc(64, 1)
+			});
+			if (!made.channel) made.node.channels.push(channel);
+			made.channel = channel;
+		};
+		/** The engine took the funding and the list has seen the channel. */
+		const taken = async (phase = 'committed'): Promise<Proposed> => {
+			const made = proposed(phase);
+			engineHolds(made, 'AWAITING_FUNDING_CONFIRMED');
+			made.node.emit('channel:opening', {
+				channelId: made.channel!.info.channelId
+			});
+			await settle();
+			expect(made.keys('last/')).to.have.length(1);
+			expect(made.service.channels()).to.have.length(1);
+			return made;
+		};
+		const ended = (made: Proposed, reason: string): void => {
+			expect(made.flow).to.deep.include({
+				phase: 'failed',
+				error: reason,
+				givenUp: true
+			});
+			expect(made.service.channels()).to.deep.equal([]);
+			expect(made.keys('last/')).to.deep.equal([]);
+			expect(
+				made
+					.channelEvents()
+					.filter((event) => 'error' in event && event.error === reason)
+			).to.deep.equal([
+				{
+					type: 'channel',
+					pendingChannelId: ID,
+					...(made.node.channels.length
+						? { channelId: made.channel!.info.channelId }
+						: {}),
+					phase: 'failed',
+					error: reason
+				}
+			]);
+		};
+
+		it('ends when the engine no longer holds the channel and the funding is in neither the mempool nor the chain: said once with the reason, and off the list', async () => {
+			const made = await taken();
+			made.engineDrops();
+			// Before the look, it is no channel this wallet misses.
+			expect(made.service.channels()[0]).to.deep.include({
+				engine: 'absent',
+				initiator: false
+			});
+			await made.service.resume();
+			await settle();
+			expect(made.asked.map((txid) => txid.equals(TXID))).to.deep.equal([true]);
+			ended(made, gone);
+			expect(made.errors).to.deep.equal([]);
+			// Looked at again, and after a restart of the service: nothing more.
+			await made.service.resume();
+			await settle();
+			ended(made, gone);
+			expect(made.asked).to.have.length(1);
+		});
+
+		it('stays while the chain shows its funding: unconfirmed it is no missing channel, confirmed it is one', async () => {
+			const made = await taken();
+			made.engineDrops();
+			made.stands = 'unconfirmed';
+			await made.service.resume();
+			await settle();
+			expect(made.flow).to.deep.include({ phase: 'committed' });
+			expect(made.flow!.givenUp).to.equal(undefined);
+			expect(made.service.channels()).to.have.length(1);
+			expect(made.service.channels()[0]).to.deep.include({ engine: 'absent' });
+			made.stands = 'confirmed';
+			await made.service.resume();
+			await settle();
+			expect(made.flow!.givenUp).to.equal(undefined);
+			expect(made.service.channels()).to.have.length(1);
+			expect(made.service.channels()[0]).to.deep.include({
+				engine: 'missing',
+				signed: true
+			});
+			// Said once, as a funding with no channel in the engine.
+			expect(made.errors).to.have.length(1);
+			expect(String(made.errors[0])).to.contain('no channel in the engine');
+		});
+
+		it('ends early when the engine holds the channel as failed and the funding is nowhere, and not while the engine only waits for the peer', async () => {
+			const made = await taken();
+			engineHolds(made, 'AWAITING_REESTABLISH');
+			await made.service.resume();
+			await settle();
+			expect(made.asked).to.deep.equal([]);
+			expect(made.flow!.givenUp).to.equal(undefined);
+			expect(made.service.channels()).to.have.length(1);
+			// The peer answered that it does not know the channel.
+			engineHolds(made, 'ERRORED');
+			made.stands = 'unconfirmed';
+			await made.service.resume();
+			await settle();
+			expect(made.flow!.givenUp).to.equal(undefined);
+			expect(made.service.channels()[0]).to.deep.include({
+				engine: 'held',
+				state: 'ERRORED'
+			});
+			made.stands = 'absent';
+			await made.service.resume();
+			await settle();
+			// Off the list, though the engine holds what is left of it until
+			// it removes it by itself.
+			expect(made.node.channels).to.have.length(1);
+			ended(
+				made,
+				'the peer no longer knows the channel, and its funding transaction is in neither the mempool nor the chain'
+			);
+			// Nothing of it is noted again, and the engine removing it later
+			// changes nothing.
+			await made.service.resume();
+			made.engineDrops();
+			made.node.emit('channel:voided', {
+				channelId: made.channel!.info.channelId
+			});
+			await made.service.resume();
+			await settle();
+			expect(made.service.channels()).to.deep.equal([]);
+			expect(made.keys('last/')).to.deep.equal([]);
+		});
+
+		it('ends on the word of the engine that it removed the channel, with no look at the chain', async () => {
+			const made = await taken();
+			made.stands = new Error('offline');
+			made.engineDrops();
+			made.node.emit('channel:voided', {
+				channelId: made.channel!.info.channelId
+			});
+			await settle();
+			expect(made.asked).to.deep.equal([]);
+			ended(
+				made,
+				'the engine removed the channel: its funding transaction never confirmed'
+			);
+			expect(made.errors).to.deep.equal([]);
+			// A word about a channel that is not on record, or none at all.
+			made.node.emit('channel:voided', { channelId: Buffer.alloc(32, 9) });
+			made.node.emit('channel:voided', {});
+			await settle();
+			expect(made.errors).to.deep.equal([]);
+		});
+
+		it('ends nothing on a chain that cannot be asked, or that has no such answer to give', async () => {
+			const made = await taken();
+			made.engineDrops();
+			made.stands = new Error('offline');
+			await made.service.resume();
+			await made.service.resume();
+			await settle();
+			expect(made.flow!.givenUp).to.equal(undefined);
+			expect(made.service.channels()).to.have.length(1);
+			// Said once, not on every look.
+			expect(made.errors.map(String)).to.deep.equal(['Error: offline']);
+			const blind = proposed('committed', true, false);
+			await blind.service.resume();
+			await settle();
+			expect(blind.flow!.givenUp).to.equal(undefined);
+			expect(blind.service.channels()).to.have.length(1);
+		});
+
+		it('ends an open the engine dropped before the peer named a funding, and one that ran out, and leaves one the peer has yet to open', async () => {
+			const dropped = proposed('negotiated', false);
+			await dropped.service.resume();
+			await settle();
+			expect(dropped.asked).to.deep.equal([]);
+			ended(
+				dropped,
+				'the engine dropped the channel open before the peer funded it'
+			);
+			const ran = proposed('failed', false);
+			ran.flow!.error = 'funding session expired';
+			await ran.service.resume();
+			await settle();
+			ended(ran, 'funding session expired');
+			for (const phase of ['receiving', 'accepted']) {
+				const waits = proposed(phase, false);
+				await waits.service.resume();
+				await settle();
+				expect(waits.flow!.givenUp).to.equal(undefined);
+				expect(waits.service.channels()).to.have.length(1);
+				expect(waits.service.channels()[0]).to.deep.include({
+					engine: 'absent',
+					phase
+				});
+			}
+			// One this wallet turned down, and one this wallet began, are not
+			// ended this way.
+			const declined = proposed('rejected', false);
+			await declined.service.resume();
+			await settle();
+			expect(declined.flow!.givenUp).to.equal(undefined);
+		});
+
+		it('finishes an end that was put on record before the process stopped', async () => {
+			const made = proposed('committed');
+			made.backend.rows.set(ROWS + 'unfunded/' + ID.toString('hex'), gone);
+			await made.service.resume();
+			await settle();
+			expect(made.asked).to.deep.equal([]);
+			expect(made.flow).to.deep.include({
+				phase: 'failed',
+				error: gone,
+				givenUp: true
+			});
+		});
+
+		it('ends the open a peer lost as it proposes the same inputs again, so the two are not listed side by side', async () => {
+			for (const [phase, inputs, reason] of [
+				[
+					'accepted',
+					[FUNDED],
+					'the peer proposed a channel from the same inputs again'
+				],
+				[
+					'negotiated',
+					[],
+					'the engine dropped the channel open before the peer funded it'
+				]
+			] as const) {
+				const made = proposed(phase, false);
+				const again = (
+					innards(made.service).funding as unknown as {
+						options: {
+							acceptIncoming: (offered: unknown) => Promise<unknown>;
+						};
+					}
+				).options.acceptIncoming;
+				await again({
+					peer: KEY,
+					pendingChannelId: Buffer.alloc(32, 0x43),
+					expiresAt: 5_000n,
+					assets: [{ assetId: ASSET, amount: 5n }],
+					inputProofs: inputs,
+					outputs: [FUNDED.asset]
+				}).catch(() => undefined);
+				await settle();
+				ended(made, reason);
+			}
+			// A proposal of other inputs leaves one the peer may yet open, and
+			// a proposal of another peer leaves all of them.
+			const made = proposed('accepted', false);
+			const other = (
+				innards(made.service).funding as unknown as {
+					options: { acceptIncoming: (offered: unknown) => Promise<unknown> };
+				}
+			).options.acceptIncoming;
+			await other({
+				peer: Buffer.concat([Buffer.from([3]), Buffer.alloc(32, 8)]),
+				pendingChannelId: Buffer.alloc(32, 0x43),
+				expiresAt: 5_000n,
+				assets: [{ assetId: ASSET, amount: 5n }],
+				inputProofs: [FUNDED],
+				outputs: [FUNDED.asset]
+			}).catch(() => undefined);
+			await other({
+				peer: KEY,
+				pendingChannelId: Buffer.alloc(32, 0x43),
+				expiresAt: 5_000n,
+				assets: [{ assetId: ASSET, amount: 5n }],
+				inputProofs: [],
+				outputs: [FUNDED.asset]
+			}).catch(() => undefined);
+			await settle();
+			expect(made.flow!.givenUp).to.equal(undefined);
+			expect(made.service.channels()).to.have.length(1);
 		});
 	});
 });

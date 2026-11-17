@@ -647,6 +647,15 @@ const recovered = async (
  * channels before it are left out, for a run that looks at a later one.
  */
 const FROM = Number(process.env.LIGHTNING_REGTEST_FROM ?? '2');
+/**
+ * How many times the group-key payment of step 5 is made: once in the gate.
+ * `LIGHTNING_REGTEST_GROUP_PAYMENTS` above 1 makes it that many times, each
+ * with an invoice of its own, says how each ended, and ends the run there:
+ * a look at a payment that fails now and then, and not the gate.
+ */
+const GROUP_PAYMENTS = Number(
+	process.env.LIGHTNING_REGTEST_GROUP_PAYMENTS ?? '1'
+);
 /** Runs `run` and says how long it took, in seconds and in blocks. */
 const timed = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
 	const started = Date.now();
@@ -805,6 +814,26 @@ const main = async (): Promise<void> => {
 					true,
 					`${host.name} does not hold the channel as one of the group`
 				);
+			if (GROUP_PAYMENTS > 1) {
+				let completed = 0;
+				for (let made = 1; made <= GROUP_PAYMENTS; made++)
+					try {
+						await timed(`group-key payment ${made} of ${GROUP_PAYMENTS}`, () =>
+							pay(alice, bob, second.channelId, { groupKey }, 50n)
+						);
+						completed++;
+					} catch (error) {
+						console.log(
+							`Group-key payment ${made} of ${GROUP_PAYMENTS} did not complete: ${
+								error instanceof Error ? error.message : String(error)
+							}`
+						);
+					}
+				console.log(
+					`${completed} of ${GROUP_PAYMENTS} group-key payments completed. This is not the gate.`
+				);
+				return;
+			}
 			await pay(alice, bob, second.channelId, { groupKey }, 50n);
 			await payHeld(alice, bob, second.channelId, { groupKey }, 40n);
 			await alice.service.closeChannel({
