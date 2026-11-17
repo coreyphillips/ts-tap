@@ -89,6 +89,8 @@ interface EngineNode {
 	settleHeldHtlc(paymentHash: Buffer, preimage?: Buffer): boolean;
 	/** Gives up what a hold invoice holds. */
 	cancelHoldInvoice(paymentHash: Buffer): unknown;
+	/** The engine's read of its fee coin pool, on an engine that has one. */
+	getFixedOutputFeeStatus?(forFeeSatoshis?: bigint): unknown;
 }
 
 /** The engine's database, as far as the rows of this entry need it. */
@@ -271,6 +273,7 @@ const startHost = async (
 	const fundingProvider = new FundingProvider(wallet, {
 		fixedOutputFees: host.attachment.fixedOutputFees
 	});
+	providers.set(name, fundingProvider);
 	const config: Record<string, unknown> = {
 		network: native.invoice.Network.REGTEST,
 		chainHashes: [native.channel.REGTEST_CHAIN_HASH],
@@ -321,6 +324,8 @@ const startHost = async (
 	};
 };
 const VERBOSE = process.env.LIGHTNING_REGTEST_VERBOSE === '1';
+/** The funding provider each node was last started with, by the host's name. */
+const providers = new Map<string, unknown>();
 /**
  * A directory to write every kind of sweep the engine asks for into, once
  * each, as the engine asked it and as the provider answered: what the
@@ -1274,9 +1279,11 @@ const main = async (): Promise<void> => {
 			assert.equal(await assetBalance(bob, groupedId), GROUPED_UNITS - 50n);
 			await verifiedByTapd(alice, groupedId);
 			await verifiedByTapd(bob, groupedId);
-			// Not the gate: units whose histories reach one funding output
-			// through the records of both sides, spent in one transfer.
-			if (process.env.LIGHTNING_REGTEST_MIXED_SEND === '1')
+			// Units whose histories reach one funding output through the
+			// records of both sides, spent in one transfer. The two sides
+			// hold that output's proof with and without the witnesses of
+			// the funding transaction, and the courier takes them as one.
+			if (process.env.LIGHTNING_REGTEST_MIXED_SEND !== '0')
 				try {
 					const back = await sendOn(alice, bob, groupedGenesis, 50n, groupKey);
 					await bob.adapter.freighter.receive(back.receive);
@@ -1631,18 +1638,81 @@ const main = async (): Promise<void> => {
 			const sixth = await timed('open, for a force close by the payee', () =>
 				open(alice, bob, assetId)
 			);
-			// What each Bitcoin wallet can spend and what is set aside in it,
-			// said at three points of the step.
-			const bitcoinOf = async (when: string): Promise<void> => {
+			// What each Bitcoin wallet can spend, what its fee pool keeps, and
+			// every coin that something else holds back. Said at four points
+			// of the step; with the verbose flag every coin is listed.
+			type Held = { spendable: bigint; pool: bigint; heldBack: string[] };
+			const bitcoinOf = async (when: string): Promise<Map<string, Held>> => {
+				const said = new Map<string, Held>();
 				for (const host of [alice, bob]) {
-					unwrap(await host.wallet.refreshWallet({}));
+					const refreshed = await host.wallet.refreshWallet({});
 					const held = host.wallet.getBalanceBreakdown();
 					console.log(
-						`   ${host.name}'s Bitcoin wallet ${when}: ${held.spendable} sat spendable, ${held.frozen} set aside`
+						`   ${host.name}'s Bitcoin wallet ${when}: ${held.spendable} sat spendable, ${held.frozen} set aside${
+							refreshed.isErr()
+								? `, and its refresh failed: ${refreshed.error.message}`
+								: ''
+						}`
 					);
+					const frozen = host.wallet.listFrozenUtxos();
+					const at = (coin: { tx_hash: string; tx_pos: number }): string =>
+						`${coin.tx_hash}:${coin.tx_pos}`;
+					const coins = host.wallet.listUtxos();
+					const tagsOf = (coin: {
+						tx_hash: string;
+						tx_pos: number;
+					}): string[] =>
+						frozen
+							.filter((entry) => at(entry) === at(coin))
+							.map((entry) => entry.freezeTag ?? 'no tag');
+					const ofPool = (tag: string): boolean =>
+						tag.startsWith('fixed-output-fees:');
+					said.set(host.name, {
+						spendable: BigInt(held.spendable),
+						pool: coins
+							.filter((coin) => tagsOf(coin).some(ofPool))
+							.reduce((sum, coin) => sum + BigInt(coin.value), 0n),
+						heldBack: coins.flatMap((coin) =>
+							tagsOf(coin)
+								.filter((tag) => !ofPool(tag))
+								.map((tag) => `${at(coin)}, ${coin.value} sat, by ${tag}`)
+						)
+					});
+					if (!VERBOSE) continue;
+					for (const coin of coins) {
+						const tags = tagsOf(coin);
+						console.log(
+							`      coin ${at(coin)}, ${coin.value} sat, height ${coin.height}${
+								tags.length ? `, held back by: ${tags.join(', ')}` : ''
+							}`
+						);
+					}
+					for (const entry of frozen.filter(
+						(item) => !coins.some((coin) => at(coin) === at(item))
+					))
+						console.log(
+							`      a freeze with no coin: ${at(entry)}, ${entry.value} sat, by: ${entry.freezeTag ?? 'no tag'}`
+						);
+					let pool: string;
+					try {
+						pool = JSON.stringify(
+							host.node.getFixedOutputFeeStatus?.() ??
+								(
+									providers.get(host.name) as {
+										getFixedOutputFeeBudget?(): unknown;
+									}
+								).getFixedOutputFeeBudget?.(),
+							(_key, value: unknown) =>
+								typeof value === 'bigint' ? value.toString() : value
+						);
+					} catch (error) {
+						pool = `not read: ${error instanceof Error ? error.message : String(error)}`;
+					}
+					console.log(`      fee pool: ${pool}`);
 				}
+				return said;
 			};
-			await bitcoinOf('with the channel open');
+			const whileOpen = await bitcoinOf('with the channel open');
 			await pay(alice, bob, sixth.channelId, { assetId }, 100n);
 			const preimage = randomBytes(32);
 			const claimed = await payHeld(
@@ -1667,6 +1737,7 @@ const main = async (): Promise<void> => {
 				channelId: sixth.channelId,
 				force: true
 			});
+			await bitcoinOf('after alice stopped and bob closed');
 			alice = hosts[0] = await startHost(
 				away.name,
 				away.mnemonic,
@@ -1689,7 +1760,30 @@ const main = async (): Promise<void> => {
 			);
 			await verifiedByTapd(alice, assetId);
 			await verifiedByTapd(bob, assetId);
-			await bitcoinOf('after the close');
+			// The close is over, and with it every use a node had for a coin
+			// of its wallet. What the wallet can spend is what it could with
+			// the channel open, less the coins its fee pool keeps and the
+			// fees it paid, and nothing but the fee pool holds a coin back.
+			// A node that was away while its peer closed publishes its own
+			// commitment when the peer says the channel is closed: the coin
+			// it sets aside for that commitment's fee has to be free again
+			// once the peer's commitment is the one in a block.
+			const afterClose = await bitcoinOf('after the close');
+			for (const host of [alice, bob]) {
+				const before = whileOpen.get(host.name)!,
+					after = afterClose.get(host.name)!;
+				assert.deepEqual(
+					after.heldBack,
+					[],
+					`${host.name}'s node holds Bitcoin back for a transaction that can no longer confirm: ${after.heldBack.join('; ')}`
+				);
+				const paid =
+					before.spendable + before.pool - after.spendable - after.pool;
+				assert(
+					paid >= 0n && paid <= 20_000n,
+					`${host.name}'s Bitcoin wallet could spend ${before.spendable} sat with the channel open and can spend ${after.spendable} after the close, with ${before.pool} and then ${after.pool} in its fee pool: ${paid} sat are not accounted for by fees`
+				);
+			}
 			console.log(
 				'10. Force close by the payee with two HTLCs in flight: it claimed one through its second-level transaction, the payer took the other back after its expiry, and tapd verified the proofs.'
 			);
