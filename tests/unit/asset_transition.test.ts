@@ -203,6 +203,61 @@ for (const [name, open] of harnesses)
 			).to.equal(false);
 		});
 
+		it('takes an input marked spent over its own reservation as unspent, and stores the outputs', async () => {
+			// As a proof import marked it on finding the anchor spent by this
+			// very transition, before the transition was stored.
+			await stores.assets.putAsset({
+				...p,
+				spent: true,
+				reservedBy: owner,
+				reservedAt: 5
+			});
+			expect(await stores.commitAssetTransition!(transition())).to.equal(true);
+			for (const input of (await stores.assets.listAssets()).filter(
+				(r) => r.anchorOutPoint === anchor
+			)) {
+				expect(input.spent).to.equal(true);
+				expect(input.reservedBy).to.equal(undefined);
+				expect(input.reservedAt).to.equal(undefined);
+			}
+			expect(
+				(await stores.assets.listAssets({ unspentOnly: true }))
+					.map((r) => r.amount)
+					.sort()
+			).to.deep.equal(['10', '7']);
+			const stored = await snapshot();
+			expect(await stores.commitAssetTransition!(transition())).to.equal(true);
+			expect(await snapshot()).to.equal(stored);
+		});
+
+		it('refuses an input spent by anything else: under another reservation, or under none', async () => {
+			await stores.assets.putAsset({
+				...p,
+				spent: true,
+				reservedBy: 'funding:other'
+			});
+			expect(await stores.commitAssetTransition!(transition())).to.equal(false);
+			// Not even as a repeat, with every input spent so and the outputs
+			// stored.
+			await stores.assets.putAsset({
+				...a,
+				spent: true,
+				reservedBy: 'funding:other'
+			});
+			await stores.assets.putAsset(moved);
+			await stores.assets.putAsset(kept);
+			const stored = await snapshot();
+			expect(await stores.commitAssetTransition!(transition())).to.equal(false);
+			expect(await snapshot()).to.equal(stored);
+			// Spent under no reservation, beside an input still reserved.
+			const fresh = open().stores;
+			await fresh.assets.putAsset(a);
+			await fresh.assets.putAsset(p);
+			expect(await fresh.assets.reserveAssets!(owner, [a])).to.equal(true);
+			await fresh.assets.putAsset({ ...p, spent: true });
+			expect(await fresh.commitAssetTransition!(transition())).to.equal(false);
+		});
+
 		it('refuses an output that would replace a different asset', async () => {
 			await stores.assets.putAsset({ ...moved, asset: 'ee' });
 			const stored = await snapshot();

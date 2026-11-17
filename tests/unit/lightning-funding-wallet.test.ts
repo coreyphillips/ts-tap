@@ -1405,6 +1405,34 @@ describe('a proof import over an input that a funding holds', () => {
 		await env.cfg.stores.assets.releaseAssets!('send:one');
 		expect((await imported(env, primary)).spent).to.equal(true);
 	});
+
+	it('is taken in by the funding when an import already marked it spent over the reservation', async () => {
+		const env = await setup();
+		const funding = await published(env);
+		const primary = primaryOf(env);
+		// What an import wrote before: spent, and still reserved.
+		await env.cfg.stores.assets.putAsset({
+			...(await current(env, primary)),
+			spent: true
+		});
+		const marked = await current(env, primary);
+		expect(marked.spent).to.equal(true);
+		expect(marked.reservedBy).to.equal(owner);
+		const confirmed = await funding.confirm(pid);
+		expect(confirmed.stage).to.equal('confirmed');
+		for (const input of env.inputs) {
+			const stored = await current(env, input);
+			expect(stored.spent).to.equal(true);
+			expect(stored.reservedBy).to.equal(undefined);
+		}
+		// The change is the wallet's, and the channel's 750 is watched.
+		expect(await own(env)).to.deep.equal(['123', '250']);
+		expect(
+			(await env.cfg.stores.assets.listAssets()).some(
+				(record) => record.watchOnly && record.amount === '750'
+			)
+		).to.equal(true);
+	});
 });
 
 describe('giving up a signed funding that cannot confirm', () => {

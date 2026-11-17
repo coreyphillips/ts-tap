@@ -13,6 +13,16 @@ published yet; both packages are at 0.0.1 and marked private.
   close's recovery brought the funder's re-mined output back after the
   next funding had spent it, and the record became spent while that
   funding still held it.
+- Asset Lightning, a funding's confirmation over such a record:
+  `commitAssetTransition` takes an input that is spent but still reserved
+  by the transition's own `reservationId` as its own unspent input, so a
+  store written by that import heals on the next confirmation. On testnet4
+  every pass of the funder's `FundingWallet.confirm()` failed with
+  `funding inputs changed before the confirmed funding was stored`, and its
+  books kept the change on record (45,000) instead of the change on chain
+  (65,000). An input spent under another reservation is refused, also as
+  a repeat; one spent under none counts as spent, as before.
+
 - Asset Lightning, a reorg under a funding input: a funding whose input
   proof names a block that left the best chain now confirms. On testnet4 a
   cooperative close confirmed, its block was replaced at the same height
