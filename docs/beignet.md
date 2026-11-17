@@ -53,7 +53,10 @@ when that engine has no asset channels. The stack runs under the Compose
 project `ts-tap-regtest-ln` with ports of its own (`TAP_BITCOIND_PORT`
 18743, `TAP_ELECTRUM_PORT` 60701, `TAPD_REST_PORT` 18389, `TAPD_RPC_PORT`
 10329), reuses a tapd image built for the default project, and removes its
-volumes when the run passes.
+volumes when the run passes. That last step ends by reading each node's Bitcoin wallet:
+what it can spend is what it could with the channel open, less the coins of
+its fee pool and the fees paid, and nothing but the fee pool holds a coin
+back.
 
 tapd has a WebSocket routing defect, at the pinned commit and on upstream
 `main`. Its REST proxy is not told that mailbox receipt is bidirectional, so
