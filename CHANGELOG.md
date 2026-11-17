@@ -11,11 +11,13 @@ published yet; both packages are at 0.0.1 and marked private.
   Beignet peer drops the repeat. tapd takes a second input proof as an
   error (`duplicate input proof`), fails the funding and sends an error on
   the channel, which the engine then force closes.
-  `FundingController.resume(peer, { replay })` now sends the outbox again
-  from its first message only with `replay` (a new connection), otherwise
-  only what never went out, and nothing at all to a peer that committed.
-  The service replays to a peer once for each connection: on its first
-  look and after the engine's `peer:connect`.
+  A funding message now goes out once on each connection: the controller
+  notes which connection each went out on, `connected(peer)` (called by the
+  service on the engine's `peer:connect`) names a new one, and
+  `resume(peer)`, on every look, sends again only what went out on another
+  connection (or before the controller started) and what never went out.
+  A flow the peer committed to is sent nothing again, and pieces of a proof
+  begun on another connection are dropped.
 - Asset Lightning, the upstream run: `npm run regtest:lightning:upstream`
   passes whole on Beignet 0.43.0 as published, against `tapd-integrated`
   at taproot-assets `0ab6c01c` with no patch: open with the form of HTLC
