@@ -1639,3 +1639,51 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 		});
 	});
 });
+
+describe('what the opens with a peer owe it, sent by the service', () => {
+	let restore: () => void;
+	beforeEach(() => {
+		restore = withAssetEngine();
+	});
+	afterEach(() => restore());
+
+	it('all of it again once for each connection of the peer, and on every other look only what never went out', async () => {
+		const made = await handedOver();
+		const asked: [string, boolean | undefined][] = [];
+		innards(made.service).funding.resume = async (
+			peer: Buffer,
+			options?: { replay?: boolean }
+		): Promise<void> => {
+			asked.push([peer.toString('hex'), options?.replay]);
+		};
+		// tapd takes a second copy of a funding message as an error and fails
+		// the funding with it: a look on each block sends none.
+		await made.service.resume();
+		await made.service.resume();
+		expect(asked).to.deep.equal([
+			[PEER, true],
+			[PEER, false]
+		]);
+		// A new connection is sent everything again, once, also when a look
+		// comes with it.
+		made.node.emit('peer:connect', PEER);
+		await made.service.resume();
+		await settle();
+		expect(asked).to.deep.equal([
+			[PEER, true],
+			[PEER, false],
+			[PEER, true],
+			[PEER, false]
+		]);
+		// A peer with no open, and a word that is not a key, change nothing.
+		made.node.emit('peer:connect', '02' + 'ab'.repeat(32));
+		made.node.emit('peer:connect', 'not a key');
+		await settle();
+		expect(asked).to.have.length(4);
+		// A service that stopped listens no more.
+		made.service.close();
+		made.node.emit('peer:connect', PEER);
+		await settle();
+		expect(asked).to.have.length(4);
+	});
+});

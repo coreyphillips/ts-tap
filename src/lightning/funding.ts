@@ -1462,8 +1462,23 @@ export class FundingController {
 			this.flushing.delete(key);
 		}
 	}
-	/** Invoke before peer messages can be delivered on the replacement connection. */
-	async resume(peer: Buffer): Promise<void> {
+	/**
+	 * Invoke before peer messages can be delivered on the replacement
+	 * connection, and with `{ replay: false }` on any other look.
+	 *
+	 * A flow with this peer that ran out before anything bound it is ended
+	 * either way. With `replay`, which a new connection needs, the streams of
+	 * proof pieces the peer was part way through are reset and what this side
+	 * owes the peer goes out again from the first message, since the old
+	 * connection may have lost any of it. Without it, only what never went
+	 * out is sent. A flow the peer committed to is owed nothing more: its
+	 * messages are dropped, not sent again, since tapd takes a second copy
+	 * of a funding message as an error and fails the funding with it.
+	 */
+	async resume(
+		peer: Buffer,
+		{ replay = true }: { replay?: boolean } = {}
+	): Promise<void> {
 		const peerHex = hex(parseCompressedPubKey(peer));
 		const ids = await this.exclusive(() => {
 			const rows = this.options.store.transaction((tx) =>
@@ -1490,9 +1505,19 @@ export class FundingController {
 					this.save(record);
 					continue;
 				}
-				record.streams = [];
-				for (const wire of record.outbox) wire.sent = false;
-				this.save(record);
+				if (binding.includes(record.phase)) {
+					if (record.outbox.length || record.streams.length) {
+						record.outbox = [];
+						record.streams = [];
+						this.save(record);
+					}
+					continue;
+				}
+				if (replay) {
+					record.streams = [];
+					for (const wire of record.outbox) wire.sent = false;
+					this.save(record);
+				}
 				pendingIds.push(unhex(record.terms.pendingChannelId));
 			}
 			return pendingIds;
