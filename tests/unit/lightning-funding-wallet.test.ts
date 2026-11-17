@@ -1258,6 +1258,29 @@ describe('a funding whose input proof names a block that left the best chain', (
 		expect(env.wallet.transferSigns).to.equal(0);
 	});
 
+	it('still fails the open on a proof that fails for another reason, whose blocks are all on the best chain', async () => {
+		const env = await setup();
+		const primary = primaryOf(env);
+		const passive = env.inputs.find(
+			(input) => input.name === 'funding-passive'
+		)!;
+		await env.cfg.stores.proofs.putProofFile(
+			primary.assetId,
+			primary.scriptKey,
+			await storedFile(env, passive),
+			primary.anchorOutPoint
+		);
+		await reject(
+			new FundingWallet(env.cfg).prepare(env.request),
+			'differs from its provenance'
+		);
+		expect(
+			(await env.cfg.stores.assets.listAssets()).every(
+				(record) => !record.reservedBy
+			)
+		).to.equal(true);
+	});
+
 	it('is moved by the reorg repair while the funding holds it, since a reservation is not a spend', async () => {
 		const env = await setup();
 		const { anchor } = await published(env);
