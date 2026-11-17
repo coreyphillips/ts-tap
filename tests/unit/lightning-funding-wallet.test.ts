@@ -1257,6 +1257,24 @@ describe('a funding whose input proof names a block that left the best chain', (
 		).to.equal(true);
 		expect(env.wallet.transferSigns).to.equal(0);
 	});
+
+	it('is moved by the reorg repair while the funding holds it, since a reservation is not a spend', async () => {
+		const env = await setup();
+		const { anchor } = await published(env);
+		chainOf(env).replace(anchor);
+		const reserved = (await env.cfg.stores.assets.listAssets()).filter(
+			(record) => record.reservedBy === owner && !record.spent
+		);
+		expect(reserved).to.have.length(env.inputs.length);
+		const repaired = await env.freighter.repairProofs();
+		expect(repaired.filter((item) => item.error)).to.deep.equal([]);
+		expect(repaired).to.have.length(reserved.length);
+		for (const record of reserved)
+			await verifyFile(
+				decodeFile(await storedFile(env, record)),
+				env.freighter.verifierContext()
+			);
+	});
 });
 
 describe('giving up a signed funding that cannot confirm', () => {
