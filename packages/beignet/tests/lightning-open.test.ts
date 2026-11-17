@@ -1647,43 +1647,41 @@ describe('what the opens with a peer owe it, sent by the service', () => {
 	});
 	afterEach(() => restore());
 
-	it('all of it again once for each connection of the peer, and on every other look only what never went out', async () => {
+	it('tells the controller of each new connection of a peer and asks it on every look, so that nothing goes out twice on one connection', async () => {
 		const made = await handedOver();
-		const asked: [string, boolean | undefined][] = [];
-		innards(made.service).funding.resume = async (
-			peer: Buffer,
-			options?: { replay?: boolean }
-		): Promise<void> => {
-			asked.push([peer.toString('hex'), options?.replay]);
+		const calls: string[] = [];
+		const { funding } = innards(made.service);
+		funding.resume = async (peer: Buffer): Promise<void> => {
+			calls.push(`resume ${peer.toString('hex')}`);
 		};
-		// tapd takes a second copy of a funding message as an error and fails
-		// the funding with it: a look on each block sends none.
+		funding.connected = (peer: Buffer): void => {
+			calls.push(`connected ${peer.toString('hex')}`);
+		};
+		// Every look asks the controller, which sends again only what went
+		// out on another connection: tapd takes a second copy of a funding
+		// message on one connection as an error, and fails the funding.
 		await made.service.resume();
 		await made.service.resume();
-		expect(asked).to.deep.equal([
-			[PEER, true],
-			[PEER, false]
-		]);
-		// A new connection is sent everything again, once, also when a look
-		// comes with it.
+		expect(calls).to.deep.equal([`resume ${PEER}`, `resume ${PEER}`]);
+		// A new connection is named to the controller before the peer can be
+		// sent anything on it, and what is owed goes out on it.
 		made.node.emit('peer:connect', PEER);
-		await made.service.resume();
 		await settle();
-		expect(asked).to.deep.equal([
-			[PEER, true],
-			[PEER, false],
-			[PEER, true],
-			[PEER, false]
+		expect(calls.slice(2)).to.deep.equal([
+			`connected ${PEER}`,
+			`resume ${PEER}`
 		]);
-		// A peer with no open, and a word that is not a key, change nothing.
-		made.node.emit('peer:connect', '02' + 'ab'.repeat(32));
+		// A peer with no open is named and sent nothing; a word that is not a
+		// key changes nothing.
+		const other = '02' + 'ab'.repeat(32);
+		made.node.emit('peer:connect', other);
 		made.node.emit('peer:connect', 'not a key');
 		await settle();
-		expect(asked).to.have.length(4);
+		expect(calls.slice(4)).to.deep.equal([`connected ${other}`]);
 		// A service that stopped listens no more.
 		made.service.close();
 		made.node.emit('peer:connect', PEER);
 		await settle();
-		expect(asked).to.have.length(4);
+		expect(calls).to.have.length(5);
 	});
 });

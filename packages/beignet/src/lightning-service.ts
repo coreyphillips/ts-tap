@@ -671,11 +671,6 @@ export class AssetLightningService {
 	/** Channels a close was asked for here, until the engine says so itself. */
 	private readonly closing = new Set<string>();
 	private readonly noted = new Set<string>();
-	/**
-	 * Peers whose present connection has been sent again what the opens
-	 * with them owe them. The engine's `peer:connect` takes a peer off.
-	 */
-	private readonly replayed = new Set<string>();
 	private recoveryKnown?: Map<string, AssetChannelView['recovery']>;
 	private readonly now: () => bigint;
 	private readonly depth: number;
@@ -1778,23 +1773,9 @@ export class AssetLightningService {
 	}
 
 	/**
-	 * What the opens with a peer owe it, sent: all of it again from the
-	 * first message once for each connection of the peer, and on every other
-	 * look only what never went out. A second copy of a funding message is
-	 * an error to tapd, which fails the funding and then the channel, so a
-	 * look on each block must not send one.
+	 * The engine's word that a peer connected: what the opens with it owe it
+	 * went out on another connection, and goes out again on this one, once.
 	 */
-	private async replayTo(peer: string): Promise<void> {
-		const replay = !this.replayed.has(peer);
-		// Taken before the wait, so that a look and a new connection that
-		// come together send it once, and kept when a send fails part way:
-		// what never went out is tried again on the next look, and what did
-		// is not sent twice on one connection.
-		if (replay) this.replayed.add(peer);
-		await this.funding.resume(unhex(peer), { replay });
-	}
-
-	/** The engine's word that a peer connected: what is owed it goes out again on the new connection. */
 	private readonly peerConnected = (pubkey: unknown): void => {
 		if (
 			this.stopped ||
@@ -1802,11 +1783,13 @@ export class AssetLightningService {
 			!/^(02|03)[0-9a-f]{64}$/i.test(pubkey)
 		)
 			return;
-		const peer = pubkey.toLowerCase();
-		this.replayed.delete(peer);
-		if (!this.funding.list().some((flow) => hex(flow.terms.peer) === peer))
+		const peer = unhex(pubkey.toLowerCase());
+		this.funding.connected(peer);
+		if (!this.funding.list().some((flow) => flow.terms.peer.equals(peer)))
 			return;
-		void this.replayTo(peer).catch((error) => this.options.onError?.(error));
+		void this.funding
+			.resume(peer)
+			.catch((error) => this.options.onError?.(error));
 	};
 
 	private readonly opening = (data: { channelId?: Buffer }): void => {
@@ -2159,7 +2142,9 @@ export class AssetLightningService {
 			this.funding.list().map((flow) => hex(flow.terms.peer))
 		)) {
 			try {
-				await this.replayTo(peer);
+				// What went out on this connection is not sent again: a second
+				// copy of a funding message is an error to tapd.
+				await this.funding.resume(unhex(peer));
 			} catch (error) {
 				this.options.onError?.(error);
 			}
