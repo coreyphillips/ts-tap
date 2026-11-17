@@ -400,16 +400,38 @@ function completeSecondLevel(
 	return prepared;
 }
 
+/**
+ * The asset view of a commitment. One of this node's own, and one of the
+ * peer's that is not revoked, is among the signed views. A commitment of
+ * the peer that was revoked is among the revoked views, where the engine
+ * holds the one it saw on the chain: that is the one to punish.
+ */
+export const commitmentView = <V>(
+	auxiliary:
+		| {
+				localCommitments: Map<bigint, V>;
+				remoteCommitments: Map<bigint, V>;
+				revokedCommitments?: Map<bigint, V>;
+		  }
+		| undefined,
+	side: 'local' | 'remote',
+	commitmentNumber: bigint
+): V | undefined =>
+	side === 'local'
+		? auxiliary?.localCommitments.get(commitmentNumber)
+		: (auxiliary?.remoteCommitments.get(commitmentNumber) ??
+			auxiliary?.revokedCommitments?.get(commitmentNumber));
+
 /** Build signed asset sweeps before the resolver signs the Bitcoin transaction. */
 export const prepareAssetSweep = (
 	context: Context,
 	options: AssetSweepOptions
 ): IAuxiliarySweepResult => {
-	const view = (
-		context.side === 'local'
-			? context.state.auxiliaryState?.localCommitments
-			: context.state.auxiliaryState?.remoteCommitments
-	)?.get(context.commitmentNumber);
+	const view = commitmentView(
+		context.state.auxiliaryState,
+		context.side === 'local' ? 'local' : 'remote',
+		context.commitmentNumber
+	);
 	if (!view) return fail('signed commitment data is unavailable');
 	const commitment = tapchannelmsg.decodeCommitment(view.customData);
 	if (

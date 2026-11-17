@@ -1174,16 +1174,54 @@ export class AssetLightningService {
 			.some((item) => item.pubkey === key && !!item.remoteInit);
 	}
 
-	/** The features agreed with a connected peer that takes asset channels. */
+	/** Refuses while the engine says it turned down the fee policy it was given. */
+	private requireFeePolicy(): void {
+		let refusal: Error | undefined;
+		try {
+			const status = this.node.getFixedOutputFeeStatus?.();
+			if (status && !status.available) refusal = status.error;
+		} catch {
+			// A read that failed refuses nothing: the engine says so itself
+			// when it is asked to open.
+			return;
+		}
+		if (refusal)
+			refuse(
+				BeignetLightningErrorCode.FeePolicyRefused,
+				`the engine refused its fee policy and opens no asset channel: ${message(
+					refusal
+				)}`,
+				refusal
+			);
+	}
+
+	/** A refusal that is this node's own, with the engine's reason kept. */
+	private unavailable(reason: string, cause?: unknown): never {
+		throw new TapError(
+			BeignetLightningErrorCode.ModeUnavailable,
+			`this node opens no asset channel with the peer: ${reason}`,
+			{ ...(cause === undefined ? {} : { cause }), details: { reason } }
+		);
+	}
+
+	/**
+	 * The features agreed with a connected peer that takes asset channels.
+	 * What this node lacks is said as this node's, with the engine's reason,
+	 * and never as the peer's.
+	 */
 	private requirePeer(peer: Buffer): lightning.AssetChannelFeatures {
 		if (!this.connected(peer))
 			fail('the peer is not connected', BeignetLightningErrorCode.PeerOffline);
+		const said = this.advertisement();
+		if (said && !said.advertised)
+			this.unavailable(
+				said.reason ?? 'this node does not advertise asset channels'
+			);
+		let features: lightning.AssetChannelFeatures;
 		try {
-			const features = lightning.negotiateAssetFeatures(
+			features = lightning.negotiateAssetFeatures(
 				this.node.getPeerCustomRecords(hex(peer))
 			);
-			this.node.getAuxiliaryHtlcMode(hex(peer));
-			return features;
 		} catch (error) {
 			return refuse(
 				BeignetLightningErrorCode.PeerUnsupported,
@@ -1191,16 +1229,54 @@ export class AssetLightningService {
 				error
 			);
 		}
+		try {
+			this.node.getAuxiliaryHtlcMode(hex(peer));
+		} catch (error) {
+			// The peer's own asset features are in order: what the engine
+			// refuses here is not the peer's to answer for.
+			return this.unavailable(message(error), error);
+		}
+		return features;
 	}
 
 	/** Whether the peer is connected and its features allow an asset channel. */
 	peerSupports(peer: Buffer): boolean {
+		return this.peerRefusal(peer) === undefined;
+	}
+
+	/**
+	 * Why no asset channel can be opened with a peer now, or undefined when
+	 * one can. `code` tells whose refusal it is: the peer is not connected,
+	 * the peer takes no asset channels, or
+	 * `ERR_BEIGNET_LN_MODE_UNAVAILABLE` for a refusal of this node's own,
+	 * which has the engine's words in `reason` and is said to `onError`
+	 * once.
+	 */
+	peerRefusal(
+		peer: Buffer
+	): { code: string; message: string; reason?: string } | undefined {
 		this.active();
 		try {
 			this.requirePeer(peer);
-			return true;
-		} catch {
-			return false;
+			return undefined;
+		} catch (error) {
+			const code = String(
+				codeOf(error) ?? BeignetLightningErrorCode.PeerUnsupported
+			);
+			const reason = (error as { details?: { reason?: unknown } }).details
+				?.reason;
+			if (code === BeignetLightningErrorCode.ModeUnavailable) {
+				const note = `mode:${hex(peer)}:${message(error)}`;
+				if (!this.noted.has(note)) {
+					this.noted.add(note);
+					this.options.onError?.(error);
+				}
+			}
+			return {
+				code,
+				message: message(error),
+				...(typeof reason === 'string' ? { reason } : {})
+			};
 		}
 	}
 
@@ -1338,6 +1414,9 @@ export class AssetLightningService {
 		};
 		live();
 		const existing = this.flow(id);
+		// An engine that refused its fee policy opens no asset channel: said
+		// before the peer is looked at and before anything is written.
+		if (!existing) this.requireFeePolicy();
 		// Before the peer is looked at, and before anything is written,
 		// derived, reserved or funded.
 		const group = existing
@@ -1414,11 +1493,17 @@ export class AssetLightningService {
 			// A funding the node cannot be shown without a witness: the open
 			// is over, and what it set aside goes back.
 			const form = codeOf(error) === BeignetLightningErrorCode.FundingInputs;
+			// The engine's own word of the same, from an engine without the
+			// read: it wrote and sent nothing, and the open is over.
+			const policy =
+				(error as { code?: unknown } | undefined)?.code ===
+				'FEE_POLICY_REFUSED';
 			const asked = this.cancelled.has(key);
 			const over =
 				asked ||
 				feeBound ||
 				form ||
+				policy ||
 				phase === undefined ||
 				phase === 'rejected' ||
 				phase === 'failed';
@@ -1462,6 +1547,14 @@ export class AssetLightningService {
 				refuse(
 					BeignetLightningErrorCode.FeeBound,
 					`the funding fee is above the bound: ${message(error)}`,
+					error
+				);
+			if (policy)
+				refuse(
+					BeignetLightningErrorCode.FeePolicyRefused,
+					`the engine refused its fee policy and opens no asset channel: ${message(
+						error
+					)}`,
 					error
 				);
 			if (codeOf(error) === lightning.FundingErrorCode.Rejected)
@@ -3032,6 +3125,18 @@ export class AssetLightningService {
 			);
 	}
 
+	/** The asset's channels that wait only for their peer to come back. */
+	private away(asset: rfq.AssetSpecifier): IAuxiliaryChannelInfo[] {
+		return this.payments
+			.listChannels()
+			.filter(
+				(info) =>
+					String(info.state) === 'AWAITING_REESTABLISH' &&
+					this.payments.matches(info, asset) &&
+					!this.connected(unhex(info.peerPubkey))
+			);
+	}
+
 	/**
 	 * Asks a channel's peer what it gives for `amount` units, for an invoice
 	 * of that many. With no `peer`, the channel that can receive the most is
@@ -3054,12 +3159,30 @@ export class AssetLightningService {
 					info.remoteAssetBalance >= params.amount
 			)
 			.sort((a, b) => (a.remoteAssetBalance > b.remoteAssetBalance ? -1 : 1));
-		if (!able.length)
+		const reachable = able.filter((info) =>
+			this.connected(unhex(info.peerPubkey))
+		);
+		if (!reachable.length) {
+			// A channel that could take it, were its peer here: said as that,
+			// and not as an amount that cannot be received.
+			if (
+				able.length ||
+				this.away(params.asset).some(
+					(info) =>
+						(!params.peer || info.peerPubkey === hex(params.peer)) &&
+						info.remoteAssetBalance >= params.amount
+				)
+			)
+				return fail(
+					"the channel's peer is not connected",
+					BeignetLightningErrorCode.PeerOffline
+				);
 			return fail(
 				'no open asset channel can receive that much of the asset',
 				BeignetLightningErrorCode.InsufficientInbound
 			);
-		const peer = unhex(able[0].peerPubkey);
+		}
+		const peer = unhex(reachable[0].peerPubkey);
 		const quote = await this.payments.quoteInvoice({
 			peer,
 			asset: params.asset,
@@ -3192,11 +3315,27 @@ export class AssetLightningService {
 						? -1
 						: 1
 			);
+		const reachable = candidates.filter((info) =>
+			this.connected(unhex(info.peerPubkey))
+		);
+		// A channel that carries the asset, were its peer here: said as
+		// that, and not as an amount that cannot be sent.
+		if (
+			!reachable.length &&
+			(candidates.length ||
+				this.away(params.asset).some(
+					(info) => !params.channelId || info.channelId.equals(params.channelId)
+				))
+		)
+			fail(
+				"the channel's peer is not connected",
+				BeignetLightningErrorCode.PeerOffline
+			);
 		let failure: unknown = new TapError(
 			BeignetLightningErrorCode.InsufficientOutbound,
 			'no open asset channel carries this asset'
 		);
-		for (const info of candidates) {
+		for (const info of reachable) {
 			try {
 				const quote = await this.payments.quotePayment({
 					channelId: info.channelId,

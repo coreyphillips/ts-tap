@@ -23,11 +23,7 @@ import { generateMnemonic, type Wallet } from 'beignet';
 import * as native from 'beignet/lightning';
 import { address, networks } from 'bitcoinjs-lib';
 import { asset, proof, tapgarden } from 'ts-tap';
-import {
-	createBeignetAdapter,
-	unwrap,
-	type BeignetAdapter
-} from '@ts-tap/beignet';
+import { unwrap, type BeignetAdapter } from '@ts-tap/beignet';
 import {
 	assetLightningSupport,
 	createAssetLightningHost,
@@ -36,7 +32,14 @@ import {
 	type AssetLightningHostOptions,
 	type LightningStoreBackend
 } from '@ts-tap/beignet/lightning';
-import { bitcoin, makeWallet, mine, tapd } from './helpers';
+import {
+	bitcoin,
+	configureTapd,
+	connectAdapter,
+	makeWallet,
+	mine,
+	tapd
+} from './helpers';
 
 type Service = ReturnType<AssetLightningHost['start']>;
 
@@ -132,7 +135,9 @@ const delay = (milliseconds: number): Promise<void> =>
 export const until = async (
 	label: string,
 	probe: () => boolean | Promise<boolean>,
-	milliseconds = 120000
+	milliseconds = 120000,
+	/** What to say of the state when the wait ran out. */
+	say?: () => string
 ): Promise<void> => {
 	const deadline = Date.now() + milliseconds;
 	let last: unknown;
@@ -147,7 +152,7 @@ export const until = async (
 	throw new Error(
 		`${label} timed out. ${last instanceof Error ? last.message : ''} ${errors
 			.slice(-6)
-			.join('; ')}`
+			.join('; ')}${say ? `\n${say()}` : ''}`
 	);
 };
 const freePort = (): Promise<number> =>
@@ -234,17 +239,24 @@ export const startHost = async (
 ): Promise<Host> => {
 	const storage = new native.storage.SqliteStorage(database);
 	storage.open();
-	const adapter = createBeignetAdapter(wallet, {
-		...(kept ? { stores: kept.stores, keyIndexes: kept.keyIndexes } : {}),
-		pollIntervalMs: 300,
-		timeoutMs: 90000
-	});
+	// With the universe of the regtest tapd as proof courier and as the
+	// place a mint is published to: tapd verifies a proof only of an asset
+	// whose issuance it knows.
+	const adapter = connectAdapter(wallet, kept?.stores, kept?.keyIndexes);
 	const host = createAssetLightningHost({
 		store: lightningStore(
 			backendOf(storage as unknown as EngineStorage),
 			'tap/ln/'
 		),
 		hrp: 'taprt',
+		// An engine that offers no fixed HTLC outputs opens a channel only
+		// with a peer the wallet allows the tapd form of HTLC signatures
+		// for. That is asked for by name (LIGHTNING_REGTEST_LEGACY_HTLC=1),
+		// so that a run without it shows whether the engine offers its own
+		// form, and stops at the first open when it does not.
+		...(process.env.LIGHTNING_REGTEST_LEGACY_HTLC === '1'
+			? { allowLegacyHtlcSignatures: (): boolean => true }
+			: {}),
 		...extra.host,
 		fixedOutputFees: {
 			storage,
@@ -369,7 +381,12 @@ export const normal = (host: Host, channelId: Buffer): boolean =>
 	host.node.getAuxiliaryChannelInfo(channelId)?.state ===
 	native.channel.ChannelState.NORMAL;
 
-/** tapd verifies the proof file of every unit of the asset the host holds. */
+/**
+ * tapd verifies the proof file of every unspent record of the asset the
+ * host has, and the count of the host's own is returned. The others are
+ * the proofs it keeps without owning what they prove: a channel's funding
+ * output, and the peer's output of a close.
+ */
 const verifiedByTapd = async (host: Host, id: Buffer): Promise<number> => {
 	let checked = 0;
 	for (const record of await host.adapter.freighter.listAssets()) {
@@ -388,11 +405,32 @@ const verifiedByTapd = async (host: Host, id: Buffer): Promise<number> => {
 			true,
 			`tapd refused the proof of ${record.anchorOutPoint} held by ${host.name}`
 		);
-		checked++;
+		if (!record.watchOnly) checked++;
+		if (process.env.LIGHTNING_REGTEST_VERBOSE === '1')
+			console.log(
+				`   ${host.name} ${record.watchOnly ? 'keeps the proof of' : 'holds'} ${
+					record.amount
+				} at ${record.anchorOutPoint}, script key ${record.scriptKey}`
+			);
 	}
 	return checked;
 };
 
+/** A channel as one host holds it, for a wait that ran out. */
+const stateOf = (host: Host, channelId: Buffer): string => {
+	const listed = host.node.getAuxiliaryChannelInfo(channelId);
+	return `${host.name}: ${JSON.stringify(
+		{ view: view(host, channelId), listed },
+		(_key, value: unknown) =>
+			typeof value === 'bigint'
+				? value.toString()
+				: Buffer.isBuffer(value)
+					? value.toString('hex')
+					: (value as { type?: string; data?: number[] })?.type === 'Buffer'
+						? Buffer.from((value as { data: number[] }).data).toString('hex')
+						: value
+	)}`;
+};
 const open = async (
 	left: Host,
 	right: Host,
@@ -416,11 +454,21 @@ const open = async (
 	});
 	assert.equal(view(left, opened.channelId)?.signed, true);
 	await mine(6);
+	// The service takes one look when asked and leaves no timer running: a
+	// host asks on each new block, which is what confirms the funding here.
 	await until(
 		'asset channel ready',
+		async () => {
+			for (const host of [left, right]) await host.service.resume();
+			return (
+				[left, right].every((host) => normal(host, opened.channelId)) &&
+				view(left, opened.channelId)?.confirmed === true &&
+				view(right, opened.channelId)?.confirmed === true
+			);
+		},
+		120000,
 		() =>
-			[left, right].every((host) => normal(host, opened.channelId)) &&
-			view(left, opened.channelId)?.confirmed === true
+			[left, right].map((host) => stateOf(host, opened.channelId)).join('\n')
 	);
 	return opened;
 };
@@ -453,7 +501,14 @@ const pay = async (
 		'asset payment settlement',
 		() => from.service.payment(invoice.paymentHash)?.status !== 'pending'
 	);
-	assert.equal(from.service.payment(invoice.paymentHash)?.status, 'complete');
+	const ended = from.service.payment(invoice.paymentHash);
+	assert.equal(
+		ended?.status,
+		'complete',
+		`the payment of ${amount} from ${from.name} ended ${ended?.status}: ${
+			ended?.failure
+		}. ${errors.slice(-6).join('; ')}`
+	);
 	await until('the invoice reads paid', () =>
 		to.service
 			.invoices()
@@ -537,29 +592,72 @@ const payHeld = async (
 	return paymentHash;
 };
 
-/** Mines until the close of a channel has brought both wallets to these balances. */
+/**
+ * Mines until the close of a channel has brought both wallets to these
+ * balances. Blocks keep coming while a wallet waits: what a force close
+ * leaves behind a relative delay or an expiry confirms many blocks later,
+ * and a recovery that waits for one of its transactions is not what mines.
+ */
 const recovered = async (
 	label: string,
 	channelId: Buffer,
 	assetId: Buffer,
 	expected: [Host, bigint][]
 ): Promise<void> => {
-	await until(
-		label,
-		async () => {
+	let mining = true;
+	const miner = (async (): Promise<void> => {
+		while (mining) {
 			await mine(1);
-			for (const [host] of expected) {
-				await host.service.resume();
-				await host.service.recovery.resume(channelId);
-			}
-			for (const [host, amount] of expected)
-				if ((await assetBalance(host, assetId)) !== amount) return false;
-			return true;
-		},
-		600000
-	);
+			await delay(400);
+		}
+	})();
+	const held = new Map<string, bigint>();
+	try {
+		await until(
+			label,
+			async () => {
+				for (const [host] of expected) {
+					await host.service.resume();
+					await host.service.recovery.resume(channelId);
+				}
+				for (const [host] of expected)
+					held.set(host.name, await assetBalance(host, assetId));
+				return expected.every(
+					([host, amount]) => held.get(host.name) === amount
+				);
+			},
+			600000,
+			() =>
+				expected
+					.map(
+						([host, amount]) =>
+							`${host.name} holds ${held.get(host.name)} of the ${amount} expected`
+					)
+					.join(', ')
+		);
+	} finally {
+		mining = false;
+		await miner.catch(() => undefined);
+	}
 };
 
+/**
+ * The step the run starts at: 2 unless `LIGHTNING_REGTEST_FROM` says 5 (the
+ * grouped channel that is force closed) or 6 (the revoked commitment). The
+ * channels before it are left out, for a run that looks at a later one.
+ */
+const FROM = Number(process.env.LIGHTNING_REGTEST_FROM ?? '2');
+/** Runs `run` and says how long it took, in seconds and in blocks. */
+const timed = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
+	const started = Date.now();
+	const height = await bitcoin<number>('getblockcount');
+	const result = await run();
+	const blocks = (await bitcoin<number>('getblockcount')) - height;
+	console.log(
+		`   ${what}: ${((Date.now() - started) / 1000).toFixed(1)} s, ${blocks} blocks`
+	);
+	return result;
+};
 export const check = (): boolean => {
 	const support = assetLightningSupport();
 	console.log(
@@ -584,6 +682,8 @@ const main = async (): Promise<void> => {
 		'regtest',
 		'This example only runs on Bitcoin regtest'
 	);
+	// tapd takes the issuance of a mint only once its universe allows it.
+	await configureTapd();
 	const directory = mkdtempSync(join(tmpdir(), 'ts-tap-lightning-'));
 	try {
 		const mnemonicA = generateMnemonic(),
@@ -643,40 +743,51 @@ const main = async (): Promise<void> => {
 		assert.equal(await verifiedByTapd(alice, groupedId), 1);
 		console.log('1. Minted both assets, and tapd verified the proofs.');
 
-		// 2. Open, and pay both ways.
-		const first = await open(alice, bob, assetId);
-		await pay(alice, bob, first.channelId, { assetId }, 75n);
-		await pay(bob, alice, first.channelId, { assetId }, 25n);
-		assert.equal(view(alice, first.channelId)!.localAssetBalance, 950n);
-		assert.equal(view(bob, first.channelId)!.localAssetBalance, 50n);
-		console.log('2. Opened a channel and paid in both directions.');
+		if (FROM <= 2) {
+			// 2. Open, and pay both ways.
+			const first = await timed('open', () => open(alice, bob, assetId));
+			await timed('payment', () =>
+				pay(alice, bob, first.channelId, { assetId }, 75n)
+			);
+			await timed('payment back', () =>
+				pay(bob, alice, first.channelId, { assetId }, 25n)
+			);
+			assert.equal(view(alice, first.channelId)!.localAssetBalance, 950n);
+			assert.equal(view(bob, first.channelId)!.localAssetBalance, 50n);
+			console.log('2. Opened a channel and paid in both directions.');
 
-		// 3. Restart both nodes in the middle, and pay again.
-		alice = hosts[0] = await restart(alice);
-		bob = hosts[1] = await restart(bob);
-		await connect(alice, bob);
-		await until('the channel is back after both restarts', () =>
-			[alice, bob].every((host) => normal(host, first.channelId))
-		);
-		assert.equal(view(alice, first.channelId)!.localAssetBalance, 950n);
-		assert.equal(view(bob, first.channelId)!.localAssetBalance, 50n);
-		await pay(alice, bob, first.channelId, { assetId }, 10n);
-		await pay(bob, alice, first.channelId, { assetId }, 5n);
-		assert.equal(view(alice, first.channelId)!.localAssetBalance, 945n);
-		assert.equal(view(bob, first.channelId)!.localAssetBalance, 55n);
-		console.log('3. Both nodes restarted, and payments went on.');
+			// 3. Restart both nodes in the middle, and pay again.
+			alice = hosts[0] = await restart(alice);
+			bob = hosts[1] = await restart(bob);
+			await connect(alice, bob);
+			await until('the channel is back after both restarts', () =>
+				[alice, bob].every((host) => normal(host, first.channelId))
+			);
+			assert.equal(view(alice, first.channelId)!.localAssetBalance, 950n);
+			assert.equal(view(bob, first.channelId)!.localAssetBalance, 50n);
+			await pay(alice, bob, first.channelId, { assetId }, 10n);
+			await pay(bob, alice, first.channelId, { assetId }, 5n);
+			assert.equal(view(alice, first.channelId)!.localAssetBalance, 945n);
+			assert.equal(view(bob, first.channelId)!.localAssetBalance, 55n);
+			console.log('3. Both nodes restarted, and payments went on.');
 
-		// 4. Cooperative close.
-		await alice.service.closeChannel({ channelId: first.channelId });
-		await recovered('cooperative close', first.channelId, assetId, [
-			[alice, UNITS - CHANNEL_UNITS + 945n],
-			[bob, 55n]
-		]);
-		await verifiedByTapd(alice, assetId);
-		assert.equal(await verifiedByTapd(bob, assetId), 1);
-		console.log(
-			'4. Cooperative close returned both balances, and tapd verified them.'
-		);
+			// 4. Cooperative close.
+			await timed(
+				'cooperative close, until both balances are back',
+				async () => {
+					await alice.service.closeChannel({ channelId: first.channelId });
+					await recovered('cooperative close', first.channelId, assetId, [
+						[alice, UNITS - CHANNEL_UNITS + 945n],
+						[bob, 55n]
+					]);
+				}
+			);
+			await verifiedByTapd(alice, assetId);
+			assert.equal(await verifiedByTapd(bob, assetId), 1);
+			console.log(
+				'4. Cooperative close returned both balances, and tapd verified them.'
+			);
+		}
 
 		// 5. A second channel, of the grouped asset, force closed with an
 		// HTLC in flight. Opened by its asset ID, it is a channel of its
@@ -684,32 +795,37 @@ const main = async (): Promise<void> => {
 		// Bob has never held the group: the asset is the group's first
 		// issuance, so its own history shows the group to be real, and no
 		// groupProofResolver is asked.
-		const second = await open(alice, bob, groupedId);
-		for (const host of [alice, bob])
-			assert.equal(
-				view(host, second.channelId)!.groupKey?.equals(groupKey),
-				true,
-				`${host.name} does not hold the channel as one of the group`
+		if (FROM <= 5) {
+			const second = await timed('open, grouped', () =>
+				open(alice, bob, groupedId)
 			);
-		await pay(alice, bob, second.channelId, { groupKey }, 50n);
-		await payHeld(alice, bob, second.channelId, { groupKey }, 40n);
-		await alice.service.closeChannel({
-			channelId: second.channelId,
-			force: true
-		});
-		// The 40 units in flight come back to alice when the HTLC times out:
-		// bob was never given the preimage.
-		await recovered('force close and sweeps', second.channelId, groupedId, [
-			[alice, GROUPED_UNITS - 50n],
-			[bob, 50n]
-		]);
-		await verifiedByTapd(alice, groupedId);
-		assert.equal(await verifiedByTapd(bob, groupedId), 1);
-		console.log(
-			'5. Force close of a grouped channel with an HTLC in flight was swept, and tapd verified every grouped proof.'
-		);
+			for (const host of [alice, bob])
+				assert.equal(
+					view(host, second.channelId)!.groupKey?.equals(groupKey),
+					true,
+					`${host.name} does not hold the channel as one of the group`
+				);
+			await pay(alice, bob, second.channelId, { groupKey }, 50n);
+			await payHeld(alice, bob, second.channelId, { groupKey }, 40n);
+			await alice.service.closeChannel({
+				channelId: second.channelId,
+				force: true
+			});
+			// The 40 units in flight come back to alice when the HTLC times out:
+			// bob was never given the preimage.
+			await recovered('force close and sweeps', second.channelId, groupedId, [
+				[alice, GROUPED_UNITS - 50n],
+				[bob, 50n]
+			]);
+			await verifiedByTapd(alice, groupedId);
+			assert.equal(await verifiedByTapd(bob, groupedId), 1);
+			console.log(
+				'5. Force close of a grouped channel with an HTLC in flight was swept, and tapd verified every grouped proof.'
+			);
+		}
 
 		// 6. A revoked commitment is punished.
+		const bobHeld = await assetBalance(bob, assetId);
 		const third = await open(alice, bob, assetId);
 		await pay(alice, bob, third.channelId, { assetId }, 100n);
 		const revoked = bob.node.getRawChannel(third.channelId)!;
@@ -730,7 +846,7 @@ const main = async (): Promise<void> => {
 			[[alice, before + CHANNEL_UNITS]]
 		);
 		await verifiedByTapd(alice, assetId);
-		assert.equal(await assetBalance(bob, assetId), 55n);
+		assert.equal(await assetBalance(bob, assetId), bobHeld);
 		console.log(
 			`6. The revoked commitment ${breach} was punished, and tapd verified the proofs.`
 		);
@@ -744,9 +860,12 @@ const main = async (): Promise<void> => {
 				(await assetBalance(bob, groupedId)),
 			GROUPED_UNITS
 		);
-		console.log(
-			`Gate 1 passed: all ${UNITS} units and all ${GROUPED_UNITS} grouped units are with the two wallets, the 40 the cheater held in the channel with alice.`
-		);
+		if (FROM > 2)
+			console.log(`Ran from step ${FROM}: this is not the whole gate.`);
+		else
+			console.log(
+				`Gate 1 passed: all ${UNITS} units and all ${GROUPED_UNITS} grouped units are with the two wallets, the 40 the cheater held in the channel with alice.`
+			);
 	} finally {
 		for (const host of hosts) {
 			stopHost(host);
@@ -760,5 +879,11 @@ const main = async (): Promise<void> => {
 if (require.main === module)
 	void main().catch((error) => {
 		console.error(error instanceof Error ? error.stack : error);
+		// A refusal of the library names what it was refused for.
+		let cause = (error as { cause?: unknown } | undefined)?.cause;
+		for (let depth = 0; cause !== undefined && depth < 5; depth++) {
+			console.error('caused by:', cause instanceof Error ? cause.stack : cause);
+			cause = (cause as { cause?: unknown }).cause;
+		}
 		process.exitCode = 1;
 	});

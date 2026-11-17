@@ -16,6 +16,39 @@ published yet; both packages are at 0.0.1 and marked private.
   ends in a request has run against an engine build. The upstream
   example's payment request was read against tapd's source at the pinned
   commit.
+- Asset Lightning, service: a refusal to open that is this node's own (its
+  engine and the peer agree no HTLC mode, or its own advertisement is off)
+  is `ERR_BEIGNET_LN_MODE_UNAVAILABLE` with the engine's reason in
+  `details.reason`, and no longer "the peer does not take asset channels".
+  `peerRefusal(peer)` says whose refusal it is, and this node's own
+  reaches `onError` once.
+- Asset Lightning, service: `quotePayment()` and `quoteInvoice()` refuse
+  with `ERR_BEIGNET_LN_PEER_OFFLINE` when the channel's peer is not
+  connected, and no longer as an amount that cannot be carried.
+- Lightning regtest example: the tapd form of HTLC signatures between its
+  two nodes is asked for with `LIGHTNING_REGTEST_LEGACY_HTLC=1`, which an
+  engine without fixed HTLC outputs needs. Without it the run shows
+  whether the engine offers its own form.
+- Asset Lightning, host object: `createAssetLightningHost` takes
+  `allowLegacyHtlcSignatures(peerPubkey)` and hands it to the engine, which
+  asks it before every asset channel open while it and the peer have not
+  both offered fixed HTLC outputs. No engine offers those yet, so a wallet
+  that gives no answer opens no asset channel
+  (`ERR_BEIGNET_LN_MODE_UNAVAILABLE`): there was no way to give one.
+- Asset Lightning, host object: `fixedOutputFeeStatus(forFeeSatoshis?)`
+  hands through the engine's read of its fee coin pool, and an engine that
+  refused its fee policy opens no channel:
+  `ERR_BEIGNET_LN_FEE_POLICY_REFUSED`, before anything is written.
+- Asset Lightning, host object: the hooks `resolveForwardChannel`,
+  `prepareForwardHtlc` and `onForwardAdmissionFailed` are gone, with the
+  engine's forwarding over an asset channel. The wallet forwarded nothing
+  before and forwards nothing now.
+- Lightning regtest example, after its first run against an engine build:
+  its wallets use the regtest tapd's universe, it asks the service to look
+  on each block, counts only the proofs a wallet owns, keeps mining while a
+  close is recovered, says how long an open, a payment and a cooperative
+  close took, and starts at a later channel with
+  `LIGHTNING_REGTEST_FROM=5` or `6`.
 - Asset Lightning, payments: a try that was recorded and whose HTLC never
   entered the channel ends `failed` with `neverSent: true` when the engine
   reports it (the outcome `never-sent` of `onHtlcResolved`), its

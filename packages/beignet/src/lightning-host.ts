@@ -3,6 +3,7 @@ import {
 	requireAssetLightningSupport,
 	requireAssetNode,
 	type AssetLightningAttachment,
+	type FixedOutputFeeStatus,
 	type IAssetNode,
 	type IAuxiliaryOpeningCsvPolicy
 } from './lightning-engine';
@@ -31,7 +32,9 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 * (lnd with tapd) does may have an asset channel here. The engine asks
 	 * only about a peer that does not advertise fixed HTLC outputs, and
 	 * refuses one this does not return `true` for: with nothing given, it
-	 * refuses every such peer. A channel keeps the mode it was opened in.
+	 * refuses every such peer. No engine offers fixed HTLC outputs yet, so
+	 * today that is every peer. A channel keeps the mode it was opened in.
+	 * A throw is a `false`, and is said to `onError`.
 	 */
 	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
 	/**
@@ -64,6 +67,20 @@ export interface AssetLightningHost<F = unknown> {
 		adapter: AssetLightningWallet,
 		options: AssetLightningStartOptions
 	): AssetLightningService;
+	/**
+	 * The engine's read of its fee coin pool, which pays the fees of a
+	 * channel's fixed outputs: the budget, the fee coins ready, the open fee
+	 * actions, the splits on their way, the last refusal, and whether a split
+	 * for a fee coin of `forFeeSatoshis` could be made now. The engine's
+	 * answer, handed through unchanged, and nothing is made by asking.
+	 * Undefined before the node is bound, on an engine without the read, and
+	 * on a node that was given no fee policy. `available: false` is an
+	 * engine that refused its fee policy: it opens and accepts no asset
+	 * channel (`ERR_BEIGNET_LN_FEE_POLICY_REFUSED`).
+	 */
+	fixedOutputFeeStatus(
+		forFeeSatoshis?: bigint
+	): FixedOutputFeeStatus | undefined;
 	/** The running service, if one is. */
 	service(): AssetLightningService | undefined;
 	/** Closes the service and the quote transport. For when the node stops. */
@@ -139,8 +156,14 @@ export const createAssetLightningHost = <F = unknown>(
 			...payments.hooks,
 			...(allowLegacy
 				? {
-						allowLegacyHtlcSignatures: (peer: string): boolean =>
-							allowLegacy(peer) === true,
+						allowLegacyHtlcSignatures: (peer: string): boolean => {
+							try {
+								return allowLegacy(peer) === true;
+							} catch (error) {
+								options.onError?.(error);
+								return false;
+							}
+						},
 						openingCsvPolicy
 					}
 				: {}),
@@ -167,6 +190,9 @@ export const createAssetLightningHost = <F = unknown>(
 	};
 	return {
 		attachment,
+		fixedOutputFeeStatus(forFeeSatoshis): FixedOutputFeeStatus | undefined {
+			return node?.getFixedOutputFeeStatus?.(forFeeSatoshis);
+		},
 		start(adapter, startOptions): AssetLightningService {
 			if (!node)
 				return refuse(

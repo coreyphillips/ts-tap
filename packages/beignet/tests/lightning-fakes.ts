@@ -591,7 +591,13 @@ export const fakeNode = (
 		getAuxiliaryHtlcMode: (peer: string): string => {
 			if (!node.peers.some((item) => item.pubkey === peer))
 				throw new Error('peer is not connected');
-			return 'fixed';
+			// As the engine: it offers no fixed HTLC outputs, so a channel
+			// is one the host allowed the tapd form of signatures for.
+			if (node.hooks?.allowLegacyHtlcSignatures?.(peer) !== true)
+				throw new Error(
+					'New asset channels require fixed HTLC outputs or explicit peer compatibility'
+				);
+			return 'legacy';
 		},
 		openAuxiliaryChannel: unreached,
 		setAuxiliaryFundingData: (): void => undefined,
@@ -815,6 +821,9 @@ export const startedService = (
 	const host = createAssetLightningHost<unknown>({
 		store,
 		hrp: 'taprt',
+		// As a wallet that opens channels on an engine without fixed HTLC
+		// outputs has to: the tapd form of signatures, with every peer.
+		allowLegacyHtlcSignatures: (): boolean => true,
 		now: (): bigint => clock.now
 	});
 	const node = fakeNode(peers, () => clock.now);
