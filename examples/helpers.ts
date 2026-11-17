@@ -232,7 +232,8 @@ export const makeWallet = async (
 export const connectAdapter = (
 	wallet: Wallet,
 	stores?: tapfreighter.FreighterStores,
-	keyIndexes?: KeyIndexStore
+	keyIndexes?: KeyIndexStore,
+	{ publish = true }: { publish?: boolean } = {}
 ): BeignetAdapter & {
 	courier: (uri: string) => courier.UniverseRpcCourier;
 } => {
@@ -269,7 +270,7 @@ export const connectAdapter = (
 		stores: base.stores,
 		keyIndexes: base.keyIndexes,
 		courier: resolve,
-		proofPublisher: resolve(COURIER_URI),
+		...(publish ? { proofPublisher: resolve(COURIER_URI) } : {}),
 		pollIntervalMs: 500,
 		timeoutMs: 90000
 	});

@@ -113,6 +113,12 @@ export interface HostExtras {
 	>;
 	/** Whether a channel a peer proposes is taken, by the peer's key. */
 	accepts?: (peerPubkey: string) => boolean;
+	/**
+	 * Whether a mint is published to the universe of the regtest tapd, as it
+	 * is by default. A run with no such tapd (the upstream run, whose only
+	 * tapd is inside the peer) gives the peer the history by hand instead.
+	 */
+	publish?: boolean;
 }
 
 export interface Host {
@@ -249,7 +255,9 @@ export const startHost = async (
 	// With the universe of the regtest tapd as proof courier and as the
 	// place a mint is published to: tapd verifies a proof only of an asset
 	// whose issuance it knows.
-	const adapter = connectAdapter(wallet, kept?.stores, kept?.keyIndexes);
+	const adapter = connectAdapter(wallet, kept?.stores, kept?.keyIndexes, {
+		publish: extra.publish !== false
+	});
 	const host = createAssetLightningHost({
 		store: lightningStore(
 			backendOf(storage as unknown as EngineStorage),

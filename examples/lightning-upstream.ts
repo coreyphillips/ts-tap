@@ -153,7 +153,11 @@ const main = async (): Promise<void> => {
 			undefined,
 			{
 				host: { allowLegacyHtlcSignatures: (peer) => peer === remoteHex },
-				accepts: (peer) => peer === remoteHex
+				accepts: (peer) => peer === remoteHex,
+				// This stack's only tapd is inside the peer, whose universe
+				// is reached through its own client: the history of what a
+				// channel is funded with is inserted there before each open.
+				publish: false
 			}
 		);
 		hosts.push(host);
@@ -259,9 +263,35 @@ const main = async (): Promise<void> => {
 			await mine(6);
 			await until(
 				'the channel with the upstream peer is ready',
+				async () => {
+					// The service takes one look when asked and leaves no timer
+					// running: a host asks on each new block, which is what
+					// confirms the funding here.
+					await host!.service.resume();
+					if (
+						normal(host!, opened.channelId) &&
+						view(host!, opened.channelId)?.confirmed === true
+					)
+						return true;
+					await mine(1);
+					return false;
+				},
+				300000,
 				() =>
-					normal(host!, opened.channelId) &&
-					view(host!, opened.channelId)?.confirmed === true
+					JSON.stringify(
+						{
+							engine: host!.node.getAuxiliaryChannelInfo(opened.channelId)
+								?.state,
+							library: view(host!, opened.channelId),
+							peers: host!.node.listPeers().map((peer) => peer.pubkey)
+						},
+						(_key, value) =>
+							typeof value === 'bigint'
+								? value.toString()
+								: value && value.type === 'Buffer'
+									? Buffer.from(value.data).toString('hex')
+									: value
+					)
 			);
 			return opened.channelId;
 		};
@@ -271,10 +301,36 @@ const main = async (): Promise<void> => {
 			units: bigint,
 			memo: string
 		): Promise<void> => {
+			const before = view(host!, channelId)!;
 			// tchrpc.AddInvoiceRequest at the pinned commit: the asset by
 			// `asset_id` (or `group_key`), `asset_amount`, the peer to ask for
 			// a price, and lnd's lnrpc.Invoice. `asset_min_amt` is left out,
 			// which asks for the whole amount to be taken.
+			// The peer prices an invoice over a channel only once the channel is
+			// in its graph, a moment after both sides said it is ready: until
+			// then lnd answers "edge not found", after the peer has already
+			// asked this wallet for a quote that it keeps. So the graph is
+			// waited for, and not the invoice retried.
+			await until("the channel is in the peer's graph", async () => {
+				const listed = await integratedRpc<{
+					channels?: { chan_id?: string }[];
+				}>('channels', { peer: nodeKey() });
+				// lnd's RPC names the short channel ID `chan_id`.
+				const scid = listed.channels?.[0]?.chan_id;
+				if (!scid) return false;
+				// And with this node's policy on it: tapd at the pinned commit
+				// prices the invoice from the policy toward it, and a missing
+				// one ends AddInvoice in a nil pointer dereference.
+				try {
+					const edge = await integratedRpc<{
+						node1_policy?: unknown;
+						node2_policy?: unknown;
+					}>('channel-info', { chan_id: scid });
+					return !!edge.node1_policy && !!edge.node2_policy;
+				} catch {
+					return false;
+				}
+			});
 			const invoice = await integratedRpc<{
 				invoice_result: { payment_request: string };
 			}>('invoice', {
@@ -293,14 +349,26 @@ const main = async (): Promise<void> => {
 				quoteId: priced.quoteId,
 				maxAssetAmount: priced.assetAmount
 			});
-			await until(
-				'the payment to the upstream peer ends',
-				() => host!.service.payment(priced.paymentHash)?.status !== 'pending'
-			);
+			await until('the payment to the upstream peer ends', async () => {
+				await host!.service.resume();
+				return host!.service.payment(priced.paymentHash)?.status !== 'pending';
+			});
 			assert.equal(
 				host!.service.payment(priced.paymentHash)?.status,
 				'complete'
 			);
+			// The settled HTLC leaves both commitments a moment after the payer
+			// holds the preimage, and until then its units are on neither side:
+			// this side was debited when it offered the HTLC, the peer's side is
+			// credited only then.
+			await until('the payment has left both commitments', async () => {
+				await host!.service.resume();
+				const now = view(host!, channelId);
+				return (
+					now?.localAssetBalance === before.localAssetBalance - units &&
+					now.remoteAssetBalance === before.remoteAssetBalance + units
+				);
+			});
 		};
 
 		// 1. Open, and pay the peer.
@@ -358,14 +426,27 @@ const main = async (): Promise<void> => {
 			'SUCCEEDED',
 			`The peer's payment ended ${reverse.payment_result?.status}: ${reverse.payment_result?.failure_reason}`
 		);
-		await until('the invoice reads paid', () =>
-			host!.service
+		await until('the invoice reads paid', async () => {
+			await host!.service.resume();
+			return host!.service
 				.invoices()
 				.some(
 					(item) =>
 						item.paymentHash.equals(received.paymentHash) &&
 						item.status === 'paid'
-				)
+				);
+		});
+		// The units are this side's once the settled HTLC has left both
+		// commitments, a moment after the invoice reads paid.
+		await until(
+			'the payment from the peer has left both commitments',
+			async () => {
+				await host!.service.resume();
+				const now = view(host!, first);
+				return (
+					now?.localAssetBalance === 750n && now.remoteAssetBalance === 250n
+				);
+			}
 		);
 		assert.equal(view(host, first)!.localAssetBalance, 750n);
 		console.log('2. Asset payments settled in both directions.');
@@ -377,6 +458,7 @@ const main = async (): Promise<void> => {
 			'the channel is back after both restarts',
 			async () => {
 				await dial(host!);
+				await host!.service.resume();
 				return normal(host!, first);
 			},
 			180000
@@ -390,6 +472,7 @@ const main = async (): Promise<void> => {
 			'the cooperative close returns both balances',
 			async () => {
 				await mine(1);
+				await host!.service.resume();
 				await host!.service.recovery.resume(first);
 				return (
 					(await assetBalance(host!, assetId)) === 1750n &&
@@ -404,18 +487,33 @@ const main = async (): Promise<void> => {
 		const second = await open();
 		await payPeer(second, 400n, 'Force close interoperability');
 		await host.service.closeChannel({ channelId: second, force: true });
-		await until(
-			'the force close returns both balances',
-			async () => {
-				await mine(6);
-				await host!.service.recovery.resume(second);
-				return (
-					(await assetBalance(host!, assetId)) === 1350n &&
-					(await remoteBalance()) === 650n
-				);
-			},
-			600000
-		);
+		// This side's share waits out the channel's delay, 144 blocks on both
+		// sides with this peer, and a look of the recovery may wait on a
+		// confirmation: blocks come from a miner of their own meanwhile.
+		let mining = true;
+		const miner = (async (): Promise<void> => {
+			while (mining) {
+				await mine(1);
+				await new Promise((resolve) => setTimeout(resolve, 400));
+			}
+		})();
+		try {
+			await until(
+				'the force close returns both balances',
+				async () => {
+					await host!.service.resume();
+					await host!.service.recovery.resume(second);
+					return (
+						(await assetBalance(host!, assetId)) === 1350n &&
+						(await remoteBalance()) === 650n
+					);
+				},
+				900000
+			);
+		} finally {
+			mining = false;
+			await miner;
+		}
 		console.log(
 			`5. Force close accounted for all ${UNITS} units across both implementations.`
 		);
