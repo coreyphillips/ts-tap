@@ -48,6 +48,15 @@ export const BeignetLightningErrorCode = {
 	 */
 	OutcomesUndelivered: 'ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED',
 	/**
+	 * The engine refused the fee policy it was given for the fixed outputs
+	 * of asset channels, so it opens and accepts no asset channel. Said by
+	 * an open before anything is written, reserved or funded. The engine's
+	 * refusal is the `cause`: it is for the operator to give a policy the
+	 * wallet takes. `fixedOutputFeeStatus()` of the host object reads the
+	 * same.
+	 */
+	FeePolicyRefused: 'ERR_BEIGNET_LN_FEE_POLICY_REFUSED',
+	/**
 	 * The engine took a payment and does not confirm that it left with its
 	 * asset records. The payment is on record and with the engine, and is
 	 * not known to be an asset payment.

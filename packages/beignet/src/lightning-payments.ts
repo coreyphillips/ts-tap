@@ -76,12 +76,6 @@ export interface AssetPaymentsOptions {
 	 * pays and is paid.
 	 */
 	price?: lightning.RfqServerOptions['price'];
-	/**
-	 * Carry other people's payments into or out of an asset channel under a
-	 * quote this wallet issued. Off by default: a user wallet prices no
-	 * exchange, so it forwards nothing.
-	 */
-	forward?: boolean;
 	/** Seconds a settled, cancelled or expired invoice is kept. A day by default. */
 	invoiceRetentionSeconds?: number;
 	now?: () => bigint;
@@ -340,9 +334,6 @@ export class AssetPayments {
 		| 'provider'
 		| 'initCustomRecords'
 		| 'valueIncomingHtlc'
-		| 'resolveForwardChannel'
-		| 'prepareForwardHtlc'
-		| 'onForwardAdmissionFailed'
 		| 'onFundingSigned'
 		| 'onHtlcResolved'
 	>;
@@ -377,58 +368,6 @@ export class AssetPayments {
 			initCustomRecords: lightning.nativeAssetFeatures(),
 			valueIncomingHtlc: (context): bigint | undefined =>
 				this.valueIncoming(context),
-			resolveForwardChannel: (
-				context
-			): ReturnType<NonNullable<Config['resolveForwardChannel']>> => {
-				if (!options.forward) return undefined;
-				const quote = this.quotes.findByScid(
-					context.shortChannelId.readBigUInt64BE()
-				);
-				if (!quote) return undefined;
-				const request = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
-				if (
-					quote.origin !== 'local' ||
-					request.transferType !== rfq.TransferType.ReceivePayment
-				)
-					return fail('RFQ alias is not an asset receive quote');
-				const info = this.selectChannel(
-					peerKey(quote.peer),
-					lightning.quoteAssetSpecifier(request)
-				);
-				return { channelId: info.channelId, peerPubkey: info.peerPubkey };
-			},
-			prepareForwardHtlc: (context): IAuxiliaryPayment => {
-				if (!options.forward)
-					return fail('this wallet forwards no asset payments');
-				const quote = this.quotes.findByScid(
-					context.shortChannelId.readBigUInt64BE(),
-					peerKey(context.peerPubkey)
-				);
-				if (!quote || quote.origin !== 'local')
-					return fail('No local asset exchange quote for this forward');
-				const info = this.requireNode().getAuxiliaryChannelInfo(
-					context.outgoingChannelId
-				);
-				if (!info || info.nextLocalHtlcId !== context.outgoingHtlcId)
-					return fail('Asset forward circuit changed');
-				return this.prepareOutgoing(
-					info,
-					quote,
-					context.paymentHash,
-					context.amountToForwardMsat
-				).payment;
-			},
-			onForwardAdmissionFailed: (context): void =>
-				this.resolveReservation(
-					context.peerPubkey,
-					context.outgoingChannelId,
-					OFFERED,
-					context.outgoingHtlcId,
-					context.paymentHash,
-					context.customRecords,
-					'failed',
-					true
-				),
 			// Idempotent: the engine may call it again after a restart. What
 			// it means is put on record by the service, from the engine's own
 			// state, so a call with no service running loses nothing: the
@@ -838,7 +777,7 @@ export class AssetPayments {
 				BeignetLightningErrorCode.Payment,
 				'an asset HTLC carries an asset amount and the quote it is paid under'
 			);
-		if (!context.isFinalHop && !this.options.forward)
+		if (!context.isFinalHop)
 			refuse(
 				BeignetLightningErrorCode.Payment,
 				'this wallet forwards no asset payments'

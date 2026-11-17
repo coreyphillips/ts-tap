@@ -1,3 +1,4 @@
+import { commitmentView } from '../src/lightning-recovery';
 import { expect } from 'chai';
 import { lightning } from 'ts-tap';
 import * as entry from '../src/lightning';
@@ -334,5 +335,40 @@ describe('confirming the funding of an asset channel', () => {
 		// it holds no signed one.
 		expect(waited).to.deep.equal([FUNDED.anchorTx]);
 		expect(made.steps).to.deep.equal([]);
+	});
+});
+
+describe('the asset view of a commitment', () => {
+	const views = {
+		localCommitments: new Map([[5n, 'ours 5']]),
+		remoteCommitments: new Map([[5n, 'theirs 5']]),
+		revokedCommitments: new Map([
+			[3n, 'theirs 3, revoked'],
+			[5n, 'never read']
+		])
+	};
+
+	it("finds a revoked commitment of the peer among the engine's revoked views", () => {
+		// What the engine holds for the revoked commitment it saw on the
+		// chain: without it nothing of that commitment can be punished.
+		expect(commitmentView(views, 'remote', 3n)).to.equal('theirs 3, revoked');
+	});
+
+	it('reads a signed view first, and never a revoked view for a commitment of ours', () => {
+		expect(commitmentView(views, 'remote', 5n)).to.equal('theirs 5');
+		expect(commitmentView(views, 'local', 5n)).to.equal('ours 5');
+		expect(commitmentView(views, 'local', 3n)).to.equal(undefined);
+	});
+
+	it('answers nothing for a commitment no view is held of', () => {
+		expect(commitmentView(views, 'remote', 4n)).to.equal(undefined);
+		expect(
+			commitmentView(
+				{ localCommitments: new Map(), remoteCommitments: new Map() },
+				'remote',
+				3n
+			)
+		).to.equal(undefined);
+		expect(commitmentView(undefined, 'remote', 3n)).to.equal(undefined);
 	});
 });

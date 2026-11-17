@@ -1097,6 +1097,27 @@ export class AssetLightningService {
 			.some((item) => item.pubkey === key && !!item.remoteInit);
 	}
 
+	/** Refuses while the engine says it turned down the fee policy it was given. */
+	private requireFeePolicy(): void {
+		let refusal: Error | undefined;
+		try {
+			const status = this.node.getFixedOutputFeeStatus?.();
+			if (status && !status.available) refusal = status.error;
+		} catch {
+			// A read that failed refuses nothing: the engine says so itself
+			// when it is asked to open.
+			return;
+		}
+		if (refusal)
+			refuse(
+				BeignetLightningErrorCode.FeePolicyRefused,
+				`the engine refused its fee policy and opens no asset channel: ${message(
+					refusal
+				)}`,
+				refusal
+			);
+	}
+
 	/** The features agreed with a connected peer that takes asset channels. */
 	private requirePeer(peer: Buffer): lightning.AssetChannelFeatures {
 		if (!this.connected(peer))
@@ -1261,6 +1282,9 @@ export class AssetLightningService {
 		};
 		live();
 		const existing = this.flow(id);
+		// An engine that refused its fee policy opens no asset channel: said
+		// before the peer is looked at and before anything is written.
+		if (!existing) this.requireFeePolicy();
 		// Before the peer is looked at, and before anything is written,
 		// derived, reserved or funded.
 		const group = existing
@@ -1337,11 +1361,17 @@ export class AssetLightningService {
 			// A funding the node cannot be shown without a witness: the open
 			// is over, and what it set aside goes back.
 			const form = codeOf(error) === BeignetLightningErrorCode.FundingInputs;
+			// The engine's own word of the same, from an engine without the
+			// read: it wrote and sent nothing, and the open is over.
+			const policy =
+				(error as { code?: unknown } | undefined)?.code ===
+				'FEE_POLICY_REFUSED';
 			const asked = this.cancelled.has(key);
 			const over =
 				asked ||
 				feeBound ||
 				form ||
+				policy ||
 				phase === undefined ||
 				phase === 'rejected' ||
 				phase === 'failed';
@@ -1385,6 +1415,14 @@ export class AssetLightningService {
 				refuse(
 					BeignetLightningErrorCode.FeeBound,
 					`the funding fee is above the bound: ${message(error)}`,
+					error
+				);
+			if (policy)
+				refuse(
+					BeignetLightningErrorCode.FeePolicyRefused,
+					`the engine refused its fee policy and opens no asset channel: ${message(
+						error
+					)}`,
 					error
 				);
 			if (codeOf(error) === lightning.FundingErrorCode.Rejected)
