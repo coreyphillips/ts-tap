@@ -46,6 +46,13 @@ const released = (record: OwnedAssetRecord): OwnedAssetRecord => {
  * change nothing. A transition whose inputs are only partly spent, or all
  * spent while an output is missing, is refused: the store was not written
  * by this transition.
+ *
+ * An input that is spent while still reserved by this transition's
+ * `reservationId` counts as its own unspent input: something marked it
+ * spent over the reservation, as a proof import did when it found the
+ * anchor spent by this very transition, and this write is what records
+ * that spend. An input spent and reserved by another reservation is
+ * refused.
  */
 export const prepareAssetTransition = (
 	transition: AssetTransition,
@@ -79,11 +86,16 @@ export const prepareAssetTransition = (
 			record.asset !== expected.asset ||
 			record.amount !== expected.amount ||
 			record.watchOnly ||
+			(record.reservedBy !== undefined &&
+				record.reservedBy !== transition.reservationId) ||
 			(!record.spent && record.reservedBy !== transition.reservationId)
 		)
 			return undefined;
 		previous.push(record);
 	}
+	// Spent by a transition already taken, which cleared the reservation.
+	const taken = (record: OwnedAssetRecord): boolean =>
+		!!record.spent && record.reservedBy === undefined;
 	// Every asset in a spent anchor output moves or is dropped. A spendable
 	// record the caller left out would be stranded in a spent output.
 	const anchors = new Set(
@@ -101,7 +113,7 @@ export const prepareAssetTransition = (
 		const prior = existing.get(transitionAssetKey(record));
 		if (prior && prior.asset !== record.asset) return undefined;
 	}
-	const spent = previous.filter((record) => record.spent).length;
+	const spent = previous.filter(taken).length;
 	if (
 		spent &&
 		(spent !== previous.length ||

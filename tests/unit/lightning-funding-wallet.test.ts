@@ -1300,6 +1300,141 @@ describe('a funding whose input proof names a block that left the best chain', (
 	});
 });
 
+describe('a proof import over an input that a funding holds', () => {
+	// As on testnet4: the funding reserved its inputs and spent their
+	// anchors on chain, and a proof of one input was imported again, as a
+	// close's recovery brings a re-mined output back, before the funding
+	// was recorded as confirmed.
+	const owner = `funding:${pid.toString('hex')}`;
+	const primaryOf = (env: Setup): OwnedAssetRecord =>
+		env.inputs.find((input) => input.name === 'funding-primary')!;
+	const current = async (
+		env: Setup,
+		record: OwnedAssetRecord
+	): Promise<OwnedAssetRecord> =>
+		(await env.cfg.stores.assets.listAssets()).find(
+			(item) =>
+				item.anchorOutPoint === record.anchorOutPoint &&
+				item.assetId === record.assetId &&
+				item.scriptKey === record.scriptKey
+		)!;
+	/** A funding signed, committed to by the peer and published. */
+	const published = async (env: Setup): Promise<FundingWallet> => {
+		const funding = new FundingWallet(env.cfg);
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const signed = (await funding.fund(pid)).signedAnchor!;
+		const evidence = {
+			anchorTxId: txid(signed),
+			commitmentState: Buffer.from('native-peer-signature-state')
+		};
+		await env.controller.markPeerCommitted(pid, evidence);
+		await env.receiver.markPeerCommitted(pid, evidence);
+		await env.controller.broadcast(pid, (tx) => env.wallet.broadcast(tx));
+		return funding;
+	};
+	const imported = async (
+		env: Setup,
+		record: OwnedAssetRecord
+	): Promise<OwnedAssetRecord> =>
+		env.freighter.importProof(
+			(await env.cfg.stores.proofs.getProofFile(
+				record.assetId,
+				record.scriptKey,
+				record.anchorOutPoint
+			))!,
+			{
+				scriptKey: keyFromRecord(record.scriptKeyDescriptor!),
+				anchorKey: keyFromRecord(record.anchorKeyDescriptor!)
+			}
+		);
+	/** The wallet's own unspent amounts, sorted. */
+	const own = async (env: Setup): Promise<string[]> =>
+		(await env.cfg.stores.assets.listAssets())
+			.filter((record) => !record.spent && !record.watchOnly)
+			.map((record) => record.amount)
+			.sort();
+
+	it('leaves the record unspent and reserved, and the funding then stores its outputs', async () => {
+		const env = await setup();
+		const funding = await published(env);
+		const primary = primaryOf(env);
+		const before = await current(env, primary);
+		expect(before.reservedBy).to.equal(owner);
+		const record = await imported(env, primary);
+		expect(record.spent).to.equal(false);
+		const after = await current(env, primary);
+		expect(after.spent).to.equal(false);
+		expect(after.reservedBy).to.equal(owner);
+		expect(after.reservedAt).to.equal(before.reservedAt);
+		expect((await funding.confirm(pid)).stage).to.equal('confirmed');
+		for (const input of env.inputs)
+			expect((await current(env, input)).spent).to.equal(true);
+		expect(await own(env)).to.deep.equal(['123', '250']);
+	});
+
+	it('leaves a record a send reserved to that send, on an anchor spent on chain', async () => {
+		const env = await setup();
+		const primary = primaryOf(env);
+		expect(
+			await env.cfg.stores.assets.reserveAssets!('send:one', [primary])
+		).to.equal(true);
+		const [hash, index] = primary.anchorOutPoint.split(':');
+		env.wallet.broadcasts.push({
+			version: 2,
+			txIn: [
+				{
+					prevOut: {
+						hash: Buffer.from(hash, 'hex').reverse(),
+						index: Number(index)
+					},
+					signatureScript: Buffer.alloc(0),
+					witness: [],
+					sequence: 0xffffffff
+				}
+			],
+			txOut: [{ value: 1n, pkScript: Buffer.from('51', 'hex') }],
+			lockTime: 0
+		});
+		await imported(env, primary);
+		const after = await current(env, primary);
+		expect(after.spent).to.equal(false);
+		expect(after.reservedBy).to.equal('send:one');
+		// Unreserved, the same import finds the anchor spent.
+		await env.cfg.stores.assets.releaseAssets!('send:one');
+		expect((await imported(env, primary)).spent).to.equal(true);
+	});
+
+	it('is taken in by the funding when an import already marked it spent over the reservation', async () => {
+		const env = await setup();
+		const funding = await published(env);
+		const primary = primaryOf(env);
+		// What an import wrote before: spent, and still reserved.
+		await env.cfg.stores.assets.putAsset({
+			...(await current(env, primary)),
+			spent: true
+		});
+		const marked = await current(env, primary);
+		expect(marked.spent).to.equal(true);
+		expect(marked.reservedBy).to.equal(owner);
+		const confirmed = await funding.confirm(pid);
+		expect(confirmed.stage).to.equal('confirmed');
+		for (const input of env.inputs) {
+			const stored = await current(env, input);
+			expect(stored.spent).to.equal(true);
+			expect(stored.reservedBy).to.equal(undefined);
+		}
+		// The change is the wallet's, and the channel's 750 is watched.
+		expect(await own(env)).to.deep.equal(['123', '250']);
+		expect(
+			(await env.cfg.stores.assets.listAssets()).some(
+				(record) => record.watchOnly && record.amount === '750'
+			)
+		).to.equal(true);
+	});
+});
+
 describe('giving up a signed funding that cannot confirm', () => {
 	const owner = `funding:${pid.toString('hex')}`;
 	/** A funding signed and offered, and another transaction that takes one of its inputs. */
