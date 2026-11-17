@@ -62,6 +62,11 @@ export interface BeignetAdapter {
 	minter: tapgarden.Minter;
 	freighter: tapfreighter.Freighter;
 	/**
+	 * The lock the Minter and the Freighter run their flows under: the one
+	 * given as `lock`, or the one shared by everything over `stores`.
+	 */
+	lock: tapgarden.FlowLock;
+	/**
 	 * Satoshis held in the anchor outputs of live assets. Beignet does not see
 	 * those outputs, so its balance leaves them out. An anchor holding only a
 	 * tombstone or a burn is not counted, though its sats are the wallet's.
@@ -175,13 +180,14 @@ export const createBeignetAdapter = (
 				options.reorgSafeDepth ?? tapgarden.DEFAULT_REORG_SAFE_DEPTH
 			)
 	});
+	const lock = options.lock ?? tapgarden.storesLock(stores);
 	const shared = {
 		keyRing: keys,
 		signer: keys,
 		wallet: anchor,
 		chain,
 		stores,
-		lock: options.lock,
+		lock,
 		network,
 		activationHeight: options.activationHeight,
 		minConfirmations: options.minConfirmations,
@@ -205,6 +211,7 @@ export const createBeignetAdapter = (
 			proofPublisher: options.proofPublisher
 		}),
 		freighter,
+		lock,
 		async tapLockedSats(): Promise<bigint> {
 			let total = 0n;
 			for (const utxo of await freighter.listUtxos())

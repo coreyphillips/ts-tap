@@ -5,6 +5,394 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Sends, units from both sides of a closed channel in one transfer: the
+  universe courier refused the proof of such a transfer with
+  `ERR_COURIER_LOCATOR_MISMATCH` ("conflicting proofs for one locator")
+  after its anchor transaction had confirmed, so the receiver could not
+  take the units. The two histories meet in the channel's funding output,
+  and the side that signed the funding transaction holds that proof with
+  the transaction's witnesses while the other side holds it without. Two
+  copies of a proof that differ in nothing but the witnesses of the anchor
+  transaction are now one proof, and the copy that carries them is the one
+  uploaded. Copies that differ in anything else are refused as before,
+  and the refusal now says in `details` where each copy sits in the file
+  (`first`, `second`) besides the `locator`.
+- Asset Lightning, the Bitcoin side of a channel: every asset payment
+  carries 354 satoshis or more from the payer's side of the channel to the
+  payee's for good, so a side can run out of Bitcoin to pay with while it
+  holds units. `payInvoice` now refuses with the new
+  `ERR_BEIGNET_LN_CARRIER_UNFUNDED` before anything is reserved or sent,
+  with the missing satoshis in `details`; before, the engine's refusal
+  came back as a payment that failed with nothing to tell it by.
+  `createInvoice` refuses an invoice the peer has no Bitcoin left to pay
+  through with the new `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`. The entry
+  of `channels()` has `carrierSatoshis`, `spendableSatoshis`,
+  `sendablePayments`, `peerSpendableSatoshis` and `receivablePayments`.
+  Both refusals leave the quote usable.
+
+- Asset Lightning: `payInvoice` and `createInvoice` refuse with
+  `ERR_BEIGNET_LN_PEER_OFFLINE` when the peer went away after the quote
+  was given, before anything is written or sent. A payment made then used
+  to end as one that failed. The quote stays usable.
+
+- Asset Lightning, recovery: the wait for a sweep's confirmation ends when
+  the engine says another transaction spent the output. The engine can
+  build a sweep of one output twice; the second cannot confirm, and
+  `recovery.resume()` used to wait for it until the chain wait ran out,
+  which held back the report of the whole channel. The service now reads
+  the engine's record again every `sweepRecheckMs` (2 seconds by default)
+  while a sweep waits.
+
+- `npm run regtest:lightning`: the step of the revoked commitment with an
+  HTLC output asserts that the output was taken by the revocation key
+  within a few blocks and that the units are at that transaction. Three
+  more things run: the swept units of the force close are sent on and the
+  Bitcoin of their outputs is checked to be back in the Bitcoin wallets, a
+  channel is force closed by the payee with two HTLCs in flight, and a
+  channel with little Bitcoin on the peer's side is paid over until that
+  side cannot carry a payment. `LIGHTNING_REGTEST_RECORD` names a
+  directory to write every kind of sweep into, as the engine asked for it
+  and as the provider answered.
+
+- Asset Lightning, cooperative close: a side without units has an output
+  if and only if its amount is at or above the channel's dust limit and at
+  or above 330 satoshis. An amount of exactly the limit is paid now, as an
+  ordinary close pays it; before, it was left out. The split of a side
+  with units between its asset output and a Bitcoin output is upstream's
+  and has not changed.
+
+- Asset Lightning, funding: an open asked for again with the same pending
+  channel ID, peer, assets and fee rate is no longer refused with
+  "funding wallet terms changed". The funding wallet compared the saved
+  request as text, and the terms a host hands over after a restart are the
+  ones its funding controller reads back from the store, with their fields
+  in another order and an empty list of unknown records on each asset. The
+  comparison is by value now. Every retry after a restart was refused.
+
+- `npm run regtest:lightning` has two more steps: a force close with an
+  HTLC in flight that its payee claims on chain by the preimage, and a
+  revoked commitment with an HTLC output that is punished, the HTLC output
+  included. It prints how long each close took and how many blocks.
+
+- Asset Lightning, cooperative close: the provider checks a close before
+  it answers and refuses with the new `ERR_BEIGNET_LN_CLOSE`
+  (`details.reason`, `details.permanent`, `details.channelId`), which the
+  service's `onError` hears once for each channel and reason. It refuses
+  amounts that are not the channel's balances less the fee for one side, a
+  transaction that would not pay this wallet its amount to its own script,
+  a state that names another shutdown for this wallet than the channel was
+  opened with, and a peer whose shutdown names this wallet's close script
+  or one of its keys (`verifyShutdown` now answers no to such a peer;
+  before, a peer could send this wallet's own shutdown back and be taken).
+  The layout never depended on the output indexes the engine hands over,
+  and a test now says so.
+- Asset Lightning, cooperative close: no Bitcoin output under 330 satoshis
+  whatever dust limit the channel has (`tapchannel.TAPROOT_DUST_SATS`).
+  Before, a channel with a lower limit could be given a taproot output no
+  node relays.
+- Asset Lightning, recovery: a commitment the wallet published that lost
+  to the cooperative close of the same funding (or the reverse) no longer
+  waits for ever. The job whose transaction confirms ends the other, which
+  is listed under `superseded` and not taken up again. A cooperative close
+  the wallet holds no asset record for is reported with the new
+  `ERR_BEIGNET_LN_CLOSE_UNKNOWN` instead of being passed over in silence,
+  and every entry of a report's `errors` carries the error's `code`.
+
+- Asset Lightning, quotes: a quote is spent when the payment it priced is
+  over, and a spent quote no longer counts against the eight live quotes
+  one peer may hold (`lightning.MAX_ISSUED_QUOTES_PER_PEER`). Before, the
+  quote of a paid invoice counted until its time ran out, so two wallets
+  could exchange eight asset invoices in the life of a quote and the ninth
+  was refused with `ERR_LIGHTNING_TOO_MANY_REQUESTS`. The quote of an
+  invoice is spent when an HTLC settled under it, or when the engine has
+  the invoice as cancelled; a quote to pay an invoice is spent when its
+  HTLC settled or failed. No second HTLC is taken under a spent quote
+  (`ERR_LIGHTNING_INVALID_STATE`, "quote is spent"), `payInvoice` refuses
+  one with `ERR_BEIGNET_LN_QUOTE_EXPIRED`, and an invoice that was paid
+  under a quote this wallet gave reads `ERR_BEIGNET_LN_ALREADY_PAID`. The
+  bound of eight stays for quotes that are live and unpaid.
+  `QuoteBook.spend()` and `StoredQuote.spent` are new.
+  [lightning-limits.md](docs/lightning-limits.md) has what the eight mean
+  in practice.
+- Asset Lightning, service: `openChannel()` resolves once the peer signed
+  the first commitment and the flow is stored as `committed`, and no longer
+  when the engine was shown the funding transaction. An open that was
+  answered is carried on by `resume()` after a restart; one a process
+  stopped on earlier is found by `resume()` and carried on or ended with a
+  reason. [beignet.md](docs/beignet.md) has what it does at each phase.
+- Asset Lightning, service: an open a peer began whose funding never
+  confirmed is ended, said once with the reason and taken off the list,
+  when the engine no longer holds the channel or holds it as failed and the
+  funding transaction is in neither the mempool nor the chain; when the
+  engine says it removed the channel (`channel:voided`); when the engine
+  dropped it before the peer named a funding; when its terms ran out; and
+  when the peer proposes the same inputs again. `engine: 'missing'` is now
+  only a channel this wallet funded and the peer signed for, or one a peer
+  funded whose funding confirmed.
+- Beignet adapter: `BeignetChain.transactionStatus(txid, pkScript)` says
+  whether a transaction that pays a script is `confirmed`, `unconfirmed`
+  or `absent`, and throws when the server gave no answer.
+- Lightning: `FundingController.endUnfunded(id, reason)` ends a flow the
+  peer began whose funding never confirmed, also once commitments are on
+  record, so it no longer counts against the peer's open flows.
+- Lightning regtest example: `LIGHTNING_REGTEST_GROUP_PAYMENTS` above 1
+  makes the group-key payment of step 5 that many times and ends the run
+  there.
+- Asset Lightning, service: a refusal to open that is this node's own (its
+  engine and the peer agree no HTLC mode, or its own advertisement is off)
+  is `ERR_BEIGNET_LN_MODE_UNAVAILABLE` with the engine's reason in
+  `details.reason`, and no longer "the peer does not take asset channels".
+  `peerRefusal(peer)` says whose refusal it is, and this node's own
+  reaches `onError` once.
+- Asset Lightning, service: `quotePayment()` and `quoteInvoice()` refuse
+  with `ERR_BEIGNET_LN_PEER_OFFLINE` when the channel's peer is not
+  connected, and no longer as an amount that cannot be carried.
+- Lightning regtest example: the tapd form of HTLC signatures between its
+  two nodes is asked for with `LIGHTNING_REGTEST_LEGACY_HTLC=1`, which an
+  engine without fixed HTLC outputs needs. Without it the run shows
+  whether the engine offers its own form.
+- Asset Lightning, host object: `createAssetLightningHost` takes
+  `allowLegacyHtlcSignatures(peerPubkey)` and hands it to the engine, which
+  asks it before every asset channel open while it and the peer have not
+  both offered fixed HTLC outputs. No engine offers those yet, so a wallet
+  that gives no answer opens no asset channel
+  (`ERR_BEIGNET_LN_MODE_UNAVAILABLE`): there was no way to give one.
+- Asset Lightning, host object: `fixedOutputFeeStatus(forFeeSatoshis?)`
+  hands through the engine's read of its fee coin pool, and an engine that
+  refused its fee policy opens no channel:
+  `ERR_BEIGNET_LN_FEE_POLICY_REFUSED`, before anything is written.
+- Asset Lightning, host object: the hooks `resolveForwardChannel`,
+  `prepareForwardHtlc` and `onForwardAdmissionFailed` are gone, with the
+  engine's forwarding over an asset channel. The wallet forwarded nothing
+  before and forwards nothing now.
+- Lightning regtest example, after its first run against an engine build:
+  its wallets use the regtest tapd's universe, it asks the service to look
+  on each block, counts only the proofs a wallet owns, keeps mining while a
+  close is recovered, says how long an open, a payment and a cooperative
+  close took, and starts at a later channel with
+  `LIGHTNING_REGTEST_FROM=5` or `6`.
+- Asset Lightning, payments: a try that was recorded and whose HTLC never
+  entered the channel ends `failed` with `neverSent: true` when the engine
+  reports it (the outcome `never-sent` of `onHtlcResolved`), its
+  reservation is released and the invoice can be paid again. An outcome
+  the adapter does not know ends nothing.
+- Asset Lightning, payments: two more refusals before anything is recorded
+  or sent, both in `ASSET_PAYMENT_REFUSALS`:
+  `ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED` (the engine's
+  `ASSET_PAYMENT_UNSUPPORTED`) and `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED`
+  (its `ASSET_OUTCOMES_UNDELIVERED`), whose `details` carry
+  `undeliveredOutcomes`. `channels()` gives `undeliveredOutcomes` for a
+  channel while the engine holds any.
+- Asset Lightning, fixed: the resolution hook threw for an outcome that
+  conflicted with what was reserved and for records it could not read,
+  which the engine would deliver again for ever. Such an outcome is now
+  taken and written down as unmatched (`unmatchedOutcomes()`), and the
+  hook throws only when the store or the node could not be asked.
+- Asset Lightning, fixed: `getHtlcAmount` of the channel provider threw
+  for a peer's HTLC that `validateHtlc` had refused. The engine asks it of
+  such an HTLC to admit it and fail it back, so it now answers the units
+  the records say, and none for records that cannot be read.
+- Asset Lightning, invoices: an invoice for one unit is refused with
+  `ERR_BEIGNET_LN_RATE_TOO_COARSE` at a rate under which its face comes
+  back as no unit, since a payer that rounds down would send none. An
+  HTLC that carries the invoiced amount, or the one unit less a rate
+  rounds a payer down by, is valued at the invoice's whole face, as the
+  upstream implementation values it; tests hold both directions to the
+  rule of `tapchannel/aux_invoice_manager.go` at the tapd pin.
+- Docs: `docs/lightning-limits.md` lists in one place what asset channels
+  do and do not do: who can pay an invoice between two user wallets, no
+  forwarding, no sell quotes, one asset ID a channel, grouped assets and
+  the resolver, native SegWit funding, how many quotes a peer holds and
+  for how long, what a backup restores, what becomes of a pruned invoice,
+  and what differs with an upstream peer.
+- RFQ, fixed: an accept whose expiry is later than the one the request
+  asked for was refused. The upstream implementation answers with the
+  expiry of its own price, which its request does not bound, so a quote
+  from an upstream peer whose price lives longer than the lifetime asked
+  for could not be taken. The quote is now taken and used until the
+  expiry asked for and no longer; `AcceptedQuote.peerExpiry` says what the
+  peer answered. The peer messages were read field for field against
+  `rfqmsg` at the tapd pin, and nothing else differed.
+- Fixtures: the HTLC record of upstream's own compatibility data and the
+  seeds upstream kept from fuzzing its RFQ and channel message decoders
+  are copied in by `npm run fixtures:lightning`, which takes `--copied`
+  to fetch the copied files alone.
+- Asset Lightning, funding coins: a channel's funding takes native witness
+  coins only (P2WPKH, P2TR) for its sats and its fee, and a coin of another
+  address type in the wallet no longer fails an open. `fundTransfer` takes
+  `nativeWitnessOnly` in its limits, and the funding wallet always asks
+  for it. When those coins do not suffice, the open is refused with
+  `ERR_BEIGNET_LN_FUNDING_INPUTS`, whose `details` are
+  `{ eligibleSatoshis, neededSatoshis, otherSatoshis }`.
+- `TapError` takes and carries `details`.
+- Asset Lightning, a refused payment: the engine's reason is in the
+  error's `details`. `SERVICE_DRAINING`, a node that is shutting down or
+  draining, has the new code `ERR_BEIGNET_LN_SERVICE_DRAINING`, listed in
+  `ASSET_PAYMENT_REFUSALS`; `ERR_BEIGNET_LN_SPENDING_LIMIT` is kept for
+  `SPENDING_LIMIT_EXCEEDED` and for an engine that gives no reason.
+- Asset Lightning, grouped assets: a channel of a grouped asset is a
+  channel of its group on both sides. `openChannel` declares the group
+  from the wallet's record of the asset, the side that accepts from the
+  funding output it verified, and `acceptIncoming` is shown it. One asset
+  ID a channel: several asset IDs, a collectible, or a `groupKey` the
+  asset is not of are refused with the new `ERR_BEIGNET_LN_CHANNEL_ASSETS`
+  before anything is written or funded, and a peer's proposal of several
+  asset IDs is turned down before the wallet's policy is asked. A group
+  that cannot be shown to be real, for want of `groupProofResolver` or
+  because it failed, says so with the new `ERR_BEIGNET_LN_GROUP_PROOF`.
+  Fixed: an incoming HTLC whose units are written under the group key, as
+  upstream writes them for a channel of a group, was refused by the
+  payment check although the channel provider took it. The regtest run's
+  second channel is now of an asset minted with a group key.
+- Asset Lightning, the regtest run: `npm run regtest:lightning` runs
+  `examples/lightning-regtest.ts`, two Beignet nodes with asset channels
+  through the host object: mint, open, pay both ways, restart both nodes,
+  cooperative close, force close with an HTLC in flight, tapd verifying
+  every proof, and a revoked commitment punished. The engine is taken from
+  the tarball named in `BEIGNET_ENGINE_TARBALL`; with an engine that has
+  no asset channels the run stops at the capability check. It uses the
+  Compose project `ts-tap-regtest-ln` and ports of its own.
+- Asset Lightning, the read-back after a send: a payment the engine listed
+  no HTLC of was flagged `assetRecordsUnconfirmed` and its `payInvoice`
+  rejected, though an engine lists nothing of a payment whose record has
+  left its memory. The flag now needs evidence: an HTLC of the payment
+  that is in its channel without the asset records it was sent with, or
+  with other ones. An HTLC that ended before the read, which the engine
+  lists without its records, is never held against the payment, and an
+  end the host wrote while the engine's send was still running is no
+  longer written over by the row of the handover.
+- Asset Lightning, the one form of a funding: where the wallet's PSBT did
+  not give a `witnessUtxo` for every input, the engine was handed the
+  signed funding transaction after all. It is now only ever shown the
+  transaction without a witness, with the script each input spends. A
+  funding with an input that is no native witness spend, or with no
+  readable PSBT for exactly its inputs, is refused with the new
+  `ERR_BEIGNET_LN_FUNDING_INPUTS` before anything is signed or offered to
+  the peer, and what the open set aside is released.
+  `lightning.FundingWalletConfig` gains `checkFunded`, asked about what
+  the wallet funded before the funding is signed; a throw gives the
+  funding back. A Beignet wallet of address type `p2pkh` or `p2sh` cannot
+  fund an asset channel with its own coins.
+- Asset Lightning, the engine the adapter binds to: what the engine can do
+  is read from what it states, `channel.AUXILIARY_CHANNELS_API`, and from
+  nothing else. `assetLightningSupport()` answers supported only for
+  version 1 or later of that contract with every surface the adapter uses,
+  names what is missing, and gives the version as `apiVersion`. An asset
+  payment was sent in one of two calling conventions picked from the
+  number of parameters `sendPaymentToRoute` declares and from an unrelated
+  export; an engine that read neither would have sent an ordinary Bitcoin
+  payment. It is now sent in the one convention of an engine that states
+  `sendPaymentToRoute:assetPayment`, and not at all to one that does not.
+  What went out is read back (`getAuxiliaryPaymentHtlcs`): a send the
+  engine does not confirm to carry the asset records makes `payInvoice`
+  reject with `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`, and the record, kept
+  because the engine holds a payment under the hash, carries
+  `assetRecordsUnconfirmed`. A wallet's spending limits refusing a payment
+  is `ERR_BEIGNET_LN_SPENDING_LIMIT`, one of `ASSET_PAYMENT_REFUSALS`, as
+  is `ERR_BEIGNET_LN_UNSUPPORTED`. The engine is shown the funding
+  transaction of an open without a witness (`fundAuxiliaryChannel` with
+  `prevoutScripts`), and the wallet publishes it once the engine's
+  `onFundingSigned` says the peer has signed; `lightning.FundingWalletSnapshot`
+  gains `psbt` for that. `advertisement()` on the service says whether the
+  node advertises asset channels and why not.
+- Asset Lightning, the quote book: one channel peer could fill it. The
+  peer picks the ID of a quote it asks for and could ask 4,096 times for
+  quotes that lived a day, after which `quoteInvoice` and `quotePayment`
+  failed for want of room. `lightning.QuoteBook` now holds at most
+  `MAX_ISSUED_QUOTES_PER_PEER` (8, or `maxIssuedQuotesPerPeer`) live quotes
+  that were issued at one peer's request, drops such a quote once it is
+  over with nothing reserved under it, and counts the quotes of each origin
+  apart, so a quote this node asked for is never refused because of ones a
+  peer asked for. `RfqServer` bounds one peer's requests in flight the same
+  way. The adapter's `userNodePrice` gives a peer's quote an hour
+  (`PEER_QUOTE_LIFETIME_SECONDS`) in place of a day.
+- Asset Lightning, a payment hash made here is never called someone
+  else's: the engine keeps an invoice past its expiry and checks no expiry
+  on receive, so once the record of an asset invoice was pruned, plain
+  Bitcoin could settle the invoice at its face. The hash of a pruned record
+  now stays on record for good, with how the invoice ended, and every HTLC
+  for it is refused with `ERR_BEIGNET_LN_INVOICE_EXPIRED`. The window in
+  which the engine had an invoice and the library no record of it is
+  closed as well: a row naming the quote is written before the engine is
+  asked, an HTLC for an engine invoice that names that quote's hint is
+  treated as the asset invoice it is, and the record is written then or on
+  the next `resume()`. `IAssetNode` gains the optional `listInvoices`.
+- Asset Lightning, what an invoice is paid with: an invoice no longer
+  reads paid in full for fewer units than it asked for. `quoteInvoice`
+  refuses, with the new `ERR_BEIGNET_LN_RATE_TOO_COARSE`, a rate of the
+  peer under which the invoiced amount does not survive the way to
+  millisatoshis and back within one unit, and keeps nothing of such an
+  answer. An incoming HTLC settles an invoice only with the invoiced amount
+  less that one unit of rounding, never less: the floor used to be the
+  smaller of the amount and what the face came to, which a coarse rate
+  could halve. `invoices()` and the `invoice` event gain
+  `receivedAssetAmount`, the units actually received, summed over the
+  HTLCs that settled the invoice and written down by the host when the
+  engine reports each settled; `assetAmount` stays the amount invoiced. A
+  paid invoice reads `paid` from that record, so it still does once the
+  engine has forgotten the payment. `unitsAfterRoundTrip`,
+  `fewestInvoiceUnits` and `requireFineRate` say the rule.
+- Asset Lightning, the payment record: a payment that was handed to the
+  engine is never read as failed for want of news. The record is written
+  in the write that precedes the engine call and says that the try was
+  handed over, which try it is (`attempt`) and the circuit it leaves on
+  (`channelId`, `htlcId`). The end of an HTLC is written by the host object
+  in the engine's resolution hook, with or without a running service, and
+  only onto the try it belongs to. `complete` needs the preimage or the
+  engine's report that the HTLC of the try was fulfilled; `failed` needs a
+  failure the engine reports of that try. A pending payment the engine no
+  longer knows, on a channel that holds no HTLC of it, stays `pending`
+  with `engineHasNoRecord: true`, and its invoice is never handed to the
+  engine again. A new try starts only once the failure of the one before
+  is on record from the engine. `AssetPaymentView` gains `attempt`,
+  `channelId`, `htlcId`, `preimage` and `engineHasNoRecord`, the `payment`
+  event gains `attempt`, and `AssetHtlcOutcome` gains `htlcId`. The rule
+  that failed a payment the engine had no record of after 60 seconds is
+  gone.
+- Asset Lightning, the point of no return of an open: no Bitcoin-level
+  witness of a funding transaction leaves the process before the peer has
+  signed the first commitment. `FundingWallet.fund` offers the peer proofs
+  over the transaction without its witnesses, as tapd does; the controller
+  refuses to send or to take pre-commitment proofs that carry a witness,
+  and a funding transaction with an input that is not a witness spend,
+  since its ID could change. `FundingController.giveUp(id, reason)` ends a
+  flow the peer has not committed to, and no commitment is taken for it
+  afterwards; `FundingWallet.cancel` now releases a funding this wallet
+  signed as long as the peer has not committed. In the adapter, `signed` on
+  a `channels()` entry now means exactly "past the point of no return": the
+  engine holds the peer's signature on the first commitment. Before it,
+  `cancelChannel` and a failed open release the inputs whatever was signed
+  locally, and `resume()` ends an open the engine dropped; after it nothing
+  is released. `resume()` and `rebroadcastFunding()` publish a funding only
+  while the engine holds its channel. `cancelChannel` gives up an open
+  the engine already holds the funding transaction for through the
+  engine's `abandonAuxiliaryOpen(id, reason)`.
+- Asset Lightning, the adapter entry: `@ts-tap/beignet/lightning` carries
+  Taproot Asset channels on a Beignet node that has auxiliary channels.
+  `assetLightningSupport()` says whether the installed engine does, and the
+  entry loads on one that does not. `lightningStore(backend, prefix)` keeps
+  the library's Lightning rows in an extension's storage.
+  `createAssetLightningHost({ store, hrp, fixedOutputFees })` returns what
+  the engine is handed at attach, with a provider that works from the
+  moment the node is bound and wallet hooks that refuse until
+  `start(adapter, options)` has run. The service opens a channel under an
+  ID the host chooses, through the adapter's own Freighter, stores and
+  lock; lists channels with whether the engine holds them and what their
+  funding still reserves on-chain; publishes a signed funding again; closes
+  to keys of the wallet; brings assets back after a close; and quotes
+  before it makes an invoice or pays one, with a bound on what a payment
+  may take. A payment has a record of the wallet's own that outlives a
+  restart, and `payInvoice` rejects only while nothing has left the wallet.
+  Bitcoin never settles an asset invoice: the incoming HTLC hook accepts
+  only the invoiced asset under the invoice's quote, and answers
+  `undefined` for an HTLC that is none of the wallet's asset business.
+  `paymentLimits()` gives the most one payment can move, and
+  `assetLightningBackup()` and `restoreAssetLightningBackup()` carry what
+  a backup may carry and nothing that could run a channel. Its refusals are the `ERR_BEIGNET_LN_*` codes. The adapter
+  gains `lock` on what `createBeignetAdapter` returns,
+  `BeignetWallet.taprootInternalKey()` and `noAssetAllocations()`, and
+  `BeignetChain.getTransaction()`. Its peer range is now
+  `beignet >=0.41.0 <0.44.0`.
 - Asset Lightning, the funding wallet: `lightning.FundingWallet` is the
   wallet side of funding a channel with assets, around a
   `FundingController`. `prepare` selects and reserves the assets, with every

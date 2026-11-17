@@ -30,6 +30,7 @@
     "check:audit": "node scripts/audit.cjs",
     "tsc:check:beignet": "tsc -p packages/beignet/tsconfig.test.json --noEmit",
     "regtest": "bash scripts/regtest.sh",
+    "regtest:lightning": "bash scripts/regtest-lightning.sh",
     "regtest:stop": "docker compose -f docker/compose.yml down",
     "tsc:check:examples": "tsc -p examples/tsconfig.json",
     "fixtures:allocation": "node scripts/allocation-fixture.cjs",

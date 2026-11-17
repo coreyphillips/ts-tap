@@ -2,7 +2,7 @@
 
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
 is built and tested on Beignet 0.41.0, accepts any Beignet from 0.41.0 up to
-but not including 0.43.0 as its peer, and uses the public APIs of `ts-tap`.
+but not including 0.44.0 as its peer, and uses the public APIs of `ts-tap`.
 Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core
 library's `src/` imports Node built-ins, and the adapter loads none beyond
@@ -23,6 +23,40 @@ Compose project, funds regtest wallets, runs the Go URI comparison, and
 executes the examples and interoperability assertions. The stack builds
 tapd from `0ab6c01c0885b7ffb850efd142b17a1eabe39439`, the exact vector pin.
 It uses Bitcoin Core 31.0, Electrs 0.10.10 and lnd v0.20.0-beta.
+
+Asset channels have a run of their own, between two Beignet nodes:
+
+```sh
+BEIGNET_ENGINE_TARBALL=/path/to/beignet-x.y.z.tgz npm run regtest:lightning
+```
+
+It mints, opens a channel through the host object of
+`@ts-tap/beignet/lightning`, pays in both directions, restarts both nodes
+in the middle, closes cooperatively, force closes a second channel with an
+HTLC in flight, has tapd verify the proof of every unit after each close,
+punishes a revoked commitment on a third channel, force closes a fourth
+whose HTLC in flight the payee claims on chain by the preimage, and
+punishes a revoked commitment that has an HTLC output, the HTLC output
+included, and checks that this output was taken by the revocation key
+within a few blocks. After the force close of the second channel it sends
+the swept units on and checks that the Bitcoin of the swept outputs is
+back in the Bitcoin wallets. A fifth channel, opened with little Bitcoin
+on the peer's side, is paid over until that side has none left to carry a
+payment, which is refused for that, and one payment the other way makes it
+possible again. A last one is force closed by the payee with two HTLCs in
+flight, one it claims through its second-level transaction and one the
+payer takes back after its expiry; at its end each node's Bitcoin wallet
+can spend what it could with the channel open, less the coins of its fee
+pool and the fees paid, with nothing else holding a coin back
+(`examples/lightning-regtest.ts`). The engine is the tarball named in
+`BEIGNET_ENGINE_TARBALL`, installed into a scratch directory and never
+into the repository; without the variable the installed engine is used,
+and the run stops at the capability check, before any container starts,
+when that engine has no asset channels. The stack runs under the Compose
+project `ts-tap-regtest-ln` with ports of its own (`TAP_BITCOIND_PORT`
+18743, `TAP_ELECTRUM_PORT` 60701, `TAPD_REST_PORT` 18389, `TAPD_RPC_PORT`
+10329), reuses a tapd image built for the default project, and removes its
+volumes when the run passes.
 
 tapd has a WebSocket routing defect, at the pinned commit and on upstream
 `main`. Its REST proxy is not told that mailbox receipt is bidirectional, so
@@ -592,10 +626,507 @@ belong to the async stores at state-machine boundaries, not to each of the
 256 tree levels. This also keeps proof verification and the pinned codecs
 compatible with React Native.
 
+## Asset channels
+
+`@ts-tap/beignet/lightning` is a second entry of the adapter, for a host
+that runs Beignet's own Lightning node and extends it. The on-chain entry
+does not load it, and it is the only part of the adapter that imports a
+Beignet subpath (`beignet/lightning`, from one module).
+
+- `assetLightningSupport()` returns
+  `{ supported, engineVersion, apiVersion, missing }` from what the
+  installed engine states of itself: the frozen
+  `channel.AUXILIARY_CHANNELS_API`, `{ version, surfaces }`. It answers
+  supported only for version 1 or later, the first whose engine can close
+  and defend an asset channel on chain, with every surface the adapter
+  uses stated, and with the node methods, script builders and feature bit
+  present. Nothing is concluded from the shape of a function. It never
+  throws. On an engine that states no contract, which is every release up
+  to 0.42.0, `supported` is false and `createAssetLightningHost` refuses
+  with `ERR_BEIGNET_LN_UNSUPPORTED`.
+- `lightningStore(backend, prefix)` is the library's Lightning store over an
+  extension's rows in the node's database: `backend` has the shape of the
+  engine's `IExtensionStorage`. Every key is written under `prefix`, a
+  transaction is one transaction of the backend, and one opened inside
+  another is refused.
+- `createAssetLightningHost({ store, hrp, fixedOutputFees })` needs no wallet
+  and no node. It returns
+  `{ attachment, fixedOutputFeeStatus, start, service, close }`.
+  `attachment` is `{ auxiliaryChannels, fixedOutputFees, bind(node) }`, what
+  the engine is handed when the extension attaches; `fixedOutputFees` is the
+  value given, untouched. The channel provider in it works from the moment
+  the node is bound, so a channel stays enforceable whether or not the
+  wallet's service runs. The hooks that need the wallet refuse until `start`
+  has run: a peer's channel is turned down and its quote request refused.
+- The engine opens an asset channel in one of two forms of HTLC signatures:
+  its own fixed HTLC outputs, when it and the peer both offer them, and
+  otherwise the form tapd signs, which it asks the wallet to allow peer by
+  peer. No engine offers the first yet and no tapd knows it, so on the
+  engine as it is a wallet opens and accepts an asset channel only with a
+  peer that `allowLegacyHtlcSignatures(peerPubkey)`, given to
+  `createAssetLightningHost`, answers `true` for. Without it the engine is
+  handed no answer: `peerSupports()` is false for every peer and
+  `openChannel()` refuses with `ERR_BEIGNET_LN_MODE_UNAVAILABLE`. A throw
+  of the answer is a `false`.
+- `peerRefusal(peer)` says why no channel can be opened with a peer, and
+  is `undefined` when one can. Its `code` tells whose refusal it is:
+  `ERR_BEIGNET_LN_PEER_OFFLINE`, `ERR_BEIGNET_LN_PEER_UNSUPPORTED` when
+  the peer's own asset features are missing or not ones this wallet takes,
+  and `ERR_BEIGNET_LN_MODE_UNAVAILABLE` when the refusal is this node's
+  own: its engine and the peer agree no HTLC mode, or its own
+  advertisement is off. That one carries the engine's words in `reason`
+  (and in the `details.reason` of the error `openChannel()` rejects with),
+  and is said to `onError` once. `peerSupports()` is the same answer as a
+  boolean.
+- `quotePayment()` and `quoteInvoice()` refuse with
+  `ERR_BEIGNET_LN_PEER_OFFLINE` when a channel could carry the amount and
+  its peer is not connected, and with their insufficient balance codes only
+  when no channel could. `payInvoice()` and `createInvoice()` refuse with
+  it too when the peer went away after the quote was given: nothing is
+  written or sent, and the quote stays usable for when the peer is back.
+- `fixedOutputFeeStatus(forFeeSatoshis?)` of the host object is the
+  engine's read of its fee coin pool, which pays the fees of a channel's
+  fixed outputs, handed through unchanged: `available: true` with `budget`,
+  `feeCoins`, `actions`, `splits`, `preparation` and, after a refused
+  selection, `lastRefusal`; or `available: false` with the `error` when
+  the engine refused the fee policy it was given. Nothing is made by
+  asking. It is `undefined` before the node is bound, on an engine without
+  the read (it is not among the surfaces asked of an engine) and on a node
+  with no fee policy. An engine that refused its policy opens and accepts
+  no asset channel: `openChannel()` refuses with
+  `ERR_BEIGNET_LN_FEE_POLICY_REFUSED` before anything is written, reserved
+  or funded, with the engine's refusal as its `cause`.
+- `start(adapter, options)` takes what `createBeignetAdapter` returned and
+  returns the service: `channels()`, `peerSupports()`, `peerRefusal()`,
+  `quoteFunding()`,
+  `openChannel()`, `cancelChannel()`, `closeChannel()`, `resume()`,
+  `recovery.resume()`, `rebroadcastFunding()`, `quoteInvoice()`,
+  `createInvoice()`, `invoices()`, `quotePayment()`, `payInvoice()`,
+  `payment()`, `paymentLimits()`, `unmatchedOutcomes()`, `forgetChannel()` and `close()`. It funds channels through
+  the adapter's own `Freighter`, stores and lock, so a send and a channel
+  open never select the same assets. Each call refuses with one of the
+  `ERR_BEIGNET_LN_*` codes of [error-codes.md](error-codes.md).
+- `resume()` is one look and leaves no timer running. Between two calls
+  nothing here confirms a funding or carries a close on: an open whose
+  funding has confirmed stays `confirmed: false` until the next call. Run
+  it when the node comes up and on each new block.
+
+A channel is opened under a pending channel ID the host chooses, and the
+same ID carries the same open on after a restart.
+
+An open has one point of no return: the engine holding the peer's signature
+on the first commitment, which is the moment the engine may publish the
+funding transaction. `signed` on a `channels()` entry means exactly that the
+open is past this point. It does not mean that this wallet signed the
+funding transaction. The wallet signs earlier, and that binds nothing: no
+Bitcoin-level witness of the funding transaction leaves the process before
+the peer has committed. The proofs the peer is offered carry the transaction
+without its witnesses, as tapd's do, every input of a funding transaction
+must be a witness spend so its ID cannot change, and a peer that offers
+proofs with witnesses in them before a commitment is refused. The signed
+transaction stays with this wallet, which publishes it once the peer's
+signature is stored; the engine is shown it without a witness.
+
+Before that point an open that fails, or that `cancelChannel` gives up, is
+ended and its inputs released, whatever was signed here. `resume()` does the
+same for an open the engine dropped before the peer signed, as the engine
+does when the peer disconnects. After that point nothing is released and the
+open is never listed as failed or cancelled: `resume()` carries it on,
+publishes the same bytes again while the engine holds the channel, and
+`channels()` lists it with `signed`, `committed` and `confirmed`. With no
+channel in the engine nothing is published from here, since a funding that
+confirmed without its channel could not be spent: such an open is listed
+with `engine: 'missing'` and stays reserved. Each entry also says whether
+the engine holds the channel (`engine` is `held`, `absent` or `missing`),
+and names the reservation its funding inputs still sit under in the on-chain
+records until the funding confirms (`fundingReservation`).
+
+`openChannel()` answers at the point of no return and not before: the peer
+has signed, the engine keeps the channel from then on, and the flow is
+stored as `committed`. That write is what makes an open one that a restart
+carries on, so an open that was answered is not lost to a crash. A process
+that stops earlier leaves a flow that `resume()` finds. It is carried on or
+ended with a reason, and `channels()` lists it either way:
+
+| The flow is at | The engine | What `resume()` does |
+| --- | --- | --- |
+| `awaiting-ack` | holds nothing yet | Waits for the peer. The proofs are sent again once it is connected. When the terms run out, 30 minutes after the open began, the open is ended and its inputs released. |
+| `accepted` | holds nothing | Carried on: with the peer connected, the engine is asked for the channel again, with the inputs already selected. |
+| `negotiated`, `funding-created` | holds the open | Carried on: the funding is signed and shown to the engine if it was not. |
+| `negotiated`, `funding-created` | holds nothing | Ended with "the engine dropped the channel open before the peer signed", and its inputs released. The engine keeps an open in memory alone until the peer signs, so this is what a restart finds. No witness of the funding left the wallet. |
+| `committed`, `broadcasting`, `broadcast` | holds the channel | Carried on: the same funding bytes are published again, and its confirmation is followed. |
+| `committed`, `broadcasting`, `broadcast` | holds nothing | Nothing is published and nothing released. Said once to `onError`, and listed with `engine: 'missing'`. |
+| `rejected`, `failed` | | Ended: what it set aside goes back, unless the peer had signed. |
+| `active` | | Nothing: the channel is open. |
+
+An open that a peer began sets nothing of this wallet aside. It is ended,
+said once in a `channel` event with the reason, and taken off the list when
+it is over with nothing to close on chain:
+
+- the engine no longer holds its channel, or holds it as failed (`ERRORED`,
+  as after the peer answered that it does not know the channel), and the
+  funding transaction is in neither the mempool nor the chain. The chain is
+  asked through `transactionStatus(txid, pkScript)` of the on-chain
+  adapter's chain, and a chain source that gives no answer ends nothing;
+- the engine says that it removed the channel (`channel:voided`). It says so
+  once and keeps no record of it, so a service that was not running then
+  learns the same from the chain at its next `resume()`;
+- the engine dropped the open before the peer named a funding transaction;
+- its terms ran out before the peer opened the channel;
+- the same peer proposes a channel from the same inputs again, as a peer
+  does that lost its first request.
+
+`engine: 'missing'` is kept for a channel this wallet funded and the peer
+signed for, and for a channel a peer funded whose funding confirmed. An
+open a peer began whose funding has not confirmed, with no channel in the
+engine, reads `engine: 'absent'` until one of the above ends it.
+
+`openChannel` takes `maxFee`, in satoshis, and refuses with
+`ERR_BEIGNET_LN_FEE_BOUND` before anything is signed when the funding
+transaction would cost more. `cancelChannel` resolves to true when nothing
+is left of the open: an `openChannel` still running under the ID stops at
+its next step and rejects with `ERR_BEIGNET_LN_CANCELLED`, the ID is spent,
+and the entry reads `cancelled`. It resolves to false, and changes nothing,
+once the open is past its point of no return. It also resolves to false
+while the engine holds the funding transaction and waits for the peer's
+signature, unless the engine can be made to drop the open first
+(`abandonAuxiliaryOpen` on the node): an engine that still holds the
+transaction would publish it the moment the peer signs. Such an open can
+be given up once the engine has dropped it.
+
+The engine is shown the funding transaction without a witness, with the
+script each input spends, and keeps and publishes nothing of it. This
+wallet publishes the transaction itself once the engine reports the
+peer's `funding_signed` as verified (the provider hook `onFundingSigned`,
+which the engine may call again after a restart; nothing is done twice).
+There is no other form. Every input of the funding transaction must spend
+a native witness output (P2WPKH, P2WSH or P2TR), and the wallet's PSBT must
+say so with a `witnessUtxo` on each input: the engine is never handed a
+signed transaction. A funding with a legacy coin, with a coin wrapped in a
+script hash, or with no readable PSBT for exactly its inputs is refused
+with `ERR_BEIGNET_LN_FUNDING_INPUTS` before anything is signed or offered
+to the peer, and what the open had set aside is released.
+
+A wallet may hold coins of other kinds beside them, and no open fails
+because it does. The funding wallet asks for native witness coins only
+(`nativeWitnessOnly` in the limits of `fundTransfer`), for the channel's
+sats and for the fee, so a coin of a legacy or script-hash address is never
+picked. When the native witness coins do not hold what the funding needs,
+the open is refused with `ERR_BEIGNET_LN_FUNDING_INPUTS` and the error's
+`details` say it in numbers, each a bigint of sats:
+
+```ts
+{
+	eligibleSatoshis, // on coins that can fund a channel (P2WPKH, P2TR)
+	neededSatoshis, // the funding's outputs and about its fee
+	otherSatoshis // on coins of other address types, which cannot
+}
+```
+
+A Beignet wallet of address type `p2pkh` or `p2sh` can therefore fund an
+asset channel only with native witness coins it also holds.
+
+`advertisement()` on the service says whether the node advertises asset
+channels to its peers, and why not when it does not: a node whose feature
+set lacks something the overlay depends on advertises none of it, and no
+peer opens an asset channel with it.
+
+A close pays its Bitcoin to a taproot key of the Bitcoin wallet itself, so
+the wallet finds the coins in its own scan, and its assets to keys of the
+asset key ring: `recovery.resume()` brings those back once the close and
+its sweeps confirm. A channel's `recovery` is `pending` from the moment a
+close is asked for or seen until everything of the wallet's is back, then
+`complete`; a closed channel that held nothing of the wallet's is `complete`
+at once. `recovery.resume()` does not reject: what went wrong is in each
+report's `errors`, and a job that failed is tried again on the next call.
+
+The wallet lays out the whole transaction of a cooperative close itself,
+from the two amounts and the two shutdown messages. It reads nothing of the
+output indexes or of the outputs the engine hands it. Every output is
+taproot: the Bitcoin of each side goes to the BIP 86 script of the key in
+that side's shutdown, its units to an output of their own that holds 1000
+satoshis of its amount. A side without units has an output if and only if
+its amount is at or above its dust limit and at or above 330 satoshis, the
+rule of an ordinary close with the least a taproot output may hold as its
+floor. A side with units keeps its whole amount on the asset output when
+what is left after the 1000 satoshis is at or under its dust limit, or
+under 330 satoshis: that split is upstream's. What the wallet names in its
+shutdown is made from the keys stored with the channel before it was
+opened and from nothing else: asked again, in the same process or after a
+restart, it names the same script and the same records, and the script the
+engine offers is not used.
+
+A close the wallet does not build is refused with `ERR_BEIGNET_LN_CLOSE`,
+which `onError` hears once for each channel and reason. `details.reason`
+says which:
+
+| Reason | What it means |
+| --- | --- |
+| `peer-shutdown` | The peer's shutdown names this wallet's close script or one of its keys, or a script that is not the taproot script of the peer's own key. As a shutdown arrives this is answered as an invalid shutdown, and the engine fails the channel. |
+| `own-shutdown` | The channel's state names another shutdown for this wallet than the one the channel was opened with. |
+| `payout` | The amounts are not the channel's two balances less the fee for one side, the units of the last signed commitment are not the channel's, or the transaction would not pay this wallet its amount to its own script. |
+| `anchor-unfunded` | A side that holds units would be left with under 330 satoshis, so its units have no output to ride. `details.side` and `details.satoshis` say which and how much. |
+| `pending-htlcs` | The last signed commitment still carries units in HTLCs. |
+| `state` | The channel holds no signed commitment to close from, or its asset data does not read. |
+
+`details.permanent` is `false` for `pending-htlcs` alone, which passes
+when the HTLCs end. For every other reason asking again brings the same
+answer while the channel's balances and the fee are what they are, and the
+way out is a force close.
+
+A channel can be reported closed twice: by the commitment the wallet
+published, and by the cooperative transaction that confirmed instead. Each
+is a job of its own. The one whose transaction confirms ends the wait for
+the other, which the report lists under `superseded` and which is not
+taken up again. The same holds for a sweep the engine built twice for one
+output: while a sweep waits for its confirmation, the service reads the
+engine's record of the output again every `sweepRecheckMs` (2 seconds
+unless the option says otherwise), so the wait for the one that cannot
+confirm ends when the other has spent the output, and not when the wait
+for a confirmation runs out. The same transaction reported twice is one job. A
+cooperative close the wallet holds no asset record for, as after the
+node's row was restored from an older copy, makes no job: the report's
+`errors` say it with `code: 'ERR_BEIGNET_LN_CLOSE_UNKNOWN'`, and `onError`
+hears it with `details.txid` and `details.channelId`. See
+[what is not covered](./lightning-limits.md#a-close-with-no-record).
+
+The wallet prices as one that only pays and is paid. It answers a peer's
+request to be paid over a channel the two share at one unit a satoshi, sells
+no asset for Bitcoin and forwards nothing. A quote it gives a peer lives an
+hour (`PEER_QUOTE_LIFETIME_SECONDS`), however long the peer asks for, and
+one peer holds at most eight live ones that nothing was paid under
+(`lightning.MAX_ISSUED_QUOTES_PER_PEER`): the ninth request is turned down
+until one is over. A quote is spent by the payment made under it: from then
+on it does not count among the eight and takes no second HTLC.
+[lightning-limits.md](lightning-limits.md) has what that means in practice.
+The quotes the wallet
+asks a peer for, in `quoteInvoice` and `quotePayment`, are counted apart and
+are never refused because of quotes a peer asked for. Paying is two steps:
+`quotePayment` shows what an invoice takes, and `payInvoice({ quoteId,
+maxAssetAmount })` refuses before anything is sent when it would take more.
+
+A payment has a record of the wallet's own, read with `payment(hash)`. It
+reads `pending`, `complete` or `failed`, and an end does not change again.
+`payInvoice` rejects only while nothing has left the wallet, with one of the
+codes in `ASSET_PAYMENT_REFUSALS`. Among them, `ERR_BEIGNET_LN_SPENDING_LIMIT`
+is the wallet's own spending limits refusing the payment,
+`ERR_BEIGNET_LN_SERVICE_DRAINING` a node that is shutting down or draining
+and takes no new payments (the engine's `reason`, `SPENDING_LIMIT_EXCEEDED`
+or `SERVICE_DRAINING`, is in the error's `details` of both), and
+`ERR_BEIGNET_LN_UNSUPPORTED` an engine that does not state how it takes the
+asset side of a payment: it is handed nothing.
+`ERR_BEIGNET_LN_CARRIER_UNFUNDED` is this side of the channel without the
+Bitcoin a payment carries, though it has the units: every asset payment
+moves a few hundred satoshis to the payee's side for good. Its `details`
+say how many satoshis are missing, and the channel's entry of `channels()`
+says how many payments the side's Bitcoin still carries
+(`sendablePayments`) and how many the peer's does (`receivablePayments`).
+`createInvoice` refuses an invoice the peer has no Bitcoin left to pay
+through with `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`. See
+[the Bitcoin a payment carries](./lightning-limits.md#the-bitcoin-a-payment-carries).
+`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED` is the node refusing to send the
+payment as an asset payment, which it does for one that would go out in
+several parts, and `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` a channel that
+holds more than 1,000 ends of earlier asset HTLCs this wallet has not
+taken: the count is in the error's `details` (`undeliveredOutcomes`) and,
+while there are any, in the channel's entry of `channels()` under the same
+name, so an application can warn before the node stops sending. Once the
+engine has the
+payment it resolves, with `pending` while the end is not known, and the end
+arrives as an event. There is one rejection after that point, and it is not
+in the list: `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`. What went out is read
+back from the engine in the same step, while the HTLC is in its channel,
+and an HTLC that is there without the asset records it was sent with, or
+with other ones, is not taken as sent. Only that is evidence: an HTLC that
+has already ended is listed without its records, and a payment the engine
+no longer remembers is not listed at all, and neither is held against the
+payment. The engine holds a payment under the hash all
+the same, so the record stays, carries `assetRecordsUnconfirmed: true`, and
+ends as the engine reports; its units are not known to have left. A payment goes over one channel: `paymentLimits()` gives, for each
+asset, the most one payment can send and can receive.
+
+Each call of `payInvoice` is one try, and the record stands for the latest:
+
+- The record is written in the one write that precedes the engine call, and
+  already says that the try was handed over, which try it is (`attempt`,
+  from 1), and the circuit it leaves on (`channelId` and `htlcId`). If that
+  write fails, nothing is sent.
+- The end of an HTLC is written to the record by the host object itself, in
+  the engine's resolution hook and before the hook returns, whether or not
+  a service is running. The engine delivers an outcome again until the hook
+  has returned, so none is lost to a wallet that was closed.
+- An outcome is applied only to the try it belongs to: the end of the HTLC
+  an earlier try went out as changes nothing of a later one.
+- A try that was recorded and whose HTLC never entered the channel, because
+  the node stopped between the two, is the one certain failure: nothing
+  left the wallet. The engine reports it when it is restored, with the
+  outcome `never-sent` and the HTLC id the try was prepared for. The record
+  then ends `failed` with `neverSent: true`, what the try had reserved is
+  released, and the invoice can be paid again. The channel gives that id
+  to its next HTLC, so a notice that arrives a second time, when a later
+  try of the same invoice is in the channel under the id, ends nothing.
+- The hook throws only for what can pass, a store or a node that could not
+  be asked, and the engine then delivers again. What would be the same the
+  next time is taken and written down as unmatched, and ends nothing: an
+  outcome that conflicts with what is on record, records that cannot be
+  read, and an outcome this adapter does not know. `unmatchedOutcomes()`
+  lists the latest 256, and each is said to the host's `onError`.
+- A record becomes `complete` only with the preimage (`preimage`), or on
+  the engine's report that the HTLC of the try was fulfilled. It becomes
+  `failed` only on a failure the engine reports of that very try. Nothing
+  else ends it, and time does not.
+- The engine forgets a payment a day after it ended. A pending record the
+  engine has no record of, on a channel that holds no HTLC of it, stays
+  `pending` and carries `engineHasNoRecord: true`: nothing can say any more
+  how it ended, and it may have been paid.
+- An invoice is tried again only once the failure of the try before is on
+  record from the engine. While a record is pending, for whatever reason,
+  `quotePayment` and `payInvoice` refuse with `ERR_BEIGNET_LN_ALREADY_PAID`,
+  so an invoice is never handed to the engine a second time from a record
+  whose end is not known.
+
+An incoming HTLC is the wallet's asset business when its payment hash is
+that of an invoice made here or when it carries an asset record. Such an
+HTLC is accepted only when it pays the invoice with the invoiced asset,
+under the quote the invoice names, in the amount the invoice comes to, over
+a channel funded with that asset. Bitcoin never settles an asset invoice,
+at any amount and on any channel, and an asset HTLC that is to be forwarded
+is refused. The engine's hook has three answers: a value in millisatoshis
+accepts, a throw refuses, and `undefined` says the HTLC is none of the
+wallet's asset business, which the engine then treats as it would with no
+provider. While its rows cannot be read the hook refuses every HTLC, and
+while the service is not running it refuses the ones that are its business.
+
+An invoice is for an amount of the asset, and its face in millisatoshis is
+that amount at the rate the peer gave. The peer names the rate, so the
+wallet holds it to the amount:
+
+- `quoteInvoice` refuses with `ERR_BEIGNET_LN_RATE_TOO_COARSE` a rate under
+  which the amount does not come back within one unit once it was turned
+  into millisatoshis and back. At such a rate the face is worth far fewer
+  units than were invoiced. It refuses in the same way an invoice for one
+  unit whose face comes back as no unit at all: a payer that turns the
+  face into units and rounds down, as the upstream implementation does,
+  would have nothing to send. Nothing of the peer's answer is kept.
+- The engine fails back at once an HTLC that is valued below the total its
+  onion declares. An HTLC that carries the invoiced amount, or the one
+  unit less, is therefore answered with the invoice's whole face, never
+  with less.
+- An HTLC settles an invoice only when it carries the invoiced amount, or
+  one unit less where the rate rounds a payer who reads the face down by
+  one. It is never less, whatever the face comes to.
+- `invoices()` gives `assetAmount`, the amount invoiced, and
+  `receivedAssetAmount`, the units actually received: the sum over the
+  HTLCs that settled the invoice, written down by the host object when the
+  engine reports each one settled. The `invoice` event carries both. A paid
+  invoice keeps reading `paid` after the engine has forgotten the payment.
+
+The engine keeps an invoice past its expiry, looks at no expiry when an HTLC
+arrives, and has no call that removes an invoice. The hook's answer is
+therefore all that keeps plain Bitcoin from settling an asset invoice at its
+face, and a payment hash made here is never answered `undefined`:
+
+- The record of an invoice is pruned once it has expired and
+  `invoiceRetentionSeconds` have passed (a day unless the host is made with
+  another number). Its payment hash then stays on record for good, with how
+  the invoice ended (`paid` or `expired`, and the units received), and every
+  HTLC for it is refused with `ERR_BEIGNET_LN_INVOICE_EXPIRED`.
+- The engine makes the invoice and gives its payment hash, so the record
+  cannot be written first. A row naming the quote is written before the
+  engine is asked instead. If the record's own write then fails, or the
+  process stops in between, that row stands in: an HTLC for an invoice of
+  the engine that names the quote's hint is treated as the asset invoice it
+  is, its record is written then, and `resume()` writes it without waiting
+  for an HTLC. `createInvoice` rejects in that case, and the invoice it
+  could not report can still only be paid with its asset.
+
+`assetLightningBackup(store)` returns the rows a backup may carry: which
+channels there were, the keys their payouts go to, the proofs of what
+funded them, and the record of each close seen. It leaves out funding
+flows, quotes, invoices and payment records.
+`restoreAssetLightningBackup(store, backup)` writes them into a store that
+holds no Lightning rows, and refuses any other. A wallet restored this way
+knows its channels and lists them as not held by the engine. It can finish
+bringing home the assets of a cooperative close that was on record when the
+backup was made. It cannot run, close or sign for a channel, and it cannot
+by itself bring home the assets of a channel that was still open when the
+backup was made, or of a force close: the balance at the close and the
+state the sweeps are signed from are in the node's database on the machine
+that held the channel, and in no backup.
+
+This entry has run against a fake node only. Running it against an engine
+with auxiliary channels is still to do.
+
+[lightning-limits.md](lightning-limits.md) lists in one place what asset
+channels do and do not do, in sentences for an application's own
+documentation.
+
+### Grouped assets
+
+An asset issued with a group key, as stablecoins are, can be in a channel.
+What holds, for the side that funds and the side that accepts:
+
+- **One asset ID a channel.** A channel is funded with units of one asset
+  ID. Units of several issuances (asset IDs) of one group cannot share a
+  channel yet: `openChannel` and `quoteFunding` refuse with
+  `ERR_BEIGNET_LN_CHANNEL_ASSETS` before anything is written, derived,
+  reserved or funded, and a peer's proposal of such a channel is turned
+  down before `acceptIncoming` is asked, with the same code to `onError`.
+  The code also refuses a collectible, and a `groupKey` the asset is not
+  of. A wallet that holds units of several issuances opens a channel for
+  each asset ID. A payment is never split across channels, so one payment
+  carries units of one asset ID.
+- **A channel of a grouped asset is a channel of its group.**
+  `openChannel({ assets: [{ assetId, amount }] })` reads the asset's group
+  from the wallet's own record of it and declares it; `groupKey` may be
+  passed, and must then be the asset's. The side that accepts declares the
+  group of the funding output it verified, and its `acceptIncoming` is
+  shown the proposal with that `groupKey`. `channels()` gives the channel's
+  `groupKey`, and `paymentLimits()` names the group (`groupKey`, no
+  `assetId`).
+- **How a quote and an invoice name the asset.** `quoteInvoice` and
+  `quotePayment` take `asset: { assetId }` or `asset: { groupKey }`.
+  Either finds a channel funded with that asset ID or with an asset of
+  that group, and the name given is the name the peer is asked for a price
+  under. Upstream names a grouped asset by its group key, so name the
+  group for a grouped asset. An invoice that names the group is paid by an
+  HTLC whose units are written under the asset ID, or under the group key
+  without its first byte, which is how upstream writes the units of a
+  channel of a group. An invoice that names the asset ID is paid only by
+  units under that asset ID. What this wallet sends is written under the
+  asset ID.
+- **What the side that accepts needs.** It verifies every funding input
+  before `acceptIncoming` is asked. It needs the input's complete history,
+  which it asks `fetchProvenance(proof)` for, as for any asset. For a
+  grouped asset it also needs the group shown to be real. That is so by
+  itself when the input's history begins with the issuance that created
+  the group, whose first proof reveals the group key, and when the
+  wallet's own records hold the group or any asset of it. It is not so for
+  a later issuance into a group this wallet has never held: then
+  `groupProofResolver(groupKey)` is asked for the first issuance of the
+  group, as an encoded proof file, which is verified in full and must
+  reveal that very group key before the group is believed. The resolver is
+  asked again when a kept group proof no longer verifies after a reorg.
+  Without it, or when it fails, the channel is not accepted and `onError`
+  hears `ERR_BEIGNET_LN_GROUP_PROOF`.
+- **What the side that funds needs.** Nothing more: it holds what it funds
+  with, so its own records vouch for the group.
+- **What the host passes.** At `start`: `fetchProvenance`, and
+  `groupProofResolver: (groupKey) => courier.receiveGroupProof(groupKey)`
+  with the wallet's universe proof courier, the same function
+  `createBeignetAdapter` takes as `groupProofResolver` for a receive on
+  chain. The group key is 33 bytes as hex. At `openChannel`: the asset ID
+  and the amount. At `quoteInvoice` and `quotePayment`: `{ groupKey }`.
+- **Closing.** A cooperative close and a force close bring the units back
+  as units of their asset ID, with their group key, under proofs like any
+  other. `npm run regtest:lightning` force closes a channel of a grouped
+  asset with an HTLC in flight and has tapd verify the proofs.
+
 ## Scope
 
-The implementation covers the on-chain lifecycle. Channels, RFQ, channel-only
-allocations, operating a universe server, federation synchronization and npm
+The implementation covers the on-chain lifecycle, and the asset channels
+above on an engine that carries them. Routing other people's payments,
+channel-only allocations, operating a universe server, federation synchronization and npm
 publication are separate projects
 ([#57](https://github.com/coreyphillips/ts-tap/issues/57)). The README lists
 the [known limitations](../README.md#known-limitations) within the on-chain

@@ -8,6 +8,7 @@ import {
 	encodeRequest,
 	QuoteSession,
 	RejectCode,
+	RfqErrorCode,
 	RFQ_REQUEST_TYPE,
 	RFQ_ACCEPT_TYPE,
 	RFQ_REJECT_TYPE,
@@ -17,7 +18,7 @@ import {
 	type QuoteRequest
 } from '../rfq';
 import { LightningErrorCode as E } from './errors';
-import type { QuoteBook } from './quotes';
+import { MAX_ISSUED_QUOTES_PER_PEER, type QuoteBook } from './quotes';
 import type { PeerMessage, RfqTransport } from './rfq-client';
 
 export interface AssetQuotePrice {
@@ -104,6 +105,16 @@ export class RfqServer {
 		}
 		if (this.pending.size >= this.maximum)
 			throw new TapError(E.TooManyRequests);
+		// One peer's requests in flight are bounded as its quotes are.
+		const scope = `${peer.toString('hex')}:`;
+		let inFlight = 0;
+		for (const other of this.pending.keys())
+			if (other.startsWith(scope)) inFlight++;
+		if (inFlight >= MAX_ISSUED_QUOTES_PER_PEER)
+			throw new TapError(
+				E.TooManyRequests,
+				'too many quote requests of one peer are being priced'
+			);
 		// Enter the map before invoking the application's possibly synchronous oracle.
 		const task = Promise.resolve().then(async () => {
 			try {
@@ -112,6 +123,14 @@ export class RfqServer {
 					decodeRequest(encodeRequest(request))
 				);
 				if (this.closed) return;
+				// What this wallet answers, it holds no longer than was asked
+				// of it. A requester takes a longer answer from any peer, as
+				// upstream gives one, but this side makes no such promise.
+				if (price.expiry > request.expiry)
+					throw new TapError(
+						RfqErrorCode.Constraint,
+						'the price outlives the request'
+					);
 				const buy = request.transferType === TransferType.ReceivePayment;
 				const accept = {
 					version: request.version,

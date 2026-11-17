@@ -85,8 +85,9 @@ describe('durable native Lightning quote book', () => {
 		expect(() => book.resolve(peer, id, 'channel:2', 'failed')).to.throw(
 			'terminal'
 		);
+		// The HTLC that settled was the payment: the quote is spent.
 		expect(() => book.reserve(peer, id, reservation('channel:3', 1n))).to.throw(
-			'capacity'
+			'quote is spent'
 		);
 	});
 	it('retains expired unresolved reservations for recovery', () => {
@@ -276,6 +277,47 @@ describe('quote book guards', () => {
 		);
 	});
 
+	it('bounds the quotes one peer holds that were issued at its request, and never refuses an asked-for quote because of them', () => {
+		const now = 100n;
+		const fresh = new lightning.MemoryLightningStore();
+		const bounded = new lightning.QuoteBook(fresh, {
+			now: (): bigint => now,
+			maxQuotes: 10
+		});
+		expect(lightning.MAX_ISSUED_QUOTES_PER_PEER).to.equal(8);
+		// The peer picks the IDs and asks as often as it likes.
+		for (let i = 0; i < 8; i++)
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x20 + i) }), 'local');
+		expect(() =>
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x40) }), 'local')
+		).to.throw('ERR_LIGHTNING_TOO_MANY_REQUESTS');
+		// Asked again for one it holds, it is given the same one.
+		expect(
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x20) }), 'local').id
+		).to.equal(Buffer.alloc(32, 0x20).toString('hex'));
+		// The quotes this node asked that peer for have the book's whole
+		// room to themselves, issued ones or not.
+		for (let i = 0; i < 10; i++)
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x60 + i) }), 'peer');
+		expect(() =>
+			bounded.put(quoted({ id: Buffer.alloc(32, 0x80) }), 'peer')
+		).to.throw('quote store is full');
+		expect(bounded.list()).to.have.length(18);
+		// A smaller bound of the caller's is kept to.
+		const two = new lightning.QuoteBook(new lightning.MemoryLightningStore(), {
+			now: (): bigint => now,
+			maxIssuedQuotesPerPeer: 2
+		});
+		two.put(quoted({ id: Buffer.alloc(32, 1) }), 'local');
+		two.put(quoted({ id: Buffer.alloc(32, 2) }), 'local');
+		expect(() =>
+			two.put(quoted({ id: Buffer.alloc(32, 3) }), 'local')
+		).to.throw('as many quotes of this node as one peer may');
+		expect(
+			() => new lightning.QuoteBook(fresh, { maxIssuedQuotesPerPeer: 0 })
+		).to.throw('ERR_LIGHTNING_STORAGE');
+	});
+
 	it('uses the wall clock when none is given', () => {
 		const live = new lightning.QuoteBook(new lightning.MemoryLightningStore());
 		// The quote expired long before today, so it cannot be stored.
@@ -318,6 +360,7 @@ describe('quote book guards', () => {
 			'{',
 			JSON.stringify({ ...good, version: 2 }),
 			JSON.stringify({ ...good, origin: 'neither' }),
+			JSON.stringify({ ...good, spent: false }),
 			JSON.stringify({ ...good, reservations: {} }),
 			JSON.stringify({ ...good, id: '00'.repeat(32) }),
 			JSON.stringify({
@@ -515,5 +558,261 @@ describe('quote book guards', () => {
 		expect(() =>
 			store.transaction(() => store.transaction(() => undefined))
 		).to.throw('ERR_LIGHTNING_STORAGE');
+	});
+});
+
+describe('a quote whose payment is over', () => {
+	const alice = peer;
+	const bob = otherPeer;
+	type Listener = (message: lightning.PeerMessage) => void;
+	interface Wallets {
+		/** Alice gives the quotes, and pays Bob's invoices under them. */
+		aliceBook: lightning.QuoteBook;
+		/** Bob asks for them, one for each invoice he makes. */
+		bobBook: lightning.QuoteBook;
+		server: lightning.RfqServer;
+		client: lightning.RfqClient;
+		/** What Alice refused a request with. */
+		errors: unknown[];
+		close(): void;
+	}
+	/** Two wallets joined by their peer messages, on a clock that does not move. */
+	const wallets = (): Wallets => {
+		const now = (): bigint => 100n;
+		const heard: Record<'alice' | 'bob', Listener[]> = { alice: [], bob: [] };
+		const side = (
+			from: Buffer,
+			own: Listener[],
+			other: Listener[]
+		): lightning.RfqTransport => ({
+			subscribe: (listener: Listener): (() => void) => {
+				own.push(listener);
+				return (): void => undefined;
+			},
+			send: (message: lightning.PeerMessage): void => {
+				for (const listener of other) listener({ ...message, peer: from });
+			}
+		});
+		const errors: unknown[] = [];
+		const aliceBook = new lightning.QuoteBook(
+			new lightning.MemoryLightningStore(),
+			{ now }
+		);
+		const bobBook = new lightning.QuoteBook(
+			new lightning.MemoryLightningStore(),
+			{ now }
+		);
+		const server = new lightning.RfqServer(
+			side(alice, heard.alice, heard.bob),
+			aliceBook,
+			{
+				now,
+				price: (): lightning.AssetQuotePrice => ({
+					assetRate: { coefficient: 100_000_000_000n, scale: 0 },
+					expiry: 190n
+				}),
+				onError: (error: unknown): void => {
+					errors.push(error);
+				}
+			}
+		);
+		const client = new lightning.RfqClient(side(bob, heard.bob, heard.alice), {
+			now
+		});
+		return {
+			aliceBook,
+			bobBook,
+			server,
+			client,
+			errors,
+			close: (): void => {
+				server.close();
+				client.close();
+			}
+		};
+	};
+	const invoiceQuote = (n: number): rfq.QuoteRequest => ({
+		version: 1,
+		id: Buffer.alloc(32, n),
+		transferType: rfq.TransferType.ReceivePayment,
+		expiry: 200n,
+		inAsset: { assetId },
+		outAsset: { assetId: Buffer.alloc(32) },
+		maxInAsset: 10n
+	});
+	/** Bob asks Alice for the quote of invoice `n`, and keeps what she gives. */
+	const asks = async (w: Wallets, n: number): Promise<string> => {
+		const answer = await w.client.requestQuote(alice, invoiceQuote(n));
+		if (answer.kind === 'accepted') w.bobBook.put(answer, 'peer');
+		// What Alice refused with is reported after her answer left.
+		await new Promise((resolve) => setImmediate(resolve));
+		return answer.kind;
+	};
+	const offered = (n: number): string => `channel:OFFERED:${n}`;
+	const received = (n: number): string => `channel:RECEIVED:${n}`;
+	/** Alice pays invoice `n` with one HTLC, which settles on both sides. */
+	const pays = (w: Wallets, n: number): void => {
+		const quoteId = Buffer.alloc(32, n);
+		w.aliceBook.reserve(bob, quoteId, reservation(offered(n), 10n));
+		w.bobBook.reserve(alice, quoteId, reservation(received(n), 10n));
+		w.aliceBook.resolve(bob, quoteId, offered(n), 'settled');
+		w.bobBook.resolve(alice, quoteId, received(n), 'settled');
+	};
+
+	it('prices twenty invoices paid in a row between two wallets within the life of one quote', async () => {
+		const w = wallets();
+		for (let n = 1; n <= 20; n++) {
+			expect(await asks(w, n), `invoice ${n}`).to.equal('accepted');
+			pays(w, n);
+		}
+		expect(w.errors).to.deep.equal([]);
+		// Each is spent on both sides, and is kept: the book has the room.
+		for (const book of [w.aliceBook, w.bobBook]) {
+			expect(book.list()).to.have.length(20);
+			expect(book.list().every((quote) => quote.spent === true)).to.equal(true);
+		}
+		w.close();
+	});
+
+	it('still refuses the ninth quote while eight are unpaid, in flight or failed, and gives the place of one that was paid', async () => {
+		const w = wallets();
+		for (let n = 1; n <= 8; n++) expect(await asks(w, n)).to.equal('accepted');
+		// An HTLC in flight under the first, and one that failed under the
+		// second: neither invoice is paid, and both quotes still count.
+		w.aliceBook.reserve(bob, Buffer.alloc(32, 1), reservation(offered(1), 10n));
+		w.aliceBook.reserve(bob, Buffer.alloc(32, 2), reservation(offered(2), 10n));
+		w.aliceBook.resolve(bob, Buffer.alloc(32, 2), offered(2), 'failed');
+		expect(w.aliceBook.get(bob, Buffer.alloc(32, 2))!.spent).to.equal(
+			undefined
+		);
+		expect(await asks(w, 9)).to.equal('rejected');
+		expect(String(w.errors[0])).to.include('ERR_LIGHTNING_TOO_MANY_REQUESTS');
+		expect(String(w.errors[0])).to.include(
+			'as many quotes of this node as one peer may'
+		);
+		// The first is paid: one place is free, and one only.
+		w.aliceBook.resolve(bob, Buffer.alloc(32, 1), offered(1), 'settled');
+		expect(await asks(w, 10)).to.equal('accepted');
+		expect(await asks(w, 11)).to.equal('rejected');
+		// The invoice whose HTLC failed is paid by a second try, under the
+		// quote it has.
+		w.aliceBook.reserve(bob, Buffer.alloc(32, 2), reservation(offered(3), 10n));
+		w.aliceBook.resolve(bob, Buffer.alloc(32, 2), offered(3), 'settled');
+		expect(await asks(w, 12)).to.equal('accepted');
+		expect(w.errors).to.have.length(2);
+		w.close();
+	});
+
+	it('takes no second HTLC under a spent quote on either side, and knows the one that spent it', async () => {
+		const w = wallets();
+		expect(await asks(w, 1)).to.equal('accepted');
+		pays(w, 1);
+		const quoteId = Buffer.alloc(32, 1);
+		for (const [book, other, circuit] of [
+			[w.aliceBook, bob, offered(1)],
+			[w.bobBook, alice, received(1)]
+		] as const) {
+			expect(() =>
+				book.reserve(other, quoteId, reservation('channel:second', 1n))
+			).to.throw('ERR_LIGHTNING_INVALID_STATE');
+			expect(() =>
+				book.reserve(other, quoteId, reservation('channel:second', 1n))
+			).to.throw('quote is spent: the payment it priced is over');
+			// Told of the HTLC that spent it again, the book answers as it did.
+			expect(
+				book.reserve(other, quoteId, reservation(circuit, 10n)).state
+			).to.equal('settled');
+			expect(book.resolve(other, quoteId, circuit, 'settled').state).to.equal(
+				'settled'
+			);
+			expect(book.get(other, quoteId)!.reservations).to.have.length(1);
+		}
+		// Asked for the same quote again, Alice gives the answer she gave.
+		// It is the quote that was spent, and stays so.
+		await w.server.receive({
+			peer: bob,
+			type: rfq.RFQ_REQUEST_TYPE,
+			payload: rfq.encodeRequest(invoiceQuote(1))
+		});
+		expect(w.aliceBook.get(bob, quoteId)!.spent).to.equal(true);
+		expect(() =>
+			w.aliceBook.reserve(bob, quoteId, reservation('channel:third', 1n))
+		).to.throw('quote is spent');
+		expect(w.errors).to.deep.equal([]);
+		w.close();
+	});
+
+	it('ends a quote to pay an invoice with an HTLC that failed, and the quote of an invoice only once it is paid or cancelled', () => {
+		const book = new lightning.QuoteBook(new lightning.MemoryLightningStore(), {
+			now: (): bigint => 100n
+		});
+		// A quote to pay an invoice: the try that failed was the payment.
+		const sell = Buffer.alloc(32, 0x11);
+		book.put(quoted({ id: sell, sell: true }), 'peer');
+		book.reserve(peer, sell, reservation('channel:1', 5n));
+		book.resolve(peer, sell, 'channel:1', 'failed');
+		expect(book.get(peer, sell)!.spent).to.equal(true);
+		expect(() =>
+			book.reserve(peer, sell, reservation('channel:2', 5n))
+		).to.throw('quote is spent');
+		// An HTLC that never entered the channel was no try: the quote stands.
+		const kept = Buffer.alloc(32, 0x12);
+		book.put(quoted({ id: kept, sell: true }), 'peer');
+		book.reserve(peer, kept, reservation('channel:3', 5n));
+		book.releaseUnadmitted(peer, kept, 'channel:3', '03'.repeat(32));
+		expect(book.get(peer, kept)!.spent).to.equal(undefined);
+		expect(
+			book.reserve(peer, kept, reservation('channel:3', 5n)).state
+		).to.equal('reserved');
+		// The quote of an invoice outlives an HTLC that failed.
+		const buy = Buffer.alloc(32, 0x13);
+		book.put(quoted({ id: buy }), 'peer');
+		book.reserve(peer, buy, reservation('channel:4', 10n));
+		book.resolve(peer, buy, 'channel:4', 'failed');
+		expect(book.get(peer, buy)!.spent).to.equal(undefined);
+		book.reserve(peer, buy, reservation('channel:5', 10n));
+		// Its invoice is cancelled: the quote is over, and the HTLC that was
+		// in flight under it still ends as it ends.
+		expect(book.spend(peer, buy)).to.equal(true);
+		expect(book.spend(peer, buy)).to.equal(true);
+		expect(book.get(peer, buy)!.spent).to.equal(true);
+		expect(() =>
+			book.reserve(peer, buy, reservation('channel:6', 1n))
+		).to.throw('quote is spent');
+		expect(book.resolve(peer, buy, 'channel:5', 'failed').state).to.equal(
+			'failed'
+		);
+		// A quote the book does not hold is not one to end.
+		expect(book.spend(peer, Buffer.alloc(32, 0x14))).to.equal(false);
+	});
+
+	it('keeps a spent quote only while the book has room for it', () => {
+		const book = new lightning.QuoteBook(new lightning.MemoryLightningStore(), {
+			now: (): bigint => 100n,
+			maxQuotes: 3
+		});
+		for (let n = 1; n <= 3; n++)
+			book.put(quoted({ id: Buffer.alloc(32, n) }), 'peer');
+		const fourth = (): lightning.StoredQuote =>
+			book.put(quoted({ id: Buffer.alloc(32, 4) }), 'peer');
+		// Full of quotes that are live.
+		expect(fourth).to.throw('quote store is full');
+		// The first is spent by one HTLC while another is in flight under
+		// it: it stays, for that one to end under.
+		const first = Buffer.alloc(32, 1);
+		book.reserve(peer, first, reservation('channel:1', 5n));
+		book.reserve(peer, first, reservation('channel:2', 5n));
+		book.resolve(peer, first, 'channel:1', 'settled');
+		expect(fourth).to.throw('quote store is full');
+		expect(book.list()).to.have.length(3);
+		// With nothing in flight it makes room, and is then a quote the
+		// book never held.
+		book.resolve(peer, first, 'channel:2', 'settled');
+		expect(fourth().id).to.equal(Buffer.alloc(32, 4).toString('hex'));
+		expect(book.get(peer, first)).to.equal(undefined);
+		expect(() =>
+			book.reserve(peer, first, reservation('channel:3', 1n))
+		).to.throw('ERR_LIGHTNING_QUOTE_NOT_FOUND');
+		expect(book.list()).to.have.length(3);
 	});
 });

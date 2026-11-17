@@ -72,6 +72,7 @@ import {
 	type FundingInput
 } from '../tapsend';
 import type {
+	FundedTransfer,
 	ProofLocator,
 	TransferChain,
 	TransferWallet
@@ -82,7 +83,11 @@ import {
 	encodeAssetOutputList,
 	type AssetOutput
 } from '../tapchannelmsg';
-import type { FundingController } from './funding';
+import {
+	nestedWitnessProgram,
+	withoutWitnesses,
+	type FundingController
+} from './funding';
 import { FundingErrorCode as E, type FundingTerms } from './funding-types';
 import { signFundingOwnershipProof } from './funding-verify';
 import type { LightningStore } from './store';
@@ -138,12 +143,30 @@ export interface FundingWalletConfig {
 	network: TapNetwork;
 	/** Overrides the Taproot Asset address prefix of `network`. */
 	hrp?: string;
+	/**
+	 * Asked about what the wallet funded, before anything is signed and
+	 * before the peer is offered anything. A throw gives the funding back to
+	 * the wallet and fails `fund` with what was thrown: a host uses it to
+	 * refuse a funding transaction it could not hand to its node.
+	 */
+	checkFunded?: (funded: FundedTransfer) => void | Promise<void>;
 }
 export interface FundingWalletSnapshot extends FundingWalletRequest {
 	stage: FundingWalletStage;
 	inputs: OwnedAssetRecord[];
 	packets: VPacket[];
+	/**
+	 * The funding transaction as this wallet signed it. Signing binds
+	 * nothing: the peer is shown the transaction without its witnesses, and
+	 * the flow can be cancelled until the peer's commitment is on record.
+	 */
 	signedAnchor?: MsgTx;
+	/**
+	 * The funded PSBT the transaction was signed from, base64. It names the
+	 * output each input spends, which a host needs to show its node that
+	 * every input is a witness spend without showing it a witness.
+	 */
+	psbt?: string;
 	fundingOutputs: AssetOutput[];
 }
 interface Flow {
@@ -193,6 +216,34 @@ const decode = <T>(value: string): T =>
 		if (item && typeof item.$buffer === 'string') return unhex(item.$buffer);
 		return item;
 	}) as T;
+/**
+ * A saved request in one form: its fields in one order, and no empty list
+ * of unknown records. The terms a controller reads back from its store
+ * name the same open as the terms it was first given, though their fields
+ * come back in another order, each asset with an empty list it was
+ * written without, and a display of no decimals where none was named.
+ */
+const canonical = (saved: string): string => {
+	const ordered = (value: unknown): unknown => {
+		if (Array.isArray(value)) return value.map(ordered);
+		if (!value || typeof value !== 'object') return value;
+		const fields = value as Record<string, unknown>;
+		const out: Record<string, unknown> = {};
+		for (const key of Object.keys(fields).sort()) {
+			const item = fields[key];
+			if (key === 'unknownRecords' && Array.isArray(item) && !item.length)
+				continue;
+			out[key] = ordered(item);
+		}
+		return out;
+	};
+	const request = JSON.parse(saved) as { terms?: Record<string, unknown> };
+	// Terms that name no display are terms of no decimals: that is how a
+	// controller reads them back.
+	if (request.terms && request.terms.decimalDisplay === undefined)
+		request.terms.decimalDisplay = 0;
+	return JSON.stringify(ordered(request));
+};
 const recordKey = (
 	record: Pick<OwnedAssetRecord, 'assetId' | 'scriptKey' | 'anchorOutPoint'>
 ): string => `${record.assetId}:${record.scriptKey}:${record.anchorOutPoint}`;
@@ -295,6 +346,7 @@ export class FundingWallet {
 			inputs: flow.inputs,
 			packets: this.packets(flow),
 			signedAnchor: flow.signedTx ? decodeTx(unhex(flow.signedTx)) : undefined,
+			...(flow.psbt ? { psbt: flow.psbt } : {}),
 			fundingOutputs: flow.fundingOutputs
 				? decodeAssetOutputList(unhex(flow.fundingOutputs))
 				: []
@@ -377,7 +429,9 @@ export class FundingWallet {
 			let flow: Flow;
 			if (existing) {
 				flow = this.load(id);
-				if (flow.request !== savedRequest)
+				// By value: a retry after a restart hands over the terms as
+				// the controller's store gives them back.
+				if (canonical(flow.request) !== canonical(savedRequest))
 					fail(E.Conflict, 'funding wallet terms changed');
 			} else {
 				flow = {
@@ -645,7 +699,16 @@ export class FundingWallet {
 		flow.stage = 'signed';
 		this.save(flow);
 	}
-	/** Native open/accept negotiation must already have been persisted by the controller. */
+	/**
+	 * Funds and signs the transaction, and offers the peer its proofs. Native
+	 * open/accept negotiation must already have been persisted by the
+	 * controller.
+	 *
+	 * The proofs offered carry the transaction without its witnesses, as
+	 * tapd's do. The peer has signed no commitment at this point, so the
+	 * signed transaction stays here: it leaves through the controller's
+	 * `broadcast`, which waits for the peer's commitment.
+	 */
 	async fund(id: Buffer): Promise<FundingWalletSnapshot> {
 		return this.locked(hex(id), async () => {
 			const flow = this.load(id);
@@ -674,10 +737,8 @@ export class FundingWallet {
 			}
 			if (flow.stage !== 'signed-anchor')
 				fail(E.InvalidState, 'funding wallet is not ready to offer an anchor');
-			const outputs = this.suffixes(
-				flow,
-				provisionalBlock(decodeTx(unhex(flow.signedTx!)))
-			);
+			const shown = withoutWitnesses(decodeTx(unhex(flow.signedTx!)));
+			const outputs = this.suffixes(flow, provisionalBlock(shown), shown);
 			flow.fundingOutputs = hex(encodeAssetOutputList(outputs));
 			this.save(flow);
 			await this.cfg.funding.sendFundingCreated(id, {
@@ -733,7 +794,13 @@ export class FundingWallet {
 			template,
 			request.feeRate,
 			owner,
-			...(request.maxFee !== undefined ? [{ maxFee: request.maxFee }] : [])
+			// A channel's funding is spent from before it confirms: its ID
+			// must not depend on its signatures, so only native witness
+			// coins may fund it.
+			{
+				nativeWitnessOnly: true,
+				...(request.maxFee !== undefined ? { maxFee: request.maxFee } : {})
+			}
 		);
 		// The wallet may not enforce the ceiling, so its report is checked
 		// here, before anything is signed.
@@ -772,6 +839,14 @@ export class FundingWallet {
 			)
 				fail(E.Conflict, 'wallet moved or changed an asset input');
 		validateAnchorOutputs(funded.template, packets);
+		if (this.cfg.checkFunded) {
+			try {
+				await this.cfg.checkFunded(funded);
+			} catch (error) {
+				await this.cfg.wallet.releaseFunding?.(owner);
+				throw error;
+			}
+		}
 		flow.packets = packets.map((packet) => hex(encodePacket(packet)));
 		flow.template = encode(funded.template);
 		flow.psbt = funded.psbt;
@@ -808,13 +883,21 @@ export class FundingWallet {
 				(a.signatureScript.length &&
 					!a.signatureScript.equals(b.signatureScript)) ||
 				(anchors.has(formatOutPoint(a.prevOut)) && b.signatureScript.length) ||
-				(!b.witness.length && !b.signatureScript.length)
+				// A witness spend only: a signature in the script signature
+				// would change the transaction ID and could not be withheld.
+				!b.witness.length ||
+				(b.signatureScript.length > 0 &&
+					!nestedWitnessProgram(b.signatureScript))
 			)
 				fail(E.Conflict, 'signed funding input changed or is unsigned');
 		}
 		validateAnchorOutputs({ ...template, tx: signed }, this.packets(flow));
 	}
-	private suffixes(flow: Flow, block: AnchorBlock): AssetOutput[] {
+	private suffixes(
+		flow: Flow,
+		block: AnchorBlock,
+		finalTx: MsgTx = decodeTx(unhex(flow.signedTx!))
+	): AssetOutput[] {
 		const packets = this.packets(flow);
 		const commitments = createOutputCommitments(packets, {
 			noSTXOProofs: true
@@ -826,7 +909,7 @@ export class FundingWallet {
 				(output) => output.anchorOutputIndex === 0
 			);
 			const p = createProofSuffix({
-				finalTx: decodeTx(unhex(flow.signedTx!)),
+				finalTx,
 				template,
 				block,
 				vPkt: packet,
@@ -955,16 +1038,37 @@ export class FundingWallet {
 			return this.get(id);
 		});
 	}
-	/** A persisted signed transaction is never unlocked by timeout or cancellation. */
-	async cancel(id: Buffer): Promise<FundingWalletSnapshot> {
+	/**
+	 * Gives the funding up and releases what it reserved. Allowed until the
+	 * peer's commitment is on record with the controller, whatever was
+	 * signed here: the peer was never shown a witness, so only this process
+	 * could publish the transaction. The host must see that its own engine
+	 * no longer can before it calls this. Once the peer committed, the
+	 * transaction may be published and the reservation stays until the
+	 * chain resolves it.
+	 */
+	async cancel(
+		id: Buffer,
+		reason = 'cancelled'
+	): Promise<FundingWalletSnapshot> {
 		return this.locked(hex(id), async () => {
 			const flow = this.load(id);
 			if (flow.stage === 'cancelled') return this.get(id);
-			if (flow.signedTx)
+			if (flow.stage === 'confirmed')
+				fail(E.InvalidState, 'a confirmed funding cannot be cancelled');
+			const known = this.cfg.funding
+				.list()
+				.some((item) => item.terms.pendingChannelId.equals(id));
+			if (known ? this.cfg.funding.committed(id) : !!flow.signedTx)
 				fail(
 					E.InvalidState,
-					'signed funding inputs must remain reserved until chain resolution'
+					known
+						? 'the peer committed to this funding: its inputs must remain reserved until chain resolution'
+						: 'a signed funding with no flow on record must remain reserved until chain resolution'
 				);
+			// Ended with the controller first: a commitment that arrives from
+			// here on is refused, so nothing can publish what is released.
+			if (known) await this.cfg.funding.giveUp(id, reason);
 			flow.stage = 'cancelling';
 			this.save(flow);
 			// Only this flow's reservations, and only what is still reserved.

@@ -1,0 +1,414 @@
+# Asset Lightning: what it does and what it does not
+
+This page lists in one place what the asset channels of the Beignet adapter
+do and what they do not do, in sentences an application can pass on to the
+people who use it. The calls, the options and the error codes are in
+[beignet.md](beignet.md) under "Asset channels". Where a limit has a code,
+it is named here so the two can be read together.
+
+## What a wallet can do
+
+- Open a channel funded with units of one asset, and accept one from a peer.
+- Make an invoice for an amount of the asset and be paid over the channel.
+- Pay an invoice with the asset over the channel.
+- Close the channel, with the peer or by force, and bring its units back
+  as assets it can spend on chain.
+
+Everything below narrows those four sentences.
+
+## Who can pay an invoice
+
+An invoice is for an amount of the asset. Its face in millisatoshis comes
+from a quote the wallet asks the channel's peer for, and the invoice names
+that quote. The peer is the only way in: a payment for the invoice arrives
+over the channel with that peer and under that quote, or it does not
+settle.
+
+Between two user wallets that share a channel:
+
+- **Only the other wallet of the channel can pay the invoice.** The wallet
+  that is to be paid asks its peer for the quote, so the invoice names a
+  quote of the peer. The peer pays under its own quote, straight over the
+  channel. A third wallet cannot pay the invoice: its payment would have to
+  pass through the peer, and a user wallet forwards nothing.
+- **The payer has to be online when the invoice is made**, because it is
+  the payer that gives the quote. A wallet whose service is not running
+  answers no quote request, and the invoice cannot be made
+  (`ERR_BEIGNET_LN_NO_QUOTE`).
+- **The invoice lives an hour at most.** A quote a user wallet gives lives
+  no longer than an hour, and an invoice does not outlive the quote it
+  names.
+- **The amount is bounded by what the payer holds in the channel** when it
+  is asked. A request to be paid more is refused.
+- **The rate is nominal:** one unit for one satoshi. It only gives the
+  invoice a face value. Nobody converts at it.
+- **A user wallet cannot pay anybody else through the other.** To pay an
+  invoice that is not the peer's own, a wallet asks the peer to take the
+  asset and send Bitcoin on. A user wallet refuses that request, so
+  `quotePayment` ends with `ERR_BEIGNET_LN_NO_QUOTE`.
+
+To be paid by anybody, or to pay anybody, the peer has to be a node that
+prices the asset and forwards payments: an edge node. See "With an upstream
+peer" below.
+
+Whoever the peer is:
+
+- **Bitcoin never settles an asset invoice,** at any amount and over any
+  channel. An invoice is settled only by the invoiced asset, under the
+  quote the invoice names, over a channel funded with that asset.
+- **One HTLC pays an invoice.** A payment is not split into parts, on the
+  way out or on the way in. The node refuses to send an asset payment in
+  several parts (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`) and fails back at
+  once an HTLC that is worth less than the whole invoice. The HTLC carries
+  the invoiced amount, or one unit less where the rate rounds the payer
+  down by one, and never less. It does not carry more than the quote
+  covers either.
+- **Rounding costs one unit at most, and is absorbed.** A payer turns the
+  invoice's face in millisatoshis into units and rounds down, so at a rate
+  under which a unit is not a whole number of millisatoshis it can come to
+  one unit less than was invoiced. The wallet takes that HTLC and values
+  it at the invoice's whole face. The upstream implementation does the
+  same sum on its side: it values what arrived, and takes it as the whole
+  invoice when it falls short by no more than the worth of one unit and
+  one millisatoshi. What this wallet sends for an upstream peer's invoice
+  is within that, and what an upstream payer sends for an invoice of this
+  wallet is taken here. This wallet is stricter in one case: at a rate
+  where nothing rounds, it does not take one unit less.
+- **One unit cannot be invoiced at every rate.** When the face of one unit
+  comes back from millisatoshis as no unit at all, a payer that rounds
+  down would have nothing to send, and the invoice is not made
+  (`ERR_BEIGNET_LN_RATE_TOO_COARSE`). Two units can be.
+- **A rate too coarse for the amount is refused** before an invoice is
+  made (`ERR_BEIGNET_LN_RATE_TOO_COARSE`): the amount has to come back
+  within one unit after it is turned into millisatoshis and back.
+
+## No forwarding
+
+The wallet is an end of a payment and never a hop in one. An asset HTLC
+that is to be forwarded is refused. The wallet does not turn an incoming
+Bitcoin payment into assets for someone else, or assets into an outgoing
+Bitcoin payment for someone else. The engine asks the wallet for no forward
+either: the host object hands it no hook for one.
+
+## One form of HTLC signatures, and it is asked for
+
+Every asset channel is opened with its asset HTLC outputs signed the way
+tapd signs them. The engine has a second form of its own, fixed HTLC
+outputs, which it uses only with a peer that offers it too: no engine
+offers it yet, and no tapd knows it. Until one does, the engine opens a
+channel only with a peer the wallet allows the first form for, and a
+wallet that gives no answer opens and accepts no asset channel
+(`allowLegacyHtlcSignatures`).
+
+## No sell quotes
+
+The wallet answers one kind of quote request: a peer's request to be paid
+with the asset over a channel the two share. It does not sell the asset
+for Bitcoin, so it refuses a peer's request to pay an invoice through it.
+It runs no price oracle and takes no price from anywhere.
+
+## One asset ID per channel
+
+A channel is funded with units of one asset ID. This is a limit of the
+library as it stands, not of the protocol.
+
+- Units of two asset IDs cannot share a channel, even when both are
+  issuances of one group. `openChannel` and `quoteFunding` refuse with
+  `ERR_BEIGNET_LN_CHANNEL_ASSETS`, and a peer's proposal of such a channel
+  is turned down.
+- A wallet that holds units of several issuances opens one channel for
+  each asset ID.
+- A payment uses one channel, so one payment carries units of one asset
+  ID. Two channels cannot be added up to pay one invoice.
+- A collectible cannot be in a channel.
+
+## Grouped assets and the resolver
+
+An asset issued with a group key, as stablecoins are, can be in a channel,
+and the channel is then a channel of the group on both sides. A quote and
+an invoice may name the asset ID or the group key. For a grouped asset,
+name the group: that is the name an upstream peer prices under.
+
+The side that funds needs nothing more than the asset it funds with. The
+side that accepts verifies the funding before it agrees, and for a grouped
+asset it has to be shown that the group is real:
+
+- That is so by itself when the funding asset is of the issuance that
+  created the group, and when the accepting wallet holds or has held an
+  asset of the group.
+- It is not so for a later issuance into a group the accepting wallet has
+  never held. Then the wallet asks its host for the first issuance of the
+  group (`groupProofResolver`, in practice the universe's proof courier),
+  verifies it in full and only then believes the group.
+- The resolver is asked again when the proof it gave no longer verifies
+  after a reorg. A resolver that has nothing newer ends the funding.
+- Without a resolver, or when it fails, the channel is not accepted
+  (`ERR_BEIGNET_LN_GROUP_PROOF`).
+
+## Funding coins: native SegWit only
+
+The Bitcoin of a channel and its fee are paid from native SegWit coins:
+P2WPKH, P2WSH or P2TR.
+
+- A coin of a legacy address or of a script-hash-wrapped address is never
+  picked for a channel. A wallet may hold such coins, and no open fails
+  because it does.
+- When the native SegWit coins do not cover the channel and the fee, the
+  open is refused with `ERR_BEIGNET_LN_FUNDING_INPUTS` before anything is
+  signed or offered to the peer. The error says how much the open needs,
+  how much there is in coins it may use and how much is in coins it may
+  not, so an application can tell the user to move coins to a native
+  SegWit address first.
+
+## Quotes: how many and for how long
+
+Quotes this wallet gives a peer:
+
+- One peer holds at most eight quotes that are live and that no payment
+  was made under. The ninth request is refused until one of the eight is
+  over: `ERR_LIGHTNING_TOO_MANY_REQUESTS` on this side, and at the peer
+  `ERR_BEIGNET_LN_NO_QUOTE`, "the peer refused to price the asset".
+- A quote prices one payment and is spent when that payment is over. The
+  quote of an invoice is spent when the invoice is paid under it. A quote
+  to pay an invoice is spent when its HTLC settled or failed. A spent
+  quote no longer counts among the eight.
+- No second HTLC is taken under a spent quote, on the side that gave it or
+  on the side that asked for it: `ERR_LIGHTNING_INVALID_STATE`, "quote is
+  spent: the payment it priced is over". An HTLC that was in flight under
+  it when it was spent still ends as it ends.
+- What the eight mean in practice: two wallets can pay each other's
+  invoices one after another, as many as they like, as long as one of
+  them does not have more than eight invoices open and unpaid at the other
+  at a time. What counts is a quote nobody paid under: an invoice that was
+  made and not paid, an invoice that was cancelled (the wallet that gave
+  the quote is not told), and an invoice whose HTLC failed, which can
+  still be paid under the same quote. A quote whose HTLC is in flight
+  counts until the HTLC ends. An HTLC that never entered the channel was
+  no payment, and its quote stands. Each of these counts until the
+  quote's time is over: ten minutes for an invoice made with the default
+  lifetime, an hour at most.
+- A quote lives no longer than an hour and no longer than the peer asked
+  for.
+
+Quotes this wallet asks a peer for:
+
+- A quote for an invoice is asked for the life of the invoice: ten
+  minutes unless another number is given, a day at most.
+- A quote for a payment is asked for a minute unless another number is
+  given, an hour at most.
+- A quote is used no longer than the wallet asked for, even when the peer
+  holds its price longer. After that, `payInvoice` refuses with
+  `ERR_BEIGNET_LN_QUOTE_EXPIRED` and nothing is sent: ask again.
+- These are counted apart from the quotes a peer asked for. A peer cannot
+  use up the wallet's own.
+- The quote of an invoice made here is spent when the invoice is paid, and
+  when the engine has the invoice as cancelled: the wallet looks each
+  minute, and before each quote and each payment. No HTLC is taken under
+  it after that. An HTLC that failed leaves the invoice open, and another
+  can pay it under the same quote.
+- A quote for a payment is good for one try. Once an HTLC under it settled
+  or failed, `payInvoice` refuses it with `ERR_BEIGNET_LN_QUOTE_EXPIRED`:
+  ask again.
+- A spent quote is kept until its time is over, or until the quote book is
+  full (4096 quotes of each kind unless another number is given) and needs
+  the room. After that its ID is one the wallet never agreed to:
+  `ERR_LIGHTNING_QUOTE_NOT_FOUND`.
+
+## The Bitcoin a payment carries
+
+Every asset payment carries a small amount of Bitcoin: 354 satoshis, or
+one above the channel's dust limit when that is more (355 on a channel
+with a limit of 354). When the payment settles, that Bitcoin has moved
+from the payer's side of the channel to the payee's, for good. So a side
+can hold units and have no Bitcoin left to pay with. The side that
+accepted a channel starts with what the opener pushed to it, and gains one
+carrier with each payment it receives.
+
+The entry of `channels()` says where a channel stands, while the engine
+holds it open: `carrierSatoshis`; `spendableSatoshis`, this side's balance
+less its reserve and, for the side that funded, the commitment fee, as the
+engine counts it for its own refusal; `sendablePayments`, the one over the
+other; and `peerSpendableSatoshis` and `receivablePayments` for the peer's
+side, read from the commitment this node holds. An application shows no
+units as sendable while `sendablePayments` is 0.
+
+`quotePayment` and `payInvoice` refuse with
+`ERR_BEIGNET_LN_CARRIER_UNFUNDED` before anything is reserved or sent, the
+second with a quote given while the side could still pay, with
+`details.carrierSatoshis`,
+`details.spendableSatoshis` and `details.missingSatoshis`. `createInvoice`
+refuses with `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED` when no channel that
+could take the units has a peer with the Bitcoin to carry them: an invoice
+whose payment could only fail is not made. Both leave the quote usable.
+The way out of either is one payment in the other direction, or a channel
+opened with more pushed to the peer.
+
+What is not covered: the figure for the peer leaves out the commitment fee
+that a peer who funded the channel pays out of its side. For such a peer
+it is an upper bound, and an invoice can still be made that the peer's
+engine refuses to pay; the peer's own wallet says so then. An engine that
+does not say what its side can send (`getSpendableOutboundMsat` of its
+channel) is asked nothing: `spendableSatoshis` and `sendablePayments` are
+absent and the engine's own refusal is what a payment ends with.
+
+## A payment that never left, and outcomes that were not taken
+
+A payment is recorded before its HTLC enters the channel. When the node
+stops between the two, nothing left the wallet. The node says so when it
+is started again, the payment then reads `failed` with `neverSent`, what
+it had reserved is free, and the invoice can be paid again. Until the node
+has said so the payment reads `pending`, and the invoice is not handed to
+it a second time.
+
+The node's notice names the channel and the HTLC id, and the channel gives
+that id to the next try, since nothing used it. The notice of an earlier
+try cannot arrive for a later one: the node keeps it with its record of
+the payment, and a later try at the invoice replaces that record in the
+step in which it is given the id. Until then no try written down under the
+id reached the channel, so the notice is true of whichever is on record.
+
+The node keeps the end of each asset HTLC until the wallet has taken it.
+`channels()` shows how many it holds for a channel as
+`undeliveredOutcomes`. The number is above zero only for a moment in
+normal running. Above 1,000 the node sends no further asset payment over
+that channel (`ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED`) and fails back what
+the peer offers, so a number that stays or grows is worth a warning.
+
+## An open a peer began and did not fund
+
+A proposal this wallet accepted, for which the peer never opens the
+channel, stays listed as an opening one until its terms run out, at most
+30 minutes after it was made. Nothing tells a peer that lost its request
+from one that is slow, unless it proposes the same inputs again.
+
+An open whose funding the peer named and never published is ended once the
+chain source answers that the transaction is in neither the mempool nor
+the chain, and the engine no longer holds the channel or holds it as
+failed. A chain source without `transactionStatus()`, or one that does not
+answer, ends nothing: the open stays listed, with `engine: 'absent'`,
+until it answers.
+
+## What a backup restores
+
+A backup (`assetLightningBackup`) carries which channels there were, the
+keys their payouts go to, the proofs of what funded them and the record of
+each close that was seen. It carries no funding in progress, no quotes, no
+invoices and no payment records.
+
+A wallet restored from it:
+
+- knows its channels and lists them as not held by the node;
+- can finish bringing home the assets of a cooperative close that was on
+  record when the backup was made.
+
+It cannot:
+
+- run, close or sign for a channel;
+- bring home by itself the assets of a channel that was still open when
+  the backup was made, or of a force close. The balance at the close and
+  the state the sweeps are signed from are in the node's database on the
+  machine that held the channel, and in no backup.
+
+A channel the peer force closes after such a restore stays listed as
+missing, with its last balance, for ever: nothing here learns of the
+close, and only `forgetChannel()` takes the channel off the list. The
+units are not recoverable by this wallet.
+
+A backup is restored only into a store that holds no Lightning rows.
+
+## A close: taproot only, and 330 satoshis for a side with units
+
+Every output of a cooperative close of an asset channel is taproot.
+
+- The wallet's Bitcoin is paid to a taproot key of its own, named when
+  the channel was opened. A host cannot have a close pay a P2WPKH or any
+  other address: the script the node offers for the close is not used.
+- A peer whose shutdown names a script that is not the taproot script of
+  the key in its own records is refused, and the node fails the channel.
+  So is a peer whose shutdown names this wallet's script or keys.
+- A side that holds units needs 330 satoshis of its own at the close. A
+  channel in which the fee would leave such a side less cannot close
+  cooperatively (`ERR_BEIGNET_LN_CLOSE`, reason `anchor-unfunded`). A
+  force close is the way out.
+- A side without units whose amount is under 330 satoshis gets no output,
+  also when the channel's dust limit is lower. The amount goes to the fee.
+
+## A close with no record
+
+What the wallet answered when a cooperative close was signed is kept by
+the node with the channel, one record for each transaction. Recovery
+builds the proofs of the wallet's units from that record.
+
+A close transaction the node holds no such record for, as after its row
+was restored from an older copy, is reported with
+`ERR_BEIGNET_LN_CLOSE_UNKNOWN` and its transaction ID. Nothing here
+rebuilds the record:
+
+- The units sit on an output of that transaction under keys of this
+  wallet, the ones named in its shutdown, so they are not lost to anyone
+  else.
+- No proof of them is made, so the wallet does not list them and cannot
+  spend them.
+
+Rebuilding the record would take the last signed commitment and both
+shutdown messages as they were at the close. A row from before the close
+was signed has other balances or no shutdown of the peer, and from that
+the record cannot be rebuilt at all.
+
+## An invoice after it is pruned
+
+The record of an invoice is removed once the invoice has expired and a day
+more has passed (`invoiceRetentionSeconds`).
+
+- `invoices()` no longer lists it.
+- Its payment hash stays on record for good, with how the invoice ended:
+  paid or expired, and the units received.
+- Every later HTLC for that hash is refused with
+  `ERR_BEIGNET_LN_INVOICE_EXPIRED`. The node itself keeps an invoice past
+  its expiry and checks no expiry, so this refusal is what keeps a late
+  payment, in Bitcoin or in the asset, from settling it.
+
+## With an upstream peer
+
+An upstream peer is a node that runs lnd with tapd. The messages a wallet
+and such a peer exchange for a quote were read field for field against
+tapd at the commit this library pins, and they are the same on both sides.
+What differs is what the peer does with them:
+
+- **The peer needs a price oracle.** Without one it refuses every quote
+  request, and the wallet reports `ERR_BEIGNET_LN_NO_QUOTE`.
+- **The wallet asks for all or nothing.** A request is for the whole
+  amount of the invoice or the payment, and a peer that can fill only part
+  of it refuses.
+- **To be paid,** the wallet asks the peer to buy the asset. The peer
+  agrees when its oracle prices the asset and the amount is worth at least
+  one millisatoshi at that price.
+- **To pay,** the wallet asks the peer to sell Bitcoin for the asset. The
+  peer answers for no more than the wallet's own balance in its asset
+  channels with that peer is worth at the peer's price. When that does not
+  cover the payment, the peer refuses.
+- **The peer's price has its own expiry.** The peer answers with the
+  expiry of the price its oracle gave, which can be later than the wallet
+  asked for. The wallet takes the quote and uses it no longer than it
+  asked.
+- **The clocks have to agree.** The peer refuses a request whose expiry
+  is already past by its own clock. A payment quote is asked for a minute
+  by default, so a wallet whose clock is more than that behind gets no
+  quote.
+- **The quote is not signed.** The answer has a field for a signature,
+  and upstream at the pinned commit neither signs nor checks it. The
+  wallet takes an answer only from the peer it asked, over its connection
+  with that peer, and does not rely on the field.
+- **A grouped asset goes by its group key.** Name the group in
+  `quoteInvoice` and `quotePayment`. The peer writes the units of such a
+  channel under the group key, and an invoice that names the group is paid
+  by them.
+
+## What has not run yet
+
+All of the above is tested against a fake node, and the messages a peer
+is sent are checked byte for byte against upstream's own test data. Nothing
+of it has run against a build of the engine with auxiliary channels yet,
+and no channel has been opened with an upstream peer by this library. The
+two runs that will show it, `npm run regtest:lightning` between two Beignet
+nodes and the run against an upstream peer, both wait for that build.

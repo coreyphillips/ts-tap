@@ -337,7 +337,7 @@ empty CommonJS project and checks that every entry point loads, that
 `npm ls` is clean, and that npm resolved one copy of Beignet, `bitcoinjs-lib`
 and every other library the packages share with it. `--beignet <version>`
 picks the Beignet to install with; the default is the one the adapter is
-tested on. The adapter's peer range is `beignet >=0.41.0 <0.43.0`, and it
+tested on. The adapter's peer range is `beignet >=0.41.0 <0.44.0`, and it
 peers on exactly its own version of `ts-tap`, so vendor the two tarballs
 from one run together.
 

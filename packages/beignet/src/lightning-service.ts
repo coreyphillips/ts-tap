@@ -1,0 +1,3439 @@
+import {
+	asset as taprootAsset,
+	lightning,
+	proof,
+	TapError,
+	tapgarden,
+	type address,
+	type keychain,
+	type rfq,
+	type tapchannelmsg,
+	type tapfreighter,
+	type tapsend
+} from 'ts-tap';
+import { BeignetErrorCode } from './keys';
+import {
+	abandonAssetOpen,
+	fundAssetChannel,
+	native,
+	scripts,
+	type IAssetChannel,
+	type IAssetNode,
+	type IAuxiliaryChannelConfig,
+	type IAuxiliaryChannelInfo,
+	type IAuxiliaryFundingDescriptor,
+	type IChannelConfig,
+	type IChannelState
+} from './lightning-engine';
+import { BeignetLightningErrorCode, refuse } from './lightning-errors';
+import {
+	fundingPrevoutScripts,
+	unsignedFunding
+} from './lightning-funding-form';
+import { BeignetFundingTransport } from './lightning-transport';
+import {
+	decodeAssetFunding,
+	encodeAssetFunding,
+	p2trKey
+} from './lightning-channel';
+import type {
+	AssetHtlcOutcome,
+	UnmatchedOutcome,
+	AssetPaymentCircuit,
+	AssetPayments
+} from './lightning-payments';
+import { SENT_PREFIX, SentPayments, type SentRow } from './lightning-sent';
+import {
+	AssetRecoveryService,
+	type AssetRecoveryOptions,
+	type AssetRecoveryReport
+} from './lightning-recovery-service';
+import { confirmAssetFunding } from './lightning-funding-proof';
+
+/** The parts of the wallet's on-chain adapter the Lightning service runs on. */
+export interface AssetLightningWallet {
+	network: address.TapNetwork;
+	keys: keychain.KeyRing & tapgarden.AssetSigner;
+	anchor: tapfreighter.TransferWallet & {
+		/** The internal key of a taproot address the Bitcoin wallet itself watches. */
+		taprootInternalKey(): Promise<Buffer>;
+		/** The wallet's own taproot outputs of a transaction, which carry no assets. */
+		noAssetAllocations?(transaction: proof.MsgTx): tapsend.Allocation[];
+	};
+	chain: tapfreighter.TransferChain & {
+		getTransaction?(txid: string): Promise<proof.MsgTx>;
+		/**
+		 * Where a transaction that pays a script stands. `absent` only when
+		 * the chain source answered and knows no such transaction, in the
+		 * mempool or in a block. Without it no open a peer began is ended by
+		 * a look at the chain.
+		 */
+		transactionStatus?(
+			txid: Buffer,
+			pkScript: Buffer
+		): Promise<'confirmed' | 'unconfirmed' | 'absent'>;
+	};
+	stores: tapfreighter.FreighterStores;
+	freighter: tapfreighter.Freighter;
+	/** The lock the adapter's Minter and Freighter run under. */
+	lock: tapgarden.FlowLock;
+}
+
+/**
+ * A reason to look again. Each is sent after the change is stored and
+ * outside any storage transaction, and none carries the whole state: read
+ * `channels()`, `invoices()` or `payment()` for that.
+ */
+export type AssetLightningEvent =
+	| {
+			type: 'channel';
+			pendingChannelId?: Buffer;
+			channelId?: Buffer;
+			/** The funding phase, or what was asked of the channel. */
+			phase?: lightning.FundingPhase | 'cancelled' | 'closing';
+			error?: string;
+	  }
+	| {
+			type: 'invoice';
+			paymentHash: Buffer;
+			status: 'paid';
+			/** The amount invoiced. */
+			assetAmount: bigint;
+			/** The units actually received, summed over the HTLCs that settled it. */
+			receivedAssetAmount: bigint;
+			channelId: Buffer;
+	  }
+	| {
+			type: 'payment';
+			paymentHash: Buffer;
+			/** The try that ended: 1 for the first at this payment hash. */
+			attempt: number;
+			status: 'complete' | 'failed';
+			assetAmount: bigint;
+			channelId: Buffer;
+			feeMsat?: bigint;
+			failure?: string;
+	  }
+	| { type: 'recovery'; channelId: Buffer; status: 'pending' | 'complete' };
+
+export interface AssetLightningStartOptions {
+	/** The complete confirmed history of an asset a peer funds a channel with. */
+	fetchProvenance: lightning.FundingVerification['fetchProvenance'];
+	/**
+	 * The first issuance of a group, as an encoded proof file, for a group
+	 * key given as 33 bytes of hex: what the wallet's proof courier answers
+	 * `receiveGroupProof(groupKey)` with. Asked when a peer funds a channel
+	 * with a later issuance into a group this wallet has never held, and
+	 * when a kept one no longer verifies after a reorg; what comes back is
+	 * verified before the group is believed. Left out, such a channel is
+	 * not accepted, and `onError` hears `ERR_BEIGNET_LN_GROUP_PROOF`.
+	 */
+	groupProofResolver?: (groupKey: string) => Promise<Buffer>;
+	/**
+	 * Decides whether a peer may open a channel to this wallet. Called after
+	 * the peer's assets are verified. Left out, a peer may open a channel
+	 * while fewer than four opens from peers are under way.
+	 */
+	acceptIncoming?: (
+		proposal: lightning.IncomingFundingProposal
+	) => boolean | Promise<boolean>;
+	/** Checked once the Bitcoin parameters of a channel are known. A throw stops the open. */
+	validateAcceptedChannel?: (channel: {
+		peer: Buffer;
+		temporaryChannelId: Buffer;
+		initiator: boolean;
+		localConfig: IChannelConfig;
+		remoteConfig: IChannelConfig;
+	}) => void | Promise<void>;
+	/**
+	 * Answers a peer's quote request; a throw refuses it. Left out, the
+	 * wallet prices as one that only pays and is paid: it answers a request
+	 * to be paid over a channel the two share, for that channel's asset, at
+	 * one unit a satoshi.
+	 */
+	price?: lightning.RfqServerOptions['price'];
+	/** This entry routes for nobody. `true` is refused. */
+	forwarding?: boolean;
+	now?: () => bigint;
+	onError?: (error: unknown) => void;
+	onEvent?: (event: AssetLightningEvent) => void;
+}
+
+export interface OpenAssetChannel {
+	peer: Buffer;
+	/** Chosen by the host, 32 bytes. The same ID carries the same open on. */
+	pendingChannelId: Buffer;
+	assets: readonly lightning.AssetBalance[];
+	fundingSatoshis: bigint;
+	feeRate: number;
+	/** The most the funding transaction may pay in miner fee, in sats. */
+	maxFee?: bigint;
+	pushMsat?: bigint;
+	decimalDisplay?: number;
+	groupKey?: Buffer;
+	timeoutMs?: number;
+}
+
+/** One asset channel, one unfinished open, or one closed channel still on record. */
+export interface AssetChannelView {
+	pendingChannelId: Buffer;
+	channelId?: Buffer;
+	peer: Buffer;
+	initiator: boolean;
+	/**
+	 * The funding phase. An open past its point of no return (see `signed`)
+	 * is never `failed` or `rejected` here: it shows the furthest phase its
+	 * records prove. `cancelled` is an open this wallet gave up before that
+	 * point.
+	 */
+	phase: lightning.FundingPhase | 'cancelled';
+	/**
+	 * Whether the engine node holds the channel now.
+	 *
+	 * `held`: it does. `absent`: it does not and is not expected to: an open
+	 * that has not reached the engine or ended before it did, or a closed
+	 * channel the engine has dropped. `missing`: the rows here say the
+	 * engine held it (its funding was negotiated, or it was last seen open)
+	 * and the engine holds none, with no close on record, as after a
+	 * restored backup or a replaced engine database. A missing channel has
+	 * no `state`, its balances are the last known, and it is not live.
+	 */
+	engine: 'held' | 'absent' | 'missing';
+	/**
+	 * True once the open is past its point of no return, and only then: the
+	 * engine holds the peer's signature on the first commitment, so the
+	 * funding transaction may be published. From then on `cancelChannel`
+	 * refuses and the inputs stay reserved until the chain resolves them.
+	 *
+	 * It does not say that this wallet signed the funding transaction. The
+	 * wallet signs earlier, and that binds nothing: the peer is shown the
+	 * transaction without its witnesses, so until it signs a commitment
+	 * nobody else can publish it, and the open can still be cancelled and
+	 * its inputs released. For an open the peer funds, the point is this
+	 * node's own signature on the peer's commitment.
+	 */
+	signed: boolean;
+	/** True once the peer's signature on the first commitment is held. */
+	committed: boolean;
+	/** True once the funding has confirmed and its proofs are stored. */
+	confirmed: boolean;
+	/** The funding transaction's ID, once this wallet or the engine has the transaction. */
+	fundingTxid?: string;
+	/** The engine's channel state word. Set only while `engine` is `held`, or of a closed channel. */
+	state?: string;
+	fundingSatoshis: bigint;
+	/** What the peer has to keep on its side, once the engine has the channel. */
+	reserveSatoshis?: bigint;
+	/**
+	 * The assets the channel was funded with. `local` and `remote` are set
+	 * for a channel of one asset; a channel of several reports its balances
+	 * in `localAssetBalance` and `remoteAssetBalance` only.
+	 */
+	assets: {
+		assetId: Buffer;
+		amount: bigint;
+		local?: bigint;
+		remote?: bigint;
+	}[];
+	groupKey?: Buffer;
+	decimalDisplay: number;
+	/** Asset units on this wallet's side. Of a closed or missing channel, the last known. */
+	localAssetBalance: bigint;
+	remoteAssetBalance: bigint;
+	/** Local units held for payments that are not in the channel yet. */
+	reserved: bigint;
+	/**
+	 * The Bitcoin one asset payment carries, in satoshis. A payment that
+	 * settles moves it from the payer's side of the channel to the payee's
+	 * for good, so a side can run out of Bitcoin to pay with while it still
+	 * holds units. Set, with the four fields below, while the engine holds
+	 * the channel open.
+	 */
+	carrierSatoshis?: bigint;
+	/**
+	 * The Bitcoin this side can send: its balance less its reserve and,
+	 * when it funded the channel, the commitment fee, as the engine counts
+	 * it. Absent when the engine does not say.
+	 */
+	spendableSatoshis?: bigint;
+	/**
+	 * How many more payments this side's Bitcoin carries, one after
+	 * another: `spendableSatoshis` over `carrierSatoshis`. At 0,
+	 * `payInvoice` refuses with `ERR_BEIGNET_LN_CARRIER_UNFUNDED` whatever
+	 * units the side holds, until a payment comes in.
+	 */
+	sendablePayments?: number;
+	/**
+	 * The Bitcoin the peer's side can send, from the commitment this node
+	 * holds: its balance less the reserve asked of it. An upper bound for a
+	 * peer that funded the channel, which also pays the commitment fee.
+	 */
+	peerSpendableSatoshis?: bigint;
+	/**
+	 * How many more payments the peer's Bitcoin carries to this wallet. At
+	 * 0, `createInvoice` refuses with
+	 * `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`, until a payment goes out.
+	 */
+	receivablePayments?: number;
+	/**
+	 * How many ends of the channel's asset HTLCs the node holds that this
+	 * wallet has not taken yet. Absent when there are none, and when the
+	 * node does not say. It is above zero for a moment whenever an HTLC
+	 * ends; a number that stays or grows means the ends are not being
+	 * taken. Above 1,000 the node sends no further asset payment over the
+	 * channel (`ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED`) and fails back what
+	 * the peer offers.
+	 */
+	undeliveredOutcomes?: number;
+	/**
+	 * Set from the moment an open this wallet began selects its inputs until
+	 * its funding has confirmed: the wallet's on-chain records still list
+	 * those inputs, unspent, with this name as their `reservedBy`. They are
+	 * the units of `fundingInputs`, which this entry's local balance and the
+	 * change of the funding come out of, so they are counted once.
+	 */
+	fundingReservation?: string;
+	fundingInputs?: { assetId: Buffer; amount: bigint }[];
+	/**
+	 * `none` while the channel is open, `pending` from its close until every
+	 * asset of this wallet's is back in its on-chain records, then `complete`.
+	 */
+	recovery: 'none' | 'pending' | 'complete';
+	error?: string;
+}
+
+export interface AssetFundingQuote {
+	/** An estimate of the funding transaction's miner fee. Nothing is selected. */
+	feeSatoshis: bigint;
+	vsize: number;
+	/** What the engine asks the peer to keep on its side of such a channel. */
+	reserveSatoshis: bigint;
+}
+
+export interface AssetInvoiceQuoteView {
+	quoteId: Buffer;
+	peer: Buffer;
+	assetAmount: bigint;
+	milliSatoshi: bigint;
+	/** Asset units per bitcoin, as in the price messages. */
+	assetRate: rfq.FixedPoint;
+	/** Unix seconds. */
+	expiresAt: bigint;
+	/** False when the rate is the nominal one a wallet gives that sets no price. */
+	priced: boolean;
+}
+
+export interface AssetInvoiceView {
+	bolt11: string;
+	paymentHash: Buffer;
+	assetAmount: bigint;
+	milliSatoshi: bigint;
+	expiresAt: bigint;
+}
+
+export interface AssetInvoiceStatusView {
+	paymentHash: Buffer;
+	/** The amount invoiced. */
+	assetAmount: bigint;
+	/**
+	 * The units actually received: the sum over the HTLCs that settled the
+	 * invoice, 0 while none has. It can be one unit under `assetAmount`
+	 * where the rate rounds a payer down, and never less.
+	 */
+	receivedAssetAmount: bigint;
+	milliSatoshi: bigint;
+	expiresAt: bigint;
+	status: 'open' | 'paid' | 'expired';
+	/** As the engine keeps them, while it keeps the invoice. */
+	bolt11?: string;
+	description?: string;
+}
+
+export interface AssetPaymentQuoteView extends AssetInvoiceQuoteView {
+	paymentHash: Buffer;
+	channelId: Buffer;
+	feeMsat: bigint;
+}
+
+export interface AssetPaymentView {
+	paymentHash: Buffer;
+	assetAmount: bigint;
+	/**
+	 * `complete` only with the preimage, or with the engine's word that the
+	 * HTLC of this try was fulfilled. `failed` only when the engine reported
+	 * the failure of this very try. Otherwise `pending`, however long.
+	 */
+	status: 'pending' | 'complete' | 'failed';
+	/** Which try at this payment hash the record stands for: 1 for the first. */
+	attempt: number;
+	/** The channel the try left on. */
+	channelId: Buffer;
+	/** The HTLC the try left as, on `channelId`. */
+	htlcId?: bigint;
+	feeMsat?: bigint;
+	failure?: string;
+	/** The proof of payment, once the engine gave it. */
+	preimage?: Buffer;
+	/**
+	 * True on a failed try that was recorded and never sent: the node found,
+	 * when it was restored, that the HTLC had never entered the channel.
+	 * Nothing left the wallet, and the invoice can be paid again.
+	 */
+	neverSent?: true;
+	/**
+	 * True on a pending payment the engine has no record of, while the
+	 * channel holds no HTLC of it: the engine forgets a payment that ended a
+	 * day after its end, so nothing can say any more how this one ended. It
+	 * may have been paid. The record stays pending, and this wallet never
+	 * hands the invoice to the engine again.
+	 */
+	engineHasNoRecord?: true;
+	/**
+	 * The engine took this try and did not confirm that it left with its
+	 * asset records. `payInvoice` rejected with
+	 * `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`; the record is kept because the
+	 * engine holds a payment under the hash. Its units are not known to
+	 * have left, whatever its status.
+	 */
+	assetRecordsUnconfirmed?: true;
+}
+
+/**
+ * The most one payment can move of an asset. A payment goes over one
+ * channel, so each number is that of the best single channel.
+ */
+export interface AssetPaymentLimit {
+	/** Set for an asset with no group. */
+	assetId?: Buffer;
+	/** Set for the assets of a group, which one channel carries together. */
+	groupKey?: Buffer;
+	maxSend: bigint;
+	maxReceive: bigint;
+	sendChannelId?: Buffer;
+	receiveChannelId?: Buffer;
+}
+
+interface Destination {
+	version: 1;
+	pendingChannelId: string;
+	/** Internal key of the wallet's own taproot address for the Bitcoin payout. */
+	btc: string;
+	anchor: tapgarden.KeyRecord;
+	scripts: { assetId: string; key: tapgarden.KeyRecord }[];
+}
+
+/** What is known of a channel when it was last looked at. */
+interface LastSeen {
+	version: 1;
+	pendingChannelId: string;
+	peer: string;
+	initiator: boolean;
+	fundingSatoshis: string;
+	reserveSatoshis?: string;
+	fundingTxid?: string;
+	assets: { assetId: string; amount: string }[];
+	groupKey?: string;
+	decimalDisplay: number;
+	local: string;
+	remote: string;
+	state: string;
+}
+
+interface InvoiceQuoteRow {
+	peer: string;
+	asset: { assetId?: string; groupKey?: string };
+	amount: string;
+	expiresAt: string;
+}
+
+interface PayQuoteRow {
+	invoice: string;
+	asset: { assetId?: string; groupKey?: string };
+	channelId: string;
+	amountMsat?: string;
+	paymentHash: string;
+	assetAmount: string;
+	expiresAt: string;
+}
+
+const prefix = 'tap/channel/v1/';
+const keyRecord = (key: keychain.KeyDescriptor): tapgarden.KeyRecord => ({
+	pubKey: key.pubKey.toString('hex'),
+	...key.locator
+});
+const descriptor = (key: tapgarden.KeyRecord): keychain.KeyDescriptor => ({
+	pubKey: Buffer.from(key.pubKey, 'hex'),
+	locator: { family: key.family, index: key.index }
+});
+const hex = (bytes: Buffer): string => bytes.toString('hex');
+const unhex = (text: string): Buffer => Buffer.from(text, 'hex');
+const displayTxid = (hash: Buffer): string =>
+	Buffer.from(hash).reverse().toString('hex');
+const fundingPhases: readonly lightning.FundingPhase[] = [
+	'funding-created',
+	'committed',
+	'broadcasting',
+	'broadcast',
+	'active'
+];
+/** Phases of an open that is neither over nor running as a channel. */
+const pendingPhases: readonly lightning.FundingPhase[] = [
+	'receiving',
+	'awaiting-ack',
+	'accepted',
+	'negotiated',
+	'funding-created',
+	'committed',
+	'broadcasting',
+	'broadcast'
+];
+const { CLOSED, FORCE_CLOSED, NEGOTIATING_CLOSING, NORMAL, SHUTTING_DOWN } =
+	native.channel.ChannelState;
+/**
+ * The engine's name for a channel it holds as failed: the peer answered
+ * with an error, as one that no longer knows the channel does.
+ */
+const ERRORED = 'ERRORED';
+const closingStates: readonly string[] = [
+	SHUTTING_DOWN,
+	NEGOTIATING_CLOSING,
+	CLOSED,
+	FORCE_CLOSED
+];
+/** What the funding wallet refuses a fee above `maxFee` with, before it signs. */
+const FEE_ABOVE_LIMIT = 'ERR_WALLET_FEE_ABOVE_LIMIT';
+const fail = (
+	message: string,
+	code: BeignetLightningErrorCode = BeignetLightningErrorCode.Funding
+): never => refuse(code, message);
+/** The reason a flow carries when the host itself gave the open up. */
+const CANCELLED = 'cancelled';
+/** The phases in which the peer's commitment is on record with the flow. */
+const committedPhases: readonly lightning.FundingPhase[] = [
+	'committed',
+	'broadcasting',
+	'broadcast',
+	'active'
+];
+const message = (error: unknown): string =>
+	error instanceof Error ? error.message : String(error);
+const codeOf = (error: unknown): unknown => (error as { code?: unknown })?.code;
+/**
+ * Every code `payInvoice` rejects with. Each means that no HTLC left this
+ * wallet: once a payment is handed to the engine, `payInvoice` resolves.
+ */
+export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
+	BeignetLightningErrorCode.Unsupported,
+	BeignetLightningErrorCode.NotReady,
+	BeignetLightningErrorCode.Invalid,
+	BeignetLightningErrorCode.UnknownChannel,
+	BeignetLightningErrorCode.NoQuote,
+	BeignetLightningErrorCode.QuoteExpired,
+	BeignetLightningErrorCode.PriceBound,
+	BeignetLightningErrorCode.SpendingLimit,
+	BeignetLightningErrorCode.ServiceDraining,
+	BeignetLightningErrorCode.InsufficientOutbound,
+	BeignetLightningErrorCode.CarrierUnfunded,
+	BeignetLightningErrorCode.PeerOffline,
+	BeignetLightningErrorCode.BadInvoice,
+	BeignetLightningErrorCode.InvoiceExpired,
+	BeignetLightningErrorCode.AmountRequired,
+	BeignetLightningErrorCode.AlreadyPaid,
+	BeignetLightningErrorCode.PaymentUnsupported,
+	BeignetLightningErrorCode.OutcomesUndelivered,
+	BeignetLightningErrorCode.Payment
+];
+const specifierRow = (
+	asset: rfq.AssetSpecifier
+): { assetId?: string; groupKey?: string } =>
+	asset.groupKey
+		? { groupKey: hex(asset.groupKey) }
+		: { assetId: hex(asset.assetId!) };
+const specifierOf = (row: {
+	assetId?: string;
+	groupKey?: string;
+}): rfq.AssetSpecifier =>
+	row.groupKey
+		? { groupKey: unhex(row.groupKey) }
+		: { assetId: unhex(row.assetId!) };
+
+/**
+ * The policy of a wallet that takes any channel a peer pays for: a peer may
+ * open a channel while fewer than `maxPending` opens from peers are under
+ * way. The opener funds the whole channel, so accepting costs nothing, and
+ * the proposal reaches this hook only after the peer's assets were verified
+ * against their full history.
+ */
+export const userNodeAcceptIncoming =
+	(
+		pending: () => readonly lightning.FundingSnapshot[],
+		maxPending = 4
+	): ((proposal: lightning.IncomingFundingProposal) => boolean) =>
+	(proposal) =>
+		pending().filter(
+			(flow) =>
+				!flow.initiator &&
+				pendingPhases.includes(flow.phase) &&
+				!flow.terms.pendingChannelId.equals(proposal.pendingChannelId)
+		).length < maxPending;
+
+/**
+ * Asset channels of one wallet on one Lightning node: opens and closes, the
+ * proofs of a confirmed funding, invoices and payments, and the recovery of
+ * assets after a close. Built by `createAssetLightningHost(...).start()`.
+ *
+ * Ids, keys and hashes are Buffers, amounts of an asset, sats and
+ * millisatoshis are bigint, and a time is unix seconds as a bigint.
+ */
+export class AssetLightningService {
+	/** The engine hooks that need this service. The host calls them while it runs. */
+	readonly hooks: Pick<
+		IAuxiliaryChannelConfig,
+		'resolveIncoming' | 'beforeAccept' | 'beforeFundingCreated' | 'onAccepted'
+	>;
+	/**
+	 * Brings the assets of closed channels back into the wallet: one look at
+	 * the chain for each close and sweep on record, completing and importing
+	 * the proofs of those that confirmed. Run it on each new block.
+	 */
+	readonly recovery: {
+		resume(channelId?: Buffer): Promise<AssetRecoveryReport[]>;
+	};
+	private readonly funding: lightning.FundingController;
+	private readonly fundingWallet: lightning.FundingWallet;
+	private readonly recoveryService: AssetRecoveryService;
+	private readonly transport: BeignetFundingTransport;
+	private readonly outgoing = new Map<string, Promise<Buffer>>();
+	private readonly confirming = new Map<string, Promise<void>>();
+	/** Opens the host gave up, by pending channel ID: they stop at their next step. */
+	private readonly cancelled = new Set<string>();
+	private readonly watching = new Set<string>();
+	/** Releases under way, by pending channel ID: one at a time for an open. */
+	private readonly releasing = new Map<string, Promise<unknown>>();
+	/** Channels a close was asked for here, until the engine says so itself. */
+	private readonly closing = new Set<string>();
+	private readonly noted = new Set<string>();
+	private recoveryKnown?: Map<string, AssetChannelView['recovery']>;
+	private readonly now: () => bigint;
+	private stopped = false;
+
+	constructor(
+		private readonly node: IAssetNode,
+		private readonly wallet: AssetLightningWallet,
+		private readonly store: lightning.LightningStore,
+		private readonly payments: AssetPayments,
+		private readonly options: AssetLightningStartOptions,
+		private readonly onClose: () => void = () => undefined
+	) {
+		this.now =
+			options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)));
+		this.transport = new BeignetFundingTransport(node);
+		const accept =
+			options.acceptIncoming ??
+			userNodeAcceptIncoming(() => this.funding.list());
+		this.funding = new lightning.FundingController({
+			store,
+			transport: this.transport,
+			now: this.now,
+			verification: this.verification(),
+			acceptIncoming: async (
+				offered
+			): Promise<false | lightning.IncomingFundingAcceptance> => {
+				// One asset ID a channel: said before the wallet's policy is
+				// asked, and long before anything of the channel exists.
+				if (offered.assets.length !== 1) {
+					this.options.onError?.(
+						new TapError(
+							BeignetLightningErrorCode.ChannelAssets,
+							`a peer proposed a channel of ${offered.assets.length} asset IDs, and a channel holds units of one`
+						)
+					);
+					return false;
+				}
+				// A channel of a grouped asset is a channel of its group, on
+				// this side as on the side that funds it. The asset and its
+				// group were verified before this is asked.
+				const group = offered.outputs[0]?.groupKey?.groupPubKey;
+				const proposal = group
+					? { ...offered, groupKey: Buffer.from(group) }
+					: offered;
+				// A peer that proposes again may be asking again for an open
+				// it lost: what an earlier proposal of it left behind here is
+				// ended, so the two are not listed side by side. Not waited
+				// for: the controller is in the middle of this proposal.
+				void this.endStale(offered).catch((error) =>
+					this.options.onError?.(error)
+				);
+				if (!(await accept(proposal))) return false;
+				const features = this.findChannel(proposal.pendingChannelId)
+					? lightning.negotiateAssetFeatures(
+							node.getPeerCustomRecords(hex(proposal.peer))
+						)
+					: this.requirePeer(proposal.peer);
+				await this.prepareDestination(
+					proposal.pendingChannelId,
+					proposal.assets
+				);
+				return {
+					stxo: features.stxo,
+					spender: features.spender,
+					...(group ? { groupKey: Buffer.from(group) } : {})
+				};
+			},
+			onError: (error): void => this.options.onError?.(error)
+		});
+		this.funding.start();
+		this.fundingWallet = new lightning.FundingWallet({
+			funding: this.funding,
+			stateStore: store,
+			keyRing: wallet.keys,
+			signer: wallet.keys,
+			wallet: wallet.anchor,
+			chain: wallet.chain,
+			stores: wallet.stores,
+			verifierContext: wallet.freighter.verifierContext(),
+			lock: wallet.lock,
+			network: wallet.network,
+			// Before anything is signed or offered: a funding with an input
+			// that is no witness spend could not be shown to the node without
+			// a witness, so it is given back and the open refused.
+			checkFunded: (funded): void => {
+				fundingPrevoutScripts(funded.psbt, funded.template.tx.txIn);
+			}
+		});
+		const allocations = wallet.anchor.noAssetAllocations?.bind(wallet.anchor);
+		const recovery: AssetRecoveryOptions = {
+			node,
+			chain: wallet.chain,
+			freighter: wallet.freighter,
+			stores: wallet.stores,
+			store,
+			verifier: wallet.freighter.verifierContext(),
+			getTransaction: wallet.chain.getTransaction?.bind(wallet.chain),
+			noAssetAllocations: allocations
+				? async (transaction): Promise<tapsend.Allocation[]> =>
+						allocations(transaction)
+				: undefined,
+			resolveOwnership: async (
+				channelId,
+				assetId,
+				scriptKey,
+				anchorKey
+			): Promise<tapfreighter.Ownership | undefined> =>
+				this.ownership(channelId, assetId, scriptKey, anchorKey),
+			onError: (_id, error): void => this.options.onError?.(error)
+		};
+		this.recoveryService = new AssetRecoveryService(recovery);
+		this.recovery = {
+			resume: (channelId): Promise<AssetRecoveryReport[]> =>
+				this.recover(channelId)
+		};
+		node.on('channel:opening', this.opening);
+		node.on('channel:voided', this.voided);
+		this.hooks = {
+			resolveIncoming: (peer, id): IAuxiliaryFundingDescriptor | undefined => {
+				const state = this.flow(id);
+				if (
+					this.stopped ||
+					!state ||
+					state.initiator ||
+					!state.terms.peer.equals(unhex(peer)) ||
+					state.phase !== 'accepted'
+				)
+					return undefined;
+				return this.fundingDescriptor(state);
+			},
+			beforeAccept: (channel, peer): Promise<void> =>
+				this.negotiate(channel, peer),
+			beforeFundingCreated: async (channel, peer): Promise<void> => {
+				this.active();
+				const id = channel.getFullState().temporaryChannelId;
+				await this.funding.waitForPhase(id, fundingPhases, 115_000);
+				const state = this.funding.get(id);
+				if (!state.terms.peer.equals(unhex(peer)))
+					fail('the peer of the asset funding changed');
+				this.node.setAuxiliaryFundingData(peer, id, this.channelData(state));
+			},
+			onAccepted: (channel, peer): void => {
+				void this.negotiate(channel, peer)
+					.then(() =>
+						this.finishOutgoing(channel.getFullState().temporaryChannelId)
+					)
+					.catch((error) => this.options.onError?.(error));
+			}
+		};
+	}
+
+	private verification(
+		histories?: Map<string, proof.File>,
+		groups?: proof.File[]
+	): lightning.FundingVerification {
+		const resolver = this.options.groupProofResolver;
+		return {
+			context: this.wallet.freighter.verifierContext(),
+			fetchProvenance: histories
+				? async (input: proof.Proof): Promise<proof.File> =>
+						histories.get(lightning.fundingInputKey(input)) ??
+						fail('the stored provenance of a funding input is missing')
+				: this.options.fetchProvenance,
+			// Asked only for a group nothing at hand vouches for.
+			resolveGroupProof: async (key: Buffer): Promise<proof.File> => {
+				if (!resolver)
+					return refuse(
+						BeignetLightningErrorCode.GroupProof,
+						`the group ${hex(key)} of a funding asset is not known to this wallet, and no groupProofResolver was given to fetch its first issuance`
+					);
+				let file: Buffer;
+				try {
+					file = await resolver(hex(key));
+				} catch (error) {
+					return refuse(
+						BeignetLightningErrorCode.GroupProof,
+						`the first issuance of the group ${hex(key)} could not be fetched`,
+						error
+					);
+				}
+				return proof.decodeFile(file);
+			},
+			...(groups ? { groupProofs: groups } : {})
+		};
+	}
+
+	private emit(event: AssetLightningEvent): void {
+		const listener = this.options.onEvent;
+		if (!listener) return;
+		setImmediate(() => {
+			try {
+				listener(event);
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		});
+	}
+
+	/** Says that an open or a channel changed, with the phase it is in now. */
+	private announce(
+		id: Buffer,
+		extra: { phase?: 'cancelled' | 'closing'; error?: string } = {}
+	): void {
+		const phase = extra.phase ?? this.flow(id)?.phase;
+		const channelId = this.findChannel(id)?.getFullState().channelId;
+		this.emit({
+			type: 'channel',
+			pendingChannelId: Buffer.from(id),
+			...(channelId ? { channelId: Buffer.from(channelId) } : {}),
+			...(phase ? { phase } : {}),
+			...(extra.error ? { error: extra.error } : {})
+		});
+	}
+
+	/**
+	 * The ends of asset HTLCs the node reported that could not be applied
+	 * to what is on record here: each was taken, so the node does not hold
+	 * it, and nothing was ended on it. Oldest first, the latest 256. Each is
+	 * also said to `onError` when it is taken.
+	 */
+	unmatchedOutcomes(): UnmatchedOutcome[] {
+		return this.payments.unmatchedOutcomes();
+	}
+
+	/**
+	 * Says the end of an asset HTLC to the host. The payment's own record
+	 * already has it: the host object wrote it down as the engine reported
+	 * it, with or without a service. Only the end of the try a record stands
+	 * for is said: the late end of an earlier try is not this payment's.
+	 */
+	htlcResolved(outcome: AssetHtlcOutcome): void {
+		if (this.stopped) return;
+		try {
+			// The balances as they stand now, for the list once the engine
+			// drops the channel.
+			const info = this.node.getAuxiliaryChannelInfo(outcome.channelId);
+			if (info) this.remember(info);
+		} catch (error) {
+			this.options.onError?.(error);
+		}
+		if (outcome.direction === 'sent') {
+			try {
+				const row = this.sent.get(outcome.paymentHash);
+				if (row && SentPayments.belongs(row, outcome))
+					this.sayPayment(outcome.paymentHash);
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		} else if (outcome.outcome === 'settled') {
+			try {
+				const invoice = this.payments.invoices.get(outcome.paymentHash);
+				if (invoice)
+					this.emit({
+						type: 'invoice',
+						paymentHash: outcome.paymentHash,
+						status: 'paid',
+						assetAmount: invoice.amount,
+						receivedAssetAmount: this.payments.receivedUnits(
+							outcome.paymentHash
+						),
+						channelId: outcome.channelId
+					});
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		}
+	}
+
+	/** The payment rows, which the host object keeps. */
+	private get sent(): SentPayments {
+		return this.payments.sent;
+	}
+
+	/** Says the end of a payment, when its record has one. */
+	private sayPayment(paymentHash: Buffer): void {
+		const view = this.payment(paymentHash);
+		if (view && view.status !== 'pending')
+			this.emit({
+				type: 'payment',
+				paymentHash,
+				attempt: view.attempt,
+				status: view.status,
+				assetAmount: view.assetAmount,
+				channelId: view.channelId,
+				...(view.feeMsat === undefined ? {} : { feeMsat: view.feeMsat }),
+				...(view.failure ? { failure: view.failure } : {})
+			});
+	}
+
+	private active(): void {
+		if (this.stopped)
+			fail(
+				'the asset Lightning service was closed',
+				BeignetLightningErrorCode.NotReady
+			);
+	}
+
+	private flow(id: Buffer): lightning.FundingSnapshot | undefined {
+		return this.funding
+			.list()
+			.find((flow) => flow.terms.pendingChannelId.equals(id));
+	}
+
+	private walletFlow(id: Buffer): lightning.FundingWalletSnapshot | undefined {
+		return this.fundingWallet
+			.list()
+			.find((flow) => flow.terms.pendingChannelId.equals(id));
+	}
+
+	private read(key: string): string | undefined {
+		return this.store.transaction((tx) => tx.get(prefix + key));
+	}
+
+	private row<T>(key: string): T | undefined {
+		const raw = this.read(key);
+		if (raw === undefined) return undefined;
+		try {
+			return JSON.parse(raw) as T;
+		} catch {
+			return undefined;
+		}
+	}
+
+	private write(key: string, value: unknown): void {
+		const text = JSON.stringify(value);
+		this.store.transaction((tx) => {
+			if (tx.get(prefix + key) !== text) tx.put(prefix + key, text);
+		});
+	}
+
+	private registerDestination(id: Buffer, channelId: Buffer): void {
+		this.store.transaction((tx) => {
+			const key = prefix + 'channel/' + hex(channelId),
+				previous = tx.get(key),
+				historyKey = prefix + 'destinations/' + hex(channelId);
+			const history = JSON.parse(tx.get(historyKey) ?? '[]') as string[];
+			tx.put(
+				historyKey,
+				JSON.stringify([
+					...new Set([...history, ...(previous ? [previous] : []), hex(id)])
+				])
+			);
+			tx.put(key, hex(id));
+		});
+	}
+
+	/** The wallet's keys for an output of a closed channel, when it is one of ours. */
+	private ownership(
+		channelId: Buffer,
+		assetId: Buffer,
+		scriptKey: Buffer,
+		anchorKey: Buffer
+	): tapfreighter.Ownership | undefined {
+		const ids = this.store.transaction((tx) => {
+			const current = tx.get(prefix + 'channel/' + hex(channelId));
+			const history = JSON.parse(
+				tx.get(prefix + 'destinations/' + hex(channelId)) ?? '[]'
+			) as string[];
+			return [...new Set([...(current ? [current] : []), ...history])];
+		});
+		for (const pending of ids) {
+			const destination = this.destination(unhex(pending));
+			const script = destination.scripts.find(
+				(item) => item.assetId === hex(assetId)
+			);
+			if (
+				script &&
+				tapgarden.bip86ScriptKey(unhex(script.key.pubKey)).equals(scriptKey) &&
+				unhex(destination.anchor.pubKey).equals(anchorKey)
+			)
+				return {
+					scriptKey: descriptor(script.key),
+					anchorKey: descriptor(destination.anchor)
+				};
+		}
+		return undefined;
+	}
+
+	private destination(id: Buffer): Destination {
+		const value = this.row<Destination>('destination/' + hex(id));
+		if (!value) return fail('the channel has no stored close destination');
+		if (
+			value.version !== 1 ||
+			value.pendingChannelId !== hex(id) ||
+			typeof value.btc !== 'string' ||
+			!value.scripts?.length
+		)
+			return fail('the stored close destination does not read back');
+		return value;
+	}
+
+	/**
+	 * Derives, once per channel and before anything is negotiated, the keys a
+	 * close pays to: the wallet's own taproot key for the Bitcoin, and keys
+	 * of the asset key ring for the anchor and each asset.
+	 */
+	private async prepareDestination(
+		id: Buffer,
+		balances: readonly lightning.AssetBalance[]
+	): Promise<void> {
+		if (this.read('destination/' + hex(id)) !== undefined) {
+			const value = this.destination(id);
+			if (
+				value.scripts
+					.map((item) => item.assetId)
+					.sort()
+					.join(',') !==
+				balances
+					.map((item) => hex(item.assetId))
+					.sort()
+					.join(',')
+			)
+				fail('the assets of the pending channel changed');
+			return;
+		}
+		const derive = async (): Promise<tapgarden.KeyRecord> =>
+			keyRecord(
+				await this.wallet.keys.deriveNextKey(
+					tapgarden.TAPROOT_ASSETS_KEY_FAMILY
+				)
+			);
+		const destination: Destination = {
+			version: 1,
+			pendingChannelId: hex(id),
+			btc: hex(await this.wallet.anchor.taprootInternalKey()),
+			anchor: await derive(),
+			scripts: []
+		};
+		for (const balance of balances)
+			destination.scripts.push({
+				assetId: hex(balance.assetId),
+				key: await derive()
+			});
+		this.store.transaction((tx) => {
+			const key = prefix + 'destination/' + hex(id);
+			if (tx.get(key) === undefined) tx.put(key, JSON.stringify(destination));
+		});
+	}
+
+	private shutdown(id: Buffer): tapchannelmsg.AuxShutdownMsg {
+		const value = this.destination(id);
+		return {
+			btcInternalKey: unhex(value.btc),
+			assetInternalKey: unhex(value.anchor.pubKey),
+			scriptKeys: new Map(
+				value.scripts.map((item) => [
+					item.assetId,
+					tapgarden.bip86ScriptKey(unhex(item.key.pubKey))
+				])
+			)
+		};
+	}
+
+	private channelData(state: lightning.FundingSnapshot): Buffer {
+		return encodeAssetFunding({
+			channel: {
+				fundedAssets: state.fundingOutputs,
+				decimalDisplay: state.terms.decimalDisplay ?? 0,
+				groupKey: state.terms.groupKey
+			},
+			destination: this.shutdown(state.terms.pendingChannelId),
+			stxo: state.terms.stxo,
+			spender: state.terms.spender
+		});
+	}
+
+	private fundingDescriptor(
+		state: lightning.FundingSnapshot
+	): IAuxiliaryFundingDescriptor {
+		if (!state.fundingRoot)
+			return fail('the peer has not accepted the funding assets');
+		const amount = lightning.sumAssetBalances(state.terms.assets);
+		return {
+			temporaryChannelId: state.terms.pendingChannelId,
+			fundingTaprootMerkleRoot: state.fundingRoot,
+			channelData: this.channelData(state),
+			localBalance: state.initiator ? amount : 0n,
+			remoteBalance: state.initiator ? 0n : amount
+		};
+	}
+
+	/** Binds the asset funding to the keys the two nodes agreed for the channel. */
+	private async negotiate(channel: IAssetChannel, peer: string): Promise<void> {
+		this.active();
+		const state = channel.getFullState();
+		const id = state.temporaryChannelId,
+			flow = this.funding.get(id);
+		if (!flow.terms.peer.equals(unhex(peer)))
+			fail('the peer of the channel is not the peer of its asset funding');
+		try {
+			await this.options.validateAcceptedChannel?.({
+				peer: unhex(peer),
+				temporaryChannelId: Buffer.from(id),
+				initiator: flow.initiator,
+				localConfig: { ...state.localConfig },
+				remoteConfig: { ...state.remoteConfig }
+			});
+		} catch (error) {
+			await this.funding.failNegotiation(id, message(error));
+			throw error;
+		}
+		const pubkeys = channel.getFundingPubkeys();
+		if (!pubkeys || !flow.fundingRoot)
+			return fail('the funding keys or the asset root are missing');
+		const script = scripts().createTaprootFundingScript(
+			pubkeys.local,
+			pubkeys.remote,
+			undefined,
+			flow.fundingRoot
+		);
+		await this.funding.markNegotiated(id, {
+			fundingInternalKey: Buffer.concat([Buffer.from([2]), script.internalKey]),
+			fundingScript: script.p2trOutput,
+			channelData: Buffer.from(
+				JSON.stringify({
+					version: 1,
+					localFundingKey: hex(pubkeys.local),
+					remoteFundingKey: hex(pubkeys.remote),
+					fundingSatoshis: state.fundingSatoshis.toString()
+				})
+			)
+		});
+	}
+
+	private findChannel(id: Buffer): IAssetChannel | undefined {
+		return (
+			this.node
+				.listChannels()
+				.map((info) => this.node.getRawChannel(info.channelId))
+				.find((channel) =>
+					channel?.getFullState().temporaryChannelId.equals(id)
+				) ?? undefined
+		);
+	}
+
+	/** The Bitcoin side of an open channel, as its view says it. */
+	private bitcoinOf(
+		info: IAuxiliaryChannelInfo
+	): Pick<
+		AssetChannelView,
+		| 'carrierSatoshis'
+		| 'spendableSatoshis'
+		| 'sendablePayments'
+		| 'peerSpendableSatoshis'
+		| 'receivablePayments'
+	> {
+		const side = this.payments.bitcoinSide(info);
+		return {
+			carrierSatoshis: side.carrierMsat / 1000n,
+			...(side.spendableMsat === undefined
+				? {}
+				: {
+						spendableSatoshis: side.spendableMsat / 1000n,
+						sendablePayments: Number(side.spendableMsat / side.carrierMsat)
+					}),
+			...(side.peerSpendableMsat === undefined
+				? {}
+				: {
+						peerSpendableSatoshis: side.peerSpendableMsat / 1000n,
+						receivablePayments: Number(
+							side.peerSpendableMsat / side.carrierMsat
+						)
+					})
+		};
+	}
+
+	private connected(peer: Buffer): boolean {
+		const key = hex(peer);
+		return this.node
+			.listPeers()
+			.some((item) => item.pubkey === key && !!item.remoteInit);
+	}
+
+	/** Refuses while the engine says it turned down the fee policy it was given. */
+	private requireFeePolicy(): void {
+		let refusal: Error | undefined;
+		try {
+			const status = this.node.getFixedOutputFeeStatus?.();
+			if (status && !status.available) refusal = status.error;
+		} catch {
+			// A read that failed refuses nothing: the engine says so itself
+			// when it is asked to open.
+			return;
+		}
+		if (refusal)
+			refuse(
+				BeignetLightningErrorCode.FeePolicyRefused,
+				`the engine refused its fee policy and opens no asset channel: ${message(
+					refusal
+				)}`,
+				refusal
+			);
+	}
+
+	/** A refusal that is this node's own, with the engine's reason kept. */
+	private unavailable(reason: string, cause?: unknown): never {
+		throw new TapError(
+			BeignetLightningErrorCode.ModeUnavailable,
+			`this node opens no asset channel with the peer: ${reason}`,
+			{ ...(cause === undefined ? {} : { cause }), details: { reason } }
+		);
+	}
+
+	/**
+	 * The features agreed with a connected peer that takes asset channels.
+	 * What this node lacks is said as this node's, with the engine's reason,
+	 * and never as the peer's.
+	 */
+	private requirePeer(peer: Buffer): lightning.AssetChannelFeatures {
+		if (!this.connected(peer))
+			fail('the peer is not connected', BeignetLightningErrorCode.PeerOffline);
+		const said = this.advertisement();
+		if (said && !said.advertised)
+			this.unavailable(
+				said.reason ?? 'this node does not advertise asset channels'
+			);
+		let features: lightning.AssetChannelFeatures;
+		try {
+			features = lightning.negotiateAssetFeatures(
+				this.node.getPeerCustomRecords(hex(peer))
+			);
+		} catch (error) {
+			return refuse(
+				BeignetLightningErrorCode.PeerUnsupported,
+				'the peer does not take asset channels',
+				error
+			);
+		}
+		try {
+			this.node.getAuxiliaryHtlcMode(hex(peer));
+		} catch (error) {
+			// The peer's own asset features are in order: what the engine
+			// refuses here is not the peer's to answer for.
+			return this.unavailable(message(error), error);
+		}
+		return features;
+	}
+
+	/** Whether the peer is connected and its features allow an asset channel. */
+	peerSupports(peer: Buffer): boolean {
+		return this.peerRefusal(peer) === undefined;
+	}
+
+	/**
+	 * Why no asset channel can be opened with a peer now, or undefined when
+	 * one can. `code` tells whose refusal it is: the peer is not connected,
+	 * the peer takes no asset channels, or
+	 * `ERR_BEIGNET_LN_MODE_UNAVAILABLE` for a refusal of this node's own,
+	 * which has the engine's words in `reason` and is said to `onError`
+	 * once.
+	 */
+	peerRefusal(
+		peer: Buffer
+	): { code: string; message: string; reason?: string } | undefined {
+		this.active();
+		try {
+			this.requirePeer(peer);
+			return undefined;
+		} catch (error) {
+			const code = String(
+				codeOf(error) ?? BeignetLightningErrorCode.PeerUnsupported
+			);
+			const reason = (error as { details?: { reason?: unknown } }).details
+				?.reason;
+			if (code === BeignetLightningErrorCode.ModeUnavailable) {
+				const note = `mode:${hex(peer)}:${message(error)}`;
+				if (!this.noted.has(note)) {
+					this.noted.add(note);
+					this.options.onError?.(error);
+				}
+			}
+			return {
+				code,
+				message: message(error),
+				...(typeof reason === 'string' ? { reason } : {})
+			};
+		}
+	}
+
+	/**
+	 * What opening such a channel would cost in miner fee, from the asset
+	 * outputs the wallet holds now. Nothing is selected, reserved or written,
+	 * so the transaction an open builds can differ: `maxFee` bounds that one.
+	 */
+	/**
+	 * What one channel can be funded with, said before anything is derived,
+	 * reserved or funded: units of one asset ID, fungible, and of the group
+	 * the caller names when it names one. Returns the group of a grouped
+	 * asset, which its channel is then a channel of.
+	 */
+	private async channelAssets(
+		assets: readonly lightning.AssetBalance[],
+		named?: Buffer
+	): Promise<Buffer | undefined> {
+		if (assets?.length !== 1)
+			refuse(
+				BeignetLightningErrorCode.ChannelAssets,
+				`a channel holds units of one asset ID, and ${assets?.length ?? 0} were asked for`
+			);
+		if (named !== undefined && !(Buffer.isBuffer(named) && named.length === 33))
+			fail('groupKey must be a 33-byte key', BeignetLightningErrorCode.Invalid);
+		const id = hex(assets[0].assetId);
+		// Any record of the asset says what it is: its kind and its group
+		// are those of its issuance.
+		const record = (await this.wallet.stores.assets.listAssets()).find(
+			(item) => item.assetId === id
+		);
+		// The wallet has never held it: the funding says so itself.
+		if (!record) return named;
+		if (record.type !== taprootAsset.AssetType.Normal)
+			refuse(
+				BeignetLightningErrorCode.ChannelAssets,
+				'a channel holds a fungible asset, and this one is a collectible'
+			);
+		const group = record.groupKey ? unhex(record.groupKey) : undefined;
+		if (named && !group?.equals(named))
+			refuse(
+				BeignetLightningErrorCode.ChannelAssets,
+				group
+					? 'the asset is of another group than the one named'
+					: 'the asset is of no group, and a group was named'
+			);
+		return group;
+	}
+
+	async quoteFunding(request: {
+		assets: readonly lightning.AssetBalance[];
+		groupKey?: Buffer;
+		fundingSatoshis: bigint;
+		feeRate: number;
+	}): Promise<AssetFundingQuote> {
+		this.active();
+		if (
+			typeof request.fundingSatoshis !== 'bigint' ||
+			request.fundingSatoshis <= 0n ||
+			typeof request.feeRate !== 'number' ||
+			!Number.isFinite(request.feeRate) ||
+			request.feeRate <= 0 ||
+			!request.assets?.length
+		)
+			fail('invalid funding quote request', BeignetLightningErrorCode.Invalid);
+		await this.channelAssets(request.assets, request.groupKey);
+		const records = await this.wallet.stores.assets.listAssets();
+		const anchors = new Set<string>();
+		for (const wanted of request.assets) {
+			let remaining = wanted.amount;
+			const held = records
+				.filter(
+					(record) =>
+						record.assetId === hex(wanted.assetId) &&
+						!record.spent &&
+						!record.spentExternally &&
+						!record.reservedBy &&
+						!record.watchOnly
+				)
+				.sort((a, b) => (BigInt(a.amount) > BigInt(b.amount) ? -1 : 1));
+			for (const record of held) {
+				if (remaining <= 0n) break;
+				anchors.add(record.anchorOutPoint);
+				remaining -= BigInt(record.amount);
+			}
+			if (remaining > 0n)
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'the wallet does not hold that much of the asset unreserved'
+				);
+		}
+		// Taproot key spends for the asset anchors, two inputs of the Bitcoin
+		// wallet for the channel's sats and the fee, and three outputs: the
+		// channel, the asset change and the Bitcoin change.
+		const vsize = 11 + 58 * anchors.size + 2 * 68 + 3 * 43;
+		const reserve = request.fundingSatoshis / 100n;
+		return {
+			feeSatoshis: BigInt(Math.ceil(vsize * request.feeRate)),
+			vsize,
+			reserveSatoshis: reserve > 546n ? reserve : 546n
+		};
+	}
+
+	/**
+	 * Opens an asset channel under the ID the host chose, and resolves once
+	 * the open is past its point of no return and on record as such: the
+	 * peer signed the first commitment, the engine keeps the channel, and
+	 * the flow is stored as `committed`. From that write on a restart
+	 * carries the open on, so an open this call answered is not lost to a
+	 * crash. Calling it again with the same ID and terms carries the same
+	 * open on from where it stopped, with the inputs it already selected.
+	 *
+	 * An open that fails before the peer signed the first commitment is
+	 * cancelled here and its inputs released, whatever this wallet signed;
+	 * start again under a new ID. A process that stops before this call
+	 * answers leaves a flow `resume()` finds: it carries on one the engine
+	 * was not yet asked to open, and ends, with the reason, one the engine
+	 * had begun and no longer holds. Once the engine holds the peer's
+	 * signature nothing is released: `resume()` carries the open on, and
+	 * `channels()` shows it with `signed`.
+	 */
+	async openChannel(
+		request: OpenAssetChannel
+	): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> {
+		this.active();
+		const node = this.node;
+		const id = request.pendingChannelId;
+		if (!Buffer.isBuffer(id) || id.length !== 32)
+			fail(
+				'pendingChannelId must be 32 bytes',
+				BeignetLightningErrorCode.Invalid
+			);
+		const key = hex(id);
+		/** Stops the open at its next step once the host has given it up. */
+		const live = (): void => {
+			if (this.cancelled.has(key))
+				refuse(
+					BeignetLightningErrorCode.Cancelled,
+					'the channel open was cancelled'
+				);
+		};
+		live();
+		const existing = this.flow(id);
+		// An engine that refused its fee policy opens no asset channel: said
+		// before the peer is looked at and before anything is written.
+		if (!existing) this.requireFeePolicy();
+		// Before the peer is looked at, and before anything is written,
+		// derived, reserved or funded.
+		const group = existing
+			? existing.terms.groupKey
+			: await this.channelAssets(request.assets, request.groupKey);
+		live();
+		const features =
+			existing && this.findChannel(id)
+				? existing.terms
+				: this.requirePeer(request.peer);
+		const push = (request.pushMsat ?? 0n).toString();
+		this.store.transaction((tx) => {
+			const row = prefix + 'push/' + hex(id);
+			const previous = tx.get(row);
+			if (previous !== undefined && previous !== push)
+				fail('the push amount of the pending channel changed');
+			tx.put(row, push);
+		});
+		await this.prepareDestination(id, request.assets);
+		const terms: lightning.FundingTerms = existing?.terms ?? {
+			peer: request.peer,
+			pendingChannelId: id,
+			assets: request.assets,
+			expiresAt: this.now() + 1800n,
+			stxo: features.stxo,
+			spender: features.spender,
+			decimalDisplay: request.decimalDisplay,
+			groupKey: group
+		};
+		if (
+			!terms.peer.equals(request.peer) ||
+			!lightning
+				.encodeHtlc({ balances: [...terms.assets] })
+				.equals(lightning.encodeHtlc({ balances: [...request.assets] }))
+		)
+			fail('the terms of the pending channel changed');
+		const timeout = request.timeoutMs ?? 120_000;
+		try {
+			await this.fundingWallet.prepare({
+				terms,
+				feeRate: request.feeRate,
+				fundingSatoshis: request.fundingSatoshis,
+				...(request.maxFee === undefined ? {} : { maxFee: request.maxFee })
+			});
+			live();
+			await this.funding.waitForPhase(
+				id,
+				['accepted', 'negotiated', ...fundingPhases],
+				timeout
+			);
+			live();
+			this.announce(id);
+			if (!this.findChannel(id))
+				node.openAuxiliaryChannel(
+					hex(request.peer),
+					request.fundingSatoshis,
+					this.fundingDescriptor(this.funding.get(id)),
+					request.pushMsat ?? 0n
+				);
+			await this.funding.waitForPhase(
+				id,
+				['negotiated', ...fundingPhases],
+				timeout
+			);
+			live();
+			const channelId = await this.finishOutgoing(id);
+			// Answered only once a restart would carry the open on: the peer
+			// signed, the engine keeps the channel from then on, and the flow
+			// says so in the store. Before that the engine holds the open in
+			// memory alone, and a restart ends it.
+			await this.funding.waitForPhase(id, committedPhases, timeout);
+			return { pendingChannelId: id, channelId };
+		} catch (error) {
+			// A refusal, a cancel, a fee above the bound, or a failure before
+			// the peer was asked ends the open. The peer has signed nothing,
+			// so the inputs go back. A timeout or a lost connection keeps the
+			// flow for the next resume.
+			const phase = this.flow(id)?.phase;
+			const feeBound = codeOf(error) === FEE_ABOVE_LIMIT;
+			// A funding the node cannot be shown without a witness: the open
+			// is over, and what it set aside goes back.
+			const form = codeOf(error) === BeignetLightningErrorCode.FundingInputs;
+			// The engine's own word of the same, from an engine without the
+			// read: it wrote and sent nothing, and the open is over.
+			const policy =
+				(error as { code?: unknown } | undefined)?.code ===
+				'FEE_POLICY_REFUSED';
+			const asked = this.cancelled.has(key);
+			const over =
+				asked ||
+				feeBound ||
+				form ||
+				policy ||
+				phase === undefined ||
+				phase === 'rejected' ||
+				phase === 'failed';
+			let released = false;
+			if (over) {
+				try {
+					released =
+						(await this.release(id, asked ? CANCELLED : message(error))) ===
+						'released';
+				} catch (failure) {
+					// The peer committed meanwhile, or the stores are away. What
+					// ended the open is still what the caller hears.
+					this.options.onError?.(failure);
+				}
+			}
+			const wallet = this.walletFlow(id);
+			// An open past its point of no return stays, whatever was asked of
+			// it meanwhile.
+			const stays = this.past(
+				this.flow(id),
+				wallet,
+				this.findChannel(id)?.getFullState()
+			);
+			if (stays) this.cancelled.delete(key);
+			const cancelled = asked && !stays;
+			// The ID of an open that ended is spent. Said here only when it
+			// ended here: a cancel says its own.
+			if (over && wallet?.stage === 'cancelled') this.cancelled.add(key);
+			if (released)
+				this.announce(
+					id,
+					cancelled ? { phase: 'cancelled' } : { error: message(error) }
+				);
+			if (cancelled)
+				refuse(
+					BeignetLightningErrorCode.Cancelled,
+					'the channel open was cancelled',
+					error
+				);
+			if (feeBound)
+				refuse(
+					BeignetLightningErrorCode.FeeBound,
+					`the funding fee is above the bound: ${message(error)}`,
+					error
+				);
+			if (policy)
+				refuse(
+					BeignetLightningErrorCode.FeePolicyRefused,
+					`the engine refused its fee policy and opens no asset channel: ${message(
+						error
+					)}`,
+					error
+				);
+			if (codeOf(error) === lightning.FundingErrorCode.Rejected)
+				refuse(
+					BeignetLightningErrorCode.FundingRejected,
+					`the channel was turned down: ${message(error)}`,
+					error
+				);
+			if (codeOf(error) === lightning.FundingErrorCode.Expired)
+				refuse(
+					BeignetLightningErrorCode.Timeout,
+					'the peer did not answer in time',
+					error
+				);
+			throw error;
+		} finally {
+			this.watch(id);
+		}
+	}
+
+	/**
+	 * Follows an open the caller of `openChannel` is no longer waiting on: a
+	 * peer that turns it down later, or a funding that confirms, is said in
+	 * an event, and what an open that ended before the peer committed had set
+	 * aside goes back.
+	 */
+	private watch(id: Buffer): void {
+		const key = hex(id);
+		let flow: lightning.FundingSnapshot | undefined;
+		try {
+			flow = this.flow(id);
+		} catch {
+			// Called as an open ends: what ended it is what the caller hears.
+			return;
+		}
+		if (
+			this.stopped ||
+			this.watching.has(key) ||
+			this.cancelled.has(key) ||
+			!flow ||
+			['active', 'rejected', 'failed'].includes(flow.phase)
+		)
+			return;
+		this.watching.add(key);
+		void this.funding
+			.waitForPhase(id, ['active'], 1_800_000)
+			.then(
+				() => this.announce(id),
+				async (error) => {
+					// A wait that only ran out is looked at again by `resume()`.
+					if (
+						this.stopped ||
+						codeOf(error) !== lightning.FundingErrorCode.Rejected
+					)
+						return;
+					await this.endUncommitted(id, message(error));
+				}
+			)
+			.catch((error) => this.options.onError?.(error))
+			.finally(() => this.watching.delete(key));
+	}
+
+	/**
+	 * The engine says a channel is opening: it took the peer's signature on
+	 * the first commitment and now watches for the funding. That is the
+	 * point of no return, so it is put on record with the flow at once and
+	 * not left for the next look: were the engine to lose the channel in
+	 * between, nothing here would say the funding may be out.
+	 */
+	/**
+	 * The engine's word that an opening of this node is at its point of no
+	 * return (`onFundingSigned`). Idempotent: the engine may say it again.
+	 */
+	fundingSigned(context: { channelId: Buffer }): void {
+		this.opening(context);
+	}
+
+	/**
+	 * Publishes the funding transaction of an open this wallet funded, once
+	 * it is past its point of no return and not before. An engine that was
+	 * handed the transaction without a witness publishes nothing itself.
+	 */
+	private async publishFunding(id: Buffer): Promise<void> {
+		try {
+			const flow = this.flow(id);
+			if (
+				!flow?.initiator ||
+				!['committed', 'broadcasting'].includes(flow.phase) ||
+				!this.findChannel(id)?.getFullState().remoteCommitmentSignature
+			)
+				return;
+			await this.rebroadcastFunding(id);
+			this.announce(id);
+		} catch (error) {
+			this.options.onError?.(error);
+		}
+	}
+
+	/**
+	 * Whether the node advertises asset channels to its peers, and why not
+	 * when it does not: a node whose configuration lacks something the
+	 * overlay depends on advertises none of it, and no peer will open an
+	 * asset channel with it. Undefined for an engine that cannot say.
+	 */
+	advertisement(): { advertised: boolean; reason?: string } | undefined {
+		const said = this.node.getAuxiliaryAdvertisement?.();
+		if (!said) return undefined;
+		return {
+			advertised: said.advertised === true,
+			...(typeof said.reason === 'string' && said.reason
+				? { reason: said.reason }
+				: {})
+		};
+	}
+
+	private readonly opening = (data: { channelId?: Buffer }): void => {
+		if (this.stopped || !data?.channelId) return;
+		try {
+			const info = this.node.getAuxiliaryChannelInfo(data.channelId);
+			if (!info || !this.flow(info.temporaryChannelId)) return;
+			void this.markCommitted(
+				info.temporaryChannelId,
+				this.node.getRawChannel(info.channelId)?.getFullState()
+			).then(
+				() => {
+					this.remember(info);
+					void this.publishFunding(info.temporaryChannelId);
+				},
+				(error) => this.options.onError?.(error)
+			);
+		} catch (error) {
+			this.options.onError?.(error);
+		}
+	};
+
+	/**
+	 * The engine's word that it removed a channel with nothing to close on
+	 * chain: one whose funding never confirmed. An open the peer began ends
+	 * here. The word is said once and not kept, so a service that was not
+	 * listening learns the same from its own look at the chain in
+	 * `resume()`.
+	 */
+	private readonly voided = (data: { channelId?: Buffer }): void => {
+		if (this.stopped || !data?.channelId) return;
+		const channelId = data.channelId;
+		void (async (): Promise<void> => {
+			const seen = this.row<LastSeen>('last/' + hex(channelId));
+			if (!seen || seen.initiator) return;
+			const flow = this.flow(unhex(seen.pendingChannelId));
+			if (!flow || this.read('unfunded/' + seen.pendingChannelId) !== undefined)
+				return;
+			const reason = await this.unfunded(flow, true);
+			if (reason !== undefined) await this.endUnfunded(flow, reason);
+		})().catch((error) => this.options.onError?.(error));
+	};
+
+	/**
+	 * Why an open the peer began is over with nothing to close on chain, or
+	 * undefined while nothing says so. It is over when the engine no longer
+	 * holds its channel, or holds it as failed, and its funding transaction
+	 * is in neither the mempool nor the chain; when the engine dropped it
+	 * before the peer named a funding transaction; and when it ran out
+	 * before then. `voided` is the engine's own word that it removed the
+	 * channel as never funded. A funding the chain shows confirmed is put
+	 * on record: that open is a channel this wallet misses, and it stays.
+	 */
+	private async unfunded(
+		flow: lightning.FundingSnapshot,
+		voided = false
+	): Promise<string | undefined> {
+		if (
+			flow.initiator ||
+			flow.givenUp ||
+			flow.phase === 'active' ||
+			flow.phase === 'rejected'
+		)
+			return undefined;
+		const id = flow.terms.pendingChannelId;
+		const state = this.findChannel(id)?.getFullState();
+		if (state && String(state.state) !== ERRORED) return undefined;
+		const funding = flow.fundingOutputs.length
+			? proof.proofOutPoint(flow.fundingOutputs[0].proof).hash
+			: state?.fundingTxid;
+		if (!funding) {
+			// The peer named no funding transaction to this side, which
+			// therefore signed for none. What the engine still holds of it,
+			// it drops by itself.
+			if (state) return undefined;
+			if (flow.phase === 'failed') return flow.error ?? 'funding failed';
+			return voided || flow.phase === 'negotiated'
+				? 'the engine dropped the channel open before the peer funded it'
+				: undefined;
+		}
+		if (voided && !state)
+			return 'the engine removed the channel: its funding transaction never confirmed';
+		const script = flow.negotiation?.fundingScript;
+		if (!script || !this.wallet.chain.transactionStatus) return undefined;
+		const status = await this.wallet.chain.transactionStatus(funding, script);
+		if (status === 'confirmed' && !state) this.write('funded/' + hex(id), 1);
+		if (status !== 'absent') return undefined;
+		return state
+			? 'the peer no longer knows the channel, and its funding transaction is in neither the mempool nor the chain'
+			: 'the engine no longer holds the channel, and its funding transaction is in neither the mempool nor the chain';
+	}
+
+	/**
+	 * Ends an open the peer began as unfunded: for good, said once with the
+	 * reason, and off the list. This wallet set nothing aside for it, so
+	 * there is nothing to release. The mark is written before the flow is
+	 * ended, so a stop in between is finished by the next `resume()`.
+	 */
+	private async endUnfunded(
+		flow: lightning.FundingSnapshot,
+		reason: string
+	): Promise<void> {
+		const id = flow.terms.pendingChannelId;
+		const pending = hex(id);
+		this.store.transaction((tx) => {
+			const last = prefix + 'last/';
+			for (const key of tx.keys(last)) {
+				let seen: LastSeen | undefined;
+				try {
+					seen = JSON.parse(tx.get(key) ?? 'null') as LastSeen | undefined;
+				} catch {
+					continue;
+				}
+				if (seen?.pendingChannelId === pending) tx.remove(key);
+			}
+			tx.remove(prefix + 'funded/' + pending);
+			tx.put(prefix + 'unfunded/' + pending, reason);
+			tx.put(prefix + 'forgotten/' + pending, '1');
+		});
+		await this.funding.endUnfunded(id, reason);
+		this.announce(id, { error: reason });
+	}
+
+	/**
+	 * Ends what earlier proposals of a peer left behind as it proposes
+	 * again: an open of its own that is over unfunded, and one the engine
+	 * holds no channel for that would spend an input it now offers again,
+	 * which it cannot fund twice.
+	 */
+	private async endStale(offered: {
+		peer: Buffer;
+		pendingChannelId: Buffer;
+		inputProofs: readonly proof.Proof[];
+	}): Promise<void> {
+		const spent = (item: proof.Proof): string => {
+			const outpoint = proof.proofOutPoint(item);
+			return `${hex(outpoint.hash)}:${outpoint.index}`;
+		};
+		const again = new Set(offered.inputProofs.map(spent));
+		for (const flow of this.funding.list()) {
+			const id = flow.terms.pendingChannelId;
+			if (
+				flow.initiator ||
+				flow.givenUp ||
+				id.equals(offered.pendingChannelId) ||
+				!flow.terms.peer.equals(offered.peer) ||
+				this.read('unfunded/' + hex(id)) !== undefined
+			)
+				continue;
+			try {
+				const reason =
+					!this.findChannel(id) &&
+					!flow.fundingOutputs.length &&
+					['receiving', 'accepted', 'negotiated'].includes(flow.phase) &&
+					flow.inputProofs.some((item) => again.has(spent(item)))
+						? 'the peer proposed a channel from the same inputs again'
+						: await this.unfunded(flow);
+				if (reason !== undefined) await this.endUnfunded(flow, reason);
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		}
+	}
+
+	/**
+	 * Whether an open is past its point of no return: the engine holds, or
+	 * held, the peer's signature on the first commitment, so the funding
+	 * transaction may be published. What this wallet signed does not count:
+	 * the peer was shown no witness. For an open the peer funds, the point
+	 * is this node's signature on the peer's commitment, which the engine
+	 * gives as it takes the funding. A funding this wallet signed with no
+	 * flow on record to say the peer has not committed counts as past.
+	 */
+	private past(
+		flow: lightning.FundingSnapshot | undefined,
+		wallet: lightning.FundingWalletSnapshot | undefined,
+		state: IChannelState | undefined
+	): boolean {
+		if (flow?.givenUp) return false;
+		if (
+			flow?.commitmentState ||
+			(flow && committedPhases.includes(flow.phase)) ||
+			wallet?.stage === 'confirmed' ||
+			state?.remoteCommitmentSignature
+		)
+			return true;
+		if (flow) return !flow.initiator && !!state?.fundingTxid;
+		return !!wallet?.signedAnchor;
+	}
+
+	/**
+	 * Makes the engine drop an open it was handed the funding transaction
+	 * for, before the peer's signature arrives. True when the engine can no
+	 * longer publish it, also when it holds no such open.
+	 */
+	private dropFromEngine(id: Buffer, peer: Buffer): boolean {
+		void peer;
+		const state = this.findChannel(id)?.getFullState();
+		if (state?.remoteCommitmentSignature) return false;
+		try {
+			const outcome = abandonAssetOpen(
+				this.node,
+				id,
+				'The asset channel opening was cancelled'
+			);
+			if (outcome === 'dropped' || outcome === 'unknown') return true;
+			if (outcome === 'irrevocable') return false;
+			// An engine without the call: only an open it was not yet handed
+			// a funding transaction for can be given up.
+			return !state?.fundingTxid;
+		} catch (error) {
+			this.options.onError?.(error);
+			return false;
+		}
+	}
+
+	/**
+	 * Gives back what an open that ended before its point of no return had
+	 * set aside. `released` when this call did. `kept`, with nothing
+	 * changed, for an open past that point, and for one the engine still
+	 * holds the funding transaction for and cannot be made to drop: the
+	 * engine would publish it the moment the peer signs. `nothing` when
+	 * there was nothing to release, or another call was releasing it.
+	 */
+	private async release(
+		id: Buffer,
+		reason: string
+	): Promise<'released' | 'kept' | 'nothing'> {
+		const key = hex(id);
+		const running = this.releasing.get(key);
+		if (running) {
+			await running.catch(() => undefined);
+			return 'nothing';
+		}
+		const stays = (): boolean =>
+			this.past(
+				this.flow(id),
+				this.walletFlow(id),
+				this.findChannel(id)?.getFullState()
+			);
+		const wallet = this.walletFlow(id);
+		if (!wallet || wallet.stage === 'cancelled' || wallet.stage === 'confirmed')
+			return 'nothing';
+		if (stays()) return 'kept';
+		// In this same step, with nothing awaited in between: from here on
+		// no signature of the peer can reach the engine for this open.
+		if (!this.dropFromEngine(id, wallet.terms.peer)) return 'kept';
+		const task = this.fundingWallet.cancel(id, reason);
+		this.releasing.set(key, task);
+		try {
+			await task;
+			return 'released';
+		} catch (error) {
+			// The peer's commitment was put on record while the cancel waited
+			// its turn: the open stays.
+			if (stays()) return 'kept';
+			throw error;
+		} finally {
+			this.releasing.delete(key);
+		}
+	}
+
+	/** Releases an open that ended before its point of no return, and says so, once. */
+	private async endUncommitted(id: Buffer, error: string): Promise<boolean> {
+		if ((await this.release(id, error)) !== 'released') return false;
+		this.announce(id, { error });
+		return true;
+	}
+
+	private finishOutgoing(id: Buffer): Promise<Buffer> {
+		const prior = this.outgoing.get(hex(id));
+		if (prior) return prior;
+		const task = (async (): Promise<Buffer> => {
+			const channel = this.findChannel(id);
+			if (!channel) return fail('the engine no longer holds the channel open');
+			const current = channel.getFullState();
+			if (current.channelId && current.fundingTxid) return current.channelId;
+			if (this.cancelled.has(hex(id)))
+				return fail(
+					'the channel open was cancelled',
+					BeignetLightningErrorCode.Cancelled
+				);
+			// Signs, and offers the peer the proofs over the transaction without
+			// its witnesses. The signed transaction goes to the engine alone,
+			// which publishes it once it holds the peer's signature.
+			const funded = await this.fundingWallet.fund(id);
+			if (!funded.signedAnchor)
+				return fail('the signed funding transaction is missing');
+			// A cancel that came while the wallet signed: the engine is not
+			// handed the transaction.
+			if (this.cancelled.has(hex(id)))
+				return fail(
+					'the channel open was cancelled',
+					BeignetLightningErrorCode.Cancelled
+				);
+			// The engine is shown the transaction without a witness, with the
+			// script each input spends, and keeps nothing of it: this wallet
+			// publishes it once the engine says the peer has signed. There is
+			// no other form: a transaction that cannot be shown that way is
+			// not handed over, and the open ends.
+			const shown = unsignedFunding(funded.signedAnchor, funded.psbt);
+			const channelId = fundAssetChannel(this.node, {
+				peerPubkey: hex(funded.terms.peer),
+				temporaryChannelId: id,
+				transaction: shown.transaction,
+				prevoutScripts: shown.prevoutScripts,
+				outputIndex: 0,
+				channelData: this.channelData(this.funding.get(id))
+			});
+			this.store.transaction((tx) =>
+				tx.put(prefix + 'channel/' + hex(channelId), hex(id))
+			);
+			this.announce(id);
+			return channelId;
+		})();
+		this.outgoing.set(hex(id), task);
+		void task
+			.finally(() => this.outgoing.delete(hex(id)))
+			.catch(() => {
+				// The caller of the open receives the failure.
+			});
+		return task;
+	}
+
+	/**
+	 * Carries every unfinished open on after a restart or a reconnection,
+	 * publishes again a funding the peer committed to that has not confirmed
+	 * while the engine holds its channel, ends an open the engine dropped
+	 * before the peer signed, confirms the
+	 * ones that have, and notes each channel's balances. One look, with no
+	 * timer left running: run it when the node comes up and on each new
+	 * block. It does not bring assets back: see `recovery.resume()`.
+	 */
+	async resume(): Promise<void> {
+		this.active();
+		this.seedRecovery();
+		this.payments.reconcileReservations();
+		try {
+			this.settlePayments();
+		} catch (error) {
+			this.options.onError?.(error);
+		}
+		this.pruneQuotes();
+		for (const info of this.payments.listChannels()) this.remember(info);
+		for (const peer of new Set(
+			this.funding.list().map((flow) => hex(flow.terms.peer))
+		)) {
+			try {
+				await this.funding.resume(unhex(peer));
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		}
+		for (const flow of this.funding.list()) {
+			const id = flow.terms.pendingChannelId;
+			try {
+				// An open the peer turned down, or that ran out, while nobody
+				// waited on it: the peer signed nothing, so what it set aside
+				// goes back.
+				if (
+					flow.initiator &&
+					(flow.phase === 'rejected' || flow.phase === 'failed') &&
+					(await this.endUncommitted(id, flow.error ?? `funding ${flow.phase}`))
+				)
+					continue;
+				if (!flow.initiator) {
+					// An open the peer began that is over with nothing to close
+					// on chain: ended for good and off the list. One whose end
+					// was put on record and not finished is finished here.
+					const ended = this.read('unfunded/' + hex(id));
+					if (ended !== undefined) {
+						if (!flow.givenUp) await this.funding.endUnfunded(id, ended);
+						continue;
+					}
+					const reason = await this.unfunded(flow);
+					if (reason !== undefined) {
+						await this.endUnfunded(flow, reason);
+						continue;
+					}
+				}
+				await this.resumeFlow(flow);
+			} catch (error) {
+				// Said once, not on every look.
+				const note = `${hex(id)}:${message(error)}`;
+				if (this.noted.has(note)) continue;
+				this.noted.add(note);
+				this.options.onError?.(error);
+				this.announce(id, { error: message(error) });
+			}
+		}
+		this.recoveryChanged();
+	}
+
+	private async resumeFlow(flow: lightning.FundingSnapshot): Promise<void> {
+		const id = flow.terms.pendingChannelId;
+		const channel = this.findChannel(id);
+		if (!channel) {
+			const wallet = flow.initiator ? this.walletFlow(id) : undefined;
+			if (flow.phase !== 'active' && this.past(flow, wallet, undefined))
+				// The funding transaction may be out. Nothing is released, and
+				// `channels()` lists the open as missing. With no channel in the
+				// engine nothing is published from here either: a funding that
+				// confirms without the channel it funds could not be spent.
+				return fail(
+					'a funding the peer committed to has no channel in the engine'
+				);
+			if (
+				flow.initiator &&
+				!flow.givenUp &&
+				['negotiated', 'funding-created'].includes(flow.phase)
+			) {
+				// The engine dropped the open before the peer signed, and the
+				// keys it was negotiated under went with it. Nothing left this
+				// wallet that anyone could publish.
+				await this.endUncommitted(
+					id,
+					'the engine dropped the channel open before the peer signed'
+				);
+				return;
+			}
+			if (!flow.initiator || flow.phase !== 'accepted') return;
+			if (!wallet || wallet.stage === 'cancelled') return;
+			const push = this.read('push/' + hex(id));
+			if (push === undefined)
+				return fail('the push amount of the pending channel is missing');
+			if (!this.connected(flow.terms.peer)) return;
+			await this.fundingWallet.prepare({
+				terms: wallet.terms,
+				feeRate: wallet.feeRate,
+				fundingSatoshis: wallet.fundingSatoshis,
+				...(wallet.maxFee === undefined ? {} : { maxFee: wallet.maxFee })
+			});
+			if (!this.findChannel(id))
+				this.node.openAuxiliaryChannel(
+					hex(flow.terms.peer),
+					wallet.fundingSatoshis,
+					this.fundingDescriptor(flow),
+					BigInt(push)
+				);
+			return;
+		}
+		const state = channel.getFullState();
+		if (
+			flow.phase === 'active' &&
+			state.fundingTxid &&
+			flow.fundingOutputs.length &&
+			!proof
+				.proofOutPoint(flow.fundingOutputs[0].proof)
+				.hash.equals(state.fundingTxid)
+		)
+			return;
+		if (
+			flow.initiator &&
+			!flow.givenUp &&
+			['negotiated', 'funding-created'].includes(flow.phase) &&
+			!state.fundingTxid
+		)
+			void this.finishOutgoing(id).catch((error) =>
+				this.options.onError?.(error)
+			);
+		if (flow.givenUp && state.fundingTxid && state.remoteCommitmentSignature)
+			return fail(
+				'the engine holds a commitment for a funding that was given up'
+			);
+		if (
+			state.channelId &&
+			state.fundingTxid &&
+			state.remoteCommitmentSignature &&
+			flow.fundingOutputs.length &&
+			flow.phase !== 'active'
+		) {
+			// The peer committed, the engine holds the channel, and the funding
+			// is not confirmed yet: the same bytes go out again, so a funding
+			// the node never got out is not left.
+			if (flow.initiator)
+				await this.rebroadcastFunding(id).catch((error) =>
+					this.options.onError?.(error)
+				);
+			void this.confirmChannel(id).catch((error) =>
+				this.options.onError?.(error)
+			);
+		}
+	}
+
+	/**
+	 * Waits for the funding of a channel to confirm, then stores its proofs:
+	 * the wallet's own record of what it spent, the provenance of the funded
+	 * assets, and what recovery needs after a close.
+	 */
+	confirmChannel(id: Buffer): Promise<void> {
+		this.active();
+		const existing = this.confirming.get(hex(id));
+		if (existing) return existing;
+		const task = this.confirmFunding(id);
+		this.confirming.set(hex(id), task);
+		void task
+			.finally(() => this.confirming.delete(hex(id)))
+			.catch(() => {
+				// The caller receives the failure.
+			});
+		return task;
+	}
+
+	/** Stores the peer's first commitment with the flow, once the engine holds it. */
+	private async markCommitted(
+		id: Buffer,
+		state: IChannelState | undefined
+	): Promise<void> {
+		if (
+			this.funding.get(id).commitmentState ||
+			!state?.channelId ||
+			!state.fundingTxid ||
+			!state.remoteCommitmentSignature
+		)
+			return;
+		await this.funding.markPeerCommitted(id, {
+			anchorTxId: state.fundingTxid,
+			commitmentState: Buffer.from(
+				JSON.stringify(
+					native.storage.serializeChannelState(
+						state as unknown as native.channel.IChannelState
+					)
+				)
+			)
+		});
+	}
+
+	private async confirmFunding(id: Buffer): Promise<void> {
+		const flow = this.funding.get(id),
+			state = this.findChannel(id)?.getFullState();
+		if (
+			!state?.channelId ||
+			!state.fundingTxid ||
+			!state.remoteCommitmentSignature
+		)
+			return fail('the peer has not signed the first commitment yet');
+		const channelId = state.channelId;
+		await this.markCommitted(id, state);
+		this.registerDestination(id, channelId);
+		if (flow.initiator) await this.fundingWallet.confirm(id);
+		await confirmAssetFunding({
+			chain: this.wallet.chain,
+			verification: this.verification(
+				this.funding.provenance(id),
+				this.funding.groupProvenance(id)
+			),
+			controller: this.funding,
+			pendingChannelId: id,
+			channelId,
+			freighter: this.wallet.freighter,
+			recovery: this.recoveryService
+		});
+		this.announce(id);
+	}
+
+	/**
+	 * Publishes the signed funding transaction of an open again, and resolves
+	 * to its ID. Allowed only once the peer's signature on the first
+	 * commitment is held, and only while the engine holds the channel:
+	 * without either, the funds of a confirmed funding could not be taken
+	 * back out. The bytes are the ones first signed.
+	 */
+	async rebroadcastFunding(pendingChannelId: Buffer): Promise<string> {
+		this.active();
+		if (!this.flow(pendingChannelId))
+			fail(
+				'no channel open is on record under this ID',
+				BeignetLightningErrorCode.UnknownChannel
+			);
+		const channel = this.findChannel(pendingChannelId);
+		if (!channel)
+			fail(
+				'the engine holds no channel for this funding, so it is not published'
+			);
+		await this.markCommitted(pendingChannelId, channel?.getFullState());
+		let txid = '';
+		// Refused by the controller unless the peer's commitment is stored.
+		await this.funding.broadcast(pendingChannelId, async (transaction) => {
+			txid = displayTxid(proof.txid(transaction));
+			await this.wallet.anchor.broadcast(transaction);
+		});
+		return txid;
+	}
+
+	/**
+	 * Gives an open up and releases what it had set aside. Resolves to true
+	 * when nothing is left of it, also for an ID never seen.
+	 *
+	 * An open can be given up until its point of no return: the engine
+	 * holding the peer's signature on the first commitment. What this wallet
+	 * signed before that binds nothing, since the peer was shown no witness.
+	 * Resolves to false, with the open left as it is, once that point is
+	 * passed, and while the engine holds the funding transaction and cannot
+	 * be made to drop the open (an engine without
+	 * `abandonAuxiliaryOpen`): it would publish the moment the peer
+	 * signs. Such an open can be given up once the engine has dropped it.
+	 *
+	 * An `openChannel` still running under the ID stops at its next step and
+	 * rejects with `ERR_BEIGNET_LN_CANCELLED`. The ID is spent: open again
+	 * under a new one.
+	 */
+	async cancelChannel(pendingChannelId: Buffer): Promise<boolean> {
+		this.active();
+		const key = hex(pendingChannelId);
+		const wallet = this.walletFlow(pendingChannelId);
+		const flow = this.flow(pendingChannelId);
+		const stays = (): boolean =>
+			this.past(
+				this.flow(pendingChannelId),
+				this.walletFlow(pendingChannelId),
+				this.findChannel(pendingChannelId)?.getFullState()
+			);
+		if (stays()) return false;
+		const had = this.cancelled.has(key);
+		// Set before anything is awaited, so the open is not handed to the
+		// engine past it.
+		this.cancelled.add(key);
+		let outcome: 'released' | 'kept' | 'nothing';
+		try {
+			outcome = await this.release(pendingChannelId, CANCELLED);
+		} catch (error) {
+			if (!had) this.cancelled.delete(key);
+			throw error;
+		}
+		if (outcome === 'kept') {
+			// The open stays, and is followed like any other.
+			if (!had) this.cancelled.delete(key);
+			this.watch(pendingChannelId);
+			return false;
+		}
+		const current = this.flow(pendingChannelId);
+		try {
+			// An open the peer began is turned down to the peer while it still
+			// waits for an answer, and ended here otherwise.
+			if (
+				current &&
+				!current.initiator &&
+				['receiving', 'awaiting-ack'].includes(current.phase)
+			)
+				await this.funding.reject(pendingChannelId, CANCELLED);
+			else if (current && !current.givenUp)
+				await this.funding.giveUp(pendingChannelId, CANCELLED);
+		} catch (error) {
+			// The inputs are released either way; the flow runs out by itself.
+			this.options.onError?.(error);
+		}
+		if (wallet || flow) this.announce(pendingChannelId, { phase: 'cancelled' });
+		return true;
+	}
+
+	/**
+	 * The phase a flow is listed under. An open past its point of no return
+	 * is never listed as failed: it shows the furthest phase its records
+	 * prove. One the host gave up is `cancelled`, whatever phase it was in.
+	 */
+	private phaseOf(
+		flow: lightning.FundingSnapshot,
+		wallet: lightning.FundingWalletSnapshot | undefined,
+		past: boolean
+	): AssetChannelView['phase'] {
+		const over = flow.phase === 'failed' || flow.phase === 'rejected';
+		if (past)
+			return !over
+				? flow.phase
+				: flow.commitmentState
+					? 'committed'
+					: 'funding-created';
+		if (flow.givenUp && flow.error === CANCELLED) return 'cancelled';
+		return !over &&
+			(wallet?.stage === 'cancelled' ||
+				this.cancelled.has(hex(flow.terms.pendingChannelId)))
+			? 'cancelled'
+			: flow.phase;
+	}
+
+	/**
+	 * Where a channel's assets stand once a close has begun: `pending` from
+	 * the moment a close is asked for or seen, until everything of this
+	 * wallet's is back, and `complete` at once for a closed channel that
+	 * held nothing of it. `none` only while no close has begun.
+	 */
+	private recoveryOf(
+		status: 'pending' | 'complete' | undefined,
+		state: string | undefined,
+		local: bigint,
+		channelId?: Buffer
+	): AssetChannelView['recovery'] {
+		if (status) return status;
+		const asked = !!channelId && this.closing.has(hex(channelId));
+		if (!asked && (state === undefined || !closingStates.includes(state)))
+			return 'none';
+		return (state === CLOSED || state === FORCE_CLOSED) && local === 0n
+			? 'complete'
+			: 'pending';
+	}
+
+	/** Notes where recovery stands before anything changes it, once. */
+	private seedRecovery(): void {
+		if (!this.recoveryKnown) this.recoveryChanged(false);
+	}
+
+	/** Says each change of a channel's recovery status since the last look. */
+	private recoveryChanged(announce = true): void {
+		try {
+			const known = this.recoveryKnown;
+			const next = new Map<string, AssetChannelView['recovery']>();
+			for (const view of this.channels())
+				if (view.channelId) next.set(hex(view.channelId), view.recovery);
+			this.recoveryKnown = next;
+			if (!announce || !known) return;
+			for (const [id, status] of next)
+				if (status !== 'none' && known.get(id) !== status)
+					this.emit({ type: 'recovery', channelId: unhex(id), status });
+		} catch (error) {
+			this.options.onError?.(error);
+		}
+	}
+
+	/**
+	 * The most one payment can send and can receive of each asset: the best
+	 * single open channel whose peer is connected, less what payments under
+	 * way have set aside. A payment is never split across channels, so these
+	 * are bounds on one invoice and one payment, not sums.
+	 */
+	paymentLimits(): AssetPaymentLimit[] {
+		this.active();
+		const limits = new Map<string, AssetPaymentLimit>();
+		for (const info of this.payments.listChannels()) {
+			if (info.state !== NORMAL || !this.connected(unhex(info.peerPubkey)))
+				continue;
+			const data = decodeAssetFunding(info.channelData).channel;
+			const first = data.fundedAssets[0];
+			if (!first) continue;
+			const name = data.groupKey
+				? `group:${hex(data.groupKey)}`
+				: `asset:${hex(first.assetId)}`;
+			const limit: AssetPaymentLimit = limits.get(name) ?? {
+				...(data.groupKey
+					? { groupKey: Buffer.from(data.groupKey) }
+					: { assetId: Buffer.from(first.assetId) }),
+				maxSend: 0n,
+				maxReceive: 0n
+			};
+			const held = this.reserved(info);
+			const send =
+				info.localAssetBalance > held ? info.localAssetBalance - held : 0n;
+			if (send > limit.maxSend) {
+				limit.maxSend = send;
+				limit.sendChannelId = Buffer.from(info.channelId);
+			}
+			if (info.remoteAssetBalance > limit.maxReceive) {
+				limit.maxReceive = info.remoteAssetBalance;
+				limit.receiveChannelId = Buffer.from(info.channelId);
+			}
+			limits.set(name, limit);
+		}
+		return [...limits.values()];
+	}
+
+	/** Notes what a channel looks like now, for the list once the engine drops it. */
+	private remember(info: IAuxiliaryChannelInfo): void {
+		const pending = info.temporaryChannelId;
+		const flow = this.flow(pending);
+		const state = this.node.getRawChannel(info.channelId)?.getFullState();
+		// An open the peer has not signed is no channel yet: were the engine
+		// to drop it, nothing of it would be owed a place in the list. Nor
+		// is what the engine still holds of an open that ended as unfunded.
+		if (state && !state.remoteCommitmentSignature) return;
+		if (this.read('unfunded/' + hex(pending)) !== undefined) return;
+		const data = decodeAssetFunding(info.channelData).channel;
+		const seen: LastSeen = {
+			version: 1,
+			pendingChannelId: hex(pending),
+			peer: info.peerPubkey,
+			initiator:
+				flow?.initiator ??
+				(state as { isInitiator?: boolean } | undefined)?.isInitiator ??
+				false,
+			fundingSatoshis: (state?.fundingSatoshis ?? 0n).toString(),
+			...(state
+				? {
+						reserveSatoshis: state.localConfig.channelReserveSatoshis.toString()
+					}
+				: {}),
+			...(state?.fundingTxid
+				? { fundingTxid: displayTxid(state.fundingTxid) }
+				: {}),
+			assets: data.fundedAssets.map((output) => ({
+				assetId: hex(output.assetId),
+				amount: output.amount.toString()
+			})),
+			...(data.groupKey ? { groupKey: hex(data.groupKey) } : {}),
+			decimalDisplay: data.decimalDisplay,
+			local: info.localAssetBalance.toString(),
+			remote: info.remoteAssetBalance.toString(),
+			state: String(info.state)
+		};
+		this.write('last/' + hex(info.channelId), seen);
+	}
+
+	/** Local units of quote reservations whose HTLC the channel does not hold yet. */
+	private reserved(info: IAuxiliaryChannelInfo): bigint {
+		const scope = `${hex(info.channelId)}:${native.channel.HtlcDirection.OFFERED}:`;
+		let total = 0n;
+		for (const quote of this.payments.quotes.list())
+			for (const reservation of quote.reservations)
+				if (
+					reservation.state === 'reserved' &&
+					reservation.circuit.startsWith(scope) &&
+					BigInt(reservation.circuit.slice(scope.length)) >=
+						info.nextLocalHtlcId
+				)
+					total += BigInt(reservation.assetAmount);
+		return total;
+	}
+
+	/** The on-chain records an open of this wallet's still holds, if any. */
+	private reservation(
+		wallet: lightning.FundingWalletSnapshot | undefined
+	): Pick<AssetChannelView, 'fundingReservation' | 'fundingInputs'> {
+		if (
+			!wallet ||
+			wallet.stage === 'confirmed' ||
+			wallet.stage === 'cancelled' ||
+			!wallet.inputs.length
+		)
+			return {};
+		const sums = new Map<string, bigint>();
+		for (const record of wallet.inputs)
+			sums.set(
+				record.assetId,
+				(sums.get(record.assetId) ?? 0n) + BigInt(record.amount)
+			);
+		return {
+			fundingReservation: `funding:${hex(wallet.terms.pendingChannelId)}`,
+			fundingInputs: [...sums].map(([assetId, amount]) => ({
+				assetId: unhex(assetId),
+				amount
+			}))
+		};
+	}
+
+	/**
+	 * Every asset channel, every unfinished open whichever side began it,
+	 * and every closed channel still on record. `engine` says whether the
+	 * node holds each one.
+	 */
+	channels(): AssetChannelView[] {
+		this.active();
+		const statuses = this.recoveryService.statuses();
+		const wallets = new Map(
+			this.fundingWallet
+				.list()
+				.map((flow) => [hex(flow.terms.pendingChannelId), flow])
+		);
+		const flows = new Map(
+			this.funding
+				.list()
+				.map((flow) => [hex(flow.terms.pendingChannelId), flow])
+		);
+		const views: AssetChannelView[] = [];
+		const marked = (name: string): Set<string> => {
+			const at = prefix + name;
+			return new Set<string>(
+				this.store
+					.transaction((tx) => tx.keys(at))
+					.map((key) => key.slice(at.length))
+			);
+		};
+		// What the host asked to be dropped stays dropped.
+		const listed = marked('forgotten/');
+		// Opens a peer began that ended as unfunded, and those whose funding
+		// the chain showed confirmed after the engine lost the channel.
+		const ended = marked('unfunded/');
+		const funded = marked('funded/');
+		const held = new Set<string>();
+		const balances = (
+			assets: { assetId: Buffer; amount: bigint }[],
+			local: bigint,
+			remote: bigint
+		): AssetChannelView['assets'] =>
+			assets.length === 1 ? [{ ...assets[0], local, remote }] : assets;
+		for (const info of this.payments.listChannels()) {
+			const pending = hex(info.temporaryChannelId);
+			const flow = flows.get(pending);
+			const wallet = wallets.get(pending);
+			const state = this.node.getRawChannel(info.channelId)?.getFullState();
+			const data = decodeAssetFunding(info.channelData).channel;
+			const signed = this.past(flow, wallet, state);
+			const status = statuses.get(hex(info.channelId));
+			listed.add(pending);
+			held.add(hex(info.channelId));
+			// What the engine still holds, as failed, of an open that ended
+			// as unfunded is no channel: it removes it by itself.
+			if (ended.has(pending) && info.state !== NORMAL) continue;
+			views.push({
+				pendingChannelId: Buffer.from(info.temporaryChannelId),
+				channelId: Buffer.from(info.channelId),
+				peer: unhex(info.peerPubkey),
+				initiator:
+					flow?.initiator ??
+					(state as { isInitiator?: boolean } | undefined)?.isInitiator ??
+					false,
+				phase: flow ? this.phaseOf(flow, wallet, signed) : 'active',
+				engine: 'held',
+				signed,
+				committed:
+					!!flow?.commitmentState || !!state?.remoteCommitmentSignature,
+				confirmed: flow ? flow.phase === 'active' : true,
+				...(state?.fundingTxid
+					? { fundingTxid: displayTxid(state.fundingTxid) }
+					: {}),
+				state: String(info.state),
+				fundingSatoshis: state?.fundingSatoshis ?? 0n,
+				...(state
+					? { reserveSatoshis: state.localConfig.channelReserveSatoshis }
+					: {}),
+				assets: balances(
+					data.fundedAssets.map((output) => ({
+						assetId: Buffer.from(output.assetId),
+						amount: output.amount
+					})),
+					info.localAssetBalance,
+					info.remoteAssetBalance
+				),
+				...(data.groupKey ? { groupKey: Buffer.from(data.groupKey) } : {}),
+				decimalDisplay: data.decimalDisplay,
+				localAssetBalance: info.localAssetBalance,
+				remoteAssetBalance: info.remoteAssetBalance,
+				reserved: info.state === NORMAL ? this.reserved(info) : 0n,
+				...(info.state === NORMAL ? this.bitcoinOf(info) : {}),
+				...(typeof info.undeliveredOutcomes === 'number' &&
+				info.undeliveredOutcomes > 0
+					? { undeliveredOutcomes: info.undeliveredOutcomes }
+					: {}),
+				...this.reservation(wallet),
+				recovery: this.recoveryOf(
+					status,
+					String(info.state),
+					info.localAssetBalance,
+					info.channelId
+				),
+				...(flow?.error ? { error: flow.error } : {})
+			});
+		}
+		const last = prefix + 'last/';
+		for (const key of this.store.transaction((tx) => tx.keys(last))) {
+			const id = key.slice(last.length);
+			const seen = this.row<LastSeen>('last/' + id);
+			if (!seen || seen.version !== 1 || held.has(id)) continue;
+			listed.add(seen.pendingChannelId);
+			const flow = flows.get(seen.pendingChannelId);
+			// Closed, when it was last seen closing or a close is on record.
+			// Otherwise the engine held it open and no longer has it.
+			const over = closingStates.includes(seen.state) || statuses.has(id);
+			// An open the peer began whose funding was not seen to confirm is
+			// no channel this wallet misses: it put nothing into it.
+			const never =
+				!seen.initiator &&
+				!!flow &&
+				flow.phase !== 'active' &&
+				!funded.has(seen.pendingChannelId);
+			views.push({
+				pendingChannelId: unhex(seen.pendingChannelId),
+				channelId: unhex(id),
+				peer: unhex(seen.peer),
+				initiator: seen.initiator,
+				phase: flow ? this.phaseOf(flow, undefined, true) : 'active',
+				engine: over || never ? 'absent' : 'missing',
+				signed: true,
+				committed: true,
+				confirmed: flow ? flow.phase === 'active' : true,
+				...(seen.fundingTxid ? { fundingTxid: seen.fundingTxid } : {}),
+				...(over
+					? { state: seen.state === FORCE_CLOSED ? FORCE_CLOSED : CLOSED }
+					: {}),
+				fundingSatoshis: BigInt(seen.fundingSatoshis),
+				...(seen.reserveSatoshis === undefined
+					? {}
+					: { reserveSatoshis: BigInt(seen.reserveSatoshis) }),
+				assets: balances(
+					seen.assets.map((item) => ({
+						assetId: unhex(item.assetId),
+						amount: BigInt(item.amount)
+					})),
+					BigInt(seen.local),
+					BigInt(seen.remote)
+				),
+				...(seen.groupKey ? { groupKey: unhex(seen.groupKey) } : {}),
+				decimalDisplay: seen.decimalDisplay,
+				localAssetBalance: BigInt(seen.local),
+				remoteAssetBalance: BigInt(seen.remote),
+				reserved: 0n,
+				recovery: over
+					? (statuses.get(id) ??
+						(BigInt(seen.local) > 0n ? 'pending' : 'complete'))
+					: 'none',
+				// What the open still holds in the on-chain records: a funding
+				// the engine no longer follows has not been seen to confirm.
+				...this.reservation(wallets.get(seen.pendingChannelId))
+			});
+		}
+		for (const [pending, flow] of flows) {
+			if (listed.has(pending)) continue;
+			const id = flow.terms.pendingChannelId;
+			const wallet = flow.initiator ? wallets.get(pending) : undefined;
+			const state = this.findChannel(id)?.getFullState();
+			const transaction = wallet?.signedAnchor ?? flow.signedAnchor;
+			const signed = this.past(flow, wallet, state);
+			const total = lightning.sumAssetBalances(flow.terms.assets);
+			const local = flow.initiator ? total : 0n;
+			const shown = this.phaseOf(flow, wallet, signed);
+			views.push({
+				pendingChannelId: Buffer.from(id),
+				...(state?.channelId
+					? { channelId: Buffer.from(state.channelId) }
+					: {}),
+				peer: Buffer.from(flow.terms.peer),
+				initiator: flow.initiator,
+				phase: shown,
+				// From `negotiated` on the engine held a channel for the open,
+				// and one past its point of no return has a channel coming
+				// whatever its flow says. An open the peer began is missed
+				// only once its funding confirmed: before that this wallet has
+				// nothing in it.
+				engine: state
+					? 'held'
+					: (shown === 'negotiated' ||
+								(fundingPhases as readonly string[]).includes(shown)) &&
+						  (flow.initiator || flow.phase === 'active' || funded.has(pending))
+						? 'missing'
+						: 'absent',
+				signed,
+				committed: !!flow.commitmentState || !!state?.remoteCommitmentSignature,
+				confirmed: flow.phase === 'active',
+				...(transaction
+					? { fundingTxid: displayTxid(proof.txid(transaction)) }
+					: {}),
+				...(state ? { state: String(state.state) } : {}),
+				fundingSatoshis:
+					state?.fundingSatoshis ?? wallet?.fundingSatoshis ?? 0n,
+				...(state
+					? { reserveSatoshis: state.localConfig.channelReserveSatoshis }
+					: {}),
+				assets: balances(
+					flow.terms.assets.map((item) => ({
+						assetId: Buffer.from(item.assetId),
+						amount: item.amount
+					})),
+					local,
+					total - local
+				),
+				...(flow.terms.groupKey
+					? { groupKey: Buffer.from(flow.terms.groupKey) }
+					: {}),
+				decimalDisplay: flow.terms.decimalDisplay ?? 0,
+				localAssetBalance: local,
+				remoteAssetBalance: total - local,
+				reserved: 0n,
+				...this.reservation(wallet),
+				recovery: this.recoveryOf(
+					state?.channelId ? statuses.get(hex(state.channelId)) : undefined,
+					state ? String(state.state) : undefined,
+					local,
+					state?.channelId ?? undefined
+				),
+				...(flow.error ? { error: flow.error } : {})
+			});
+		}
+		// A funding this wallet signed whose flow record is gone is still
+		// listed, as past its point of no return: nothing on record says the
+		// peer did not commit, so its inputs stay reserved.
+		for (const [pending, wallet] of wallets) {
+			if (
+				listed.has(pending) ||
+				flows.has(pending) ||
+				!wallet.signedAnchor ||
+				wallet.stage === 'cancelled'
+			)
+				continue;
+			const total = lightning.sumAssetBalances(wallet.terms.assets);
+			views.push({
+				pendingChannelId: Buffer.from(wallet.terms.pendingChannelId),
+				peer: Buffer.from(wallet.terms.peer),
+				initiator: true,
+				phase: 'funding-created',
+				engine: 'missing',
+				signed: true,
+				committed: false,
+				confirmed: wallet.stage === 'confirmed',
+				fundingTxid: displayTxid(proof.txid(wallet.signedAnchor)),
+				fundingSatoshis: wallet.fundingSatoshis,
+				assets: balances(
+					wallet.terms.assets.map((item) => ({
+						assetId: Buffer.from(item.assetId),
+						amount: item.amount
+					})),
+					total,
+					0n
+				),
+				...(wallet.terms.groupKey
+					? { groupKey: Buffer.from(wallet.terms.groupKey) }
+					: {}),
+				decimalDisplay: wallet.terms.decimalDisplay ?? 0,
+				localAssetBalance: total,
+				remoteAssetBalance: 0n,
+				reserved: 0n,
+				...this.reservation(wallet),
+				recovery: 'none'
+			});
+		}
+		return views;
+	}
+
+	/**
+	 * Drops a closed or missing channel the engine does not hold from the
+	 * list. Refused, with false, while the engine holds it or assets of it
+	 * are still coming back.
+	 */
+	forgetChannel(channelId: Buffer): boolean {
+		this.active();
+		const id = hex(channelId);
+		const view = this.channels().find((item) =>
+			item.channelId?.equals(channelId)
+		);
+		if (!view || view.engine === 'held' || view.recovery === 'pending')
+			return false;
+		this.store.transaction((tx) => {
+			tx.remove(prefix + 'last/' + id);
+			tx.put(prefix + 'forgotten/' + hex(view.pendingChannelId), '1');
+		});
+		return true;
+	}
+
+	/**
+	 * Asks the engine to close a channel, cooperatively or by publishing this
+	 * wallet's commitment. Resolves once the engine has been asked. The
+	 * Bitcoin is paid to the wallet's own taproot key chosen when the channel
+	 * was opened, and the assets to keys of the asset key ring: they come
+	 * back through `recovery.resume()` once the close confirms.
+	 */
+	async closeChannel(request: {
+		channelId: Buffer;
+		force?: boolean;
+	}): Promise<void> {
+		this.active();
+		this.seedRecovery();
+		const info = this.node.getAuxiliaryChannelInfo(request.channelId);
+		if (!info)
+			return fail(
+				'no asset channel has this channel ID',
+				BeignetLightningErrorCode.UnknownChannel
+			);
+		this.remember(info);
+		// The key the channel itself carries for the payout, which is the one
+		// the provider answers the peer's shutdown with.
+		const script = p2trKey(
+			decodeAssetFunding(info.channelData).destination.btcInternalKey
+		);
+		const result = (await (request.force
+			? this.node.forceCloseChannel(request.channelId, script)
+			: this.node.closeChannel(request.channelId, script))) as
+			{ ok?: boolean; error?: string } | undefined;
+		if (result?.ok === false)
+			fail(
+				result.error ?? 'the engine refused to close the channel',
+				BeignetLightningErrorCode.Channel
+			);
+		this.closing.add(hex(request.channelId));
+		this.announce(info.temporaryChannelId, { phase: 'closing' });
+		this.recoveryChanged();
+	}
+
+	/**
+	 * Brings assets back after a close. It never rejects once the service
+	 * runs: what went wrong is in each report's `errors`, and a job that
+	 * failed is tried again on the next call.
+	 */
+	private async recover(channelId?: Buffer): Promise<AssetRecoveryReport[]> {
+		this.active();
+		this.seedRecovery();
+		let reports: AssetRecoveryReport[];
+		try {
+			reports = await this.recoveryService.resume(channelId);
+		} catch (error) {
+			this.options.onError?.(error);
+			reports = [
+				{
+					channelId: channelId ? hex(channelId) : '',
+					completed: [],
+					pending: [],
+					superseded: [],
+					errors: [{ message: message(error) }]
+				}
+			];
+		}
+		if (!this.stopped) this.recoveryChanged();
+		return reports;
+	}
+
+	/** Drops the quotes of invoices and payments whose time has passed. */
+	private pruneQuotes(): void {
+		const now = this.now();
+		this.store.transaction((tx) => {
+			for (const scope of ['invoice-quote/', 'pay-quote/'])
+				for (const key of tx.keys(prefix + scope)) {
+					let expiresAt = 0n;
+					try {
+						expiresAt = BigInt(
+							(JSON.parse(tx.get(key)!) as { expiresAt: string }).expiresAt
+						);
+					} catch {
+						// A row that does not read back is dropped.
+					}
+					if (expiresAt <= now) tx.remove(key);
+				}
+			// A payment is kept a week, for the host to read how it ended.
+			for (const key of tx.keys(prefix + 'sent/')) {
+				// A week after it ended. One whose end is not known is kept.
+				try {
+					const row = JSON.parse(tx.get(key)!) as SentRow;
+					if (
+						(row.status === 'complete' || row.status === 'failed') &&
+						BigInt(row.at) + 604_800n <= now
+					)
+						tx.remove(key);
+				} catch {
+					// A row that does not read back is kept: it may be a payment.
+				}
+			}
+		});
+	}
+
+	private open(asset: rfq.AssetSpecifier): IAuxiliaryChannelInfo[] {
+		return this.payments
+			.listChannels()
+			.filter(
+				(info) => info.state === NORMAL && this.payments.matches(info, asset)
+			);
+	}
+
+	/** The asset's channels that wait only for their peer to come back. */
+	private away(asset: rfq.AssetSpecifier): IAuxiliaryChannelInfo[] {
+		return this.payments
+			.listChannels()
+			.filter(
+				(info) =>
+					String(info.state) === 'AWAITING_REESTABLISH' &&
+					this.payments.matches(info, asset) &&
+					!this.connected(unhex(info.peerPubkey))
+			);
+	}
+
+	/**
+	 * Asks a channel's peer what it gives for `amount` units, for an invoice
+	 * of that many. With no `peer`, the channel that can receive the most is
+	 * asked. The quote is kept until `createInvoice` uses it or it runs out.
+	 */
+	async quoteInvoice(params: {
+		asset: rfq.AssetSpecifier;
+		amount: bigint;
+		peer?: Buffer;
+		/** How long the invoice is to live, at most. An hour by default. */
+		expirySeconds?: number;
+	}): Promise<AssetInvoiceQuoteView> {
+		this.active();
+		if (typeof params.amount !== 'bigint' || params.amount <= 0n)
+			fail('invalid invoice amount', BeignetLightningErrorCode.Invalid);
+		const able = this.open(params.asset)
+			.filter(
+				(info) =>
+					(!params.peer || info.peerPubkey === hex(params.peer)) &&
+					info.remoteAssetBalance >= params.amount
+			)
+			.sort((a, b) => (a.remoteAssetBalance > b.remoteAssetBalance ? -1 : 1));
+		const reachable = able.filter((info) =>
+			this.connected(unhex(info.peerPubkey))
+		);
+		if (!reachable.length) {
+			// A channel that could take it, were its peer here: said as that,
+			// and not as an amount that cannot be received.
+			if (
+				able.length ||
+				this.away(params.asset).some(
+					(info) =>
+						(!params.peer || info.peerPubkey === hex(params.peer)) &&
+						info.remoteAssetBalance >= params.amount
+				)
+			)
+				return fail(
+					"the channel's peer is not connected",
+					BeignetLightningErrorCode.PeerOffline
+				);
+			return fail(
+				'no open asset channel can receive that much of the asset',
+				BeignetLightningErrorCode.InsufficientInbound
+			);
+		}
+		const peer = unhex(reachable[0].peerPubkey);
+		const quote = await this.payments.quoteInvoice({
+			peer,
+			asset: params.asset,
+			amount: params.amount,
+			quoteLifetimeSeconds: params.expirySeconds ?? 3600
+		});
+		this.write('invoice-quote/' + hex(quote.quoteId), {
+			peer: hex(peer),
+			asset: specifierRow(params.asset),
+			amount: params.amount.toString(),
+			expiresAt: quote.expiresAt.toString()
+		} satisfies InvoiceQuoteRow);
+		return {
+			quoteId: quote.quoteId,
+			peer,
+			assetAmount: quote.assetAmount,
+			milliSatoshi: quote.milliSatoshi,
+			assetRate: quote.rate,
+			expiresAt: quote.expiresAt,
+			priced: quote.priced
+		};
+	}
+
+	/**
+	 * Makes the invoice a quote of `quoteInvoice` was given for. It lives
+	 * `expirySeconds`, or as long as the quote does when that is shorter. A
+	 * quote makes one invoice.
+	 */
+	async createInvoice(params: {
+		quoteId: Buffer;
+		description?: string;
+		expirySeconds?: number;
+	}): Promise<AssetInvoiceView> {
+		this.active();
+		const key = 'invoice-quote/' + hex(params.quoteId);
+		const row = this.row<InvoiceQuoteRow>(key);
+		if (!row || BigInt(row.expiresAt) <= this.now())
+			return fail(
+				'the invoice quote is used up or too old: ask for a new one',
+				BeignetLightningErrorCode.QuoteExpired
+			);
+		// The quote is the peer's price, and stays for when it is back.
+		if (!this.connected(unhex(row.peer)))
+			return fail(
+				"the channel's peer is not connected",
+				BeignetLightningErrorCode.PeerOffline
+			);
+		const invoice = await this.payments.createInvoice({
+			peer: unhex(row.peer),
+			asset: specifierOf(row.asset),
+			amount: BigInt(row.amount),
+			quoteId: params.quoteId,
+			...(params.description === undefined
+				? {}
+				: { description: params.description }),
+			expirySeconds: params.expirySeconds ?? 3600
+		});
+		this.store.transaction((tx) => tx.remove(prefix + key));
+		return {
+			bolt11: invoice.bolt11,
+			paymentHash: invoice.paymentHash,
+			assetAmount: invoice.assetAmount,
+			milliSatoshi: invoice.milliSatoshi,
+			expiresAt:
+				this.payments.invoices.get(invoice.paymentHash)?.expiresAt ??
+				invoice.quote.expiresAt
+		};
+	}
+
+	/** Every asset invoice kept, with where it stands. */
+	invoices(): AssetInvoiceStatusView[] {
+		this.active();
+		return this.payments.listInvoices().map((invoice) => {
+			const kept = this.node.getInvoice(hex(invoice.paymentHash));
+			return {
+				paymentHash: invoice.paymentHash,
+				assetAmount: invoice.amount,
+				receivedAssetAmount: invoice.received,
+				milliSatoshi: invoice.milliSatoshi,
+				expiresAt: invoice.expiresAt,
+				status:
+					invoice.status === 'settled'
+						? 'paid'
+						: invoice.status === 'open'
+							? 'open'
+							: 'expired',
+				...(typeof kept?.bolt11 === 'string' ? { bolt11: kept.bolt11 } : {}),
+				...(typeof kept?.description === 'string'
+					? { description: kept.description }
+					: {})
+			};
+		});
+	}
+
+	/** Refuses to pay again what this wallet has paid or is paying. */
+	private refusePaid(paymentHash: Buffer): void {
+		const own = this.payment(paymentHash);
+		const known = this.node.getPayment(paymentHash);
+		if (
+			(own && own.status !== 'failed') ||
+			(known &&
+				known.direction === native.node.PaymentDirection.OUTGOING &&
+				known.status !== native.node.PaymentStatus.FAILED)
+		)
+			fail(
+				'this wallet has paid the invoice, or is paying it',
+				BeignetLightningErrorCode.AlreadyPaid
+			);
+	}
+
+	/**
+	 * What paying `invoice` with the asset takes, with nothing sent. The
+	 * channel is chosen here unless `channelId` names one: the channel with
+	 * the payee first. `amountMsat` is for an invoice that names no amount.
+	 */
+	async quotePayment(params: {
+		invoice: string;
+		asset: rfq.AssetSpecifier;
+		amountMsat?: bigint;
+		channelId?: Buffer;
+	}): Promise<AssetPaymentQuoteView> {
+		this.active();
+		const { invoice, destination } = this.payments.readInvoice(params);
+		this.refusePaid(invoice.paymentHash);
+		const payee = hex(destination);
+		const candidates = this.open(params.asset)
+			.filter(
+				(info) => !params.channelId || info.channelId.equals(params.channelId)
+			)
+			.sort((a, b) =>
+				(a.peerPubkey === payee) !== (b.peerPubkey === payee)
+					? a.peerPubkey === payee
+						? -1
+						: 1
+					: a.localAssetBalance > b.localAssetBalance
+						? -1
+						: 1
+			);
+		const reachable = candidates.filter((info) =>
+			this.connected(unhex(info.peerPubkey))
+		);
+		// A channel that carries the asset, were its peer here: said as
+		// that, and not as an amount that cannot be sent.
+		if (
+			!reachable.length &&
+			(candidates.length ||
+				this.away(params.asset).some(
+					(info) => !params.channelId || info.channelId.equals(params.channelId)
+				))
+		)
+			fail(
+				"the channel's peer is not connected",
+				BeignetLightningErrorCode.PeerOffline
+			);
+		let failure: unknown = new TapError(
+			BeignetLightningErrorCode.InsufficientOutbound,
+			'no open asset channel carries this asset'
+		);
+		for (const info of reachable) {
+			try {
+				const quote = await this.payments.quotePayment({
+					channelId: info.channelId,
+					invoice: params.invoice,
+					asset: params.asset,
+					...(params.amountMsat === undefined
+						? {}
+						: { amountMsat: params.amountMsat })
+				});
+				if (quote.assetAmount > info.localAssetBalance)
+					fail(
+						'the channel holds fewer asset units than the payment takes',
+						BeignetLightningErrorCode.InsufficientOutbound
+					);
+				this.write('pay-quote/' + hex(quote.quoteId), {
+					invoice: params.invoice,
+					asset: specifierRow(params.asset),
+					channelId: hex(info.channelId),
+					...(params.amountMsat === undefined
+						? {}
+						: { amountMsat: params.amountMsat.toString() }),
+					paymentHash: hex(quote.paymentHash),
+					assetAmount: quote.assetAmount.toString(),
+					expiresAt: quote.expiresAt.toString()
+				} satisfies PayQuoteRow);
+				return {
+					quoteId: quote.quoteId,
+					paymentHash: quote.paymentHash,
+					peer: quote.peer,
+					channelId: quote.channelId,
+					assetAmount: quote.assetAmount,
+					milliSatoshi: quote.milliSatoshi,
+					feeMsat: quote.feeMsat,
+					assetRate: quote.rate,
+					expiresAt: quote.expiresAt,
+					priced: quote.priced
+				};
+			} catch (error) {
+				failure = error;
+			}
+		}
+		throw failure;
+	}
+
+	/**
+	 * Pays the invoice a quote of `quotePayment` was given for. A quote pays
+	 * once.
+	 *
+	 * It rejects only while nothing has left this wallet, with one of
+	 * `ASSET_PAYMENT_REFUSALS`: more than `maxAssetAmount` units, a quote
+	 * that is gone, an invoice paid or being paid, an engine that did not
+	 * take the payment. From the moment the payment is handed to the engine
+	 * it resolves, with `pending` while the end is not known, and
+	 * `payment()` has the record.
+	 *
+	 * Each call is one try, with an attempt number of its own, and goes out
+	 * as one HTLC. A failed invoice can be tried again, but only once the
+	 * engine has reported the failure of the try before: while that try is
+	 * pending, for whatever reason, this refuses with
+	 * `ERR_BEIGNET_LN_ALREADY_PAID`.
+	 */
+	async payInvoice(params: {
+		quoteId: Buffer;
+		maxAssetAmount: bigint;
+	}): Promise<AssetPaymentView> {
+		this.active();
+		const key = 'pay-quote/' + hex(params.quoteId);
+		const row = this.row<PayQuoteRow>(key);
+		if (!row || BigInt(row.expiresAt) <= this.now())
+			return fail(
+				'the payment quote is used up or too old: ask for a new one',
+				BeignetLightningErrorCode.QuoteExpired
+			);
+		const paymentHash = unhex(row.paymentHash);
+		this.refusePaid(paymentHash);
+		const channelId = unhex(row.channelId);
+		// With the peer away the engine could only fail the payment, and a
+		// failed payment does not say why. Refused before anything is
+		// written or sent: the quote pays once the peer is back.
+		const through = this.node.getAuxiliaryChannelInfo(channelId);
+		if (through && !this.connected(unhex(through.peerPubkey)))
+			return fail(
+				"the channel's peer is not connected",
+				BeignetLightningErrorCode.PeerOffline
+			);
+		/** What the engine knew before: the failed try of an earlier payment. */
+		const earlier = this.node.getPayment(paymentHash);
+		/** The record of the try before this one, which stands if nothing leaves. */
+		let before: SentRow | undefined;
+		let written: SentRow | undefined;
+		let admitted: boolean | undefined;
+		try {
+			const result = await this.payments.payInvoice({
+				invoice: row.invoice,
+				asset: specifierOf(row.asset),
+				channelId,
+				...(row.amountMsat === undefined
+					? {}
+					: { amountMsat: BigInt(row.amountMsat) }),
+				quoteId: params.quoteId,
+				maxAssetAmount: params.maxAssetAmount,
+				// The one write that precedes the engine call: the try, the
+				// circuit it leaves on, and that it was handed over. A payment
+				// that left is never without it, whatever happens to this
+				// process next.
+				onHandover: (circuit: AssetPaymentCircuit): void => {
+					// Looked at again here, in the step that sends: the try
+					// before must have ended, and its failure be on record.
+					this.refusePaid(paymentHash);
+					before = this.sent.get(paymentHash);
+					const next: SentRow = {
+						assetAmount: circuit.assetAmount.toString(),
+						channelId: hex(circuit.channelId),
+						at: this.now().toString(),
+						status: 'pending',
+						attempt: (before?.attempt ?? (before ? 1 : 0)) + 1,
+						handedOver: true,
+						htlcId: circuit.htlcId.toString()
+					};
+					this.sent.put(paymentHash, next);
+					written = next;
+				},
+				onAnswer: (took: boolean): void => {
+					admitted = took;
+				}
+			});
+			// The engine answered for this try: its record is of this try. What
+			// the host wrote of the try meanwhile stands, so one that ended
+			// inside the engine's call keeps its end.
+			const answered = this.tryRow(paymentHash, written);
+			this.store.transaction((tx) => {
+				tx.remove(prefix + key);
+				if (answered)
+					tx.put(
+						SENT_PREFIX + row.paymentHash,
+						JSON.stringify({
+							...answered,
+							assetAmount: result.assetAmount.toString(),
+							accepted: true
+						} satisfies SentRow)
+					);
+			});
+		} catch (error) {
+			const now = this.node.getPayment(paymentHash);
+			// Whether anything of this try is with the engine: an HTLC in the
+			// channel, or a record of the payment the engine did not have, or
+			// had as failed, before.
+			const handed =
+				!!written &&
+				(admitted !== false ||
+					(!!now &&
+						now.direction === native.node.PaymentDirection.OUTGOING &&
+						(!earlier || now.status !== native.node.PaymentStatus.FAILED)));
+			if (!handed) {
+				// Nothing left: the record of an earlier try, if any, stands.
+				if (written)
+					this.store.transaction((tx) =>
+						before === undefined
+							? tx.remove(SENT_PREFIX + row.paymentHash)
+							: tx.put(SENT_PREFIX + row.paymentHash, JSON.stringify(before))
+					);
+				if (
+					ASSET_PAYMENT_REFUSALS.includes(
+						codeOf(error) as BeignetLightningErrorCode
+					)
+				)
+					throw error;
+				return refuse(
+					BeignetLightningErrorCode.Payment,
+					`the payment was not sent: ${message(error)}`,
+					error
+				);
+			}
+			// The engine has it: whatever was thrown, the payment is on its
+			// way or over, and its record says which.
+			const unconfirmed =
+				codeOf(error) === BeignetLightningErrorCode.RecordsUnconfirmed;
+			const kept = this.tryRow(paymentHash, written)!;
+			this.store.transaction((tx) => {
+				tx.remove(prefix + key);
+				tx.put(
+					SENT_PREFIX + row.paymentHash,
+					JSON.stringify({
+						...kept,
+						accepted: true,
+						...(unconfirmed ? { recordsUnconfirmed: true as const } : {})
+					} satisfies SentRow)
+				);
+			});
+			// Not taken as sent: the caller is told, and the record of what
+			// the engine holds stays, so the invoice is not paid a second time
+			// and the end of the try is written down when the engine says it.
+			if (unconfirmed) throw error;
+			this.options.onError?.(error);
+		}
+		return this.payment(paymentHash)!;
+	}
+
+	/**
+	 * The row of the try `written` began, as it stands now. The host writes
+	 * the end of a try from the engine's hook, which can run before the
+	 * engine's send returns: that end is kept.
+	 */
+	private tryRow(
+		paymentHash: Buffer,
+		written: SentRow | undefined
+	): SentRow | undefined {
+		if (!written) return undefined;
+		const current = this.sent.get(paymentHash);
+		return current &&
+			current.attempt === written.attempt &&
+			current.htlcId === written.htlcId
+			? current
+			: written;
+	}
+
+	/**
+	 * An asset payment this wallet made, or undefined when it made none
+	 * under this payment hash. The record is the wallet's own: written
+	 * before the payment is handed to the engine, kept across a restart, and
+	 * read without the engine once the payment has ended. `complete` and
+	 * `failed` do not change again, except that paying a failed invoice
+	 * again starts the record over as the next attempt.
+	 *
+	 * A record ends only on what the engine says of its own try. One the
+	 * engine no longer knows, on a channel that holds no HTLC of it, stays
+	 * `pending` with `engineHasNoRecord`: it is never read as failed.
+	 */
+	payment(paymentHash: Buffer): AssetPaymentView | undefined {
+		this.active();
+		const row = this.sent.refresh(paymentHash, this.node);
+		if (!row) return undefined;
+		return {
+			paymentHash: Buffer.from(paymentHash),
+			assetAmount: BigInt(row.assetAmount),
+			status: row.status ?? 'pending',
+			attempt: row.attempt ?? 1,
+			channelId: unhex(row.channelId),
+			...(row.htlcId === undefined ? {} : { htlcId: BigInt(row.htlcId) }),
+			...(row.feeMsat === undefined ? {} : { feeMsat: BigInt(row.feeMsat) }),
+			...(row.failure === undefined ? {} : { failure: row.failure }),
+			...(row.neverSent ? { neverSent: true as const } : {}),
+			...(row.preimage === undefined ? {} : { preimage: unhex(row.preimage) }),
+			...(row.engineHasNoRecord && (row.status ?? 'pending') === 'pending'
+				? { engineHasNoRecord: true as const }
+				: {}),
+			...(row.recordsUnconfirmed
+				? { assetRecordsUnconfirmed: true as const }
+				: {})
+		};
+	}
+
+	/**
+	 * Reads the end of each payment still open, and says it. Nothing is
+	 * concluded here that the engine did not say: a payment it has no record
+	 * of stays pending.
+	 */
+	private settlePayments(): void {
+		for (const hash of this.sent.hashes()) {
+			const paymentHash = unhex(hash);
+			try {
+				const row = this.sent.get(paymentHash);
+				if (!row || (row.status ?? 'pending') !== 'pending') continue;
+				this.sayPayment(paymentHash);
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		}
+	}
+
+	/**
+	 * Stops the service: its funding flow, its transport and its waits. The
+	 * engine hooks that need it fail closed again, and every call refuses
+	 * with `ERR_BEIGNET_LN_NOT_READY`. Channels stay enforceable: the
+	 * provider belongs to the host, not to the service.
+	 */
+	close(): void {
+		if (this.stopped) return;
+		this.stopped = true;
+		this.node.off('channel:opening', this.opening);
+		this.node.off('channel:voided', this.voided);
+		this.recoveryService.stop();
+		this.funding.stop();
+		this.transport.close();
+		this.onClose();
+	}
+}

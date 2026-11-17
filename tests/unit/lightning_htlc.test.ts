@@ -1,4 +1,7 @@
 import { expect } from 'chai';
+import { createHash } from 'crypto';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { TapError } from '../../src/errors';
 import fixtures from '../fixtures/lightning-htlc-go.json';
 import { ByteWriter, encodeTlvStreamSorted, U64_MAX } from '../../src/encoding';
@@ -35,6 +38,24 @@ const assertCode = (fn: () => unknown, code: string): void => {
 };
 
 describe('Lightning asset HTLC records', () => {
+	it("matches the HTLC record of the pinned Go package's own compatibility data, byte for byte", () => {
+		const raw = readFileSync(join(__dirname, '../fixtures/rfq/htlc.hex'));
+		expect(createHash('sha256').update(raw).digest('hex')).to.equal(
+			'4f2571e5e607d05c305dcf69aca08028fa4e47c831b86d7f6a586374bce7fba1'
+		);
+		const wire = Buffer.from(raw.toString().trim(), 'hex');
+		const htlc = decodeHtlc(wire);
+		expect(
+			htlc.balances.map((entry) => [
+				entry.assetId.toString('hex'),
+				entry.amount
+			])
+		).to.deep.equal([['bb'.repeat(32), 1000n]]);
+		expect(htlc.rfqId?.toString('hex')).to.equal('aa'.repeat(32));
+		expect(htlc.availableRfqIds).to.equal(undefined);
+		expect(encodeHtlc(htlc).equals(wire)).to.equal(true);
+	});
+
 	for (const fixture of fixtures) {
 		it(`matches pinned Go HTLC bytes: ${fixture.name}`, () => {
 			const htlc =

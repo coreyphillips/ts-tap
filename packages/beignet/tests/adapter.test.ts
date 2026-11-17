@@ -50,6 +50,10 @@ import {
 	tapKeyPath,
 	unwrap
 } from '../src';
+import {
+	fundingPrevoutScripts,
+	unsignedFunding
+} from '../src/lightning-funding-form';
 
 const mnemonic =
 	'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -535,6 +539,50 @@ describe('Beignet adapter with an actual Wallet', function () {
 			expect(vsize).to.equal(bitcoinTx.virtualSize());
 			expect(funded.vsize).to.be.at.least(vsize);
 			expect(funded.vsize).to.be.at.most(vsize + bitcoinTx.ins.length);
+			// The form the funding of an asset channel must take, on the PSBT
+			// this wallet really makes: every input a native witness spend, so
+			// the node can be shown the transaction without a witness.
+			const refusal = (run: () => unknown): string | undefined => {
+				try {
+					run();
+				} catch (error) {
+					return (error as { code?: string }).code;
+				}
+				return undefined;
+			};
+			if (
+				addressType === EAddressType.p2wpkh ||
+				addressType === EAddressType.p2tr
+			) {
+				expect(
+					fundingPrevoutScripts(funded.psbt, funded.template.tx.txIn).map(
+						(spent) => spent.toString('hex')
+					)
+				).to.deep.equal(
+					prevOutputs.map((o) => Buffer.from(o.script).toString('hex'))
+				);
+				const shown = unsignedFunding(signed, funded.psbt);
+				expect(shown.prevoutScripts).to.have.length(signed.txIn.length);
+				const stripped = proof.decodeTx(shown.transaction);
+				expect(
+					stripped.txIn.every(
+						(input) => !input.witness.length && !input.signatureScript.length
+					)
+				).to.equal(true);
+				// Signing changed nothing the peer's proofs commit to.
+				expect(proof.txid(stripped).equals(proof.txid(signed))).to.equal(true);
+			} else {
+				// A legacy coin, or one wrapped in a script hash, pays the fee:
+				// refused before anything is signed, and after.
+				expect(
+					refusal(() =>
+						fundingPrevoutScripts(funded.psbt, funded.template.tx.txIn)
+					)
+				).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
+				expect(refusal(() => unsignedFunding(signed, funded.psbt))).to.equal(
+					'ERR_BEIGNET_LN_FUNDING_INPUTS'
+				);
+			}
 			const feeInput = bitcoinTx.ins[1];
 			if (addressType === EAddressType.p2tr) {
 				const feeHash = bitcoinTx.hashForWitnessV1(
@@ -599,6 +647,110 @@ describe('Beignet adapter with an actual Wallet', function () {
 			);
 		});
 	}
+	describe('the funding of a channel, from a wallet that holds coins of both kinds', () => {
+		/** A coin of a legacy address beside what the wallet holds. */
+		const withLegacyCoin = async (
+			witness: { value: number }[]
+		): Promise<Awaited<ReturnType<typeof foreignAnchor>>> => {
+			const made = await foreignAnchor();
+			const src = wallet.data.addressIndex[EAddressType.p2wpkh];
+			const legacy = payments.p2pkh({
+				pubkey: Buffer.from(src.publicKey, 'hex'),
+				network: networks.regtest
+			}).address!;
+			unwrap(
+				await wallet.updateData({
+					utxos: [
+						...witness.map((coin, index) => ({
+							...src,
+							tx_hash: Buffer.alloc(32, 0x30 + index).toString('hex'),
+							tx_pos: 0,
+							value: coin.value,
+							height: 1
+						})),
+						{
+							...src,
+							address: legacy,
+							tx_hash: Buffer.alloc(32, 0x40).toString('hex'),
+							tx_pos: 0,
+							value: 5_000_000,
+							height: 1
+						},
+						{
+							...src,
+							address: address.fromOutputScript(made.script, networks.regtest),
+							tx_hash: made.tx.getId(),
+							tx_pos: 0,
+							value: 330,
+							height: 1
+						}
+					],
+					balance: 5_000_330 + witness.reduce((sum, c) => sum + c.value, 0)
+				})
+			);
+			await anchor.protectAnchor(`${made.tx.getId()}:0`);
+			return made;
+		};
+
+		it('takes native witness coins only, and leaves a larger legacy coin where it is', async () => {
+			const { tpl } = await withLegacyCoin([{ value: 100_000 }]);
+			const funded = await anchor.fundTransfer(tpl, 1, 'channel-funding', {
+				nativeWitnessOnly: true
+			});
+			const psbt = Psbt.fromBase64(funded.psbt);
+			expect(
+				psbt.txInputs.map((input) =>
+					Buffer.from(input.hash).reverse().toString('hex')
+				)
+			).to.not.include(Buffer.alloc(32, 0x40).toString('hex'));
+			// Every input says what it spends, and each is a witness program:
+			// the form the node can be shown without a witness.
+			expect(
+				fundingPrevoutScripts(funded.psbt, funded.template.tx.txIn)
+			).to.have.length(psbt.txInputs.length);
+		});
+
+		it('refuses when those coins do not suffice, and says what they hold, what is needed, and what is on the other coins', async () => {
+			const { tpl } = await withLegacyCoin([{ value: 400 }]);
+			let refusal: (Error & { code?: string; details?: unknown }) | undefined;
+			try {
+				await anchor.fundTransfer(tpl, 1, 'channel-funding', {
+					nativeWitnessOnly: true
+				});
+			} catch (error) {
+				refusal = error as typeof refusal;
+			}
+			expect(refusal?.code).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
+			const details = refusal!.details as {
+				eligibleSatoshis: bigint;
+				neededSatoshis: bigint;
+				otherSatoshis: bigint;
+			};
+			expect(details.eligibleSatoshis).to.equal(400n);
+			expect(details.otherSatoshis).to.equal(5_000_000n);
+			expect(details.neededSatoshis > 400n).to.equal(true);
+			expect(refusal!.message).to.include('400 sats');
+			// Nothing was set aside for the funding that was refused: only
+			// the anchor it was to spend is held, as it was before.
+			expect(wallet.listFrozenUtxos().map((coin) => coin.value)).to.deep.equal([
+				330
+			]);
+			// With no such coin at all, the same.
+			const none = await withLegacyCoin([]);
+			let empty: { code?: string; details?: { eligibleSatoshis?: bigint } } =
+				{};
+			try {
+				await anchor.fundTransfer(none.tpl, 1, 'channel-funding-2', {
+					nativeWitnessOnly: true
+				});
+			} catch (error) {
+				empty = error as typeof empty;
+			}
+			expect(empty.code).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
+			expect(empty.details?.eligibleSatoshis).to.equal(0n);
+		});
+	});
+
 	it('leaves a host send draft untouched through a mint and a transfer', async () => {
 		unwrap(
 			await wallet.transaction.setupTransaction({

@@ -45,12 +45,36 @@ export interface StoredQuote {
 	accept: string;
 	createdAt: string;
 	reservations: QuoteReservation[];
+	/**
+	 * Set once the payment the quote priced is over. A spent quote takes no
+	 * further HTLC, and is no longer one its peer holds.
+	 */
+	spent?: true;
 }
 export interface QuoteBookOptions {
 	now?: () => bigint;
+	/**
+	 * How many quotes of each origin the book holds. The two are counted
+	 * apart: quotes issued here at a peer's request never take the room of
+	 * the quotes this node asked a peer for.
+	 */
 	maxQuotes?: number;
 	maxReservationsPerQuote?: number;
+	/**
+	 * How many live quotes one peer may hold that this node issued at its
+	 * request. `MAX_ISSUED_QUOTES_PER_PEER` by default.
+	 */
+	maxIssuedQuotesPerPeer?: number;
 }
+
+/**
+ * The live quotes one peer may hold that this node issued at its request.
+ * The peer picks the ID and asks as often as it likes, so without a bound
+ * one peer could fill the book. A quote whose payment is over is spent and
+ * is not counted: the bound is on quotes that are live and unused, or in
+ * use by an HTLC that has not ended.
+ */
+export const MAX_ISSUED_QUOTES_PER_PEER = 8;
 
 const prefix = 'tap/quotes/';
 const fail = (code: TapErrorCode, message: string): never => {
@@ -72,7 +96,8 @@ const parse = (raw: string): StoredQuote => {
 	if (
 		value.version !== 1 ||
 		!['local', 'peer'].includes(value.origin) ||
-		!Array.isArray(value.reservations)
+		!Array.isArray(value.reservations) ||
+		(value.spent !== undefined && value.spent !== true)
 	)
 		return fail(E.Storage, 'invalid stored quote schema');
 	const request = decodeRequest(Buffer.from(value.request, 'hex'));
@@ -130,11 +155,17 @@ export const quotePaymentUnits = (
  * Durable accepted quotes and atomically reserved per-HTLC budgets. A settled
  * reservation never releases capacity; a durable failure or proof of no admission does. Keep
  * uncertain reservations through restart until channel recovery resolves them.
+ *
+ * A quote prices one payment. It is spent once an HTLC under it settled,
+ * once one failed if it is a quote to pay an invoice, or when the host says
+ * its invoice was cancelled. HTLCs already reserved under a spent quote are
+ * still resolved; no further one is reserved.
  */
 export class QuoteBook {
 	private readonly now: () => bigint;
 	private readonly maxQuotes: number;
 	private readonly maxReservations: number;
+	private readonly maxIssuedPerPeer: number;
 	constructor(
 		readonly store: LightningStore,
 		options: QuoteBookOptions = {}
@@ -143,8 +174,10 @@ export class QuoteBook {
 			options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)));
 		this.maxQuotes = options.maxQuotes ?? 4096;
 		this.maxReservations = options.maxReservationsPerQuote ?? 1024;
+		this.maxIssuedPerPeer =
+			options.maxIssuedQuotesPerPeer ?? MAX_ISSUED_QUOTES_PER_PEER;
 		if (
-			![this.maxQuotes, this.maxReservations].every(
+			![this.maxQuotes, this.maxReservations, this.maxIssuedPerPeer].every(
 				(n) => Number.isSafeInteger(n) && n > 0 && n <= 65536
 			)
 		)
@@ -186,8 +219,52 @@ export class QuoteBook {
 					fail(E.QuoteConflict, 'quote ID already has different terms');
 				return old;
 			}
-			if (tx.keys(prefix).length >= this.maxQuotes)
-				fail(E.TooManyRequests, 'quote store is full');
+			// An issued quote whose accepted time is over, with nothing
+			// reserved under it, is no longer live and makes room. The peer
+			// picks the request's own expiry, so that is not waited for here.
+			const over = (stored: StoredQuote): boolean =>
+				decodeAccept(Buffer.from(stored.accept, 'hex')).expiry <= now &&
+				!stored.reservations.some((r) => r.state === 'reserved');
+			if (origin === 'local') {
+				// Issued here because a peer asked: bounded for each peer, so
+				// one peer cannot use the book up.
+				let held = 0;
+				for (const other of tx.keys(
+					`${prefix}${quote.peer.toString('hex')}/`
+				)) {
+					const stored = parse(tx.get(other)!);
+					if (stored.origin !== 'local') continue;
+					if (over(stored)) tx.remove(other);
+					// A quote whose payment is over takes no further HTLC:
+					// the peer no longer holds it.
+					else if (!stored.spent) held++;
+				}
+				if (held >= this.maxIssuedPerPeer)
+					fail(
+						E.TooManyRequests,
+						'the peer holds as many quotes of this node as one peer may'
+					);
+			}
+			// Each origin has the book's room to itself: the quotes this node
+			// asked for are never refused because of ones a peer asked for.
+			const all = tx.keys(prefix);
+			if (all.length >= this.maxQuotes) {
+				const mine = all
+					.map((other) => ({ other, stored: parse(tx.get(other)!) }))
+					.filter(({ stored }) => stored.origin === origin);
+				if (mine.length >= this.maxQuotes) {
+					// A spent quote is kept only while there is room for it:
+					// with nothing in flight under it, it goes before a new
+					// quote is refused. Its ID is then one never agreed.
+					const done = mine.filter(
+						({ stored }) =>
+							stored.spent &&
+							!stored.reservations.some((r) => r.state === 'reserved')
+					);
+					if (!done.length) fail(E.TooManyRequests, 'quote store is full');
+					for (const { other } of done) tx.remove(other);
+				}
+			}
 			tx.put(storageKey, JSON.stringify(record));
 			return record;
 		});
@@ -262,6 +339,9 @@ export class QuoteBook {
 					fail(E.InvalidState, 'failed HTLC circuit cannot be reused');
 				return old;
 			}
+			// The payment this quote priced is over: no further HTLC names it.
+			if (record.spent)
+				fail(E.InvalidState, 'quote is spent: the payment it priced is over');
 			if (accept.expiry <= this.now()) fail(E.InvalidState, 'quote expired');
 			if (record.reservations.length >= this.maxReservations)
 				fail(E.TooManyRequests, 'quote reservation limit reached');
@@ -305,8 +385,34 @@ export class QuoteBook {
 			if (reservation.state !== 'reserved' && reservation.state !== state)
 				fail(E.InvalidState, 'cannot change a terminal HTLC outcome');
 			reservation.state = state;
+			// The payment the quote priced is over once an HTLC under it
+			// settled. One that failed ends a quote to pay an invoice as
+			// well: the next try is priced anew. Under the quote of an
+			// invoice a failed HTLC leaves the invoice to be paid.
+			if (
+				state === 'settled' ||
+				decodeRequest(Buffer.from(record.request, 'hex')).transferType ===
+					TransferType.PayInvoice
+			)
+				record.spent = true;
 			tx.put(key(peer, id), JSON.stringify(record));
 			return reservation;
+		});
+	}
+	/**
+	 * Ends a quote no HTLC ended: its invoice was cancelled. False when the
+	 * book holds no such quote.
+	 */
+	spend(peer: Buffer, id: Buffer): boolean {
+		return this.store.transaction((tx) => {
+			const raw = tx.get(key(peer, id));
+			if (raw === undefined) return false;
+			const record = parse(raw);
+			if (!record.spent) {
+				record.spent = true;
+				tx.put(key(peer, id), JSON.stringify(record));
+			}
+			return true;
 		});
 	}
 	/** Only after the native host proves this exact circuit was never admitted. */

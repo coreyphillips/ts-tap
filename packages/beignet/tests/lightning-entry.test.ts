@@ -1,0 +1,704 @@
+import { expect } from 'chai';
+import { lightning } from 'ts-tap';
+import * as entry from '../src/lightning';
+import {
+	codeOf,
+	fakeBackend,
+	fakeChannel,
+	fakeNode,
+	fakeWallet,
+	KEY,
+	rejection,
+	tick,
+	ENGINE_API,
+	engineStatesItsOwnContract,
+	withAssetEngine,
+	type FakeBackend,
+	type FakeNode,
+	type FakePeer
+} from './lightning-fakes';
+
+const PEER = KEY.toString('hex');
+const fetchProvenance = async (): Promise<never> => {
+	throw new Error('no proof server in this test');
+};
+const connected = (): FakePeer[] => [
+	{ pubkey: PEER, remoteInit: {}, records: lightning.nativeAssetFeatures() }
+];
+
+describe('@ts-tap/beignet/lightning on an engine without asset channels', () => {
+	it('exports the host, the store, the detection and the error codes', () => {
+		expect(Object.keys(entry).sort()).to.deep.equal([
+			'ASSET_PAYMENT_REFUSALS',
+			'BeignetLightningErrorCode',
+			'NOMINAL_ASSET_RATE',
+			'assetLightningBackup',
+			'assetLightningSupport',
+			'createAssetLightningHost',
+			'isNominalAssetRate',
+			'lightningStore',
+			'requireAssetLightningSupport',
+			'restoreAssetLightningBackup',
+			'userNodeAcceptIncoming'
+		]);
+	});
+
+	it('counts an engine that states no contract as one without asset channels', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
+		const support = entry.assetLightningSupport();
+		expect(support.supported).to.equal(false);
+		expect(support.apiVersion).to.equal(undefined);
+		expect(support.missing).to.include('channel.AUXILIARY_CHANNELS_API');
+	});
+
+	it('says what the engine lacks, without throwing', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
+		const support = entry.assetLightningSupport();
+		expect(support.supported).to.equal(false);
+		expect(support.engineVersion).to.match(/^\d+\.\d+\.\d+/);
+		expect(support.missing).to.include('LightningNode.openAuxiliaryChannel');
+		expect(support.missing).to.include('script.createTaprootFundingScript');
+	});
+
+	it('refuses to make a host, with a code a caller can read', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
+		expect(codeOf(() => entry.requireAssetLightningSupport())).to.equal(
+			'ERR_BEIGNET_LN_UNSUPPORTED'
+		);
+		expect(
+			codeOf(() =>
+				entry.createAssetLightningHost({
+					store: entry.lightningStore(fakeBackend()),
+					hrp: 'taprt'
+				})
+			)
+		).to.equal('ERR_BEIGNET_LN_UNSUPPORTED');
+	});
+
+	it('names the nominal rate of a wallet that sets no price', () => {
+		expect(entry.NOMINAL_ASSET_RATE).to.deep.equal({
+			coefficient: 100_000_000n,
+			scale: 0
+		});
+		expect(
+			entry.isNominalAssetRate({ coefficient: 1_000_000_000n, scale: 1 })
+		).to.equal(true);
+		expect(entry.isNominalAssetRate({ coefficient: 5n, scale: 0 })).to.equal(
+			false
+		);
+	});
+});
+
+describe('the asset Lightning host', () => {
+	let restore: () => void;
+	beforeEach(() => {
+		restore = withAssetEngine();
+	});
+	afterEach(() => restore());
+
+	const make = (
+		peers = connected(),
+		// Every peer, as a wallet that opens channels on today's engine
+		// answers. `null` is a wallet that gives no answer.
+		allowLegacyHtlcSignatures:
+			((peer: string) => boolean) | null = (): boolean => true
+	): {
+		backend: FakeBackend;
+		fees: { maxFeeSatoshis: bigint };
+		host: entry.AssetLightningHost<{ maxFeeSatoshis: bigint }>;
+		node: FakeNode;
+	} => {
+		const backend = fakeBackend();
+		const fees = { maxFeeSatoshis: 10_000n };
+		const host = entry.createAssetLightningHost({
+			store: entry.lightningStore(backend, 'tap/ln/'),
+			hrp: 'taprt',
+			fixedOutputFees: fees,
+			...(allowLegacyHtlcSignatures ? { allowLegacyHtlcSignatures } : {})
+		});
+		const node = fakeNode(peers);
+		// The engine asks the configuration it was attached with.
+		node.hooks = host.attachment.auxiliaryChannels;
+		return { backend, fees, host, node };
+	};
+
+	it('finds an engine that has every piece supported', () => {
+		expect(entry.assetLightningSupport()).to.deep.include({
+			supported: true,
+			missing: []
+		});
+	});
+
+	it('goes by what the engine states of itself: version 1 of the contract, with every surface the adapter uses', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
+		expect(entry.assetLightningSupport().apiVersion).to.equal(1);
+		const { version, surfaces } = ENGINE_API;
+		try {
+			// An engine that cannot yet close and defend a channel on chain.
+			ENGINE_API.version = 0;
+			expect(entry.assetLightningSupport()).to.deep.include({
+				supported: false,
+				apiVersion: 0,
+				missing: ['channel.AUXILIARY_CHANNELS_API.version 1 (it is 0)']
+			});
+			expect(() => entry.requireAssetLightningSupport()).to.throw();
+			// A later version is taken, a missing surface is not.
+			ENGINE_API.version = 2;
+			expect(entry.assetLightningSupport().supported).to.equal(true);
+			ENGINE_API.surfaces = surfaces.filter(
+				(name) => name !== 'onFundingSigned' && name !== 'abandonAuxiliaryOpen'
+			);
+			expect(entry.assetLightningSupport()).to.deep.include({
+				supported: false,
+				missing: ['surface onFundingSigned', 'surface abandonAuxiliaryOpen']
+			});
+			// Surfaces the adapter does not use are not asked for.
+			ENGINE_API.surfaces = surfaces.filter(
+				(name) => name !== 'setAuxiliaryPaymentGate'
+			);
+			expect(entry.assetLightningSupport().supported).to.equal(true);
+		} finally {
+			ENGINE_API.version = version;
+			ENGINE_API.surfaces = surfaces;
+		}
+	});
+
+	it('says whether the node advertises asset channels, and why not', () => {
+		const { host, node } = make();
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		// An engine that cannot say.
+		expect(service.advertisement()).to.equal(undefined);
+		node.getAuxiliaryAdvertisement = (): unknown => ({
+			advertised: false,
+			reason: 'The feature set lacks option_simple_taproot'
+		});
+		expect(service.advertisement()).to.deep.equal({
+			advertised: false,
+			reason: 'The feature set lacks option_simple_taproot'
+		});
+		node.getAuxiliaryAdvertisement = (): unknown => ({ advertised: true });
+		expect(service.advertisement()).to.deep.equal({ advertised: true });
+		service.close();
+	});
+
+	it('hands the engine a provider and the fee limits it was given', () => {
+		const { host, fees } = make();
+		expect(host.attachment.fixedOutputFees).to.equal(fees);
+		expect(host.attachment.auxiliaryChannels.provider).to.be.an('object');
+		expect(
+			host.attachment.auxiliaryChannels.initCustomRecords
+		).to.be.instanceOf(Map);
+		expect(host.service()).to.equal(undefined);
+	});
+
+	it('refuses a store that is not one', () => {
+		expect(
+			codeOf(() =>
+				entry.createAssetLightningHost({
+					store: fakeBackend() as never,
+					hrp: 'taprt'
+				})
+			)
+		).to.equal(undefined);
+		expect(
+			codeOf(() =>
+				entry.createAssetLightningHost({ store: {} as never, hrp: 'taprt' })
+			)
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+	});
+
+	it('fails closed until the service has started', async () => {
+		const { host, node } = make();
+		const hooks = host.attachment.auxiliaryChannels;
+		const channel = fakeChannel(1, PEER);
+		const raw = {
+			getFullState: () => channel.state,
+			getFundingPubkeys: () => undefined
+		} as never;
+		expect(hooks.resolveIncoming(PEER, Buffer.alloc(32, 1))).to.equal(
+			undefined
+		);
+		expect(await rejection(hooks.beforeAccept!(raw, PEER))).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+		expect(await rejection(hooks.beforeFundingCreated!(raw, PEER))).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+		expect(() => hooks.onAccepted!(raw, PEER)).to.not.throw();
+		expect(
+			codeOf(() => host.start(fakeWallet(), { fetchProvenance }))
+		).to.equal('ERR_BEIGNET_LN_NOT_READY');
+		host.attachment.bind(node);
+		// Bound, and still no service: a peer's open is turned down.
+		expect(hooks.resolveIncoming(PEER, Buffer.alloc(32, 1))).to.equal(
+			undefined
+		);
+		expect(await rejection(hooks.beforeAccept!(raw, PEER))).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+	});
+
+	it('binds one node, and only a node that can carry asset channels', () => {
+		const { host, node } = make();
+		const lacking = { ...fakeNode(), openAuxiliaryChannel: undefined };
+		expect(codeOf(() => host.attachment.bind(lacking))).to.equal(
+			'ERR_BEIGNET_LN_UNSUPPORTED'
+		);
+		host.attachment.bind(node);
+		expect(() => host.attachment.bind(node)).to.not.throw();
+		expect(codeOf(() => host.attachment.bind(fakeNode()))).to.equal(
+			'ERR_BEIGNET_LN_INVALID'
+		);
+	});
+
+	it('starts one service, and another only after the first is closed', () => {
+		const { host, node } = make();
+		host.attachment.bind(node);
+		const wallet = fakeWallet();
+		expect(codeOf(() => host.start(wallet, {} as never))).to.equal(
+			'ERR_BEIGNET_LN_INVALID'
+		);
+		expect(
+			codeOf(() => host.start(wallet, { fetchProvenance, forwarding: true }))
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+		const service = host.start(wallet, { fetchProvenance });
+		expect(host.service()).to.equal(service);
+		expect(codeOf(() => host.start(wallet, { fetchProvenance }))).to.equal(
+			'ERR_BEIGNET_LN_INVALID'
+		);
+		service.close();
+		service.close();
+		expect(host.service()).to.equal(undefined);
+		expect(codeOf(() => service.channels())).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+		const again = host.start(wallet, { fetchProvenance });
+		expect(again.channels()).to.deep.equal([]);
+		host.close();
+		expect(host.service()).to.equal(undefined);
+	});
+
+	it('hands the engine an answer on the tapd form of HTLC signatures only when the wallet gives one', () => {
+		const none = make(connected(), null);
+		expect(
+			none.host.attachment.auxiliaryChannels.allowLegacyHtlcSignatures
+		).to.equal(undefined);
+		none.host.attachment.bind(none.node);
+		// The fake answers as the engine does: it offers no fixed HTLC
+		// outputs, so it opens no channel with a peer it has no answer for.
+		expect(
+			none.host.start(fakeWallet(), { fetchProvenance }).peerSupports(KEY)
+		).to.equal(false);
+		const { host, node } = make();
+		expect(
+			host.attachment.auxiliaryChannels.allowLegacyHtlcSignatures?.(PEER)
+		).to.equal(true);
+		host.attachment.bind(node);
+		expect(
+			host.start(fakeWallet(), { fetchProvenance }).peerSupports(KEY)
+		).to.equal(true);
+	});
+
+	it('opens no channel with a peer the wallet does not allow that form for', async () => {
+		const other = '03' + 'ab'.repeat(32);
+		const asked: string[] = [];
+		const { host, node } = make(
+			[
+				...connected(),
+				{
+					pubkey: other,
+					remoteInit: {},
+					records: lightning.nativeAssetFeatures()
+				}
+			],
+			(peer) => {
+				asked.push(peer);
+				if (peer === other) throw new Error('no list to read');
+				return false;
+			}
+		);
+		const hooks = host.attachment.auxiliaryChannels;
+		expect(hooks.allowLegacyHtlcSignatures?.(PEER)).to.equal(false);
+		// A throw of the wallet's answer is a no, and never reaches the engine.
+		expect(hooks.allowLegacyHtlcSignatures?.(other)).to.equal(false);
+		expect(asked).to.deep.equal([PEER, other]);
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		expect(service.peerSupports(KEY)).to.equal(false);
+		expect(
+			await rejection(
+				service.openChannel({
+					pendingChannelId: Buffer.alloc(32, 9),
+					peer: KEY,
+					assets: [{ assetId: Buffer.alloc(32, 7), amount: 10n }],
+					fundingSatoshis: 100_000n,
+					feeRate: 1
+				})
+			)
+		).to.equal('ERR_BEIGNET_LN_MODE_UNAVAILABLE');
+	});
+
+	it('hands the engine no hook for a forward, which it no longer asks for', () => {
+		const { host } = make();
+		const hooks = host.attachment.auxiliaryChannels as unknown as Record<
+			string,
+			unknown
+		>;
+		for (const name of [
+			'resolveForwardChannel',
+			'prepareForwardHtlc',
+			'onForwardAdmissionFailed'
+		])
+			expect(name in hooks, name).to.equal(false);
+	});
+
+	it("hands the engine's read of its fee coin pool through, unchanged", () => {
+		const { host, node } = make();
+		// Before the node is bound.
+		expect(host.fixedOutputFeeStatus()).to.equal(undefined);
+		const status = {
+			available: true,
+			budget: {
+				totalSatoshis: 1_000_000n,
+				reservedSatoshis: 10_000n,
+				spentSatoshis: 0n,
+				remainingSatoshis: 990_000n
+			}
+		};
+		const asked: unknown[] = [];
+		(node as unknown as Record<string, unknown>).getFixedOutputFeeStatus = (
+			forFeeSatoshis?: bigint
+		): unknown => {
+			asked.push(forFeeSatoshis);
+			return status;
+		};
+		host.attachment.bind(node);
+		expect(host.fixedOutputFeeStatus()).to.equal(status);
+		expect(host.fixedOutputFeeStatus(2_000n)).to.equal(status);
+		expect(asked).to.deep.equal([undefined, 2_000n]);
+	});
+
+	it('answers nothing of the fee coin pool on an engine without the read', () => {
+		const { host, node } = make();
+		host.attachment.bind(node);
+		expect(host.fixedOutputFeeStatus()).to.equal(undefined);
+		expect(host.fixedOutputFeeStatus(2_000n)).to.equal(undefined);
+		// The read is not asked of an engine: it is supported without it.
+		expect(entry.assetLightningSupport().supported).to.equal(true);
+	});
+
+	it('opens no channel on an engine that refused its fee policy, and writes nothing', async () => {
+		const { backend, host, node } = make();
+		const refusal = Object.assign(new Error('the wallet freezes no coins'), {
+			code: 'FEE_POLICY_REFUSED',
+			remedy: 'operator'
+		});
+		const unavailable = { available: false, error: refusal };
+		(node as unknown as Record<string, unknown>).getFixedOutputFeeStatus = ():
+			unknown | undefined => unavailable;
+		host.attachment.bind(node);
+		expect(host.fixedOutputFeeStatus()).to.equal(unavailable);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		const rows = (): string => JSON.stringify([...backend.rows]);
+		const before = rows();
+		let caught: (Error & { code?: string; cause?: unknown }) | undefined;
+		try {
+			await service.openChannel({
+				pendingChannelId: Buffer.alloc(32, 9),
+				peer: KEY,
+				assets: [{ assetId: Buffer.alloc(32, 7), amount: 10n }],
+				fundingSatoshis: 100_000n,
+				feeRate: 1
+			});
+		} catch (error) {
+			caught = error as Error & { code?: string; cause?: unknown };
+		}
+		expect(caught?.code).to.equal('ERR_BEIGNET_LN_FEE_POLICY_REFUSED');
+		expect(caught?.message).to.contain('the wallet freezes no coins');
+		expect(caught?.cause).to.equal(refusal);
+		expect(rows()).to.equal(before);
+		expect(service.channels()).to.deep.equal([]);
+	});
+
+	it("says a refusal of this node's own as its own, with the engine's reason", async () => {
+		const bare = '03' + 'ab'.repeat(32);
+		const errors: unknown[] = [];
+		const { host, node } = make(
+			[...connected(), { pubkey: bare, remoteInit: {}, records: new Map() }],
+			null
+		);
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), {
+			fetchProvenance,
+			onError: (error): number => errors.push(error)
+		});
+		// What the engine says while it offers no fixed HTLC outputs and the
+		// wallet gave no answer on the tapd form.
+		const reason =
+			'New asset channels require fixed HTLC outputs or explicit peer compatibility';
+		const logged = (): number =>
+			errors.filter((error) =>
+				String((error as Error).message).includes(reason)
+			).length;
+		// The peer's asset features are in order: the refusal is not its own.
+		const refusal = service.peerRefusal(KEY);
+		expect(refusal?.code).to.equal('ERR_BEIGNET_LN_MODE_UNAVAILABLE');
+		expect(refusal?.reason).to.equal(reason);
+		expect(refusal?.message).to.contain(reason);
+		expect(service.peerSupports(KEY)).to.equal(false);
+		// In the log once, however often it is asked.
+		expect(logged()).to.equal(1);
+		// A peer without asset features is the peer's, and an absent one is absent.
+		expect(service.peerRefusal(Buffer.from(bare, 'hex'))?.code).to.equal(
+			'ERR_BEIGNET_LN_PEER_UNSUPPORTED'
+		);
+		expect(
+			service.peerRefusal(Buffer.from('02' + 'cd'.repeat(32), 'hex'))?.code
+		).to.equal('ERR_BEIGNET_LN_PEER_OFFLINE');
+		expect(logged()).to.equal(1);
+		// An open is refused the same way, with the reason in its details.
+		let caught:
+			(Error & { code?: string; details?: { reason?: string } }) | undefined;
+		try {
+			await service.openChannel({
+				pendingChannelId: Buffer.alloc(32, 9),
+				peer: KEY,
+				assets: [{ assetId: Buffer.alloc(32, 7), amount: 10n }],
+				fundingSatoshis: 100_000n,
+				feeRate: 1
+			});
+		} catch (error) {
+			caught = error as typeof caught;
+		}
+		expect(caught?.code).to.equal('ERR_BEIGNET_LN_MODE_UNAVAILABLE');
+		expect(caught?.details?.reason).to.equal(reason);
+	});
+
+	it('says an advertisement of its own that is off as its own', () => {
+		const { host, node } = make();
+		(node as unknown as Record<string, unknown>).getAuxiliaryAdvertisement =
+			(): unknown => ({
+				advertised: false,
+				reason: 'the configured feature set lacks a feature'
+			});
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		const refusal = service.peerRefusal(KEY);
+		expect(refusal?.code).to.equal('ERR_BEIGNET_LN_MODE_UNAVAILABLE');
+		expect(refusal?.reason).to.equal(
+			'the configured feature set lacks a feature'
+		);
+		expect(service.peerSupports(KEY)).to.equal(false);
+	});
+
+	it('tells an offline peer from one that takes no asset channels', async () => {
+		const bare = '03' + 'ab'.repeat(32);
+		const { host, node } = make([
+			...connected(),
+			{ pubkey: bare, remoteInit: {}, records: new Map() }
+		]);
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		const absent = Buffer.from('02' + 'cd'.repeat(32), 'hex');
+		expect(service.peerSupports(KEY)).to.equal(true);
+		expect(service.peerSupports(Buffer.from(bare, 'hex'))).to.equal(false);
+		expect(service.peerSupports(absent)).to.equal(false);
+		const open = (
+			peer: Buffer,
+			pendingChannelId = Buffer.alloc(32, 9)
+		): Promise<string | undefined> =>
+			rejection(
+				service.openChannel({
+					peer,
+					pendingChannelId,
+					assets: [{ assetId: Buffer.alloc(32, 1), amount: 10n }],
+					fundingSatoshis: 100_000n,
+					feeRate: 2
+				})
+			);
+		expect(await open(absent)).to.equal('ERR_BEIGNET_LN_PEER_OFFLINE');
+		expect(await open(Buffer.from(bare, 'hex'))).to.equal(
+			'ERR_BEIGNET_LN_PEER_UNSUPPORTED'
+		);
+		expect(await open(KEY, Buffer.alloc(31))).to.equal(
+			'ERR_BEIGNET_LN_INVALID'
+		);
+		// Nothing was begun, so nothing is listed and nothing is left to cancel.
+		expect(service.channels()).to.deep.equal([]);
+		expect(await service.cancelChannel(Buffer.alloc(32, 9))).to.equal(true);
+	});
+
+	it('quotes a funding from what the wallet holds, and writes nothing', async () => {
+		const { host, node, backend } = make();
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		const before = backend.rows.size;
+		const request = {
+			assets: [{ assetId: Buffer.alloc(32, 1), amount: 10n }],
+			fundingSatoshis: 100_000n,
+			feeRate: 2
+		};
+		expect(await rejection(service.quoteFunding(request))).to.equal(
+			'ERR_BEIGNET_FUNDING'
+		);
+		expect(
+			await rejection(service.quoteFunding({ ...request, feeRate: 0 }))
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+		expect(
+			await service.quoteFunding({
+				...request,
+				assets: [{ assetId: Buffer.alloc(32, 1), amount: 0n }]
+			})
+		).to.deep.equal({ feeSatoshis: 552n, vsize: 276, reserveSatoshis: 1000n });
+		expect(backend.rows.size).to.equal(before);
+	});
+
+	it('lists a channel the engine holds, and marks one it has lost', async () => {
+		const { host, node } = make();
+		host.attachment.bind(node);
+		const events: entry.AssetLightningEvent[] = [];
+		const service = host.start(fakeWallet(), {
+			fetchProvenance,
+			onEvent: (event) => events.push(event)
+		});
+		const channel = fakeChannel(1, PEER, 'NORMAL', 5n);
+		node.channels.push(channel);
+		const [held] = service.channels();
+		expect(held).to.deep.include({
+			engine: 'held',
+			state: 'NORMAL',
+			phase: 'active',
+			initiator: true,
+			signed: true,
+			committed: true,
+			confirmed: true,
+			fundingSatoshis: 100_000n,
+			reserveSatoshis: 1000n,
+			localAssetBalance: 5n,
+			// The two balances add up to what the channel is funded with.
+			remoteAssetBalance: 295n,
+			reserved: 0n,
+			recovery: 'none',
+			decimalDisplay: 2,
+			fundingTxid: '07'.repeat(32)
+		});
+		expect(held.assets).to.have.length(1);
+		expect(held.assets[0]).to.deep.include({
+			amount: 300n,
+			local: 5n,
+			remote: 295n
+		});
+		expect(held.channelId!.equals(channel.info.channelId)).to.equal(true);
+		expect(held.peer.equals(KEY)).to.equal(true);
+		expect(held.fundingReservation).to.equal(undefined);
+		// Seen open on a block pass, then gone from the engine with no close.
+		await service.resume();
+		node.channels.length = 0;
+		const [missing] = service.channels();
+		expect(missing).to.deep.include({
+			engine: 'missing',
+			localAssetBalance: 5n,
+			recovery: 'none'
+		});
+		expect(missing.state).to.equal(undefined);
+		expect(service.forgetChannel(channel.info.channelId)).to.equal(true);
+		expect(service.channels()).to.deep.equal([]);
+		// Seen closed, then dropped by the engine: over, with assets to come.
+		channel.info.state = 'FORCE_CLOSED';
+		node.channels.push(channel);
+		expect(service.channels()[0]).to.deep.include({
+			engine: 'held',
+			state: 'FORCE_CLOSED',
+			recovery: 'pending'
+		});
+		await service.resume();
+		node.channels.length = 0;
+		expect(service.channels()[0]).to.deep.include({
+			engine: 'absent',
+			state: 'FORCE_CLOSED',
+			recovery: 'pending'
+		});
+		expect(service.forgetChannel(channel.info.channelId)).to.equal(false);
+		// The engine holds no channel and no close is on record to look at.
+		expect(await service.recovery.resume()).to.deep.equal([]);
+		expect(events).to.deep.equal([]);
+	});
+
+	it('closes a channel to the key the channel carries', async () => {
+		const { host, node } = make();
+		host.attachment.bind(node);
+		const events: entry.AssetLightningEvent[] = [];
+		const service = host.start(fakeWallet(), {
+			fetchProvenance,
+			onEvent: (event) => events.push(event)
+		});
+		const channel = fakeChannel(2, PEER);
+		node.channels.push(channel);
+		expect(
+			await rejection(service.closeChannel({ channelId: Buffer.alloc(32, 99) }))
+		).to.equal('ERR_BEIGNET_LN_UNKNOWN_CHANNEL');
+		await service.closeChannel({ channelId: channel.info.channelId });
+		await service.closeChannel({
+			channelId: channel.info.channelId,
+			force: true
+		});
+		expect(node.closed.map((call) => call[0])).to.deep.equal([
+			'close',
+			'force'
+		]);
+		for (const call of node.closed) {
+			const script = call[2] as Buffer;
+			expect(script).to.have.length(34);
+			expect(script.subarray(0, 2).toString('hex')).to.equal('5120');
+		}
+		node.forceCloseChannel = (): never =>
+			({ ok: false, error: 'not now' }) as never;
+		expect(
+			await rejection(
+				service.closeChannel({ channelId: channel.info.channelId, force: true })
+			)
+		).to.equal('ERR_BEIGNET_LN_CHANNEL');
+		await tick();
+		// Each close asked for is said, and recovery turns pending once.
+		expect(
+			events.map((event) => [
+				event.type,
+				event.type === 'channel' ? event.phase : event.status
+			])
+		).to.deep.equal([
+			['channel', 'closing'],
+			['recovery', 'pending'],
+			['channel', 'closing']
+		]);
+	});
+
+	it('refuses an invoice or a payment it has no channel or quote for', async () => {
+		const { host, node } = make();
+		host.attachment.bind(node);
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		const asset = { assetId: Buffer.alloc(32, 1) };
+		expect(
+			await rejection(service.quoteInvoice({ asset, amount: 10n }))
+		).to.equal('ERR_BEIGNET_LN_INSUFFICIENT_INBOUND');
+		expect(
+			await rejection(service.quoteInvoice({ asset, amount: 0n }))
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+		expect(
+			await rejection(service.createInvoice({ quoteId: Buffer.alloc(32, 3) }))
+		).to.equal('ERR_BEIGNET_LN_QUOTE_EXPIRED');
+		expect(
+			await rejection(
+				service.quotePayment({ invoice: 'lnbcrt1nonsense', asset })
+			)
+		).to.equal('ERR_BEIGNET_LN_BAD_INVOICE');
+		expect(
+			await rejection(
+				service.payInvoice({ quoteId: Buffer.alloc(32, 3), maxAssetAmount: 1n })
+			)
+		).to.equal('ERR_BEIGNET_LN_QUOTE_EXPIRED');
+		expect(service.invoices()).to.deep.equal([]);
+		expect(service.payment(Buffer.alloc(32, 4))).to.equal(undefined);
+		expect(await service.recovery.resume()).to.deep.equal([]);
+	});
+});

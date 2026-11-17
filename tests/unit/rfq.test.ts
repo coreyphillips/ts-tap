@@ -84,6 +84,62 @@ describe('RFQ pinned wire compatibility', () => {
 		});
 	}
 
+	it('writes the two requests a wallet makes as the pinned upstream reads them', () => {
+		// The last eight bytes of an ID are a channel alias in lnd's range.
+		const id = Buffer.concat([
+			Buffer.alloc(24, 0xab),
+			Buffer.from('f424000000010002', 'hex')
+		]);
+		expect(rfq.isQuoteIdAlias(id)).to.equal(true);
+		const group = Buffer.from(
+			'02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5',
+			'hex'
+		);
+		const bitcoin = { assetId: Buffer.alloc(32) };
+		const head = `000101${'0220'}${id.toString('hex')}`;
+		// To be paid 500 units of a group, all of them or none: type 4 is 2
+		// (receive), 6 the expiry, 11 the group key the units come in as, 13
+		// the all-zero ID of bitcoin going out, 16 the most and 23 the least
+		// units, 31 fill-or-kill.
+		const buy = rfq.encodeRequest({
+			version: 1,
+			id,
+			transferType: rfq.TransferType.ReceivePayment,
+			expiry: 1_800_000_600n,
+			inAsset: { groupKey: group },
+			outAsset: bitcoin,
+			maxInAsset: 500n,
+			minInAsset: 500n,
+			executionPolicy: rfq.ExecutionPolicy.FillOrKill
+		});
+		expect(buy.toString('hex')).to.equal(
+			`${head}040102${'0608000000006b49d458'}0b21${group.toString('hex')}0d20${'00'.repeat(
+				32
+			)}100800000000000001f4170800000000000001f41f0101`
+		);
+		// To pay 25,000 sats out of units of that group, all or none: type
+		// 4 is 1 (pay), 9 bitcoin coming in at the peer, 15 the group key
+		// the units go out as, 16 the most and 25 the least millisatoshis.
+		const sell = rfq.encodeRequest({
+			version: 1,
+			id,
+			transferType: rfq.TransferType.PayInvoice,
+			expiry: 1_800_000_060n,
+			inAsset: bitcoin,
+			outAsset: { groupKey: group },
+			maxInAsset: 25_000_000n,
+			minOutAsset: 25_000_000n,
+			executionPolicy: rfq.ExecutionPolicy.FillOrKill
+		});
+		expect(sell.toString('hex')).to.equal(
+			`${head}040101${'0608000000006b49d23c'}0920${'00'.repeat(
+				32
+			)}0f21${group.toString('hex')}100800000000017d7840190800000000017d78401f0101`
+		);
+		for (const wire of [buy, sell])
+			rfq.validateQuoteRequest(rfq.decodeRequest(wire), 1_800_000_000n);
+	});
+
 	it('preserves optional fields, group keys and unknown odd TLVs', () => {
 		const req = request();
 		req.inAsset = { groupKey: peer };
@@ -489,7 +545,7 @@ describe('RFQ peer-bound sessions', () => {
 		).to.equal('accepted');
 	});
 
-	it('rejects expired quotes, late responses and extended acceptance lifetimes', () => {
+	it('rejects expired quotes and late responses, and uses a quote no longer than was asked for', () => {
 		throwsCode(
 			() => new rfq.QuoteSession(peer, { ...request(), expiry: now }, now),
 			rfq.RfqErrorCode.Expired
@@ -515,16 +571,38 @@ describe('RFQ peer-bound sessions', () => {
 				),
 			rfq.RfqErrorCode.Expired
 		);
-		throwsCode(
-			() =>
-				session.receive(
-					peer,
-					rfq.RFQ_ACCEPT_TYPE,
-					rfq.encodeAccept({ ...accept(), expiry: now + 601n }),
-					now
-				),
-			rfq.RfqErrorCode.Constraint
+		// A peer may answer with the expiry of its own price, later than was
+		// asked for, as the pinned upstream does. That is no refusal: the
+		// quote is used until the expiry asked for and no longer.
+		const later = new rfq.QuoteSession(peer, request(), now).receive(
+			peer,
+			rfq.RFQ_ACCEPT_TYPE,
+			rfq.encodeAccept({ ...accept(), expiry: now + 3600n }),
+			now
 		);
+		expect(later.kind).to.equal('accepted');
+		if (later.kind !== 'accepted') return;
+		expect(later.accept.expiry).to.equal(request().expiry);
+		expect(later.peerExpiry).to.equal(now + 3600n);
+		// What is kept of it is taken again as it is.
+		expect(
+			new rfq.QuoteSession(peer, later.request, now).receive(
+				peer,
+				rfq.RFQ_ACCEPT_TYPE,
+				rfq.encodeAccept(later.accept),
+				now
+			).kind
+		).to.equal('accepted');
+		// An answer within the lifetime asked for keeps its own expiry.
+		const sooner = new rfq.QuoteSession(peer, request(), now).receive(
+			peer,
+			rfq.RFQ_ACCEPT_TYPE,
+			rfq.encodeAccept(accept()),
+			now
+		);
+		if (sooner.kind !== 'accepted') return expect.fail('not accepted');
+		expect(sooner.accept.expiry).to.equal(accept().expiry);
+		expect(sooner.peerExpiry).to.equal(accept().expiry);
 	});
 
 	it('enforces minimum, maximum and fill-or-kill quantities', () => {

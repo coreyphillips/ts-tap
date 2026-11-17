@@ -11,6 +11,7 @@ import {
 	decodeFile,
 	decodeProof,
 	encodeFile,
+	encodeProof,
 	fileLastProof,
 	newFileRaw,
 	txid,
@@ -215,30 +216,56 @@ export class UniverseRpcCourier implements Courier {
 			throw new TapError(CourierErrorCode.LocatorMismatch);
 		// Collect the complete DAG before issuing a request. A conflicting locator
 		// must not result in a partially uploaded transfer.
-		const seen = new Map<string, Buffer>();
-		const leaves: { p: Proof; bytes: Buffer; loc: ProofLocator }[] = [];
-		const walk = (f: File, depth: number): void => {
+		type Leaf = { p: Proof; bytes: Buffer; loc: ProofLocator };
+		const seen = new Map<string, { leaf: Leaf; at: string }>();
+		const leaves: Leaf[] = [];
+		// A proof without the witnesses of its anchor transaction. They are
+		// no part of what a proof states: the transaction's ID, and with it
+		// the place in the block, is the same with and without them.
+		const bare = (p: Proof): Buffer =>
+			encodeProof({
+				...p,
+				anchorTx: {
+					...p.anchorTx,
+					txIn: p.anchorTx.txIn.map((input) => ({ ...input, witness: [] }))
+				}
+			});
+		const walk = (f: File, depth: number, within = 'the file'): void => {
 			if (depth > 256)
 				throw new TapError(
 					CourierErrorCode.ProvenanceCycle,
 					'nested proof depth exceeds 256'
 				);
-			for (const item of f.proofs) {
+			for (const [index, item] of f.proofs.entries()) {
 				const p = decodeProof(item.proofBytes);
-				for (const child of p.additionalInputs) walk(child, depth + 1);
+				const at = `${within}, proof ${index}`;
+				for (const [input, child] of p.additionalInputs.entries())
+					walk(child, depth + 1, `${at}, input file ${input}`);
 				const loc = proofLocator(p);
 				const key = locatorKey(loc);
 				const old = seen.get(key);
 				if (old) {
-					if (!old.equals(item.proofBytes))
+					if (old.leaf.bytes.equals(item.proofBytes)) continue;
+					// Two histories that meet in one output can hold its proof
+					// with and without the witnesses of the anchor transaction:
+					// the two sides of a channel hold its funding transaction
+					// so. That is one proof, and the copy that carries the
+					// witnesses is the one sent.
+					if (!bare(old.leaf.p).equals(bare(p)))
 						throw new TapError(
 							CourierErrorCode.LocatorMismatch,
-							'conflicting proofs for one locator'
+							'conflicting proofs for one locator',
+							{ details: { locator: key, first: old.at, second: at } }
 						);
+					if (item.proofBytes.length > old.leaf.bytes.length) {
+						old.leaf.p = p;
+						old.leaf.bytes = item.proofBytes;
+					}
 					continue;
 				}
-				seen.set(key, item.proofBytes);
-				leaves.push({ p, bytes: item.proofBytes, loc });
+				const leaf: Leaf = { p, bytes: item.proofBytes, loc };
+				seen.set(key, { leaf, at });
+				leaves.push(leaf);
 				if (leaves.length > (this.options.maxProofs ?? 420_000))
 					throw new TapError(
 						CourierErrorCode.ProvenanceCycle,

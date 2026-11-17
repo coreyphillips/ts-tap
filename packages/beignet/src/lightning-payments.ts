@@ -1,0 +1,2167 @@
+import { encoding, lightning, rfq, TapError } from 'ts-tap';
+import {
+	createAssetInvoice,
+	native,
+	requireAssetNode,
+	sendAssetPayment,
+	type CustomRecords,
+	type HtlcDirection,
+	type IAssetNode,
+	type IAssetRoute,
+	type IAuxiliaryChannelConfig,
+	type IAuxiliaryChannelInfo,
+	type IAuxiliaryHtlcResolved,
+	type IAuxiliaryIncomingHtlc,
+	type IAuxiliaryPayment,
+	type ICreateInvoiceResult,
+	type IInvoice,
+	type IPaymentInfo,
+	type ITrackedOutput
+} from './lightning-engine';
+import { BeignetLightningErrorCode, refuse } from './lightning-errors';
+import { BeignetRfqTransport } from './lightning-transport';
+import { AssetChannelProvider, decodeAssetFunding } from './lightning-channel';
+import { SentPayments } from './lightning-sent';
+
+type Config = IAuxiliaryChannelConfig;
+type Info = IAuxiliaryChannelInfo;
+
+/**
+ * The Bitcoin an asset HTLC carries on the wire: upstream's 354 satoshis,
+ * or just above the channel's dust limit when that is more. A payment that
+ * settles moves it from the payer's side of the channel to the payee's for
+ * good.
+ */
+export const carrierMsat = (dustLimitSatoshis: bigint): bigint => {
+	const aboveDust = (dustLimitSatoshis + 1n) * 1000n;
+	return aboveDust > 354_000n ? aboveDust : 354_000n;
+};
+
+/** The Bitcoin of a channel as far as asset payments need it. */
+export interface AssetChannelBitcoinSide {
+	/** What one asset payment moves from the payer's side to the payee's. */
+	carrierMsat: bigint;
+	/**
+	 * What this side can still add in HTLCs: its balance less its reserve
+	 * and, when it funded the channel, the commitment fee, as the engine
+	 * counts it for its own refusal. Absent when the engine does not say.
+	 */
+	spendableMsat?: bigint;
+	/**
+	 * The same for the peer, from the commitment this node holds: its
+	 * balance less the reserve this node asks of it. A peer that funded the
+	 * channel also pays the commitment fee out of that, which is not taken
+	 * off here, so for such a peer this is an upper bound.
+	 */
+	peerSpendableMsat?: bigint;
+}
+/** Whole satoshis that are missing for one more payment. */
+const missingFor = (carrier: bigint, spendable: bigint): bigint =>
+	(carrier - spendable + 999n) / 1000n;
+
+/** An asset HTLC reached its end. */
+export interface AssetHtlcOutcome {
+	/** `sent` for an HTLC this wallet offered, `received` for one it was offered. */
+	direction: 'sent' | 'received';
+	channelId: Buffer;
+	peer: Buffer;
+	paymentHash: Buffer;
+	/** The HTLC's id in its channel: with `channelId`, which HTLC it was. */
+	htlcId: bigint;
+	assetAmount: bigint;
+	outcome: 'settled' | 'failed';
+	/** On a failed try that was recorded and never sent: nothing left the wallet. */
+	neverSent?: true;
+}
+
+/**
+ * The end of an asset HTLC the node reported that could not be applied to
+ * what is on record here: it conflicts with a record, cannot be read, or is
+ * an outcome this adapter does not know. It was taken all the same, so the
+ * node does not hold it, and nothing was ended on it.
+ */
+export interface UnmatchedOutcome {
+	channelId: string;
+	direction: 'sent' | 'received';
+	htlcId: string;
+	paymentHash: string;
+	/** The outcome as the node named it. */
+	outcome: string;
+	assetAmount: string;
+	reason: string;
+	at: string;
+}
+
+/** Where an asset HTLC is to leave: the channel, and its id there. */
+export interface AssetPaymentCircuit {
+	channelId: Buffer;
+	htlcId: bigint;
+	assetAmount: bigint;
+}
+
+export interface AssetPaymentsOptions {
+	store: lightning.LightningStore;
+	chainParamsHrp: string;
+	/**
+	 * Answers a peer's quote request. Without one the wallet answers none,
+	 * so no peer can be paid into and no invoice of a peer can name a quote
+	 * of this wallet. `userNodePrice` is the policy of a wallet that only
+	 * pays and is paid.
+	 */
+	price?: lightning.RfqServerOptions['price'];
+	/** Seconds a settled, cancelled or expired invoice is kept. A day by default. */
+	invoiceRetentionSeconds?: number;
+	now?: () => bigint;
+	randomBytes?: (length: number) => Uint8Array;
+	onError?: (error: unknown) => void;
+	/**
+	 * Whether the wallet's service is running. While it is not, an HTLC for
+	 * an invoice made here, and any HTLC that carries assets, is refused.
+	 */
+	ready?: () => boolean;
+	/** Called after the engine reports the end of an asset HTLC, never inside it. */
+	onHtlc?: (outcome: AssetHtlcOutcome) => void;
+	/** Called when the engine reports an opening of this node at its point of no return. */
+	onFundingSigned?: (context: { channelId: Buffer }) => void;
+}
+
+export interface AssetReceiveOptions {
+	peer: Buffer;
+	asset: rfq.AssetSpecifier;
+	amount: bigint;
+	description?: string;
+	expirySeconds?: number;
+	/** Seconds the quote is asked to last. The invoice never outlives it. */
+	quoteLifetimeSeconds?: number;
+	/** At least the engine's own minimum. */
+	minFinalCltvExpiry?: number;
+	/**
+	 * Use this quote, already agreed with the peer, in place of asking for a
+	 * new one. Refused with `ERR_LIGHTNING_QUOTE_NOT_FOUND` once it is gone.
+	 */
+	quoteId?: Buffer;
+}
+
+/** What a peer agreed to carry an invoice of this wallet for. */
+export interface AssetReceiveQuote {
+	quoteId: Buffer;
+	peer: Buffer;
+	assetAmount: bigint;
+	/** The invoice amount the asset amount comes to at the rate. */
+	milliSatoshi: bigint;
+	/** Asset units per BTC. */
+	rate: rfq.FixedPoint;
+	expiresAt: bigint;
+	/** False when the rate is the nominal one two user wallets use. */
+	priced: boolean;
+}
+
+export interface AssetInvoiceResult extends ICreateInvoiceResult {
+	assetAmount: bigint;
+	milliSatoshi: bigint;
+	quote: AssetReceiveQuote;
+}
+
+export interface AssetPayQuoteOptions {
+	channelId: Buffer;
+	invoice: string;
+	asset: rfq.AssetSpecifier;
+	/** The amount to pay, for an invoice that names none. */
+	amountMsat?: bigint;
+	/** One percent of the amount plus one satoshi by default. */
+	maxFeeMsat?: bigint;
+	quoteLifetimeSeconds?: number;
+}
+
+/** What paying an invoice takes, before anything is sent. */
+export interface AssetPayQuote {
+	quoteId: Buffer;
+	peer: Buffer;
+	channelId: Buffer;
+	paymentHash: Buffer;
+	/** The asset units the payment takes at the rate. */
+	assetAmount: bigint;
+	/** What leaves the channel in Bitcoin terms, routing fee included. */
+	milliSatoshi: bigint;
+	feeMsat: bigint;
+	/** Asset units per BTC. */
+	rate: rfq.FixedPoint;
+	expiresAt: bigint;
+	/** False when the rate is the nominal one two user wallets use. */
+	priced: boolean;
+}
+
+export interface AssetPayOptions extends Omit<
+	AssetPayQuoteOptions,
+	'quoteLifetimeSeconds'
+> {
+	/** The quote `quotePayment` returned. */
+	quoteId: Buffer;
+	/** Refused before any HTLC when the payment would take more. */
+	maxAssetAmount: bigint;
+	/**
+	 * Called with the circuit the HTLC is to leave on, once everything that
+	 * can refuse the payment here has passed and immediately before the
+	 * engine is called: the place to write the payment down. A throw sends
+	 * nothing.
+	 */
+	onHandover?: (circuit: AssetPaymentCircuit) => void;
+	/**
+	 * Called as the engine call ends, in the same step, with whether the
+	 * engine took an HTLC into the channel.
+	 */
+	onAnswer?: (admitted: boolean) => void;
+}
+
+export interface AssetPaymentResult {
+	payment: IPaymentInfo;
+	assetAmount: bigint;
+	quoteId: Buffer;
+}
+
+/**
+ * What `amount` units come back as once they were turned into the
+ * millisatoshis an invoice carries and back, both at `rate` and both rounded
+ * down as the protocol rounds: what a payer who reads the invoice's face
+ * sends.
+ */
+export const unitsAfterRoundTrip = (
+	amount: bigint,
+	rate: rfq.FixedPoint
+): bigint => {
+	const face = rfq.unitsToMilliSatoshi({ coefficient: amount, scale: 0 }, rate);
+	return face
+		? rfq.scaleFixedPoint(rfq.milliSatoshiToUnits(face, rate), 0).coefficient
+		: 0n;
+};
+
+/**
+ * The fewest units an HTLC may carry to settle an invoice for `amount` at
+ * `rate`: the invoiced amount, less one unit where the round trip through
+ * millisatoshis loses one, and never less than that.
+ */
+export const fewestInvoiceUnits = (
+	amount: bigint,
+	rate: rfq.FixedPoint
+): bigint =>
+	unitsAfterRoundTrip(amount, rate) >= amount ? amount : amount - 1n;
+
+/**
+ * Refuses a rate too coarse for `amount`: one under which the amount does
+ * not survive the way to millisatoshis and back within one unit. An invoice
+ * at such a rate has a face so small that far fewer units are worth it.
+ *
+ * Also one under which the face comes back as no unit at all, which is an
+ * invoice for one unit at a rate with a remainder: a payer that turns the
+ * face into units and rounds down, as the upstream implementation does,
+ * would have nothing to send.
+ */
+export const requireFineRate = (amount: bigint, rate: rfq.FixedPoint): void => {
+	const back = unitsAfterRoundTrip(amount, rate);
+	if (back < amount - 1n)
+		refuse(
+			BeignetLightningErrorCode.RateTooCoarse,
+			`the peer's rate is too coarse for ${amount} units: an invoice at it could be settled with fewer`
+		);
+	if (back === 0n)
+		refuse(
+			BeignetLightningErrorCode.RateTooCoarse,
+			`the peer's rate does not bring ${amount} units back from millisatoshis as any unit: a payer that rounds down would send none`
+		);
+};
+
+/** The record of an invoice, with where it stands. */
+export interface AssetInvoiceStatus extends lightning.AssetInvoice {
+	/**
+	 * The units actually received for the invoice: the sum over the HTLCs
+	 * that settled it. `amount` is what was invoiced.
+	 */
+	received: bigint;
+	status: 'open' | 'settled' | 'cancelled' | 'expired';
+}
+
+/** One asset unit for one satoshi, in asset units per BTC. */
+export const NOMINAL_ASSET_RATE: rfq.FixedPoint = {
+	coefficient: 100_000_000n,
+	scale: 0
+};
+
+/** True when `rate` values one asset unit at exactly one satoshi. */
+export const isNominalAssetRate = (rate: rfq.FixedPoint): boolean =>
+	rfq.unitsToMilliSatoshi({ coefficient: 1n, scale: 0 }, rate) === 1000n &&
+	rfq.unitsToMilliSatoshi({ coefficient: 1_000_000n, scale: 0 }, rate) ===
+		1_000_000_000n;
+
+const circuit = (channelId: Buffer, direction: string, id: bigint): string =>
+	`${channelId.toString('hex')}:${direction}:${id}`;
+const fail = (message: string): never => {
+	throw new TapError(BeignetLightningErrorCode.Payment, message);
+};
+const peerKey = (peer: string): Buffer => Buffer.from(peer, 'hex');
+/** The platform's own generator, so that no Node built-in is imported. */
+const randomBytes = (length: number): Uint8Array =>
+	globalThis.crypto.getRandomValues(new Uint8Array(length));
+const { OFFERED, RECEIVED } = native.channel.HtlcDirection;
+/**
+ * The payment hash of every invoice whose record was pruned, kept for good
+ * with how the invoice ended. The engine keeps an invoice past its expiry,
+ * looks at no expiry when an HTLC arrives and has no call that removes an
+ * invoice, so a hash made here is never again called someone else's.
+ */
+const GONE_PREFIX = 'tap/channel/v1/invoice-gone/';
+/**
+ * An invoice that is being made, by the quote it is made under: written
+ * before the engine is asked for the invoice, since only the engine's
+ * answer gives the payment hash the record is kept under.
+ */
+const MAKING_PREFIX = 'tap/channel/v1/invoice-making/';
+interface MakingRow {
+	peer: string;
+	quoteId: string;
+	scid: string;
+	asset: { assetId: string } | { groupKey: string };
+	amount: string;
+	milliSatoshi: string;
+	expiresAt: string;
+	rate: { coefficient: string; scale: number };
+}
+/** What each HTLC brought an invoice made here, by payment hash. */
+const RECEIVED_PREFIX = 'tap/channel/v1/received/';
+const UNMATCHED_PREFIX = 'tap/channel/v1/unmatched/';
+/** How many unmatched outcomes are kept: the latest. */
+export const MAX_UNMATCHED_OUTCOMES = 256;
+
+/**
+ * Whether an error met while an outcome is taken will be the same the next
+ * time: a judgement of this library's own, or a row that does not parse.
+ * Anything else can pass: an error of the store's or the node's own, and
+ * the store's word that the node's storage refused a call, which is the
+ * one storage error that names its cause.
+ */
+const willNotPass = (error: unknown): boolean =>
+	error instanceof SyntaxError ||
+	(error instanceof TapError &&
+		!(
+			error.code === lightning.LightningErrorCode.Storage &&
+			(error as { cause?: unknown }).cause !== undefined
+		));
+
+/**
+ * Quotes, invoices and payments on asset channels: the hooks the engine
+ * calls for each asset HTLC, and the calls a wallet makes to be paid and to
+ * pay.
+ */
+export class AssetPayments {
+	/**
+	 * The wallet's own record of the payments it made. Kept here, by the
+	 * object the engine's hooks belong to, so the end of an HTLC is written
+	 * down whether or not a wallet's service is running.
+	 */
+	readonly sent: SentPayments;
+	private readonly paying = new Map<string, Promise<void>>();
+	readonly quotes: lightning.QuoteBook;
+	readonly invoices: lightning.AssetInvoiceBook;
+	readonly provider: AssetChannelProvider;
+	readonly hooks: Pick<
+		Config,
+		| 'provider'
+		| 'initCustomRecords'
+		| 'valueIncomingHtlc'
+		| 'onFundingSigned'
+		| 'onHtlcResolved'
+	>;
+	private node?: IAssetNode;
+	private transport?: BeignetRfqTransport;
+	private client?: lightning.RfqClient;
+	private server?: lightning.RfqServer;
+	private maintenanceTimer?: ReturnType<typeof setInterval>;
+	private readonly now: () => bigint;
+	private readonly random: (length: number) => Uint8Array;
+	private readonly retention: bigint;
+	/** The quotes an invoice is being made under in a call that has not returned. */
+	private readonly making = new Set<string>();
+
+	constructor(private readonly options: AssetPaymentsOptions) {
+		this.now =
+			options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)));
+		this.random = options.randomBytes ?? randomBytes;
+		const retention = options.invoiceRetentionSeconds ?? 86400;
+		if (!Number.isSafeInteger(retention) || retention < 0)
+			throw new TapError(
+				BeignetLightningErrorCode.Invalid,
+				'invoiceRetentionSeconds must be a whole number of seconds'
+			);
+		this.retention = BigInt(retention);
+		this.sent = new SentPayments(options.store);
+		this.quotes = new lightning.QuoteBook(options.store, { now: this.now });
+		this.invoices = new lightning.AssetInvoiceBook(options.store);
+		this.provider = new AssetChannelProvider(options.chainParamsHrp, {
+			onCloseRefused: (error): void => options.onError?.(error)
+		});
+		this.hooks = {
+			provider: this.provider,
+			initCustomRecords: lightning.nativeAssetFeatures(),
+			valueIncomingHtlc: (context): bigint | undefined =>
+				this.valueIncoming(context),
+			// Idempotent: the engine may call it again after a restart. What
+			// it means is put on record by the service, from the engine's own
+			// state, so a call with no service running loses nothing: the
+			// service reads the same state when it starts.
+			onFundingSigned: (context): void => {
+				try {
+					this.options.onFundingSigned?.({
+						channelId: Buffer.from(context.channelId)
+					});
+				} catch (error) {
+					this.options.onError?.(error);
+				}
+			},
+			onHtlcResolved: (context): void => this.htlcResolved(context)
+		};
+	}
+
+	/**
+	 * Takes the end of an asset HTLC from the engine, and writes it down
+	 * before it returns: the engine keeps an outcome, and delivers it again,
+	 * until this has returned, so a wallet whose service is not running
+	 * loses nothing of it.
+	 *
+	 * The engine also stops sending over a channel that holds too many
+	 * outcomes it could not hand over. So this throws only for what can
+	 * pass, a store or a node that could not be asked. What would be the
+	 * same the next time is written down as unmatched and taken: an outcome
+	 * that conflicts with what is on record, records that cannot be read,
+	 * and an outcome this adapter does not know, which ends nothing.
+	 */
+	private htlcResolved(context: IAuxiliaryHtlcResolved): void {
+		const said: string = context.outcome;
+		if (said === 'never-sent') return this.neverSent(context);
+		if (said !== 'fulfilled' && said !== 'failed')
+			return this.unmatched(
+				context,
+				`the outcome ${JSON.stringify(said)} is not one this wallet knows, so nothing is ended on it`
+			);
+		const outcome = said === 'fulfilled' ? 'settled' : 'failed';
+		this.taking(context, () =>
+			this.resolveReservation(
+				context.peerPubkey,
+				context.channelId,
+				context.direction,
+				context.htlcId,
+				context.paymentHash,
+				context.customRecords,
+				outcome
+			)
+		);
+		if (context.direction === RECEIVED && outcome === 'settled')
+			this.taking(context, () =>
+				this.noteReceived(
+					context.paymentHash,
+					context.channelId,
+					context.htlcId,
+					context.auxiliaryAmount
+				)
+			);
+		if (context.direction === OFFERED)
+			this.taking(context, () =>
+				this.sent.resolve(
+					{
+						paymentHash: context.paymentHash,
+						channelId: context.channelId,
+						htlcId: context.htlcId,
+						outcome
+					},
+					this.node
+				)
+			);
+		this.announce({
+			direction: context.direction === OFFERED ? 'sent' : 'received',
+			channelId: Buffer.from(context.channelId),
+			peer: peerKey(context.peerPubkey),
+			paymentHash: Buffer.from(context.paymentHash),
+			htlcId: context.htlcId,
+			assetAmount: context.auxiliaryAmount,
+			outcome
+		});
+	}
+
+	/**
+	 * A try that was recorded and whose HTLC never entered its channel: the
+	 * one certain failure, since nothing left the wallet. The try is the one
+	 * prepared for this HTLC id on this channel under this payment hash. Its
+	 * reservation is released, it ends failed, and the invoice can be paid
+	 * again.
+	 *
+	 * The channel gives the id to its next HTLC. When that HTLC is of the
+	 * same payment hash, a later try is in the channel under the id and the
+	 * notice is of the try before it, delivered again: nothing is ended.
+	 */
+	private neverSent(context: IAuxiliaryHtlcResolved): void {
+		if (context.direction !== OFFERED)
+			return this.unmatched(
+				context,
+				'a payment that never left is one this wallet offered'
+			);
+		// The channel gives the id of a part that never left to the next
+		// try. The engine keeps this notice with its record of the payment,
+		// and a later try at the payment hash replaces that record in the
+		// step in which it is given the id: a notice of an earlier try does
+		// not outlive it. Until then no try written down here under the id
+		// reached the channel, so the notice is true of whichever is on
+		// record. One delivered again while the later try's HTLC is in the
+		// channel is of the earlier try, and ends nothing.
+		const there = context.state?.htlcs?.get(`offered-${context.htlcId}`);
+		if (there?.paymentHash?.equals(context.paymentHash)) return;
+		const identity = circuit(context.channelId, OFFERED, context.htlcId);
+		const hash = context.paymentHash.toString('hex');
+		this.taking(context, () => {
+			for (const quote of this.quotes.list())
+				if (
+					quote.reservations.some(
+						(reservation) =>
+							reservation.circuit === identity &&
+							reservation.paymentHash === hash &&
+							reservation.state === 'reserved'
+					)
+				)
+					this.quotes.releaseUnadmitted(
+						peerKey(quote.peer),
+						Buffer.from(quote.id, 'hex'),
+						identity,
+						hash
+					);
+		});
+		const ended = this.taking(context, () =>
+			this.sent.resolve(
+				{
+					paymentHash: context.paymentHash,
+					channelId: context.channelId,
+					htlcId: context.htlcId,
+					outcome: 'never-sent'
+				},
+				this.node
+			)
+		);
+		if (!ended) return;
+		this.announce({
+			direction: 'sent',
+			channelId: Buffer.from(context.channelId),
+			peer: peerKey(context.peerPubkey),
+			paymentHash: Buffer.from(context.paymentHash),
+			htlcId: context.htlcId,
+			assetAmount: BigInt(ended.assetAmount),
+			outcome: 'failed',
+			neverSent: true
+		});
+	}
+
+	/**
+	 * Runs one step of taking an outcome. A step that fails for a reason
+	 * that will not pass is written down as unmatched, and the outcome is
+	 * taken; any other failure is thrown, so the engine delivers again.
+	 */
+	private taking<T>(
+		context: IAuxiliaryHtlcResolved,
+		step: () => T
+	): T | undefined {
+		try {
+			return step();
+		} catch (error) {
+			if (!willNotPass(error)) throw error;
+			this.unmatched(
+				context,
+				error instanceof Error ? error.message : String(error)
+			);
+			return undefined;
+		}
+	}
+
+	/** Writes an outcome down as taken and applied to nothing, and says so. */
+	private unmatched(context: IAuxiliaryHtlcResolved, reason: string): void {
+		const row: UnmatchedOutcome = {
+			channelId: context.channelId.toString('hex'),
+			direction: context.direction === OFFERED ? 'sent' : 'received',
+			htlcId: context.htlcId.toString(),
+			paymentHash: context.paymentHash.toString('hex'),
+			outcome: String(context.outcome),
+			assetAmount: (typeof context.auxiliaryAmount === 'bigint'
+				? context.auxiliaryAmount
+				: 0n
+			).toString(),
+			reason: reason.slice(0, 300),
+			at: this.now().toString()
+		};
+		const key =
+			UNMATCHED_PREFIX +
+			circuit(context.channelId, context.direction, context.htlcId);
+		this.options.store.transaction((tx) => {
+			tx.put(key, JSON.stringify(row));
+			const others = tx.keys(UNMATCHED_PREFIX).filter((kept) => kept !== key);
+			const over = others.length + 1 - MAX_UNMATCHED_OUTCOMES;
+			if (over <= 0) return;
+			// The oldest go first.
+			const dated = others.map((kept) => {
+				let at = 0n;
+				try {
+					at = BigInt((JSON.parse(tx.get(kept)!) as UnmatchedOutcome).at);
+				} catch {
+					// A row that cannot be read is the first to go.
+				}
+				return { kept, at };
+			});
+			dated.sort((one, other) =>
+				one.at < other.at ? -1 : one.at > other.at ? 1 : 0
+			);
+			for (const old of dated.slice(0, over)) tx.remove(old.kept);
+		});
+		try {
+			this.options.onError?.(
+				new TapError(
+					BeignetLightningErrorCode.Payment,
+					`the end of an asset HTLC was taken and applied to nothing: ${reason}`
+				)
+			);
+		} catch {
+			// A reporter that fails is not the engine's to hear of.
+		}
+	}
+
+	/** The outcomes taken and applied to nothing, oldest first. */
+	unmatchedOutcomes(): UnmatchedOutcome[] {
+		const rows = this.options.store.transaction((tx) =>
+			tx.keys(UNMATCHED_PREFIX).flatMap((key): UnmatchedOutcome[] => {
+				try {
+					return [JSON.parse(tx.get(key)!) as UnmatchedOutcome];
+				} catch {
+					return [];
+				}
+			})
+		);
+		return rows.sort((one, other) =>
+			BigInt(one.at) < BigInt(other.at)
+				? -1
+				: BigInt(one.at) > BigInt(other.at)
+					? 1
+					: 0
+		);
+	}
+
+	/**
+	 * Writes down the units an HTLC brought an invoice made here, under the
+	 * HTLC's own circuit so that a second delivery counts nothing twice.
+	 */
+	private noteReceived(
+		paymentHash: Buffer,
+		channelId: Buffer,
+		htlcId: bigint,
+		units: bigint
+	): void {
+		if (typeof units !== 'bigint' || units <= 0n) return;
+		// Only for an invoice made here, and while its record is kept.
+		if (!this.invoices.get(paymentHash)) return;
+		const key = RECEIVED_PREFIX + paymentHash.toString('hex');
+		this.options.store.transaction((tx) => {
+			const raw = tx.get(key);
+			const row = (raw === undefined ? {} : JSON.parse(raw)) as Record<
+				string,
+				string
+			>;
+			row[`${channelId.toString('hex')}:${htlcId}`] = units.toString();
+			tx.put(key, JSON.stringify(row));
+		});
+	}
+
+	/** The units received for an invoice, summed over the HTLCs that settled it. */
+	receivedUnits(paymentHash: Buffer): bigint {
+		const raw = this.options.store.transaction((tx) =>
+			tx.get(RECEIVED_PREFIX + paymentHash.toString('hex'))
+		);
+		if (raw === undefined) return 0n;
+		return Object.values(JSON.parse(raw) as Record<string, string>).reduce(
+			(total, units) => total + BigInt(units),
+			0n
+		);
+	}
+
+	private gone(paymentHash: Buffer): boolean {
+		return this.options.store.transaction(
+			(tx) => tx.get(GONE_PREFIX + paymentHash.toString('hex')) !== undefined
+		);
+	}
+
+	private makings(): MakingRow[] {
+		return this.options.store.transaction((tx) =>
+			tx.keys(MAKING_PREFIX).map((key) => JSON.parse(tx.get(key)!) as MakingRow)
+		);
+	}
+
+	/** Whether `bolt11` is the invoice `row` was written for: it names the quote's own hint. */
+	private madeFor(row: MakingRow, bolt11: string | undefined): boolean {
+		if (typeof bolt11 !== 'string') return false;
+		const hints = native.invoice.decode(bolt11).routingHints ?? [];
+		return hints.some((path) =>
+			path.some(
+				(hop) =>
+					Buffer.from(hop.shortChannelId).toString('hex') === row.scid &&
+					Buffer.from(hop.pubkey).toString('hex') === row.peer
+			)
+		);
+	}
+
+	/** Writes the record a making row stands for, under the hash the engine gave. */
+	private keep(row: MakingRow, paymentHash: Buffer): lightning.AssetInvoice {
+		const invoice: lightning.AssetInvoice = {
+			paymentHash: Buffer.from(paymentHash),
+			asset:
+				'assetId' in row.asset
+					? { assetId: Buffer.from(row.asset.assetId, 'hex') }
+					: { groupKey: Buffer.from(row.asset.groupKey, 'hex') },
+			amount: BigInt(row.amount),
+			milliSatoshi: BigInt(row.milliSatoshi),
+			expiresAt: BigInt(row.expiresAt),
+			quotes: [
+				{
+					peer: Buffer.from(row.peer, 'hex'),
+					id: Buffer.from(row.quoteId, 'hex'),
+					rate: {
+						coefficient: BigInt(row.rate.coefficient),
+						scale: row.rate.scale
+					}
+				}
+			]
+		};
+		this.invoices.put(invoice);
+		this.options.store.transaction((tx) =>
+			tx.remove(MAKING_PREFIX + row.quoteId)
+		);
+		return invoice;
+	}
+
+	/**
+	 * The record of an invoice the engine made for this wallet when the
+	 * record itself was never written: the write failed, or the process
+	 * stopped between the two. Found by the row written before the engine
+	 * was asked. A throw refuses the HTLC: while an invoice is being made,
+	 * a hash is not called someone else's unless that can be read.
+	 */
+	private adopt(paymentHash: Buffer): lightning.AssetInvoice | undefined {
+		const rows = this.makings();
+		if (!rows.length) return undefined;
+		const kept = this.requireNode().getInvoice(paymentHash.toString('hex'));
+		if (!kept) return undefined;
+		const row = rows.find((made) => this.madeFor(made, kept.bolt11));
+		return row ? this.keep(row, paymentHash) : undefined;
+	}
+
+	/** Reports an HTLC's end after the engine's own transition has returned. */
+	private announce(outcome: AssetHtlcOutcome): void {
+		const listener = this.options.onHtlc;
+		if (!listener) return;
+		setImmediate(() => {
+			try {
+				listener(outcome);
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		});
+	}
+
+	/**
+	 * What the engine is told about an HTLC that reached this node, on any
+	 * channel. There are three answers. A value in millisatoshis accepts the
+	 * HTLC at that value. A throw refuses it. `undefined` says it is none of
+	 * this wallet's asset business, and the engine treats it as it would
+	 * with no provider at all.
+	 *
+	 * An HTLC is this wallet's asset business when its payment hash is that
+	 * of an invoice made here, or when it carries an asset record. Only an
+	 * HTLC that is neither answers `undefined`.
+	 *
+	 * An HTLC for an invoice made here is refused unless it carries the
+	 * invoiced asset, under the quote the invoice names, in the amount the
+	 * invoice comes to at the rate it fixed: Bitcoin never settles an asset
+	 * invoice, at any amount and on any channel. An HTLC that carries assets
+	 * is refused unless it pays such an invoice over a channel funded with
+	 * them. Whatever cannot be decided, because a row cannot be read or the
+	 * wallet's service is not running, is refused.
+	 */
+	private valueIncoming(context: IAuxiliaryIncomingHtlc): bigint | undefined {
+		const carries = lightning.hasAssetHtlcRecords(context.customRecords);
+		// A read that cannot answer throws, and a throw refuses: an HTLC is
+		// never called someone else's while the invoices cannot be read.
+		let invoice = this.invoices.get(context.paymentHash);
+		if (!invoice) {
+			// The record went with its time, and the engine still has the
+			// invoice: nothing settles it any more, Bitcoin least of all.
+			// A hash made here is never answered "not mine".
+			if (this.gone(context.paymentHash))
+				refuse(
+					BeignetLightningErrorCode.InvoiceExpired,
+					'the asset invoice of this payment hash is past its time'
+				);
+			// An invoice the engine made whose record was never written.
+			invoice = this.adopt(context.paymentHash);
+		}
+		if (!carries && !invoice) return undefined;
+		if (this.options.ready && !this.options.ready())
+			refuse(
+				BeignetLightningErrorCode.NotReady,
+				'asset channels have not started on this wallet'
+			);
+		if (!carries)
+			refuse(
+				BeignetLightningErrorCode.Payment,
+				'an asset invoice is paid with its asset, never with Bitcoin'
+			);
+		const htlc = lightning.htlcFromCustomRecords(context.customRecords);
+		const units = lightning.sumAssetBalances(htlc.balances);
+		if (!htlc.balances.length || !htlc.rfqId || units <= 0n)
+			refuse(
+				BeignetLightningErrorCode.Payment,
+				'an asset HTLC carries an asset amount and the quote it is paid under'
+			);
+		if (!context.isFinalHop)
+			refuse(
+				BeignetLightningErrorCode.Payment,
+				'this wallet forwards no asset payments'
+			);
+		const aux = context.state.auxiliaryState;
+		const data = aux
+			? decodeAssetFunding(aux.channelData)
+			: refuse(
+					BeignetLightningErrorCode.Payment,
+					'asset records arrived over a channel that carries no assets'
+				);
+		// The units of an HTLC go under the ID of an asset the channel was
+		// funded with or, as upstream's RFQ shaping writes them for a channel
+		// of a group, under that group's key without its first byte: the
+		// same two names the provider takes in `validateHtlc`.
+		const declared = data.channel.groupKey?.subarray(1);
+		if (
+			htlc.balances.some(
+				(balance) =>
+					!declared?.equals(balance.assetId) &&
+					!data.channel.fundedAssets.some((output) =>
+						output.assetId.equals(balance.assetId)
+					)
+			)
+		)
+			refuse(
+				BeignetLightningErrorCode.Payment,
+				'the HTLC names an asset the channel was not funded with'
+			);
+		if (context.isFinalHop && invoice) {
+			const peer = peerKey(context.peerPubkey);
+			const hint = invoice.quotes.find(
+				(allowed) => allowed.peer.equals(peer) && allowed.id.equals(htlc.rfqId!)
+			);
+			if (!hint)
+				return refuse(
+					BeignetLightningErrorCode.Payment,
+					'the invoice does not name this peer and quote'
+				);
+			// The invoiced amount, less the one unit a payer loses where the
+			// way through millisatoshis rounds it down, and never less: the
+			// face in millisatoshis says nothing about how few units are
+			// enough. This entry is paid with one HTLC, so one carries it all.
+			if (units < fewestInvoiceUnits(invoice.amount, hint.rate))
+				refuse(
+					BeignetLightningErrorCode.Payment,
+					'the HTLC carries less of the asset than the invoice asks for'
+				);
+		}
+		return lightning.valueIncomingAssetPayment(
+			{
+				peer: peerKey(context.peerPubkey),
+				paymentHash: context.paymentHash,
+				circuit: circuit(context.channelId, RECEIVED, context.htlcId),
+				customRecords: context.customRecords,
+				wireMilliSatoshi: context.wireAmountMsat,
+				declaredMilliSatoshi:
+					context.hopPayload.amountToForwardMsat ?? context.wireAmountMsat,
+				finalHop: context.isFinalHop,
+				now: this.now(),
+				group: (id) =>
+					data.channel.groupKey?.subarray(1).equals(id)
+						? data.channel.groupKey
+						: data.channel.fundedAssets.find((output) =>
+								output.assetId.equals(id)
+							)?.proof.asset.groupKey?.groupPubKey,
+				acceptedHtlcs: context.acceptedHtlcs.map((shard) => ({
+					circuit: circuit(shard.channelId, RECEIVED, shard.htlcId),
+					milliSatoshi: shard.amountMsat
+				}))
+			},
+			this.quotes,
+			this.invoices
+		);
+	}
+
+	/** The hooks go into the node's config before it is built; bind it once it is. */
+	bind(node: unknown): void {
+		if (this.node) fail('Asset payment service is already bound');
+		const bound = requireAssetNode(node);
+		this.node = bound;
+		this.transport = new BeignetRfqTransport(bound);
+		this.client = new lightning.RfqClient(this.transport, { now: this.now });
+		if (this.options.price)
+			this.server = new lightning.RfqServer(this.transport, this.quotes, {
+				price: (
+					peer,
+					request
+				): ReturnType<lightning.RfqServerOptions['price']> => {
+					this.quotes.prune();
+					return this.options.price!(peer, request);
+				},
+				now: this.now,
+				onError: (error): void => this.options.onError?.(error)
+			});
+		this.reconcileReservations();
+		this.maintenanceTimer = setInterval(() => {
+			try {
+				this.reconcileReservations();
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		}, 60_000);
+		this.maintenanceTimer.unref?.();
+	}
+
+	/**
+	 * Settles or releases quote reservations the engine can prove the outcome
+	 * of, and prunes quotes and invoices that are over. A reservation whose
+	 * outcome is not provable stays.
+	 */
+	reconcileReservations(): {
+		failed: number;
+		released: number;
+		settled: number;
+		retained: number;
+		quotesPruned: number;
+		invoicesPruned: number;
+	} {
+		const node = this.requireNode();
+		const result = {
+			failed: 0,
+			released: 0,
+			settled: 0,
+			retained: 0,
+			quotesPruned: 0,
+			invoicesPruned: 0
+		};
+		for (const quote of this.quotes.list()) {
+			for (const reservation of quote.reservations) {
+				if (reservation.state !== 'reserved') continue;
+				const parts =
+					/^([0-9a-f]{64}):(OFFERED|RECEIVED):(0|[1-9][0-9]*)$/.exec(
+						reservation.circuit
+					);
+				if (!parts) {
+					result.retained++;
+					continue;
+				}
+				const channelId = Buffer.from(parts[1], 'hex');
+				const direction = parts[2] as HtlcDirection;
+				const id = BigInt(parts[3]);
+				const info = node.getAuxiliaryChannelInfo(channelId);
+				const state = node.getRawChannel(channelId)?.getFullState();
+				if (
+					!info ||
+					info.peerPubkey !== quote.peer ||
+					!state?.auxiliaryState ||
+					native.channel.isRecencyUnproven(state) ||
+					native.channel.mustNotBroadcastCommitment(state)
+				) {
+					result.retained++;
+					continue;
+				}
+				const terminal = state.auxiliaryState.resolvedHtlcs?.get(
+					`${direction}:${id}`
+				);
+				if (terminal) {
+					let matches = false;
+					try {
+						const htlc = lightning.htlcFromCustomRecords(
+							terminal.customRecords ?? new Map()
+						);
+						matches =
+							terminal.direction === direction &&
+							terminal.htlcId === id &&
+							terminal.paymentHash.toString('hex') ===
+								reservation.paymentHash &&
+							htlc.rfqId?.toString('hex') === quote.id &&
+							terminal.auxiliaryAmount.toString() === reservation.assetAmount &&
+							lightning.sumAssetBalances(htlc.balances).toString() ===
+								reservation.assetAmount;
+					} catch {
+						// Evidence that does not read cannot release a reservation.
+					}
+					if (!matches) {
+						result.retained++;
+						continue;
+					}
+					const outcome =
+						terminal.outcome === 'fulfilled' ? 'settled' : 'failed';
+					this.quotes.resolve(
+						peerKey(quote.peer),
+						Buffer.from(quote.id, 'hex'),
+						reservation.circuit,
+						outcome
+					);
+					result[outcome]++;
+					continue;
+				}
+				const entries = [
+					...state.htlcs.values(),
+					...(state.signedLocalRemovals ?? [])
+				];
+				const current = entries.find(
+					(entry) => entry.direction === direction && entry.id === id
+				);
+				const resolved = this.resolvedChainOutput(
+					channelId,
+					direction,
+					id,
+					Buffer.from(reservation.paymentHash, 'hex')
+				);
+				if (current && resolved) {
+					let matches = false;
+					try {
+						const terms = lightning.htlcFromCustomRecords(
+							current.customRecords ?? new Map()
+						);
+						const preimage = resolved.receivedHtlcSpend!.preimage;
+						matches =
+							current.paymentHash.toString('hex') === reservation.paymentHash &&
+							current.auxiliaryAmount?.toString() === reservation.assetAmount &&
+							terms.rfqId?.toString('hex') === quote.id &&
+							lightning.sumAssetBalances(terms.balances).toString() ===
+								reservation.assetAmount &&
+							(preimage === undefined ||
+								(/^[0-9a-f]{64}$/.test(preimage) &&
+									encoding
+										.sha256(Buffer.from(preimage, 'hex'))
+										.toString('hex') === reservation.paymentHash));
+					} catch {
+						// Chain evidence that is not bound to the quote cannot retire it.
+					}
+					if (matches) {
+						const outcome = resolved.receivedHtlcSpend!.preimage
+							? 'settled'
+							: 'failed';
+						this.quotes.resolve(
+							peerKey(quote.peer),
+							Buffer.from(quote.id, 'hex'),
+							reservation.circuit,
+							outcome
+						);
+						result[outcome]++;
+						continue;
+					}
+				}
+				if (
+					!current &&
+					direction === OFFERED &&
+					state.localHtlcCounter === id
+				) {
+					this.quotes.releaseUnadmitted(
+						peerKey(quote.peer),
+						Buffer.from(quote.id, 'hex'),
+						reservation.circuit,
+						reservation.paymentHash
+					);
+					result.released++;
+				} else result.retained++;
+			}
+		}
+		const liveHashes = new Set<string>();
+		let uncertain = false;
+		for (const channel of node.listChannels()) {
+			const state = node.getRawChannel(channel.channelId)?.getFullState();
+			if (
+				!state ||
+				native.channel.isRecencyUnproven(state) ||
+				native.channel.mustNotBroadcastCommitment(state)
+			) {
+				uncertain = true;
+				continue;
+			}
+			for (const htlc of [
+				...state.htlcs.values(),
+				...(state.signedLocalRemovals ?? []),
+				...(state.auxiliaryState?.resolvedHtlcs?.values() ?? [])
+			]) {
+				const htlcId = 'id' in htlc ? htlc.id : htlc.htlcId;
+				if (
+					this.resolvedChainOutput(
+						channel.channelId,
+						htlc.direction,
+						htlcId,
+						htlc.paymentHash
+					)
+				)
+					continue;
+				liveHashes.add(htlc.paymentHash.toString('hex'));
+			}
+		}
+		for (const quote of this.quotes.list())
+			for (const reservation of quote.reservations)
+				if (reservation.state === 'reserved')
+					liveHashes.add(reservation.paymentHash);
+		if (!uncertain) {
+			const now = this.now();
+			// The end of an invoice stays readable for a while, so a host that
+			// polls sees it settle. The status is read before the store
+			// transaction: the engine is not called from inside one.
+			const retired = new Set(
+				this.invoices
+					.list()
+					.filter(
+						(invoice) =>
+							!liveHashes.has(invoice.paymentHash.toString('hex')) &&
+							invoice.expiresAt + this.retention <= now
+					)
+					.map((invoice) => invoice.paymentHash.toString('hex'))
+			);
+			if (retired.size) {
+				// How each ended, read before the store transaction: the engine
+				// is not called from inside one.
+				const ends = [...retired].map((hash) => {
+					const paymentHash = Buffer.from(hash, 'hex');
+					const received = this.receivedUnits(paymentHash);
+					const payment = node.getPayment(paymentHash);
+					const paid =
+						received > 0n ||
+						(payment?.direction === native.node.PaymentDirection.INCOMING &&
+							payment.status === native.node.PaymentStatus.COMPLETED);
+					return {
+						hash,
+						row: JSON.stringify({
+							status: paid ? 'paid' : 'expired',
+							received: received.toString(),
+							at: now.toString()
+						})
+					};
+				});
+				// The record goes and its hash stays, in one write: no moment
+				// has neither.
+				result.invoicesPruned = this.options.store.transaction((tx) => {
+					let pruned = 0;
+					for (const { hash, row } of ends) {
+						const key = 'lightning/invoice/' + hash;
+						if (tx.get(key) === undefined) continue;
+						tx.put(GONE_PREFIX + hash, row);
+						tx.remove(key);
+						// What was received for an invoice goes with its record.
+						tx.remove(RECEIVED_PREFIX + hash);
+						pruned++;
+					}
+					return pruned;
+				});
+			}
+		}
+		// An invoice the engine has as cancelled is over, and so are the
+		// quotes it names: no HTLC is taken under them any more.
+		for (const invoice of this.invoices.list())
+			if (node.getInvoice(invoice.paymentHash.toString('hex'))?.cancelledAt)
+				for (const quote of invoice.quotes)
+					this.quotes.spend(quote.peer, quote.id);
+		this.settleMakings(node);
+		result.quotesPruned = this.quotes.prune();
+		return result;
+	}
+
+	/**
+	 * Ends the rows of invoices that were being made when the record could
+	 * not be written. The engine's invoice is found by the hint it names and
+	 * its record written now. A row the engine has no invoice for is
+	 * dropped: the engine was never asked, or made nothing. Without a list
+	 * of the engine's invoices a row stays, and `valueIncoming` answers by
+	 * it for each hash it is asked about.
+	 */
+	private settleMakings(node: IAssetNode): void {
+		const rows = this.makings().filter((row) => !this.making.has(row.quoteId));
+		if (!rows.length || !node.listInvoices) return;
+		const invoices = node.listInvoices();
+		for (const row of rows) {
+			const made = invoices.find((invoice) => {
+				try {
+					return this.madeFor(row, invoice.bolt11);
+				} catch {
+					return false;
+				}
+			});
+			if (made) this.keep(row, Buffer.from(made.paymentHash, 'hex'));
+			else
+				this.options.store.transaction((tx) =>
+					tx.remove(MAKING_PREFIX + row.quoteId)
+				);
+		}
+	}
+
+	private resolvedChainOutput(
+		channelId: Buffer,
+		direction: HtlcDirection,
+		id: bigint,
+		paymentHash: Buffer
+	): ITrackedOutput | undefined {
+		const monitor = this.requireNode().getChannelMonitorState(channelId);
+		const broadcast = monitor?.commitmentBroadcast;
+		if (
+			!monitor ||
+			!broadcast ||
+			![
+				native.chain.CommitmentType.OUR_COMMITMENT,
+				native.chain.CommitmentType.THEIR_CURRENT_COMMITMENT
+			].includes(broadcast.commitmentType)
+		)
+			return undefined;
+		const matches = monitor.trackedOutputs.filter(
+			(output) =>
+				!output.isSecondLevelHtlc &&
+				output.txid === broadcast.txid &&
+				output.htlcId === id &&
+				output.paymentHash?.equals(paymentHash) &&
+				output.outputType ===
+					(direction === OFFERED
+						? native.chain.OutputType.OFFERED_HTLC
+						: native.chain.OutputType.RECEIVED_HTLC) &&
+				output.status === native.chain.OutputStatus.IRREVOCABLY_RESOLVED &&
+				!!output.receivedHtlcSpend &&
+				output.receivedHtlcSpend.txid === output.resolutionTxid
+		);
+		if (matches.length !== 1) return undefined;
+		const preimage = matches[0].receivedHtlcSpend!.preimage;
+		if (
+			preimage !== undefined &&
+			(!/^[0-9a-f]{64}$/.test(preimage) ||
+				!encoding.sha256(Buffer.from(preimage, 'hex')).equals(paymentHash))
+		)
+			return undefined;
+		return matches[0];
+	}
+
+	private requireNode(): IAssetNode {
+		if (!this.node)
+			throw new TapError(
+				BeignetLightningErrorCode.NotReady,
+				'the asset payment service has no Lightning node yet'
+			);
+		return this.node;
+	}
+
+	private requireClient(): lightning.RfqClient {
+		this.requireNode();
+		return this.client!;
+	}
+
+	/** A quote from the peer, or `ERR_BEIGNET_LN_NO_QUOTE` when it gives none. */
+	private async ask(
+		client: lightning.RfqClient,
+		peer: Buffer,
+		request: Parameters<lightning.RfqClient['requestQuote']>[1]
+	): Promise<rfq.AcceptedQuote> {
+		let response: Awaited<ReturnType<lightning.RfqClient['requestQuote']>>;
+		try {
+			response = await client.requestQuote(peer, request);
+		} catch (error) {
+			return refuse(
+				BeignetLightningErrorCode.NoQuote,
+				'the peer gave no price for the asset',
+				error
+			);
+		}
+		if (response.kind !== 'accepted')
+			return refuse(
+				BeignetLightningErrorCode.NoQuote,
+				'the peer refused to price the asset'
+			);
+		return response as rfq.AcceptedQuote;
+	}
+
+	/** True when every asset funded into the channel is the one `specifier` names. */
+	matches(info: Info, specifier: rfq.AssetSpecifier): boolean {
+		const channel = decodeAssetFunding(info.channelData).channel;
+		return (
+			channel.fundedAssets.length > 0 &&
+			channel.fundedAssets.every((output) =>
+				specifier.assetId
+					? output.assetId.equals(specifier.assetId)
+					: output.proof.asset.groupKey?.groupPubKey.equals(
+							specifier.groupKey
+						) === true
+			)
+		);
+	}
+
+	/** Every asset channel the node holds, in any state. */
+	listChannels(): Info[] {
+		const node = this.requireNode();
+		return node
+			.listChannels()
+			.map((info) => node.getAuxiliaryChannelInfo(info.channelId))
+			.filter((info): info is Info => info !== undefined);
+	}
+
+	/** The usable channel with `peer` for the asset that holds the most of it. */
+	selectChannel(
+		peer: Buffer,
+		specifier: rfq.AssetSpecifier,
+		incomingAmount = 0n
+	): Info {
+		const candidates = this.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === peer.toString('hex') &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					this.matches(info, specifier) &&
+					info.remoteAssetBalance >= incomingAmount
+			)
+			.sort((a, b) => (a.localAssetBalance > b.localAssetBalance ? -1 : 1));
+		return (
+			candidates[0] ??
+			refuse(
+				incomingAmount > 0n
+					? BeignetLightningErrorCode.InsufficientInbound
+					: BeignetLightningErrorCode.UnknownChannel,
+				'no open asset channel with this peer can carry that much of the asset'
+			)
+		);
+	}
+
+	private resolveReservation(
+		peer: string,
+		channelId: Buffer,
+		direction: string,
+		id: bigint,
+		paymentHash: Buffer,
+		records: CustomRecords | undefined,
+		outcome: 'settled' | 'failed',
+		unadmitted = false
+	): void {
+		if (!records) return;
+		const htlc = lightning.htlcFromCustomRecords(records);
+		if (!htlc.rfqId) return;
+		const quote = this.quotes.get(peerKey(peer), htlc.rfqId);
+		const identity = circuit(channelId, direction, id);
+		const reservation = quote?.reservations.find(
+			(candidate) => candidate.circuit === identity
+		);
+		if (!reservation) return;
+		if (
+			reservation.paymentHash !== paymentHash.toString('hex') ||
+			reservation.assetAmount !==
+				lightning.sumAssetBalances(htlc.balances).toString()
+		)
+			fail('HTLC outcome conflicts with its quote reservation');
+		if (unadmitted)
+			this.quotes.releaseUnadmitted(
+				peerKey(peer),
+				htlc.rfqId,
+				identity,
+				reservation.paymentHash
+			);
+		else this.quotes.resolve(peerKey(peer), htlc.rfqId, identity, outcome);
+	}
+
+	/** The asset units an HTLC of `milliSatoshi` takes under `quote`. */
+	private outgoingUnits(
+		quote: lightning.StoredQuote,
+		milliSatoshi: bigint
+	): bigint {
+		const request = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
+		const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
+		const fullAmount = accept.maxInAsset || request.maxInAsset;
+		// An invoice for the whole quote is paid with exactly the units it was
+		// made for, whatever the conversion back from millisatoshis rounds to.
+		return request.transferType === rfq.TransferType.ReceivePayment &&
+			rfq.unitsToMilliSatoshi(
+				{ coefficient: fullAmount, scale: 0 },
+				lightning.quoteAssetRate(request, accept)
+			) === milliSatoshi
+			? fullAmount
+			: lightning.quotePaymentUnits(request, accept, milliSatoshi);
+	}
+
+	/**
+	 * The Bitcoin side of a channel the engine holds: what a payment
+	 * carries, and what each side has to carry one with.
+	 */
+	bitcoinSide(
+		info: Pick<Info, 'channelId' | 'dustLimitSatoshis'>
+	): AssetChannelBitcoinSide {
+		const carrier = carrierMsat(info.dustLimitSatoshis);
+		const channel = this.node?.getRawChannel(info.channelId);
+		if (!channel) return { carrierMsat: carrier };
+		let spendable: bigint | undefined;
+		try {
+			const said = channel.getSpendableOutboundMsat?.();
+			if (typeof said === 'bigint') spendable = said;
+		} catch {
+			// An engine that cannot say is asked nothing: it refuses itself.
+		}
+		const state = channel.getFullState();
+		// The reserve the peer keeps is the one this node asked of it, and
+		// never less than its own dust limit: the peer's own arithmetic.
+		const asked = state.localConfig?.channelReserveSatoshis,
+			dust = state.remoteConfig?.dustLimitSatoshis;
+		const kept =
+			typeof asked === 'bigint' && typeof dust === 'bigint'
+				? (asked > dust ? asked : dust) * 1000n
+				: undefined;
+		const peer =
+			kept === undefined || typeof state.remoteBalanceMsat !== 'bigint'
+				? undefined
+				: state.remoteBalanceMsat > kept
+					? state.remoteBalanceMsat - kept
+					: 0n;
+		return {
+			carrierMsat: carrier,
+			...(spendable === undefined ? {} : { spendableMsat: spendable }),
+			...(peer === undefined ? {} : { peerSpendableMsat: peer })
+		};
+	}
+
+	/**
+	 * Refuses when this side of the channel has too little Bitcoin to carry
+	 * one more payment. The Bitcoin an HTLC carries comes out of the payer's
+	 * side for good. The engine refuses an add its side cannot carry, and
+	 * leaves the channel out of the routes it finds, and neither says why:
+	 * asked first, and said.
+	 */
+	private requireCarrier(info: Info): AssetChannelBitcoinSide {
+		const side = this.bitcoinSide(info);
+		if (
+			side.spendableMsat !== undefined &&
+			side.carrierMsat > side.spendableMsat
+		) {
+			const missing = missingFor(side.carrierMsat, side.spendableMsat);
+			throw new TapError(
+				BeignetLightningErrorCode.CarrierUnfunded,
+				`this side of the channel can send ${
+					side.spendableMsat / 1000n
+				} sat of Bitcoin and a payment carries ${
+					side.carrierMsat / 1000n
+				}: ${missing} sat are missing`,
+				{
+					details: {
+						channelId: info.channelId.toString('hex'),
+						carrierSatoshis: side.carrierMsat / 1000n,
+						spendableSatoshis: side.spendableMsat / 1000n,
+						missingSatoshis: missing
+					}
+				}
+			);
+		}
+		return side;
+	}
+
+	private prepareOutgoing(
+		info: Info,
+		quote: lightning.StoredQuote,
+		paymentHash: Buffer,
+		milliSatoshi: bigint,
+		maxAssetAmount?: bigint
+	): {
+		payment: IAuxiliaryPayment;
+		assetAmount: bigint;
+		reservation: lightning.QuoteReservation;
+	} {
+		const request = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
+		const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
+		if (
+			quote.peer !== info.peerPubkey ||
+			!this.matches(info, lightning.quoteAssetSpecifier(request))
+		)
+			fail('Quote does not match the selected asset channel');
+		const units = this.outgoingUnits(quote, milliSatoshi);
+		// Checked before the reservation and before any HTLC exists.
+		if (maxAssetAmount !== undefined && units > maxAssetAmount)
+			refuse(
+				BeignetLightningErrorCode.PriceBound,
+				`the payment takes ${units} asset units, above the limit of ${maxAssetAmount}`
+			);
+		if (units > info.localAssetBalance)
+			refuse(
+				BeignetLightningErrorCode.InsufficientOutbound,
+				'the channel holds fewer asset units than the payment takes'
+			);
+		const side = this.requireCarrier(info);
+		let remaining = units;
+		const balances: lightning.AssetBalance[] = [];
+		const assets = [
+			...decodeAssetFunding(info.channelData).channel.fundedAssets
+		].sort((a, b) => Buffer.compare(a.assetId, b.assetId));
+		for (const asset of assets) {
+			const amount = remaining < asset.amount ? remaining : asset.amount;
+			if (amount) balances.push({ assetId: asset.assetId, amount });
+			remaining -= amount;
+			if (!remaining) break;
+		}
+		if (remaining) fail('HTLC exceeds the funded asset amount');
+		const quotedMsat =
+			request.transferType === rfq.TransferType.ReceivePayment
+				? rfq.unitsToMilliSatoshi(
+						{ coefficient: units, scale: 0 },
+						lightning.quoteAssetRate(request, accept)
+					)
+				: milliSatoshi;
+		const reservation = this.quotes.reserve(
+			peerKey(info.peerPubkey),
+			Buffer.from(quote.id, 'hex'),
+			{
+				circuit: circuit(info.channelId, OFFERED, info.nextLocalHtlcId),
+				paymentHash: paymentHash.toString('hex'),
+				assetAmount: units.toString(),
+				milliSatoshi: quotedMsat.toString()
+			}
+		);
+		const carrier = side.carrierMsat;
+		return {
+			assetAmount: units,
+			reservation,
+			payment: {
+				expectedHtlcId: info.nextLocalHtlcId,
+				channelId: info.channelId,
+				wireAmountMsat: carrier,
+				customRecords: lightning.htlcToCustomRecords({
+					balances,
+					rfqId: Buffer.from(quote.id, 'hex')
+				})
+			}
+		};
+	}
+
+	private receiveQuoteOf(
+		peer: Buffer,
+		stored: lightning.StoredQuote,
+		amount: bigint
+	): AssetReceiveQuote {
+		const request = rfq.decodeRequest(Buffer.from(stored.request, 'hex'));
+		const accept = rfq.decodeAccept(Buffer.from(stored.accept, 'hex'));
+		const rate = lightning.quoteAssetRate(request, accept);
+		return {
+			quoteId: Buffer.from(stored.id, 'hex'),
+			peer: Buffer.from(peer),
+			assetAmount: amount,
+			milliSatoshi: rfq.unitsToMilliSatoshi(
+				{ coefficient: amount, scale: 0 },
+				rate
+			),
+			rate,
+			expiresAt:
+				accept.expiry < request.expiry ? accept.expiry : request.expiry,
+			priced: !isNominalAssetRate(rate)
+		};
+	}
+
+	private lifetimes(params: AssetReceiveOptions): {
+		lifetime: number;
+		quoteLifetime: number;
+	} {
+		const lifetime = params.expirySeconds ?? 600;
+		if (!Number.isInteger(lifetime) || lifetime < 1 || lifetime > 86400)
+			fail('Invalid asset invoice expiry');
+		const quoteLifetime = params.quoteLifetimeSeconds ?? lifetime;
+		if (
+			!Number.isInteger(quoteLifetime) ||
+			quoteLifetime < 1 ||
+			quoteLifetime > 86400
+		)
+			fail('Invalid asset receive quote lifetime');
+		const cltv = params.minFinalCltvExpiry ?? 0;
+		if (!Number.isSafeInteger(cltv) || cltv < 0 || cltv > 0xffff)
+			fail('Invalid asset invoice final CLTV delta');
+		if (typeof params.amount !== 'bigint' || params.amount <= 0n)
+			fail('Invalid asset invoice amount');
+		return { lifetime, quoteLifetime };
+	}
+
+	/**
+	 * Asks the peer what it will carry an invoice for `amount` at. The quote
+	 * is kept, and `createInvoice` takes it by `quoteId`.
+	 */
+	async quoteInvoice(params: AssetReceiveOptions): Promise<AssetReceiveQuote> {
+		const { quoteLifetime } = this.lifetimes(params);
+		const client = this.requireClient();
+		this.reconcileReservations();
+		this.selectChannel(params.peer, params.asset, params.amount);
+		const accepted = await this.ask(client, params.peer, {
+			version: 1,
+			id: rfq.generateQuoteId(this.random),
+			transferType: rfq.TransferType.ReceivePayment,
+			expiry: this.now() + BigInt(quoteLifetime),
+			inAsset: params.asset,
+			outAsset: { assetId: Buffer.alloc(32) },
+			maxInAsset: params.amount,
+			minInAsset: params.amount,
+			executionPolicy: rfq.ExecutionPolicy.FillOrKill
+		});
+		// Refused before the quote is kept: the peer names the rate, and one
+		// too coarse for the amount would make an invoice far fewer units
+		// could settle.
+		requireFineRate(params.amount, accepted.assetRate);
+		const stored = this.quotes.put(accepted, 'peer');
+		const result = this.receiveQuoteOf(params.peer, stored, params.amount);
+		if (!result.milliSatoshi || result.expiresAt <= this.now())
+			fail('Asset quote has no payable value or has expired');
+		return result;
+	}
+
+	/** An invoice for `amount` of the asset, payable through the peer's quote. */
+	async createInvoice(
+		params: AssetReceiveOptions
+	): Promise<AssetInvoiceResult> {
+		const { lifetime } = this.lifetimes(params);
+		const node = this.requireNode();
+		// An invoice the peer has no Bitcoin left to pay through is not
+		// made: its payment could only fail, and for no reason the payer is
+		// told. Looked at before a price is asked for.
+		const through = this.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === params.peer.toString('hex') &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					this.matches(info, params.asset) &&
+					info.remoteAssetBalance >= params.amount
+			)
+			.map((info) => ({ info, side: this.bitcoinSide(info) }));
+		const short = through.filter(
+			({ side }) =>
+				side.peerSpendableMsat !== undefined &&
+				side.carrierMsat > side.peerSpendableMsat
+		);
+		if (through.length && short.length === through.length) {
+			const { info, side } = short[0];
+			const missing = missingFor(side.carrierMsat, side.peerSpendableMsat!);
+			throw new TapError(
+				BeignetLightningErrorCode.PeerCarrierUnfunded,
+				`the peer's side of the channel can send ${
+					side.peerSpendableMsat! / 1000n
+				} sat of Bitcoin and a payment carries ${
+					side.carrierMsat / 1000n
+				}: ${missing} sat are missing on its side`,
+				{
+					details: {
+						channelId: info.channelId.toString('hex'),
+						carrierSatoshis: side.carrierMsat / 1000n,
+						spendableSatoshis: side.peerSpendableMsat! / 1000n,
+						missingSatoshis: missing
+					}
+				}
+			);
+		}
+		let quote: AssetReceiveQuote;
+		if (params.quoteId) {
+			const stored = this.quotes.get(params.peer, params.quoteId);
+			const request =
+				stored && rfq.decodeRequest(Buffer.from(stored.request, 'hex'));
+			if (
+				!stored ||
+				!request ||
+				stored.spent ||
+				stored.origin !== 'peer' ||
+				request.transferType !== rfq.TransferType.ReceivePayment
+			)
+				throw new TapError(
+					BeignetLightningErrorCode.QuoteExpired,
+					'the receive quote is gone: ask for a new one'
+				);
+			if (
+				request.maxInAsset !== params.amount ||
+				!this.matches(
+					this.selectChannel(params.peer, params.asset, params.amount),
+					lightning.quoteAssetSpecifier(request)
+				)
+			)
+				fail('the receive quote was made for another amount or asset');
+			quote = this.receiveQuoteOf(params.peer, stored, params.amount);
+			requireFineRate(params.amount, quote.rate);
+		} else quote = await this.quoteInvoice(params);
+		const expiry = Math.min(lifetime, Number(quote.expiresAt - this.now()));
+		if (!quote.milliSatoshi || expiry < 1)
+			throw new TapError(
+				BeignetLightningErrorCode.QuoteExpired,
+				'the receive quote has expired: ask for a new one'
+			);
+		const scid = Buffer.alloc(8);
+		scid.writeBigUInt64BE(rfq.quoteIdToScid(quote.quoteId));
+		// Written before the engine is asked: from the moment the engine has
+		// the invoice, an HTLC for its hash finds either this row or the
+		// record, and Bitcoin never settles it. The engine gives the hash, so
+		// the record itself cannot be first.
+		const row: MakingRow = {
+			peer: params.peer.toString('hex'),
+			quoteId: quote.quoteId.toString('hex'),
+			scid: scid.toString('hex'),
+			asset: params.asset.assetId
+				? { assetId: params.asset.assetId.toString('hex') }
+				: { groupKey: params.asset.groupKey!.toString('hex') },
+			amount: params.amount.toString(),
+			milliSatoshi: quote.milliSatoshi.toString(),
+			expiresAt: (this.now() + BigInt(expiry)).toString(),
+			rate: {
+				coefficient: quote.rate.coefficient.toString(),
+				scale: quote.rate.scale
+			}
+		};
+		this.options.store.transaction((tx) =>
+			tx.put(MAKING_PREFIX + row.quoteId, JSON.stringify(row))
+		);
+		this.making.add(row.quoteId);
+		try {
+			return this.finishInvoice(node, params, quote, row, scid, expiry);
+		} finally {
+			this.making.delete(row.quoteId);
+		}
+	}
+
+	private finishInvoice(
+		node: IAssetNode,
+		params: AssetReceiveOptions,
+		quote: AssetReceiveQuote,
+		row: MakingRow,
+		scid: Buffer,
+		expiry: number
+	): AssetInvoiceResult {
+		const invoice = createAssetInvoice(node, {
+			amountMsat: quote.milliSatoshi,
+			description: params.description ?? `Asset payment of ${params.amount}`,
+			expiry,
+			minFinalCltvExpiry: Math.max(
+				params.minFinalCltvExpiry ?? 0,
+				native.invoice.DEFAULT_MIN_FINAL_CLTV_EXPIRY
+			),
+			routingHints: [
+				[
+					{
+						pubkey: params.peer,
+						shortChannelId: scid,
+						feeBaseMsat: 0,
+						feeProportionalMillionths: 0,
+						cltvExpiryDelta: 40
+					}
+				]
+			]
+		});
+		// The row above stays if this write fails, and stands in for it.
+		this.keep(row, invoice.paymentHash);
+		return {
+			...invoice,
+			assetAmount: params.amount,
+			milliSatoshi: quote.milliSatoshi,
+			quote
+		};
+	}
+
+	/** Every asset invoice still on record, with where it stands. */
+	listInvoices(): AssetInvoiceStatus[] {
+		const node = this.requireNode();
+		const now = this.now();
+		return this.invoices.list().map((invoice) => {
+			const hash = invoice.paymentHash;
+			const received = this.receivedUnits(hash);
+			const kept = node.getInvoice(hash.toString('hex'));
+			// The wallet's own record of what an HTLC brought counts first: the
+			// engine forgets a payment a day after it ended.
+			const settled =
+				received > 0n ||
+				!!kept?.settledAt ||
+				node.getPayment(hash)?.status === native.node.PaymentStatus.COMPLETED;
+			const cancelled = !!kept?.cancelledAt;
+			return {
+				...invoice,
+				received,
+				status: settled
+					? 'settled'
+					: cancelled
+						? 'cancelled'
+						: invoice.expiresAt <= now
+							? 'expired'
+							: 'open'
+			};
+		});
+	}
+
+	/** Reads an invoice and refuses what an asset payment cannot honour. */
+	readInvoice(
+		params: Pick<AssetPayQuoteOptions, 'invoice' | 'amountMsat' | 'maxFeeMsat'>
+	): {
+		invoice: IInvoice;
+		amountMsat: bigint;
+		fee: bigint;
+		destination: Buffer;
+	} {
+		const node = this.requireNode();
+		let invoice: IInvoice;
+		try {
+			invoice = native.invoice.decode(params.invoice);
+		} catch (error) {
+			throw new TapError(
+				BeignetLightningErrorCode.BadInvoice,
+				'the invoice does not decode',
+				{ cause: error }
+			);
+		}
+		if (invoice.network !== node.getNodeInfo().network)
+			refuse(
+				BeignetLightningErrorCode.BadInvoice,
+				'the invoice belongs to another network'
+			);
+		if (BigInt(invoice.timestamp + (invoice.expiry ?? 3600)) <= this.now())
+			refuse(
+				BeignetLightningErrorCode.InvoiceExpired,
+				'the invoice has expired'
+			);
+		if (invoice.blindedPaths?.length)
+			refuse(
+				BeignetLightningErrorCode.BadInvoice,
+				'an invoice with blinded paths cannot be paid with an asset'
+			);
+		for (const bit of invoice.featureBits?.listSetBits() ?? [])
+			if (
+				bit % 2 === 0 &&
+				![
+					native.features.Feature.TLV_ONION,
+					native.features.Feature.PAYMENT_SECRET,
+					native.features.Feature.BASIC_MPP
+				].includes(bit)
+			)
+				refuse(
+					BeignetLightningErrorCode.BadInvoice,
+					'the invoice requires a payment feature an asset payment lacks'
+				);
+		const amountMsat = invoice.amountMsat ?? params.amountMsat;
+		const destination = invoice.payeeNodeKey ?? invoice.recoveredPubkey;
+		if (!destination)
+			return refuse(
+				BeignetLightningErrorCode.BadInvoice,
+				'the invoice names no payee'
+			);
+		if (typeof amountMsat !== 'bigint' || amountMsat <= 0n)
+			return refuse(
+				BeignetLightningErrorCode.AmountRequired,
+				'the invoice names no amount, so one has to be given'
+			);
+		if (
+			invoice.amountMsat !== undefined &&
+			params.amountMsat !== undefined &&
+			params.amountMsat !== invoice.amountMsat
+		)
+			fail('The invoice names its own amount');
+		const fee = params.maxFeeMsat ?? amountMsat / 100n + 1000n;
+		if (typeof fee !== 'bigint' || fee < 0n)
+			fail('Payment fee limit cannot be negative');
+		return { invoice, amountMsat, fee, destination };
+	}
+
+	/** The route of a payment and the quote of this wallet its invoice names. */
+	private plan(params: AssetPayQuoteOptions): {
+		invoice: IInvoice;
+		amountMsat: bigint;
+		route: IAssetRoute;
+		routed: bigint;
+		selected: Info;
+		direct?: lightning.StoredQuote;
+	} {
+		const node = this.requireNode();
+		const { invoice, amountMsat, fee, destination } = this.readInvoice(params);
+		const selected = node.getAuxiliaryChannelInfo(params.channelId);
+		if (!selected || !this.matches(selected, params.asset))
+			return refuse(
+				BeignetLightningErrorCode.UnknownChannel,
+				'no asset channel with this ID carries the payment asset'
+			);
+		this.requireCarrier(selected);
+		const route = node.queryAuxiliaryRoute(
+			params.channelId,
+			destination,
+			amountMsat,
+			amountMsat + fee,
+			invoice.minFinalCltvExpiry ?? 18,
+			invoice.routingHints
+		);
+		if (!route || !route.hops.length || route.totalFeeMsat > fee)
+			return fail('No asset payment route within the fee limit');
+		const routed = route.hops[0].amountToForwardMsat;
+		// A peer's asset invoice names the quote this wallet gave it. Paying
+		// the peer directly uses that quote, and no other.
+		const directQuotes = new Map<string, lightning.StoredQuote>();
+		if (destination.toString('hex') === selected.peerPubkey) {
+			for (const path of invoice.routingHints ?? []) {
+				if (
+					path.length !== 1 ||
+					path[0].pubkey.toString('hex') !== node.getNodeId()
+				)
+					continue;
+				const saved = this.quotes.findByScid(
+					path[0].shortChannelId.readBigUInt64BE()
+				);
+				if (!saved) continue;
+				if (
+					saved.peer !== selected.peerPubkey ||
+					saved.origin !== 'local' ||
+					rfq.decodeRequest(Buffer.from(saved.request, 'hex')).transferType !==
+						rfq.TransferType.ReceivePayment
+				)
+					fail('Invoice quote does not belong to the selected asset peer');
+				directQuotes.set(saved.id, saved);
+			}
+		}
+		if (directQuotes.size > 1)
+			fail('Invoice contains ambiguous direct asset quotes');
+		const direct = [...directQuotes.values()][0];
+		if (direct && (route.hops.length !== 1 || routed !== amountMsat))
+			fail('Direct asset invoice requires a direct peer route');
+		// The quote this wallet gave for an invoice is spent by the payment
+		// that settled under it, and by nothing else on this side.
+		if (direct?.spent)
+			throw new TapError(
+				BeignetLightningErrorCode.AlreadyPaid,
+				'the invoice was paid: the quote it names is spent'
+			);
+		return { invoice, amountMsat, route, routed, selected, direct };
+	}
+
+	private payQuoteOf(
+		plan: ReturnType<AssetPayments['plan']>,
+		stored: lightning.StoredQuote
+	): AssetPayQuote {
+		const request = rfq.decodeRequest(Buffer.from(stored.request, 'hex'));
+		const accept = rfq.decodeAccept(Buffer.from(stored.accept, 'hex'));
+		const rate = lightning.quoteAssetRate(request, accept);
+		return {
+			quoteId: Buffer.from(stored.id, 'hex'),
+			peer: peerKey(stored.peer),
+			channelId: Buffer.from(plan.selected.channelId),
+			paymentHash: Buffer.from(plan.invoice.paymentHash),
+			assetAmount: this.outgoingUnits(stored, plan.routed),
+			milliSatoshi: plan.routed,
+			feeMsat: plan.route.totalFeeMsat,
+			rate,
+			expiresAt:
+				accept.expiry < request.expiry ? accept.expiry : request.expiry,
+			priced: !isNominalAssetRate(rate)
+		};
+	}
+
+	/**
+	 * What paying `invoice` over the channel takes, with nothing sent. For an
+	 * invoice of the channel's peer the quote is the one this wallet gave the
+	 * peer for it; for any other invoice the peer is asked for one.
+	 */
+	async quotePayment(params: AssetPayQuoteOptions): Promise<AssetPayQuote> {
+		const client = this.requireClient();
+		this.reconcileReservations();
+		const plan = this.plan(params);
+		if (plan.direct) {
+			const request = rfq.decodeRequest(
+				Buffer.from(plan.direct.request, 'hex')
+			);
+			const result = new rfq.QuoteSession(
+				peerKey(plan.direct.peer),
+				request,
+				this.now()
+			).receive(
+				peerKey(plan.direct.peer),
+				rfq.RFQ_ACCEPT_TYPE,
+				Buffer.from(plan.direct.accept, 'hex'),
+				this.now()
+			);
+			if (result.kind !== 'accepted')
+				throw new TapError(
+					BeignetLightningErrorCode.InvoiceExpired,
+					'the quote this invoice names has expired'
+				);
+			return this.payQuoteOf(plan, plan.direct);
+		}
+		const lifetime = params.quoteLifetimeSeconds ?? 60;
+		if (!Number.isInteger(lifetime) || lifetime < 1 || lifetime > 3600)
+			fail('Invalid quote lifetime');
+		const response = await this.ask(client, peerKey(plan.selected.peerPubkey), {
+			version: 1,
+			id: rfq.generateQuoteId(this.random),
+			transferType: rfq.TransferType.PayInvoice,
+			expiry: this.now() + BigInt(lifetime),
+			inAsset: { assetId: Buffer.alloc(32) },
+			outAsset: params.asset,
+			maxInAsset: plan.routed,
+			minOutAsset: plan.routed,
+			executionPolicy: rfq.ExecutionPolicy.FillOrKill
+		});
+		return this.payQuoteOf(plan, this.quotes.put(response, 'peer'));
+	}
+
+	/**
+	 * Pays `invoice` under the quote `quotePayment` returned. One payment per
+	 * payment hash runs at a time. `ERR_BEIGNET_LN_QUOTE_EXPIRED` means the
+	 * quote is gone and a new one is needed; nothing was sent.
+	 */
+	async payInvoice(params: AssetPayOptions): Promise<AssetPaymentResult> {
+		if (
+			typeof params.maxAssetAmount !== 'bigint' ||
+			params.maxAssetAmount <= 0n
+		)
+			throw new TapError(
+				BeignetLightningErrorCode.Invalid,
+				'maxAssetAmount must be a positive bigint'
+			);
+		const key = this.readInvoice(params).invoice.paymentHash.toString('hex');
+		const previous = this.paying.get(key);
+		let release!: () => void;
+		const barrier = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		this.paying.set(key, barrier);
+		try {
+			if (previous) await previous;
+			return this.payOnce(params);
+		} finally {
+			release();
+			if (this.paying.get(key) === barrier) this.paying.delete(key);
+		}
+	}
+
+	private payOnce(params: AssetPayOptions): AssetPaymentResult {
+		const node = this.requireNode();
+		this.reconcileReservations();
+		const plan = this.plan(params);
+		const stored = this.quotes.get(
+			peerKey(plan.selected.peerPubkey),
+			params.quoteId
+		);
+		if (!stored)
+			throw new TapError(
+				BeignetLightningErrorCode.QuoteExpired,
+				'the payment quote is gone: ask for a new one'
+			);
+		if (stored.spent)
+			throw new TapError(
+				BeignetLightningErrorCode.QuoteExpired,
+				'the payment quote was used: ask for a new one'
+			);
+		if (plan.direct ? plan.direct.id !== stored.id : stored.origin !== 'peer')
+			fail('the quote is not the one this invoice is paid under');
+		const prepared = this.prepareOutgoing(
+			plan.selected,
+			stored,
+			plan.invoice.paymentHash,
+			plan.routed,
+			params.maxAssetAmount
+		);
+		const current = plan.selected;
+		const release = (): void =>
+			this.resolveReservation(
+				current.peerPubkey,
+				current.channelId,
+				OFFERED,
+				current.nextLocalHtlcId,
+				plan.invoice.paymentHash,
+				prepared.payment.customRecords,
+				'failed',
+				true
+			);
+		/** True when the engine did not take the HTLC, so the reservation is free. */
+		const unadmitted = (): boolean =>
+			node.getAuxiliaryChannelInfo(params.channelId)?.nextLocalHtlcId ===
+			current.nextLocalHtlcId;
+		try {
+			params.onHandover?.({
+				channelId: Buffer.from(current.channelId),
+				htlcId: current.nextLocalHtlcId,
+				assetAmount: prepared.assetAmount
+			});
+		} catch (error) {
+			// Not written down, so not sent.
+			release();
+			throw error;
+		}
+		try {
+			const payment = sendAssetPayment(node, {
+				route: plan.route,
+				paymentHash: plan.invoice.paymentHash,
+				finalCltvExpiry: plan.invoice.minFinalCltvExpiry ?? 18,
+				paymentSecret: plan.invoice.paymentSecret,
+				totalMsat: plan.amountMsat,
+				assetPayment: prepared.payment
+			});
+			if (
+				payment.status === native.node.PaymentStatus.FAILED &&
+				(payment.metadata?._auxiliaryAdmissionRejected === 'true' ||
+					unadmitted())
+			)
+				release();
+			return {
+				payment,
+				assetAmount: prepared.assetAmount,
+				quoteId: Buffer.from(stored.id, 'hex')
+			};
+		} catch (error) {
+			if (
+				(error as { auxiliaryAdmissionRejected?: boolean })
+					?.auxiliaryAdmissionRejected === true ||
+				unadmitted()
+			)
+				release();
+			throw error;
+		} finally {
+			params.onAnswer?.(!unadmitted());
+		}
+	}
+
+	close(): void {
+		if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
+		this.maintenanceTimer = undefined;
+		this.server?.close();
+		this.client?.close();
+		this.transport?.close();
+		this.node = undefined;
+	}
+}
+
+/**
+ * The price policy of a wallet that pays and is paid and exchanges nothing:
+ * it answers a peer's request to be paid in an asset over a channel the two
+ * share, at the nominal rate of one unit for one satoshi, and refuses every
+ * other request. The rate only gives an invoice its face value. Nobody
+ * converts at it, since the wallet forwards no payments.
+ */
+/**
+ * How long a quote lives that this wallet gave because a peer asked: an
+ * hour, the life of an invoice of this entry. The peer's invoice cannot
+ * outlive the quote it names, and a peer holds few of them at a time
+ * (`lightning.MAX_ISSUED_QUOTES_PER_PEER`).
+ */
+export const PEER_QUOTE_LIFETIME_SECONDS = 3600;
+
+export const userNodePrice =
+	(
+		payments: Pick<AssetPayments, 'selectChannel'>,
+		options: { now?: () => bigint; lifetimeSeconds?: number } = {}
+	): lightning.RfqServerOptions['price'] =>
+	(peer, request) => {
+		if (request.transferType !== rfq.TransferType.ReceivePayment)
+			throw new TapError(
+				lightning.LightningErrorCode.InvalidState,
+				'this wallet sells no assets for Bitcoin'
+			);
+		// Throws unless a usable channel with the peer carries the asset.
+		const channel = payments.selectChannel(
+			peer,
+			lightning.quoteAssetSpecifier(request)
+		);
+		if (request.maxInAsset > channel.localAssetBalance)
+			throw new TapError(
+				lightning.LightningErrorCode.InvalidAmount,
+				'the channel holds fewer units than the peer asks to be paid'
+			);
+		const now = (
+			options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)))
+		)();
+		const limit =
+			now + BigInt(options.lifetimeSeconds ?? PEER_QUOTE_LIFETIME_SECONDS);
+		return {
+			assetRate: NOMINAL_ASSET_RATE,
+			expiry: request.expiry < limit ? request.expiry : limit
+		};
+	};

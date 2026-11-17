@@ -58,6 +58,10 @@ export interface QuoteRequest extends MessageBase {
 }
 
 export interface QuoteAccept extends MessageBase {
+	/**
+	 * Until when the peer holds the price. The pinned upstream sends the
+	 * expiry of its own price here, which may be later than the request's.
+	 */
 	expiry: bigint;
 	/** Opaque reserved field. The pinned upstream does not sign or verify it. */
 	signature: Buffer;

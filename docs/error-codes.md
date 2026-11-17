@@ -97,6 +97,51 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_BEIGNET_TIMEOUT` | `Timeout` |  |
 | `ERR_BEIGNET_NETWORK` | `Network` | The wallet's network does not say which Taproot Assets network it is on, or `tapNetwork` names one the wallet cannot be on. |
 
+## beignetLightning
+
+`BeignetLightningErrorCode` in `packages/beignet/src/lightning-errors.ts`.
+
+| Code | Key | Meaning |
+| --- | --- | --- |
+| `ERR_BEIGNET_LN_UNSUPPORTED` | `Unsupported` | The engine beside the adapter cannot carry asset channels. |
+| `ERR_BEIGNET_LN_NOT_READY` | `NotReady` | The node is not bound yet, or the service has not started or was closed. |
+| `ERR_BEIGNET_LN_INVALID` | `Invalid` | An argument is malformed. |
+| `ERR_BEIGNET_LN_PEER_OFFLINE` | `PeerOffline` | The peer is not connected. |
+| `ERR_BEIGNET_LN_PEER_UNSUPPORTED` | `PeerUnsupported` | The peer's features allow no asset channel with this wallet. |
+| `ERR_BEIGNET_LN_FUNDING_REJECTED` | `FundingRejected` | The peer, or this wallet's own policy, turned the channel down. |
+| `ERR_BEIGNET_LN_TIMEOUT` | `Timeout` | No answer came in time. The open is kept and can be carried on. |
+| `ERR_BEIGNET_LN_CANCELLED` | `Cancelled` |  |
+| `ERR_BEIGNET_LN_FEE_BOUND` | `FeeBound` |  |
+| `ERR_BEIGNET_LN_UNKNOWN_CHANNEL` | `UnknownChannel` | No asset channel, and no open, has this ID. |
+| `ERR_BEIGNET_LN_NO_QUOTE` | `NoQuote` | The peer gave no price. |
+| `ERR_BEIGNET_LN_QUOTE_EXPIRED` | `QuoteExpired` | The quote is used up, too old, or was never given. |
+| `ERR_BEIGNET_LN_PRICE_BOUND` | `PriceBound` | Paying would take more of the asset than the bound the caller gave. |
+| `ERR_BEIGNET_LN_RATE_TOO_COARSE` | `RateTooCoarse` | The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. |
+| `ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED` | `PaymentUnsupported` | The node does not send the payment as an asset payment: one that would go out in several parts, a pay-all, or one the node retries on its own. Nothing was recorded or sent. |
+| `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` | `OutcomesUndelivered` | The channel holds more ends of earlier asset HTLCs than the node keeps while this wallet has not taken them, and the node sends no further asset payment over it until it has. Nothing was recorded or sent. `details` has `undeliveredOutcomes`, the count, when the node gives it. |
+| `ERR_BEIGNET_LN_FEE_POLICY_REFUSED` | `FeePolicyRefused` | The engine refused the fee policy it was given for the fixed outputs of asset channels, so it opens and accepts no asset channel. Said by an open before anything is written, reserved or funded. The engine's refusal is the `cause`: it is for the operator to give a policy the wallet takes. `fixedOutputFeeStatus()` of the host object reads the same. |
+| `ERR_BEIGNET_LN_MODE_UNAVAILABLE` | `ModeUnavailable` | This node opens no asset channel with the peer for a reason of its own, while the peer's asset features are in order: its engine and the peer agree no HTLC mode, or its own advertisement is off. Never the peer's refusal. The engine's reason is in the message and in `details.reason`. |
+| `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED` | `RecordsUnconfirmed` | The engine took a payment and does not confirm that it left with its asset records. The payment is on record and with the engine, and is not known to be an asset payment. |
+| `ERR_BEIGNET_LN_FUNDING_INPUTS` | `FundingInputs` | The funding transaction of an open has an input that is no native witness spend, or the wallet gave no PSBT that says what each input spends. Such a transaction cannot be shown to the node without a witness, so the open is refused and what it had set aside is released. Also what the wallet says when its native witness coins (P2WPKH, P2TR) do not hold the sats a channel's funding or a reclaim needs: coins of other address types are never used for either. `details` then has `eligibleSatoshis` (on coins that can be used), `neededSatoshis` (the outputs and about the fee) and `otherSatoshis` (on coins that cannot), each a bigint. |
+| `ERR_BEIGNET_LN_CHANNEL_ASSETS` | `ChannelAssets` | The assets asked for cannot be one channel: units of more than one asset ID, a collectible, or a group named that the asset is not of. Said before anything is derived, reserved or funded; a peer's proposal of such a channel is turned down before the wallet's policy is asked. |
+| `ERR_BEIGNET_LN_GROUP_PROOF` | `GroupProof` | The group of an asset a peer funds a channel with cannot be shown to be real: the asset is a later issuance into a group this wallet has never held, and the first issuance of the group was not given, because the service was started without `groupProofResolver` or because that could not fetch it. The peer's channel is not accepted. |
+| `ERR_BEIGNET_LN_SPENDING_LIMIT` | `SpendingLimit` | The wallet's spending limits refused the payment, before anything was recorded or sent. `details.reason` is the engine's own: `SPENDING_LIMIT_EXCEEDED`. |
+| `ERR_BEIGNET_LN_SERVICE_DRAINING` | `ServiceDraining` | The node is shutting down or draining and takes no new payments. Nothing was recorded or sent, and the same quote pays once the node is back. `details.reason` is the engine's own: `SERVICE_DRAINING`. |
+| `ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND` | `InsufficientOutbound` | No channel can send that much of the asset. |
+| `ERR_BEIGNET_LN_INSUFFICIENT_INBOUND` | `InsufficientInbound` | No channel can receive that much of the asset. |
+| `ERR_BEIGNET_LN_CARRIER_UNFUNDED` | `CarrierUnfunded` | This wallet's side of the channel has too little Bitcoin left to carry a payment, though it has the units. Every asset payment moves a small amount of Bitcoin (`details.carrierSatoshis`) from the payer's side of the channel to the payee's for good. `details.spendableSatoshis` is what this side can send above its reserve and its share of the commitment fee, as the engine counts it, and `details.missingSatoshis` how much more a payment needs. Nothing was reserved or sent and the quote stays usable: a payment received over the channel brings the Bitcoin for the next one. |
+| `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED` | `PeerCarrierUnfunded` | The peer's side of the channel has too little Bitcoin left to carry a payment to this wallet. It is the peer's Bitcoin side that is short, not the units. The details are those of `CarrierUnfunded`, of the peer's side. No invoice was made and the quote stays usable: a payment to the peer over the channel brings it the Bitcoin. |
+| `ERR_BEIGNET_LN_BAD_INVOICE` | `BadInvoice` | The invoice cannot be read, or cannot be paid with an asset. |
+| `ERR_BEIGNET_LN_INVOICE_EXPIRED` | `InvoiceExpired` | The invoice, or the quote it names, is past its time. |
+| `ERR_BEIGNET_LN_AMOUNT_REQUIRED` | `AmountRequired` | The invoice names no amount and none was given. |
+| `ERR_BEIGNET_LN_ALREADY_PAID` | `AlreadyPaid` | This wallet has paid the invoice, or is paying it. |
+| `ERR_BEIGNET_LN_CHANNEL` | `Channel` | The asset state of a channel does not hold together. |
+| `ERR_BEIGNET_LN_FUNDING` | `Funding` | A step of a channel open cannot be taken. |
+| `ERR_BEIGNET_LN_PAYMENT` | `Payment` | An asset payment or invoice cannot be made as asked. |
+| `ERR_BEIGNET_LN_RECOVERY` | `Recovery` | The assets of a closed channel cannot be brought back yet. |
+| `ERR_BEIGNET_LN_CLOSE` | `Close` | The wallet refuses a step of a cooperative close, and signs nothing for it. `details.reason` says why: `peer-shutdown` (the peer's shutdown names this wallet's own close script or keys, or a script its records give no key for), `own-shutdown` (the shutdown on record for this wallet is not the destination the channel was opened with), `payout` (the close would not pay each side its balance of the channel, less the fee for one of them), `anchor-unfunded` (a side that holds units has, after the fee, less than the 330 satoshis its asset output must hold), `pending-htlcs` (asset HTLCs have not ended) and `state` (the close cannot be built from what the channel stores). `details.permanent` is false only for `pending-htlcs`; the others read the same however often the engine asks, `anchor-unfunded` for as long as the fee and the balances stay. `details.channelId` names the channel. A close that is refused for good ends by force. |
+| `ERR_BEIGNET_LN_CLOSE_UNKNOWN` | `CloseUnknown` | A channel was closed cooperatively by a transaction this wallet holds no asset record for, and the record could not be made again from what the channel stores: the units this wallet had in the channel cannot be proven from here. `details.txid` names the transaction and `details.channelId` the channel. |
+
 ## commitment
 
 `CommitmentErrorCode` in `src/commitment/errors.ts`.

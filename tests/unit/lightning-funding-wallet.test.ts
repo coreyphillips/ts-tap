@@ -360,6 +360,57 @@ const setup = async (
 };
 
 describe('native funding wallet', () => {
+	it('takes the terms a controller reads back from its store as the terms it was given, and still refuses terms that differ', async () => {
+		const env = await setup();
+		const first = await new FundingWallet(env.cfg).prepare(env.request);
+		// What a host hands over when it asks again after a restart: not the
+		// object of the first call, but the terms of the controller's row.
+		const stored = env.controller.get(pid).terms;
+		const restarted = new FundingWallet(env.cfg);
+		const again = await restarted.prepare({ ...env.request, terms: stored });
+		expect(again.stage).to.equal(first.stage);
+		// The same terms with their fields in another order, and each asset
+		// with the empty list a decoded asset carries.
+		const reordered = Object.fromEntries(
+			Object.entries(stored).reverse()
+		) as typeof stored;
+		reordered.assets = stored.assets.map((held) => ({
+			...Object.fromEntries(Object.entries(held).reverse()),
+			unknownRecords: []
+		})) as typeof stored.assets;
+		expect(Object.keys(reordered)).to.not.deep.equal(Object.keys(stored));
+		expect(
+			(await restarted.prepare({ ...env.request, terms: reordered })).stage
+		).to.equal(first.stage);
+		// Terms that are others are refused as before, whatever their order.
+		await reject(
+			restarted.prepare({
+				...env.request,
+				terms: { ...reordered, expiresAt: stored.expiresAt + 1n }
+			}),
+			'funding wallet terms changed'
+		);
+		await reject(
+			restarted.prepare({
+				...env.request,
+				terms: {
+					...stored,
+					assets: stored.assets.map((held) => ({
+						...held,
+						amount: held.amount + 1n
+					}))
+				}
+			}),
+			'funding wallet terms changed'
+		);
+		await reject(
+			restarted.prepare({
+				...env.request,
+				fundingSatoshis: env.request.fundingSatoshis + 1n
+			}),
+			'funding wallet terms changed'
+		);
+	});
 	it('refuses a stale signing result after another storage client cancels', async () => {
 		const env = await setup();
 		const funding = new FundingWallet(env.cfg);
@@ -388,7 +439,48 @@ describe('native funding wallet', () => {
 		await pending;
 		expect(funding.get(pid).stage).to.equal('cancelled');
 		expect(funding.get(pid).signedAnchor).to.equal(undefined);
-		expect(env.controller.get(pid).phase).to.equal('negotiated');
+		// The cancel ended the controller's flow for good.
+		expect(env.controller.get(pid).phase).to.equal('failed');
+		expect(env.controller.get(pid).givenUp).to.equal(true);
+	});
+	it('asks the host about what the wallet funded before anything is signed or offered, and gives the funding back when it refuses', async () => {
+		const env = await setup();
+		const seen: FundedTransfer[] = [];
+		let refuses = true;
+		const funding = new FundingWallet({
+			...env.cfg,
+			checkFunded: async (funded): Promise<void> => {
+				seen.push(funded);
+				if (refuses) throw new Error('an input is no witness spend');
+			}
+		});
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const releases = env.wallet.fundingReleases.length;
+		await reject(funding.fund(pid), 'an input is no witness spend');
+		// Asked once, with what the wallet funded: from native witness coins
+		// only, which is all a channel's funding may spend.
+		expect(seen).to.have.length(1);
+		expect(env.wallet.limits).to.deep.equal([{ nativeWitnessOnly: true }]);
+		expect(seen[0].psbt).to.equal(
+			encodeTx(seen[0].template.tx).toString('hex')
+		);
+		// Nothing was signed, kept or offered, and the wallet has its coins
+		// back: once for a funding a step may have left, once for this one.
+		expect(env.wallet.transferSigns).to.equal(0);
+		expect(env.wallet.fundingReleases.slice(releases)).to.have.length(2);
+		expect(funding.get(pid).stage).to.equal('proposed');
+		expect(funding.get(pid).psbt).to.equal(undefined);
+		expect(funding.get(pid).signedAnchor).to.equal(undefined);
+		expect(env.receiver.get(pid).phase).to.not.equal('funding-created');
+		// A funding the host takes goes on, and the snapshot gives its PSBT.
+		refuses = false;
+		const offered = await funding.fund(pid);
+		expect(offered.stage).to.equal('offered');
+		expect(seen).to.have.length(2);
+		expect(offered.psbt).to.equal(seen[1].psbt);
+		expect(env.wallet.transferSigns).to.equal(1);
 	});
 	it('replays exact virtual packets and signed anchors after failed sends', async () => {
 		const env = await setup();
@@ -739,7 +831,6 @@ describe('native funding wallet', () => {
 			expect(signed.signedAnchor!.txOut[0].pkScript).to.deep.equal(
 				env.negotiation().fundingScript
 			);
-			await reject(funding.cancel(pid), 'must remain reserved');
 			await new FundingWallet(env.cfg).fund(pid);
 			expect(env.wallet.transferSigns).to.equal(1);
 			const evidence = {
@@ -747,6 +838,8 @@ describe('native funding wallet', () => {
 				commitmentState: Buffer.from('native-peer-signature-state')
 			};
 			await env.controller.markPeerCommitted(pid, evidence);
+			// The peer committed: from here the transaction may be published.
+			await reject(funding.cancel(pid), 'must remain reserved');
 			await env.receiver.markPeerCommitted(pid, evidence);
 			await env.controller.broadcast(pid, (tx) => env.wallet.broadcast(tx));
 			// The anchor is spent on chain and the funding is not stored yet:
@@ -861,6 +954,199 @@ describe('native funding wallet', () => {
 	});
 });
 
+describe('a funding the peer has not committed to', () => {
+	const owner = `funding:${pid.toString('hex')}`;
+	const funded = async (): Promise<{
+		env: Setup;
+		funding: FundingWallet;
+		signed: MsgTx;
+	}> => {
+		const env = await setup();
+		const funding = new FundingWallet(env.cfg);
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const signed = (await funding.fund(pid)).signedAnchor!;
+		return { env, funding, signed };
+	};
+	const reserved = async (env: Setup): Promise<number> =>
+		(await env.cfg.stores.assets.listAssets()).filter(
+			(record) => record.reservedBy === owner
+		).length;
+
+	it('leaves the peer holding the transaction without a witness, and no commitment', async () => {
+		const { env, signed } = await funded();
+		expect(signed.txIn.every((input) => input.witness.length > 0)).to.equal(
+			true
+		);
+		const peer = env.receiver.get(pid);
+		expect(peer.phase).to.equal('funding-created');
+		expect(peer.fundingOutputs.length).to.be.greaterThan(0);
+		for (const output of peer.fundingOutputs) {
+			const held = output.proof.anchorTx;
+			expect(held.txIn.map((input) => input.witness.length)).to.deep.equal(
+				held.txIn.map(() => 0)
+			);
+			// The same transaction, by ID, and not the bytes that could be published.
+			expect(txid(held).equals(txid(signed))).to.equal(true);
+			expect(encodeTx(held).equals(encodeTx(signed))).to.equal(false);
+		}
+		// Nothing binds either side yet.
+		expect(env.controller.get(pid).commitmentState).to.equal(undefined);
+		expect(env.controller.committed(pid)).to.equal(false);
+		expect(peer.signedAnchor).to.equal(undefined);
+		// What this wallet keeps of the offer carries no witness either.
+		expect(
+			new FundingWallet(env.cfg)
+				.get(pid)
+				.fundingOutputs.every((output) =>
+					output.proof.anchorTx.txIn.every((input) => !input.witness.length)
+				)
+		).to.equal(true);
+	});
+
+	it('is cancelled, signed or not, and its inputs are released', async () => {
+		const { env, funding, signed } = await funded();
+		expect(await reserved(env)).to.be.greaterThan(0);
+		const done = await funding.cancel(pid);
+		expect(done.stage).to.equal('cancelled');
+		expect(await reserved(env)).to.equal(0);
+		expect(env.wallet.fundingReleases).to.include(owner);
+		expect(env.controller.get(pid)).to.deep.include({
+			phase: 'failed',
+			error: 'cancelled',
+			givenUp: true
+		});
+		// A signature of the peer that arrives now is refused: nothing can
+		// publish the transaction whose inputs went back.
+		await reject(
+			env.controller.markPeerCommitted(pid, {
+				anchorTxId: txid(signed),
+				commitmentState: Buffer.from('late')
+			}),
+			'was given up'
+		);
+		let published = 0;
+		await reject(
+			env.controller.broadcast(pid, async () => {
+				published++;
+			}),
+			'cannot broadcast'
+		);
+		expect(published).to.equal(0);
+		await reject(funding.fund(pid), '');
+		expect(env.wallet.transferSigns).to.equal(1);
+		// Asked again, the same answer.
+		expect((await funding.cancel(pid)).stage).to.equal('cancelled');
+	});
+
+	it('carries the reason it was cancelled for', async () => {
+		const { env, funding } = await funded();
+		await funding.cancel(pid, 'the peer never signed');
+		expect(env.controller.get(pid).error).to.equal('the peer never signed');
+	});
+
+	it('stays reserved once the peer committed, and when no flow record says it has not', async () => {
+		const { env, funding, signed } = await funded();
+		await env.controller.markPeerCommitted(pid, {
+			anchorTxId: txid(signed),
+			commitmentState: Buffer.from('native-peer-signature-state')
+		});
+		const before = await reserved(env);
+		await reject(funding.cancel(pid), 'must remain reserved');
+		expect(funding.get(pid).stage).to.equal('offered');
+		expect(await reserved(env)).to.equal(before);
+		expect(env.controller.get(pid).phase).to.equal('committed');
+
+		const other = await funded();
+		other.env.controller.list = (): ReturnType<FundingController['list']> => [];
+		await reject(other.funding.cancel(pid), 'no flow on record');
+		expect(other.funding.get(pid).stage).to.equal('offered');
+	});
+
+	it('carries an interrupted cancel on to its end', async () => {
+		const { env, funding } = await funded();
+		const assets = env.cfg.stores.assets;
+		const release = assets.releaseAssets!.bind(assets);
+		let failed = false;
+		assets.releaseAssets = async (id): Promise<void> => {
+			if (!failed) {
+				failed = true;
+				throw new Error('the disk is away');
+			}
+			return release(id);
+		};
+		await reject(funding.cancel(pid), 'the disk is away');
+		expect(funding.get(pid).stage).to.equal('cancelling');
+		expect(env.controller.get(pid).givenUp).to.equal(true);
+		expect((await new FundingWallet(env.cfg).cancel(pid)).stage).to.equal(
+			'cancelled'
+		);
+		expect(await reserved(env)).to.equal(0);
+	});
+
+	it('is not signed with an input that is not a witness spend', async () => {
+		const env = await setup();
+		const funding = new FundingWallet(env.cfg);
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		// The wallet pays the fee from a coin of its own.
+		const fund = env.wallet.fundTransfer.bind(env.wallet);
+		env.wallet.fundTransfer = async (
+			template,
+			...rest
+		): ReturnType<typeof fund> => {
+			template.tx.txIn.push({
+				prevOut: { hash: Buffer.alloc(32, 0x77), index: 0 },
+				signatureScript: Buffer.alloc(0),
+				witness: [],
+				sequence: 0xffffffff
+			});
+			return fund(template, ...rest);
+		};
+		const sign = env.wallet.signTransfer.bind(env.wallet);
+		const coin = (transaction: MsgTx): MsgTx['txIn'][number] =>
+			transaction.txIn[transaction.txIn.length - 1];
+		// Signed in the script signature, as a legacy coin is.
+		env.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+			const transaction = await sign(psbt);
+			coin(transaction).witness = [];
+			coin(transaction).signatureScript = Buffer.alloc(72, 3);
+			return transaction;
+		};
+		await reject(funding.fund(pid), 'changed or is unsigned');
+		expect(funding.get(pid).signedAnchor).to.equal(undefined);
+		expect(env.receiver.get(pid).phase).to.equal('negotiated');
+		// With a witness beside it, the script signature still is one.
+		env.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+			const transaction = await sign(psbt);
+			coin(transaction).signatureScript = Buffer.alloc(72, 3);
+			return transaction;
+		};
+		await reject(funding.fund(pid), 'changed or is unsigned');
+		expect(env.receiver.get(pid).phase).to.equal('negotiated');
+		expect(funding.get(pid).signedAnchor).to.equal(undefined);
+		// A coin nested in P2SH carries the push of its witness program, which
+		// is no signature: the transaction keeps its ID and is offered.
+		const program = Buffer.concat([
+			Buffer.from([0x16, 0x00, 0x14]),
+			Buffer.alloc(20, 5)
+		]);
+		env.wallet.signTransfer = async (psbt): Promise<MsgTx> => {
+			const transaction = await sign(psbt);
+			coin(transaction).signatureScript = program;
+			return transaction;
+		};
+		const offered = await funding.fund(pid);
+		expect(offered.stage).to.equal('offered');
+		const held = env.receiver.get(pid).fundingOutputs[0].proof.anchorTx;
+		expect(txid(held).equals(txid(offered.signedAnchor!))).to.equal(true);
+		expect(coin(held).signatureScript.equals(program)).to.equal(true);
+		expect(held.txIn.every((input) => !input.witness.length)).to.equal(true);
+	});
+});
+
 describe('funding wallet guards', () => {
 	it('needs stores that reserve, release and commit a transition', async () => {
 		const env = await setup();
@@ -949,9 +1235,10 @@ describe('funding wallet guards', () => {
 		await reject(funding.fund(pid), 'ERR_WALLET_FEE_ABOVE_LIMIT');
 		expect(env.wallet.transferSigns).to.equal(0);
 		expect(funding.get(pid).stage).to.equal('proposed');
+		// Asked for native witness coins only, each time, with the ceiling.
 		expect(env.wallet.limits).to.deep.equal([
-			{ maxFee: 500n },
-			{ maxFee: 500n }
+			{ nativeWitnessOnly: true, maxFee: 500n },
+			{ nativeWitnessOnly: true, maxFee: 500n }
 		]);
 		env.wallet.fee = 500n;
 		expect((await funding.fund(pid)).stage).to.equal('offered');

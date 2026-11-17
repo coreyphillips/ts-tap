@@ -1,5 +1,5 @@
 import type { ISendTransaction, Wallet } from 'beignet';
-import { EBoostType, EFeeId, toBitcoinJsNetwork } from 'beignet';
+import { EAddressType, EBoostType, EFeeId, toBitcoinJsNetwork } from 'beignet';
 import {
 	Psbt,
 	Transaction,
@@ -24,6 +24,8 @@ import {
 	tweakedKey,
 	unwrap
 } from './keys';
+import { BeignetLightningErrorCode } from './lightning-errors';
+import { isWitnessProgram } from './witness';
 
 initEccLib(ecc);
 // Beignet 0.36.1 keeps its defaults in a module its root entry does not export.
@@ -183,6 +185,89 @@ export class BeignetWallet implements AnchorWallet {
 		);
 		this.maxFee = positive(limits.maxFee ?? DEFAULT_MAX_FEE, 'maxFee');
 	}
+	/**
+	 * The internal key of one of the Bitcoin wallet's own taproot addresses.
+	 * A channel close pays its Bitcoin to this key, so the wallet finds the
+	 * coins in its own scan with no asset key involved. Refused when the
+	 * wallet does not watch taproot addresses.
+	 */
+	async taprootInternalKey(): Promise<Buffer> {
+		if (!this.wallet.addressTypesToMonitor.includes(EAddressType.p2tr))
+			throw new TapError(
+				BeignetErrorCode.Key,
+				'the Bitcoin wallet does not watch taproot addresses'
+			);
+		const own = unwrap(await this.wallet.getChangeAddress(EAddressType.p2tr));
+		const key = Buffer.from(own.publicKey, 'hex');
+		const script =
+			key.length === 33
+				? payments.p2tr({
+						internalPubkey: key.subarray(1),
+						network: this.network
+					}).output
+				: undefined;
+		if (
+			!script ||
+			!address.toOutputScript(own.address, this.network).equals(script)
+		)
+			throw new TapError(
+				BeignetErrorCode.Key,
+				'the wallet taproot address does not match its public key'
+			);
+		return key;
+	}
+	/**
+	 * The wallet's own taproot outputs of a transaction, as outputs that
+	 * carry no assets. Built from public keys only.
+	 */
+	noAssetAllocations(transaction: proof.MsgTx): tapsend.Allocation[] {
+		const known = new Map<string, Buffer>();
+		const wanted = new Set(
+			transaction.txOut.map((output) => output.pkScript.toString('hex'))
+		);
+		const data = this.wallet.data;
+		for (const addresses of [
+			...Object.values(data.addresses),
+			...Object.values(data.changeAddresses)
+		]) {
+			for (const record of Object.values(addresses)) {
+				const recordedScript = address.toOutputScript(
+					record.address,
+					this.network
+				);
+				if (
+					recordedScript.length !== 34 ||
+					recordedScript[0] !== 0x51 ||
+					!wanted.has(recordedScript.toString('hex'))
+				)
+					continue;
+				const publicNode = this.wallet.derivePublicNode(record.path);
+				if (publicNode.isErr()) continue;
+				const internal = Buffer.from(publicNode.value.publicKey),
+					script = payments.p2tr({
+						internalPubkey: internal.subarray(1),
+						network: this.network
+					}).output!;
+				if (recordedScript.equals(script))
+					known.set(script.toString('hex'), internal);
+			}
+		}
+		return transaction.txOut.flatMap((output, outputIndex) => {
+			const internalKey = known.get(output.pkScript.toString('hex'));
+			return internalKey
+				? [
+						{
+							type: tapsend.AllocationType.NoAssets,
+							amount: 0n,
+							outputIndex,
+							internalKey,
+							sortTaprootKeyBytes: Buffer.from(output.pkScript.subarray(2)),
+							btcAmount: output.value
+						}
+					]
+				: [];
+		});
+	}
 	/** Runs before fundingAttempt, so a refused rate leaves any reservation as it was. */
 	private checkFeeRate(feeRate: number): void {
 		if (
@@ -245,7 +330,8 @@ export class BeignetWallet implements AnchorWallet {
 		anchorValue = 0,
 		extraFee: number,
 		reservationId: string,
-		maxFee?: bigint
+		maxFee?: bigint,
+		nativeWitnessOnly = false
 	): Promise<{ psbt: Psbt; fee: number }> {
 		// The lock still matters: it keeps an ordinary send from selecting the
 		// same coins before they are frozen below.
@@ -268,11 +354,44 @@ export class BeignetWallet implements AnchorWallet {
 			);
 			const blocked = new Set(frozen.map(key));
 			// A retry reuses its own reserved coins, and only those.
-			const inputs = this.wallet
+			const spendable = this.wallet
 				.listUtxos()
 				.filter((u) =>
 					reserved.size ? reserved.has(key(u)) : !blocked.has(key(u))
 				);
+			// The funding of a channel takes native witness coins only, and
+			// leaves every other kind where it is.
+			const native = (u: { address: string }): boolean =>
+				isWitnessProgram(address.toOutputScript(u.address, this.network));
+			const inputs = nativeWitnessOnly ? spendable.filter(native) : spendable;
+			/** Said when those coins do not suffice, with what the caller needs for a sentence. */
+			const short = (cause?: unknown): TapError => {
+				const held = (coins: { value: number }[]): bigint =>
+					BigInt(coins.reduce((sum, u) => sum + u.value, 0));
+				const eligibleSatoshis = held(inputs);
+				const otherSatoshis = held(spendable.filter((u) => !native(u)));
+				// The outputs, and the fee of a transaction that spends every
+				// such coin to them and to one change output.
+				const neededSatoshis = BigInt(
+					txs.reduce((sum, o) => sum + o.amount, 0) +
+						Math.ceil(
+							(11 + 68 * Math.max(1, inputs.length) + 43 * (txs.length + 1)) *
+								feeRate
+						)
+				);
+				return new TapError(
+					BeignetLightningErrorCode.FundingInputs,
+					`the wallet holds ${eligibleSatoshis} sats on coins that can fund a channel (native witness: P2WPKH, P2TR), and this funding needs about ${neededSatoshis}` +
+						(otherSatoshis > 0n
+							? `; ${otherSatoshis} more sats are on coins of other address types, which cannot fund one`
+							: ''),
+					{
+						details: { eligibleSatoshis, neededSatoshis, otherSatoshis },
+						...(cause === undefined ? {} : { cause })
+					}
+				);
+			};
+			if (nativeWitnessOnly && !inputs.length) throw short();
 			if (reserved.size && inputs.length !== reserved.size)
 				throw new TapError(
 					BeignetErrorCode.Funding,
@@ -289,15 +408,15 @@ export class BeignetWallet implements AnchorWallet {
 				value: o.amount,
 				index
 			}));
-			const selection = unwrap(
-				this.wallet.transaction.autoCoinSelect({
-					inputs,
-					outputs: targets,
-					changeAddress: changeTo.address,
-					satsPerByte: feeRate,
-					coinSelectPreference: this.wallet.coinSelectPreference
-				})
-			);
+			const picked = this.wallet.transaction.autoCoinSelect({
+				inputs,
+				outputs: targets,
+				changeAddress: changeTo.address,
+				satsPerByte: feeRate,
+				coinSelectPreference: this.wallet.coinSelectPreference
+			});
+			if (nativeWitnessOnly && picked.isErr()) throw short(picked.error);
+			const selection = unwrap(picked);
 			// Built from explicit data rather than through buildPsbt, which resets
 			// the wallet's one shared staged send and so wipes a send the host is
 			// still composing.
@@ -479,7 +598,8 @@ export class BeignetWallet implements AnchorWallet {
 				sat(anchorValue),
 				Math.ceil(60 * template.inputs.length * feeRate),
 				reservationId!,
-				limits.maxFee
+				limits.maxFee,
+				limits.nativeWitnessOnly === true
 			);
 			const combined = new Psbt({ network: this.network });
 			for (const item of walletPsbt.data.globalMap.unknownKeyVals ?? [])
