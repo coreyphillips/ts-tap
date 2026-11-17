@@ -279,6 +279,45 @@ units are not recoverable by this wallet.
 
 A backup is restored only into a store that holds no Lightning rows.
 
+## A close: taproot only, and 330 satoshis for a side with units
+
+Every output of a cooperative close of an asset channel is taproot.
+
+- The wallet's Bitcoin is paid to a taproot key of its own, named when
+  the channel was opened. A host cannot have a close pay a P2WPKH or any
+  other address: the script the node offers for the close is not used.
+- A peer whose shutdown names a script that is not the taproot script of
+  the key in its own records is refused, and the node fails the channel.
+  So is a peer whose shutdown names this wallet's script or keys.
+- A side that holds units needs 330 satoshis of its own at the close. A
+  channel in which the fee would leave such a side less cannot close
+  cooperatively (`ERR_BEIGNET_LN_CLOSE`, reason `anchor-unfunded`). A
+  force close is the way out.
+- A side without units whose amount is under 330 satoshis gets no output,
+  also when the channel's dust limit is lower. The amount goes to the fee.
+
+## A close with no record
+
+What the wallet answered when a cooperative close was signed is kept by
+the node with the channel, one record for each transaction. Recovery
+builds the proofs of the wallet's units from that record.
+
+A close transaction the node holds no such record for, as after its row
+was restored from an older copy, is reported with
+`ERR_BEIGNET_LN_CLOSE_UNKNOWN` and its transaction ID. Nothing here
+rebuilds the record:
+
+- The units sit on an output of that transaction under keys of this
+  wallet, the ones named in its shutdown, so they are not lost to anyone
+  else.
+- No proof of them is made, so the wallet does not list them and cannot
+  spend them.
+
+Rebuilding the record would take the last signed commitment and both
+shutdown messages as they were at the close. A row from before the close
+was signed has other balances or no shutdown of the peer, and from that
+the record cannot be rebuilt at all.
+
 ## An invoice after it is pruned
 
 The record of an invoice is removed once the invoice has expired and a day

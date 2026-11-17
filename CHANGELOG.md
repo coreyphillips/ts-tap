@@ -16,6 +16,30 @@ published yet; both packages are at 0.0.1 and marked private.
   ends in a request has run against an engine build. The upstream
   example's payment request was read against tapd's source at the pinned
   commit.
+- Asset Lightning, cooperative close: the provider checks a close before
+  it answers and refuses with the new `ERR_BEIGNET_LN_CLOSE`
+  (`details.reason`, `details.permanent`, `details.channelId`), which the
+  service's `onError` hears once for each channel and reason. It refuses
+  amounts that are not the channel's balances less the fee for one side, a
+  transaction that would not pay this wallet its amount to its own script,
+  a state that names another shutdown for this wallet than the channel was
+  opened with, and a peer whose shutdown names this wallet's close script
+  or one of its keys (`verifyShutdown` now answers no to such a peer;
+  before, a peer could send this wallet's own shutdown back and be taken).
+  The layout never depended on the output indexes the engine hands over,
+  and a test now says so.
+- Asset Lightning, cooperative close: no Bitcoin output under 330 satoshis
+  whatever dust limit the channel has (`tapchannel.TAPROOT_DUST_SATS`).
+  Before, a channel with a lower limit could be given a taproot output no
+  node relays.
+- Asset Lightning, recovery: a commitment the wallet published that lost
+  to the cooperative close of the same funding (or the reverse) no longer
+  waits for ever. The job whose transaction confirms ends the other, which
+  is listed under `superseded` and not taken up again. A cooperative close
+  the wallet holds no asset record for is reported with the new
+  `ERR_BEIGNET_LN_CLOSE_UNKNOWN` instead of being passed over in silence,
+  and every entry of a report's `errors` carries the error's `code`.
+
 - Asset Lightning, quotes: a quote is spent when the payment it priced is
   over, and a spent quote no longer counts against the eight live quotes
   one peer may hold (`lightning.MAX_ISSUED_QUOTES_PER_PEER`). Before, the
