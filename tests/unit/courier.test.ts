@@ -258,6 +258,69 @@ describe('universe courier', () => {
 			server.calls.some((c) => c.url.includes(childLoc.scriptKey))
 		).to.equal(true);
 	});
+	describe('one output reached through two histories', () => {
+		// The proof of one output, as the side that signed its anchor
+		// transaction holds it and as the other side does.
+		const copies = (): { signed: Proof; unsigned: Proof } => {
+			const signed = fileLastProof(decodeFile(loadFile()));
+			signed.anchorTx.txIn[0].witness = [Buffer.alloc(64, 5)];
+			const unsigned = decodeProof(encodeProof(signed));
+			for (const input of unsigned.anchorTx.txIn) input.witness = [];
+			return { signed, unsigned };
+		};
+		// A transfer with two inputs, each with the history of its own.
+		const merged = (
+			first: Proof,
+			second: Proof
+		): { p: Proof; bytes: Buffer } => {
+			const p = sampleProof();
+			p.additionalInputs = [newFile(0, [first]), newFile(0, [second])];
+			return { p, bytes: encodeFile(newFile(0, [p])) };
+		};
+		const sentOf = (server: MockUniverse, of: Proof): string[] =>
+			server.calls
+				.filter((c) => c.url.includes(of.asset.scriptKey.toString('hex')))
+				.map((c) => c.body!.asset_leaf.proof);
+
+		for (const order of ['signed first', 'unsigned first'] as const)
+			it(`takes copies that differ only in the witnesses of the anchor transaction as one proof, and sends the one that carries them (${order})`, async () => {
+				const server = new MockUniverse();
+				const { signed, unsigned } = copies();
+				expect(encodeProof(signed).equals(encodeProof(unsigned))).to.equal(
+					false
+				);
+				expect(txid(signed.anchorTx).equals(txid(unsigned.anchorTx))).to.equal(
+					true
+				);
+				const { p, bytes } =
+					order === 'signed first'
+						? merged(signed, unsigned)
+						: merged(unsigned, signed);
+				await courier(server).deliverProof(proofLocator(p), bytes);
+				expect(sentOf(server, signed)).to.deep.equal([
+					encodeProof(signed).toString('hex')
+				]);
+			});
+
+		it('refuses copies that differ in anything else, says where each one is, and sends nothing', async () => {
+			const server = new MockUniverse();
+			const { signed, unsigned } = copies();
+			unsigned.blockHeight += 1;
+			const { p, bytes } = merged(signed, unsigned);
+			let refusal: unknown;
+			await courier(server)
+				.deliverProof(proofLocator(p), bytes)
+				.catch((error: unknown) => (refusal = error));
+			expect(isTapError(refusal, CourierErrorCode.LocatorMismatch)).to.equal(
+				true
+			);
+			expect((refusal as TapError).details).to.include({
+				first: 'the file, proof 0, input file 0, proof 0',
+				second: 'the file, proof 0, input file 1, proof 0'
+			});
+			expect(server.calls).to.have.length(0);
+		});
+	});
 	it('rejects a different locator before upload and mismatched remote leaves', async () => {
 		const server = new MockUniverse();
 		const service = courier(server);

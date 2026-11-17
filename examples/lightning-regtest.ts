@@ -1279,9 +1279,11 @@ const main = async (): Promise<void> => {
 			assert.equal(await assetBalance(bob, groupedId), GROUPED_UNITS - 50n);
 			await verifiedByTapd(alice, groupedId);
 			await verifiedByTapd(bob, groupedId);
-			// Not the gate: units whose histories reach one funding output
-			// through the records of both sides, spent in one transfer.
-			if (process.env.LIGHTNING_REGTEST_MIXED_SEND === '1')
+			// Units whose histories reach one funding output through the
+			// records of both sides, spent in one transfer. The two sides
+			// hold that output's proof with and without the witnesses of
+			// the funding transaction, and the courier takes them as one.
+			if (process.env.LIGHTNING_REGTEST_MIXED_SEND !== '0')
 				try {
 					const back = await sendOn(alice, bob, groupedGenesis, 50n, groupKey);
 					await bob.adapter.freighter.receive(back.receive);
@@ -1775,10 +1777,11 @@ const main = async (): Promise<void> => {
 					[],
 					`${host.name}'s node holds Bitcoin back for a transaction that can no longer confirm: ${after.heldBack.join('; ')}`
 				);
-				const paid = before.spendable - after.spendable - after.pool;
+				const paid =
+					before.spendable + before.pool - after.spendable - after.pool;
 				assert(
 					paid >= 0n && paid <= 20_000n,
-					`${host.name}'s Bitcoin wallet could spend ${before.spendable} sat with the channel open and can spend ${after.spendable} after the close, with ${after.pool} in its fee pool: ${paid} sat are not accounted for by fees`
+					`${host.name}'s Bitcoin wallet could spend ${before.spendable} sat with the channel open and can spend ${after.spendable} after the close, with ${before.pool} and then ${after.pool} in its fee pool: ${paid} sat are not accounted for by fees`
 				);
 			}
 			console.log(
