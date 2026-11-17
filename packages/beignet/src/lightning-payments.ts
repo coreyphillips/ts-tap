@@ -26,6 +26,39 @@ import { SentPayments } from './lightning-sent';
 type Config = IAuxiliaryChannelConfig;
 type Info = IAuxiliaryChannelInfo;
 
+/**
+ * The Bitcoin an asset HTLC carries on the wire: upstream's 354 satoshis,
+ * or just above the channel's dust limit when that is more. A payment that
+ * settles moves it from the payer's side of the channel to the payee's for
+ * good.
+ */
+export const carrierMsat = (dustLimitSatoshis: bigint): bigint => {
+	const aboveDust = (dustLimitSatoshis + 1n) * 1000n;
+	return aboveDust > 354_000n ? aboveDust : 354_000n;
+};
+
+/** The Bitcoin of a channel as far as asset payments need it. */
+export interface AssetChannelBitcoinSide {
+	/** What one asset payment moves from the payer's side to the payee's. */
+	carrierMsat: bigint;
+	/**
+	 * What this side can still add in HTLCs: its balance less its reserve
+	 * and, when it funded the channel, the commitment fee, as the engine
+	 * counts it for its own refusal. Absent when the engine does not say.
+	 */
+	spendableMsat?: bigint;
+	/**
+	 * The same for the peer, from the commitment this node holds: its
+	 * balance less the reserve this node asks of it. A peer that funded the
+	 * channel also pays the commitment fee out of that, which is not taken
+	 * off here, so for such a peer this is an upper bound.
+	 */
+	peerSpendableMsat?: bigint;
+}
+/** Whole satoshis that are missing for one more payment. */
+const missingFor = (carrier: bigint, spendable: bigint): bigint =>
+	(carrier - spendable + 999n) / 1000n;
+
 /** An asset HTLC reached its end. */
 export interface AssetHtlcOutcome {
 	/** `sent` for an HTLC this wallet offered, `received` for one it was offered. */
@@ -1350,6 +1383,79 @@ export class AssetPayments {
 			: lightning.quotePaymentUnits(request, accept, milliSatoshi);
 	}
 
+	/**
+	 * The Bitcoin side of a channel the engine holds: what a payment
+	 * carries, and what each side has to carry one with.
+	 */
+	bitcoinSide(
+		info: Pick<Info, 'channelId' | 'dustLimitSatoshis'>
+	): AssetChannelBitcoinSide {
+		const carrier = carrierMsat(info.dustLimitSatoshis);
+		const channel = this.node?.getRawChannel(info.channelId);
+		if (!channel) return { carrierMsat: carrier };
+		let spendable: bigint | undefined;
+		try {
+			const said = channel.getSpendableOutboundMsat?.();
+			if (typeof said === 'bigint') spendable = said;
+		} catch {
+			// An engine that cannot say is asked nothing: it refuses itself.
+		}
+		const state = channel.getFullState();
+		// The reserve the peer keeps is the one this node asked of it, and
+		// never less than its own dust limit: the peer's own arithmetic.
+		const asked = state.localConfig?.channelReserveSatoshis,
+			dust = state.remoteConfig?.dustLimitSatoshis;
+		const kept =
+			typeof asked === 'bigint' && typeof dust === 'bigint'
+				? (asked > dust ? asked : dust) * 1000n
+				: undefined;
+		const peer =
+			kept === undefined || typeof state.remoteBalanceMsat !== 'bigint'
+				? undefined
+				: state.remoteBalanceMsat > kept
+					? state.remoteBalanceMsat - kept
+					: 0n;
+		return {
+			carrierMsat: carrier,
+			...(spendable === undefined ? {} : { spendableMsat: spendable }),
+			...(peer === undefined ? {} : { peerSpendableMsat: peer })
+		};
+	}
+
+	/**
+	 * Refuses when this side of the channel has too little Bitcoin to carry
+	 * one more payment. The Bitcoin an HTLC carries comes out of the payer's
+	 * side for good. The engine refuses an add its side cannot carry, and
+	 * leaves the channel out of the routes it finds, and neither says why:
+	 * asked first, and said.
+	 */
+	private requireCarrier(info: Info): AssetChannelBitcoinSide {
+		const side = this.bitcoinSide(info);
+		if (
+			side.spendableMsat !== undefined &&
+			side.carrierMsat > side.spendableMsat
+		) {
+			const missing = missingFor(side.carrierMsat, side.spendableMsat);
+			throw new TapError(
+				BeignetLightningErrorCode.CarrierUnfunded,
+				`this side of the channel can send ${
+					side.spendableMsat / 1000n
+				} sat of Bitcoin and a payment carries ${
+					side.carrierMsat / 1000n
+				}: ${missing} sat are missing`,
+				{
+					details: {
+						channelId: info.channelId.toString('hex'),
+						carrierSatoshis: side.carrierMsat / 1000n,
+						spendableSatoshis: side.spendableMsat / 1000n,
+						missingSatoshis: missing
+					}
+				}
+			);
+		}
+		return side;
+	}
+
 	private prepareOutgoing(
 		info: Info,
 		quote: lightning.StoredQuote,
@@ -1380,6 +1486,7 @@ export class AssetPayments {
 				BeignetLightningErrorCode.InsufficientOutbound,
 				'the channel holds fewer asset units than the payment takes'
 			);
+		const side = this.requireCarrier(info);
 		let remaining = units;
 		const balances: lightning.AssetBalance[] = [];
 		const assets = [
@@ -1409,10 +1516,7 @@ export class AssetPayments {
 				milliSatoshi: quotedMsat.toString()
 			}
 		);
-		// The Bitcoin an asset HTLC carries on the wire: upstream's 354
-		// satoshis, or just above the channel's dust limit when that is more.
-		const dustCarrier = (info.dustLimitSatoshis + 1n) * 1000n;
-		const carrier = dustCarrier > 354_000n ? dustCarrier : 354_000n;
+		const carrier = side.carrierMsat;
 		return {
 			assetAmount: units,
 			reservation,
@@ -1510,6 +1614,43 @@ export class AssetPayments {
 	): Promise<AssetInvoiceResult> {
 		const { lifetime } = this.lifetimes(params);
 		const node = this.requireNode();
+		// An invoice the peer has no Bitcoin left to pay through is not
+		// made: its payment could only fail, and for no reason the payer is
+		// told. Looked at before a price is asked for.
+		const through = this.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === params.peer.toString('hex') &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					this.matches(info, params.asset) &&
+					info.remoteAssetBalance >= params.amount
+			)
+			.map((info) => ({ info, side: this.bitcoinSide(info) }));
+		const short = through.filter(
+			({ side }) =>
+				side.peerSpendableMsat !== undefined &&
+				side.carrierMsat > side.peerSpendableMsat
+		);
+		if (through.length && short.length === through.length) {
+			const { info, side } = short[0];
+			const missing = missingFor(side.carrierMsat, side.peerSpendableMsat!);
+			throw new TapError(
+				BeignetLightningErrorCode.PeerCarrierUnfunded,
+				`the peer's side of the channel can send ${
+					side.peerSpendableMsat! / 1000n
+				} sat of Bitcoin and a payment carries ${
+					side.carrierMsat / 1000n
+				}: ${missing} sat are missing on its side`,
+				{
+					details: {
+						channelId: info.channelId.toString('hex'),
+						carrierSatoshis: side.carrierMsat / 1000n,
+						spendableSatoshis: side.peerSpendableMsat! / 1000n,
+						missingSatoshis: missing
+					}
+				}
+			);
+		}
 		let quote: AssetReceiveQuote;
 		if (params.quoteId) {
 			const stored = this.quotes.get(params.peer, params.quoteId);
@@ -1731,6 +1872,7 @@ export class AssetPayments {
 				BeignetLightningErrorCode.UnknownChannel,
 				'no asset channel with this ID carries the payment asset'
 			);
+		this.requireCarrier(selected);
 		const route = node.queryAuxiliaryRoute(
 			params.channelId,
 			destination,

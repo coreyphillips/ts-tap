@@ -430,6 +430,12 @@ export interface IAuxiliaryIncomingHtlc {
 /** A channel object, as far as the adapter reads one. */
 export interface IAssetChannel {
 	getFullState(): IChannelState;
+	/**
+	 * What this side can add in HTLCs above its reserve and, when it funded
+	 * the channel, the commitment fee: the ceiling the engine itself holds
+	 * an add to.
+	 */
+	getSpendableOutboundMsat?(): bigint;
 	getFundingPubkeys(): { local: Buffer; remote: Buffer } | null | undefined;
 }
 

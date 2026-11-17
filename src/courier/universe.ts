@@ -233,7 +233,8 @@ export class UniverseRpcCourier implements Courier {
 					if (!old.equals(item.proofBytes))
 						throw new TapError(
 							CourierErrorCode.LocatorMismatch,
-							'conflicting proofs for one locator'
+							'conflicting proofs for one locator',
+							{ details: { locator: key } }
 						);
 					continue;
 				}

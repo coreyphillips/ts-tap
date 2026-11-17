@@ -439,6 +439,60 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			expect(looked.service.invoices()).to.have.length(1);
 		});
 
+		it('refuses an invoice the peer has no Bitcoin left to pay through or is away for, each by its code, and makes it with the same quote after', async () => {
+			const made = ready();
+			const state = made.channel.state as unknown as {
+				remoteBalanceMsat: bigint;
+				localConfig: { channelReserveSatoshis: bigint };
+				remoteConfig: { dustLimitSatoshis: bigint };
+			};
+			const asked = state.localConfig.channelReserveSatoshis,
+				dust = state.remoteConfig.dustLimitSatoshis;
+			const kept = (asked > dust ? asked : dust) * 1000n;
+			const quote = await made.service.quoteInvoice({
+				asset: { assetId: FUNDED_ASSET },
+				amount: 250n
+			});
+			// The peer holds the units, and one millisatoshi less Bitcoin
+			// above its reserve than a payment carries.
+			state.remoteBalanceMsat = kept + 354_999n;
+			expect(made.service.channels()[0]).to.include({
+				carrierSatoshis: 355n,
+				peerSpendableSatoshis: 354n,
+				receivablePayments: 0
+			});
+			let refused:
+				{ code?: string; details?: Record<string, unknown> } | undefined;
+			await made.service
+				.createInvoice({ quoteId: quote.quoteId })
+				.catch((error: typeof refused) => {
+					refused = error;
+				});
+			expect(refused?.code).to.equal('ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED');
+			expect(refused?.details).to.deep.equal({
+				channelId: made.channel.info.channelId.toString('hex'),
+				carrierSatoshis: 355n,
+				spendableSatoshis: 354n,
+				missingSatoshis: 1n
+			});
+			expect(made.node.invoices.size).to.equal(0);
+			// Exactly a carrier above the reserve: one payment can come.
+			state.remoteBalanceMsat = kept + 355_000n;
+			expect(made.service.channels()[0]).to.include({ receivablePayments: 1 });
+			// The peer is away: said as that, and nothing is made.
+			const peers = made.node.peers;
+			made.node.peers = [];
+			expect(
+				await rejection(made.service.createInvoice({ quoteId: quote.quoteId }))
+			).to.equal('ERR_BEIGNET_LN_PEER_OFFLINE');
+			expect(made.node.invoices.size).to.equal(0);
+			made.node.peers = peers;
+			const invoice = await made.service.createInvoice({
+				quoteId: quote.quoteId
+			});
+			expect(invoice.assetAmount).to.equal(250n);
+		});
+
 		it('leaves other hashes alone while one is being made, and drops the row when the engine made nothing', async () => {
 			const made = ready();
 			const quote = await made.service.quoteInvoice({
