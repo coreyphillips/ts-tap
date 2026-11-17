@@ -15,6 +15,7 @@ import {
 	FUNDED,
 	FUNDED_AMOUNT,
 	FUNDED_ASSET,
+	GROUP,
 	KEY,
 	rejection
 } from './lightning-fakes';
@@ -180,7 +181,19 @@ describe('the provider the engine asks about an asset channel', () => {
 
 		it('takes the shutdown of a peer that names a key for every asset of the channel and pays to its own key', () => {
 			const state = keyed();
-			const shutdown = provider.prepareShutdown(state);
+			// The peer's keys are its own: none of them is this wallet's.
+			const peer = (destination: Destination): void => {
+				destination.btcInternalKey = GROUP;
+				destination.assetInternalKey = GROUP;
+			};
+			const shutdown = provider.prepareShutdown(
+				keyed((destination) => {
+					peer(destination);
+					destination.scriptKeys = new Map([
+						[FUNDED_ASSET.toString('hex'), GROUP]
+					]);
+				})
+			);
 			expect(provider.verifyShutdown(state, shutdown)).to.equal(true);
 			// Another script than the one its records give a key for.
 			expect(
@@ -194,7 +207,12 @@ describe('the provider the engine asks about an asset channel', () => {
 			).to.equal(false);
 			// No key for the asset the channel holds.
 			expect(
-				provider.verifyShutdown(state, provider.prepareShutdown(stateOf()))
+				provider.verifyShutdown(
+					state,
+					provider.prepareShutdown(
+						stateOf(50n, (data) => peer(data.destination))
+					)
+				)
 			).to.equal(false);
 			// Records that are no shutdown at all.
 			expect(

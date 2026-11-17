@@ -44,6 +44,12 @@ import {
 } from './commitment';
 import { TapchannelErrorCode } from './errors';
 
+/**
+ * The least a taproot output may hold for a node to relay the transaction
+ * it is in. Every output of a cooperative close is taproot.
+ */
+export const TAPROOT_DUST_SATS = 330n;
+
 export interface CooperativeCloseOutput {
 	shutdown: AuxShutdownMsg;
 	outputIndex: number;
@@ -276,7 +282,7 @@ export const buildCooperativeCloseLayout = (
 			);
 		let asset: Allocation | undefined;
 		if (assets.length) {
-			if (output.bitcoinValue < 330n)
+			if (output.bitcoinValue < TAPROOT_DUST_SATS)
 				throw new TapError(
 					TapchannelErrorCode.InvalidOutput,
 					'asset close balance cannot fund its anchor'
@@ -300,7 +306,12 @@ export const buildCooperativeCloseLayout = (
 			allocations.push(asset);
 		}
 		const remainder = output.bitcoinValue - (asset?.btcAmount ?? 0n);
-		if (remainder <= output.dustLimit) {
+		// No Bitcoin output for what is dust by the channel's limit, or by
+		// the script's own whatever limit was handed in: a taproot output
+		// under 330 satoshis is in a transaction no node relays. A party
+		// with units keeps the amount on its asset output; one without is
+		// paid nothing.
+		if (remainder <= output.dustLimit || remainder < TAPROOT_DUST_SATS) {
 			if (asset) asset.btcAmount = output.bitcoinValue;
 			return { asset };
 		}

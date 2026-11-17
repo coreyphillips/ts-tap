@@ -885,6 +885,49 @@ close is asked for or seen until everything of the wallet's is back, then
 at once. `recovery.resume()` does not reject: what went wrong is in each
 report's `errors`, and a job that failed is tried again on the next call.
 
+The wallet lays out the whole transaction of a cooperative close itself,
+from the two amounts and the two shutdown messages. It reads nothing of the
+output indexes or of the outputs the engine hands it. Every output is
+taproot: the Bitcoin of each side goes to the BIP 86 script of the key in
+that side's shutdown, its units to an output of their own that holds 1000
+satoshis of its amount. A side without units whose amount is at or under
+its dust limit, or under 330 satoshis whatever the limit, gets no output.
+A side with units keeps its whole amount on the asset output when what is
+left after the 1000 satoshis would be dust. What the wallet names in its
+shutdown is made from the keys stored with the channel before it was
+opened and from nothing else: asked again, in the same process or after a
+restart, it names the same script and the same records, and the script the
+engine offers is not used.
+
+A close the wallet does not build is refused with `ERR_BEIGNET_LN_CLOSE`,
+which `onError` hears once for each channel and reason. `details.reason`
+says which:
+
+| Reason | What it means |
+| --- | --- |
+| `peer-shutdown` | The peer's shutdown names this wallet's close script or one of its keys, or a script that is not the taproot script of the peer's own key. As a shutdown arrives this is answered as an invalid shutdown, and the engine fails the channel. |
+| `own-shutdown` | The channel's state names another shutdown for this wallet than the one the channel was opened with. |
+| `payout` | The amounts are not the channel's two balances less the fee for one side, the units of the last signed commitment are not the channel's, or the transaction would not pay this wallet its amount to its own script. |
+| `anchor-unfunded` | A side that holds units would be left with under 330 satoshis, so its units have no output to ride. `details.side` and `details.satoshis` say which and how much. |
+| `pending-htlcs` | The last signed commitment still carries units in HTLCs. |
+| `state` | The channel holds no signed commitment to close from, or its asset data does not read. |
+
+`details.permanent` is `false` for `pending-htlcs` alone, which passes
+when the HTLCs end. For every other reason asking again brings the same
+answer while the channel's balances and the fee are what they are, and the
+way out is a force close.
+
+A channel can be reported closed twice: by the commitment the wallet
+published, and by the cooperative transaction that confirmed instead. Each
+is a job of its own. The one whose transaction confirms ends the wait for
+the other, which the report lists under `superseded` and which is not
+taken up again. The same transaction reported twice is one job. A
+cooperative close the wallet holds no asset record for, as after the
+node's row was restored from an older copy, makes no job: the report's
+`errors` say it with `code: 'ERR_BEIGNET_LN_CLOSE_UNKNOWN'`, and `onError`
+hears it with `details.txid` and `details.channelId`. See
+[what is not covered](./lightning-limits.md#a-close-with-no-record).
+
 The wallet prices as one that only pays and is paid. It answers a peer's
 request to be paid over a channel the two share at one unit a satoshi, sells
 no asset for Bitcoin and forwards nothing. A quote it gives a peer lives an

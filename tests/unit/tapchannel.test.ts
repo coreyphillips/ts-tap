@@ -608,6 +608,29 @@ describe('native asset channel commitments', () => {
 					).to.deep.equal([400n, 1000n, 1400n]);
 					expect(boundary.localBitcoinOutputIndex).to.equal(undefined);
 					expect(boundary.localAssetOutputIndex).to.equal(2);
+					// A limit under what a taproot output must hold to be
+					// relayed brings no smaller output: up to 329 satoshis the
+					// rest stays on the asset output.
+					const floor = (bitcoinValue: bigint): bigint[] =>
+						buildCooperativeCloseLayout({
+							fundingProofs: [proof],
+							commitment: bundle.commitment,
+							local: {
+								shutdown: shutdown(11),
+								bitcoinValue,
+								dustLimit: 100n
+							},
+							remote: {
+								shutdown: shutdown(14),
+								bitcoinValue: 1400n,
+								dustLimit: 354n
+							},
+							chainParamsHrp: hrp,
+							stxo,
+							spender: stxo
+						}).template.tx.txOut.map((output) => output.value);
+					expect(floor(1329n)).to.deep.equal([400n, 1000n, 1329n]);
+					expect(floor(1330n)).to.deep.equal([330n, 400n, 1000n, 1000n]);
 				}
 				const persisted = decodeCommitment(encodeCommitment(close.commitment));
 				await env.wallet.broadcast(close.template.tx);
