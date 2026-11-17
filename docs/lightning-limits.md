@@ -90,15 +90,23 @@ Bitcoin payment into assets for someone else, or assets into an outgoing
 Bitcoin payment for someone else. The engine asks the wallet for no forward
 either: the host object hands it no hook for one.
 
-## One form of HTLC signatures, and it is asked for
+## Two forms of HTLC signatures
 
-Every asset channel is opened with its asset HTLC outputs signed the way
-tapd signs them. The engine has a second form of its own, fixed HTLC
-outputs, which it uses only with a peer that offers it too: no engine
-offers it yet, and no tapd knows it. Until one does, the engine opens a
-channel only with a peer the wallet allows the first form for, and a
-wallet that gives no answer opens and accepts no asset channel
-(`allowLegacyHtlcSignatures`).
+The engine signs the asset HTLC outputs of a channel in one of two forms.
+Which one is settled when the channel is opened, from what the two nodes
+offer each other, and a channel keeps its form.
+
+- **Fixed HTLC outputs,** the engine's own form. An engine offers it when
+  its wallet keeps a pool of fee coins: the host object was given
+  `fixedOutputFees` and the wallet took the policy. Beignet offers it from
+  0.43.0. Two engines that both offer it open their channel in this form,
+  and the wallet is asked nothing. No tapd knows it.
+- **The form tapd signs.** It is what is left with a peer that does not
+  offer the first: a node that runs lnd with tapd, or an engine whose
+  wallet keeps no fee coins. The engine uses it only with a peer the
+  wallet allows it for (`allowLegacyHtlcSignatures`), and a wallet that
+  gives no answer opens and accepts no asset channel with such a peer
+  (`ERR_BEIGNET_LN_MODE_UNAVAILABLE`).
 
 ## No sell quotes
 
@@ -404,11 +412,35 @@ What differs is what the peer does with them:
   channel under the group key, and an invoice that names the group is paid
   by them.
 
-## What has not run yet
+## What has run, and what has not
 
 All of the above is tested against a fake node, and the messages a peer
-is sent are checked byte for byte against upstream's own test data. Nothing
-of it has run against a build of the engine with auxiliary channels yet,
-and no channel has been opened with an upstream peer by this library. The
-two runs that will show it, `npm run regtest:lightning` between two Beignet
-nodes and the run against an upstream peer, both wait for that build.
+is sent are checked byte for byte against upstream's own test data.
+
+Between two Beignet nodes it has also run on regtest, on Beignet 0.43.0 as
+published. `npm run regtest:lightning` drives two nodes of that engine
+with this library, beside a tapd that verifies every proof the run makes.
+The run:
+
+- opens channels, one of them of a grouped asset, and pays in both
+  directions;
+- restarts both nodes and pays again;
+- closes a channel with the peer;
+- force closes with HTLCs in flight: a payee claims one by its preimage
+  and another through its second-level transaction, and a payer takes one
+  back after its expiry;
+- punishes a revoked commitment, once with an HTLC output on it;
+- shows a side with units and no Bitcoin left to carry a payment refused
+  for that, and able to pay again after one payment the other way.
+
+Every channel of that run had fixed HTLC outputs, since both nodes kept
+fee coins.
+
+Not run outside the tests:
+
+- **A channel with an upstream peer.** No channel has been opened by this
+  library with a node that runs lnd with tapd. "With an upstream peer"
+  above rests on the tests and on upstream's test data.
+- **The form of HTLC signatures tapd signs,** on Beignet 0.43.0. It is
+  the form such a peer needs.
+- **Anything on testnet or mainnet.**
