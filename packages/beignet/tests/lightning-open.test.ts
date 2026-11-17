@@ -1639,3 +1639,49 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 		});
 	});
 });
+
+describe('what the opens with a peer owe it, sent by the service', () => {
+	let restore: () => void;
+	beforeEach(() => {
+		restore = withAssetEngine();
+	});
+	afterEach(() => restore());
+
+	it('tells the controller of each new connection of a peer and asks it on every look, so that nothing goes out twice on one connection', async () => {
+		const made = await handedOver();
+		const calls: string[] = [];
+		const { funding } = innards(made.service);
+		funding.resume = async (peer: Buffer): Promise<void> => {
+			calls.push(`resume ${peer.toString('hex')}`);
+		};
+		funding.connected = (peer: Buffer): void => {
+			calls.push(`connected ${peer.toString('hex')}`);
+		};
+		// Every look asks the controller, which sends again only what went
+		// out on another connection: tapd takes a second copy of a funding
+		// message on one connection as an error, and fails the funding.
+		await made.service.resume();
+		await made.service.resume();
+		expect(calls).to.deep.equal([`resume ${PEER}`, `resume ${PEER}`]);
+		// A new connection is named to the controller before the peer can be
+		// sent anything on it, and what is owed goes out on it.
+		made.node.emit('peer:connect', PEER);
+		await settle();
+		expect(calls.slice(2)).to.deep.equal([
+			`connected ${PEER}`,
+			`resume ${PEER}`
+		]);
+		// A peer with no open is named and sent nothing; a word that is not a
+		// key changes nothing.
+		const other = '02' + 'ab'.repeat(32);
+		made.node.emit('peer:connect', other);
+		made.node.emit('peer:connect', 'not a key');
+		await settle();
+		expect(calls.slice(4)).to.deep.equal([`connected ${other}`]);
+		// A service that stopped listens no more.
+		made.service.close();
+		made.node.emit('peer:connect', PEER);
+		await settle();
+		expect(calls).to.have.length(5);
+	});
+});

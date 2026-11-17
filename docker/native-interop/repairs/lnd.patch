@@ -1,0 +1,1120 @@
+--- /dev/null
++++ b/chanacceptor/native_interop_fixed_test.go
+@@ -0,0 +1,48 @@
++package chanacceptor
++
++import (
++	"errors"
++	"github.com/btcsuite/btcd/btcec/v2"
++	"github.com/btcsuite/btcd/chaincfg/v2"
++	"github.com/lightningnetwork/lnd/lnrpc"
++	"github.com/lightningnetwork/lnd/lnwire"
++	"github.com/stretchr/testify/require"
++	"testing"
++	"time"
++)
++
++func TestNativeInteropFixedAcceptor(t *testing.T) {
++	quit := make(chan struct{})
++	defer close(quit)
++	requests := make(chan *lnrpc.ChannelAcceptRequest, 1)
++	responses := make(chan *lnrpc.ChannelAcceptResponse, 1)
++	acceptor := NewRPCAcceptor(func() (*lnrpc.ChannelAcceptResponse, error) {
++		select {
++		case response := <-responses:
++			return response, nil
++		case <-quit:
++			return nil, errors.New("stopped")
++		}
++	}, func(request *lnrpc.ChannelAcceptRequest) error { requests <- request; return nil }, time.Second, &chaincfg.RegressionNetParams, quit)
++	runDone := make(chan struct{})
++	go func() { defer close(runDone); _ = acceptor.Run() }()
++	key, _ := btcec.PrivKeyFromBytes([]byte{1})
++	features := lnwire.NewRawFeatureVector(lnwire.SimpleTaprootOverlayChansRequired, lnwire.AssetFixedHtlcOutputsRequired)
++	open := &lnwire.OpenChannel{PendingChannelID: [32]byte{1}, ChannelType: (*lnwire.ChannelType)(features)}
++	result := make(chan *ChannelAcceptResponse, 1)
++	go func() { result <- acceptor.Accept(&ChannelAcceptRequest{Node: key.PubKey(), OpenChanMsg: open}) }()
++	select {
++	case request := <-requests:
++		require.Equal(t, lnrpc.CommitmentType_SIMPLE_TAPROOT_OVERLAY, request.CommitmentType)
++		require.True(t, features.IsSet(lnwire.AssetFixedHtlcOutputsRequired), "RPC classification must retain exact wire feature 450")
++		responses <- &lnrpc.ChannelAcceptResponse{PendingChanId: request.PendingChanId, Accept: true}
++	case <-time.After(time.Second):
++		t.Fatal("missing acceptor RPC request")
++	}
++	select {
++	case response := <-result:
++		require.False(t, response.RejectChannel())
++	case <-time.After(time.Second):
++		t.Fatal("missing acceptor response")
++	}
++}
+--- a/chanacceptor/rpcacceptor.go
++++ b/chanacceptor/rpcacceptor.go
+@@ -271,6 +271,14 @@
+ 				channelFeatures := lnwire.RawFeatureVector(
+ 					*req.OpenChanMsg.ChannelType,
+ 				)
++				// The existing RPC enum describes the base commitment
++				// format. Keep the exact feature 450 wire proposal untouched so the
++				// funding manager can validate and persist its signature mode.
++				if channelFeatures.IsSet(lnwire.SimpleTaprootOverlayChansRequired) &&
++					channelFeatures.IsSet(lnwire.AssetFixedHtlcOutputsRequired) {
++					channelFeatures = *channelFeatures.Clone()
++					channelFeatures.Unset(lnwire.AssetFixedHtlcOutputsRequired)
++				}
+ 				switch {
+ 				case channelFeatures.OnlyContains(
+ 					lnwire.ZeroConfRequired,
+--- /dev/null
++++ b/chanbackup/native_interop_fixed_test.go
+@@ -0,0 +1,26 @@
++package chanbackup
++
++import (
++	"bytes"
++	"github.com/btcsuite/btcd/chainhash/v2"
++	"github.com/lightningnetwork/lnd/channeldb"
++	"github.com/lightningnetwork/lnd/fn/v2"
++	"github.com/stretchr/testify/require"
++	"testing"
++)
++
++func TestNativeInteropFixedBackup(t *testing.T) {
++	channel, err := genRandomOpenChannelShell()
++	require.NoError(t, err)
++	channel.ChanType = channeldb.SimpleTaprootFeatureBit | channeldb.TapscriptRootBit | channeldb.AssetFixedHtlcOutputsBit
++	channel.TapscriptRoot = fn.Some(chainhash.Hash{1})
++	single := NewSingle(channel, nil)
++	require.EqualValues(t, FixedAssetHtlcVersion, single.Version)
++	var encoded bytes.Buffer
++	require.NoError(t, single.Serialize(&encoded))
++	var restored Single
++	require.NoError(t, restored.Deserialize(&encoded))
++	require.Equal(t, single.Version, restored.Version)
++	require.True(t, restored.Version.IsTaproot())
++	require.True(t, restored.Version.HasTapscriptRoot())
++}
+--- a/chanbackup/single.go
++++ b/chanbackup/single.go
+@@ -64,6 +64,9 @@
+ 	// final scripts (OP_CHECKSIGVERIFY instead of OP_CHECKSIG + OP_DROP).
+ 	SimpleTaprootFinalVersion = 7
+ 
++	// FixedAssetHtlcVersion retains the immutable feature 450 signature mode.
++	FixedAssetHtlcVersion = 8
++
+ 	// closeTxVersionMask is the byte mask used that is ORed to version byte
+ 	// on wire indicating that the backup has CloseTxInputs.
+ 	closeTxVersionMask = 1 << 7
+@@ -100,13 +103,13 @@
+ // true for simple taproot overlay channels when a version is added.
+ func (v SingleBackupVersion) IsTaproot() bool {
+ 	return v == SimpleTaprootVersion || v == TapscriptRootVersion ||
+-		v == SimpleTaprootFinalVersion
++		v == SimpleTaprootFinalVersion || v == FixedAssetHtlcVersion
+ }
+ 
+ // HasTapscriptRoot returns true if the channel is using a top level tapscript
+ // root commitment.
+ func (v SingleBackupVersion) HasTapscriptRoot() bool {
+-	return v == TapscriptRootVersion
++	return v == TapscriptRootVersion || v == FixedAssetHtlcVersion
+ }
+ 
+ // Single is a static description of an existing channel that can be used for
+@@ -308,6 +311,9 @@
+ 	}
+ 
+ 	switch {
++	case channel.ChanType.HasAssetFixedHtlcOutputs():
++		single.Version = FixedAssetHtlcVersion
++
+ 	case channel.ChanType.IsTaprootFinal():
+ 		single.Version = SimpleTaprootFinalVersion
+ 
+@@ -361,6 +367,7 @@
+ 	case SimpleTaprootVersion:
+ 	case TapscriptRootVersion:
+ 	case SimpleTaprootFinalVersion:
++	case FixedAssetHtlcVersion:
+ 	default:
+ 		return fmt.Errorf("unable to serialize w/ unknown "+
+ 			"version: %v", s.Version)
+@@ -596,6 +603,7 @@
+ 	case SimpleTaprootVersion:
+ 	case TapscriptRootVersion:
+ 	case SimpleTaprootFinalVersion:
++	case FixedAssetHtlcVersion:
+ 	default:
+ 		return fmt.Errorf("unable to de-serialize w/ unknown "+
+ 			"version: %v", s.Version)
+--- a/channeldb/channel.go
++++ b/channeldb/channel.go
+@@ -194,6 +194,8 @@
+ 	// TaprootFinalBit indicates that this is a MuSig2 channel using the
+ 	// final/production taproot scripts and feature bits 80/81.
+ 	TaprootFinalBit = cstate.TaprootFinalBit
++
++	AssetFixedHtlcOutputsBit = cstate.AssetFixedHtlcOutputsBit
+ )
+ 
+ // ChannelStateBounds are the parameters from OpenChannel and AcceptChannel
+--- /dev/null
++++ b/channeldb/native_interop_fixed_test.go
+@@ -0,0 +1,21 @@
++package channeldb
++
++import (
++	"github.com/stretchr/testify/require"
++	"testing"
++)
++
++func TestNativeInteropFixedPersistence(t *testing.T) {
++	db, err := MakeTestDB(t)
++	require.NoError(t, err)
++	channel := createTestChannelState(t, db.ChannelStateDB())
++	channel.ChanType = SingleFunderTweaklessBit | AnchorOutputsBit |
++		ZeroHtlcTxFeeBit | SimpleTaprootFeatureBit | TapscriptRootBit |
++		AssetFixedHtlcOutputsBit
++	require.NoError(t, channel.SyncPending(defaultAddr, uint32(defaultPendingHeight)))
++	restored, err := db.ChannelStateDB().FetchChannel(channel.FundingOutpoint)
++	require.NoError(t, err)
++	require.Equal(t, channel.ChanType, restored.ChanType)
++	require.True(t, restored.ChanType.HasAssetFixedHtlcOutputs())
++	require.True(t, restored.ChanType.HasTapscriptRoot())
++}
+--- a/chanrestore.go
++++ b/chanrestore.go
+@@ -170,6 +170,11 @@
+ 		chanType |= channeldb.SingleFunderTweaklessBit
+ 		chanType |= channeldb.SimpleTaprootFeatureBit
+ 		chanType |= channeldb.TapscriptRootBit
++
++	case chanbackup.FixedAssetHtlcVersion:
++		chanType = channeldb.ZeroHtlcTxFeeBit | channeldb.AnchorOutputsBit |
++			channeldb.SingleFunderTweaklessBit | channeldb.SimpleTaprootFeatureBit |
++			channeldb.TapscriptRootBit | channeldb.AssetFixedHtlcOutputsBit
+ 
+ 	case chanbackup.SimpleTaprootFinalVersion:
+ 		chanType = channeldb.ZeroHtlcTxFeeBit
+--- a/chanstate/channel_type.go
++++ b/chanstate/channel_type.go
+@@ -74,6 +74,10 @@
+ 	// final/production taproot scripts and feature bits 80/81. This MUST
+ 	// be set along with the SimpleTaprootFeatureBit.
+ 	TaprootFinalBit ChannelType = 1 << 12
++
++	// AssetFixedHtlcOutputsBit persists the negotiated feature 450. It is
++	// immutable for the entire funding lifetime, including restart.
++	AssetFixedHtlcOutputsBit ChannelType = 1 << 13
+ )
+ 
+ // IsSingleFunder returns true if the channel type if one of the known single
+@@ -155,3 +159,8 @@
+ func (c ChannelType) IsTaprootFinal() bool {
+ 	return c&TaprootFinalBit == TaprootFinalBit
+ }
++
++// HasAssetFixedHtlcOutputs identifies fixed-output asset HTLC signatures.
++func (c ChannelType) HasAssetFixedHtlcOutputs() bool {
++	return c&AssetFixedHtlcOutputsBit != 0
++}
+--- a/contractcourt/breach_arbitrator.go
++++ b/contractcourt/breach_arbitrator.go
+@@ -559,21 +559,21 @@
+ 	// We'll also redirect the outpoint to this second level output, so the
+ 	// spending transaction updates it inputs accordingly.
+ 	spendingTx := spendDetails.SpendingTx
+-	spendInputIndex := spendDetails.SpenderInputIndex
++	spendOutputIndex := secondLevelHtlcOutputIndex(spendDetails)
+ 	oldOp := bo.outpoint
+ 	bo.outpoint = wire.OutPoint{
+ 		Hash:  spendingTx.TxHash(),
+-		Index: spendInputIndex,
++		Index: spendOutputIndex,
+ 	}
+ 
+ 	// Next, we need to update the amount so we can do fee estimation
+ 	// properly, and also so we can generate a valid signature as we need
+ 	// to know the new input value (the second level transactions shaves
+ 	// off some funds to fees).
+-	newAmt := spendingTx.TxOut[spendInputIndex].Value
++	newAmt := spendingTx.TxOut[spendOutputIndex].Value
+ 	bo.amt = btcutil.Amount(newAmt)
+ 	bo.signDesc.Output.Value = newAmt
+-	bo.signDesc.Output.PkScript = spendingTx.TxOut[spendInputIndex].PkScript
++	bo.signDesc.Output.PkScript = spendingTx.TxOut[spendOutputIndex].PkScript
+ 
+ 	// For taproot outputs, the taptweak also needs to be swapped out. We
+ 	// do this unconditionally as this field isn't used at all for segwit
+--- /dev/null
++++ b/contractcourt/fixed_htlc.go
+@@ -0,0 +1,40 @@
++package contractcourt
++
++import (
++	"github.com/btcsuite/btcd/txscript/v2"
++	"github.com/lightningnetwork/lnd/chainntnfs"
++	"github.com/lightningnetwork/lnd/input"
++)
++
++// secondLevelHtlcOutputIndex handles chain-authenticated HTLC spends. Legacy
++// SINGLE signatures preserve the input/output index relationship. A fixed-output
++// ALL|ANYONECANPAY peer signature instead binds the sole output while permitting
++// fee inputs to move before the HTLC input. The owner may re-sign its own half
++// with another hash type, so do not require both flags to remain 0x81. A SINGLE
++// signature retains legacy indexing and cannot authorize an input beyond the
++// sole output.
++func secondLevelHtlcOutputIndex(spend *chainntnfs.SpendDetail) uint32 {
++	index := spend.SpenderInputIndex
++	tx := spend.SpendingTx
++	if tx == nil || int(index) >= len(tx.TxIn) || len(tx.TxOut) != 1 {
++		return index
++	}
++	witness := input.StripTaprootAnnex(tx.TxIn[index].Witness)
++	if len(witness) != 4 && len(witness) != 5 {
++		return index
++	}
++	hasFixed := false
++	for _, signature := range witness[:2] {
++		if len(signature) == 64 {
++			continue
++		}
++		if len(signature) != 65 || signature[64]&0x1f == byte(txscript.SigHashSingle) {
++			return index
++		}
++		hasFixed = hasFixed || signature[64] == byte(txscript.SigHashAll|txscript.SigHashAnyOneCanPay)
++	}
++	if hasFixed {
++		return 0
++	}
++	return index
++}
+--- a/contractcourt/htlc_success_resolver.go
++++ b/contractcourt/htlc_success_resolver.go
+@@ -637,8 +637,9 @@
+ // matchSecondLevelOutput checks whether the transaction spending the
+ // commitment HTLC created the output expected by our sweep descriptor.
+ //
+-// The HTLC input uses SINGLE|ANYONECANPAY, so it commits to the transaction
+-// output at the same index. A match returns that output's actual outpoint.
++// The caller supplies the index implied by the observed signature mode: the
++// input index for legacy SINGLE, or zero for fixed-output ALL. A match returns
++// the exact expected output's actual outpoint.
+ func (h *htlcSuccessResolver) matchSecondLevelOutput(
+ 	spendingTx *wire.MsgTx,
+ 	outputIndex uint32) (wire.OutPoint, bool, error) {
+@@ -658,9 +659,8 @@
+ 		)
+ 	}
+ 
+-	// The success output should be at the same index as the HTLC input
+-	// being spent. If that output is missing, this cannot be our success
+-	// tx.
++	// If the candidate output selected by the signature mode is missing,
++	// this cannot be our success transaction.
+ 	if outputIndex >= uint32(len(spendingTx.TxOut)) {
+ 		return zeroOutpoint, false, nil
+ 	}
+@@ -823,7 +823,7 @@
+ 		return err
+ 	}
+ 	secondLevelOutpoint, matches, err := h.matchSecondLevelOutput(
+-		commitSpend.SpendingTx, commitSpend.SpenderInputIndex,
++		commitSpend.SpendingTx, secondLevelHtlcOutputIndex(commitSpend),
+ 	)
+ 	if err != nil {
+ 		return err
+@@ -979,7 +979,7 @@
+ 		return err
+ 	}
+ 	secondLevelOutpoint, matches, err := h.matchSecondLevelOutput(
+-		commitSpend.SpendingTx, commitSpend.SpenderInputIndex,
++		commitSpend.SpendingTx, secondLevelHtlcOutputIndex(commitSpend),
+ 	)
+ 	if err != nil {
+ 		return err
+--- a/contractcourt/htlc_timeout_resolver.go
++++ b/contractcourt/htlc_timeout_resolver.go
+@@ -1069,14 +1069,12 @@
+ 			waitHeight)
+ 	}
+ 
+-	// We'll use this input index to determine the second-level output
+-	// index on the transaction, as the signatures requires the indexes to
+-	// be the same. We don't look for the second-level output script
+-	// directly, as there might be more than one HTLC output to the same
+-	// pkScript.
++	// Legacy SINGLE signatures require matching input and output indexes.
++	// Fixed-output ALL signatures instead retain output zero even when
++	// wallet fee inputs are reordered before the HTLC input.
+ 	op := &wire.OutPoint{
+ 		Hash:  *commitSpend.SpenderTxHash,
+-		Index: commitSpend.SpenderInputIndex,
++		Index: secondLevelHtlcOutputIndex(commitSpend),
+ 	}
+ 
+ 	var witType input.StandardWitnessType
+@@ -1255,7 +1253,7 @@
+ 	if h.isZeroFeeOutput() {
+ 		op = wire.OutPoint{
+ 			Hash:  spenderTxid,
+-			Index: spend.SpenderInputIndex,
++			Index: secondLevelHtlcOutputIndex(spend),
+ 		}
+ 	}
+ 
+--- /dev/null
++++ b/contractcourt/native_interop_fixed_test.go
+@@ -0,0 +1,31 @@
++package contractcourt
++
++import (
++	"bytes"
++	"github.com/btcsuite/btcd/wire/v2"
++	"github.com/lightningnetwork/lnd/chainntnfs"
++	"github.com/stretchr/testify/require"
++	"testing"
++)
++
++func TestNativeInteropFixedChildInputReordering(t *testing.T) {
++	fixed := append(bytes.Repeat([]byte{3}, 64), byte(0x81))
++	legacy := append(bytes.Repeat([]byte{4}, 64), byte(0x83))
++	tx := wire.NewMsgTx(2)
++	tx.AddTxIn(&wire.TxIn{})
++	tx.AddTxIn(&wire.TxIn{Witness: wire.TxWitness{fixed, fixed, []byte{1}, []byte{2}}})
++	tx.AddTxOut(&wire.TxOut{Value: 355, PkScript: []byte{1}})
++	spend := &chainntnfs.SpendDetail{SpendingTx: tx, SpenderInputIndex: 1}
++	require.EqualValues(t, 0, secondLevelHtlcOutputIndex(spend))
++	tx.TxIn[1].Witness = append(tx.TxIn[1].Witness, []byte{0x50, 1})
++	require.EqualValues(t, 0, secondLevelHtlcOutputIndex(spend), "BIP341 annex does not change the signed output")
++	tx.TxIn[1].Witness = wire.TxWitness{fixed, fixed[:64], []byte{1}, []byte{2}}
++	require.EqualValues(t, 0, secondLevelHtlcOutputIndex(spend), "owner can change its own signature while peer ALL still binds output zero")
++	tx.TxIn[1].Witness = wire.TxWitness{fixed, legacy, []byte{1}, []byte{2}}
++	require.EqualValues(t, 1, secondLevelHtlcOutputIndex(spend), "local ALL alone cannot reinterpret a legacy peer signature")
++	tx.TxIn[1].Witness = wire.TxWitness{legacy, legacy, []byte{1}, []byte{2}}
++	require.EqualValues(t, 1, secondLevelHtlcOutputIndex(spend))
++	tx.TxIn[1].Witness = wire.TxWitness{fixed, fixed, []byte{1}, []byte{2}}
++	tx.AddTxOut(&wire.TxOut{Value: 330})
++	require.EqualValues(t, 1, secondLevelHtlcOutputIndex(spend), "fixed child recognition requires its complete one-output shape")
++}
+--- a/feature/default_sets.go
++++ b/feature/default_sets.go
+@@ -104,6 +104,9 @@
+ 		SetInit:    {}, // I
+ 		SetNodeAnn: {}, // N
+ 	},
++	lnwire.AssetFixedHtlcOutputsOptional: {
++		SetInit: {},
++	},
+ 	lnwire.SimpleTaprootOverlayChansOptional: {
+ 		SetInit:    {}, // I
+ 		SetNodeAnn: {}, // N
+--- a/feature/deps.go
++++ b/feature/deps.go
+@@ -83,6 +83,9 @@
+ 		lnwire.AnchorsZeroFeeHtlcTxOptional: {},
+ 		lnwire.ExplicitChannelTypeOptional:  {},
+ 	},
++	lnwire.AssetFixedHtlcOutputsOptional: {
++		lnwire.SimpleTaprootOverlayChansOptional: {},
++	},
+ 	lnwire.SimpleTaprootOverlayChansOptional: {
+ 		lnwire.SimpleTaprootChannelsOptionalStaging: {},
+ 		lnwire.TLVOnionPayloadOptional:              {},
+--- a/feature/manager.go
++++ b/feature/manager.go
+@@ -216,6 +216,8 @@
+ 			raw.Unset(lnwire.QuiescenceOptional)
+ 		}
+ 		if cfg.NoTaprootOverlay {
++			raw.Unset(lnwire.AssetFixedHtlcOutputsOptional)
++			raw.Unset(lnwire.AssetFixedHtlcOutputsRequired)
+ 			raw.Unset(lnwire.SimpleTaprootOverlayChansOptional)
+ 			raw.Unset(lnwire.SimpleTaprootOverlayChansRequired)
+ 		}
+--- a/funding/commitment_type_negotiation.go
++++ b/funding/commitment_type_negotiation.go
+@@ -51,6 +51,19 @@
+ 	remote *lnwire.FeatureVector) (lnwallet.CommitmentType, error) {
+ 
+ 	channelFeatures := lnwire.RawFeatureVector(channelType)
++	fixed := channelFeatures.IsSet(lnwire.AssetFixedHtlcOutputsRequired)
++	overlay := channelFeatures.IsSet(lnwire.SimpleTaprootOverlayChansRequired)
++	mutualFixed := hasFeatures(local, remote, lnwire.AssetFixedHtlcOutputsOptional)
++	if fixed {
++		if !overlay || !mutualFixed {
++			return 0, errUnsupportedChannelType
++		}
++		channelFeatures = *channelFeatures.Clone()
++		channelFeatures.Unset(lnwire.AssetFixedHtlcOutputsRequired)
++	} else if overlay && mutualFixed {
++		// A mutually supported safety mode cannot be silently downgraded.
++		return 0, errUnsupportedChannelType
++	}
+ 
+ 	switch {
+ 	// Lease script enforcement + anchors zero fee + static remote key +
+@@ -475,3 +488,24 @@
+ 	}
+ 	return true
+ }
++
++// proposeFixedAssetHtlcs upgrades only our outgoing overlay proposal. Incoming
++// proposals remain exact and are validated without rewriting the peer's bytes.
++func proposeFixedAssetHtlcs(channelType *lnwire.ChannelType, local,
++	remote *lnwire.FeatureVector) *lnwire.ChannelType {
++	if channelType == nil || !hasFeatures(local, remote,
++		lnwire.AssetFixedHtlcOutputsOptional) {
++		return channelType
++	}
++	features := (*lnwire.RawFeatureVector)(channelType)
++	if !features.IsSet(lnwire.SimpleTaprootOverlayChansRequired) {
++		return channelType
++	}
++	result := features.Clone()
++	result.Set(lnwire.AssetFixedHtlcOutputsRequired)
++	return (*lnwire.ChannelType)(result)
++}
++func fixedAssetHtlcs(channelType *lnwire.ChannelType) bool {
++	return channelType != nil && (*lnwire.RawFeatureVector)(channelType).IsSet(
++		lnwire.AssetFixedHtlcOutputsRequired)
++}
+--- a/funding/manager.go
++++ b/funding/manager.go
+@@ -1707,22 +1707,23 @@
+ 	}
+ 
+ 	req := &lnwallet.InitFundingReserveMsg{
+-		ChainHash:        &msg.ChainHash,
+-		PendingChanID:    msg.PendingChannelID,
+-		NodeID:           peer.IdentityKey(),
+-		NodeAddr:         peer.Address(),
+-		LocalFundingAmt:  0,
+-		RemoteFundingAmt: amt,
+-		CommitFeePerKw:   chainfee.SatPerKWeight(msg.FeePerKiloWeight),
+-		FundingFeePerKw:  0,
+-		PushMSat:         msg.PushAmount,
+-		Flags:            msg.ChannelFlags,
+-		MinConfs:         1,
+-		CommitType:       commitType,
+-		ZeroConf:         zeroConf,
+-		OptionScidAlias:  scid,
+-		ScidAliasFeature: scidFeatureVal,
+-		TapscriptRoot:    tapscriptRoot,
++		ChainHash:             &msg.ChainHash,
++		PendingChanID:         msg.PendingChannelID,
++		NodeID:                peer.IdentityKey(),
++		NodeAddr:              peer.Address(),
++		LocalFundingAmt:       0,
++		RemoteFundingAmt:      amt,
++		CommitFeePerKw:        chainfee.SatPerKWeight(msg.FeePerKiloWeight),
++		FundingFeePerKw:       0,
++		PushMSat:              msg.PushAmount,
++		Flags:                 msg.ChannelFlags,
++		MinConfs:              1,
++		CommitType:            commitType,
++		AssetFixedHtlcOutputs: fixedAssetHtlcs(chanType),
++		ZeroConf:              zeroConf,
++		OptionScidAlias:       scid,
++		ScidAliasFeature:      scidFeatureVal,
++		TapscriptRoot:         tapscriptRoot,
+ 	}
+ 
+ 	reservation, err := f.cfg.Wallet.InitChannelReservation(req)
+@@ -4959,8 +4960,10 @@
+ 	// Before initializing the reservation, validate the caller-requested
+ 	// channel type or select a default from the peers' mutually supported
+ 	// commitment features.
++	requestedType := proposeFixedAssetHtlcs(msg.ChannelType,
++		msg.Peer.LocalFeatures(), msg.Peer.RemoteFeatures())
+ 	chanType, commitType, err := negotiateCommitmentType(
+-		msg.ChannelType, msg.Peer.LocalFeatures(),
++		requestedType, msg.Peer.LocalFeatures(),
+ 		msg.Peer.RemoteFeatures(),
+ 	)
+ 	if err != nil {
+@@ -5043,24 +5046,25 @@
+ 	}
+ 
+ 	req := &lnwallet.InitFundingReserveMsg{
+-		ChainHash:         &msg.ChainHash,
+-		PendingChanID:     chanID,
+-		NodeID:            peerKey,
+-		NodeAddr:          msg.Peer.Address(),
+-		SubtractFees:      msg.SubtractFees,
+-		LocalFundingAmt:   localAmt,
+-		RemoteFundingAmt:  0,
+-		FundUpToMaxAmt:    msg.FundUpToMaxAmt,
+-		MinFundAmt:        msg.MinFundAmt,
+-		RemoteChanReserve: chanReserve,
+-		Outpoints:         outpoints,
+-		CommitFeePerKw:    commitFeePerKw,
+-		FundingFeePerKw:   msg.FundingFeePerKw,
+-		PushMSat:          msg.PushAmt,
+-		Flags:             channelFlags,
+-		MinConfs:          msg.MinConfs,
+-		CommitType:        commitType,
+-		ChanFunder:        msg.ChanFunder,
++		ChainHash:             &msg.ChainHash,
++		PendingChanID:         chanID,
++		NodeID:                peerKey,
++		NodeAddr:              msg.Peer.Address(),
++		SubtractFees:          msg.SubtractFees,
++		LocalFundingAmt:       localAmt,
++		RemoteFundingAmt:      0,
++		FundUpToMaxAmt:        msg.FundUpToMaxAmt,
++		MinFundAmt:            msg.MinFundAmt,
++		RemoteChanReserve:     chanReserve,
++		Outpoints:             outpoints,
++		CommitFeePerKw:        commitFeePerKw,
++		FundingFeePerKw:       msg.FundingFeePerKw,
++		PushMSat:              msg.PushAmt,
++		Flags:                 channelFlags,
++		MinConfs:              msg.MinConfs,
++		CommitType:            commitType,
++		AssetFixedHtlcOutputs: fixedAssetHtlcs(chanType),
++		ChanFunder:            msg.ChanFunder,
+ 		// Unconfirmed Utxos which are marked by the sweeper subsystem
+ 		// are excluded from the coin selection because they are not
+ 		// final and can be RBFed by the sweeper subsystem.
+--- /dev/null
++++ b/funding/native_interop_fixed_test.go
+@@ -0,0 +1,34 @@
++package funding
++
++import (
++	"github.com/lightningnetwork/lnd/lnwallet"
++	"github.com/lightningnetwork/lnd/lnwire"
++	"github.com/stretchr/testify/require"
++	"testing"
++)
++
++func TestNativeInteropFixedNegotiation(t *testing.T) {
++	features := func(fixed bool) *lnwire.FeatureVector {
++		raw := lnwire.NewRawFeatureVector(lnwire.SimpleTaprootOverlayChansOptional)
++		if fixed {
++			raw.Set(lnwire.AssetFixedHtlcOutputsOptional)
++		}
++		return lnwire.NewFeatureVector(raw, lnwire.Features)
++	}
++	base := (*lnwire.ChannelType)(lnwire.NewRawFeatureVector(lnwire.SimpleTaprootOverlayChansRequired))
++	fixed := proposeFixedAssetHtlcs(base, features(true), features(true))
++	require.True(t, fixedAssetHtlcs(fixed))
++	require.False(t, fixedAssetHtlcs(base), "proposal must not mutate caller state")
++	kind, err := explicitNegotiateCommitmentType(*fixed, features(true), features(true))
++	require.NoError(t, err)
++	require.Equal(t, lnwallet.CommitmentTypeSimpleTaprootOverlay, kind)
++	_, err = explicitNegotiateCommitmentType(*fixed, features(true), features(false))
++	require.ErrorIs(t, err, errUnsupportedChannelType)
++	_, err = explicitNegotiateCommitmentType(*base, features(true), features(true))
++	require.ErrorIs(t, err, errUnsupportedChannelType, "mutual mode cannot downgrade")
++	_, err = explicitNegotiateCommitmentType(*base, features(true), features(false))
++	require.NoError(t, err, "explicit legacy peers retain their existing type")
++	invalid := lnwire.ChannelType(*lnwire.NewRawFeatureVector(lnwire.AssetFixedHtlcOutputsRequired))
++	_, err = explicitNegotiateCommitmentType(invalid, features(true), features(true))
++	require.ErrorIs(t, err, errUnsupportedChannelType)
++}
+--- a/input/input.go
++++ b/input/input.go
+@@ -88,11 +88,10 @@
+ 	return fmt.Sprintf("fee=%v, weight=%v", t.Fee, t.Weight)
+ }
+ 
+-// SignDetails is a struct containing information needed to resign certain
+-// inputs. It is used to re-sign 2nd level HTLC transactions that uses the
+-// SINGLE|ANYONECANPAY sighash type, as we have a signature provided by our
+-// peer, but we can aggregate multiple of these 2nd level transactions into a
+-// new transaction, that needs to be signed by us.
++// SignDetails contains the peer authorization and local signing descriptor
++// for second-level HTLC transactions. Legacy SINGLE|ANYONECANPAY permits
++// aggregation. Fixed-output ALL|ANYONECANPAY instead permits wallet fee inputs
++// while retaining the complete original output set.
+ type SignDetails struct {
+ 	// SignDesc is the sign descriptor needed for us to sign the input.
+ 	SignDesc SignDescriptor
+@@ -420,6 +419,8 @@
+ 	// channel peer.
+ 	SignedTx *wire.MsgTx
+ 
++	fixedOutputs bool
++
+ 	// createWitness creates a witness allowing the passed transaction to
+ 	// spend the input.
+ 	createWitness func(signer Signer, txn *wire.MsgTx,
+@@ -508,14 +509,15 @@
+ 	return HtlcSecondLevelAnchorInput{
+ 		inputKit:      input.inputKit,
+ 		SignedTx:      signedTx,
++		fixedOutputs:  signDetails.SigHashType == (txscript.SigHashAll | txscript.SigHashAnyOneCanPay),
+ 		createWitness: createWitness,
+ 	}
+ }
+ 
+ // MakeHtlcSecondLevelTimeoutTaprootInput creates an input that allows the
+ // sweeper to spend an HTLC output to the second level on our commitment
+-// transaction. The sweeper is also able to generate witnesses on demand to
+-// sweep the second level HTLC aggregated with other transactions.
++// transaction. The sweeper can generate witnesses after adding fee inputs.
++// Only legacy SINGLE signatures permit aggregation with other HTLC outputs.
+ func MakeHtlcSecondLevelTimeoutTaprootInput(signedTx *wire.MsgTx,
+ 	signDetails *SignDetails,
+ 	heightHint uint32, opts ...InputOpt) HtlcSecondLevelAnchorInput {
+@@ -552,6 +554,7 @@
+ 	return HtlcSecondLevelAnchorInput{
+ 		inputKit:      input.inputKit,
+ 		SignedTx:      signedTx,
++		fixedOutputs:  signDetails.SigHashType == (txscript.SigHashAll | txscript.SigHashAnyOneCanPay),
+ 		createWitness: createWitness,
+ 	}
+ }
+@@ -589,6 +592,7 @@
+ 
+ 	return HtlcSecondLevelAnchorInput{
+ 		SignedTx:      signedTx,
++		fixedOutputs:  signDetails.SigHashType == (txscript.SigHashAll | txscript.SigHashAnyOneCanPay),
+ 		inputKit:      input.inputKit,
+ 		createWitness: createWitness,
+ 		preimage:      preimage[:],
+@@ -634,6 +638,7 @@
+ 	return HtlcSecondLevelAnchorInput{
+ 		inputKit:      input.inputKit,
+ 		SignedTx:      signedTx,
++		fixedOutputs:  signDetails.SigHashType == (txscript.SigHashAll | txscript.SigHashAnyOneCanPay),
+ 		createWitness: createWitness,
+ 		preimage:      preimage[:],
+ 	}
+@@ -644,3 +649,9 @@
+ var _ Input = (*BaseInput)(nil)
+ var _ Input = (*HtlcSucceedInput)(nil)
+ var _ Input = (*HtlcSecondLevelAnchorInput)(nil)
++
++// HasFixedHtlcOutputs detects a peer signature that binds the complete output set.
++func HasFixedHtlcOutputs(i Input) bool {
++	fixed, ok := i.(*HtlcSecondLevelAnchorInput)
++	return ok && fixed.fixedOutputs
++}
+--- a/lnwallet/channel.go
++++ b/lnwallet/channel.go
+@@ -7502,6 +7502,7 @@
+ 			SignDesc:            signDesc,
+ 			KeyRing:             keyRing,
+ 			CsvDelay:            htlcCsvDelay,
++			CommitCsvDelay:      csvDelay,
+ 			CltvDelay:           fn.Some(htlc.RefundTimeout),
+ 			CommitFee:           chanState.RemoteCommitment.CommitFee,
+ 			HtlcID:              fn.Some(htlc.HtlcIndex),
+--- a/lnwallet/commitment.go
++++ b/lnwallet/commitment.go
+@@ -379,6 +379,9 @@
+ // HtlcSigHashType returns the sighash type to use for HTLC success and timeout
+ // transactions given the channel type.
+ func HtlcSigHashType(chanType channeldb.ChannelType) txscript.SigHashType {
++	if chanType.HasAssetFixedHtlcOutputs() {
++		return txscript.SigHashAll | txscript.SigHashAnyOneCanPay
++	}
+ 	if chanType.HasAnchors() {
+ 		return txscript.SigHashSingle | txscript.SigHashAnyOneCanPay
+ 	}
+@@ -397,6 +400,9 @@
+ 		return nil
+ 	}
+ 
++	if chanType.HasAssetFixedHtlcOutputs() {
++		signDesc.HashType = HtlcSigHashType(chanType)
++	}
+ 	return &input.SignDetails{
+ 		SignDesc:    signDesc,
+ 		SigHashType: sigHash,
+--- /dev/null
++++ b/lnwallet/native_interop_fixed_test.go
+@@ -0,0 +1,54 @@
++package lnwallet
++
++import (
++	"bytes"
++	"github.com/btcsuite/btcd/btcec/v2"
++	"github.com/btcsuite/btcd/btcec/v2/schnorr"
++	"github.com/btcsuite/btcd/chainhash/v2"
++	"github.com/btcsuite/btcd/txscript/v2"
++	"github.com/btcsuite/btcd/wire/v2"
++	"github.com/lightningnetwork/lnd/channeldb"
++	"github.com/stretchr/testify/require"
++	"testing"
++)
++
++func TestNativeInteropFixedOutputSignature(t *testing.T) {
++	typ := channeldb.SimpleTaprootFeatureBit | channeldb.TapscriptRootBit |
++		channeldb.AnchorOutputsBit | channeldb.AssetFixedHtlcOutputsBit
++	require.Equal(t, txscript.SigHashType(0x81), HtlcSigHashType(typ))
++	require.Equal(t, txscript.SigHashType(0x83), HtlcSigHashType(typ&^channeldb.AssetFixedHtlcOutputsBit))
++	key, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{2}, 32))
++	script, err := txscript.NewScriptBuilder().AddData(schnorr.SerializePubKey(key.PubKey())).AddOp(txscript.OP_CHECKSIG).Script()
++	require.NoError(t, err)
++	leaf := txscript.NewBaseTapLeaf(script)
++	outputScript := append([]byte{txscript.OP_1, 32}, bytes.Repeat([]byte{3}, 32)...)
++	tx := wire.NewMsgTx(2)
++	op := wire.OutPoint{Hash: chainhash.Hash{1}, Index: 2}
++	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: op, Sequence: 1})
++	tx.AddTxOut(&wire.TxOut{Value: 355, PkScript: outputScript})
++	prev := txscript.NewMultiPrevOutFetcher(map[wire.OutPoint]*wire.TxOut{
++		op: {Value: 355, PkScript: outputScript},
++	})
++	digestAt := func(tx *wire.MsgTx, hashType txscript.SigHashType, index int) []byte {
++		h, err := txscript.CalcTapscriptSignaturehash(txscript.NewTxSigHashes(tx, prev), hashType, tx, index, prev, leaf)
++		require.NoError(t, err)
++		return h
++	}
++	digest := func(tx *wire.MsgTx, hashType txscript.SigHashType) []byte { return digestAt(tx, hashType, 0) }
++	sig, err := schnorr.Sign(key, digest(tx, HtlcSigHashType(typ)))
++	require.NoError(t, err)
++	sponsor := wire.OutPoint{Hash: chainhash.Hash{4}}
++	prev.AddPrevOut(sponsor, &wire.TxOut{Value: 5000, PkScript: append([]byte{0, 20}, bytes.Repeat([]byte{5}, 20)...)})
++	funded := tx.Copy()
++	funded.AddTxIn(&wire.TxIn{PreviousOutPoint: sponsor})
++	require.True(t, sig.Verify(digest(funded, HtlcSigHashType(typ)), key.PubKey()))
++	reordered := funded.Copy()
++	reordered.TxIn[0], reordered.TxIn[1] = reordered.TxIn[1], reordered.TxIn[0]
++	require.True(t, sig.Verify(digestAt(reordered, HtlcSigHashType(typ), 1), key.PubKey()), "fixed-output peer authorization survives fee-input reordering")
++	mutated := funded.Copy()
++	mutated.AddTxOut(&wire.TxOut{Value: 330, PkScript: outputScript})
++	require.False(t, sig.Verify(digest(mutated, HtlcSigHashType(typ)), key.PubKey()), "unknown P2TR outputs must invalidate the peer signature")
++	legacySig, err := schnorr.Sign(key, digest(tx, txscript.SigHashType(0x83)))
++	require.NoError(t, err)
++	require.True(t, legacySig.Verify(digest(mutated, txscript.SigHashType(0x83)), key.PubKey()), "regression must reproduce the legacy output mutation")
++}
+--- a/lnwallet/reservation.go
++++ b/lnwallet/reservation.go
+@@ -475,6 +475,12 @@
+ 	}
+ 
+ 	taprootOverlay := req.CommitType == CommitmentTypeSimpleTaprootOverlay
++	if req.AssetFixedHtlcOutputs {
++		if !taprootOverlay || req.TapscriptRoot.IsNone() {
++			return nil, fmt.Errorf("fixed-output HTLCs require a taproot overlay")
++		}
++		chanType |= channeldb.AssetFixedHtlcOutputsBit
++	}
+ 	switch {
+ 	case taprootOverlay && req.TapscriptRoot.IsNone():
+ 		fallthrough
+--- a/lnwallet/wallet.go
++++ b/lnwallet/wallet.go
+@@ -210,6 +210,9 @@
+ 	// be using, like tweakless or anchors.
+ 	CommitType CommitmentType
+ 
++	// AssetFixedHtlcOutputs requires explicit mutual channel-type negotiation.
++	AssetFixedHtlcOutputs bool
++
+ 	// ChanFunder is an optional channel funder that allows the caller to
+ 	// control exactly how the channel funding is carried out. If not
+ 	// specified, then the default chanfunding.WalletAssembler will be
+--- a/lnwire/features.go
++++ b/lnwire/features.go
+@@ -312,6 +312,11 @@
+ 	// SimpleTaprootOverlayChansRequired is a required bit that indicates
+ 	// support for the special custom taproot overlay channel.
+ 	SimpleTaprootOverlayChansOptional = 2025
++
++	// AssetFixedHtlcOutputsRequired commits asset HTLC signatures to every
++	// Bitcoin output while allowing wallet fee inputs to be appended.
++	AssetFixedHtlcOutputsRequired FeatureBit = 450
++	AssetFixedHtlcOutputsOptional FeatureBit = 451
+ 
+ 	// SimpleTaprootOverlayChansRequired is a required bit that indicates
+ 	// support for the special custom taproot overlay channel.
+@@ -393,6 +398,8 @@
+ 	SimpleTaprootChannelsOptionalFinal:   "simple-taproot-chans",
+ 	SimpleTaprootChannelsRequiredStaging: "simple-taproot-chans-x",
+ 	SimpleTaprootChannelsOptionalStaging: "simple-taproot-chans-x",
++	AssetFixedHtlcOutputsRequired:        "asset-fixed-htlc-outputs",
++	AssetFixedHtlcOutputsOptional:        "asset-fixed-htlc-outputs",
+ 	SimpleTaprootOverlayChansOptional:    "taproot-overlay-chans",
+ 	SimpleTaprootOverlayChansRequired:    "taproot-overlay-chans",
+ 	ExperimentalAccountabilityRequired:   "accountable-x",
+--- a/sweep/aggregator.go
++++ b/sweep/aggregator.go
+@@ -84,7 +84,8 @@
+ 		height := input.DeadlineHeight
+ 
+ 		// Put exclusive inputs in their own set.
+-		if input.params.ExclusiveGroup != nil {
++		if input.params.ExclusiveGroup != nil ||
++			isFixedHtlcInput(input.Input) {
+ 			log.Tracef("Input %v is exclusive", input.OutPoint())
+ 			exclusiveInputs[input.OutPoint()] = clusterGroup{
+ 				height: []SweeperInput{*input},
+--- a/sweep/fee_bumper.go
++++ b/sweep/fee_bumper.go
+@@ -634,6 +634,12 @@
+ 			ErrNotEnoughBudget, req.Budget, sweepCtx.fee)
+ 	}
+ 
++	if fixed, _ := fixedHtlcInput(req.Inputs); fixed != nil {
++		if err := validateFixedHtlcFeeRate(sweepCtx.tx, sweepCtx.fee, req.MaxFeeRate); err != nil {
++			return sweepCtx, err
++		}
++	}
++
+ 	// If we had an extra txOut, then we'll update the result to include
+ 	// it.
+ 	req.ExtraTxOut = sweepCtx.extraTxOut
+@@ -1647,6 +1653,11 @@
+ 	auxSweeper fn.Option[AuxSweeper]) (
+ 	btcutil.Amount, fn.Option[[]SweepOutput], fn.Option[int32], error) {
+ 
++	if fixed, err := fixedHtlcInput(inputs); err != nil {
++		return 0, fn.None[[]SweepOutput](), fn.None[int32](), err
++	} else if fixed != nil {
++		return prepareFixedHtlcSweep(inputs, fixed, feeRate, currentHeight)
++	}
+ 	noChange := fn.None[[]SweepOutput]()
+ 	noLocktime := fn.None[int32]()
+ 
+--- /dev/null
++++ b/sweep/fixed_htlc.go
+@@ -0,0 +1,103 @@
++package sweep
++
++import (
++	"fmt"
++
++	"github.com/btcsuite/btcd/btcutil/v2"
++	"github.com/btcsuite/btcd/txscript/v2"
++	"github.com/btcsuite/btcd/wire/v2"
++	"github.com/lightningnetwork/lnd/fn/v2"
++	"github.com/lightningnetwork/lnd/input"
++	"github.com/lightningnetwork/lnd/lntypes"
++	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
++)
++
++// This explicit interoperability profile never burns more than 20,000 sats
++// per fixed-output parent. Callers may set a lower sweep budget. Fee funding
++// requires confirmed ordinary P2WPKH denominations within that bound.
++const maxFixedHtlcFee btcutil.Amount = 20_000
++
++func isFixedHtlcInput(i input.Input) bool {
++	return input.HasFixedHtlcOutputs(i)
++}
++
++func fixedHtlcInput(inputs []input.Input) (input.Input, error) {
++	var fixed input.Input
++	for _, i := range inputs {
++		if !isFixedHtlcInput(i) {
++			continue
++		}
++		if fixed != nil {
++			return nil, fmt.Errorf("fixed-output HTLCs cannot be aggregated")
++		}
++		fixed = i
++	}
++	if fixed == nil {
++		return nil, nil
++	}
++	seen := make(map[wire.OutPoint]bool)
++	for _, i := range inputs {
++		if seen[i.OutPoint()] {
++			return nil, fmt.Errorf("duplicate fixed-output sweep input")
++		}
++		seen[i.OutPoint()] = true
++		desc := i.SignDesc()
++		if desc == nil || desc.Output == nil || desc.Output.Value <= 0 {
++			return nil, fmt.Errorf("invalid fixed-output sweep prevout")
++		}
++		if i == fixed {
++			continue
++		}
++		if i.RequiredTxOut() != nil || i.ResolutionBlob().IsSome() ||
++			!txscript.IsPayToWitnessPubKeyHash(desc.Output.PkScript) {
++			return nil, fmt.Errorf("fixed-output HTLC requires ordinary P2WPKH fee inputs")
++		}
++	}
++	if fixed.RequiredTxOut() == nil || fixed.RequiredTxOut().Value != fixed.SignDesc().Output.Value {
++		return nil, fmt.Errorf("fixed-output HTLC requires its exact zero-fee output")
++	}
++	return fixed, nil
++}
++
++func prepareFixedHtlcSweep(inputs []input.Input, fixed input.Input,
++	feeRate chainfee.SatPerKWeight, height int32) (btcutil.Amount,
++	fn.Option[[]SweepOutput], fn.Option[int32], error) {
++	noChange, noLock := fn.None[[]SweepOutput](), fn.None[int32]()
++	locktime, ok := fixed.RequiredLockTime()
++	if !ok || locktime > uint32(height) {
++		return 0, noChange, noLock, ErrLocktimeImmature
++	}
++	if feeRate <= 0 {
++		return 0, noChange, noLock, fmt.Errorf("invalid fixed-output fee rate")
++	}
++	var fee btcutil.Amount
++	for _, i := range inputs {
++		if i == fixed {
++			continue
++		}
++		value := btcutil.Amount(i.SignDesc().Output.Value)
++		if value > maxFixedHtlcFee-fee {
++			return 0, noChange, noLock, ErrNotEnoughBudget
++		}
++		fee += value
++	}
++	_, estimator, err := getWeightEstimate(inputs, nil, feeRate, 0, nil)
++	if err != nil {
++		return 0, noChange, noLock, err
++	}
++	if fee < estimator.fee() {
++		return 0, noChange, noLock, ErrNotEnoughInputs
++	}
++	return fee, noChange, fn.Some(int32(locktime)), nil
++}
++
++// Fixed denominations can exceed the target rate, but never the caller's hard
++// ceiling. Check the complete signed weight before any broadcast notification.
++func validateFixedHtlcFeeRate(tx *wire.MsgTx, fee btcutil.Amount,
++	maximum chainfee.SatPerKWeight) error {
++	weight := lntypes.WeightUnit(3*tx.SerializeSizeStripped() + tx.SerializeSize())
++	if maximum <= 0 || fee > maximum.FeeForWeight(weight) {
++		return fmt.Errorf("%w: fixed-output denomination exceeds maximum fee rate", ErrNotEnoughBudget)
++	}
++	return nil
++}
+--- /dev/null
++++ b/sweep/native_interop_fixed_test.go
+@@ -0,0 +1,88 @@
++package sweep
++
++import (
++	"bytes"
++	"fmt"
++
++	"github.com/btcsuite/btcd/btcutil/v2"
++	"github.com/btcsuite/btcd/chainhash/v2"
++	"github.com/btcsuite/btcd/txscript/v2"
++	"github.com/btcsuite/btcd/wire/v2"
++	"github.com/lightningnetwork/lnd/fn/v2"
++	"github.com/lightningnetwork/lnd/input"
++	"github.com/lightningnetwork/lnd/lnwallet"
++	"github.com/stretchr/testify/require"
++	"math"
++	"testing"
++)
++
++func fixedInputFixture(index byte) input.Input {
++	script := append([]byte{txscript.OP_1, 32}, bytes.Repeat([]byte{3}, 32)...)
++	tx := wire.NewMsgTx(2)
++	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{index}}, Sequence: 1})
++	tx.AddTxOut(&wire.TxOut{Value: 355, PkScript: script})
++	desc := input.SignDescriptor{Output: tx.TxOut[0], HashType: txscript.SigHashType(0x81)}
++	fixed := input.MakeHtlcSecondLevelTimeoutTaprootInput(tx, &input.SignDetails{SignDesc: desc, SigHashType: txscript.SigHashType(0x81)}, 0)
++	return &fixed
++}
++func feeInputFixture(value int64) input.Input {
++	script := append([]byte{0, 20}, bytes.Repeat([]byte{4}, 20)...)
++	op := wire.OutPoint{Hash: chainhash.Hash{5}}
++	return input.NewBaseInput(&op, input.WitnessKeyHash, &input.SignDescriptor{Output: &wire.TxOut{Value: value, PkScript: script}, HashType: txscript.SigHashAll}, 0)
++}
++func TestNativeInteropFixedSweepLayout(t *testing.T) {
++	fixed, fee := fixedInputFixture(1), feeInputFixture(5000)
++	inputs := []input.Input{fixed, fee}
++	paid, change, lock, err := prepareSweepTx(inputs, lnwallet.AddrWithKey{}, 250, 100, fn.None[AuxSweeper]())
++	require.NoError(t, err)
++	require.EqualValues(t, 5000, paid)
++	require.True(t, change.IsNone(), "fixed-output sponsorship cannot append wallet or asset change")
++	require.EqualValues(t, 0, lock.UnwrapOr(-1))
++	_, err = fixedHtlcInput([]input.Input{fixed, fixedInputFixture(2), fee})
++	require.Error(t, err, "two independently signed outputs cannot be batched")
++	_, err = fixedHtlcInput([]input.Input{fixed, fee, fee})
++	require.Error(t, err, "duplicate fee inputs must fail")
++	fee.SignDesc().Output.PkScript = fixed.RequiredTxOut().PkScript
++	_, err = fixedHtlcInput(inputs)
++	require.Error(t, err, "asset-bearing or unknown P2TR coins cannot fund fees")
++	_, _, _, err = prepareSweepTx([]input.Input{fixed, feeInputFixture(20001)}, lnwallet.AddrWithKey{}, 250, 100, fn.None[AuxSweeper]())
++	require.ErrorIs(t, err, ErrNotEnoughBudget)
++	_, _, _, err = prepareSweepTx([]input.Input{fixed, feeInputFixture(1)}, lnwallet.AddrWithKey{}, 250, 100, fn.None[AuxSweeper]())
++	require.ErrorIs(t, err, ErrNotEnoughInputs)
++}
++
++func TestNativeInteropFixedSweepFundingBound(t *testing.T) {
++	for _, budget := range []btcutil.Amount{1000, 30000} {
++		t.Run(fmt.Sprint(budget), func(t *testing.T) {
++			wallet := &MockWallet{}
++			defer wallet.AssertExpectations(t)
++			fixed := fixedInputFixture(1)
++			ordinary := feeInputFixture(1).SignDesc().Output.PkScript
++			cap := budget
++			if cap > maxFixedHtlcFee {
++				cap = maxFixedHtlcFee
++			}
++			wallet.On("ListUnspentWitnessFromDefaultAccount", int32(1), int32(math.MaxInt32)).Return([]*lnwallet.Utxo{
++				{OutPoint: wire.OutPoint{Hash: chainhash.Hash{2}}, Value: cap + 1, AddressType: lnwallet.WitnessPubKey, PkScript: ordinary},
++				{OutPoint: wire.OutPoint{Hash: chainhash.Hash{3}}, Value: cap, AddressType: lnwallet.TaprootPubkey, PkScript: fixed.RequiredTxOut().PkScript},
++				{OutPoint: wire.OutPoint{Hash: chainhash.Hash{4}}, Value: cap, AddressType: lnwallet.WitnessPubKey, PkScript: ordinary},
++			}, nil).Once()
++			set, err := NewBudgetInputSet([]SweeperInput{{Input: fixed, params: Params{Budget: budget, DeadlineHeight: fn.Some[int32](100)}}}, 100, fn.None[AuxSweeper]())
++			require.NoError(t, err)
++			require.NoError(t, set.AddWalletInputs(wallet))
++			require.Len(t, set.Inputs(), 2)
++			require.EqualValues(t, cap, set.Inputs()[1].SignDesc().Output.Value)
++			require.Equal(t, chainhash.Hash{4}, set.Inputs()[1].OutPoint().Hash)
++		})
++	}
++}
++
++func TestNativeInteropFixedSweepRateCeiling(t *testing.T) {
++	tx := wire.NewMsgTx(2)
++	tx.AddTxIn(&wire.TxIn{Witness: wire.TxWitness{make([]byte, 65), make([]byte, 65), make([]byte, 140), make([]byte, 65)}})
++	tx.AddTxIn(&wire.TxIn{Witness: wire.TxWitness{make([]byte, 72), make([]byte, 33)}})
++	tx.AddTxOut(&wire.TxOut{Value: 355, PkScript: make([]byte, 34)})
++	require.NoError(t, validateFixedHtlcFeeRate(tx, 20000, 250000))
++	require.ErrorIs(t, validateFixedHtlcFeeRate(tx, 20000, 250), ErrNotEnoughBudget)
++	require.ErrorIs(t, validateFixedHtlcFeeRate(tx, 20000, 0), ErrNotEnoughBudget)
++}
+--- a/sweep/tx_input_set.go
++++ b/sweep/tx_input_set.go
+@@ -367,8 +367,30 @@
+ 		return utxos[i].Value < utxos[j].Value
+ 	})
+ 
++	// Fixed-output signatures cannot authorize change. Bound the complete
++	// selected wallet value by both the caller's budget and the profile cap.
++	fixed, err := fixedHtlcInput(b.Inputs())
++	if err != nil {
++		return err
++	}
++	var selected btcutil.Amount
++	if fixed != nil {
++		for _, inp := range b.inputs {
++			if inp.RequiredTxOut() == nil {
++				selected += btcutil.Amount(inp.SignDesc().Output.Value)
++			}
++		}
++	}
+ 	// Add wallet inputs to the set until the specified budget is covered.
+ 	for _, utxo := range utxos {
++		if fixed != nil {
++			if utxo.AddressType != lnwallet.WitnessPubKey ||
++				!txscript.IsPayToWitnessPubKeyHash(utxo.PkScript) ||
++				utxo.Value <= 0 || utxo.Value > b.Budget()-selected {
++				continue
++			}
++			selected += utxo.Value
++		}
+ 		err := b.addWalletInput(utxo)
+ 		if err != nil {
+ 			return err
+@@ -409,7 +431,13 @@
+ 
+ 	// We'll also tack on the extra budget which will eventually be
+ 	// accounted for by the wallet txns when we're broadcasting.
+-	return budget + b.extraBudget
++	budget += b.extraBudget
++	for _, inp := range b.inputs {
++		if isFixedHtlcInput(inp.Input) && budget > maxFixedHtlcFee {
++			return maxFixedHtlcFee
++		}
++	}
++	return budget
+ }
+ 
+ // DeadlineHeight returns the deadline height of the set.

@@ -1197,6 +1197,71 @@ What holds, for the side that funds and the side that accepts:
   other. `npm run regtest:lightning` force closes a channel of a grouped
   asset with an HTLC in flight and has tapd verify the proofs.
 
+### Channels with the upstream implementation
+
+A peer that runs lnd with tapd signs HTLCs another way than a Beignet peer:
+it does not advertise fixed HTLC outputs. The engine refuses an asset
+channel with such a peer unless the wallet allows it, and the host is where
+the wallet says so:
+
+```ts
+const host = createAssetLightningHost({
+	store,
+	hrp,
+	allowLegacyHtlcSignatures: (peerPubkey) => trusted.has(peerPubkey)
+});
+```
+
+- The engine asks only about a peer that does not advertise fixed HTLC
+  outputs. A peer that does is never in the legacy mode, whatever this
+  returns, and a channel keeps the mode it was opened in.
+- The upstream implementation signs both sides' second-level HTLCs with
+  one CSV delay, so a channel in the legacy mode has the same delay on
+  both sides. The host picks this per peer from what the peer advertises:
+  it asks the engine for the peer's mode (`getAuxiliaryHtlcMode`) and gives
+  a peer in the legacy mode the symmetric policy, every other peer the
+  engine's own rule. `legacyCsvDelay` (`minimumDelay`, `maximumDelay`,
+  `preferredDelay`) bounds that delay; the engine never lets it be shorter
+  than its configured one.
+- Without `allowLegacyHtlcSignatures` the engine is handed neither hook,
+  and every channel is one with fixed HTLC outputs.
+
+`npm run regtest:lightning:upstream` runs `examples/lightning-upstream.ts`
+against the peer `docker/native-interop` builds at the pinned tapd commit
+(with `NATIVE_INTEROP_REPAIR_UPSTREAM=1`, the peer with the patches of
+`docker/native-interop/repairs`, which advertises fixed HTLC outputs). It
+takes the engine from `BEIGNET_ENGINE_TARBALL` as the run between two
+Beignet nodes does, and stops at the capability check with an engine that
+has no asset channels. Its images are pinned by digest. On Beignet 0.43.0
+as published it passes whole against the unmodified peer at taproot-assets
+`0ab6c01c`: open, a payment each way, both restarted, a cooperative close
+and a force close, every unit accounted for. The other profiles
+`docker/native-interop/README.md` describes are not carried over.
+
+What such a peer needs beyond a Beignet peer:
+
+- Its graph has to hold the channel, with this node's policy on it, before
+  it can make an invoice over the channel: tapd at the pinned commit answers
+  `edge not found` until then, after asking this node for a quote it keeps,
+  or panics on a missing policy. A host that lets such a peer invoice right
+  after the open waits for the edge.
+- It prices a quote this wallet gives against its own oracle and refuses
+  one further off than its tolerance (5% unless set). A wallet that prices
+  as `userNodePrice` does, one unit to the sat, is refused by a peer whose
+  oracle is further from that: such a peer cannot make an invoice that
+  names this wallet as its channel peer.
+
+`prepareUpstreamCommitmentImport`, in `lightning-upstream-recovery.ts`,
+makes a confirmed commitment of such a channel ready for the upstream
+node's own transfer call. It is not exported from the package yet: what it
+refuses is tested, and the path that ends in a request has run against no
+engine build. It refuses with `ERR_BEIGNET_LN_UPSTREAM_IMPORT_STATE` when
+the channel as the engine holds it does not have the commitment, with
+`ERR_BEIGNET_LN_UPSTREAM_IMPORT_HISTORY` when the histories given are not
+those of the channel's funding assets, and with
+`ERR_BEIGNET_LN_UPSTREAM_IMPORT_COMMITMENT` when the confirmed transaction
+is not the commitment those records rebuild.
+
 ## Scope
 
 The implementation covers the on-chain lifecycle, and the asset channels

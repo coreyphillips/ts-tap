@@ -287,6 +287,15 @@ export const NOMINAL_ASSET_RATE: rfq.FixedPoint = {
 };
 
 /** True when `rate` values one asset unit at exactly one satoshi. */
+/**
+ * Blocks added to the final expiry an invoice asks for, as lnd pays. A
+ * payee whose chain is a block ahead of this wallet's refuses an HTLC whose
+ * expiry is exactly its minimum (lnd answers
+ * incorrect_or_unknown_payment_details), and a payment through a peer that
+ * forwards takes a moment in which a block may come.
+ */
+export const FINAL_CLTV_PADDING = 3;
+
 export const isNominalAssetRate = (rate: rfq.FixedPoint): boolean =>
 	rfq.unitsToMilliSatoshi({ coefficient: 1n, scale: 0 }, rate) === 1000n &&
 	rfq.unitsToMilliSatoshi({ coefficient: 1_000_000n, scale: 0 }, rate) ===
@@ -1878,7 +1887,7 @@ export class AssetPayments {
 			destination,
 			amountMsat,
 			amountMsat + fee,
-			invoice.minFinalCltvExpiry ?? 18,
+			(invoice.minFinalCltvExpiry ?? 18) + FINAL_CLTV_PADDING,
 			invoice.routingHints
 		);
 		if (!route || !route.hops.length || route.totalFeeMsat > fee)

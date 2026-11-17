@@ -4,7 +4,8 @@ import {
 	requireAssetNode,
 	type AssetLightningAttachment,
 	type FixedOutputFeeStatus,
-	type IAssetNode
+	type IAssetNode,
+	type IAuxiliaryOpeningCsvPolicy
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import { AssetPayments, userNodePrice } from './lightning-payments';
@@ -35,10 +36,19 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 * wallet keeps a pool of fee coins, as Beignet does from 0.43.0 given
 	 * `fixedOutputFees`, and no tapd knows them: with nothing given here
 	 * the engine is handed no answer, and it opens and accepts an asset
-	 * channel only with a peer that offers them too. A throw is a `false`,
-	 * and is said to `onError`.
+	 * channel only with a peer that offers them too. A channel keeps the
+	 * mode it was opened in. A throw is a `false`, and is said to
+	 * `onError`.
 	 */
 	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
+	/**
+	 * Bounds of the CSV delay of a channel with such a peer. The upstream
+	 * implementation signs both sides' second-level HTLCs with one delay,
+	 * so a channel in the legacy mode has the same delay on both sides. It
+	 * is the engine's configured delay unless bounds are given here, and
+	 * the engine never lets it be shorter than that.
+	 */
+	legacyCsvDelay?: Omit<IAuxiliaryOpeningCsvPolicy, 'mode'>;
 	now?: () => bigint;
 	onError?: (error: unknown) => void;
 }
@@ -94,8 +104,39 @@ export const createAssetLightningHost = <F = unknown>(
 			BeignetLightningErrorCode.Invalid,
 			'store must be the store lightningStore() returns'
 		);
+	const allowLegacy = options.allowLegacyHtlcSignatures;
+	if (allowLegacy !== undefined && typeof allowLegacy !== 'function')
+		refuse(
+			BeignetLightningErrorCode.Invalid,
+			'allowLegacyHtlcSignatures must be a function'
+		);
 	let node: IAssetNode | undefined;
 	let service: AssetLightningService | undefined;
+	let reading = false;
+	/**
+	 * The delays of a channel with this peer, picked from what the peer
+	 * advertises: the same on both sides when the engine finds it in the
+	 * legacy mode, and the engine's own rule for every other peer. The
+	 * engine consults this policy while it works the mode out, so the
+	 * question that comes from inside that answer is given no policy.
+	 */
+	const openingCsvPolicy = (
+		peer: string
+	): IAuxiliaryOpeningCsvPolicy | undefined => {
+		if (!node || reading) return undefined;
+		reading = true;
+		try {
+			return node.getAuxiliaryHtlcMode(peer) === 'legacy'
+				? { ...options.legacyCsvDelay, mode: 'symmetric' }
+				: undefined;
+		} catch {
+			// Not connected, or no asset channel is possible with this peer:
+			// the engine refuses the channel itself, and no policy applies.
+			return undefined;
+		} finally {
+			reading = false;
+		}
+	};
 	let price: lightning.RfqServerOptions['price'] | undefined;
 	const waiting = (): never =>
 		refuse(
@@ -114,7 +155,6 @@ export const createAssetLightningHost = <F = unknown>(
 		onHtlc: (outcome): void => service?.htlcResolved(outcome),
 		onFundingSigned: (context): void => service?.fundingSigned(context)
 	});
-	const allowLegacy = options.allowLegacyHtlcSignatures;
 	const attachment: AssetLightningAttachment<F | undefined> = {
 		auxiliaryChannels: {
 			...payments.hooks,
@@ -127,7 +167,8 @@ export const createAssetLightningHost = <F = unknown>(
 								options.onError?.(error);
 								return false;
 							}
-						}
+						},
+						openingCsvPolicy
 					}
 				: {}),
 			resolveIncoming: (peer, id) => service?.hooks.resolveIncoming(peer, id),

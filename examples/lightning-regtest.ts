@@ -29,6 +29,7 @@ import {
 	createAssetLightningHost,
 	lightningStore,
 	type AssetLightningHost,
+	type AssetLightningHostOptions,
 	type LightningStoreBackend
 } from '@ts-tap/beignet/lightning';
 import {
@@ -64,6 +65,7 @@ interface RawChannel {
  */
 interface EngineNode {
 	getNodeId(): string;
+	getAuxiliaryHtlcMode(peerPubkey: string): 'fixed' | 'legacy';
 	getCurrentBlockHeight(): number;
 	listen(port: number, host?: string): Promise<void>;
 	connectPeer(
@@ -103,7 +105,24 @@ interface EngineStorage {
 	transaction<T>(fn: () => T): T;
 }
 
-interface Host {
+/** What a run with a peer that is not one of its own hosts changes of a host. */
+export interface HostExtras {
+	host?: Pick<
+		AssetLightningHostOptions,
+		'allowLegacyHtlcSignatures' | 'legacyCsvDelay'
+	>;
+	/** Whether a channel a peer proposes is taken, by the peer's key. */
+	accepts?: (peerPubkey: string) => boolean;
+	/**
+	 * Whether a mint is published to the universe of the regtest tapd, as it
+	 * is by default. A run with no such tapd (the upstream run, whose only
+	 * tapd is inside the peer) gives the peer the history by hand instead.
+	 */
+	publish?: boolean;
+}
+
+export interface Host {
+	extra: HostExtras;
 	name: string;
 	mnemonic: string;
 	wallet: Wallet;
@@ -121,12 +140,12 @@ const GROUPED_UNITS = 2000n;
 /** How a quote and an invoice name what is paid: an asset of no group by its ID, a grouped one by its group. */
 type Named = { assetId: Buffer } | { groupKey: Buffer };
 const CHANNEL_UNITS = 1000n;
-const hosts: Host[] = [];
+export const hosts: Host[] = [];
 const errors: string[] = [];
 
 const delay = (milliseconds: number): Promise<void> =>
 	new Promise((resolve) => setTimeout(resolve, milliseconds));
-const until = async (
+export const until = async (
 	label: string,
 	probe: () => boolean | Promise<boolean>,
 	milliseconds = 120000,
@@ -169,7 +188,7 @@ const noted =
 	};
 const nodeKey = (host: Host): Buffer =>
 	Buffer.from(host.node.getNodeId(), 'hex');
-const mempoolHas = async (txid: string): Promise<boolean> =>
+export const mempoolHas = async (txid: string): Promise<boolean> =>
 	(await bitcoin<string[]>('getrawmempool')).includes(txid);
 
 /**
@@ -223,19 +242,22 @@ const provenance = async (p: proof.Proof): Promise<proof.File> => {
  * host attached, and starts the service. Called again over the same
  * database, wallet and asset stores, it is a restart.
  */
-const startHost = async (
+export const startHost = async (
 	name: string,
 	mnemonic: string,
 	wallet: Wallet,
 	database: string,
-	kept?: Pick<BeignetAdapter, 'stores' | 'keyIndexes'>
+	kept?: Pick<BeignetAdapter, 'stores' | 'keyIndexes'>,
+	extra: HostExtras = {}
 ): Promise<Host> => {
 	const storage = new native.storage.SqliteStorage(database);
 	storage.open();
 	// With the universe of the regtest tapd as proof courier and as the
 	// place a mint is published to: tapd verifies a proof only of an asset
 	// whose issuance it knows.
-	const adapter = connectAdapter(wallet, kept?.stores, kept?.keyIndexes);
+	const adapter = connectAdapter(wallet, kept?.stores, kept?.keyIndexes, {
+		publish: extra.publish !== false
+	});
 	const host = createAssetLightningHost({
 		store: lightningStore(
 			backendOf(storage as unknown as EngineStorage),
@@ -250,6 +272,7 @@ const startHost = async (
 		...(process.env.LIGHTNING_REGTEST_LEGACY_HTLC === '1'
 			? { allowLegacyHtlcSignatures: (): boolean => true }
 			: {}),
+		...extra.host,
 		fixedOutputFees: {
 			storage,
 			maxFeeSatoshis: 10_000n,
@@ -305,9 +328,11 @@ const startHost = async (
 	const service = host.start(adapter, {
 		fetchProvenance: provenance,
 		acceptIncoming: (proposal) =>
-			hosts.some(
-				(other) => other.node.getNodeId() === proposal.peer.toString('hex')
-			) && proposal.assets.every((balance) => balance.amount <= CHANNEL_UNITS),
+			(extra.accepts?.(proposal.peer.toString('hex')) ??
+				hosts.some(
+					(other) => other.node.getNodeId() === proposal.peer.toString('hex')
+				)) &&
+			proposal.assets.every((balance) => balance.amount <= CHANNEL_UNITS),
 		onError: noted(name)
 	});
 	await service.resume();
@@ -320,7 +345,8 @@ const startHost = async (
 		adapter,
 		host,
 		service,
-		destination
+		destination,
+		extra
 	};
 };
 const VERBOSE = process.env.LIGHTNING_REGTEST_VERBOSE === '1';
@@ -579,16 +605,20 @@ const spendsOf = async (rawTx: string, from: number): Promise<Spend[]> => {
 	}
 	return outputs;
 };
-const stopHost = (host: Host): void => {
+export const stopHost = (host: Host): void => {
 	host.host.close();
 	host.node.destroy();
 };
-const restart = async (host: Host): Promise<Host> => {
+export const restart = async (host: Host): Promise<Host> => {
 	stopHost(host);
-	return startHost(host.name, host.mnemonic, host.wallet, host.database, {
-		stores: host.adapter.stores,
-		keyIndexes: host.adapter.keyIndexes
-	});
+	return startHost(
+		host.name,
+		host.mnemonic,
+		host.wallet,
+		host.database,
+		{ stores: host.adapter.stores, keyIndexes: host.adapter.keyIndexes },
+		host.extra
+	);
 };
 const connect = async (left: Host, right: Host): Promise<void> => {
 	const port = right.listeningPort ?? (await freePort());
@@ -609,7 +639,7 @@ const connect = async (left: Host, right: Host): Promise<void> => {
 	);
 };
 
-const assetBalance = async (host: Host, id: Buffer): Promise<bigint> =>
+export const assetBalance = async (host: Host, id: Buffer): Promise<bigint> =>
 	(await host.adapter.freighter.listBalances()).find(
 		(balance) => balance.assetId === id.toString('hex')
 	)?.balance ?? 0n;
@@ -697,14 +727,14 @@ const sendOn = async (
 		released: lockedBefore - (await from.adapter.tapLockedSats())
 	};
 };
-const view = (
+export const view = (
 	host: Host,
 	channelId: Buffer
 ): ReturnType<Service['channels']>[number] | undefined =>
 	host.service
 		.channels()
 		.find((channel) => channel.channelId?.equals(channelId));
-const normal = (host: Host, channelId: Buffer): boolean =>
+export const normal = (host: Host, channelId: Buffer): boolean =>
 	host.node.getAuxiliaryChannelInfo(channelId)?.state ===
 	native.channel.ChannelState.NORMAL;
 
@@ -1011,7 +1041,7 @@ const timed = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
 	);
 	return result;
 };
-const check = (): boolean => {
+export const check = (): boolean => {
 	const support = assetLightningSupport();
 	console.log(
 		`Asset channels: ${support.supported ? 'supported' : 'not supported'}` +
@@ -1814,13 +1844,14 @@ const main = async (): Promise<void> => {
 	}
 };
 
-void main().catch((error) => {
-	console.error(error instanceof Error ? error.stack : error);
-	// A refusal of the library names what it was refused for.
-	let cause = (error as { cause?: unknown } | undefined)?.cause;
-	for (let depth = 0; cause !== undefined && depth < 5; depth++) {
-		console.error('caused by:', cause instanceof Error ? cause.stack : cause);
-		cause = (cause as { cause?: unknown }).cause;
-	}
-	process.exitCode = 1;
-});
+if (require.main === module)
+	void main().catch((error) => {
+		console.error(error instanceof Error ? error.stack : error);
+		// A refusal of the library names what it was refused for.
+		let cause = (error as { cause?: unknown } | undefined)?.cause;
+		for (let depth = 0; cause !== undefined && depth < 5; depth++) {
+			console.error('caused by:', cause instanceof Error ? cause.stack : cause);
+			cause = (cause as { cause?: unknown }).cause;
+		}
+		process.exitCode = 1;
+	});

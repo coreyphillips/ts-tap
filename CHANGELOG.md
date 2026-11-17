@@ -5,6 +5,47 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, payments: the final expiry of a payment's route is three
+  blocks over the delta the invoice asks for (`FINAL_CLTV_PADDING`), as lnd
+  pays. A payee one block ahead of the wallet's chain refuses an expiry of
+  exactly its minimum: lnd answered `incorrect_or_unknown_payment_details`
+  to the first payment of a bitcoin invoice a wallet made in units through
+  an upstream peer that forwards.
+- Asset Lightning, opens with the upstream implementation: an open's
+  funding messages went out again on every look of
+  `AssetLightningService.resume()`, which a host makes on each block. A
+  Beignet peer drops the repeat. tapd takes a second input proof as an
+  error (`duplicate input proof`), fails the funding and sends an error on
+  the channel, which the engine then force closes.
+  A funding message now goes out once on each connection: the controller
+  notes which connection each went out on, `connected(peer)` (called by the
+  service on the engine's `peer:connect`) names a new one, and
+  `resume(peer)`, on every look, sends again only what went out on another
+  connection (or before the controller started) and what never went out.
+  A flow the peer committed to is sent nothing again, and pieces of a proof
+  begun on another connection are dropped.
+- Asset Lightning, the upstream run: `npm run regtest:lightning:upstream`
+  passes whole on Beignet 0.43.0 as published, against `tapd-integrated`
+  at taproot-assets `0ab6c01c` with no patch: open with the form of HTLC
+  signatures tapd signs and CSV 144 on both sides, a payment each way, both
+  restarted, a cooperative close and a force close, every unit accounted
+  for. The example no longer publishes a mint to a tapd the stack lacks,
+  asks the service to look as a host does on each block, waits for the
+  channel and both policies in the peer's graph before the peer invoices
+  (tapd at that commit answers `edge not found` before, or panics on a
+  missing policy), waits for a payment on both sides, and mines on its own
+  through the 144-block delay.
+- Docs: `docs/lightning-limits.md` says what differs in a channel with an
+  upstream peer: HTLCs signed the older way for a peer the wallet allows,
+  and one CSV delay for both sides.
+- Asset Lightning, upstream: what the import of a commitment for an
+  upstream node refuses has a code, `ERR_BEIGNET_LN_UPSTREAM_IMPORT_STATE`,
+  `ERR_BEIGNET_LN_UPSTREAM_IMPORT_HISTORY` or
+  `ERR_BEIGNET_LN_UPSTREAM_IMPORT_COMMITMENT`, and its refusals are tested
+  on the fakes. It stays out of the package's exports until the path that
+  ends in a request has run against an engine build. The upstream
+  example's payment request was read against tapd's source at the pinned
+  commit.
 - Sends, units from both sides of a closed channel in one transfer: the
   universe courier refused the proof of such a transfer with
   `ERR_COURIER_LOCATOR_MISMATCH` ("conflicting proofs for one locator")
@@ -246,6 +287,15 @@ published yet; both packages are at 0.0.1 and marked private.
   upstream writes them for a channel of a group, was refused by the
   payment check although the channel provider took it. The regtest run's
   second channel is now of an asset minted with a group key.
+- Asset Lightning, the upstream implementation: `createAssetLightningHost`
+  takes `allowLegacyHtlcSignatures(peerPubkey)`, which the engine asks
+  about a peer that does not advertise fixed HTLC outputs, and
+  `legacyCsvDelay`. The host picks the opening CSV policy per peer from
+  the mode the engine reports for it: one delay for both sides with a peer
+  in the legacy mode, the engine's rule with every other. Without the
+  allowance nothing changes. `docker/native-interop` (images pinned by
+  digest) and `npm run regtest:lightning:upstream` are carried over (see
+  above for the run on Beignet 0.43.0).
 - Asset Lightning, the regtest run: `npm run regtest:lightning` runs
   `examples/lightning-regtest.ts`, two Beignet nodes with asset channels
   through the host object: mint, open, pay both ways, restart both nodes,

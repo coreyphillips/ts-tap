@@ -378,10 +378,24 @@ more has passed (`invoiceRetentionSeconds`).
 
 ## With an upstream peer
 
-An upstream peer is a node that runs lnd with tapd. The messages a wallet
-and such a peer exchange for a quote were read field for field against
-tapd at the commit this library pins, and they are the same on both sides.
-What differs is what the peer does with them:
+An upstream peer is a node that runs lnd with tapd. Its channels differ
+from a channel between two Beignet nodes in two ways:
+
+- **It signs HTLCs the older way.** Such a peer does not advertise fixed
+  HTLC outputs. The engine refuses an asset channel with it unless the
+  wallet allows that peer, which the host does by the peer's public key
+  (`allowLegacyHtlcSignatures`). A peer that does advertise fixed HTLC
+  outputs is never treated the older way, and a channel keeps the way it
+  was opened in.
+- **Both sides wait the same time after a force close.** Upstream signs
+  the second-level HTLC transactions of both sides with one CSV delay, so
+  a channel opened the older way has the same delay on both sides. The
+  host picks it per peer within `legacyCsvDelay`, and it is never shorter
+  than the delay the engine is configured with.
+
+The messages a wallet and such a peer exchange for a quote were read field
+for field against tapd at the commit this library pins, and they are the
+same on both sides. What differs is what the peer does with them:
 
 - **The peer needs a price oracle.** Without one it refuses every quote
   request, and the wallet reports `ERR_BEIGNET_LN_NO_QUOTE`.
@@ -407,6 +421,11 @@ What differs is what the peer does with them:
   and upstream at the pinned commit neither signs nor checks it. The
   wallet takes an answer only from the peer it asked, over its connection
   with that peer, and does not rely on the field.
+- **The peer judges the wallet's price too.** When the peer makes an
+  invoice that names this wallet as its channel peer, it asks this wallet
+  for the price, and refuses an answer further from its own oracle than
+  its tolerance (5% unless set). A wallet that prices one unit to the sat
+  is refused by a peer whose oracle is further from that.
 - **A grouped asset goes by its group key.** Name the group in
   `quoteInvoice` and `quotePayment`. The peer writes the units of such a
   channel under the group key, and an invoice that names the group is paid
@@ -436,11 +455,29 @@ The run:
 Every channel of that run had fixed HTLC outputs, since both nodes kept
 fee coins.
 
+Against an upstream peer it has run on regtest too, on Beignet 0.43.0 as
+published: `npm run regtest:lightning:upstream`
+(`examples/lightning-upstream.ts`, `docker/native-interop/`) drives one
+node of that engine and one node of `tapd-integrated` (lnd with tapd)
+built from taproot-assets `0ab6c01c` with no patch. The run:
+
+- opens a channel in the form of HTLC signatures tapd signs, with one CSV
+  delay (144) on both sides, and pays the peer's asset invoice;
+- is paid by the peer;
+- restarts both and takes the channel up again;
+- closes a channel with the peer, and force closes another, every unit
+  accounted for on both implementations.
+
 Not run outside the tests:
 
-- **A channel with an upstream peer.** No channel has been opened by this
-  library with a node that runs lnd with tapd. "With an upstream peer"
-  above rests on the tests and on upstream's test data.
-- **The form of HTLC signatures tapd signs,** on Beignet 0.43.0. It is
-  the form such a peer needs.
-- **Anything on testnet or mainnet.**
+- **A payment through the peer to or from a third node,** priced by the
+  peer: the path a wallet needs to pay a bitcoin invoice with the asset, or
+  be paid in bitcoin, through an edge node.
+- **The peer with the repairs** of `docker/native-interop/repairs`, which
+  offers fixed HTLC outputs.
+- **Anything on testnet or mainnet** with an upstream peer.
+
+After a force close of a channel with an upstream peer, the upstream node
+has to be told of the commitment before it can spend its side. The step
+that prepares this is written and its refusals are tested, but it is not
+part of the package until it has run to the end against such a node.

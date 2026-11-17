@@ -795,6 +795,7 @@ export class AssetLightningService {
 		};
 		node.on('channel:opening', this.opening);
 		node.on('channel:voided', this.voided);
+		node.on('peer:connect', this.peerConnected);
 		this.hooks = {
 			resolveIncoming: (peer, id): IAuxiliaryFundingDescriptor | undefined => {
 				const state = this.flow(id);
@@ -1771,6 +1772,26 @@ export class AssetLightningService {
 		};
 	}
 
+	/**
+	 * The engine's word that a peer connected: what the opens with it owe it
+	 * went out on another connection, and goes out again on this one, once.
+	 */
+	private readonly peerConnected = (pubkey: unknown): void => {
+		if (
+			this.stopped ||
+			typeof pubkey !== 'string' ||
+			!/^(02|03)[0-9a-f]{64}$/i.test(pubkey)
+		)
+			return;
+		const peer = unhex(pubkey.toLowerCase());
+		this.funding.connected(peer);
+		if (!this.funding.list().some((flow) => flow.terms.peer.equals(peer)))
+			return;
+		void this.funding
+			.resume(peer)
+			.catch((error) => this.options.onError?.(error));
+	};
+
 	private readonly opening = (data: { channelId?: Buffer }): void => {
 		if (this.stopped || !data?.channelId) return;
 		try {
@@ -2121,6 +2142,8 @@ export class AssetLightningService {
 			this.funding.list().map((flow) => hex(flow.terms.peer))
 		)) {
 			try {
+				// What went out on this connection is not sent again: a second
+				// copy of a funding message is an error to tapd.
 				await this.funding.resume(unhex(peer));
 			} catch (error) {
 				this.options.onError?.(error);
@@ -3904,6 +3927,7 @@ export class AssetLightningService {
 		this.stopped = true;
 		this.node.off('channel:opening', this.opening);
 		this.node.off('channel:voided', this.voided);
+		this.node.off('peer:connect', this.peerConnected);
 		this.recoveryService.stop();
 		this.funding.stop();
 		this.transport.close();

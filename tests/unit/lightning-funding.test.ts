@@ -525,6 +525,107 @@ describe('durable native asset funding', () => {
 		for (let i = 0; i < chunks.length; i++) await send(i);
 		expect(p.b.get(pid).inputProofs).to.have.length(1);
 	});
+	it('sends a peer that committed nothing of the funding again, on a look or a new connection', async () => {
+		const f = await fixture();
+		const p = pair(f);
+		await p.a.prepareOutgoing(f.terms, {
+			inputProofs: [f.inputProof],
+			outputs: [f.output]
+		});
+		await p.a.markNegotiated(pid, f.negotiation);
+		await p.b.markNegotiated(pid, f.negotiation);
+		await p.a.sendFundingCreated(pid, {
+			outputs: f.fundingOutputs,
+			signedAnchor: f.signedAnchor
+		});
+		const evidence = {
+			anchorTxId: txid(f.signedAnchor),
+			commitmentState: Buffer.from('native-commitment-after-the-proofs')
+		};
+		await p.a.markPeerCommitted(pid, evidence);
+		await p.b.markPeerCommitted(pid, evidence);
+		const sent = p.messages.length;
+		// tapd takes a second copy of an input proof as an error and fails the
+		// funding, and then the channel: none goes out once the peer signed.
+		await p.a.resume(bob);
+		p.a.connected(bob);
+		p.b.connected(alice);
+		await p.a.resume(bob);
+		await p.b.resume(alice);
+		p.restart();
+		await p.a.resume(bob);
+		await p.b.resume(alice);
+		expect(p.messages.length).to.equal(sent);
+		expect(p.a.get(pid).phase).to.equal('committed');
+		expect(p.b.get(pid).phase).to.equal('committed');
+	});
+	it('sends on a look only what never went out, and everything again on a new connection', async () => {
+		const f = await fixture();
+		const p = pair(f);
+		await p.a.prepareOutgoing(f.terms, {
+			inputProofs: [f.inputProof],
+			outputs: [f.output]
+		});
+		expect(p.a.get(pid).phase).to.equal('accepted');
+		const sent = p.messages.length;
+		// A look on each block, on the same connection: nothing is sent twice.
+		await p.a.resume(bob);
+		await p.a.resume(bob);
+		expect(p.messages.length).to.equal(sent);
+		// A new connection: the open goes out again from its first message,
+		// once.
+		p.a.connected(bob);
+		await p.a.resume(bob);
+		await p.a.resume(bob);
+		const inputs = (from: number, to?: number): number =>
+			p.messages
+				.slice(from, to)
+				.filter((message) => message.type === M.TxAssetInputProof).length;
+		expect(inputs(sent)).to.equal(inputs(0, sent));
+		expect(inputs(sent)).to.be.greaterThan(0);
+	});
+	it('sends on a look what a lost write left unsent, and nothing twice', async () => {
+		const f = await fixture();
+		const p = pair(f);
+		p.failNextSend();
+		await reject(
+			p.a.prepareOutgoing(f.terms, {
+				inputProofs: [f.inputProof],
+				outputs: [f.output]
+			}),
+			'connection lost'
+		);
+		expect(p.a.get(pid).phase).to.equal('awaiting-ack');
+		await p.a.resume(bob);
+		expect(p.a.get(pid).phase).to.equal('accepted');
+		const sent = p.messages.length;
+		await p.a.resume(bob);
+		expect(p.messages.length).to.equal(sent);
+		expect(p.b.get(pid).inputProofs).to.have.length(1);
+		expect(p.b.get(pid).outputs).to.have.length(1);
+	});
+	it('drops the pieces of a proof begun on an earlier connection, and takes the proof whole on the new one', async () => {
+		const f = await fixture();
+		const p = pair(f);
+		const chunks = createProofChunks(f.inputProof, 300);
+		const send = (index: number): Promise<void> =>
+			p.b.receive(
+				incoming({
+					type: M.TxAssetInputProof,
+					message: {
+						pendingChannelId: pid,
+						assetId: assetId(f.inputProof.asset),
+						amount: 1000n,
+						proofChunk: chunks[index]
+					}
+				})
+			);
+		expect(chunks.length).to.be.greaterThan(1);
+		await send(0);
+		p.b.connected(alice);
+		for (let i = 0; i < chunks.length; i++) await send(i);
+		expect(p.b.get(pid).inputProofs).to.have.length(1);
+	});
 	it('rejects foreign peers without poisoning the authorized session', async () => {
 		const f = await fixture();
 		const p = pair(f);

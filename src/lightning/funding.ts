@@ -76,6 +76,8 @@ interface StoredWire {
 	type: number;
 	payload: string;
 	sent: boolean;
+	/** The connection it went out on, once sent (FundingController.connection). */
+	on?: string;
 }
 interface StoredFunding {
 	version: 1;
@@ -86,6 +88,8 @@ interface StoredFunding {
 	proposalPending?: boolean;
 	inputs: StoredInput[];
 	streams: StoredStream[];
+	/** The connection the streams in progress began on. */
+	streamsOn?: string;
 	outputs: string[];
 	outputMessages: string[];
 	fundingOutputs?: string;
@@ -279,13 +283,24 @@ const requireWitnessInputs = (tx: MsgTx, code: TapErrorCode): void => {
 		fail(code, 'every input of a funding transaction must be a witness spend');
 };
 
+let controllers = 0;
+
 /**
  * Durable custom-message funding negotiation for a native Lightning host.
- * Call resume(peer) before delivering messages after reconnect. Chunks have no
- * sequence numbers, so reconnect discards incomplete streams and replays each
- * sender's complete batch. Verified proofs and complete outputs are idempotent.
+ * Call connected(peer) when a peer gets a new connection, and resume(peer)
+ * then and on each look. Chunks have no sequence numbers, so a new connection
+ * discards incomplete streams and replays each sender's complete batch. A
+ * message goes out once on each connection: tapd takes a second copy on one
+ * connection as an error. Verified proofs and complete outputs are idempotent.
  */
 export class FundingController {
+	/**
+	 * This controller's own name for its run: what was sent before it started
+	 * went out on another connection than any it sees.
+	 */
+	private readonly instance = `${Date.now().toString(36)}.${(controllers += 1).toString(36)}`;
+	/** Each peer's new connections since this controller started, counted. */
+	private readonly connections = new Map<string, number>();
 	private readonly options: FundingControllerOptions;
 	private readonly now: () => bigint;
 	private readonly maxStoredBytes: number;
@@ -839,6 +854,12 @@ export class FundingController {
 							);
 					}
 				}
+				// Pieces begun on another connection are dropped: the peer sends
+				// the whole proof again on this one, from its first piece.
+				const here = this.connection(record.terms.peer);
+				if (record.streams.length && record.streamsOn !== here)
+					record.streams = [];
+				record.streamsOn = here;
 				let stream = record.streams.find((value) => value.digest === digest);
 				if (!stream) {
 					if (record.streams.length + record.inputs.length >= MAX_INPUTS)
@@ -1423,6 +1444,18 @@ export class FundingController {
 		});
 		await this.flush(id);
 	}
+	/** The connection with a peer as this controller names it. */
+	private connection(peerHex: string): string {
+		return `${this.instance}:${this.connections.get(peerHex) ?? 0}`;
+	}
+	/**
+	 * The peer has a new connection: what was sent to it went out on another
+	 * one, and the next resume(peer) sends it again.
+	 */
+	connected(peer: Buffer): void {
+		const peerHex = hex(parseCompressedPubKey(peer));
+		this.connections.set(peerHex, (this.connections.get(peerHex) ?? 0) + 1);
+	}
 	async flush(id: Buffer): Promise<void> {
 		const key = idHex(id);
 		const prior = this.flushing.get(key);
@@ -1438,6 +1471,7 @@ export class FundingController {
 					return;
 				const next = record.outbox.find((wire) => !wire.sent);
 				if (!next) return;
+				const on = this.connection(record.terms.peer);
 				await this.options.transport.send({
 					peer: unhex(record.terms.peer),
 					type: next.type,
@@ -1450,6 +1484,7 @@ export class FundingController {
 					);
 					if (sent && !sent.sent) {
 						sent.sent = true;
+						sent.on = on;
 						this.save(current);
 					}
 				});
@@ -1462,9 +1497,20 @@ export class FundingController {
 			this.flushing.delete(key);
 		}
 	}
-	/** Invoke before peer messages can be delivered on the replacement connection. */
+	/**
+	 * Invoke on each look, and on a new connection of the peer after
+	 * connected(peer). A flow with this peer that ran out before anything
+	 * bound it is ended. What this side owes the peer goes out again only when
+	 * it went out on another connection (an earlier one, or before this
+	 * controller started): tapd takes a second copy of a funding message on
+	 * one connection as an error, and fails the funding with it. Streams of
+	 * proof pieces the peer began on another connection are dropped, since it
+	 * sends them again from the first piece. A flow the peer committed to is
+	 * owed nothing more: its messages are dropped, not sent again.
+	 */
 	async resume(peer: Buffer): Promise<void> {
 		const peerHex = hex(parseCompressedPubKey(peer));
+		const here = this.connection(peerHex);
 		const ids = await this.exclusive(() => {
 			const rows = this.options.store.transaction((tx) =>
 				tx.keys(PREFIX).map((key) => this.parse(tx.get(key)!))
@@ -1490,9 +1536,25 @@ export class FundingController {
 					this.save(record);
 					continue;
 				}
-				record.streams = [];
-				for (const wire of record.outbox) wire.sent = false;
-				this.save(record);
+				if (binding.includes(record.phase)) {
+					if (record.outbox.length || record.streams.length) {
+						record.outbox = [];
+						record.streams = [];
+						this.save(record);
+					}
+					continue;
+				}
+				let changed = false;
+				if (record.streams.length && record.streamsOn !== here) {
+					record.streams = [];
+					changed = true;
+				}
+				for (const wire of record.outbox)
+					if (wire.sent && wire.on !== here) {
+						wire.sent = false;
+						changed = true;
+					}
+				if (changed) this.save(record);
 				pendingIds.push(unhex(record.terms.pendingChannelId));
 			}
 			return pendingIds;
