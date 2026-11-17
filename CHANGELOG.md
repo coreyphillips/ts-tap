@@ -5,6 +5,16 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the order of a funding's confirmation:
+  `FundingWallet.confirm()` writes the funder's books before
+  `FundingController.confirm()` takes the funding as confirmed, and
+  `confirmAssetFunding` imports the funding's proofs and registers it for
+  recovery before it does. A host drives a funding the controller holds
+  active no further, so a step that failed after it was left undone: on
+  testnet4 the funder's commit failed once after the controller had taken
+  the funding, and nothing confirmed it again. A failed step now leaves
+  the funding to be confirmed again on the next pass, and every step
+  repeats without changing anything.
 - Asset Lightning, an import over a funding input: a proof import no
   longer marks a record spent because its anchor is spent on chain when
   the record is reserved. A parcel or a channel funding that reserved it is

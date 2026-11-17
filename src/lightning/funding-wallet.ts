@@ -1221,6 +1221,11 @@ export class FundingWallet {
 	 * and stored so, in the wallet's proof store and with the controller's
 	 * flow: the funding transaction confirmed, so that transaction is in a
 	 * block. A proof whose block is on the best chain is not touched.
+	 *
+	 * The books are written before the controller takes the funding as
+	 * confirmed, so a confirmation that fails on the way leaves the flow to
+	 * be confirmed again, from wherever it stopped: every step repeats and
+	 * changes nothing.
 	 */
 	async confirm(id: Buffer): Promise<FundingWalletSnapshot> {
 		return this.locked(hex(id), async () => {
@@ -1245,7 +1250,6 @@ export class FundingWallet {
 				transaction,
 				block
 			);
-			await this.cfg.funding.confirm(id, fundingOutputs, this.cfg.chain);
 			// Inputs spent, outputs and their proof files stored: one write,
 			// under the scope a send selects in. A repeat changes nothing.
 			const owner = ownerOf(flow.id);
@@ -1269,6 +1273,10 @@ export class FundingWallet {
 			))
 				await this.cfg.wallet.releaseAnchor?.(anchor);
 			await this.cfg.wallet.releaseFunding?.(owner);
+			// The controller takes the funding as confirmed only once the books
+			// hold it: a host drives a funding the controller holds active no
+			// further, so a commit that failed must leave it unconfirmed there.
+			await this.cfg.funding.confirm(id, fundingOutputs, this.cfg.chain);
 			flow.fundingOutputs = hex(encodeAssetOutputList(fundingOutputs));
 			flow.stage = 'confirmed';
 			this.save(flow);

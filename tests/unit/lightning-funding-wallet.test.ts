@@ -34,6 +34,7 @@ import {
 } from '../../src/tapfreighter';
 import type { FundedTransfer } from '../../src/tapfreighter';
 import type { AnchorTemplate } from '../../src/tapsend';
+import type { AssetTransition } from '../../src/tapgarden';
 import {
 	FundingController,
 	fundingInputKey,
@@ -1432,6 +1433,100 @@ describe('a proof import over an input that a funding holds', () => {
 				(record) => record.watchOnly && record.amount === '750'
 			)
 		).to.equal(true);
+	});
+});
+
+describe('a confirmation whose books could not be written', () => {
+	const wrapped = (
+		env: Setup,
+		refuse: (transition: AssetTransition) => Promise<boolean>
+	): void => {
+		const stores = env.cfg.stores;
+		env.cfg.stores = {
+			...stores,
+			commitAssetTransition: async (transition): Promise<boolean> =>
+				(await refuse(transition))
+					? false
+					: stores.commitAssetTransition!(transition)
+		};
+	};
+	const published = async (env: Setup): Promise<FundingWallet> => {
+		const funding = new FundingWallet(env.cfg);
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const signed = (await funding.fund(pid)).signedAnchor!;
+		const evidence = {
+			anchorTxId: txid(signed),
+			commitmentState: Buffer.from('native-peer-signature-state')
+		};
+		await env.controller.markPeerCommitted(pid, evidence);
+		await env.receiver.markPeerCommitted(pid, evidence);
+		await env.controller.broadcast(pid, (tx) => env.wallet.broadcast(tx));
+		return funding;
+	};
+	const own = async (env: Setup): Promise<string[]> =>
+		(await env.cfg.stores.assets.listAssets())
+			.filter((record) => !record.spent && !record.watchOnly)
+			.map((record) => record.amount)
+			.sort();
+
+	it('leaves the controller unconfirmed, so the next pass confirms, and a repeat changes nothing', async () => {
+		const env = await setup();
+		let refusals = 1;
+		wrapped(env, async () => refusals-- > 0);
+		const funding = await published(env);
+		await reject(
+			funding.confirm(pid),
+			'funding inputs changed before the confirmed funding was stored'
+		);
+		// Nothing holds the funding confirmed, so a host drives it again.
+		expect(env.controller.get(pid).phase).not.to.equal('active');
+		expect(funding.get(pid).stage).to.equal('offered');
+		expect(
+			(await env.cfg.stores.assets.listAssets()).some((r) => r.spent)
+		).to.equal(false);
+		expect((await funding.confirm(pid)).stage).to.equal('confirmed');
+		expect(env.controller.get(pid).phase).to.equal('active');
+		expect(await own(env)).to.deep.equal(['123', '250']);
+		const stored = JSON.stringify(await env.cfg.stores.assets.listAssets());
+		expect((await funding.confirm(pid)).stage).to.equal('confirmed');
+		expect(JSON.stringify(await env.cfg.stores.assets.listAssets())).to.equal(
+			stored
+		);
+		expect(env.controller.get(pid).phase).to.equal('active');
+	});
+
+	it('confirms from the controller active and the wallet flow offered, as an earlier order left it', async () => {
+		const env = await setup();
+		let refusals = 1;
+		// The earlier order: the controller took the funding as confirmed,
+		// then the books' write failed.
+		wrapped(env, async (transition) => {
+			if (refusals-- <= 0) return false;
+			const channel = transition.outputs.find(
+				(output) => output.record.watchOnly && output.record.amount === '750'
+			)!;
+			await env.controller.confirm(
+				pid,
+				[
+					{
+						assetId: Buffer.from(channel.record.assetId, 'hex'),
+						amount: 750n,
+						proof: fileLastProof(decodeFile(channel.file))
+					}
+				],
+				env.cfg.chain
+			);
+			return true;
+		});
+		const funding = await published(env);
+		await reject(funding.confirm(pid), 'funding inputs changed');
+		expect(env.controller.get(pid).phase).to.equal('active');
+		expect(funding.get(pid).stage).to.equal('offered');
+		expect((await funding.confirm(pid)).stage).to.equal('confirmed');
+		expect(env.controller.get(pid).phase).to.equal('active');
+		expect(await own(env)).to.deep.equal(['123', '250']);
 	});
 });
 
