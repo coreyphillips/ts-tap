@@ -90,14 +90,14 @@ Bitcoin payment into assets for someone else, or assets into an outgoing
 Bitcoin payment for someone else. The engine asks the wallet for no forward
 either: the host object hands it no hook for one.
 
-## One form of HTLC signatures
+## One form of HTLC signatures, and it is asked for
 
 Every asset channel is opened with its asset HTLC outputs signed the way
 tapd signs them. The engine has a second form of its own, fixed HTLC
 outputs, which it uses only with a peer that offers it too: no engine
 offers it yet, and no tapd knows it. Until one does, the engine opens a
-channel only with a peer the wallet allows the first form for, and the
-host object allows it for every peer unless it is told otherwise
+channel only with a peer the wallet allows the first form for, and a
+wallet that gives no answer opens and accepts no asset channel
 (`allowLegacyHtlcSignatures`).
 
 ## No sell quotes
@@ -217,6 +217,11 @@ It cannot:
   the backup was made, or of a force close. The balance at the close and
   the state the sweeps are signed from are in the node's database on the
   machine that held the channel, and in no backup.
+
+A channel the peer force closes after such a restore stays listed as
+missing, with its last balance, for ever: nothing here learns of the
+close, and only `forgetChannel()` takes the channel off the list. The
+units are not recoverable by this wallet.
 
 A backup is restored only into a store that holds no Lightning rows.
 

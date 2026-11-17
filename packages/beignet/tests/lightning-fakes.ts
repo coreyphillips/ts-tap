@@ -821,6 +821,9 @@ export const startedService = (
 	const host = createAssetLightningHost<unknown>({
 		store,
 		hrp: 'taprt',
+		// As a wallet that opens channels on an engine without fixed HTLC
+		// outputs has to: the tapd form of signatures, with every peer.
+		allowLegacyHtlcSignatures: (): boolean => true,
 		now: (): bigint => clock.now
 	});
 	const node = fakeNode(peers, () => clock.now);

@@ -30,9 +30,11 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 * Whether a new channel with this peer may have its asset HTLC outputs
 	 * signed the way tapd signs them. The engine asks for every open, this
 	 * wallet's or the peer's, unless it and the peer both offered the
-	 * engine's own fixed HTLC outputs, which no engine offers yet and no
-	 * tapd knows. A peer answered false is one the wallet opens and accepts
-	 * no asset channel with. Every peer, when left out. A throw is a false.
+	 * engine's own fixed HTLC outputs, and refuses a peer this does not
+	 * answer `true` for. No engine offers fixed HTLC outputs yet and no
+	 * tapd knows them: with nothing given here the engine is handed no
+	 * answer, and it opens and accepts no asset channel. A throw is a
+	 * `false`, and is said to `onError`.
 	 */
 	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
 	now?: () => bigint;
@@ -110,18 +112,22 @@ export const createAssetLightningHost = <F = unknown>(
 		onHtlc: (outcome): void => service?.htlcResolved(outcome),
 		onFundingSigned: (context): void => service?.fundingSigned(context)
 	});
+	const allowLegacy = options.allowLegacyHtlcSignatures;
 	const attachment: AssetLightningAttachment<F | undefined> = {
 		auxiliaryChannels: {
 			...payments.hooks,
-			allowLegacyHtlcSignatures: (peer): boolean => {
-				if (!options.allowLegacyHtlcSignatures) return true;
-				try {
-					return options.allowLegacyHtlcSignatures(peer) === true;
-				} catch (error) {
-					options.onError?.(error);
-					return false;
-				}
-			},
+			...(allowLegacy
+				? {
+						allowLegacyHtlcSignatures: (peer: string): boolean => {
+							try {
+								return allowLegacy(peer) === true;
+							} catch (error) {
+								options.onError?.(error);
+								return false;
+							}
+						}
+					}
+				: {}),
 			resolveIncoming: (peer, id) => service?.hooks.resolveIncoming(peer, id),
 			beforeAccept: async (channel, peer) =>
 				(service ?? waiting()).hooks.beforeAccept!(channel, peer),

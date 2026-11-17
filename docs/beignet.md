@@ -648,13 +648,27 @@ Beignet subpath (`beignet/lightning`, from one module).
 - The engine opens an asset channel in one of two forms of HTLC signatures:
   its own fixed HTLC outputs, when it and the peer both offer them, and
   otherwise the form tapd signs, which it asks the wallet to allow peer by
-  peer. No engine offers the first yet and no tapd knows it, so the host
-  object allows the second for every peer. Give
-  `allowLegacyHtlcSignatures(peerPubkey)` to `createAssetLightningHost` to
-  narrow that: a peer it answers `false` for, or throws on, is one
-  `peerSupports()` is false for and `openChannel()` refuses with
-  `ERR_BEIGNET_LN_PEER_UNSUPPORTED`, and one whose own opens the engine
-  turns down.
+  peer. No engine offers the first yet and no tapd knows it, so on the
+  engine as it is a wallet opens and accepts an asset channel only with a
+  peer that `allowLegacyHtlcSignatures(peerPubkey)`, given to
+  `createAssetLightningHost`, answers `true` for. Without it the engine is
+  handed no answer: `peerSupports()` is false for every peer and
+  `openChannel()` refuses with `ERR_BEIGNET_LN_MODE_UNAVAILABLE`. A throw
+  of the answer is a `false`.
+- `peerRefusal(peer)` says why no channel can be opened with a peer, and
+  is `undefined` when one can. Its `code` tells whose refusal it is:
+  `ERR_BEIGNET_LN_PEER_OFFLINE`, `ERR_BEIGNET_LN_PEER_UNSUPPORTED` when
+  the peer's own asset features are missing or not ones this wallet takes,
+  and `ERR_BEIGNET_LN_MODE_UNAVAILABLE` when the refusal is this node's
+  own: its engine and the peer agree no HTLC mode, or its own
+  advertisement is off. That one carries the engine's words in `reason`
+  (and in the `details.reason` of the error `openChannel()` rejects with),
+  and is said to `onError` once. `peerSupports()` is the same answer as a
+  boolean.
+- `quotePayment()` and `quoteInvoice()` refuse with
+  `ERR_BEIGNET_LN_PEER_OFFLINE` when a channel could carry the amount and
+  its peer is not connected, and with their insufficient balance codes only
+  when no channel could.
 - `fixedOutputFeeStatus(forFeeSatoshis?)` of the host object is the
   engine's read of its fee coin pool, which pays the fees of a channel's
   fixed outputs, handed through unchanged: `available: true` with `budget`,
@@ -668,7 +682,8 @@ Beignet subpath (`beignet/lightning`, from one module).
   `ERR_BEIGNET_LN_FEE_POLICY_REFUSED` before anything is written, reserved
   or funded, with the engine's refusal as its `cause`.
 - `start(adapter, options)` takes what `createBeignetAdapter` returned and
-  returns the service: `channels()`, `peerSupports()`, `quoteFunding()`,
+  returns the service: `channels()`, `peerSupports()`, `peerRefusal()`,
+  `quoteFunding()`,
   `openChannel()`, `cancelChannel()`, `closeChannel()`, `resume()`,
   `recovery.resume()`, `rebroadcastFunding()`, `quoteInvoice()`,
   `createInvoice()`, `invoices()`, `quotePayment()`, `payInvoice()`,

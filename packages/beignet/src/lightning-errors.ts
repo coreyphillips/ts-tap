@@ -57,6 +57,14 @@ export const BeignetLightningErrorCode = {
 	 */
 	FeePolicyRefused: 'ERR_BEIGNET_LN_FEE_POLICY_REFUSED',
 	/**
+	 * This node opens no asset channel with the peer for a reason of its
+	 * own, while the peer's asset features are in order: its engine and the
+	 * peer agree no HTLC mode, or its own advertisement is off. Never the
+	 * peer's refusal. The engine's reason is in the message and in
+	 * `details.reason`.
+	 */
+	ModeUnavailable: 'ERR_BEIGNET_LN_MODE_UNAVAILABLE',
+	/**
 	 * The engine took a payment and does not confirm that it left with its
 	 * asset records. The payment is on record and with the engine, and is
 	 * not known to be an asset payment.
