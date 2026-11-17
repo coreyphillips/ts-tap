@@ -1145,6 +1145,38 @@ describe('what a peer holds of a funding before it commits', () => {
 			'unknown funding'
 		);
 	});
+
+	it('does not end a flow as unfunded once its funding confirmed', async () => {
+		const { f, p } = await negotiated();
+		await p.a.sendFundingCreated(pid, {
+			outputs: f.fundingOutputs,
+			signedAnchor: f.signedAnchor
+		});
+		await p.a.markPeerCommitted(pid, evidence(f));
+		await p.b.markPeerCommitted(pid, evidence(f));
+		await p.a.broadcast(pid, (tx) => f.env.wallet.broadcast(tx));
+		const block = await f.env.chain.waitForConfirmation(f.signedAnchor);
+		const confirmed = [{ ...f.fundingOutputs[0], proof: f.suffix(block) }];
+		await p.a.confirm(pid, confirmed);
+		await p.b.confirm(pid, confirmed);
+		expect(p.b.get(pid).phase).to.equal('active');
+		// The channel exists: there is nothing unfunded to end.
+		const waiting = p.b.waitForPhase(pid, ['active']);
+		await reject(
+			p.b.endUnfunded(pid, 'never funded'),
+			'the funding confirmed: its flow is not ended'
+		);
+		await reject(p.b.endUnfunded(pid, 'never funded'), E.InvalidState);
+		await waiting;
+		const kept = p.b.get(pid);
+		expect(kept.phase).to.equal('active');
+		expect(kept.givenUp).to.not.equal(true);
+		expect(kept.error).to.equal(undefined);
+		// Nothing of the refusal was written: it reads the same after a restart.
+		p.restart();
+		expect(p.b.get(pid).phase).to.equal('active');
+		expect(p.b.get(pid).givenUp).to.not.equal(true);
+	});
 });
 
 describe('asset funding guards', () => {
