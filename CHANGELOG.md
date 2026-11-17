@@ -16,6 +16,22 @@ published yet; both packages are at 0.0.1 and marked private.
   ends in a request has run against an engine build. The upstream
   example's payment request was read against tapd's source at the pinned
   commit.
+- Asset Lightning, quotes: a quote is spent when the payment it priced is
+  over, and a spent quote no longer counts against the eight live quotes
+  one peer may hold (`lightning.MAX_ISSUED_QUOTES_PER_PEER`). Before, the
+  quote of a paid invoice counted until its time ran out, so two wallets
+  could exchange eight asset invoices in the life of a quote and the ninth
+  was refused with `ERR_LIGHTNING_TOO_MANY_REQUESTS`. The quote of an
+  invoice is spent when an HTLC settled under it, or when the engine has
+  the invoice as cancelled; a quote to pay an invoice is spent when its
+  HTLC settled or failed. No second HTLC is taken under a spent quote
+  (`ERR_LIGHTNING_INVALID_STATE`, "quote is spent"), `payInvoice` refuses
+  one with `ERR_BEIGNET_LN_QUOTE_EXPIRED`, and an invoice that was paid
+  under a quote this wallet gave reads `ERR_BEIGNET_LN_ALREADY_PAID`. The
+  bound of eight stays for quotes that are live and unpaid.
+  `QuoteBook.spend()` and `StoredQuote.spent` are new.
+  [lightning-limits.md](docs/lightning-limits.md) has what the eight mean
+  in practice.
 - Asset Lightning, service: `openChannel()` resolves once the peer signed
   the first commitment and the flow is stored as `committed`, and no longer
   when the engine was shown the funding transaction. An open that was

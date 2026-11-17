@@ -164,8 +164,29 @@ P2WPKH, P2WSH or P2TR.
 
 Quotes this wallet gives a peer:
 
-- One peer holds at most eight live quotes. The ninth request is refused
-  until one of the eight is over.
+- One peer holds at most eight quotes that are live and that no payment
+  was made under. The ninth request is refused until one of the eight is
+  over: `ERR_LIGHTNING_TOO_MANY_REQUESTS` on this side, and at the peer
+  `ERR_BEIGNET_LN_NO_QUOTE`, "the peer refused to price the asset".
+- A quote prices one payment and is spent when that payment is over. The
+  quote of an invoice is spent when the invoice is paid under it. A quote
+  to pay an invoice is spent when its HTLC settled or failed. A spent
+  quote no longer counts among the eight.
+- No second HTLC is taken under a spent quote, on the side that gave it or
+  on the side that asked for it: `ERR_LIGHTNING_INVALID_STATE`, "quote is
+  spent: the payment it priced is over". An HTLC that was in flight under
+  it when it was spent still ends as it ends.
+- What the eight mean in practice: two wallets can pay each other's
+  invoices one after another, as many as they like, as long as one of
+  them does not have more than eight invoices open and unpaid at the other
+  at a time. What counts is a quote nobody paid under: an invoice that was
+  made and not paid, an invoice that was cancelled (the wallet that gave
+  the quote is not told), and an invoice whose HTLC failed, which can
+  still be paid under the same quote. A quote whose HTLC is in flight
+  counts until the HTLC ends. An HTLC that never entered the channel was
+  no payment, and its quote stands. Each of these counts until the
+  quote's time is over: ten minutes for an invoice made with the default
+  lifetime, an hour at most.
 - A quote lives no longer than an hour and no longer than the peer asked
   for.
 
@@ -180,6 +201,18 @@ Quotes this wallet asks a peer for:
   `ERR_BEIGNET_LN_QUOTE_EXPIRED` and nothing is sent: ask again.
 - These are counted apart from the quotes a peer asked for. A peer cannot
   use up the wallet's own.
+- The quote of an invoice made here is spent when the invoice is paid, and
+  when the engine has the invoice as cancelled: the wallet looks each
+  minute, and before each quote and each payment. No HTLC is taken under
+  it after that. An HTLC that failed leaves the invoice open, and another
+  can pay it under the same quote.
+- A quote for a payment is good for one try. Once an HTLC under it settled
+  or failed, `payInvoice` refuses it with `ERR_BEIGNET_LN_QUOTE_EXPIRED`:
+  ask again.
+- A spent quote is kept until its time is over, or until the quote book is
+  full (4096 quotes of each kind unless another number is given) and needs
+  the room. After that its ID is one the wallet never agreed to:
+  `ERR_LIGHTNING_QUOTE_NOT_FOUND`.
 
 ## A payment that never left, and outcomes that were not taken
 

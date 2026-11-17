@@ -5,6 +5,7 @@ import {
 	fakeChannel,
 	FUNDED_ASSET,
 	KEY,
+	peerInvoice,
 	quotingPeer,
 	rejection,
 	startedService,
@@ -176,7 +177,7 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 		/** What this wallet answers the peer, and the peer asking for a quote to be paid under. */
 		const peerAsks = (
 			made: Made
-		): { sent: Sent[]; ask(seed: number): Promise<Sent> } => {
+		): { sent: Sent[]; ask(seed: number, units?: bigint): Promise<Sent> } => {
 			const sent: Sent[] = [];
 			const answer = made.node.sendRawCustomMessage as (
 				...args: unknown[]
@@ -191,7 +192,7 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			};
 			return {
 				sent,
-				ask: async (seed: number): Promise<Sent> => {
+				ask: async (seed: number, units = 10n): Promise<Sent> => {
 					made.node.emit('raw-custom-message', {
 						peerPubkey: PEER,
 						type: rfq.RFQ_REQUEST_TYPE,
@@ -202,7 +203,7 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 							expiry: made.clock.now + 86_400n,
 							inAsset: { assetId: FUNDED_ASSET },
 							outAsset: { assetId: Buffer.alloc(32) },
-							maxInAsset: 10n
+							maxInAsset: units
 						})
 					});
 					await settle();
@@ -251,6 +252,117 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			made.clock.now += 3_601n;
 			expect((await peer.ask(0x51)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
 			expect(issued(made).length).to.be.lessThan(9);
+		});
+
+		/**
+		 * The peer makes an invoice under the quote of `seed`, and this wallet
+		 * pays it to the end. Returns the invoice.
+		 */
+		const paysPeer = async (
+			made: Made,
+			seed: number,
+			units: bigint
+		): Promise<string> => {
+			const quoteId = Buffer.alloc(32, seed);
+			const theirs = peerInvoice(made, quoteId, units, seed);
+			const htlcId = made.channel.info.nextLocalHtlcId;
+			const quote = await made.service.quotePayment({
+				invoice: theirs.invoice,
+				asset: { assetId: FUNDED_ASSET }
+			});
+			// Paid under the quote the invoice names, and no other.
+			expect(quote.quoteId.equals(quoteId)).to.equal(true);
+			await made.service.payInvoice({
+				quoteId: quote.quoteId,
+				maxAssetAmount: units
+			});
+			made.node.endHtlc(made.channel, htlcId, 'fulfilled', {
+				preimage: theirs.preimage
+			});
+			await settle();
+			return theirs.invoice;
+		};
+
+		it('prices twenty invoices of the peer in a row within the hour a quote lives, each paid under its quote', async () => {
+			const made = ready();
+			const peer = peerAsks(made);
+			const began = made.clock.now;
+			for (let i = 0; i < 20; i++) {
+				expect(
+					(await peer.ask(0x31 + i, 2n)).type,
+					`invoice ${i + 1}`
+				).to.equal(rfq.RFQ_ACCEPT_TYPE);
+				await paysPeer(made, 0x31 + i, 2n);
+			}
+			// No time went by: every quote is within its hour, and spent.
+			expect(made.clock.now).to.equal(began);
+			expect(issued(made)).to.have.length(20);
+			expect(issued(made).every((quote) => quote.spent === true)).to.equal(
+				true
+			);
+			expect(made.channel.info.localAssetBalance).to.equal(10n);
+			expect(made.errors).to.deep.equal([]);
+		});
+
+		it('still refuses the ninth while eight are unpaid, gives the place of one that was paid, and pays nothing twice under it', async () => {
+			const made = ready();
+			const peer = peerAsks(made);
+			for (let i = 0; i < 8; i++)
+				expect((await peer.ask(0x31 + i, 2n)).type).to.equal(
+					rfq.RFQ_ACCEPT_TYPE
+				);
+			expect((await peer.ask(0x50, 2n)).type).to.equal(rfq.RFQ_REJECT_TYPE);
+			const invoice = await paysPeer(made, 0x31, 2n);
+			// One place is free, and one only.
+			expect((await peer.ask(0x51, 2n)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			expect((await peer.ask(0x52, 2n)).type).to.equal(rfq.RFQ_REJECT_TYPE);
+			// The wallet's own record refuses to pay the invoice again.
+			expect(
+				await rejection(
+					made.service.quotePayment({
+						invoice,
+						asset: { assetId: FUNDED_ASSET }
+					})
+				)
+			).to.equal('ERR_BEIGNET_LN_ALREADY_PAID');
+			// So does the quote, where that record is not asked.
+			const payments = (
+				made.service as unknown as {
+					payments: {
+						quotePayment(params: {
+							channelId: Buffer;
+							invoice: string;
+							asset: rfq.AssetSpecifier;
+						}): Promise<unknown>;
+					};
+				}
+			).payments;
+			let said: unknown;
+			try {
+				await payments.quotePayment({
+					channelId: made.channel.info.channelId,
+					invoice,
+					asset: { assetId: FUNDED_ASSET }
+				});
+			} catch (error) {
+				said = error;
+			}
+			expect((said as { code?: string }).code).to.equal(
+				'ERR_BEIGNET_LN_ALREADY_PAID'
+			);
+			expect(String(said)).to.include('the quote it names is spent');
+			// And no second HTLC is reserved under it.
+			const book = new lightning.QuoteBook(made.store, {
+				now: (): bigint => made.clock.now
+			});
+			expect(() =>
+				book.reserve(KEY, Buffer.alloc(32, 0x31), {
+					circuit: `${made.channel.info.channelId.toString('hex')}:OFFERED:9`,
+					paymentHash: 'aa'.repeat(32),
+					assetAmount: '2',
+					milliSatoshi: '2000'
+				})
+			).to.throw('quote is spent');
 		});
 	});
 
@@ -516,6 +628,37 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			expect(
 				made.node.invoices.get(invoice.paymentHash.toString('hex'))!.settledAt
 			).to.equal(undefined);
+		});
+
+		it('takes no second HTLC under the quote of an invoice that was paid', async () => {
+			const made = ready();
+			const { quote, invoice } = await invoiced(made);
+			const { htlcId } = made.pays(invoice, quote.quoteId, 250n);
+			made.node.settleReceived(made.channel, htlcId);
+			await settle();
+			expect(() => made.pays(invoice, quote.quoteId, 250n)).to.throw(
+				'quote is spent'
+			);
+			expect(made.service.invoices()[0]).to.include({
+				status: 'paid',
+				receivedAssetAmount: 250n
+			});
+		});
+
+		it('takes no HTLC under the quote of an invoice the engine has as cancelled', async () => {
+			const made = ready();
+			const { quote, invoice } = await invoiced(made);
+			made.node.invoices.get(invoice.paymentHash.toString('hex'))!.cancelledAt =
+				Number(made.clock.now);
+			// The wallet looks at its invoices before it asks for a quote.
+			await made.service.quoteInvoice({
+				asset: { assetId: FUNDED_ASSET },
+				amount: 10n
+			});
+			expect(() => made.pays(invoice, quote.quoteId, 250n)).to.throw(
+				'quote is spent'
+			);
+			expect(made.service.invoices()[0].receivedAssetAmount).to.equal(0n);
 		});
 
 		it('refuses fewer units than the invoice asks for, and Bitcoin at any amount', async () => {
