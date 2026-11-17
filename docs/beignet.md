@@ -447,6 +447,13 @@ delivered again. `freighter.repairProof(locator)` and
 that was offline during a reorg. A transaction that does not confirm again
 is not handled.
 
+An asset channel's funding keeps copies of its inputs' proofs with its
+flow, on both sides, where the repair does not look. When the funding
+confirms, an input whose block was replaced is moved to the block that
+holds it now, in those copies and in the proof store, so the channel
+confirms; an input whose transaction is in no block fails the confirmation
+with `ERR_TAPGARDEN_ANCHOR_LEFT_CHAIN` and nothing is stored.
+
 ## Key paths and recovery
 
 TAP keys use `m/2121017'/coin_type'/account'/family'/0/index`, with family 212 for the

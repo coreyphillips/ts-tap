@@ -36,6 +36,8 @@ import type { FundedTransfer } from '../../src/tapfreighter';
 import type { AnchorTemplate } from '../../src/tapsend';
 import {
 	FundingController,
+	fundingInputKey,
+	verifyConfirmedFundingInput,
 	verifyFundingInput,
 	signFundingOwnershipProof,
 	type FundingVerification,
@@ -1043,6 +1045,200 @@ describe('the asset outputs of a funding transaction, brought back with no flow 
 			);
 			expect(env.wallet.fundingReleases).to.include(owner);
 		});
+});
+
+describe('a funding whose input proof names a block that left the best chain', () => {
+	// As on testnet4: the block of an input's anchor is replaced at its
+	// height by one that holds the same transaction, after the input was
+	// selected and before the funding confirmed.
+	const owner = `funding:${pid.toString('hex')}`;
+	const chainOf = (env: Setup): FakeChain =>
+		env.cfg.chain as unknown as FakeChain;
+	const primaryOf = (env: Setup): OwnedAssetRecord =>
+		env.inputs.find((input) => input.name === 'funding-primary')!;
+	const storedFile = async (
+		env: Setup,
+		record: OwnedAssetRecord
+	): Promise<Buffer> =>
+		(await env.cfg.stores.proofs.getProofFile(
+			record.assetId,
+			record.scriptKey,
+			record.anchorOutPoint
+		))!;
+	const nonceOf = (p: Proof): number => p.blockHeader.nonce;
+	/** A funding signed, committed to by the peer and published. */
+	const published = async (
+		env: Setup
+	): Promise<{ funding: FundingWallet; signed: MsgTx; anchor: MsgTx }> => {
+		const funding = new FundingWallet(env.cfg);
+		await funding.prepare(env.request);
+		await env.controller.markNegotiated(pid, env.negotiation());
+		await env.receiver.markNegotiated(pid, env.negotiation());
+		const signed = (await funding.fund(pid)).signedAnchor!;
+		const evidence = {
+			anchorTxId: txid(signed),
+			commitmentState: Buffer.from('native-peer-signature-state')
+		};
+		await env.controller.markPeerCommitted(pid, evidence);
+		await env.receiver.markPeerCommitted(pid, evidence);
+		await env.controller.broadcast(pid, (tx) => env.wallet.broadcast(tx));
+		const anchor = fileLastProof(
+			decodeFile(await storedFile(env, primaryOf(env)))
+		).anchorTx;
+		return { funding, signed, anchor };
+	};
+
+	it('confirms on the funder, which stores the input proof moved to the block that holds it now', async () => {
+		const env = await setup();
+		const { funding, anchor } = await published(env);
+		const before = decodeFile(await storedFile(env, primaryOf(env)));
+		chainOf(env).replace(anchor);
+		await reject(
+			verifyFile(before, env.freighter.verifierContext()),
+			'not on the best chain'
+		);
+		const confirmed = await funding.confirm(pid);
+		expect(confirmed.stage).to.equal('confirmed');
+		expect(env.controller.get(pid).phase).to.equal('active');
+		// The wallet's proof store holds the input moved, at the same height,
+		// with every asset transition as it was.
+		const after = decodeFile(await storedFile(env, primaryOf(env)));
+		await verifyFile(after, env.freighter.verifierContext());
+		const moved = fileLastProof(after),
+			old = fileLastProof(before);
+		expect(moved.blockHeight).to.equal(old.blockHeight);
+		expect(nonceOf(moved)).not.to.equal(nonceOf(old));
+		expect(encodeTx(moved.anchorTx)).to.deep.equal(encodeTx(old.anchorTx));
+		expect(moved.asset).to.deep.equal(old.asset);
+		// So is the co-anchored passive asset, and the flow's own copy.
+		const passive = env.inputs.find(
+			(input) => input.name === 'funding-passive'
+		)!;
+		await verifyFile(
+			decodeFile(await storedFile(env, passive)),
+			env.freighter.verifierContext()
+		);
+		for (const history of env.controller.provenance(pid).values())
+			expect(nonceOf(fileLastProof(history))).to.equal(nonceOf(moved));
+		expect(nonceOf(env.controller.get(pid).inputProofs[0])).to.equal(
+			nonceOf(moved)
+		);
+		// The inputs are spent and the change is the wallet's.
+		const records = await env.cfg.stores.assets.listAssets();
+		for (const input of env.inputs)
+			expect(
+				records.find(
+					(r) =>
+						r.anchorOutPoint === input.anchorOutPoint &&
+						r.assetId === input.assetId
+				)!.spent
+			).to.equal(true);
+		expect(
+			records
+				.filter((record) => !record.spent && !record.watchOnly)
+				.map((record) => record.amount)
+				.sort()
+		).to.deep.equal(['123', '250']);
+		// A second pass finds nothing to move, and stores the same.
+		const stored = await storedFile(env, primaryOf(env));
+		await new FundingWallet(env.cfg).confirm(pid);
+		expect(await storedFile(env, primaryOf(env))).to.deep.equal(stored);
+	});
+
+	it('confirms on the acceptor, which keeps the input proof moved with the flow', async () => {
+		const env = await setup();
+		const { funding, anchor } = await published(env);
+		const confirmed = await funding.confirm(pid);
+		// The acceptor confirms after the block is replaced.
+		chainOf(env).replace(anchor);
+		const held = env.receiver.get(pid).inputProofs[0];
+		await reject(
+			env.receiver.confirm(pid, confirmed.fundingOutputs),
+			'not on the best chain'
+		);
+		// As a host verifies the input from the flow's histories, before it
+		// builds the funding outputs' files.
+		const histories: FundingVerification = {
+			...env.receiverVerification,
+			fetchProvenance: async (input) =>
+				env.receiver.provenance(pid).get(fundingInputKey(input))!
+		};
+		await reject(verifyFundingInput(held, histories), 'not on the best chain');
+		const verified = await verifyConfirmedFundingInput(
+			held,
+			histories,
+			chainOf(env)
+		);
+		expect(nonceOf(verified.proof)).not.to.equal(nonceOf(held));
+		expect(nonceOf(fileLastProof(verified.provenance))).to.equal(
+			nonceOf(verified.proof)
+		);
+		await env.receiver.confirm(pid, confirmed.fundingOutputs, chainOf(env));
+		expect(env.receiver.get(pid).phase).to.equal('active');
+		const proof = env.receiver.get(pid).inputProofs[0];
+		expect(proof.blockHeight).to.equal(held.blockHeight);
+		expect(nonceOf(proof)).not.to.equal(nonceOf(held));
+		// The ownership signature still holds: only chain inclusion moved.
+		expect(proof.challengeWitness).to.deep.equal(held.challengeWitness);
+		for (const history of env.receiver.provenance(pid).values()) {
+			expect(nonceOf(fileLastProof(history))).to.equal(nonceOf(proof));
+			await verifyFile(history, env.freighter.verifierContext());
+		}
+		// Stored: confirming again needs no chain to move it.
+		await env.receiver.recheckConfirmation(pid);
+		expect(env.receiver.get(pid).phase).to.equal('active');
+	});
+
+	it('fails closed, saying so, when the anchor transaction is in no block now', async () => {
+		const env = await setup();
+		const { funding, signed, anchor } = await published(env);
+		const chain = chainOf(env);
+		await chain.waitForConfirmation(signed);
+		chain.reorgOut(anchor);
+		chain.evictMempool();
+		const before = await storedFile(env, primaryOf(env));
+		const id = Buffer.from(txid(anchor)).reverse().toString('hex');
+		await reject(funding.confirm(pid), 'ERR_TAPGARDEN_ANCHOR_LEFT_CHAIN');
+		await reject(
+			funding.confirm(pid),
+			`anchor transaction ${id} is in no block`
+		);
+		// Nothing moved, nothing was stored, and the funding holds its inputs.
+		expect(funding.get(pid).stage).to.equal('offered');
+		expect(env.controller.get(pid).phase).not.to.equal('active');
+		expect(await storedFile(env, primaryOf(env))).to.deep.equal(before);
+		const records = await env.cfg.stores.assets.listAssets();
+		expect(records.some((record) => record.spent)).to.equal(false);
+		expect(
+			records.filter((record) => record.reservedBy === owner)
+		).to.have.length(env.inputs.length);
+		await reject(
+			env.receiver.confirm(pid, funding.get(pid).fundingOutputs, chain),
+			'ERR_TAPGARDEN_ANCHOR_LEFT_CHAIN'
+		);
+	});
+
+	it('brings the outputs back from the change record alone, with the input proof moved', async () => {
+		const env = await setup();
+		const { funding, signed, anchor } = await published(env);
+		const carried = JSON.parse(JSON.stringify(funding.changeRecord(pid)!));
+		chainOf(env).replace(anchor);
+		const restored = new FundingWallet({
+			...env.cfg,
+			stateStore: new MemoryLightningStore()
+		});
+		const stored = await restored.restoreTransition(carried, signed);
+		expect(
+			stored
+				.filter((item) => !item.watchOnly && !item.spent)
+				.map((item) => item.amount)
+				.sort()
+		).to.deep.equal(['123', '250']);
+		await verifyFile(
+			decodeFile(await storedFile(env, primaryOf(env))),
+			env.freighter.verifierContext()
+		);
+	});
 });
 
 describe('giving up a signed funding that cannot confirm', () => {

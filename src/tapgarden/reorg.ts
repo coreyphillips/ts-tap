@@ -8,9 +8,16 @@ import {
 	type File
 } from '../proof/file';
 import { newTxMerkleProof, type TxMerkleProof } from '../proof/merkle';
+import type { Proof } from '../proof/proof';
 import { blockHash, txid, type BlockHeader, type MsgTx } from '../proof/tx';
 import { TapgardenErrorCode } from './errors';
 import type { ChainBridge } from './interface';
+
+/** What moving a proof to the block that holds its anchor transaction now asks of the chain. */
+export type ReorgChain = Pick<
+	ChainBridge,
+	'waitForConfirmation' | 'verifyHeader' | 'currentHeight'
+>;
 
 /**
  * The network a flow was configured with. The address prefix, the activation
@@ -62,7 +69,7 @@ export const anchorMerkleProof = (b: AnchorBlock): TxMerkleProof => {
  * NotBuried instead of letting proofs be built against a shallow block.
  */
 export const buriedBlock = async (
-	chain: ChainBridge,
+	chain: ReorgChain,
 	tx: MsgTx,
 	depth: number
 ): Promise<AnchorBlock> => {
@@ -89,7 +96,7 @@ export class ReorgRepair {
 	private readonly headers = new Map<string, Promise<boolean>>();
 	private readonly blocks = new Map<string, Promise<AnchorBlock>>();
 	constructor(
-		private readonly chain: ChainBridge,
+		private readonly chain: ReorgChain,
 		private readonly depth: number,
 		/** Which proof heights to check. Every height by default. */
 		readonly watched: (height: number) => boolean = () => true
@@ -136,23 +143,77 @@ export class ReorgRepair {
 		let changed = false;
 		for (let i = 0; i < f.proofs.length; i++) {
 			const p = fileProofAt(f, i);
-			let moved = false;
-			for (const input of p.additionalInputs)
-				if (await this.file(input)) moved = true;
-			if (
-				(orphaned || this.watched(p.blockHeight)) &&
-				!(await this.onBestChain(p.blockHeader, p.blockHeight))
-			) {
-				const block = await this.block(p.anchorTx);
-				p.blockHeader = block.header;
-				p.blockHeight = block.height;
-				p.txMerkleProof = anchorMerkleProof(block);
-				moved = true;
-			}
-			if (!moved) continue;
+			if (!(await this.proof(p, orphaned))) continue;
 			replaceProofAt(f, i, p);
 			changed = true;
 		}
 		return changed;
 	}
+
+	/**
+	 * Repairs one proof in place as file() repairs each of its own, the files
+	 * of its additional inputs included. `orphaned` checks it whatever its
+	 * height. Returns whether anything changed.
+	 */
+	async proof(p: Proof, orphaned = false): Promise<boolean> {
+		let moved = false;
+		for (const input of p.additionalInputs)
+			if (await this.file(input)) moved = true;
+		if (
+			(orphaned || this.watched(p.blockHeight)) &&
+			!(await this.onBestChain(p.blockHeader, p.blockHeight))
+		) {
+			const block = await this.block(p.anchorTx);
+			p.blockHeader = block.header;
+			p.blockHeight = block.height;
+			p.txMerkleProof = anchorMerkleProof(block);
+			moved = true;
+		}
+		return moved;
+	}
 }
+
+/** A ReorgRepair that says which anchor transaction it found in no block. */
+class InclusionRefresh extends ReorgRepair {
+	override block(tx: MsgTx): Promise<AnchorBlock> {
+		return super.block(tx).catch((error: unknown) => {
+			const id = Buffer.from(txid(tx)).reverse().toString('hex');
+			const why = error instanceof Error ? error.message : String(error);
+			throw new TapError(
+				TapgardenErrorCode.AnchorLeftChain,
+				`a proof names a block that left the best chain, and its anchor transaction ${id} is in no block of it: ${why}`,
+				{ cause: error }
+			);
+		});
+	}
+}
+
+/**
+ * Brings proofs up to date after a reorg, for a flow about to verify them.
+ * Each proof of `files` and each of `proofs` whose block left the best
+ * chain, the proofs in the files of their additional inputs among them,
+ * moves to the block that holds its anchor transaction now, `depth` deep,
+ * as the reorg watcher moves a stored proof: its header, height and merkle
+ * proof change, and every asset transition stays as it was. A proof whose
+ * block is on the best chain is not touched. Changes them in place and
+ * resolves whether anything moved; the caller verifies what moved and
+ * stores it where it came from.
+ *
+ * Rejects with AnchorLeftChain when the anchor transaction of such a proof
+ * is in no block of the best chain. The files and proofs may then be part
+ * moved, and the caller drops them.
+ */
+export const refreshChainInclusion = async (
+	chain: ReorgChain,
+	{
+		files = [],
+		proofs = []
+	}: { files?: readonly File[]; proofs?: readonly Proof[] },
+	depth = 1
+): Promise<boolean> => {
+	const refresh = new InclusionRefresh(chain, depth);
+	let moved = false;
+	for (const f of files) if (await refresh.file(f)) moved = true;
+	for (const p of proofs) if (await refresh.proof(p, true)) moved = true;
+	return moved;
+};

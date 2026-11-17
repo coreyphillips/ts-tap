@@ -2,6 +2,7 @@ import { assetId, decodeAsset, encodeAsset, type Asset } from '../asset';
 import { parseCompressedPubKey } from '../crypto/keys';
 import { expectLength, sha256, U64_MAX } from '../encoding';
 import { TapError, type TapErrorCode } from '../errors';
+import type { ReorgChain } from '../tapgarden/reorg';
 import {
 	decodeFile,
 	encodeFile,
@@ -40,6 +41,7 @@ import {
 } from './funding-types';
 import {
 	fundingInputKey,
+	verifyConfirmedFundingInput,
 	verifyFundingInput,
 	verifyFundingOutputs,
 	verifyFundingSuffixes,
@@ -606,10 +608,17 @@ export class FundingController {
 		}
 		record.outbox.push({ type: message.type, payload, sent: false });
 	}
-	private storedInput(input: VerifiedFundingInput): StoredInput {
+	/**
+	 * `digest` names the proof as the peer sent it, kept when the proof's
+	 * chain inclusion moved after a reorg: a replay of that message is known.
+	 */
+	private storedInput(
+		input: VerifiedFundingInput,
+		digest?: string
+	): StoredInput {
 		const bytes = encodeProof(input.proof);
 		return {
-			digest: hex(sha256(bytes)),
+			digest: digest ?? hex(sha256(bytes)),
 			proof: hex(bytes),
 			provenance: hex(encodeFile(input.provenance)),
 			...(input.groupProofs.length
@@ -619,21 +628,38 @@ export class FundingController {
 				: {})
 		};
 	}
+	/**
+	 * The stored inputs, verified. With `chain`, given once the funding
+	 * confirmed, an input whose block left the best chain moves to the block
+	 * that holds its anchor transaction now: the record then holds it so, and
+	 * is stored by the caller.
+	 */
 	private async verifiedInputs(
-		record: StoredFunding
+		record: StoredFunding,
+		chain?: ReorgChain
 	): Promise<VerifiedFundingInput[]> {
 		const supporting = this.storedGroupProvenance(record);
 		const verified = await Promise.all(
 			record.inputs.map((input) =>
-				verifyFundingInput(
-					decodeProof(unhex(input.proof)),
-					this.options.verification,
-					decodeFile(unhex(input.provenance)),
-					supporting
-				)
+				chain
+					? verifyConfirmedFundingInput(
+							decodeProof(unhex(input.proof)),
+							this.options.verification,
+							chain,
+							decodeFile(unhex(input.provenance)),
+							supporting
+						)
+					: verifyFundingInput(
+							decodeProof(unhex(input.proof)),
+							this.options.verification,
+							decodeFile(unhex(input.provenance)),
+							supporting
+						)
 			)
 		);
-		record.inputs = verified.map((input) => this.storedInput(input));
+		record.inputs = verified.map((input, i) =>
+			this.storedInput(input, record.inputs[i].digest)
+		);
 		return verified;
 	}
 	async prepareOutgoing(
@@ -1101,14 +1127,15 @@ export class FundingController {
 	private async validateSuffixes(
 		record: StoredFunding,
 		outputs: readonly AssetOutput[],
-		confirmed = false
+		confirmed = false,
+		chain?: ReorgChain
 	): Promise<void> {
 		if (!record.negotiation)
 			fail(E.InvalidState, 'native funding negotiation is missing');
 		await verifyFundingSuffixes(
 			deserializeTerms(record.terms),
 			record.outputs.map((a) => decodeAsset(unhex(a))),
-			await this.verifiedInputs(record),
+			await this.verifiedInputs(record, confirmed ? chain : undefined),
 			outputs,
 			decodeNegotiation(record.negotiation!),
 			this.options.verification,
@@ -1264,9 +1291,19 @@ export class FundingController {
 			}
 		});
 	}
+	/**
+	 * Takes the funding outputs' proofs as the confirmed transaction anchors
+	 * them, checked against the verified inputs, and makes the flow active.
+	 * With `chain`, an input whose proof names a block that left the best
+	 * chain, as after a reorg the input's history went through, is moved to
+	 * the block that holds its anchor transaction now and stored so with the
+	 * flow (`verifyConfirmedFundingInput`). Without it, such an input fails
+	 * the confirmation.
+	 */
 	async confirm(
 		id: Buffer,
-		confirmedOutputs: readonly AssetOutput[]
+		confirmedOutputs: readonly AssetOutput[],
+		chain?: ReorgChain
 	): Promise<void> {
 		confirmedOutputs = decodeAssetOutputList(
 			encodeAssetOutputList(confirmedOutputs)
@@ -1291,20 +1328,21 @@ export class FundingController {
 				record.phase = 'committed';
 				this.save(record);
 			}
-			await this.validateSuffixes(record, confirmedOutputs, true);
+			await this.validateSuffixes(record, confirmedOutputs, true, chain);
 			record.fundingOutputs = hex(encodeAssetOutputList(confirmedOutputs));
 			record.phase = 'active';
 			this.save(record);
 		});
 	}
 	/** Disable an active session before checking its persisted confirmation again. */
-	async recheckConfirmation(id: Buffer): Promise<void> {
+	async recheckConfirmation(id: Buffer, chain?: ReorgChain): Promise<void> {
 		const record = this.load(id);
 		if (record.phase !== 'active' || !record.fundingOutputs)
 			fail(E.InvalidState, 'funding is not confirmed');
 		await this.confirm(
 			id,
-			decodeAssetOutputList(unhex(record.fundingOutputs!))
+			decodeAssetOutputList(unhex(record.fundingOutputs!)),
+			chain
 		);
 	}
 	channelData(id: Buffer): Buffer {

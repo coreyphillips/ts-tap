@@ -5,6 +5,24 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, a reorg under a funding input: a funding whose input
+  proof names a block that left the best chain now confirms. On testnet4 a
+  cooperative close confirmed, its block was replaced at the same height
+  by one that holds the same transaction, and the next open funded a
+  channel with the close's output. Neither wallet could confirm that
+  funding (`header is not at the expected best-chain height` on every
+  pass), so the channel never became usable and the funder's units counted
+  nowhere. `FundingWallet.confirm()` and `restoreTransition()` move such a
+  proof to the block that holds its anchor transaction now and store it in
+  the wallet's proof store; `FundingController.confirm(id, outputs, chain)`
+  does the same for the flow's copy, the funder's and the acceptor's, and
+  the Beignet service passes its chain. One helper does the moving:
+  `tapgarden.refreshChainInclusion`, on the reorg watcher's `ReorgRepair`,
+  and `lightning.verifyConfirmedFundingInput` verifies an input with it.
+  Only a proof whose block fails the header check moves. An anchor
+  transaction in no block fails the confirmation with
+  `ERR_TAPGARDEN_ANCHOR_LEFT_CHAIN`, and nothing is stored.
+
 - Asset Lightning, peers that do not say how they derive a channel's first
   commitment: `createAssetLightningHost` takes
   `assumeNegotiatedChannelConfig(peerPubkey)`, and
@@ -392,7 +410,7 @@ published yet; both packages are at 0.0.1 and marked private.
   write that marks the inputs spent, through the new
   `FundingWallet.restoreTransition`. `AssetReservationReport` gains
   `changeRestored`. The new `reclaimFundingInputs({ pendingChannelId,
-  feeRate })` is the way out for a stuck open: it publishes a spend of the
+feeRate })` is the way out for a stuck open: it publishes a spend of the
   funding's Bitcoin inputs back to the wallet (the adapter wallet's new
   `reclaimFunding`), is refused while the funding is confirmed, and leaves
   the end to the chain: the buried conflict ends the open through

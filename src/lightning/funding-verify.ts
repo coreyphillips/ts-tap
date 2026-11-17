@@ -36,6 +36,7 @@ import { ownershipProofPacket, type TweakedScriptKey } from '../tappsbt';
 import { signVirtualTransaction } from '../tapsend';
 import type { AssetSigner } from '../keychain';
 import { TapError } from '../errors';
+import { refreshChainInclusion, type ReorgChain } from '../tapgarden/reorg';
 import { channelFundingScriptKey } from '../tapchannel/scripts';
 import type { AssetOutput } from '../tapchannelmsg';
 import { FundingErrorCode } from './funding-types';
@@ -207,6 +208,47 @@ export const verifyFundingInput = async (
 		snapshot,
 		groupProofs: scoped.groupProofs
 	};
+};
+
+/**
+ * verifyFundingInput for a funding transaction that confirmed. An input
+ * that does not verify because its proof, or a proof of its provenance,
+ * names a block that left the best chain is moved to the block that holds
+ * its anchor transaction now (`refreshChainInclusion`) and verified again.
+ * The anchor transaction of each input is an ancestor of the confirmed
+ * funding transaction, so it is in a block. The result holds the moved
+ * proof and provenance, which the caller keeps in place of what it had.
+ * Only chain inclusion moves: an input that fails for any other reason
+ * fails as before, with the same error.
+ */
+export const verifyConfirmedFundingInput = async (
+	proof: Proof,
+	verification: FundingVerification,
+	chain: ReorgChain,
+	provenance?: File,
+	supporting: readonly File[] = []
+): Promise<VerifiedFundingInput> => {
+	try {
+		return await verifyFundingInput(
+			proof,
+			verification,
+			provenance,
+			supporting
+		);
+	} catch (error) {
+		const history = decodeFile(
+			encodeFile(provenance ?? (await verification.fetchProvenance(proof)))
+		);
+		const moved = decodeProof(encodeProof(proof));
+		if (
+			!(await refreshChainInclusion(chain, {
+				files: [history],
+				proofs: [moved]
+			}))
+		)
+			throw error;
+		return verifyFundingInput(moved, verification, history, supporting);
+	}
 };
 
 export const fundingCommitment = (
