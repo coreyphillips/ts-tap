@@ -18,7 +18,11 @@ import {
 	TapError
 } from 'ts-tap';
 import { decodeAssetFunding } from './lightning-channel';
-import { finalizeAssetSweep, assetInputKey } from './lightning-recovery';
+import {
+	finalizeAssetSweep,
+	assetInputKey,
+	commitmentView
+} from './lightning-recovery';
 
 type ChannelSnapshot = ReturnType<IAssetChannel['getFullState']>;
 /** The asset state of the channel's one funding output. */
@@ -346,9 +350,11 @@ export class AssetRecoveryService {
 					native.chain.CommitmentType.OUR_COMMITMENT;
 				const matching = views.find((value) => {
 					if (value.closeTransactions?.has(broadcast.txid)) return true;
-					const data = (
-						local ? value.localCommitments : value.remoteCommitments
-					).get(broadcast.commitmentNumber);
+					const data = commitmentView(
+						value,
+						local ? 'local' : 'remote',
+						broadcast.commitmentNumber
+					);
 					if (!data) return false;
 					const first = outputs(
 						tapchannelmsg.decodeCommitment(data.customData)
@@ -384,7 +390,9 @@ export class AssetRecoveryService {
 				const local =
 					broadcast.commitmentType ===
 					native.chain.CommitmentType.OUR_COMMITMENT;
-				const view = (local ? aux.localCommitments : aux.remoteCommitments).get(
+				const view = commitmentView(
+					aux,
+					local ? 'local' : 'remote',
 					broadcast.commitmentNumber
 				);
 				if (!view)

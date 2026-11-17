@@ -153,6 +153,12 @@ export interface IChannelAuxiliaryState {
 	closeTransactions?: Map<string, Buffer>;
 	localCommitments: Map<bigint, IAuxiliaryCommitmentData>;
 	remoteCommitments: Map<bigint, IAuxiliaryCommitmentData>;
+	/**
+	 * The views of the peer's commitments that are revoked. The engine moves
+	 * a view here when its commitment is revoked, and holds here the one of
+	 * a revoked commitment seen on the chain.
+	 */
+	revokedCommitments?: Map<bigint, IAuxiliaryCommitmentData>;
 }
 
 /** A channel's state, with what an asset channel adds to it. */
@@ -421,24 +427,6 @@ export interface IAuxiliaryIncomingHtlc {
 	}[];
 }
 
-/** A forward whose outgoing channel the host may resolve from a quote alias. */
-export interface IAuxiliaryForwardContext {
-	shortChannelId: Buffer;
-	paymentHash: Buffer;
-	amountToForwardMsat: bigint;
-	outgoingCltvExpiry: number;
-	incomingChannelId: Buffer;
-	incomingHtlcId: bigint;
-}
-
-/** A forward placed on its outgoing channel, before the add is sent. */
-export interface IAuxiliaryForwardPlacement extends IAuxiliaryForwardContext {
-	state: IChannelState;
-	outgoingChannelId: Buffer;
-	outgoingHtlcId: bigint;
-	peerPubkey: string;
-}
-
 /** A channel object, as far as the adapter reads one. */
 export interface IAssetChannel {
 	getFullState(): IChannelState;
@@ -460,13 +448,6 @@ export interface IAuxiliaryChannelConfig {
 	 * exactly as it would with no provider.
 	 */
 	valueIncomingHtlc?(context: IAuxiliaryIncomingHtlc): bigint | undefined;
-	resolveForwardChannel?(
-		context: IAuxiliaryForwardContext
-	): { channelId: Buffer; peerPubkey: string } | undefined;
-	prepareForwardHtlc?(context: IAuxiliaryForwardPlacement): IAuxiliaryPayment;
-	onForwardAdmissionFailed?(
-		context: IAuxiliaryForwardPlacement & { customRecords?: CustomRecords }
-	): void;
 	/** Delivered again after a crash until it returns. */
 	/**
 	 * The point of no return of an opening this node began: the peer's
@@ -559,6 +540,13 @@ export interface IAssetNode {
 	getAuxiliaryChannelInfo(channelId: Buffer): IAuxiliaryChannelInfo | undefined;
 	/** Throws unless the peer is connected and advertises asset channels. */
 	getAuxiliaryHtlcMode(peerPubkey: string): 'fixed' | 'legacy';
+	/**
+	 * The engine's read of its fee coin pool. Absent on an engine from
+	 * before the read existed, and not among the surfaces asked of one.
+	 */
+	getFixedOutputFeeStatus?(
+		forFeeSatoshis?: bigint
+	): FixedOutputFeeStatus | undefined;
 	openAuxiliaryChannel(
 		peerPubkey: string,
 		fundingSatoshis: bigint,
@@ -1087,3 +1075,61 @@ export interface AssetLightningAttachment<F = unknown> {
 	fixedOutputFees: F;
 	bind(node: unknown): void;
 }
+
+/** What the engine's lifetime budget for fixed-output fees stands at. */
+export interface FixedOutputFeeBudget {
+	totalSatoshis: bigint;
+	reservedSatoshis: bigint;
+	spentSatoshis: bigint;
+	remainingSatoshis: bigint;
+}
+
+/** A refusal of the engine's fee coin pool: `code` is stable, `remedy` says who can act. */
+export interface FixedOutputFeeRefusal extends Error {
+	code: string;
+	remedy: 'wait' | 'operator' | 'none';
+}
+
+/**
+ * What the engine says of its fee coin pool, which pays the fees of an
+ * asset channel's transactions whose outputs are fixed. The engine's own
+ * object, as its `getFixedOutputFeeStatus` returned it: nothing of it is
+ * copied or changed here.
+ */
+export type FixedOutputFeeStatus =
+	| {
+			/** A fee policy is in force and the pool can be asked for fee coins. */
+			available: true;
+			budget: FixedOutputFeeBudget;
+			feeCoins: { ready: number; readySatoshis: bigint; unconfirmed: number };
+			actions: {
+				feeActionId?: string;
+				capSatoshis: bigint;
+				inputs: number;
+				heldSatoshis: bigint;
+			}[];
+			splits: {
+				state: 'unsigned' | 'signed' | 'published';
+				transactionId?: string;
+				feeSatoshis: bigint;
+				feeCoins: number;
+				feeCoinSatoshis: bigint;
+			}[];
+			preparation: {
+				possible: boolean;
+				forFeeSatoshis: bigint;
+				neededSatoshis: bigint;
+				largestConfirmedSatoshis: bigint;
+				reason?: string;
+			};
+			lastRefusal?: {
+				code: string;
+				remedy: 'wait' | 'operator' | 'none';
+				at: number;
+			};
+	  }
+	| {
+			/** The engine refused the fee policy it was given: there is no pool. */
+			available: false;
+			error: FixedOutputFeeRefusal;
+	  };

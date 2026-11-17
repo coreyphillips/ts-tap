@@ -637,13 +637,36 @@ Beignet subpath (`beignet/lightning`, from one module).
   transaction is one transaction of the backend, and one opened inside
   another is refused.
 - `createAssetLightningHost({ store, hrp, fixedOutputFees })` needs no wallet
-  and no node. It returns `{ attachment, start, service, close }`.
+  and no node. It returns
+  `{ attachment, fixedOutputFeeStatus, start, service, close }`.
   `attachment` is `{ auxiliaryChannels, fixedOutputFees, bind(node) }`, what
   the engine is handed when the extension attaches; `fixedOutputFees` is the
   value given, untouched. The channel provider in it works from the moment
   the node is bound, so a channel stays enforceable whether or not the
   wallet's service runs. The hooks that need the wallet refuse until `start`
   has run: a peer's channel is turned down and its quote request refused.
+- The engine opens an asset channel in one of two forms of HTLC signatures:
+  its own fixed HTLC outputs, when it and the peer both offer them, and
+  otherwise the form tapd signs, which it asks the wallet to allow peer by
+  peer. No engine offers the first yet and no tapd knows it, so the host
+  object allows the second for every peer. Give
+  `allowLegacyHtlcSignatures(peerPubkey)` to `createAssetLightningHost` to
+  narrow that: a peer it answers `false` for, or throws on, is one
+  `peerSupports()` is false for and `openChannel()` refuses with
+  `ERR_BEIGNET_LN_PEER_UNSUPPORTED`, and one whose own opens the engine
+  turns down.
+- `fixedOutputFeeStatus(forFeeSatoshis?)` of the host object is the
+  engine's read of its fee coin pool, which pays the fees of a channel's
+  fixed outputs, handed through unchanged: `available: true` with `budget`,
+  `feeCoins`, `actions`, `splits`, `preparation` and, after a refused
+  selection, `lastRefusal`; or `available: false` with the `error` when
+  the engine refused the fee policy it was given. Nothing is made by
+  asking. It is `undefined` before the node is bound, on an engine without
+  the read (it is not among the surfaces asked of an engine) and on a node
+  with no fee policy. An engine that refused its policy opens and accepts
+  no asset channel: `openChannel()` refuses with
+  `ERR_BEIGNET_LN_FEE_POLICY_REFUSED` before anything is written, reserved
+  or funded, with the engine's refusal as its `cause`.
 - `start(adapter, options)` takes what `createBeignetAdapter` returned and
   returns the service: `channels()`, `peerSupports()`, `quoteFunding()`,
   `openChannel()`, `cancelChannel()`, `closeChannel()`, `resume()`,
@@ -654,6 +677,10 @@ Beignet subpath (`beignet/lightning`, from one module).
   the adapter's own `Freighter`, stores and lock, so a send and a channel
   open never select the same assets. Each call refuses with one of the
   `ERR_BEIGNET_LN_*` codes of [error-codes.md](error-codes.md).
+- `resume()` is one look and leaves no timer running. Between two calls
+  nothing here confirms a funding or carries a close on: an open whose
+  funding has confirmed stays `confirmed: false` until the next call. Run
+  it when the node comes up and on each new block.
 
 A channel is opened under a pending channel ID the host chooses, and the
 same ID carries the same open on after a restart.

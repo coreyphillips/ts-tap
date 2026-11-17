@@ -5,6 +5,27 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, host object: the engine is handed
+  `allowLegacyHtlcSignatures`, which it asks before every asset channel
+  open while it and the peer have not both offered fixed HTLC outputs. No
+  engine offers those yet, so without the answer every open was refused
+  (`ERR_BEIGNET_LN_PEER_UNSUPPORTED`). Every peer is allowed unless
+  `createAssetLightningHost` is given
+  `allowLegacyHtlcSignatures(peerPubkey)`.
+- Asset Lightning, host object: `fixedOutputFeeStatus(forFeeSatoshis?)`
+  hands through the engine's read of its fee coin pool, and an engine that
+  refused its fee policy opens no channel:
+  `ERR_BEIGNET_LN_FEE_POLICY_REFUSED`, before anything is written.
+- Asset Lightning, host object: the hooks `resolveForwardChannel`,
+  `prepareForwardHtlc` and `onForwardAdmissionFailed` are gone, with the
+  engine's forwarding over an asset channel. The wallet forwarded nothing
+  before and forwards nothing now.
+- Lightning regtest example, after its first run against an engine build:
+  its wallets use the regtest tapd's universe, it asks the service to look
+  on each block, counts only the proofs a wallet owns, keeps mining while a
+  close is recovered, says how long an open, a payment and a cooperative
+  close took, and starts at a later channel with
+  `LIGHTNING_REGTEST_FROM=5` or `6`.
 - Asset Lightning, payments: a try that was recorded and whose HTLC never
   entered the channel ends `failed` with `neverSent: true` when the engine
   reports it (the outcome `never-sent` of `onHtlcResolved`), its

@@ -3,6 +3,7 @@ import {
 	requireAssetLightningSupport,
 	requireAssetNode,
 	type AssetLightningAttachment,
+	type FixedOutputFeeStatus,
 	type IAssetNode
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
@@ -25,6 +26,15 @@ export interface AssetLightningHostOptions<F = unknown> {
 	fixedOutputFees?: F;
 	/** Seconds a paid or expired invoice is kept. A day by default. */
 	invoiceRetentionSeconds?: number;
+	/**
+	 * Whether a new channel with this peer may have its asset HTLC outputs
+	 * signed the way tapd signs them. The engine asks for every open, this
+	 * wallet's or the peer's, unless it and the peer both offered the
+	 * engine's own fixed HTLC outputs, which no engine offers yet and no
+	 * tapd knows. A peer answered false is one the wallet opens and accepts
+	 * no asset channel with. Every peer, when left out. A throw is a false.
+	 */
+	allowLegacyHtlcSignatures?: (peerPubkey: string) => boolean;
 	now?: () => bigint;
 	onError?: (error: unknown) => void;
 }
@@ -47,6 +57,20 @@ export interface AssetLightningHost<F = unknown> {
 		adapter: AssetLightningWallet,
 		options: AssetLightningStartOptions
 	): AssetLightningService;
+	/**
+	 * The engine's read of its fee coin pool, which pays the fees of a
+	 * channel's fixed outputs: the budget, the fee coins ready, the open fee
+	 * actions, the splits on their way, the last refusal, and whether a split
+	 * for a fee coin of `forFeeSatoshis` could be made now. The engine's
+	 * answer, handed through unchanged, and nothing is made by asking.
+	 * Undefined before the node is bound, on an engine without the read, and
+	 * on a node that was given no fee policy. `available: false` is an
+	 * engine that refused its fee policy: it opens and accepts no asset
+	 * channel (`ERR_BEIGNET_LN_FEE_POLICY_REFUSED`).
+	 */
+	fixedOutputFeeStatus(
+		forFeeSatoshis?: bigint
+	): FixedOutputFeeStatus | undefined;
 	/** The running service, if one is. */
 	service(): AssetLightningService | undefined;
 	/** Closes the service and the quote transport. For when the node stops. */
@@ -89,6 +113,15 @@ export const createAssetLightningHost = <F = unknown>(
 	const attachment: AssetLightningAttachment<F | undefined> = {
 		auxiliaryChannels: {
 			...payments.hooks,
+			allowLegacyHtlcSignatures: (peer): boolean => {
+				if (!options.allowLegacyHtlcSignatures) return true;
+				try {
+					return options.allowLegacyHtlcSignatures(peer) === true;
+				} catch (error) {
+					options.onError?.(error);
+					return false;
+				}
+			},
 			resolveIncoming: (peer, id) => service?.hooks.resolveIncoming(peer, id),
 			beforeAccept: async (channel, peer) =>
 				(service ?? waiting()).hooks.beforeAccept!(channel, peer),
@@ -112,6 +145,9 @@ export const createAssetLightningHost = <F = unknown>(
 	};
 	return {
 		attachment,
+		fixedOutputFeeStatus(forFeeSatoshis): FixedOutputFeeStatus | undefined {
+			return node?.getFixedOutputFeeStatus?.(forFeeSatoshis);
+		},
 		start(adapter, startOptions): AssetLightningService {
 			if (!node)
 				return refuse(
