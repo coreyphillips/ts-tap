@@ -246,6 +246,34 @@ const decode = <T>(value: string): T =>
 		if (item && typeof item.$buffer === 'string') return unhex(item.$buffer);
 		return item;
 	}) as T;
+/**
+ * A saved request in one form: its fields in one order, and no empty list
+ * of unknown records. The terms a controller reads back from its store
+ * name the same open as the terms it was first given, though their fields
+ * come back in another order, each asset with an empty list it was
+ * written without, and a display of no decimals where none was named.
+ */
+const canonical = (saved: string): string => {
+	const ordered = (value: unknown): unknown => {
+		if (Array.isArray(value)) return value.map(ordered);
+		if (!value || typeof value !== 'object') return value;
+		const fields = value as Record<string, unknown>;
+		const out: Record<string, unknown> = {};
+		for (const key of Object.keys(fields).sort()) {
+			const item = fields[key];
+			if (key === 'unknownRecords' && Array.isArray(item) && !item.length)
+				continue;
+			out[key] = ordered(item);
+		}
+		return out;
+	};
+	const request = JSON.parse(saved) as { terms?: Record<string, unknown> };
+	// Terms that name no display are terms of no decimals: that is how a
+	// controller reads them back.
+	if (request.terms && request.terms.decimalDisplay === undefined)
+		request.terms.decimalDisplay = 0;
+	return JSON.stringify(ordered(request));
+};
 const recordKey = (
 	record: Pick<OwnedAssetRecord, 'assetId' | 'scriptKey' | 'anchorOutPoint'>
 ): string => `${record.assetId}:${record.scriptKey}:${record.anchorOutPoint}`;
@@ -434,7 +462,9 @@ export class FundingWallet {
 			let flow: Flow;
 			if (existing) {
 				flow = this.load(id);
-				if (flow.request !== savedRequest)
+				// By value: a retry after a restart hands over the terms as
+				// the controller's store gives them back.
+				if (canonical(flow.request) !== canonical(savedRequest))
 					fail(E.Conflict, 'funding wallet terms changed');
 			} else {
 				flow = {

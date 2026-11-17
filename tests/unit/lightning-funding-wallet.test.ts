@@ -360,6 +360,57 @@ const setup = async (
 };
 
 describe('native funding wallet', () => {
+	it('takes the terms a controller reads back from its store as the terms it was given, and still refuses terms that differ', async () => {
+		const env = await setup();
+		const first = await new FundingWallet(env.cfg).prepare(env.request);
+		// What a host hands over when it asks again after a restart: not the
+		// object of the first call, but the terms of the controller's row.
+		const stored = env.controller.get(pid).terms;
+		const restarted = new FundingWallet(env.cfg);
+		const again = await restarted.prepare({ ...env.request, terms: stored });
+		expect(again.stage).to.equal(first.stage);
+		// The same terms with their fields in another order, and each asset
+		// with the empty list a decoded asset carries.
+		const reordered = Object.fromEntries(
+			Object.entries(stored).reverse()
+		) as typeof stored;
+		reordered.assets = stored.assets.map((held) => ({
+			...Object.fromEntries(Object.entries(held).reverse()),
+			unknownRecords: []
+		})) as typeof stored.assets;
+		expect(Object.keys(reordered)).to.not.deep.equal(Object.keys(stored));
+		expect(
+			(await restarted.prepare({ ...env.request, terms: reordered })).stage
+		).to.equal(first.stage);
+		// Terms that are others are refused as before, whatever their order.
+		await reject(
+			restarted.prepare({
+				...env.request,
+				terms: { ...reordered, expiresAt: stored.expiresAt + 1n }
+			}),
+			'funding wallet terms changed'
+		);
+		await reject(
+			restarted.prepare({
+				...env.request,
+				terms: {
+					...stored,
+					assets: stored.assets.map((held) => ({
+						...held,
+						amount: held.amount + 1n
+					}))
+				}
+			}),
+			'funding wallet terms changed'
+		);
+		await reject(
+			restarted.prepare({
+				...env.request,
+				fundingSatoshis: env.request.fundingSatoshis + 1n
+			}),
+			'funding wallet terms changed'
+		);
+	});
 	it('refuses a stale signing result after another storage client cancels', async () => {
 		const env = await setup();
 		const funding = new FundingWallet(env.cfg);
