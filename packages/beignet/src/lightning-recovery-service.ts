@@ -64,7 +64,8 @@ export interface AssetRecoveryReport {
 	completed: string[];
 	pending: string[];
 	superseded: string[];
-	errors: { txid?: string; message: string }[];
+	/** `code` is the error's own when it has one. */
+	errors: { txid?: string; code?: string; message: string }[];
 }
 interface RecoveryChannel {
 	version: 1;
@@ -105,6 +106,15 @@ const outputs = (
 ];
 const errorOf = (error: unknown): Error =>
 	error instanceof Error ? error : new Error(String(error));
+/** An error as a report lists it. */
+const listed = (
+	failure: Error,
+	hash?: string
+): AssetRecoveryReport['errors'][number] => ({
+	...(hash === undefined ? {} : { txid: hash }),
+	...(failure instanceof TapError ? { code: failure.code } : {}),
+	message: failure.message
+});
 
 /** Durable close recovery. Every import follows full proof verification. */
 export class AssetRecoveryService {
@@ -302,6 +312,16 @@ export class AssetRecoveryService {
 						'Recovery transaction changed kind'
 					);
 				if (existing.status === 'superseded') {
+					// A close that lost to another spend of the funding, which
+					// is confirmed and proven, stays ended however often it
+					// is reported again.
+					if (
+						kind === 'commitment' &&
+						existing.replacement &&
+						this.read<RecoveryJob>(this.jobKey(id, existing.replacement))
+							?.status === 'complete'
+					)
+						return;
 					existing.status = 'pending';
 					delete existing.replacement;
 					this.write(key, existing);
@@ -324,6 +344,7 @@ export class AssetRecoveryService {
 		};
 		const monitor = this.options.node.getChannelMonitorState(channelId),
 			broadcast = monitor?.commitmentBroadcast;
+		let unknownClose: TapError | undefined;
 		if (broadcast) {
 			const views = auxiliaryViews(state);
 			if (broadcast.spentOutpoint) {
@@ -385,7 +406,15 @@ export class AssetRecoveryService {
 							'Cooperative asset close transaction ID differs'
 						);
 					add('commitment', transaction, data);
-				}
+				} else if (!this.read<RecoveryJob>(this.jobKey(id, broadcast.txid)))
+					// Closed by a transaction this wallet has no asset record
+					// for: said, with the code a host can show, once whatever
+					// else was observed is on record.
+					unknownClose = new TapError(
+						BeignetLightningErrorCode.CloseUnknown,
+						`the channel was closed by ${broadcast.txid}, a cooperative close this wallet holds no asset record for: its units cannot be proven from what is stored`,
+						{ details: { channelId: id, txid: broadcast.txid } }
+					);
 			} else {
 				const local =
 					broadcast.commitmentType ===
@@ -630,7 +659,63 @@ export class AssetRecoveryService {
 			}
 		}
 		if (outputFailure) throw outputFailure;
+		if (unknownClose) throw unknownClose;
 		return changed;
+	}
+
+	/**
+	 * A confirmed transaction that spends the funding of a channel ends
+	 * every other one that spends it: the commitment this wallet published
+	 * when the cooperative close confirmed instead, or the reverse. Their
+	 * jobs, and the sweeps of their outputs, would wait for a confirmation
+	 * that cannot come.
+	 */
+	private supersedeConflicting(
+		job: RecoveryJob,
+		transaction: proof.MsgTx
+	): void {
+		const point = (input: proof.MsgTx['txIn'][number]): string =>
+			`${Buffer.from(input.prevOut.hash).reverse().toString('hex')}:${
+				input.prevOut.index
+			}`;
+		const spent = new Set(transaction.txIn.map(point));
+		const scope = `${prefix}job/${job.channelId}/`;
+		const others: { key: string; job: RecoveryJob; tx: proof.MsgTx }[] = [];
+		for (const key of this.options.store.transaction((tx) => tx.keys(scope)))
+			try {
+				const other = this.read<RecoveryJob>(key);
+				if (other && other.txid !== job.txid && other.status === 'pending')
+					others.push({
+						key,
+						job: other,
+						tx: proof.decodeTx(Buffer.from(other.transaction, 'hex'))
+					});
+			} catch {
+				// A record that does not read back is said by the report.
+			}
+		const ended = new Set<string>();
+		const end = (other: (typeof others)[number]): void => {
+			other.job.status = 'superseded';
+			other.job.replacement = job.txid;
+			this.write(other.key, other.job);
+			ended.add(other.job.txid);
+			for (const reject of this.confirmations.get(other.job.txid) ?? [])
+				reject(
+					new Error('Asset close was superseded by a confirmed transaction')
+				);
+		};
+		for (const other of others)
+			if (
+				other.job.kind === 'commitment' &&
+				other.tx.txIn.some((input) => spent.has(point(input)))
+			)
+				end(other);
+		for (const other of others)
+			if (
+				other.job.kind === 'sweep' &&
+				other.tx.txIn.some((input) => ended.has(point(input).split(':')[0]))
+			)
+				end(other);
 	}
 
 	private async confirmation(
@@ -768,6 +853,11 @@ export class AssetRecoveryService {
 						);
 					await proof.verifyFile(file, this.options.verifier);
 				}
+				if (job.kind === 'commitment')
+					this.supersedeConflicting(
+						job,
+						proof.decodeTx(Buffer.from(job.transaction, 'hex'))
+					);
 				return;
 			} catch {
 				await this.quarantine(job);
@@ -780,6 +870,7 @@ export class AssetRecoveryService {
 		this.write(this.jobKey(job.channelId, job.txid), job);
 		const transaction = proof.decodeTx(Buffer.from(job.transaction, 'hex'));
 		const block = await this.confirmation(transaction);
+		if (job.kind === 'commitment') this.supersedeConflicting(job, transaction);
 		if (
 			this.read<RecoveryJob>(this.jobKey(job.channelId, job.txid))?.status ===
 			'superseded'
@@ -931,7 +1022,7 @@ export class AssetRecoveryService {
 				jobs.push(job);
 			} catch (error) {
 				const failure = errorOf(error);
-				report.errors.push({ txid: hash, message: failure.message });
+				report.errors.push(listed(failure, hash));
 				this.options.onError?.(Buffer.from(id, 'hex'), failure);
 			}
 		}
@@ -981,7 +1072,7 @@ export class AssetRecoveryService {
 					registration = await this.ensureFunding(channelId, state);
 				} catch (error) {
 					const failure = errorOf(error);
-					report.errors.push({ message: failure.message });
+					report.errors.push(listed(failure));
 					this.options.onError?.(channelId, failure);
 				}
 			}
@@ -1050,7 +1141,7 @@ export class AssetRecoveryService {
 						job.error = failure.message;
 						this.write(this.jobKey(id, job.txid), job);
 						report.pending.push(job.txid);
-						report.errors.push({ txid: job.txid, message: failure.message });
+						report.errors.push(listed(failure, job.txid));
 						this.options.onError?.(channelId, failure);
 					}
 				});
@@ -1060,7 +1151,7 @@ export class AssetRecoveryService {
 			await Promise.all(jobs.map(run));
 		} catch (error) {
 			const failure = errorOf(error);
-			report.errors.push({ message: failure.message });
+			report.errors.push(listed(failure));
 			this.options.onError?.(channelId, failure);
 		}
 		return report;

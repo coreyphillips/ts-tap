@@ -351,3 +351,212 @@ describe('a revoked commitment of the peer that reached the chain', () => {
 		expect(sweep(true)).to.contain('remote basepoints are unavailable');
 	});
 });
+
+describe('a channel the engine reports closed twice, or by a transaction the wallet holds no record for', () => {
+	const { OUR_COMMITMENT, COOPERATIVE_CLOSE } = native.chain.CommitmentType;
+	const NUMBER = 3n;
+	const idOf = (tx: proof.MsgTx): string =>
+		Buffer.from(proof.txid(tx)).reverse().toString('hex');
+	/** The commitment this wallet published, and the cooperative close: both spend the funding. */
+	const FORCED = FUNDED.anchorTx;
+	const COOPERATIVE: proof.MsgTx = {
+		...FUNDED.anchorTx,
+		lockTime: FUNDED.anchorTx.lockTime + 1
+	};
+	const VIEW = tapchannelmsg.encodeCommitment({
+		localAssets: [
+			{
+				assetId: asset.assetId(FUNDED.asset),
+				amount: FUNDED.asset.amount,
+				proof: FUNDED
+			}
+		],
+		remoteAssets: [],
+		outgoingHtlcAssets: new Map(),
+		incomingHtlcAssets: new Map(),
+		auxLeaves: {
+			outgoingHtlcLeaves: new Map(),
+			incomingHtlcLeaves: new Map()
+		},
+		stxo: true,
+		spender: true
+	});
+	const forced = {
+		commitmentType: OUR_COMMITMENT,
+		txid: idOf(FORCED),
+		blockHeight: 120,
+		commitmentNumber: NUMBER
+	};
+	const cooperative = {
+		commitmentType: COOPERATIVE_CLOSE,
+		txid: idOf(COOPERATIVE),
+		blockHeight: 121,
+		commitmentNumber: NUMBER,
+		cooperativeTxHex: proof.encodeTx(COOPERATIVE).toString('hex')
+	};
+	type Job = Record<string, unknown>;
+	const rig = (): {
+		service: AssetRecoveryService;
+		channelId: Buffer;
+		/** What the engine's monitor says of the channel. */
+		seen: { broadcast?: unknown };
+		aux: Record<string, unknown>;
+		put: (key: string, value: unknown) => void;
+		jobs: () => Job[];
+		errors: Error[];
+	} => {
+		const backend = fakeBackend();
+		const store = entry.lightningStore(backend, 'tap/ln/');
+		const channel = fakeChannel(1, PEER);
+		const aux = channel.state.auxiliaryState as Record<string, unknown>;
+		Object.assign(aux, {
+			localCommitments: new Map([[NUMBER, { customData: VIEW }]]),
+			remoteCommitments: new Map()
+		});
+		const seen: { broadcast?: unknown } = {};
+		const errors: Error[] = [];
+		const service = new AssetRecoveryService({
+			store,
+			node: {
+				getRawChannel: (id: Buffer): unknown =>
+					id.equals(channel.info.channelId)
+						? { getFullState: () => channel.state }
+						: undefined,
+				getChannelMonitorState: (): unknown =>
+					seen.broadcast
+						? { commitmentBroadcast: seen.broadcast, trackedOutputs: [] }
+						: undefined,
+				listChannels: (): unknown[] => [{ channelId: channel.info.channelId }]
+			},
+			chain: {
+				// The cooperative close confirms. The commitment never does.
+				waitForConfirmation: (tx: proof.MsgTx): Promise<unknown> =>
+					idOf(tx) === idOf(COOPERATIVE)
+						? Promise.resolve({
+								header: {
+									version: 0,
+									prevBlock: Buffer.alloc(32),
+									merkleRoot: proof.txid(COOPERATIVE),
+									timestamp: 0,
+									bits: 0,
+									nonce: 0
+								},
+								height: 121,
+								txMerkleProof: { nodes: [], bits: [] }
+							})
+						: new Promise(() => undefined),
+				verifyHeader: async (): Promise<void> => undefined
+			},
+			verifier: {},
+			onError: (_id: Buffer, error: Error): void => {
+				errors.push(error);
+			}
+		} as never);
+		return {
+			service,
+			channelId: channel.info.channelId,
+			seen,
+			aux,
+			put: (key, value): void =>
+				store.transaction((tx) => tx.put(ROWS + key, JSON.stringify(value))),
+			jobs: () =>
+				store
+					.transaction((tx) =>
+						tx.keys(ROWS + 'job/').map((key) => tx.get(key) ?? 'null')
+					)
+					.map((row) => JSON.parse(row) as Job),
+			errors
+		};
+	};
+
+	it('takes the same close reported twice as one, and a second close of the channel as a second transaction to wait for', async () => {
+		const made = rig();
+		made.seen.broadcast = forced;
+		await made.service.recover(made.channelId);
+		await made.service.recover(made.channelId);
+		expect(made.jobs()).to.have.length(1);
+		expect(made.jobs()[0]).to.include({
+			kind: 'commitment',
+			txid: idOf(FORCED),
+			status: 'pending'
+		});
+		// The cooperative transaction confirmed instead, and the engine
+		// holds what the provider answered for it.
+		made.aux.closeTransactions = new Map([[idOf(COOPERATIVE), VIEW]]);
+		made.seen.broadcast = cooperative;
+		await made.service.recover(made.channelId);
+		await made.service.recover(made.channelId);
+		expect(
+			made
+				.jobs()
+				.map((job) => job.txid)
+				.sort()
+		).to.deep.equal([idOf(FORCED), idOf(COOPERATIVE)].sort());
+		expect(made.errors.map(String).join('; ')).to.not.contain(
+			'ERR_BEIGNET_LN_CLOSE_UNKNOWN'
+		);
+	});
+
+	it('says by code which transaction closed a channel it holds no asset record for, and keeps what it had on record', async () => {
+		const made = rig();
+		made.seen.broadcast = forced;
+		await made.service.recover(made.channelId);
+		made.errors.length = 0;
+		// Reported again as closed by a transaction no payload was kept for.
+		made.seen.broadcast = cooperative;
+		const report = await made.service.recover(made.channelId);
+		const said = report.errors.find(
+			(error) => error.code === 'ERR_BEIGNET_LN_CLOSE_UNKNOWN'
+		);
+		expect(said?.message).to.contain(idOf(COOPERATIVE));
+		const heard = made.errors.find(
+			(error) =>
+				(error as { code?: string }).code === 'ERR_BEIGNET_LN_CLOSE_UNKNOWN'
+		) as (Error & { details?: Record<string, unknown> }) | undefined;
+		expect(heard?.details).to.deep.equal({
+			channelId: made.channelId.toString('hex'),
+			txid: idOf(COOPERATIVE)
+		});
+		expect(made.jobs()).to.have.length(1);
+		expect(made.jobs()[0]).to.include({ txid: idOf(FORCED) });
+	});
+
+	it('ends the wait for a commitment once the cooperative close that spends the same funding confirmed, and does not take it up again', async () => {
+		const made = rig();
+		const id = made.channelId.toString('hex');
+		const job = (tx: proof.MsgTx): Job => ({
+			version: 1,
+			channelId: id,
+			txid: idOf(tx),
+			transaction: proof.encodeTx(tx).toString('hex'),
+			kind: 'commitment',
+			customData: VIEW.toString('hex'),
+			status: 'pending',
+			outputs: [],
+			attempts: 0
+		});
+		made.put(`channel/${id}`, {
+			version: 1,
+			channelId: id,
+			fundingKeys: ['none']
+		});
+		made.put(`job/${id}/${idOf(FORCED)}`, job(FORCED));
+		made.put(`job/${id}/${idOf(COOPERATIVE)}`, job(COOPERATIVE));
+		const of = (hash: string): Job =>
+			made.jobs().find((stored) => stored.txid === hash)!;
+		// The commitment's wait would never end by itself: the report comes
+		// back because it was ended.
+		const report = await made.service.recover(made.channelId);
+		expect(report.superseded).to.deep.equal([idOf(FORCED)]);
+		expect(of(idOf(FORCED))).to.include({
+			status: 'superseded',
+			replacement: idOf(COOPERATIVE)
+		});
+		expect(of(idOf(COOPERATIVE)).status).to.not.equal('superseded');
+		// The engine still reports the commitment it published.
+		made.seen.broadcast = forced;
+		const again = await made.service.recover(made.channelId);
+		expect(again.superseded).to.include(idOf(FORCED));
+		expect(of(idOf(FORCED)).status).to.equal('superseded');
+	});
+});

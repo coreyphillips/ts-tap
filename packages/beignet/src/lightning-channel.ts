@@ -162,9 +162,49 @@ export const p2trKey = (internalKey: Buffer): Buffer => {
 	return Buffer.concat([Buffer.from([0x51, 0x20]), key.subarray(1)]);
 };
 
+/** Why the provider refuses a step of a cooperative close: `details.reason`. */
+export type AssetCloseRefusal =
+	| 'peer-shutdown'
+	| 'own-shutdown'
+	| 'payout'
+	| 'anchor-unfunded'
+	| 'pending-htlcs'
+	| 'state';
+export interface AssetChannelProviderOptions {
+	/**
+	 * Hears each refusal of a close step once for a channel and reason, as
+	 * a `TapError` with `ERR_BEIGNET_LN_CLOSE`. The engine is answered all
+	 * the same: this is for the host to show.
+	 */
+	onCloseRefused?: (error: TapError) => void;
+}
+const xOnly = (key: Buffer): string =>
+	key.subarray(key.length - 32).toString('hex');
+/** Whether a peer's close destination names a key of this wallet's own. */
+const namesOwn = (
+	own: cmsg.AuxShutdownMsg,
+	theirs: cmsg.AuxShutdownMsg
+): boolean => {
+	const mine = new Set(
+		[own.btcInternalKey, own.assetInternalKey, ...own.scriptKeys.values()].map(
+			xOnly
+		)
+	);
+	return [
+		theirs.btcInternalKey,
+		theirs.assetInternalKey,
+		...theirs.scriptKeys.values()
+	].some((key) => mine.has(xOnly(key)));
+};
+
 /** Actual Taproot Asset commitments inside Beignet's Bitcoin channels. */
 export class AssetChannelProvider implements AuxiliaryProvider {
-	constructor(readonly chainParamsHrp: string) {
+	/** The refusals of a close that were said, by channel and reason. */
+	private readonly refusals = new Set<string>();
+	constructor(
+		readonly chainParamsHrp: string,
+		private readonly options: AssetChannelProviderOptions = {}
+	) {
 		if (!['tapbc', 'taptb', 'taprt'].includes(chainParamsHrp))
 			throw new TapError(
 				BeignetLightningErrorCode.Channel,
@@ -517,6 +557,46 @@ export class AssetChannelProvider implements AuxiliaryProvider {
 		});
 	}
 
+	/**
+	 * A refusal of a close step: the error the engine is answered with, said
+	 * to the host once for the channel and the reason.
+	 */
+	private closeRefused(
+		state: Readonly<State>,
+		reason: AssetCloseRefusal,
+		message: string,
+		more: { cause?: unknown; details?: Record<string, unknown> } = {}
+	): TapError {
+		const channelId = state.channelId
+			? Buffer.from(state.channelId).toString('hex')
+			: undefined;
+		const error = new TapError(BeignetLightningErrorCode.Close, message, {
+			...(more.cause === undefined ? {} : { cause: more.cause }),
+			details: {
+				reason,
+				permanent: reason !== 'pending-htlcs',
+				...(channelId ? { channelId } : {}),
+				...more.details
+			}
+		});
+		const key = `${channelId}:${reason}`;
+		if (!this.refusals.has(key)) {
+			this.refusals.add(key);
+			try {
+				this.options.onCloseRefused?.(error);
+			} catch {
+				// What the host does with it cannot change the answer.
+			}
+		}
+		return error;
+	}
+
+	/**
+	 * Where this wallet is paid when the channel closes. A function of what
+	 * the channel was opened with and stores, and of nothing else: asked
+	 * again, in this process or the next, it answers the same. The script
+	 * the engine would pay to otherwise is not used.
+	 */
 	prepareShutdown(state: State): {
 		scriptPubkey: Buffer;
 		customRecords: CustomRecords;
@@ -540,7 +620,23 @@ export class AssetChannelProvider implements AuxiliaryProvider {
 			);
 			if (!p2trKey(destination.btcInternalKey).equals(remote.scriptPubkey))
 				return false;
-			const ids = funding(state).channel.fundedAssets.map((output) =>
+			const data = funding(state);
+			// A peer that names this wallet's close script as its own, or
+			// one of this wallet's keys, leaves no telling the two sides of
+			// the close apart. Whatever the engine would make of that, it
+			// is refused here.
+			if (
+				remote.scriptPubkey.equals(p2trKey(data.destination.btcInternalKey)) ||
+				namesOwn(data.destination, destination)
+			) {
+				this.closeRefused(
+					state,
+					'peer-shutdown',
+					"the peer's shutdown names this wallet's own close script or keys"
+				);
+				return false;
+			}
+			const ids = data.channel.fundedAssets.map((output) =>
 				output.assetId.toString('hex')
 			);
 			return ids.every((id) => destination.scriptKeys.has(id));
@@ -559,7 +655,36 @@ export class AssetChannelProvider implements AuxiliaryProvider {
 			.filter((amount) => amount > 0n)
 			.map(() => 34);
 	}
+	/**
+	 * The whole layout of the closing transaction: every output, with its
+	 * value, its script and whose it is. Made from the balances of the
+	 * channel, the fee and the two shutdowns on record, and from nothing of
+	 * the transaction or the output indexes the engine hands in. Checked
+	 * before it is answered: this wallet is paid its balance, to its own
+	 * scripts. A refusal is an `ERR_BEIGNET_LN_CLOSE` with its reason.
+	 */
 	buildClose(context: IAuxiliaryCloseContext): IAuxiliaryCloseResult {
+		try {
+			return this.closeOf(context);
+		} catch (error) {
+			if (
+				error instanceof TapError &&
+				error.code === BeignetLightningErrorCode.Close
+			)
+				throw error;
+			// Anything else is of the channel's own state, and reads the
+			// same at the next ask.
+			throw this.closeRefused(
+				context.state,
+				'state',
+				`the close cannot be built from what the channel stores: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+				{ cause: error }
+			);
+		}
+	}
+	private closeOf(context: IAuxiliaryCloseContext): IAuxiliaryCloseResult {
 		const { state } = context;
 		const data = funding(state);
 		const auxiliary = state.auxiliaryState!;
@@ -580,6 +705,84 @@ export class AssetChannelProvider implements AuxiliaryProvider {
 		const remote = cmsg.decodeAuxShutdownMsg(
 			recordsToBytes(auxiliary.remoteShutdownRecords)
 		);
+		const own = p2trKey(data.destination.btcInternalKey);
+		// This wallet is paid where the channel was opened to pay it,
+		// whatever the state handed in says its shutdown was.
+		if (
+			!cmsg
+				.encodeAuxShutdownMsg(local)
+				.equals(cmsg.encodeAuxShutdownMsg(data.destination)) ||
+			(state.localShutdownScript?.length &&
+				!state.localShutdownScript.equals(own))
+		)
+			throw this.closeRefused(
+				state,
+				'own-shutdown',
+				'the shutdown on record for this wallet is not the destination the channel was opened with'
+			);
+		// The peer is paid to a script of its own, which its records give
+		// the key for.
+		if (
+			namesOwn(data.destination, remote) ||
+			(state.remoteShutdownScript?.length &&
+				!state.remoteShutdownScript.equals(p2trKey(remote.btcInternalKey)))
+		)
+			throw this.closeRefused(
+				state,
+				'peer-shutdown',
+				"the peer's shutdown names this wallet's own close script or keys, or a script its records give no key for"
+			);
+		// Each side is paid its balance of the channel, and one of them pays
+		// the fee. Nothing is read from the engine's transaction or from the
+		// output indexes it found there.
+		const fee = context.feeSatoshis;
+		const localBalance = state.localBalanceMsat / 1000n;
+		const remoteBalance = state.remoteBalanceMsat / 1000n;
+		if (
+			fee < 0n ||
+			!(
+				(context.localAmount === localBalance - fee &&
+					context.remoteAmount === remoteBalance) ||
+				(context.localAmount === localBalance &&
+					context.remoteAmount === remoteBalance - fee)
+			)
+		)
+			throw this.closeRefused(
+				state,
+				'payout',
+				'the amounts of the close are not the balances of the channel less its fee'
+			);
+		const units = (assets: readonly cmsg.AssetOutput[]): bigint =>
+			assets.reduce((sum, output) => sum + output.amount, 0n);
+		if (
+			units(commitment.localAssets) !== auxiliary.localBalance ||
+			units(commitment.remoteAssets) !== auxiliary.remoteBalance
+		)
+			throw this.closeRefused(
+				state,
+				'payout',
+				'the units of the signed commitment are not the asset balances of the channel'
+			);
+		if (
+			commitment.incomingHtlcAssets.size ||
+			commitment.outgoingHtlcAssets.size
+		)
+			throw this.closeRefused(
+				state,
+				'pending-htlcs',
+				'asset HTLCs of the channel have not ended yet'
+			);
+		for (const [side, assets, amount] of [
+			['local', commitment.localAssets, context.localAmount],
+			['remote', commitment.remoteAssets, context.remoteAmount]
+		] as const)
+			if (assets.length && amount < tapchannel.TAPROOT_DUST_SATS)
+				throw this.closeRefused(
+					state,
+					'anchor-unfunded',
+					`the ${side} side holds units and, after the fee, less Bitcoin than the output that carries them must hold`,
+					{ details: { side, satoshis: amount } }
+				);
 
 		const close = tapchannel.buildCooperativeCloseLayout({
 			fundingProofs: data.channel.fundedAssets.map((output) => output.proof),
@@ -609,6 +812,35 @@ export class AssetChannelProvider implements AuxiliaryProvider {
 				index === close.localAssetOutputIndex ||
 				index === close.remoteAssetOutputIndex
 		}));
+		// What the answer pays this wallet, read back from the answer: all
+		// of its amount when it holds units, its amount or nothing when it
+		// holds none, and its Bitcoin to its own script and no other.
+		const mine = outputs.filter((output) => output.side === 'local');
+		const paid = mine.reduce((sum, output) => sum + output.value, 0n);
+		const dust =
+			context.localDustLimit >= tapchannel.TAPROOT_DUST_SATS
+				? context.localDustLimit
+				: tapchannel.TAPROOT_DUST_SATS - 1n;
+		if (
+			outputs.some(
+				(output) =>
+					!output.asset &&
+					output.script.equals(own) !== (output.side === 'local')
+			) ||
+			mine.filter((output) => output.asset).length !==
+				(commitment.localAssets.length ? 1 : 0) ||
+			(paid !== context.localAmount &&
+				!(
+					paid === 0n &&
+					!commitment.localAssets.length &&
+					context.localAmount <= dust
+				))
+		)
+			throw this.closeRefused(
+				state,
+				'payout',
+				'the close would not pay this wallet what the channel owes it'
+			);
 
 		const outputScripts = new Map(
 			close.allocations.map((allocation) => [

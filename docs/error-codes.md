@@ -137,6 +137,8 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_BEIGNET_LN_FUNDING` | `Funding` | A step of a channel open cannot be taken. |
 | `ERR_BEIGNET_LN_PAYMENT` | `Payment` | An asset payment or invoice cannot be made as asked. |
 | `ERR_BEIGNET_LN_RECOVERY` | `Recovery` | The assets of a closed channel cannot be brought back yet. |
+| `ERR_BEIGNET_LN_CLOSE` | `Close` | The wallet refuses a step of a cooperative close, and signs nothing for it. `details.reason` says why: `peer-shutdown` (the peer's shutdown names this wallet's own close script or keys, or a script its records give no key for), `own-shutdown` (the shutdown on record for this wallet is not the destination the channel was opened with), `payout` (the close would not pay each side its balance of the channel, less the fee for one of them), `anchor-unfunded` (a side that holds units has, after the fee, less than the 330 satoshis its asset output must hold), `pending-htlcs` (asset HTLCs have not ended) and `state` (the close cannot be built from what the channel stores). `details.permanent` is false only for `pending-htlcs`; the others read the same however often the engine asks, `anchor-unfunded` for as long as the fee and the balances stay. `details.channelId` names the channel. A close that is refused for good ends by force. |
+| `ERR_BEIGNET_LN_CLOSE_UNKNOWN` | `CloseUnknown` | A channel was closed cooperatively by a transaction this wallet holds no asset record for, and the record could not be made again from what the channel stores: the units this wallet had in the channel cannot be proven from here. `details.txid` names the transaction and `details.channelId` the channel. |
 
 ## commitment
 

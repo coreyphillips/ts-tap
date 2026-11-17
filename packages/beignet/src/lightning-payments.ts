@@ -362,7 +362,9 @@ export class AssetPayments {
 		this.sent = new SentPayments(options.store);
 		this.quotes = new lightning.QuoteBook(options.store, { now: this.now });
 		this.invoices = new lightning.AssetInvoiceBook(options.store);
-		this.provider = new AssetChannelProvider(options.chainParamsHrp);
+		this.provider = new AssetChannelProvider(options.chainParamsHrp, {
+			onCloseRefused: (error): void => options.onError?.(error)
+		});
 		this.hooks = {
 			provider: this.provider,
 			initCustomRecords: lightning.nativeAssetFeatures(),
