@@ -5,6 +5,14 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, an import over a funding input: a proof import no
+  longer marks a record spent because its anchor is spent on chain when
+  the record is reserved. A parcel or a channel funding that reserved it is
+  spending that anchor and records the spend itself, as
+  `Freighter.reconcile()` already leaves such an anchor. On testnet4 a
+  close's recovery brought the funder's re-mined output back after the
+  next funding had spent it, and the record became spent while that
+  funding still held it.
 - Asset Lightning, a reorg under a funding input: a funding whose input
   proof names a block that left the best chain now confirms. On testnet4 a
   cooperative close confirmed, its block was replaced at the same height

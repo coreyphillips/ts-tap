@@ -2143,7 +2143,11 @@ export class Freighter {
 	}
 	/**
 	 * Verifies in full before writing anything, outside the wallet lock so
-	 * sends are not held up. Unknown ownership imports as watch-only.
+	 * sends are not held up. Unknown ownership imports as watch-only. A
+	 * record whose anchor is spent on chain is stored spent, unless the
+	 * stored record is reserved: then a parcel or a channel funding is
+	 * spending that anchor and records the spend itself, as reconcile()
+	 * leaves it, and the record stays unspent and reserved.
 	 */
 	async importProof(
 		bytes: Buffer,
@@ -2194,6 +2198,8 @@ export class Freighter {
 	): Promise<OwnedAssetRecord> {
 		const locator = locatorOf(p);
 		const prior = await this.asset(locator);
+		// Whoever reserved it spends the anchor and marks the record spent.
+		const reserved = !prior?.spent && prior?.reservedBy !== undefined;
 		const scriptKeyDescriptor = ownership
 			? keyRecord(ownership.scriptKey)
 			: prior?.scriptKeyDescriptor;
@@ -2209,7 +2215,10 @@ export class Freighter {
 			asset: hex(encodeAsset(p.asset)),
 			watchOnly: ownership ? false : (prior?.watchOnly ?? true),
 			spent:
-				!unspent || prior?.spent || isBurn(p.asset) || isUnSpendable(p.asset),
+				!!prior?.spent ||
+				isBurn(p.asset) ||
+				isUnSpendable(p.asset) ||
+				(!unspent && !reserved),
 			...(ownership
 				? {
 						scriptKeyDescriptor: keyRecord(ownership.scriptKey),
@@ -2234,7 +2243,7 @@ export class Freighter {
 			locator.anchorOutPoint
 		);
 		await this.stores.assets.putAsset({ ...prior, ...record });
-		if (ownership && !record.spent)
+		if (ownership && !record.spent && unspent)
 			await this.cfg.wallet.protectAnchor?.(record.anchorOutPoint);
 		return record;
 	}
