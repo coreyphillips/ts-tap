@@ -86,6 +86,10 @@ interface EngineNode {
 	getRawChannel(channelId: Buffer): RawChannel | undefined;
 	createInvoice(request: Record<string, unknown>): unknown;
 	listHoldInvoices(): { paymentHash: string; state: string }[];
+	/** Hands over the preimage of an HTLC a hold invoice holds. */
+	settleHeldHtlc(paymentHash: Buffer, preimage?: Buffer): boolean;
+	/** Gives up what a hold invoice holds. */
+	cancelHoldInvoice(paymentHash: Buffer): unknown;
 }
 
 /** The engine's database, as far as the rows of this entry need it. */
@@ -539,9 +543,11 @@ const payHeld = async (
 	to: Host,
 	channelId: Buffer,
 	named: Named,
-	amount: bigint
+	amount: bigint,
+	// Kept by a caller that means to settle. Nobody knows it otherwise.
+	preimage: Buffer = randomBytes(32)
 ): Promise<Buffer> => {
-	const paymentHash = createHash('sha256').update(randomBytes(32)).digest();
+	const paymentHash = createHash('sha256').update(preimage).digest();
 	const quoted = await to.service.quoteInvoice({
 		asset: named,
 		amount,
@@ -842,10 +848,12 @@ const main = async (): Promise<void> => {
 			});
 			// The 40 units in flight come back to alice when the HTLC times out:
 			// bob was never given the preimage.
-			await recovered('force close and sweeps', second.channelId, groupedId, [
-				[alice, GROUPED_UNITS - 50n],
-				[bob, 50n]
-			]);
+			await timed('force close, the HTLC claimed by timeout, and sweeps', () =>
+				recovered('force close and sweeps', second.channelId, groupedId, [
+					[alice, GROUPED_UNITS - 50n],
+					[bob, 50n]
+				])
+			);
 			await verifiedByTapd(alice, groupedId);
 			assert.equal(await verifiedByTapd(bob, groupedId), 1);
 			console.log(
@@ -868,17 +876,118 @@ const main = async (): Promise<void> => {
 			plan.commitmentTx.toString('hex')
 		]);
 		// Everything in the channel is alice's now, bob's 40 included.
-		await recovered(
-			'justice for the revoked commitment',
-			third.channelId,
-			assetId,
-			[[alice, before + CHANNEL_UNITS]]
+		await timed('justice for the revoked commitment', () =>
+			recovered(
+				'justice for the revoked commitment',
+				third.channelId,
+				assetId,
+				[[alice, before + CHANNEL_UNITS]]
+			)
 		);
 		await verifiedByTapd(alice, assetId);
 		assert.equal(await assetBalance(bob, assetId), bobHeld);
 		console.log(
 			`6. The revoked commitment ${breach} was punished, and tapd verified the proofs.`
 		);
+
+		// 7. A channel force closed with an HTLC in flight that its payee
+		// claims on the chain. Bob holds the HTLC of an invoice whose
+		// preimage he knows. Alice closes on her own commitment, and bob
+		// settles: the 40 units are his by a spend of the HTLC output, which
+		// his fee coins pay for.
+		{
+			const aliceHad = await assetBalance(alice, assetId);
+			const bobHad = await assetBalance(bob, assetId);
+			const fourth = await timed('open, for a claim by preimage', () =>
+				open(alice, bob, assetId)
+			);
+			await pay(alice, bob, fourth.channelId, { assetId }, 100n);
+			const preimage = randomBytes(32);
+			const hash = await payHeld(
+				alice,
+				bob,
+				fourth.channelId,
+				{ assetId },
+				40n,
+				preimage
+			);
+			await alice.service.closeChannel({
+				channelId: fourth.channelId,
+				force: true
+			});
+			assert.equal(
+				bob.node.settleHeldHtlc(hash, preimage),
+				true,
+				'bob could not settle the HTLC he held'
+			);
+			await timed('force close, and the HTLC claimed by its preimage', () =>
+				recovered(
+					'force close and the claim by preimage',
+					fourth.channelId,
+					assetId,
+					[
+						[alice, aliceHad - 140n],
+						[bob, bobHad + 140n]
+					]
+				)
+			);
+			await verifiedByTapd(alice, assetId);
+			await verifiedByTapd(bob, assetId);
+			console.log(
+				'7. Force close with an HTLC in flight: its payee claimed it on chain by the preimage, and tapd verified the proofs.'
+			);
+		}
+
+		// 8. A revoked commitment with an HTLC output is punished, the HTLC
+		// output included. Bob keeps the commitment in which he holds 100
+		// units and 40 more are in flight to him, then gives the HTLC up,
+		// which revokes it.
+		{
+			const bobHad = await assetBalance(bob, assetId);
+			const fifth = await timed(
+				'open, for a revoked commitment with an HTLC',
+				() => open(alice, bob, assetId)
+			);
+			await pay(alice, bob, fifth.channelId, { assetId }, 100n);
+			const held = await payHeld(alice, bob, fifth.channelId, { assetId }, 40n);
+			const kept = bob.node.getRawChannel(fifth.channelId)!;
+			const old = kept.prepareForceClose(kept.getSigner());
+			assert(old.commitmentTx, `no commitment to keep: ${old.error}`);
+			bob.node.cancelHoldInvoice(held);
+			await until('the HTLC bob gave up is gone from both sides', () =>
+				[alice, bob].every((host) => {
+					const channel = host.node.getRawChannel(fifth.channelId)!;
+					return (
+						![...channel.getFullState().htlcs.values()].some(
+							(htlc) => htlc.auxiliaryAmount === 40n
+						) &&
+						!channel.isAwaitingRemoteRevocation() &&
+						!channel.getFullState().needsCommitment
+					);
+				})
+			);
+			const had = await assetBalance(alice, assetId);
+			const spent = await bitcoin<string>('sendrawtransaction', [
+				old.commitmentTx.toString('hex')
+			]);
+			// Everything in the channel is alice's: her own 860, bob's 100
+			// and the 40 of the HTLC output.
+			await timed(
+				'justice for the revoked commitment and its HTLC output',
+				() =>
+					recovered(
+						'justice for the revoked commitment and its HTLC output',
+						fifth.channelId,
+						assetId,
+						[[alice, had + CHANNEL_UNITS]]
+					)
+			);
+			await verifiedByTapd(alice, assetId);
+			assert.equal(await assetBalance(bob, assetId), bobHad);
+			console.log(
+				`8. The revoked commitment ${spent}, with an HTLC output, was punished, the HTLC output included, and tapd verified the proofs.`
+			);
+		}
 
 		assert.equal(
 			(await assetBalance(alice, assetId)) + (await assetBalance(bob, assetId)),
