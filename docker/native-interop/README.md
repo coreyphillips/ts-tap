@@ -14,6 +14,30 @@
 > `scripts/lightning-native-tapd.sh` does not exist here, and the results
 > in the tables are those of the earlier branch.
 
+> **Lightning Terminal v0.17.11.** `NATIVE_INTEROP_PEER=litd npm run
+> regtest:lightning:upstream` runs the same example against
+> `lightninglabs/lightning-terminal:v0.17.11` as published (lnd
+> v0.21.8-beta and tapd from taproot-assets v0.8.8), pinned by the digest of
+> its multi-arch index, with only `native-interop-client` added
+> (`Dockerfile.litd`, built in the v0.8.8 tree) and the flags of
+> `compose.litd.yml` (project `ts-tap-native-interop-litd`). litd checks
+> macaroons and cannot be told not to, so lncli, tapcli and the client are
+> given lnd's and tapd's admin macaroons (`-macaroon` or
+> `NATIVE_INTEROP_MACAROON` for the client). On Beignet 0.43.0 as
+> published it passed whole twice, each time on a fresh stack. litd sends
+> asset features `00 01 2a` (bits 1, 3 and 5) and neither bit 6 nor 7, so
+> the wallet opens and accepts a channel with it only with
+> `assumeNegotiatedChannelConfig` for its key; it then signed the wallet's
+> first commitment, derived from the negotiated configs. After the wallet's
+> force close litd swept its own share by itself in both runs. tapd refused
+> every fee bump lnd made of that sweep before broadcast: v0.8.8 in its
+> porter's proof check (`invalid inclusion proof`, output index 0), the
+> peer at `0ab6c01c` too, in its aux sweeper (`unable to find asset sweep
+> output in sweep tx`, in a run of the default profile the same day). In
+> one litd run the first sweep confirmed; in the other, as in that default
+> run, a later sweep took the share, 57 blocks after the close (60 for
+> the default peer).
+
 
 This isolated regtest project runs Bitcoin Core, Electrs and the upstream Taproot Assets integration harness. The harness embeds LND and installs the real asset funding, commitment, signing, traffic shaping, close and sweep hooks. A standalone tapd connected to an ordinary LND process cannot run this channel test.
 

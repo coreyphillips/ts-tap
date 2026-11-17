@@ -1250,6 +1250,16 @@ as published it passes whole against the unmodified peer at taproot-assets
 and a force close, every unit accounted for. The other profiles
 `docker/native-interop/README.md` describes are not carried over.
 
+`NATIVE_INTEROP_PEER=litd` runs the same example against Lightning
+Terminal v0.17.11 as published (lnd v0.21.8-beta, taproot-assets v0.8.8),
+with `assumeNegotiatedChannelConfig` for its key: it sets neither bit 6 nor
+bit 7. On Beignet 0.43.0 as published it passed whole twice, each on a
+fresh stack. After the wallet's force close litd swept its own share by
+itself in both runs. tapd refused every fee bump lnd made of that sweep
+before broadcast, v0.8.8 in its porter's proof check and the peer at
+`0ab6c01c` in its aux sweeper; where the first sweep did not confirm, a
+later one took the share.
+
 What such a peer needs beyond a Beignet peer:
 
 - Its graph has to hold the channel, with this node's policy on it, before
