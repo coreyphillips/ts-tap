@@ -807,6 +807,35 @@ signature, unless the engine can be made to drop the open first
 transaction would publish it the moment the peer signs. Such an open can
 be given up once the engine has dropped it.
 
+An open that ended (`phase` is `cancelled`, `rejected` or `failed`) names
+why in `reasonCode`, one of the frozen list `ASSET_OPEN_ENDED_REASONS`
+(type `AssetOpenEndedReason`), so that a host can give each one a sentence
+of its own; `error` keeps the library's words, for a log. An open that is
+not over has no `reasonCode`. The set is closed:
+
+- `CANCELLED`: this wallet gave the open up (`cancelChannel`).
+- `PEER_REFUSED`: the peer turned the channel down when it was proposed.
+- `POLICY_REFUSED`: this wallet's own policy turned it down
+  (`acceptIncoming`, `validateAcceptedChannel`).
+- `PEER_ENDED`: the peer ended its side of an open it had agreed to.
+- `TERMS_EXPIRED`: the terms ran out before anything bound the open.
+- `INTERRUPTED_BEFORE_SIGNED`: the engine lost an open of this wallet's
+  before the peer signed, as a restart makes it.
+- `ENGINE_DROPPED`: the engine dropped an open the peer began before the
+  peer funded it.
+- `NEVER_FUNDED`: the funding of an open the peer began never reached the
+  chain.
+- `FUNDING_INVALID`: a funding message of the peer did not pass this
+  wallet's checks.
+- `FUNDING_FAILED`: this wallet's own step of the open failed: a fee above
+  `maxFee`, inputs the node cannot be shown, a fee policy the engine
+  refused, or a failure before the peer was asked.
+- `FUNDING_CONFLICT`: a signed funding was proven unable to confirm (see
+  below).
+
+Each but the last ends the open before its point of no return, with
+nothing signed that anybody could publish and what it set aside released.
+
 The engine is shown the funding transaction without a witness, with the
 script each input spends, and keeps and publishes nothing of it. This
 wallet publishes the transaction itself once the engine reports the

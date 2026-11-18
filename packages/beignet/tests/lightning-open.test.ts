@@ -3,6 +3,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { Psbt } from 'bitcoinjs-lib';
 import { asset, lightning, proof } from 'ts-tap';
+import * as entry from '../src/lightning';
 import type { AssetLightningEvent } from '../src/lightning';
 import {
 	isWitnessProgram,
@@ -23,6 +24,7 @@ import {
 
 const PEER = KEY.toString('hex');
 const ID = Buffer.alloc(32, 0x42);
+const PEER_ID = ID.toString('hex');
 const ASSET = Buffer.alloc(32, 0x11);
 /** Any transaction: what matters is that the wallet flow holds a signed one. */
 const SIGNED: proof.MsgTx = {
@@ -1669,6 +1671,170 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 			await settle();
 			expect(made.flow!.givenUp).to.equal(undefined);
 			expect(made.service.channels()).to.have.length(1);
+		});
+	});
+});
+
+describe('why an open ended, by a reason code of a closed set', () => {
+	let restore: () => void;
+	beforeEach(() => {
+		restore = withAssetEngine();
+	});
+	afterEach(() => restore());
+
+	it('is one of a frozen list the entry exports, and every open that ended carries one, from its words or what was put on record beside them', () => {
+		expect(entry.ASSET_OPEN_ENDED_REASONS).to.deep.equal([
+			'CANCELLED',
+			'PEER_REFUSED',
+			'POLICY_REFUSED',
+			'PEER_ENDED',
+			'TERMS_EXPIRED',
+			'INTERRUPTED_BEFORE_SIGNED',
+			'ENGINE_DROPPED',
+			'NEVER_FUNDED',
+			'FUNDING_INVALID',
+			'FUNDING_FAILED',
+			'FUNDING_CONFLICT'
+		]);
+		expect(Object.isFrozen(entry.ASSET_OPEN_ENDED_REASONS)).to.equal(true);
+		const cases: [boolean, string, string, boolean, string | undefined][] = [
+			[true, 'rejected', 'peer rejected asset funding', false, 'PEER_REFUSED'],
+			[
+				false,
+				'rejected',
+				'incoming funding policy rejected the proposal',
+				false,
+				'POLICY_REFUSED'
+			],
+			[true, 'failed', 'funding session expired', false, 'TERMS_EXPIRED'],
+			[false, 'failed', 'funding session expired', false, 'TERMS_EXPIRED'],
+			[
+				true,
+				'failed',
+				'the engine dropped the channel open before the peer signed',
+				true,
+				'INTERRUPTED_BEFORE_SIGNED'
+			],
+			[
+				false,
+				'failed',
+				'the engine dropped the channel open before the peer funded it',
+				true,
+				'ENGINE_DROPPED'
+			],
+			[
+				false,
+				'failed',
+				'the engine removed the channel: its funding transaction never confirmed',
+				true,
+				'NEVER_FUNDED'
+			],
+			[
+				false,
+				'failed',
+				'the engine no longer holds the channel, and its funding transaction is in neither the mempool nor the chain',
+				true,
+				'NEVER_FUNDED'
+			],
+			[
+				false,
+				'failed',
+				'the peer proposed a channel from the same inputs again',
+				true,
+				'PEER_ENDED'
+			],
+			[
+				false,
+				'failed',
+				'input proof does not verify',
+				false,
+				'FUNDING_INVALID'
+			],
+			[true, 'failed', 'the wallet has too few coins', true, 'FUNDING_FAILED'],
+			[true, 'failed', 'cancelled', true, 'CANCELLED'],
+			[true, 'rejected', 'cancelled', false, 'CANCELLED'],
+			[true, 'accepted', '', false, undefined],
+			[false, 'negotiated', '', false, undefined]
+		];
+		for (const [initiator, phase, error, givenUp, code] of cases) {
+			const made = rig();
+			made.flow = {
+				terms: { ...made.request, expiresAt: 0n, stxo: true, spender: true },
+				initiator,
+				phase,
+				...(error ? { error } : {}),
+				...(givenUp ? { givenUp } : {}),
+				fundingOutputs: []
+			};
+			const [view] = made.service.channels();
+			expect(view.reasonCode, `${phase}: ${error}`).to.equal(code);
+			if (code)
+				expect(entry.ASSET_OPEN_ENDED_REASONS).to.include(view.reasonCode);
+		}
+		// What was put on record beside other words.
+		const made = rig();
+		made.flow = {
+			terms: { ...made.request, expiresAt: 0n, stxo: true, spender: true },
+			initiator: true,
+			phase: 'failed',
+			error: 'words of the peer',
+			givenUp: true,
+			fundingOutputs: []
+		};
+		made.store.transaction((tx) =>
+			tx.put('tap/channel/v1/because/' + PEER_ID, JSON.stringify('PEER_ENDED'))
+		);
+		expect(made.service.channels()[0].reasonCode).to.equal('PEER_ENDED');
+	});
+
+	it('names a cancel, a refusal of the peer, a step of this wallet that failed, and an open the engine dropped before the peer signed', async () => {
+		const cancelled = rig();
+		const opening = rejection(cancelled.service.openChannel(cancelled.request));
+		await settle();
+		expect(await cancelled.service.cancelChannel(ID)).to.equal(true);
+		expect(await opening).to.equal('ERR_BEIGNET_LN_CANCELLED');
+		expect(cancelled.service.channels()[0]).to.deep.include({
+			phase: 'cancelled',
+			reasonCode: 'CANCELLED'
+		});
+
+		const refused = rig();
+		const asked = rejection(refused.service.openChannel(refused.request));
+		await settle();
+		refused.flow!.phase = 'rejected';
+		refused.flow!.error = 'peer rejected asset funding';
+		refused.waits.shift()!.reject(rejected('peer rejected asset funding'));
+		expect(await asked).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+		expect(refused.service.channels()[0]).to.deep.include({
+			phase: 'rejected',
+			reasonCode: 'PEER_REFUSED'
+		});
+
+		const over = rig();
+		innards(over.service).fundingWallet.fund = async (): Promise<never> => {
+			throw coded('ERR_WALLET_FEE_ABOVE_LIMIT', 'the fee is above the bound');
+		};
+		const funding = rejection(over.service.openChannel(over.request));
+		await settle();
+		await advance(over, 'accepted');
+		await advance(over, 'negotiated');
+		expect(await funding).to.equal('ERR_BEIGNET_LN_FEE_BOUND');
+		expect(over.service.channels()[0]).to.deep.include({
+			phase: 'failed',
+			error: 'the fee is above the bound',
+			reasonCode: 'FUNDING_FAILED'
+		});
+		expect(
+			over.backend.rows.get('tap/ln/tap/channel/v1/because/' + PEER_ID)
+		).to.equal(JSON.stringify('FUNDING_FAILED'));
+
+		const dropped = await handedOver();
+		dropped.engineDrops();
+		await dropped.service.resume();
+		expect(await dropped.opening).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+		expect(dropped.service.channels()[0]).to.deep.include({
+			phase: 'failed',
+			reasonCode: 'INTERRUPTED_BEFORE_SIGNED'
 		});
 	});
 });

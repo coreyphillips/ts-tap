@@ -23,6 +23,7 @@ export type {
 	AssetLightningHostOptions
 } from './lightning-host';
 export {
+	ASSET_OPEN_ENDED_REASONS,
 	ASSET_PAYMENT_REFUSALS,
 	userNodeAcceptIncoming
 } from './lightning-service';
@@ -36,6 +37,7 @@ export type {
 	AssetLightningService,
 	AssetLightningStartOptions,
 	AssetLightningWallet,
+	AssetOpenEndedReason,
 	AssetPaymentLimit,
 	AssetPaymentQuoteView,
 	AssetPaymentView,

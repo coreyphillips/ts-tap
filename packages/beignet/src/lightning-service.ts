@@ -334,6 +334,12 @@ export interface AssetChannelView {
 	 */
 	recovery: 'none' | 'pending' | 'complete';
 	error?: string;
+	/**
+	 * Why the open ended, one of `ASSET_OPEN_ENDED_REASONS`. Set on an open
+	 * that is over (`phase` is `cancelled`, `rejected` or `failed`) and on
+	 * nothing else; `error` has the library's own words.
+	 */
+	reasonCode?: AssetOpenEndedReason;
 }
 
 export interface AssetFundingQuote {
@@ -576,6 +582,73 @@ const fail = (
 ): never => refuse(code, message);
 /** The reason a flow carries when the host itself gave the open up. */
 const CANCELLED = 'cancelled';
+/**
+ * Why an open ended, as `AssetChannelView.reasonCode` names it: a closed
+ * set, so that a host can give each one a sentence of its own. The
+ * library's own words stay in `error`.
+ *
+ * - `CANCELLED`: this wallet gave the open up (`cancelChannel`).
+ * - `PEER_REFUSED`: the peer turned the channel down when it was proposed.
+ * - `POLICY_REFUSED`: this wallet's own policy turned the channel down: a
+ *   peer's proposal (`acceptIncoming`), or the terms the two nodes agreed
+ *   for it (`validateAcceptedChannel`).
+ * - `PEER_ENDED`: the peer ended its side of an open it had agreed to: its
+ *   node answered the open with an error, or it proposed a channel from the
+ *   same inputs again.
+ * - `TERMS_EXPIRED`: the terms of the open ran out before anything bound it.
+ * - `INTERRUPTED_BEFORE_SIGNED`: the engine lost an open this wallet began
+ *   before the peer signed for it, as a restart or a lost connection makes
+ *   it.
+ * - `ENGINE_DROPPED`: the engine dropped an open the peer began before the
+ *   peer funded it.
+ * - `NEVER_FUNDED`: the funding of an open the peer began never reached the
+ *   chain.
+ * - `FUNDING_INVALID`: a funding message of the peer did not pass this
+ *   wallet's checks.
+ * - `FUNDING_FAILED`: this wallet could not take its own step of the open:
+ *   its funding was refused (a fee above the bound, inputs the node cannot
+ *   be shown, a fee policy the engine refused), or failed before the peer
+ *   was asked.
+ * - `FUNDING_CONFLICT`: a funding this wallet signed was proven unable to
+ *   confirm, an input of it spent by another transaction, and given up.
+ *
+ * Each but `FUNDING_CONFLICT` ends an open before its point of no return,
+ * with nothing signed that anybody could publish and what it set aside
+ * released.
+ */
+export const ASSET_OPEN_ENDED_REASONS = Object.freeze([
+	'CANCELLED',
+	'PEER_REFUSED',
+	'POLICY_REFUSED',
+	'PEER_ENDED',
+	'TERMS_EXPIRED',
+	'INTERRUPTED_BEFORE_SIGNED',
+	'ENGINE_DROPPED',
+	'NEVER_FUNDED',
+	'FUNDING_INVALID',
+	'FUNDING_FAILED',
+	'FUNDING_CONFLICT'
+] as const);
+/** One of `ASSET_OPEN_ENDED_REASONS`. */
+export type AssetOpenEndedReason = (typeof ASSET_OPEN_ENDED_REASONS)[number];
+/** The reasons the library ends an open with in fixed words, and what each means. */
+const endedBy: Readonly<Record<string, AssetOpenEndedReason>> = {
+	[CANCELLED]: 'CANCELLED',
+	'peer rejected asset funding': 'PEER_REFUSED',
+	'incoming funding policy rejected the proposal': 'POLICY_REFUSED',
+	'funding session expired': 'TERMS_EXPIRED',
+	'the peer proposed a channel from the same inputs again': 'PEER_ENDED',
+	'the engine dropped the channel open before the peer signed':
+		'INTERRUPTED_BEFORE_SIGNED',
+	'the engine dropped the channel open before the peer funded it':
+		'ENGINE_DROPPED',
+	'the engine removed the channel: its funding transaction never confirmed':
+		'NEVER_FUNDED',
+	'the peer no longer knows the channel, and its funding transaction is in neither the mempool nor the chain':
+		'NEVER_FUNDED',
+	'the engine no longer holds the channel, and its funding transaction is in neither the mempool nor the chain':
+		'NEVER_FUNDED'
+};
 /** The phases in which the peer's commitment is on record with the flow. */
 const committedPhases: readonly lightning.FundingPhase[] = [
 	'committed',
@@ -1203,6 +1276,10 @@ export class AssetLightningService {
 			});
 		} catch (error) {
 			await this.funding.failNegotiation(id, message(error));
+			this.write(
+				'because/' + hex(id),
+				'POLICY_REFUSED' satisfies AssetOpenEndedReason
+			);
 			throw error;
 		}
 		const pubkeys = channel.getFundingPubkeys();
@@ -1662,6 +1739,13 @@ export class AssetLightningService {
 			// The ID of an open that ended is spent. Said here only when it
 			// ended here: a cancel says its own.
 			if (over && wallet?.stage === 'cancelled') this.cancelled.add(key);
+			// Ended here, and not by the controller, which keeps its own
+			// reason: this wallet's step of the open failed.
+			if (released && !cancelled && phase !== 'rejected' && phase !== 'failed')
+				this.write(
+					'because/' + key,
+					'FUNDING_FAILED' satisfies AssetOpenEndedReason
+				);
 			if (released)
 				this.announce(
 					id,
@@ -2081,9 +2165,18 @@ export class AssetLightningService {
 		}
 	}
 
-	/** Releases an open that ended before its point of no return, and says so, once. */
-	private async endUncommitted(id: Buffer, error: string): Promise<boolean> {
+	/**
+	 * Releases an open that ended before its point of no return, and says
+	 * so, once. `because` is put on record with it where the words alone do
+	 * not say which of `ASSET_OPEN_ENDED_REASONS` it is.
+	 */
+	private async endUncommitted(
+		id: Buffer,
+		error: string,
+		because?: AssetOpenEndedReason
+	): Promise<boolean> {
 		if ((await this.release(id, error)) !== 'released') return false;
+		if (because) this.write('because/' + hex(id), because);
 		this.announce(id, { error });
 		return true;
 	}
@@ -2615,7 +2708,8 @@ export class AssetLightningService {
 				// wallet that anyone could publish.
 				await this.endUncommitted(
 					id,
-					'the engine dropped the channel open before the peer signed'
+					'the engine dropped the channel open before the peer signed',
+					'INTERRUPTED_BEFORE_SIGNED'
 				);
 				return;
 			}
@@ -2858,6 +2952,40 @@ export class AssetLightningService {
 		}
 		if (wallet || flow) this.announce(pendingChannelId, { phase: 'cancelled' });
 		return true;
+	}
+
+	/**
+	 * Why an open that is over ended: the one way a signed funding ends,
+	 * a cancel, the words the controller and this service end an open with,
+	 * and what was put on record beside other words. Of an open that is
+	 * not over, nothing.
+	 */
+	private endedBecause(
+		flow: lightning.FundingSnapshot,
+		wallet: lightning.FundingWalletSnapshot | undefined,
+		past: boolean
+	): { reasonCode?: AssetOpenEndedReason } {
+		const phase = this.phaseOf(flow, wallet, past);
+		if (wallet?.abandoned !== undefined)
+			return { reasonCode: 'FUNDING_CONFLICT' };
+		if (phase === 'cancelled') return { reasonCode: 'CANCELLED' };
+		if (past || (phase !== 'rejected' && phase !== 'failed')) return {};
+		const fixed = flow.error === undefined ? undefined : endedBy[flow.error];
+		if (fixed) return { reasonCode: fixed };
+		const marked = this.row<string>(
+			'because/' + hex(flow.terms.pendingChannelId)
+		);
+		if ((ASSET_OPEN_ENDED_REASONS as readonly unknown[]).includes(marked))
+			return { reasonCode: marked as AssetOpenEndedReason };
+		// Other words than those are the controller's: a funding message of
+		// the peer it could not take, or, from an earlier version of this
+		// service, a step of this wallet's own that failed.
+		if (flow.phase === 'rejected')
+			return { reasonCode: flow.initiator ? 'PEER_REFUSED' : 'POLICY_REFUSED' };
+		return {
+			reasonCode:
+				flow.initiator && flow.givenUp ? 'FUNDING_FAILED' : 'FUNDING_INVALID'
+		};
 	}
 
 	/**
@@ -3155,7 +3283,8 @@ export class AssetLightningService {
 					info.localAssetBalance,
 					info.channelId
 				),
-				...(flow?.error ? { error: flow.error } : {})
+				...(flow?.error ? { error: flow.error } : {}),
+				...(flow ? this.endedBecause(flow, wallet, signed) : {})
 			});
 		}
 		const last = prefix + 'last/';
@@ -3279,7 +3408,8 @@ export class AssetLightningService {
 					local,
 					state?.channelId ?? undefined
 				),
-				...(flow.error ? { error: flow.error } : {})
+				...(flow.error ? { error: flow.error } : {}),
+				...this.endedBecause(flow, wallet, signed)
 			});
 		}
 		// A funding this wallet signed whose flow record is gone is still
