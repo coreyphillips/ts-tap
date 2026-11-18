@@ -409,7 +409,12 @@ default, is missing from the wallet's BTC balance. `tap.tapLockedSats()`
 returns that total, read from the stored proofs, so a wallet can show it
 beside the BTC balance. It counts only anchors holding a live asset. An
 anchor left holding just a tombstone or a burn after a full send or burn
-still holds wallet bitcoin, but is not counted.
+still holds wallet bitcoin, but is not counted. `tap.tapAnchorValues()`
+gives the same anchor by anchor: a map from each anchor's outpoint
+(`txid:index`, as `freighter.listUtxos()` names it) to the sats it holds,
+and `tapLockedSats()` is its sum. An anchor holds what its output pays,
+which is more than 1,000 sats where the output also carries the wallet's
+Bitcoin, as the sweep of a channel closed by force does.
 
 Three chain calls work around Beignet behaviour first met in 0.36.1, pass
 the adapter's tests unchanged on 0.41.0, and are marked in

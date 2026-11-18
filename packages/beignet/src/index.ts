@@ -72,6 +72,15 @@ export interface BeignetAdapter {
 	 * tombstone or a burn is not counted, though its sats are the wallet's.
 	 */
 	tapLockedSats(): Promise<bigint>;
+	/**
+	 * The satoshis each anchor output of live assets holds, by its outpoint
+	 * (`txid:index`, as `freighter.listUtxos()` names it), read from the
+	 * stored proofs: what `tapLockedSats()` adds up. An anchor holds what
+	 * its output pays, which is more than the 1,000 sats of a mint output
+	 * where the output also carries Bitcoin of the wallet's, as the sweep of
+	 * a channel closed by force does.
+	 */
+	tapAnchorValues(): Promise<Map<string, bigint>>;
 }
 
 const anchorValue = async (
@@ -199,6 +208,12 @@ export const createBeignetAdapter = (
 		groupProofResolver: options.groupProofResolver,
 		randomBytes: options.randomBytes
 	});
+	const anchorValues = async (): Promise<Map<string, bigint>> => {
+		const values = new Map<string, bigint>();
+		for (const utxo of await freighter.listUtxos())
+			values.set(utxo.outPoint, await anchorValue(stores, utxo));
+		return values;
+	};
 	return {
 		network,
 		keys,
@@ -212,10 +227,10 @@ export const createBeignetAdapter = (
 		}),
 		freighter,
 		lock,
+		tapAnchorValues: anchorValues,
 		async tapLockedSats(): Promise<bigint> {
 			let total = 0n;
-			for (const utxo of await freighter.listUtxos())
-				total += await anchorValue(stores, utxo);
+			for (const value of (await anchorValues()).values()) total += value;
 			return total;
 		}
 	};
