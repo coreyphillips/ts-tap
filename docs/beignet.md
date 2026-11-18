@@ -987,6 +987,9 @@ and takes no new payments (the engine's `reason`, `SPENDING_LIMIT_EXCEEDED`
 or `SERVICE_DRAINING`, is in the error's `details` of both), and
 `ERR_BEIGNET_LN_UNSUPPORTED` an engine that does not state how it takes the
 asset side of a payment: it is handed nothing.
+`ERR_BEIGNET_LN_PEER_OFFLINE` is the channel's peer not connected when the
+payment is asked for, which can be well after the quote was given: nothing
+is recorded or sent, and the same quote pays once the peer is back.
 `ERR_BEIGNET_LN_CARRIER_UNFUNDED` is this side of the channel without the
 Bitcoin a payment carries, though it has the units: every asset payment
 moves a few hundred satoshis to the payee's side for good. Its `details`

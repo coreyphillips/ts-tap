@@ -589,6 +589,10 @@ const codeOf = (error: unknown): unknown => (error as { code?: unknown })?.code;
 /**
  * Every code `payInvoice` rejects with. Each means that no HTLC left this
  * wallet: once a payment is handed to the engine, `payInvoice` resolves.
+ * Among them are `ERR_BEIGNET_LN_PEER_OFFLINE`, for a channel whose peer is
+ * not connected when the payment is asked for, which can be well after the
+ * quote was given, and `ERR_BEIGNET_LN_HTLC_LIMIT`, for a channel that
+ * carries as many asset HTLCs of this wallet's as the node offers at once.
  */
 export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.Unsupported,

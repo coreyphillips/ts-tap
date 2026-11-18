@@ -357,6 +357,27 @@ describe('the end of an asset HTLC, as the engine reports it', () => {
 			expect(made.row()).to.include({ status: 'pending' });
 		});
 
+		it('lists among the refusals of the entry the peer that is away when the payment is asked for, which a host maps as nothing having left', async () => {
+			expect(entry.ASSET_PAYMENT_REFUSALS).to.include.members([
+				'ERR_BEIGNET_LN_PEER_OFFLINE',
+				'ERR_BEIGNET_LN_HTLC_LIMIT'
+			]);
+			expect(new Set(entry.ASSET_PAYMENT_REFUSALS).size).to.equal(
+				entry.ASSET_PAYMENT_REFUSALS.length
+			);
+			for (const code of entry.ASSET_PAYMENT_REFUSALS)
+				expect(Object.values(E)).to.include(code);
+			// Quoted while the peer was there, paid once it had gone: refused
+			// with that code, and nothing on record.
+			const made = ready();
+			made.node.peers.splice(0);
+			const refused = await rejection(made.pay());
+			expect(refused).to.equal(E.PeerOffline);
+			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(refused);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.backend.rows.has(ROWS + 'sent/' + made.key)).to.equal(false);
+		});
+
 		it('gives the count of outcomes not taken with the refusal and in the channel list', async () => {
 			const made = ready();
 			expect(made.service.channels()[0]).to.not.have.property(
