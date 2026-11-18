@@ -2218,14 +2218,12 @@ export class AssetLightningService {
 		)
 			return;
 		const named = said.channelId;
+		const known = this.read('channel/' + hex(named));
 		const pending = this.flow(named)
 			? named
-			: (() => {
-					const known = this.read('channel/' + hex(named));
-					return known && /^[0-9a-f]{64}$/.test(known)
-						? unhex(known)
-						: undefined;
-				})();
+			: known && /^[0-9a-f]{64}$/.test(known)
+				? unhex(known)
+				: undefined;
 		if (!pending) return;
 		const told = said.message;
 		void this.peerEnded(pending, told).catch((error) =>
