@@ -333,6 +333,14 @@ export interface AssetChannelView {
 	 * asset of this wallet's is back in its on-chain records, then `complete`.
 	 */
 	recovery: 'none' | 'pending' | 'complete';
+	/**
+	 * While `recovery` is `pending` and the next transaction of it cannot
+	 * be in a block before a known height, by its own time lock: that
+	 * height. A sweep of this wallet's side of a commitment it published
+	 * waits out the channel's delay so. Nothing is wrong meanwhile, and
+	 * recovery takes it up again from the block before.
+	 */
+	recoveryWaitsUntil?: number;
 	error?: string;
 	/**
 	 * Why the open ended, one of `ASSET_OPEN_ENDED_REASONS`. Set on an open
@@ -3258,6 +3266,18 @@ export class AssetLightningService {
 	channels(): AssetChannelView[] {
 		this.active();
 		const statuses = this.recoveryService.statuses();
+		const waits = this.recoveryService.waits();
+		const waiting = (
+			channelId: Buffer | string | undefined
+		): { recoveryWaitsUntil?: number } => {
+			const until =
+				channelId === undefined
+					? undefined
+					: waits.get(
+							typeof channelId === 'string' ? channelId : hex(channelId)
+						);
+			return until === undefined ? {} : { recoveryWaitsUntil: until };
+		};
 		const wallets = new Map(
 			this.fundingWallet
 				.list()
@@ -3350,6 +3370,7 @@ export class AssetLightningService {
 					info.localAssetBalance,
 					info.channelId
 				),
+				...waiting(info.channelId),
 				...(flow?.error ? { error: flow.error } : {}),
 				...(flow ? this.endedBecause(flow, wallet, signed) : {})
 			});
@@ -3406,6 +3427,7 @@ export class AssetLightningService {
 					? (statuses.get(id) ??
 						(BigInt(seen.local) > 0n ? 'pending' : 'complete'))
 					: 'none',
+				...(over ? waiting(id) : {}),
 				// What the open still holds in the on-chain records: a funding
 				// the engine no longer follows has not been seen to confirm.
 				...this.reservation(wallets.get(seen.pendingChannelId))
@@ -3475,6 +3497,7 @@ export class AssetLightningService {
 					local,
 					state?.channelId ?? undefined
 				),
+				...waiting(state?.channelId ?? undefined),
 				...(flow.error ? { error: flow.error } : {}),
 				...this.endedBecause(flow, wallet, signed)
 			});
@@ -3612,7 +3635,8 @@ export class AssetLightningService {
 					completed: [],
 					pending: [],
 					superseded: [],
-					errors: [{ message: message(error) }]
+					errors: [{ message: message(error) }],
+					waiting: []
 				}
 			];
 		}

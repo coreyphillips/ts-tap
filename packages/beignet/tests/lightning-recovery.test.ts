@@ -9,8 +9,11 @@ import {
 	fakeChannel,
 	FUNDED,
 	KEY,
+	payable,
 	rejection,
-	tick
+	startedService,
+	tick,
+	withAssetEngine
 } from './lightning-fakes';
 
 const PEER = KEY.toString('hex');
@@ -395,7 +398,10 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 		cooperativeTxHex: proof.encodeTx(COOPERATIVE).toString('hex')
 	};
 	type Job = Record<string, unknown>;
-	const rig = (): {
+	/** `more` is laid over the chain the service is given. */
+	const rig = (
+		more: Record<string, unknown> = {}
+	): {
 		service: AssetRecoveryService;
 		channelId: Buffer;
 		/** What the engine's monitor says of the channel. */
@@ -454,7 +460,8 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 						: seen.refused?.includes(idOf(tx))
 							? Promise.reject(new Error('not on this chain'))
 							: new Promise(() => undefined),
-				verifyHeader: async (): Promise<void> => undefined
+				verifyHeader: async (): Promise<void> => undefined,
+				...more
 			},
 			verifier: {},
 			// No asset of a superseded job is in the wallet in these tests.
@@ -654,5 +661,232 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 			...report.completed,
 			...report.errors.map((e) => e.txid)
 		]).to.include(idOf(WON));
+	});
+
+	it('waits for no sweep its own time lock keeps out of the next block, says until when instead of an error, and waits for it once the next block can hold it', async () => {
+		let tip = 130;
+		const waited: string[] = [];
+		const made = rig({
+			currentHeight: async (): Promise<number> => tip,
+			// The commitment confirmed at 120. Nothing else is in a block.
+			txBlockHeight: async (txid: Buffer): Promise<number> => {
+				if (!txid.equals(proof.txid(FORCED))) throw new Error('unconfirmed');
+				return 120;
+			},
+			waitForConfirmation: async (tx: proof.MsgTx): Promise<never> => {
+				waited.push(idOf(tx));
+				throw new Error('Confirmation wait timed out');
+			}
+		});
+		const id = made.channelId.toString('hex');
+		// The sweep of this wallet's output of the commitment: 144 blocks
+		// after the commitment, so from height 264 on.
+		const LOCKED: proof.MsgTx = {
+			...FORCED,
+			version: 2,
+			txIn: [
+				{
+					...FORCED.txIn[0],
+					prevOut: { hash: proof.txid(FORCED), index: 0 },
+					sequence: 144
+				}
+			],
+			lockTime: 0
+		};
+		made.put(`channel/${id}`, {
+			version: 1,
+			channelId: id,
+			fundingKeys: ['none']
+		});
+		made.seen.tracked = [
+			{
+				txid: idOf(FORCED),
+				outputIndex: 0,
+				sweepTxHex: proof.encodeTx(LOCKED).toString('hex'),
+				auxiliaryData: tapchannelmsg.encodeContractResolution({
+					firstLevelSweepPackets: [],
+					stxoLeaves: true,
+					spenderLeaves: true
+				})
+			}
+		];
+		const report = await made.service.recover(made.channelId);
+		expect(report.waiting).to.deep.equal([{ txid: idOf(LOCKED), height: 264 }]);
+		expect(report.pending).to.deep.equal([idOf(LOCKED)]);
+		expect(report.errors).to.deep.equal([]);
+		expect(made.errors).to.deep.equal([]);
+		expect(waited).to.deep.equal([]);
+		expect(made.jobs()[0]).to.include({ status: 'pending', waitingUntil: 264 });
+		expect(made.service.waits()).to.deep.equal(new Map([[id, 264]]));
+		expect(made.service.statuses().get(id)).to.equal('pending');
+		// Two blocks short: the next block still cannot hold it.
+		tip = 262;
+		const again = await made.service.recover(made.channelId);
+		expect(again.waiting).to.deep.equal([{ txid: idOf(LOCKED), height: 264 }]);
+		expect(again.errors).to.deep.equal([]);
+		expect(waited).to.deep.equal([]);
+		// One block short: the next block can hold it, and it is waited for
+		// as before, its end said as before.
+		tip = 263;
+		const ready = await made.service.recover(made.channelId);
+		expect(ready.waiting).to.deep.equal([]);
+		expect(waited).to.deep.equal([idOf(LOCKED)]);
+		expect(ready.errors.map((error) => error.message)).to.deep.equal([
+			'Confirmation wait timed out'
+		]);
+		expect(made.jobs()[0]).to.not.have.property('waitingUntil');
+		expect(made.service.waits().size).to.equal(0);
+	});
+
+	it('waits as before when the height cannot be told: no lock in blocks, a parent the chain does not place, a chain without its height', async () => {
+		const unlocked = (sequence: number, version = 2): proof.MsgTx => ({
+			...FORCED,
+			version,
+			txIn: [
+				{
+					...FORCED.txIn[0],
+					prevOut: { hash: proof.txid(FORCED), index: 0 },
+					sequence
+				}
+			],
+			lockTime: 0
+		});
+		for (const [label, sweep, more] of [
+			['a lock in seconds', unlocked(0x00400000 | 144), {}],
+			['no lock at all', unlocked(0xffffffff), {}],
+			['a version 1 transaction', unlocked(144, 1), {}],
+			[
+				'a parent not in a block',
+				unlocked(144),
+				{
+					txBlockHeight: async (): Promise<never> => {
+						throw new Error('unconfirmed');
+					}
+				}
+			],
+			[
+				'a chain without its height',
+				unlocked(144),
+				{
+					currentHeight: async (): Promise<never> => {
+						throw new Error('no answer');
+					}
+				}
+			]
+		] as const) {
+			const waited: string[] = [];
+			const made = rig({
+				currentHeight: async (): Promise<number> => 130,
+				txBlockHeight: async (): Promise<number> => 120,
+				waitForConfirmation: async (tx: proof.MsgTx): Promise<never> => {
+					waited.push(idOf(tx));
+					throw new Error('Confirmation wait timed out');
+				},
+				...more
+			});
+			const id = made.channelId.toString('hex');
+			made.put(`channel/${id}`, {
+				version: 1,
+				channelId: id,
+				fundingKeys: ['none']
+			});
+			made.seen.tracked = [
+				{
+					txid: idOf(FORCED),
+					outputIndex: 0,
+					sweepTxHex: proof.encodeTx(sweep).toString('hex'),
+					auxiliaryData: tapchannelmsg.encodeContractResolution({
+						firstLevelSweepPackets: [],
+						stxoLeaves: true,
+						spenderLeaves: true
+					})
+				}
+			];
+			const report = await made.service.recover(made.channelId);
+			expect(report.waiting, label).to.deep.equal([]);
+			expect(waited, label).to.deep.equal([idOf(sweep)]);
+		}
+		// A lock time in heights keeps a sweep out until the block after it.
+		const waited: string[] = [];
+		const made = rig({
+			currentHeight: async (): Promise<number> => 130,
+			waitForConfirmation: async (tx: proof.MsgTx): Promise<never> => {
+				waited.push(idOf(tx));
+				throw new Error('Confirmation wait timed out');
+			}
+		});
+		const id = made.channelId.toString('hex');
+		const timed: proof.MsgTx = {
+			...unlocked(0xfffffffe),
+			lockTime: 200
+		};
+		made.put(`channel/${id}`, {
+			version: 1,
+			channelId: id,
+			fundingKeys: ['none']
+		});
+		made.seen.tracked = [
+			{
+				txid: idOf(FORCED),
+				outputIndex: 0,
+				sweepTxHex: proof.encodeTx(timed).toString('hex'),
+				auxiliaryData: tapchannelmsg.encodeContractResolution({
+					firstLevelSweepPackets: [],
+					stxoLeaves: true,
+					spenderLeaves: true
+				})
+			}
+		];
+		expect((await made.service.recover(made.channelId)).waiting).to.deep.equal([
+			{ txid: idOf(timed), height: 201 }
+		]);
+		expect(waited).to.deep.equal([]);
+	});
+});
+
+describe('a closed channel whose recovery waits out a time lock, as the service lists it', () => {
+	let restore: () => void;
+	beforeEach(() => {
+		restore = withAssetEngine();
+	});
+	afterEach(() => restore());
+
+	it('reads recoveryWaitsUntil, the lowest height its pending transactions wait for, and nothing once none waits', () => {
+		const started = startedService();
+		const { channel } = payable(started, 25n);
+		const id = channel.info.channelId.toString('hex');
+		const job = (txid: string, more: Record<string, unknown>): void =>
+			started.store.transaction((tx) =>
+				tx.put(
+					`${ROWS}job/${id}/${txid}`,
+					JSON.stringify({
+						version: 1,
+						channelId: id,
+						txid,
+						transaction: '00',
+						kind: 'sweep',
+						customData: '',
+						status: 'pending',
+						outputs: [],
+						attempts: 0,
+						...more
+					})
+				)
+			);
+		expect(started.service.channels()[0]).to.not.have.property(
+			'recoveryWaitsUntil'
+		);
+		job(hexId(1), { waitingUntil: 300 });
+		job(hexId(2), { waitingUntil: 264 });
+		job(hexId(3), {});
+		expect(started.service.channels()[0]).to.include({
+			recovery: 'pending',
+			recoveryWaitsUntil: 264
+		});
+		job(hexId(2), { status: 'complete', waitingUntil: 264 });
+		job(hexId(1), {});
+		expect(started.service.channels()[0]).to.not.have.property(
+			'recoveryWaitsUntil'
+		);
 	});
 });

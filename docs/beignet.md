@@ -950,6 +950,14 @@ close is asked for or seen until everything of the wallet's is back, then
 `complete`; a closed channel that held nothing of the wallet's is `complete`
 at once. `recovery.resume()` does not reject: what went wrong is in each
 report's `errors`, and a job that failed is tried again on the next call.
+A sweep that its own time lock keeps out of the next block, as the sweep
+of this wallet's side of a commitment it published is kept for the
+channel's delay, is neither waited for nor an error: the report lists it
+in `pending` and in `waiting`, with the height from which it can be in a
+block, and the channel's entry of `channels()` reads that height as
+`recoveryWaitsUntil`. Recovery takes it up again from the block before. A
+lock it cannot place, one in seconds or on an output the chain does not
+say is in a block, is waited for as before.
 
 The wallet lays out the whole transaction of a cooperative close itself,
 from the two amounts and the two shutdown messages. It reads nothing of the
