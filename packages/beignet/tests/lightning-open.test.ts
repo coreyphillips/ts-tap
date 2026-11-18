@@ -1682,6 +1682,17 @@ describe('why an open ended, by a reason code of a closed set', () => {
 	});
 	afterEach(() => restore());
 
+	const refusedByThePeer =
+		'Remote error: open_channel refused: no asset funding was negotiated for this channel';
+	/** The engine's word that the peer answered the channel with an error. */
+	const peerError = (made: Rig, channelId: Buffer = ID): void =>
+		made.node.emit('node:error', {
+			code: 'CHANNEL_ERROR',
+			channelId,
+			message: refusedByThePeer,
+			timestamp: 0
+		});
+
 	it('is one of a frozen list the entry exports, and every open that ended carries one, from its words or what was put on record beside them', () => {
 		expect(entry.ASSET_OPEN_ENDED_REASONS).to.deep.equal([
 			'CANCELLED',
@@ -1835,6 +1846,106 @@ describe('why an open ended, by a reason code of a closed set', () => {
 		expect(dropped.service.channels()[0]).to.deep.include({
 			phase: 'failed',
 			reasonCode: 'INTERRUPTED_BEFORE_SIGNED'
+		});
+	});
+
+	describe('an open this wallet began whose peer ended its side', () => {
+		it('ends as the peer answers the open with an error, before it signed: released, said once, and not asked of the peer again', async () => {
+			const made = rig();
+			const opening = rejection(made.service.openChannel(made.request));
+			await settle();
+			await advance(made, 'accepted');
+			expect(made.opened).to.have.length(1);
+			// The peer's node refuses the open: the engine forgets it and says why.
+			made.engineDrops();
+			const before = made.channelEvents().length;
+			peerError(made);
+			expect(
+				await Promise.race([opening, settle().then(() => 'pending')])
+			).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+			await settle();
+			const reason = `the peer ended its side of the channel open: ${refusedByThePeer}`;
+			expect(made.cancels).to.deep.equal([reason]);
+			expect(made.held!.stage).to.equal('cancelled');
+			expect(made.flow).to.deep.include({
+				phase: 'failed',
+				error: reason,
+				givenUp: true
+			});
+			expect(made.channelEvents().slice(before)).to.deep.equal([
+				{
+					type: 'channel',
+					pendingChannelId: ID,
+					phase: 'failed',
+					error: reason
+				}
+			]);
+			const [view] = made.service.channels();
+			expect(view).to.deep.include({
+				phase: 'failed',
+				signed: false,
+				error: reason,
+				reasonCode: 'PEER_ENDED'
+			});
+			expect(view.fundingReservation).to.equal(undefined);
+			// The next look does not open the channel with the peer again,
+			// and a second error says nothing more.
+			await made.service.resume();
+			peerError(made);
+			await settle();
+			expect(made.opened).to.have.length(1);
+			expect(made.channelEvents().slice(before)).to.have.length(1);
+			expect(made.errors).to.deep.equal([]);
+		});
+
+		it('ends on the next look when the engine holds the channel as failed and nobody heard the error, and by the ID the engine gave the channel', async () => {
+			const made = await handedOver({ abandon: true });
+			// Failed by the peer's error while nothing listened.
+			made.channel!.state.state = 'ERRORED';
+			await made.service.resume();
+			expect(await answer(made)).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+			expect(made.cancels).to.deep.equal([
+				'the peer ended its side of the channel open: the engine holds the channel as failed'
+			]);
+			expect(made.service.channels()[0]).to.deep.include({
+				phase: 'failed',
+				reasonCode: 'PEER_ENDED'
+			});
+			expect(made.published).to.equal(0);
+
+			const named = await handedOver({ abandon: true });
+			peerError(named, named.channel!.info.channelId);
+			expect(await answer(named)).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+			expect(named.service.channels()[0]).to.deep.include({
+				reasonCode: 'PEER_ENDED'
+			});
+		});
+
+		it('ends nothing once the peer signed, nor for an error of this node, an open the peer began or a channel it does not know', async () => {
+			const made = await handedOver({ abandon: true });
+			made.peerSigns();
+			peerError(made);
+			made.node.emit('node:error', {
+				code: 'CHANNEL_ERROR',
+				channelId: ID,
+				message: 'Channel state write threw: disk full'
+			});
+			made.node.emit('node:error', { code: 'CHANNEL_ERROR', message: 'no ID' });
+			peerError(made, Buffer.alloc(32, 0x77));
+			await settle();
+			expect(made.cancels).to.deep.equal([]);
+			expect(made.service.channels()[0]).to.not.have.property('reasonCode');
+
+			const theirs = rig();
+			theirs.flow = {
+				terms: { ...theirs.request, expiresAt: 0n, stxo: true, spender: true },
+				initiator: false,
+				phase: 'accepted',
+				fundingOutputs: []
+			};
+			peerError(theirs);
+			await settle();
+			expect(theirs.flow.phase).to.equal('accepted');
 		});
 	});
 });

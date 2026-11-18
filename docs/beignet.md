@@ -836,6 +836,16 @@ not over has no `reasonCode`. The set is closed:
 Each but the last ends the open before its point of no return, with
 nothing signed that anybody could publish and what it set aside released.
 
+An open this wallet began ends as `PEER_ENDED` when the peer's node
+answers it with an error before the peer signed: on the engine's report of
+that error (`node:error`), or, when nothing heard it, on the next
+`resume()` that finds the channel failed in the engine. What it set aside
+is released, an `openChannel` still waiting rejects with
+`ERR_BEIGNET_LN_FUNDING_REJECTED`, and the channel is not asked of the peer
+again. An open whose peer agreed and then says nothing more stays listed
+as opening until its terms run out, at most 30 minutes after it was asked
+for, and then ends as `TERMS_EXPIRED`.
+
 The engine is shown the funding transaction without a witness, with the
 script each input spends, and keeps and publishes nothing of it. This
 wallet publishes the transaction itself once the engine reports the
