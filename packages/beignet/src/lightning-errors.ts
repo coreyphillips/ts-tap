@@ -48,6 +48,15 @@ export const BeignetLightningErrorCode = {
 	 */
 	OutcomesUndelivered: 'ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED',
 	/**
+	 * The node already has as many asset HTLCs of its own open on the
+	 * channel as it offers at once, and sends no further asset payment over
+	 * it until one of them has ended. Nothing was recorded or sent, and the
+	 * quote stays usable while it lasts. `details` has `maxHtlcs`, the most
+	 * the node offers at once, and `pendingHtlcs`, how many it had open,
+	 * when the node's refusal states them.
+	 */
+	HtlcLimit: 'ERR_BEIGNET_LN_HTLC_LIMIT',
+	/**
 	 * The engine refused the fee policy it was given for the fixed outputs
 	 * of asset channels, so it opens and accepts no asset channel. Said by
 	 * an open before anything is written, reserved or funded. The engine's

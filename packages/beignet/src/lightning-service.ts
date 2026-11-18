@@ -609,6 +609,7 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.AlreadyPaid,
 	BeignetLightningErrorCode.PaymentUnsupported,
 	BeignetLightningErrorCode.OutcomesUndelivered,
+	BeignetLightningErrorCode.HtlcLimit,
 	BeignetLightningErrorCode.Payment
 ];
 const specifierRow = (

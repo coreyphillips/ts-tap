@@ -1002,8 +1002,14 @@ several parts, and `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` a channel that
 holds more than 1,000 ends of earlier asset HTLCs this wallet has not
 taken: the count is in the error's `details` (`undeliveredOutcomes`) and,
 while there are any, in the channel's entry of `channels()` under the same
-name, so an application can warn before the node stops sending. Once the
-engine has the
+name, so an application can warn before the node stops sending.
+`ERR_BEIGNET_LN_HTLC_LIMIT` is a node that already has as many asset HTLCs
+of its own open on the channel as it offers at once (eight unless the
+engine was given another `maxHtlcs`): nothing was recorded or sent, the
+error's `details` give `maxHtlcs` and `pendingHtlcs` when the node states
+them, and the same quote pays once one of the others has ended. See
+[how many payments can be under way on a channel](./lightning-limits.md#how-many-payments-can-be-under-way-on-a-channel).
+Once the engine has the
 payment it resolves, with `pending` while the end is not known, and the end
 arrives as an event. There is one rejection after that point, and it is not
 in the list: `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`. What went out is read
