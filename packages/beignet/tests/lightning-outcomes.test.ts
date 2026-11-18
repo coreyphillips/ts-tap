@@ -317,6 +317,67 @@ describe('the end of an asset HTLC, as the engine reports it', () => {
 			}
 		});
 
+		it('says a node that has as many asset HTLCs of its own open on the channel as it offers at once, with the limit it states, and pays with the same quote once one has ended', async () => {
+			const made = ready();
+			const send = made.node.sendPaymentToRoute;
+			const channel = made.channel.info.channelId.toString('hex');
+			// The engine's refusal, in its own words.
+			made.node.sendPaymentToRoute = (): never => {
+				throw Object.assign(
+					new Error(
+						`This node has 8 asset HTLCs of its own open on the channel and offers no more than 8 at once: the payment can be sent once one of them has ended (channel ${channel})`
+					),
+					{ code: 'ASSET_HTLC_LIMIT_REACHED', channelId: channel }
+				);
+			};
+			const refused = await made.pay().then(
+				() => undefined,
+				(error: { code?: string; details?: Record<string, unknown> }) => error
+			);
+			expect(refused?.code).to.equal(E.HtlcLimit);
+			expect(refused?.code).to.equal('ERR_BEIGNET_LN_HTLC_LIMIT');
+			expect(refused?.details).to.deep.equal({ maxHtlcs: 8, pendingHtlcs: 8 });
+			// One the host can tell from a payment that left: nothing did.
+			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(E.HtlcLimit);
+			expect(made.backend.rows.has(ROWS + 'sent/' + made.key)).to.equal(false);
+			expect(made.reservations()).to.deep.equal([]);
+			expect(made.service.channels()[0]).to.deep.include({ reserved: 0n });
+			// A refusal that does not state the numbers stands without them.
+			refusing(made, 'ASSET_HTLC_LIMIT_REACHED');
+			const bare = await made.pay().then(
+				() => undefined,
+				(error: { code?: string; details?: Record<string, unknown> }) => error
+			);
+			expect(bare?.code).to.equal(E.HtlcLimit);
+			expect(bare?.details).to.deep.equal({});
+			// One of them ended: the same quote pays.
+			made.node.sendPaymentToRoute = send;
+			await made.pay();
+			expect(made.node.sends).to.have.length(1);
+			expect(made.row()).to.include({ status: 'pending' });
+		});
+
+		it('lists among the refusals of the entry the peer that is away when the payment is asked for, which a host maps as nothing having left', async () => {
+			expect(entry.ASSET_PAYMENT_REFUSALS).to.include.members([
+				'ERR_BEIGNET_LN_PEER_OFFLINE',
+				'ERR_BEIGNET_LN_HTLC_LIMIT'
+			]);
+			expect(new Set(entry.ASSET_PAYMENT_REFUSALS).size).to.equal(
+				entry.ASSET_PAYMENT_REFUSALS.length
+			);
+			for (const code of entry.ASSET_PAYMENT_REFUSALS)
+				expect(Object.values(E)).to.include(code);
+			// Quoted while the peer was there, paid once it had gone: refused
+			// with that code, and nothing on record.
+			const made = ready();
+			made.node.peers.splice(0);
+			const refused = await rejection(made.pay());
+			expect(refused).to.equal(E.PeerOffline);
+			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(refused);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.backend.rows.has(ROWS + 'sent/' + made.key)).to.equal(false);
+		});
+
 		it('gives the count of outcomes not taken with the refusal and in the channel list', async () => {
 			const made = ready();
 			expect(made.service.channels()[0]).to.not.have.property(

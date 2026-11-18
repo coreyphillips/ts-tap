@@ -409,7 +409,12 @@ default, is missing from the wallet's BTC balance. `tap.tapLockedSats()`
 returns that total, read from the stored proofs, so a wallet can show it
 beside the BTC balance. It counts only anchors holding a live asset. An
 anchor left holding just a tombstone or a burn after a full send or burn
-still holds wallet bitcoin, but is not counted.
+still holds wallet bitcoin, but is not counted. `tap.tapAnchorValues()`
+gives the same anchor by anchor: a map from each anchor's outpoint
+(`txid:index`, as `freighter.listUtxos()` names it) to the sats it holds,
+and `tapLockedSats()` is its sum. An anchor holds what its output pays,
+which is more than 1,000 sats where the output also carries the wallet's
+Bitcoin, as the sweep of a channel closed by force does.
 
 Three chain calls work around Beignet behaviour first met in 0.36.1, pass
 the adapter's tests unchanged on 0.41.0, and are marked in
@@ -807,6 +812,45 @@ signature, unless the engine can be made to drop the open first
 transaction would publish it the moment the peer signs. Such an open can
 be given up once the engine has dropped it.
 
+An open that ended (`phase` is `cancelled`, `rejected` or `failed`) names
+why in `reasonCode`, one of the frozen list `ASSET_OPEN_ENDED_REASONS`
+(type `AssetOpenEndedReason`), so that a host can give each one a sentence
+of its own; `error` keeps the library's words, for a log. An open that is
+not over has no `reasonCode`. The set is closed:
+
+- `CANCELLED`: this wallet gave the open up (`cancelChannel`).
+- `PEER_REFUSED`: the peer turned the channel down when it was proposed.
+- `POLICY_REFUSED`: this wallet's own policy turned it down
+  (`acceptIncoming`, `validateAcceptedChannel`).
+- `PEER_ENDED`: the peer ended its side of an open it had agreed to.
+- `TERMS_EXPIRED`: the terms ran out before anything bound the open.
+- `INTERRUPTED_BEFORE_SIGNED`: the engine lost an open of this wallet's
+  before the peer signed, as a restart makes it.
+- `ENGINE_DROPPED`: the engine dropped an open the peer began before the
+  peer funded it.
+- `NEVER_FUNDED`: the funding of an open the peer began never reached the
+  chain.
+- `FUNDING_INVALID`: a funding message of the peer did not pass this
+  wallet's checks.
+- `FUNDING_FAILED`: this wallet's own step of the open failed: a fee above
+  `maxFee`, inputs the node cannot be shown, a fee policy the engine
+  refused, or a failure before the peer was asked.
+- `FUNDING_CONFLICT`: a signed funding was proven unable to confirm (see
+  below).
+
+Each but the last ends the open before its point of no return, with
+nothing signed that anybody could publish and what it set aside released.
+
+An open this wallet began ends as `PEER_ENDED` when the peer's node
+answers it with an error before the peer signed: on the engine's report of
+that error (`node:error`), or, when nothing heard it, on the next
+`resume()` that finds the channel failed in the engine. What it set aside
+is released, an `openChannel` still waiting rejects with
+`ERR_BEIGNET_LN_FUNDING_REJECTED`, and the channel is not asked of the peer
+again. An open whose peer agreed and then says nothing more stays listed
+as opening until its terms run out, at most 30 minutes after it was asked
+for, and then ends as `TERMS_EXPIRED`.
+
 The engine is shown the funding transaction without a witness, with the
 script each input spends, and keeps and publishes nothing of it. This
 wallet publishes the transaction itself once the engine reports the
@@ -911,6 +955,14 @@ close is asked for or seen until everything of the wallet's is back, then
 `complete`; a closed channel that held nothing of the wallet's is `complete`
 at once. `recovery.resume()` does not reject: what went wrong is in each
 report's `errors`, and a job that failed is tried again on the next call.
+A sweep that its own time lock keeps out of the next block, as the sweep
+of this wallet's side of a commitment it published is kept for the
+channel's delay, is neither waited for nor an error: the report lists it
+in `pending` and in `waiting`, with the height from which it can be in a
+block, and the channel's entry of `channels()` reads that height as
+`recoveryWaitsUntil`. Recovery takes it up again from the block before. A
+lock it cannot place, one in seconds or on an output the chain does not
+say is in a block, is waited for as before.
 
 The wallet lays out the whole transaction of a cooperative close itself,
 from the two amounts and the two shutdown messages. It reads nothing of the
@@ -987,6 +1039,9 @@ and takes no new payments (the engine's `reason`, `SPENDING_LIMIT_EXCEEDED`
 or `SERVICE_DRAINING`, is in the error's `details` of both), and
 `ERR_BEIGNET_LN_UNSUPPORTED` an engine that does not state how it takes the
 asset side of a payment: it is handed nothing.
+`ERR_BEIGNET_LN_PEER_OFFLINE` is the channel's peer not connected when the
+payment is asked for, which can be well after the quote was given: nothing
+is recorded or sent, and the same quote pays once the peer is back.
 `ERR_BEIGNET_LN_CARRIER_UNFUNDED` is this side of the channel without the
 Bitcoin a payment carries, though it has the units: every asset payment
 moves a few hundred satoshis to the payee's side for good. Its `details`
@@ -1002,8 +1057,14 @@ several parts, and `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` a channel that
 holds more than 1,000 ends of earlier asset HTLCs this wallet has not
 taken: the count is in the error's `details` (`undeliveredOutcomes`) and,
 while there are any, in the channel's entry of `channels()` under the same
-name, so an application can warn before the node stops sending. Once the
-engine has the
+name, so an application can warn before the node stops sending.
+`ERR_BEIGNET_LN_HTLC_LIMIT` is a node that already has as many asset HTLCs
+of its own open on the channel as it offers at once (eight unless the
+engine was given another `maxHtlcs`): nothing was recorded or sent, the
+error's `details` give `maxHtlcs` and `pendingHtlcs` when the node states
+them, and the same quote pays once one of the others has ended. See
+[how many payments can be under way on a channel](./lightning-limits.md#how-many-payments-can-be-under-way-on-a-channel).
+Once the engine has the
 payment it resolves, with `pending` while the end is not known, and the end
 arrives as an event. There is one rejection after that point, and it is not
 in the list: `ERR_BEIGNET_LN_RECORDS_UNCONFIRMED`. What went out is read

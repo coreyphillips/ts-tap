@@ -3,6 +3,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { Psbt } from 'bitcoinjs-lib';
 import { asset, lightning, proof } from 'ts-tap';
+import * as entry from '../src/lightning';
 import type { AssetLightningEvent } from '../src/lightning';
 import {
 	isWitnessProgram,
@@ -23,6 +24,7 @@ import {
 
 const PEER = KEY.toString('hex');
 const ID = Buffer.alloc(32, 0x42);
+const PEER_ID = ID.toString('hex');
 const ASSET = Buffer.alloc(32, 0x11);
 /** Any transaction: what matters is that the wallet flow holds a signed one. */
 const SIGNED: proof.MsgTx = {
@@ -1669,6 +1671,281 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 			await settle();
 			expect(made.flow!.givenUp).to.equal(undefined);
 			expect(made.service.channels()).to.have.length(1);
+		});
+	});
+});
+
+describe('why an open ended, by a reason code of a closed set', () => {
+	let restore: () => void;
+	beforeEach(() => {
+		restore = withAssetEngine();
+	});
+	afterEach(() => restore());
+
+	const refusedByThePeer =
+		'Remote error: open_channel refused: no asset funding was negotiated for this channel';
+	/** The engine's word that the peer answered the channel with an error. */
+	const peerError = (made: Rig, channelId: Buffer = ID): void =>
+		made.node.emit('node:error', {
+			code: 'CHANNEL_ERROR',
+			channelId,
+			message: refusedByThePeer,
+			timestamp: 0
+		});
+
+	it('is one of a frozen list the entry exports, and every open that ended carries one, from its words or what was put on record beside them', () => {
+		expect(entry.ASSET_OPEN_ENDED_REASONS).to.deep.equal([
+			'CANCELLED',
+			'PEER_REFUSED',
+			'POLICY_REFUSED',
+			'PEER_ENDED',
+			'TERMS_EXPIRED',
+			'INTERRUPTED_BEFORE_SIGNED',
+			'ENGINE_DROPPED',
+			'NEVER_FUNDED',
+			'FUNDING_INVALID',
+			'FUNDING_FAILED',
+			'FUNDING_CONFLICT'
+		]);
+		expect(Object.isFrozen(entry.ASSET_OPEN_ENDED_REASONS)).to.equal(true);
+		const cases: [boolean, string, string, boolean, string | undefined][] = [
+			[true, 'rejected', 'peer rejected asset funding', false, 'PEER_REFUSED'],
+			[
+				false,
+				'rejected',
+				'incoming funding policy rejected the proposal',
+				false,
+				'POLICY_REFUSED'
+			],
+			[true, 'failed', 'funding session expired', false, 'TERMS_EXPIRED'],
+			[false, 'failed', 'funding session expired', false, 'TERMS_EXPIRED'],
+			[
+				true,
+				'failed',
+				'the engine dropped the channel open before the peer signed',
+				true,
+				'INTERRUPTED_BEFORE_SIGNED'
+			],
+			[
+				false,
+				'failed',
+				'the engine dropped the channel open before the peer funded it',
+				true,
+				'ENGINE_DROPPED'
+			],
+			[
+				false,
+				'failed',
+				'the engine removed the channel: its funding transaction never confirmed',
+				true,
+				'NEVER_FUNDED'
+			],
+			[
+				false,
+				'failed',
+				'the engine no longer holds the channel, and its funding transaction is in neither the mempool nor the chain',
+				true,
+				'NEVER_FUNDED'
+			],
+			[
+				false,
+				'failed',
+				'the peer proposed a channel from the same inputs again',
+				true,
+				'PEER_ENDED'
+			],
+			[
+				false,
+				'failed',
+				'input proof does not verify',
+				false,
+				'FUNDING_INVALID'
+			],
+			[true, 'failed', 'the wallet has too few coins', true, 'FUNDING_FAILED'],
+			[true, 'failed', 'cancelled', true, 'CANCELLED'],
+			[true, 'rejected', 'cancelled', false, 'CANCELLED'],
+			[true, 'accepted', '', false, undefined],
+			[false, 'negotiated', '', false, undefined]
+		];
+		for (const [initiator, phase, error, givenUp, code] of cases) {
+			const made = rig();
+			made.flow = {
+				terms: { ...made.request, expiresAt: 0n, stxo: true, spender: true },
+				initiator,
+				phase,
+				...(error ? { error } : {}),
+				...(givenUp ? { givenUp } : {}),
+				fundingOutputs: []
+			};
+			const [view] = made.service.channels();
+			expect(view.reasonCode, `${phase}: ${error}`).to.equal(code);
+			if (code)
+				expect(entry.ASSET_OPEN_ENDED_REASONS).to.include(view.reasonCode);
+		}
+		// What was put on record beside other words.
+		const made = rig();
+		made.flow = {
+			terms: { ...made.request, expiresAt: 0n, stxo: true, spender: true },
+			initiator: true,
+			phase: 'failed',
+			error: 'words of the peer',
+			givenUp: true,
+			fundingOutputs: []
+		};
+		made.store.transaction((tx) =>
+			tx.put('tap/channel/v1/because/' + PEER_ID, JSON.stringify('PEER_ENDED'))
+		);
+		expect(made.service.channels()[0].reasonCode).to.equal('PEER_ENDED');
+	});
+
+	it('names a cancel, a refusal of the peer, a step of this wallet that failed, and an open the engine dropped before the peer signed', async () => {
+		const cancelled = rig();
+		const opening = rejection(cancelled.service.openChannel(cancelled.request));
+		await settle();
+		expect(await cancelled.service.cancelChannel(ID)).to.equal(true);
+		expect(await opening).to.equal('ERR_BEIGNET_LN_CANCELLED');
+		expect(cancelled.service.channels()[0]).to.deep.include({
+			phase: 'cancelled',
+			reasonCode: 'CANCELLED'
+		});
+
+		const refused = rig();
+		const asked = rejection(refused.service.openChannel(refused.request));
+		await settle();
+		refused.flow!.phase = 'rejected';
+		refused.flow!.error = 'peer rejected asset funding';
+		refused.waits.shift()!.reject(rejected('peer rejected asset funding'));
+		expect(await asked).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+		expect(refused.service.channels()[0]).to.deep.include({
+			phase: 'rejected',
+			reasonCode: 'PEER_REFUSED'
+		});
+
+		const over = rig();
+		innards(over.service).fundingWallet.fund = async (): Promise<never> => {
+			throw coded('ERR_WALLET_FEE_ABOVE_LIMIT', 'the fee is above the bound');
+		};
+		const funding = rejection(over.service.openChannel(over.request));
+		await settle();
+		await advance(over, 'accepted');
+		await advance(over, 'negotiated');
+		expect(await funding).to.equal('ERR_BEIGNET_LN_FEE_BOUND');
+		expect(over.service.channels()[0]).to.deep.include({
+			phase: 'failed',
+			error: 'the fee is above the bound',
+			reasonCode: 'FUNDING_FAILED'
+		});
+		expect(
+			over.backend.rows.get('tap/ln/tap/channel/v1/because/' + PEER_ID)
+		).to.equal(JSON.stringify('FUNDING_FAILED'));
+
+		const dropped = await handedOver();
+		dropped.engineDrops();
+		await dropped.service.resume();
+		expect(await dropped.opening).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+		expect(dropped.service.channels()[0]).to.deep.include({
+			phase: 'failed',
+			reasonCode: 'INTERRUPTED_BEFORE_SIGNED'
+		});
+	});
+
+	describe('an open this wallet began whose peer ended its side', () => {
+		it('ends as the peer answers the open with an error, before it signed: released, said once, and not asked of the peer again', async () => {
+			const made = rig();
+			const opening = rejection(made.service.openChannel(made.request));
+			await settle();
+			await advance(made, 'accepted');
+			expect(made.opened).to.have.length(1);
+			// The peer's node refuses the open: the engine forgets it and says why.
+			made.engineDrops();
+			const before = made.channelEvents().length;
+			peerError(made);
+			expect(
+				await Promise.race([opening, settle().then(() => 'pending')])
+			).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+			await settle();
+			const reason = `the peer ended its side of the channel open: ${refusedByThePeer}`;
+			expect(made.cancels).to.deep.equal([reason]);
+			expect(made.held!.stage).to.equal('cancelled');
+			expect(made.flow).to.deep.include({
+				phase: 'failed',
+				error: reason,
+				givenUp: true
+			});
+			expect(made.channelEvents().slice(before)).to.deep.equal([
+				{
+					type: 'channel',
+					pendingChannelId: ID,
+					phase: 'failed',
+					error: reason
+				}
+			]);
+			const [view] = made.service.channels();
+			expect(view).to.deep.include({
+				phase: 'failed',
+				signed: false,
+				error: reason,
+				reasonCode: 'PEER_ENDED'
+			});
+			expect(view.fundingReservation).to.equal(undefined);
+			// The next look does not open the channel with the peer again,
+			// and a second error says nothing more.
+			await made.service.resume();
+			peerError(made);
+			await settle();
+			expect(made.opened).to.have.length(1);
+			expect(made.channelEvents().slice(before)).to.have.length(1);
+			expect(made.errors).to.deep.equal([]);
+		});
+
+		it('ends on the next look when the engine holds the channel as failed and nobody heard the error, and by the ID the engine gave the channel', async () => {
+			const made = await handedOver({ abandon: true });
+			// Failed by the peer's error while nothing listened.
+			made.channel!.state.state = 'ERRORED';
+			await made.service.resume();
+			expect(await answer(made)).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+			expect(made.cancels).to.deep.equal([
+				'the peer ended its side of the channel open: the engine holds the channel as failed'
+			]);
+			expect(made.service.channels()[0]).to.deep.include({
+				phase: 'failed',
+				reasonCode: 'PEER_ENDED'
+			});
+			expect(made.published).to.equal(0);
+
+			const named = await handedOver({ abandon: true });
+			peerError(named, named.channel!.info.channelId);
+			expect(await answer(named)).to.equal('ERR_BEIGNET_LN_FUNDING_REJECTED');
+			expect(named.service.channels()[0]).to.deep.include({
+				reasonCode: 'PEER_ENDED'
+			});
+		});
+
+		it('ends nothing once the peer signed, nor for an error of this node, an open the peer began or a channel it does not know', async () => {
+			const made = await handedOver({ abandon: true });
+			made.peerSigns();
+			peerError(made);
+			made.node.emit('node:error', {
+				code: 'CHANNEL_ERROR',
+				channelId: ID,
+				message: 'Channel state write threw: disk full'
+			});
+			made.node.emit('node:error', { code: 'CHANNEL_ERROR', message: 'no ID' });
+			peerError(made, Buffer.alloc(32, 0x77));
+			await settle();
+			expect(made.cancels).to.deep.equal([]);
+			expect(made.service.channels()[0]).to.not.have.property('reasonCode');
+
+			const theirs = rig();
+			theirs.flow = {
+				terms: { ...theirs.request, expiresAt: 0n, stxo: true, spender: true },
+				initiator: false,
+				phase: 'accepted',
+				fundingOutputs: []
+			};
+			peerError(theirs);
+			await settle();
+			expect(theirs.flow.phase).to.equal('accepted');
 		});
 	});
 });

@@ -72,6 +72,14 @@ export interface AssetRecoveryReport {
 	superseded: string[];
 	/** `code` is the error's own when it has one. */
 	errors: { txid?: string; code?: string; message: string }[];
+	/**
+	 * The transactions on record that cannot be in a block before a known
+	 * height, by their own time locks, with that height: a sweep whose
+	 * relative lock has not passed yet. Each is in `pending` too. Recovery
+	 * does not wait for their confirmation and counts them as no error, and
+	 * takes each up again from the block before its height.
+	 */
+	waiting?: { txid: string; height: number }[];
 }
 interface RecoveryChannel {
 	version: 1;
@@ -90,8 +98,17 @@ interface RecoveryJob {
 	outputs: string[];
 	attempts: number;
 	error?: string;
+	/** The height before which the transaction cannot be in a block, while that is past the next block. */
+	waitingUntil?: number;
 }
 const prefix = 'tap/recovery/v1/';
+/** BIP 68: a sequence with this bit sets no relative lock. */
+const SEQUENCE_LOCK_DISABLED = 0x80000000;
+/** BIP 68: a relative lock with this bit counts seconds, not blocks. */
+const SEQUENCE_LOCK_SECONDS = 0x00400000;
+const SEQUENCE_LOCK_MASK = 0x0000ffff;
+/** A lock time below this is a height, at or above it a time. */
+const LOCKTIME_THRESHOLD = 500_000_000;
 const pointString = (point: asset.OutPoint): string =>
 	`${Buffer.from(point.hash).reverse().toString('hex')}:${point.index}`;
 const fileKey = (p: proof.Proof): string =>
@@ -882,10 +899,76 @@ export class AssetRecoveryService {
 		}
 	}
 
+	/**
+	 * The height from which a transaction can be in a block, by its own
+	 * time locks, where that is past the next block: its lock time, when
+	 * that is a height and an input does not opt out of it, and for each
+	 * input whose sequence sets a relative lock in blocks, the height of the
+	 * block that holds what it spends and that many blocks more. Undefined
+	 * when the next block can hold it as far as can be told: a lock in
+	 * seconds, and an output whose block the chain does not give, count for
+	 * nothing, and nothing does while the chain cannot give its height.
+	 */
+	private async validFrom(
+		transaction: proof.MsgTx
+	): Promise<number | undefined> {
+		const chain = this.options.chain;
+		let tip: number;
+		try {
+			tip = await chain.currentHeight();
+		} catch {
+			return undefined;
+		}
+		if (!Number.isSafeInteger(tip)) return undefined;
+		let from = 0;
+		if (
+			transaction.lockTime > 0 &&
+			transaction.lockTime < LOCKTIME_THRESHOLD &&
+			transaction.txIn.some((input) => input.sequence >>> 0 !== 0xffffffff)
+		)
+			from = transaction.lockTime + 1;
+		if (transaction.version >= 2) {
+			const heights = new Map<string, number | undefined>();
+			for (const input of transaction.txIn) {
+				const sequence = input.sequence >>> 0;
+				const blocks = sequence & SEQUENCE_LOCK_MASK;
+				if (
+					sequence & SEQUENCE_LOCK_DISABLED ||
+					sequence & SEQUENCE_LOCK_SECONDS ||
+					!blocks
+				)
+					continue;
+				const parent = Buffer.from(input.prevOut.hash);
+				const key = parent.toString('hex');
+				if (!heights.has(key)) {
+					let height: number | undefined;
+					try {
+						height = await chain.txBlockHeight(parent);
+					} catch {
+						// Not in a block, or the chain cannot say: no height.
+						height = undefined;
+					}
+					heights.set(
+						key,
+						Number.isSafeInteger(height) && height! > 0 ? height : undefined
+					);
+				}
+				const at = heights.get(key);
+				if (at !== undefined) from = Math.max(from, at + blocks);
+			}
+		}
+		return from > tip + 1 ? from : undefined;
+	}
+
+	/**
+	 * Brings back what a job's transaction carries once it confirmed.
+	 * Resolves to a height, with nothing waited for, when the transaction
+	 * cannot be in a block before it.
+	 */
 	private async process(
 		job: RecoveryJob,
 		registration: RecoveryChannel
-	): Promise<void> {
+	): Promise<number | undefined> {
 		const channelId = Buffer.from(job.channelId, 'hex');
 		if (job.status === 'complete') {
 			try {
@@ -903,17 +986,30 @@ export class AssetRecoveryService {
 						job,
 						proof.decodeTx(Buffer.from(job.transaction, 'hex'))
 					);
-				return;
+				return undefined;
 			} catch {
 				await this.quarantine(job);
 				job.status = 'pending';
 			}
 		}
+		const transaction = proof.decodeTx(Buffer.from(job.transaction, 'hex'));
+		// A sweep its own time lock keeps out of the next block cannot
+		// confirm before that height: it is not waited for, and is no error.
+		const until =
+			job.kind === 'sweep' ? await this.validFrom(transaction) : undefined;
+		if (until !== undefined) {
+			if (job.waitingUntil !== until || job.error !== undefined) {
+				job.waitingUntil = until;
+				delete job.error;
+				this.write(this.jobKey(job.channelId, job.txid), job);
+			}
+			return until;
+		}
 		if (job.outputs.length) await this.quarantine(job);
 		job.attempts++;
 		delete job.error;
+		delete job.waitingUntil;
 		this.write(this.jobKey(job.channelId, job.txid), job);
-		const transaction = proof.decodeTx(Buffer.from(job.transaction, 'hex'));
 		const block = await this.awaited(job, channelId, transaction);
 		if (job.kind === 'commitment') this.supersedeConflicting(job, transaction);
 		if (
@@ -1023,6 +1119,7 @@ export class AssetRecoveryService {
 		job.status = 'complete';
 		delete job.error;
 		this.write(this.jobKey(job.channelId, job.txid), job);
+		return undefined;
 	}
 
 	private storedJobs(id: string, report: AssetRecoveryReport): RecoveryJob[] {
@@ -1102,7 +1199,8 @@ export class AssetRecoveryService {
 				completed: [],
 				pending: [],
 				superseded: [],
-				errors: []
+				errors: [],
+				waiting: []
 			};
 		try {
 			const state = this.state(channelId);
@@ -1176,7 +1274,12 @@ export class AssetRecoveryService {
 								})
 							);
 						}
-						await this.process(job, registration!);
+						const until = await this.process(job, registration!);
+						if (until !== undefined) {
+							report.pending.push(job.txid);
+							report.waiting!.push({ txid: job.txid, height: until });
+							return;
+						}
 						report.completed.push(job.txid);
 					} catch (error) {
 						if (
@@ -1252,6 +1355,28 @@ export class AssetRecoveryService {
 				statuses.set(id, 'pending');
 		}
 		return statuses;
+	}
+	/**
+	 * The height each closed channel's recovery waits for, by hex channel
+	 * ID: the lowest from which a transaction of it still pending can be in
+	 * a block, where its own time lock keeps it out of the blocks before.
+	 */
+	waits(): Map<string, number> {
+		const waits = new Map<string, number>();
+		const jobs = `${prefix}job/`;
+		for (const key of this.options.store.transaction((tx) => tx.keys(jobs))) {
+			let job: RecoveryJob | undefined;
+			try {
+				job = this.read<RecoveryJob>(key);
+			} catch {
+				continue;
+			}
+			const until = job?.waitingUntil;
+			if (job?.status !== 'pending' || !Number.isSafeInteger(until)) continue;
+			const id = key.slice(jobs.length).split('/')[0];
+			waits.set(id, Math.min(waits.get(id) ?? until!, until!));
+		}
+		return waits;
 	}
 	async resume(channelId?: Buffer): Promise<AssetRecoveryReport[]> {
 		if (channelId) return [await this.recover(channelId)];

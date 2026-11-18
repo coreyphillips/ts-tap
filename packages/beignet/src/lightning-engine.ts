@@ -912,7 +912,9 @@ const carriesRecords = (live: unknown, sent: CustomRecords): boolean => {
  * all.
  *
  * A wallet's spending limits can refuse the payment before anything is
- * recorded or sent. That is `SpendingLimit`.
+ * recorded or sent. That is `SpendingLimit`. A node that already has as
+ * many asset HTLCs of its own open on the channel as it offers at once
+ * refuses it the same way: that is `HtlcLimit`.
  */
 export const sendAssetPayment = (
 	node: IAssetNode,
@@ -989,6 +991,23 @@ export const sendAssetPayment = (
 				{
 					cause: error,
 					details: typeof held === 'number' ? { undeliveredOutcomes: held } : {}
+				}
+			);
+		}
+		if (engineCode(error) === 'ASSET_HTLC_LIMIT_REACHED') {
+			// The node states its limit, and how many it has open, in its
+			// sentence alone.
+			const most = /no more than (\d+) at once/.exec(told);
+			const open = /has (\d+) asset HTLCs/.exec(told);
+			throw new TapError(
+				BeignetLightningErrorCode.HtlcLimit,
+				`the node has as many asset HTLCs of its own open on the channel as it offers at once, and sends no further one until one of them has ended: ${told}`,
+				{
+					cause: error,
+					details: {
+						...(most ? { maxHtlcs: Number(most[1]) } : {}),
+						...(open ? { pendingHtlcs: Number(open[1]) } : {})
+					}
 				}
 			);
 		}

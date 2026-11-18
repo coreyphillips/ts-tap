@@ -333,7 +333,21 @@ export interface AssetChannelView {
 	 * asset of this wallet's is back in its on-chain records, then `complete`.
 	 */
 	recovery: 'none' | 'pending' | 'complete';
+	/**
+	 * While `recovery` is `pending` and the next transaction of it cannot
+	 * be in a block before a known height, by its own time lock: that
+	 * height. A sweep of this wallet's side of a commitment it published
+	 * waits out the channel's delay so. Nothing is wrong meanwhile, and
+	 * recovery takes it up again from the block before.
+	 */
+	recoveryWaitsUntil?: number;
 	error?: string;
+	/**
+	 * Why the open ended, one of `ASSET_OPEN_ENDED_REASONS`. Set on an open
+	 * that is over (`phase` is `cancelled`, `rejected` or `failed`) and on
+	 * nothing else; `error` has the library's own words.
+	 */
+	reasonCode?: AssetOpenEndedReason;
 }
 
 export interface AssetFundingQuote {
@@ -576,6 +590,78 @@ const fail = (
 ): never => refuse(code, message);
 /** The reason a flow carries when the host itself gave the open up. */
 const CANCELLED = 'cancelled';
+/**
+ * Why an open ended, as `AssetChannelView.reasonCode` names it: a closed
+ * set, so that a host can give each one a sentence of its own. The
+ * library's own words stay in `error`.
+ *
+ * - `CANCELLED`: this wallet gave the open up (`cancelChannel`).
+ * - `PEER_REFUSED`: the peer turned the channel down when it was proposed.
+ * - `POLICY_REFUSED`: this wallet's own policy turned the channel down: a
+ *   peer's proposal (`acceptIncoming`), or the terms the two nodes agreed
+ *   for it (`validateAcceptedChannel`).
+ * - `PEER_ENDED`: the peer ended its side of an open it had agreed to: its
+ *   node answered the open with an error, or it proposed a channel from the
+ *   same inputs again.
+ * - `TERMS_EXPIRED`: the terms of the open ran out before anything bound it.
+ * - `INTERRUPTED_BEFORE_SIGNED`: the engine lost an open this wallet began
+ *   before the peer signed for it, as a restart or a lost connection makes
+ *   it.
+ * - `ENGINE_DROPPED`: the engine dropped an open the peer began before the
+ *   peer funded it.
+ * - `NEVER_FUNDED`: the funding of an open the peer began never reached the
+ *   chain.
+ * - `FUNDING_INVALID`: a funding message of the peer did not pass this
+ *   wallet's checks.
+ * - `FUNDING_FAILED`: this wallet could not take its own step of the open:
+ *   its funding was refused (a fee above the bound, inputs the node cannot
+ *   be shown, a fee policy the engine refused), or failed before the peer
+ *   was asked.
+ * - `FUNDING_CONFLICT`: a funding this wallet signed was proven unable to
+ *   confirm, an input of it spent by another transaction, and given up.
+ *
+ * Each but `FUNDING_CONFLICT` ends an open before its point of no return,
+ * with nothing signed that anybody could publish and what it set aside
+ * released.
+ */
+export const ASSET_OPEN_ENDED_REASONS = Object.freeze([
+	'CANCELLED',
+	'PEER_REFUSED',
+	'POLICY_REFUSED',
+	'PEER_ENDED',
+	'TERMS_EXPIRED',
+	'INTERRUPTED_BEFORE_SIGNED',
+	'ENGINE_DROPPED',
+	'NEVER_FUNDED',
+	'FUNDING_INVALID',
+	'FUNDING_FAILED',
+	'FUNDING_CONFLICT'
+] as const);
+/** One of `ASSET_OPEN_ENDED_REASONS`. */
+export type AssetOpenEndedReason = (typeof ASSET_OPEN_ENDED_REASONS)[number];
+/** What the peer's node said, as the engine reports it, when it ended a channel by an error. */
+const REMOTE_ERROR = 'Remote error';
+/** The reason an open this wallet began ends with when the peer ended its side. */
+const peerEndedReason = (said: string): string =>
+	`the peer ended its side of the channel open: ${said}`;
+/** The reasons the library ends an open with in fixed words, and what each means. */
+const endedBy: Readonly<Record<string, AssetOpenEndedReason>> = {
+	[CANCELLED]: 'CANCELLED',
+	'peer rejected asset funding': 'PEER_REFUSED',
+	'incoming funding policy rejected the proposal': 'POLICY_REFUSED',
+	'funding session expired': 'TERMS_EXPIRED',
+	'the peer proposed a channel from the same inputs again': 'PEER_ENDED',
+	'the engine dropped the channel open before the peer signed':
+		'INTERRUPTED_BEFORE_SIGNED',
+	'the engine dropped the channel open before the peer funded it':
+		'ENGINE_DROPPED',
+	'the engine removed the channel: its funding transaction never confirmed':
+		'NEVER_FUNDED',
+	'the peer no longer knows the channel, and its funding transaction is in neither the mempool nor the chain':
+		'NEVER_FUNDED',
+	'the engine no longer holds the channel, and its funding transaction is in neither the mempool nor the chain':
+		'NEVER_FUNDED'
+};
 /** The phases in which the peer's commitment is on record with the flow. */
 const committedPhases: readonly lightning.FundingPhase[] = [
 	'committed',
@@ -589,6 +675,10 @@ const codeOf = (error: unknown): unknown => (error as { code?: unknown })?.code;
 /**
  * Every code `payInvoice` rejects with. Each means that no HTLC left this
  * wallet: once a payment is handed to the engine, `payInvoice` resolves.
+ * Among them are `ERR_BEIGNET_LN_PEER_OFFLINE`, for a channel whose peer is
+ * not connected when the payment is asked for, which can be well after the
+ * quote was given, and `ERR_BEIGNET_LN_HTLC_LIMIT`, for a channel that
+ * carries as many asset HTLCs of this wallet's as the node offers at once.
  */
 export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.Unsupported,
@@ -609,6 +699,7 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.AlreadyPaid,
 	BeignetLightningErrorCode.PaymentUnsupported,
 	BeignetLightningErrorCode.OutcomesUndelivered,
+	BeignetLightningErrorCode.HtlcLimit,
 	BeignetLightningErrorCode.Payment
 ];
 const specifierRow = (
@@ -804,6 +895,7 @@ export class AssetLightningService {
 		node.on('channel:opening', this.opening);
 		node.on('channel:voided', this.voided);
 		node.on('peer:connect', this.peerConnected);
+		node.on('node:error', this.channelError);
 		this.hooks = {
 			resolveIncoming: (peer, id): IAuxiliaryFundingDescriptor | undefined => {
 				const state = this.flow(id);
@@ -1198,6 +1290,10 @@ export class AssetLightningService {
 			});
 		} catch (error) {
 			await this.funding.failNegotiation(id, message(error));
+			this.write(
+				'because/' + hex(id),
+				'POLICY_REFUSED' satisfies AssetOpenEndedReason
+			);
 			throw error;
 		}
 		const pubkeys = channel.getFundingPubkeys();
@@ -1657,6 +1753,13 @@ export class AssetLightningService {
 			// The ID of an open that ended is spent. Said here only when it
 			// ended here: a cancel says its own.
 			if (over && wallet?.stage === 'cancelled') this.cancelled.add(key);
+			// Ended here, and not by the controller, which keeps its own
+			// reason: this wallet's step of the open failed.
+			if (released && !cancelled && phase !== 'rejected' && phase !== 'failed')
+				this.write(
+					'because/' + key,
+					'FUNDING_FAILED' satisfies AssetOpenEndedReason
+				);
 			if (released)
 				this.announce(
 					id,
@@ -2076,11 +2179,70 @@ export class AssetLightningService {
 		}
 	}
 
-	/** Releases an open that ended before its point of no return, and says so, once. */
-	private async endUncommitted(id: Buffer, error: string): Promise<boolean> {
+	/**
+	 * Releases an open that ended before its point of no return, and says
+	 * so, once. `because` is put on record with it where the words alone do
+	 * not say which of `ASSET_OPEN_ENDED_REASONS` it is.
+	 */
+	private async endUncommitted(
+		id: Buffer,
+		error: string,
+		because?: AssetOpenEndedReason
+	): Promise<boolean> {
 		if ((await this.release(id, error)) !== 'released') return false;
+		if (because) this.write('because/' + hex(id), because);
 		this.announce(id, { error });
 		return true;
+	}
+
+	/**
+	 * The engine's word that a peer answered a channel with an error. For an
+	 * open this wallet began that the peer has not signed for, it is the
+	 * peer ending its side of the open, as it does when it refuses or gives
+	 * up an open it had agreed to: the open ends here too, with what it set
+	 * aside released, and is not asked of the peer again. The engine's
+	 * channel ID is that of the open's pending ID, or the one the engine
+	 * gave the channel once it was funded.
+	 */
+	private readonly channelError = (said: {
+		code?: unknown;
+		channelId?: unknown;
+		message?: unknown;
+	}): void => {
+		if (
+			this.stopped ||
+			said?.code !== 'CHANNEL_ERROR' ||
+			!Buffer.isBuffer(said.channelId) ||
+			typeof said.message !== 'string' ||
+			!said.message.startsWith(REMOTE_ERROR)
+		)
+			return;
+		const named = said.channelId;
+		const known = this.read('channel/' + hex(named));
+		const pending = this.flow(named)
+			? named
+			: known && /^[0-9a-f]{64}$/.test(known)
+				? unhex(known)
+				: undefined;
+		if (!pending) return;
+		const told = said.message;
+		void this.peerEnded(pending, told).catch((error) =>
+			this.options.onError?.(error)
+		);
+	};
+
+	/** Ends an open this wallet began whose peer ended its side, before the peer signed. */
+	private async peerEnded(id: Buffer, said: string): Promise<boolean> {
+		const flow = this.flow(id);
+		if (
+			!flow?.initiator ||
+			flow.givenUp ||
+			flow.phase === 'rejected' ||
+			flow.phase === 'failed' ||
+			this.past(flow, this.walletFlow(id), this.findChannel(id)?.getFullState())
+		)
+			return false;
+		return this.endUncommitted(id, peerEndedReason(said), 'PEER_ENDED');
 	}
 
 	private finishOutgoing(id: Buffer): Promise<Buffer> {
@@ -2610,7 +2772,8 @@ export class AssetLightningService {
 				// wallet that anyone could publish.
 				await this.endUncommitted(
 					id,
-					'the engine dropped the channel open before the peer signed'
+					'the engine dropped the channel open before the peer signed',
+					'INTERRUPTED_BEFORE_SIGNED'
 				);
 				return;
 			}
@@ -2636,6 +2799,15 @@ export class AssetLightningService {
 			return;
 		}
 		const state = channel.getFullState();
+		// The engine holds the open as failed and the peer never signed: the
+		// peer answered it with an error, which this look may be the first
+		// to see. Nothing of it will be published, so it ends here.
+		if (
+			flow.initiator &&
+			String(state.state) === ERRORED &&
+			(await this.peerEnded(id, 'the engine holds the channel as failed'))
+		)
+			return;
 		if (
 			flow.phase === 'active' &&
 			state.fundingTxid &&
@@ -2856,6 +3028,40 @@ export class AssetLightningService {
 	}
 
 	/**
+	 * Why an open that is over ended: the one way a signed funding ends,
+	 * a cancel, the words the controller and this service end an open with,
+	 * and what was put on record beside other words. Of an open that is
+	 * not over, nothing.
+	 */
+	private endedBecause(
+		flow: lightning.FundingSnapshot,
+		wallet: lightning.FundingWalletSnapshot | undefined,
+		past: boolean
+	): { reasonCode?: AssetOpenEndedReason } {
+		const phase = this.phaseOf(flow, wallet, past);
+		if (wallet?.abandoned !== undefined)
+			return { reasonCode: 'FUNDING_CONFLICT' };
+		if (phase === 'cancelled') return { reasonCode: 'CANCELLED' };
+		if (past || (phase !== 'rejected' && phase !== 'failed')) return {};
+		const fixed = flow.error === undefined ? undefined : endedBy[flow.error];
+		if (fixed) return { reasonCode: fixed };
+		const marked = this.row<string>(
+			'because/' + hex(flow.terms.pendingChannelId)
+		);
+		if ((ASSET_OPEN_ENDED_REASONS as readonly unknown[]).includes(marked))
+			return { reasonCode: marked as AssetOpenEndedReason };
+		// Other words than those are the controller's: a funding message of
+		// the peer it could not take, or, from an earlier version of this
+		// service, a step of this wallet's own that failed.
+		if (flow.phase === 'rejected')
+			return { reasonCode: flow.initiator ? 'PEER_REFUSED' : 'POLICY_REFUSED' };
+		return {
+			reasonCode:
+				flow.initiator && flow.givenUp ? 'FUNDING_FAILED' : 'FUNDING_INVALID'
+		};
+	}
+
+	/**
 	 * The phase a flow is listed under. An open past its point of no return
 	 * is never listed as failed: it shows the furthest phase its records
 	 * prove. One the host gave up is `cancelled`, whatever phase it was in.
@@ -3058,6 +3264,18 @@ export class AssetLightningService {
 	channels(): AssetChannelView[] {
 		this.active();
 		const statuses = this.recoveryService.statuses();
+		const waits = this.recoveryService.waits();
+		const waiting = (
+			channelId: Buffer | string | undefined
+		): { recoveryWaitsUntil?: number } => {
+			const until =
+				channelId === undefined
+					? undefined
+					: waits.get(
+							typeof channelId === 'string' ? channelId : hex(channelId)
+						);
+			return until === undefined ? {} : { recoveryWaitsUntil: until };
+		};
 		const wallets = new Map(
 			this.fundingWallet
 				.list()
@@ -3150,7 +3368,9 @@ export class AssetLightningService {
 					info.localAssetBalance,
 					info.channelId
 				),
-				...(flow?.error ? { error: flow.error } : {})
+				...waiting(info.channelId),
+				...(flow?.error ? { error: flow.error } : {}),
+				...(flow ? this.endedBecause(flow, wallet, signed) : {})
 			});
 		}
 		const last = prefix + 'last/';
@@ -3205,6 +3425,7 @@ export class AssetLightningService {
 					? (statuses.get(id) ??
 						(BigInt(seen.local) > 0n ? 'pending' : 'complete'))
 					: 'none',
+				...(over ? waiting(id) : {}),
 				// What the open still holds in the on-chain records: a funding
 				// the engine no longer follows has not been seen to confirm.
 				...this.reservation(wallets.get(seen.pendingChannelId))
@@ -3274,7 +3495,9 @@ export class AssetLightningService {
 					local,
 					state?.channelId ?? undefined
 				),
-				...(flow.error ? { error: flow.error } : {})
+				...waiting(state?.channelId ?? undefined),
+				...(flow.error ? { error: flow.error } : {}),
+				...this.endedBecause(flow, wallet, signed)
 			});
 		}
 		// A funding this wallet signed whose flow record is gone is still
@@ -3410,7 +3633,8 @@ export class AssetLightningService {
 					completed: [],
 					pending: [],
 					superseded: [],
-					errors: [{ message: message(error) }]
+					errors: [{ message: message(error) }],
+					waiting: []
 				}
 			];
 		}
@@ -3958,6 +4182,7 @@ export class AssetLightningService {
 		this.node.off('channel:opening', this.opening);
 		this.node.off('channel:voided', this.voided);
 		this.node.off('peer:connect', this.peerConnected);
+		this.node.off('node:error', this.channelError);
 		this.recoveryService.stop();
 		this.funding.stop();
 		this.transport.close();

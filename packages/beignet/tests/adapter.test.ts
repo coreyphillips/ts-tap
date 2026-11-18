@@ -54,6 +54,7 @@ import {
 	fundingPrevoutScripts,
 	unsignedFunding
 } from '../src/lightning-funding-form';
+import { FUNDED } from './lightning-fakes';
 
 const mnemonic =
 	'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -153,6 +154,69 @@ describe('Beignet adapter with an actual Wallet', function () {
 		const tap = createBeignetAdapter(wallet, { stores, keyIndexes });
 		expect(tap.stores).to.equal(stores);
 		expect(tap.keyIndexes).to.equal(keyIndexes);
+	});
+	it('gives the sats of each anchor of live assets by its outpoint, and tapLockedSats adds them up', async () => {
+		const stores = tapfreighter.memoryFreighterStores();
+		const tap = createBeignetAdapter(wallet, {
+			stores,
+			keyIndexes: new MemoryKeyIndexStore()
+		});
+		expect(await tap.tapAnchorValues()).to.deep.equal(new Map());
+		expect(await tap.tapLockedSats()).to.equal(0n);
+		// Two anchors: a mint output, and one whose output also carries the
+		// Bitcoin of a side of a channel closed by force.
+		const swept: proof.Proof = {
+			...FUNDED,
+			anchorTx: {
+				...FUNDED.anchorTx,
+				txOut: FUNDED.anchorTx.txOut.map((out) => ({
+					...out,
+					value: out.value + 330_000n
+				}))
+			}
+		};
+		const scriptKey = 'aa'.repeat(33);
+		const views: tapgarden.UtxoView[] = [];
+		const expected = new Map<string, bigint>();
+		for (const held of [FUNDED, swept]) {
+			const op = proof.proofOutPoint(held);
+			const outPoint = `${Buffer.from(op.hash).reverse().toString('hex')}:${op.index}`;
+			const assetId = asset.assetId(held.asset).toString('hex');
+			await stores.proofs.putProofFile(
+				assetId,
+				scriptKey,
+				proof.encodeFile(proof.newFile(0, [held])),
+				outPoint
+			);
+			views.push({
+				outPoint,
+				assets: [
+					{
+						assetId,
+						name: 'held',
+						type: asset.AssetType.Normal,
+						amount: held.asset.amount,
+						scriptKey
+					}
+				]
+			} as tapgarden.UtxoView);
+			expected.set(outPoint, held.anchorTx.txOut[op.index].value);
+		}
+		tap.freighter.listUtxos = async (): Promise<tapgarden.UtxoView[]> => views;
+		const values = await tap.tapAnchorValues();
+		expect(values).to.deep.equal(expected);
+		const [mint, closed] = [...values.values()];
+		expect(closed - mint).to.equal(330_000n);
+		expect(await tap.tapLockedSats()).to.equal(mint + closed);
+		// An anchor with no stored proof is said, as tapLockedSats says it.
+		views.push({ outPoint: `${'00'.repeat(32)}:0`, assets: views[0].assets });
+		for (const read of [tap.tapAnchorValues, tap.tapLockedSats]) {
+			const refused = await read().then(
+				() => undefined,
+				(error: unknown) => error
+			);
+			expect(isTapError(refused, BeignetErrorCode.Chain)).to.equal(true);
+		}
 	});
 	it('runs the minter and freighter under a host lock', async () => {
 		const scopes: string[] = [];

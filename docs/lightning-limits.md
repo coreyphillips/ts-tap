@@ -282,6 +282,18 @@ normal running. Above 1,000 the node sends no further asset payment over
 that channel (`ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED`) and fails back what
 the peer offers, so a number that stays or grows is worth a warning.
 
+## How many payments can be under way on a channel
+
+A channel carries a bounded number of this wallet's asset payments at
+once: eight on Beignet 0.43.0, unless the engine was given another
+`maxHtlcs`. While that many are under way over a channel, `payInvoice`
+refuses the next one before anything is recorded or sent
+(`ERR_BEIGNET_LN_HTLC_LIMIT`). The error's `details` give the limit
+(`maxHtlcs`) and how many were under way (`pendingHtlcs`) when the node
+states them. The refusal is one of `ASSET_PAYMENT_REFUSALS`, and the quote
+stays usable: the payment can be asked for again, with the same quote
+while it lasts, once one of the others has ended.
+
 ## An open a peer began and did not fund
 
 A proposal this wallet accepted, for which the peer never opens the
