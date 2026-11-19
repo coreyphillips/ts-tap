@@ -1,3 +1,4 @@
+import * as native from 'beignet/lightning';
 import { expect } from 'chai';
 import { lightning, rfq } from 'ts-tap';
 import type * as entry from '../src/lightning';
@@ -569,6 +570,66 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				await rejection(made.service.createInvoice({ quoteId: quote.quoteId }))
 			).to.equal('ERR_BEIGNET_LN_QUOTE_EXPIRED');
 			expect(made.node.invoices.size).to.equal(1);
+		});
+
+		/** The one hop of the invoice's hint: the peer and the quote's short channel id. */
+		const hintOf = (
+			invoice: entry.AssetInvoiceView
+		): {
+			pubkey: string;
+			scid: string;
+			feeBaseMsat: number;
+			feeProportionalMillionths: number;
+			cltvExpiryDelta: number;
+		} => {
+			const hints = native.invoice.decode(invoice.bolt11).routingHints ?? [];
+			expect(hints).to.have.length(1);
+			expect(hints[0]).to.have.length(1);
+			const hop = hints[0][0];
+			return {
+				pubkey: hop.pubkey.toString('hex'),
+				scid: hop.shortChannelId.toString('hex'),
+				feeBaseMsat: hop.feeBaseMsat,
+				feeProportionalMillionths: hop.feeProportionalMillionths,
+				cltvExpiryDelta: hop.cltvExpiryDelta
+			};
+		};
+
+		it("names the peer's own terms for the channel in its hint, as the peer's channel_update gives them", async () => {
+			const made = ready();
+			// lnd's defaults, as a peer that runs Lightning Labs' daemons sends
+			// them for a channel it holds with this wallet.
+			(
+				made.channel.state as { remoteForwardingPolicy?: unknown }
+			).remoteForwardingPolicy = {
+				feeBaseMsat: 1000,
+				feeProportionalMillionths: 1,
+				cltvExpiryDelta: 80,
+				htlcMinimumMsat: 1000n,
+				htlcMaximumMsat: null,
+				timestamp: 1_795_104_451
+			};
+			const { quote, invoice } = await invoiced(made);
+			const scid = Buffer.alloc(8);
+			scid.writeBigUInt64BE(rfq.quoteIdToScid(quote.quoteId));
+			expect(hintOf(invoice)).to.deep.equal({
+				pubkey: PEER,
+				scid: scid.toString('hex'),
+				feeBaseMsat: 1000,
+				feeProportionalMillionths: 1,
+				cltvExpiryDelta: 80
+			});
+		});
+
+		it('names no fee and a delta of 40 in its hint while the peer has sent no terms for the channel', async () => {
+			const made = ready();
+			const { invoice } = await invoiced(made);
+			expect(hintOf(invoice)).to.include({
+				pubkey: PEER,
+				feeBaseMsat: 0,
+				feeProportionalMillionths: 0,
+				cltvExpiryDelta: 40
+			});
 		});
 
 		it('reads paid with the units the HTLC brought, beside the amount invoiced', async () => {
