@@ -1746,9 +1746,7 @@ export class AssetPayments {
 					{
 						pubkey: params.peer,
 						shortChannelId: scid,
-						feeBaseMsat: 0,
-						feeProportionalMillionths: 0,
-						cltvExpiryDelta: 40
+						...this.hintTerms(node, params)
 					}
 				]
 			]
@@ -1761,6 +1759,58 @@ export class AssetPayments {
 			milliSatoshi: quote.milliSatoshi,
 			quote
 		};
+	}
+
+	/**
+	 * The terms the peer forwards to this wallet at, for the hint of an
+	 * invoice: those of the peer's own channel_update for the channel the
+	 * payment comes in by, the latest the engine kept for it, as tapd puts a
+	 * channel's inbound policy into the hint of its asset invoices. A payer
+	 * that took a lower CLTV delta from the hint than the peer's node keeps is
+	 * refused with incorrect_cltv_expiry at the peer, and its node then has to
+	 * learn the peer's terms from that refusal and try again. Without an
+	 * update from the peer, no fee and a delta of 40, the terms a node of
+	 * this engine forwards an asset invoice's payment at.
+	 */
+	private hintTerms(
+		node: IAssetNode,
+		params: AssetReceiveOptions
+	): {
+		feeBaseMsat: number;
+		feeProportionalMillionths: number;
+		cltvExpiryDelta: number;
+	} {
+		const through = this.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === params.peer.toString('hex') &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					this.matches(info, params.asset) &&
+					info.remoteAssetBalance >= params.amount
+			)
+			.sort((a, b) => (a.remoteAssetBalance > b.remoteAssetBalance ? -1 : 1));
+		const state = through.length
+			? (node.getRawChannel(through[0].channelId)?.getFullState() as
+					| {
+							remoteForwardingPolicy?: {
+								feeBaseMsat: number;
+								feeProportionalMillionths: number;
+								cltvExpiryDelta: number;
+							} | null;
+					  }
+					| undefined)
+			: undefined;
+		const policy = state?.remoteForwardingPolicy;
+		return policy &&
+			Number.isInteger(policy.feeBaseMsat) &&
+			Number.isInteger(policy.feeProportionalMillionths) &&
+			Number.isInteger(policy.cltvExpiryDelta)
+			? {
+					feeBaseMsat: policy.feeBaseMsat,
+					feeProportionalMillionths: policy.feeProportionalMillionths,
+					cltvExpiryDelta: policy.cltvExpiryDelta
+				}
+			: { feeBaseMsat: 0, feeProportionalMillionths: 0, cltvExpiryDelta: 40 };
 	}
 
 	/** Every asset invoice still on record, with where it stands. */
