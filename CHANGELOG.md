@@ -5,6 +5,16 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, a commitment of the wallet's own that the peer
+  punished: a wallet restored from an old copy of its data can publish a
+  commitment it has revoked, and the peer then takes its outputs with the
+  penalty. The recovery service reads that spend from its witness: a
+  key-path spend of an HTLC or second-level output, whose internal key is
+  the revocation key, or a spend of the to_local by a leaf without
+  `OP_CHECKSEQUENCEVERIFY`. It ends the wait for the wallet's own sweep of
+  that output, which had failed every pass with `Confirmed asset sweep
+  attempt has no retained proof payload` and left the channel closing,
+  its units counted, for good.
 - Asset Lightning, the same without the output's script: the engine keeps
   no `witnessScript` for an asset channel's HTLC outputs, so the reading
   above needed none and found nothing on regtest. It now reads the claim
