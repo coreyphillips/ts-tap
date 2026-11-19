@@ -5,6 +5,13 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the same without the output's script: the engine keeps
+  no `witnessScript` for an asset channel's HTLC outputs, so the reading
+  above needed none and found nothing on regtest. It now reads the claim
+  without it, the spend being confirmed and so checked by the chain, and
+  checks it against the script when there is one. The wallet that was
+  stuck read its channel closed on the next pass, with its units counted
+  once.
 - Asset Lightning, an HTLC the peer took on chain: the recovery service
   reads who spent an HTLC output of a current commitment from the spend's
   witness when the engine records no `receivedHtlcSpend`, which it never

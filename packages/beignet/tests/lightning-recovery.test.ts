@@ -723,9 +723,15 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 					setTimeout(() => resolve('still waiting'), 3000)
 				)
 			]);
-		/** A channel closed by the commitment, with the engine's own sweep of output 1 on record. */
+		/**
+		 * A channel closed by the commitment, with the engine's own sweep of
+		 * output 1 on record. The output is tracked as the engine tracks an
+		 * asset channel's HTLC output: with its payment hash and no script,
+		 * unless `script` is given.
+		 */
 		const closed = (
-			outputType: native.chain.OutputType
+			outputType: native.chain.OutputType,
+			script?: Buffer
 		): {
 			made: ReturnType<typeof rig>;
 			tracked: Record<string, unknown>;
@@ -745,7 +751,7 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 				outputIndex: INDEX,
 				outputType,
 				paymentHash: HASH,
-				witnessScript: HTLC.output,
+				...(script ? { witnessScript: script } : {}),
 				sweepTxHex: proof.encodeTx(LOST).toString('hex'),
 				auxiliaryData: data
 			};
@@ -754,7 +760,7 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 		/**
 		 * The output as the engine reports it once `spender` spent it: only
 		 * its own sweep among the attempts, and no `receivedHtlcSpend`, which
-		 * is what it records of a taproot output.
+		 * it never records for an asset channel's HTLC output.
 		 */
 		const spentBy = (
 			tracked: Record<string, unknown>,
@@ -774,13 +780,14 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 		/** The service waits on the engine's sweep of the HTLC, and the engine then reports the output spent by `spender`. */
 		const lostTo = async (
 			outputType: native.chain.OutputType,
-			spender: bitcoin.Transaction
+			spender: bitcoin.Transaction,
+			script?: Buffer
 		): Promise<{
 			made: ReturnType<typeof rig>;
 			report:
 				Awaited<ReturnType<AssetRecoveryService['recover']>> | 'still waiting';
 		}> => {
-			const { made, tracked } = closed(outputType);
+			const { made, tracked } = closed(outputType, script);
 			made.seen.tracked = [tracked];
 			const waiting = made.service.recover(made.channelId);
 			await tick();
@@ -826,6 +833,30 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 			expect(made.jobs().map((job) => job.txid)).to.not.include(
 				spender.getId()
 			);
+		});
+
+		it("checks the claim against the output's script when the engine keeps one, and takes it only if it spends that script", async () => {
+			const spender = claim([Buffer.alloc(64, 1), PREIMAGE]);
+			const kept = await lostTo(OFFERED_HTLC, spender, HTLC.output);
+			expect(kept.report).to.not.equal('still waiting');
+			if (kept.report === 'still waiting') return;
+			expect(kept.report.superseded).to.deep.equal([idOf(LOST)]);
+			// Another output's script: the claim does not spend it.
+			const other = bitcoin.payments.p2tr({
+				internalPubkey: INTERNAL,
+				scriptTree: {
+					output: bitcoin.script.compile([bitcoin.opcodes.OP_TRUE])
+				}
+			}).output!;
+			const { made, tracked } = closed(OFFERED_HTLC, other);
+			made.seen.tracked = [spentBy(tracked, spender)];
+			const refused = await settle(made.service.recover(made.channelId));
+			expect(refused).to.not.equal('still waiting');
+			if (refused === 'still waiting') return;
+			expect(refused.errors.map((e) => e.message).join('; ')).to.contain(
+				'Confirmed asset sweep attempt has no retained proof payload'
+			);
+			expect(refused.superseded).to.deep.equal([]);
 		});
 
 		it("does not take a spend of an HTLC the wallet offered that reveals no preimage as the peer's: only the wallet can spend it so", async () => {

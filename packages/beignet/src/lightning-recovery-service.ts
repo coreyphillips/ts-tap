@@ -33,12 +33,15 @@ function auxiliaryViews(state: ChannelSnapshot): IChannelAuxiliaryState[] {
 /**
  * Who spent an HTLC output of a current commitment, read from the spend's
  * witness: the payment's preimage, when the spend reveals it. The engine
- * records this as `receivedHtlcSpend` only when the witness ends with the
- * output's script, and an asset channel's outputs are taproot: their
- * script-path witness ends with the control block. On a current commitment
- * the wallet spends an HTLC it offered only by the timeout, without the
- * preimage, and one it received only with the preimage, so the preimage
- * tells the wallet's spend from the peer's.
+ * records this as `receivedHtlcSpend` only for an output whose script it
+ * keeps and whose witness ends with that script. It keeps no script for an
+ * asset channel's HTLC outputs, which are taproot, and their script-path
+ * witness ends with the control block. On a current commitment the wallet
+ * spends an HTLC it offered only by the timeout, without the preimage, and
+ * one it received only with the preimage, so the preimage tells the
+ * wallet's spend from the peer's. The spend is confirmed, so the chain has
+ * checked its witness against the output; a script, when there is one, is
+ * checked here too.
  */
 function htlcSpendFromWitness(
 	output: ITrackedOutput,
@@ -55,7 +58,6 @@ function htlcSpendFromWitness(
 			output.outputType !== native.chain.OutputType.RECEIVED_HTLC) ||
 		!output.resolutionTxid ||
 		!output.resolutionTxHex ||
-		!output.witnessScript ||
 		!output.paymentHash
 	)
 		return undefined;
@@ -73,7 +75,8 @@ function htlcSpendFromWitness(
 			witness.pop();
 		// A script path: a stack, the leaf and its control block.
 		if (witness.length < 3) return undefined;
-		bitcoin.payments.p2tr({ output: output.witnessScript, witness });
+		if (output.witnessScript)
+			bitcoin.payments.p2tr({ output: output.witnessScript, witness });
 		const preimage = witness
 			.slice(0, -2)
 			.find(
@@ -602,11 +605,7 @@ export class AssetRecoveryService {
 						(output.outputType === native.chain.OutputType.RECEIVED_HTLC &&
 							!evidence.preimage));
 				if (peerClaim) {
-					if (
-						!output.resolutionTxHex ||
-						!output.witnessScript ||
-						!output.paymentHash
-					)
+					if (!output.resolutionTxHex || !output.paymentHash)
 						throw new TapError(
 							BeignetLightningErrorCode.Recovery,
 							'Confirmed counterparty HTLC claim has incomplete witness evidence'
@@ -637,7 +636,11 @@ export class AssetRecoveryService {
 							BeignetLightningErrorCode.Recovery,
 							'Counterparty HTLC claim has no script witness'
 						);
-					bitcoin.payments.p2tr({ output: output.witnessScript, witness });
+					// The engine keeps no script for an asset channel's HTLC
+					// outputs. The spend is confirmed, so the chain has
+					// checked its witness against the output.
+					if (output.witnessScript)
+						bitcoin.payments.p2tr({ output: output.witnessScript, witness });
 					const preimage = witness
 						.slice(0, -2)
 						.find(
