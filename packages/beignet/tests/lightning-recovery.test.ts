@@ -1,3 +1,5 @@
+import * as ecc from '@bitcoinerlab/secp256k1';
+import * as bitcoin from 'bitcoinjs-lib';
 import { expect } from 'chai';
 import { asset, proof, tapchannelmsg } from 'ts-tap';
 import * as entry from '../src/lightning';
@@ -15,6 +17,8 @@ import {
 	tick,
 	withAssetEngine
 } from './lightning-fakes';
+
+bitcoin.initEccLib(ecc);
 
 const PEER = KEY.toString('hex');
 const RECOVERY = entry.BeignetLightningErrorCode.Recovery;
@@ -661,6 +665,181 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 			...report.completed,
 			...report.errors.map((e) => e.txid)
 		]).to.include(idOf(WON));
+	});
+
+	describe('an HTLC of the commitment that the peer took, which the engine records no evidence of', () => {
+		const { SPEND_CONFIRMED } = native.chain.OutputStatus;
+		const { OFFERED_HTLC, RECEIVED_HTLC } = native.chain.OutputType;
+		const PREIMAGE = Buffer.alloc(32, 7);
+		const HASH = bitcoin.crypto.sha256(PREIMAGE);
+		const INTERNAL = Buffer.from(
+			ecc.pointFromScalar(Buffer.alloc(32, 1)) as Uint8Array
+		).subarray(1, 33);
+		// Any leaf serves: what is read is that the claim spends the output by
+		// a script path, and whether its stack holds the preimage.
+		const LEAF = bitcoin.script.compile([
+			bitcoin.opcodes.OP_SHA256,
+			HASH,
+			bitcoin.opcodes.OP_EQUALVERIFY,
+			INTERNAL,
+			bitcoin.opcodes.OP_CHECKSIG
+		]);
+		const HTLC = bitcoin.payments.p2tr({
+			internalPubkey: INTERNAL,
+			scriptTree: { output: LEAF },
+			redeem: { output: LEAF }
+		});
+		const CONTROL = HTLC.witness![HTLC.witness!.length - 1];
+		const INDEX = 1;
+		/** The peer's spend of output 1 of the commitment, with this stack before the leaf. */
+		const claim = (stack: Buffer[]): bitcoin.Transaction => {
+			const tx = new bitcoin.Transaction();
+			tx.version = 2;
+			tx.addInput(Buffer.from(proof.txid(FORCED)), INDEX);
+			tx.addOutput(HTLC.output!, 330);
+			tx.setWitness(0, [...stack, LEAF, CONTROL]);
+			return tx;
+		};
+		/** The engine's own sweep of output 1, which lost to the peer's. */
+		const LOST: proof.MsgTx = {
+			...FORCED,
+			txIn: [
+				{
+					...FORCED.txIn[0],
+					prevOut: { hash: proof.txid(FORCED), index: INDEX }
+				}
+			],
+			lockTime: 1
+		};
+		const data = tapchannelmsg.encodeContractResolution({
+			firstLevelSweepPackets: [],
+			stxoLeaves: true,
+			spenderLeaves: true
+		});
+		const settle = <T>(promise: Promise<T>): Promise<T | 'still waiting'> =>
+			Promise.race([
+				promise,
+				new Promise<'still waiting'>((resolve) =>
+					setTimeout(() => resolve('still waiting'), 3000)
+				)
+			]);
+		/** A channel closed by the commitment, with the engine's own sweep of output 1 on record. */
+		const closed = (
+			outputType: native.chain.OutputType
+		): {
+			made: ReturnType<typeof rig>;
+			tracked: Record<string, unknown>;
+		} => {
+			const made = rig();
+			const id = made.channelId.toString('hex');
+			made.put(`channel/${id}`, {
+				version: 1,
+				channelId: id,
+				fundingKeys: ['none']
+			});
+			made.seen.broadcast = forced;
+			// The commitment's own job is not what these tests are about.
+			made.seen.refused = [idOf(FORCED)];
+			const tracked = {
+				txid: idOf(FORCED),
+				outputIndex: INDEX,
+				outputType,
+				paymentHash: HASH,
+				witnessScript: HTLC.output,
+				sweepTxHex: proof.encodeTx(LOST).toString('hex'),
+				auxiliaryData: data
+			};
+			return { made, tracked };
+		};
+		/**
+		 * The output as the engine reports it once `spender` spent it: only
+		 * its own sweep among the attempts, and no `receivedHtlcSpend`, which
+		 * is what it records of a taproot output.
+		 */
+		const spentBy = (
+			tracked: Record<string, unknown>,
+			spender: bitcoin.Transaction
+		): Record<string, unknown> => ({
+			...tracked,
+			status: SPEND_CONFIRMED,
+			resolutionTxid: spender.getId(),
+			resolutionTxHex: spender.toHex(),
+			auxiliarySweepAttempts: {
+				[idOf(LOST)]: {
+					transaction: tracked.sweepTxHex,
+					auxiliaryData: data
+				}
+			}
+		});
+		/** The service waits on the engine's sweep of the HTLC, and the engine then reports the output spent by `spender`. */
+		const lostTo = async (
+			outputType: native.chain.OutputType,
+			spender: bitcoin.Transaction
+		): Promise<{
+			made: ReturnType<typeof rig>;
+			report:
+				Awaited<ReturnType<AssetRecoveryService['recover']>> | 'still waiting';
+		}> => {
+			const { made, tracked } = closed(outputType);
+			made.seen.tracked = [tracked];
+			const waiting = made.service.recover(made.channelId);
+			await tick();
+			expect(made.jobs().map((job) => [job.txid, job.status])).to.deep.include([
+				idOf(LOST),
+				'pending'
+			]);
+			made.seen.tracked = [spentBy(tracked, spender)];
+			return { made, report: await settle(waiting) };
+		};
+
+		it("takes a spend that reveals the preimage of an HTLC the wallet offered as the peer's claim, and ends the wait for its own timeout", async () => {
+			const spender = claim([Buffer.alloc(64, 1), PREIMAGE]);
+			const { made, report } = await lostTo(OFFERED_HTLC, spender);
+			expect(report).to.not.equal('still waiting');
+			if (report === 'still waiting') return;
+			expect(
+				report.errors
+					.filter((e) => e.txid !== idOf(FORCED))
+					.map((e) => e.message)
+			).to.deep.equal([]);
+			expect(report.superseded).to.deep.equal([idOf(LOST)]);
+			const stored = new Map(made.jobs().map((job) => [job.txid, job]));
+			expect(stored.get(idOf(LOST))).to.include({
+				status: 'superseded',
+				replacement: spender.getId()
+			});
+			// Nothing of the peer's claim is the wallet's to recover.
+			expect(stored.has(spender.getId())).to.equal(false);
+		});
+
+		it("takes a spend without the preimage of an HTLC the wallet received as the peer's timeout, and ends the wait for its own claim", async () => {
+			const spender = claim([Buffer.alloc(64, 1)]);
+			const { made, report } = await lostTo(RECEIVED_HTLC, spender);
+			expect(report).to.not.equal('still waiting');
+			if (report === 'still waiting') return;
+			expect(
+				report.errors
+					.filter((e) => e.txid !== idOf(FORCED))
+					.map((e) => e.message)
+			).to.deep.equal([]);
+			expect(report.superseded).to.deep.equal([idOf(LOST)]);
+			expect(made.jobs().map((job) => job.txid)).to.not.include(
+				spender.getId()
+			);
+		});
+
+		it("does not take a spend of an HTLC the wallet offered that reveals no preimage as the peer's: only the wallet can spend it so", async () => {
+			const spender = claim([Buffer.alloc(64, 1)]);
+			const { made, tracked } = closed(OFFERED_HTLC);
+			made.seen.tracked = [spentBy(tracked, spender)];
+			const report = await settle(made.service.recover(made.channelId));
+			expect(report).to.not.equal('still waiting');
+			if (report === 'still waiting') return;
+			expect(report.errors.map((e) => e.message).join('; ')).to.contain(
+				'Confirmed asset sweep attempt has no retained proof payload'
+			);
+			expect(report.superseded).to.deep.equal([]);
+		});
 	});
 
 	it('waits for no sweep its own time lock keeps out of the next block, says until when instead of an error, and waits for it once the next block can hold it', async () => {

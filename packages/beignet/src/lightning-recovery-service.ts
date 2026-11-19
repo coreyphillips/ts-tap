@@ -30,6 +30,66 @@ function auxiliaryViews(state: ChannelSnapshot): IChannelAuxiliaryState[] {
 	return state.auxiliaryState ? [state.auxiliaryState] : [];
 }
 
+/**
+ * Who spent an HTLC output of a current commitment, read from the spend's
+ * witness: the payment's preimage, when the spend reveals it. The engine
+ * records this as `receivedHtlcSpend` only when the witness ends with the
+ * output's script, and an asset channel's outputs are taproot: their
+ * script-path witness ends with the control block. On a current commitment
+ * the wallet spends an HTLC it offered only by the timeout, without the
+ * preimage, and one it received only with the preimage, so the preimage
+ * tells the wallet's spend from the peer's.
+ */
+function htlcSpendFromWitness(
+	output: ITrackedOutput,
+	broadcast: IChainMonitorState['commitmentBroadcast'] | undefined
+): ITrackedOutput['receivedHtlcSpend'] {
+	const { OUR_COMMITMENT, THEIR_CURRENT_COMMITMENT } =
+		native.chain.CommitmentType;
+	if (
+		!broadcast ||
+		(broadcast.commitmentType !== OUR_COMMITMENT &&
+			broadcast.commitmentType !== THEIR_CURRENT_COMMITMENT) ||
+		output.txid !== broadcast.txid ||
+		(output.outputType !== native.chain.OutputType.OFFERED_HTLC &&
+			output.outputType !== native.chain.OutputType.RECEIVED_HTLC) ||
+		!output.resolutionTxid ||
+		!output.resolutionTxHex ||
+		!output.witnessScript ||
+		!output.paymentHash
+	)
+		return undefined;
+	try {
+		const transaction = bitcoin.Transaction.fromHex(output.resolutionTxHex);
+		if (transaction.getId() !== output.resolutionTxid) return undefined;
+		const input = transaction.ins.find(
+			(candidate) =>
+				Buffer.from(candidate.hash).reverse().toString('hex') === output.txid &&
+				candidate.index === output.outputIndex
+		);
+		if (!input) return undefined;
+		const witness = input.witness.map((item) => Buffer.from(item));
+		if (witness.length && witness[witness.length - 1][0] === 0x50)
+			witness.pop();
+		// A script path: a stack, the leaf and its control block.
+		if (witness.length < 3) return undefined;
+		bitcoin.payments.p2tr({ output: output.witnessScript, witness });
+		const preimage = witness
+			.slice(0, -2)
+			.find(
+				(item) =>
+					item.length === 32 &&
+					bitcoin.crypto.sha256(item).equals(output.paymentHash!)
+			);
+		return {
+			txid: output.resolutionTxid,
+			...(preimage ? { preimage: preimage.toString('hex') } : {})
+		};
+	} catch {
+		return undefined;
+	}
+}
+
 export interface AssetRecoveryNode {
 	getRawChannel(
 		channelId: Buffer
@@ -528,7 +588,8 @@ export class AssetRecoveryService {
 		let outputFailure: Error | undefined;
 		for (const output of monitor?.trackedOutputs ?? []) {
 			try {
-				const evidence = output.receivedHtlcSpend;
+				const evidence =
+					output.receivedHtlcSpend ?? htlcSpendFromWitness(output, broadcast);
 				const confirmed =
 					output.status === native.chain.OutputStatus.SPEND_CONFIRMED ||
 					output.status === native.chain.OutputStatus.IRREVOCABLY_RESOLVED;

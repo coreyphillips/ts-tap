@@ -5,6 +5,17 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, an HTLC the peer took on chain: the recovery service
+  reads who spent an HTLC output of a current commitment from the spend's
+  witness when the engine records no `receivedHtlcSpend`, which it never
+  does for an asset channel's taproot outputs. A spend that reveals the
+  payment's preimage of an HTLC the wallet offered, or none of one it
+  received, is the peer's, and ends the wait for the wallet's own sweep of
+  that output. On regtest a wallet that came back after its HTLC's expiry
+  had built a timeout of its own while the peer had already claimed the
+  HTLC with the preimage, and every pass then failed with `Confirmed asset
+  sweep attempt has no retained proof payload`: the channel never read
+  closed, and the units already back on chain were counted in it as well.
 - Asset Lightning, the order of a funding's confirmation:
   `FundingWallet.confirm()` writes the funder's books before
   `FundingController.confirm()` takes the funding as confirmed, and
