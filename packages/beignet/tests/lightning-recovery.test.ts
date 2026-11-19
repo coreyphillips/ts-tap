@@ -873,6 +873,207 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 		});
 	});
 
+	describe("an output of the wallet's own commitment that the peer took with the penalty", () => {
+		const { SPEND_CONFIRMED } = native.chain.OutputStatus;
+		const { TO_LOCAL, OFFERED_HTLC } = native.chain.OutputType;
+		// BIP 341's point with no known discrete log: the engine's to_local
+		// has it as its internal key, so it is spent by a leaf only.
+		const NUMS = Buffer.from(
+			'50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0',
+			'hex'
+		);
+		const key = (seed: number): Buffer =>
+			Buffer.from(
+				ecc.pointFromScalar(Buffer.alloc(32, seed)) as Uint8Array
+			).subarray(1, 33);
+		// The engine's two to_local leaves: the wallet's, behind its delay,
+		// and the peer's, once the wallet has revoked the commitment.
+		const DELAY = bitcoin.script.compile([
+			key(2),
+			bitcoin.opcodes.OP_CHECKSIG,
+			bitcoin.script.number.encode(144),
+			bitcoin.opcodes.OP_CHECKSEQUENCEVERIFY,
+			bitcoin.opcodes.OP_DROP
+		]);
+		const REVOKE = bitcoin.script.compile([
+			key(2),
+			bitcoin.opcodes.OP_DROP,
+			key(3),
+			bitcoin.opcodes.OP_CHECKSIG
+		]);
+		const tree: [{ output: Buffer }, { output: Buffer }] = [
+			{ output: DELAY },
+			{ output: REVOKE }
+		];
+		const controlFor = (leaf: Buffer): Buffer => {
+			const spend = bitcoin.payments.p2tr({
+				internalPubkey: NUMS,
+				scriptTree: tree,
+				redeem: { output: leaf }
+			});
+			return spend.witness![spend.witness!.length - 1];
+		};
+		const TO_LOCAL_SCRIPT = bitcoin.payments.p2tr({
+			internalPubkey: NUMS,
+			scriptTree: tree
+		}).output!;
+		const INDEX = 2;
+		/** A spend of output 2 of the commitment with this witness. */
+		const spend = (witness: Buffer[]): bitcoin.Transaction => {
+			const tx = new bitcoin.Transaction();
+			tx.version = 2;
+			tx.addInput(Buffer.from(proof.txid(FORCED)), INDEX);
+			tx.addOutput(TO_LOCAL_SCRIPT, 1000);
+			tx.setWitness(0, witness);
+			return tx;
+		};
+		/** The engine's own sweep of output 2, built ahead of its delay. */
+		const OWN: proof.MsgTx = {
+			...FORCED,
+			txIn: [
+				{
+					...FORCED.txIn[0],
+					prevOut: { hash: proof.txid(FORCED), index: INDEX }
+				}
+			],
+			lockTime: 1
+		};
+		const data = tapchannelmsg.encodeContractResolution({
+			firstLevelSweepPackets: [],
+			stxoLeaves: true,
+			spenderLeaves: true
+		});
+		const settle = <T>(promise: Promise<T>): Promise<T | 'still waiting'> =>
+			Promise.race([
+				promise,
+				new Promise<'still waiting'>((resolve) =>
+					setTimeout(() => resolve('still waiting'), 3000)
+				)
+			]);
+		/**
+		 * The wallet published its commitment and the engine built its own
+		 * sweep of output 2; then the engine reports the output spent by
+		 * `spender`, with only its own sweep among the attempts.
+		 */
+		const takenBy = async (
+			outputType: native.chain.OutputType,
+			spender: bitcoin.Transaction
+		): Promise<{
+			made: ReturnType<typeof rig>;
+			report:
+				Awaited<ReturnType<AssetRecoveryService['recover']>> | 'still waiting';
+		}> => {
+			const made = rig();
+			const id = made.channelId.toString('hex');
+			made.put(`channel/${id}`, {
+				version: 1,
+				channelId: id,
+				fundingKeys: ['none']
+			});
+			made.seen.broadcast = forced;
+			// The commitment's own job is not what these tests are about.
+			made.seen.refused = [idOf(FORCED)];
+			const tracked = {
+				txid: idOf(FORCED),
+				outputIndex: INDEX,
+				outputType,
+				sweepTxHex: proof.encodeTx(OWN).toString('hex'),
+				auxiliaryData: data
+			};
+			made.seen.tracked = [tracked];
+			const waiting = made.service.recover(made.channelId);
+			await tick();
+			expect(made.jobs().map((job) => [job.txid, job.status])).to.deep.include([
+				idOf(OWN),
+				'pending'
+			]);
+			made.seen.tracked = [
+				{
+					...tracked,
+					status: SPEND_CONFIRMED,
+					resolutionTxid: spender.getId(),
+					resolutionTxHex: spender.toHex(),
+					auxiliarySweepAttempts: {
+						[idOf(OWN)]: {
+							transaction: tracked.sweepTxHex,
+							auxiliaryData: data
+						}
+					}
+				}
+			];
+			return { made, report: await settle(waiting) };
+		};
+		const others = (
+			report: Awaited<ReturnType<AssetRecoveryService['recover']>>
+		): string[] =>
+			report.errors
+				.filter((e) => e.txid !== idOf(FORCED))
+				.map((e) => e.message);
+
+		it("takes a spend of its to_local by the revocation leaf as the peer's penalty, and ends the wait for its own sweep", async () => {
+			const penalty = spend([Buffer.alloc(64, 1), REVOKE, controlFor(REVOKE)]);
+			const { made, report } = await takenBy(TO_LOCAL, penalty);
+			expect(report).to.not.equal('still waiting');
+			if (report === 'still waiting') return;
+			expect(others(report)).to.deep.equal([]);
+			expect(report.superseded).to.deep.equal([idOf(OWN)]);
+			const stored = new Map(made.jobs().map((job) => [job.txid, job]));
+			expect(stored.get(idOf(OWN))).to.include({
+				status: 'superseded',
+				replacement: penalty.getId()
+			});
+			// Nothing of the penalty is the wallet's to recover.
+			expect(stored.has(penalty.getId())).to.equal(false);
+		});
+
+		it("takes a key-path spend of an HTLC output, whose internal key is the revocation key, as the peer's penalty", async () => {
+			const penalty = spend([Buffer.alloc(64, 1)]);
+			const { report } = await takenBy(OFFERED_HTLC, penalty);
+			expect(report).to.not.equal('still waiting');
+			if (report === 'still waiting') return;
+			expect(others(report)).to.deep.equal([]);
+			expect(report.superseded).to.deep.equal([idOf(OWN)]);
+		});
+
+		it("does not take a spend of its to_local by the delay leaf as the peer's: only the wallet can make it, so a payload is missing", async () => {
+			const own = spend([Buffer.alloc(64, 1), DELAY, controlFor(DELAY)]);
+			const made = rig();
+			const id = made.channelId.toString('hex');
+			made.put(`channel/${id}`, {
+				version: 1,
+				channelId: id,
+				fundingKeys: ['none']
+			});
+			made.seen.broadcast = forced;
+			made.seen.refused = [idOf(FORCED)];
+			made.seen.tracked = [
+				{
+					txid: idOf(FORCED),
+					outputIndex: INDEX,
+					outputType: TO_LOCAL,
+					sweepTxHex: proof.encodeTx(OWN).toString('hex'),
+					auxiliaryData: data,
+					status: SPEND_CONFIRMED,
+					resolutionTxid: own.getId(),
+					resolutionTxHex: own.toHex(),
+					auxiliarySweepAttempts: {
+						[idOf(OWN)]: {
+							transaction: proof.encodeTx(OWN).toString('hex'),
+							auxiliaryData: data
+						}
+					}
+				}
+			];
+			const report = await settle(made.service.recover(made.channelId));
+			expect(report).to.not.equal('still waiting');
+			if (report === 'still waiting') return;
+			expect(report.errors.map((e) => e.message).join('; ')).to.contain(
+				'Confirmed asset sweep attempt has no retained proof payload'
+			);
+			expect(report.superseded).to.deep.equal([]);
+		});
+	});
+
 	it('waits for no sweep its own time lock keeps out of the next block, says until when instead of an error, and waits for it once the next block can hold it', async () => {
 		let tip = 130;
 		const waited: string[] = [];

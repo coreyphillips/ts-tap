@@ -93,6 +93,56 @@ function htlcSpendFromWitness(
 	}
 }
 
+/**
+ * Whether the spend of an output of the wallet's own commitment is the
+ * peer's penalty, which the chain allows once the wallet has revoked that
+ * commitment: a wallet restored from an old copy of its data can publish
+ * one. The engine records the spend as confirmed and nothing more. The
+ * internal key of an HTLC output and of a second-level output is the
+ * revocation key, which only the peer can sign for, so a key-path spend of
+ * one is the peer's. The to_local output's internal key is unspendable, and
+ * the wallet spends it only by the leaf that checks its delay, so a spend by
+ * a leaf without `OP_CHECKSEQUENCEVERIFY` is the peer's.
+ */
+function penaltyOfOwnCommitment(
+	output: ITrackedOutput,
+	broadcast: IChainMonitorState['commitmentBroadcast'] | undefined
+): boolean {
+	if (
+		broadcast?.commitmentType !== native.chain.CommitmentType.OUR_COMMITMENT ||
+		!output.resolutionTxid ||
+		!output.resolutionTxHex ||
+		output.auxiliarySweepAttempts?.[output.resolutionTxid]
+	)
+		return false;
+	try {
+		const transaction = bitcoin.Transaction.fromHex(output.resolutionTxHex);
+		if (transaction.getId() !== output.resolutionTxid) return false;
+		const input = transaction.ins.find(
+			(candidate) =>
+				Buffer.from(candidate.hash).reverse().toString('hex') === output.txid &&
+				candidate.index === output.outputIndex
+		);
+		if (!input) return false;
+		const witness = input.witness.map((item) => Buffer.from(item));
+		if (witness.length && witness[witness.length - 1][0] === 0x50)
+			witness.pop();
+		if (output.outputType === native.chain.OutputType.TO_LOCAL) {
+			if (output.txid !== broadcast.txid || witness.length < 3) return false;
+			const leaf = bitcoin.script.decompile(witness[witness.length - 2]);
+			return !!leaf && !leaf.includes(bitcoin.opcodes.OP_CHECKSEQUENCEVERIFY);
+		}
+		return (
+			witness.length === 1 &&
+			(output.outputType === native.chain.OutputType.OFFERED_HTLC ||
+				output.outputType === native.chain.OutputType.RECEIVED_HTLC ||
+				output.isSecondLevelHtlc === true)
+		);
+	} catch {
+		return false;
+	}
+}
+
 export interface AssetRecoveryNode {
 	getRawChannel(
 		channelId: Buffer
@@ -653,6 +703,10 @@ export class AssetRecoveryService {
 							BeignetLightningErrorCode.Recovery,
 							'Counterparty HTLC preimage evidence differs'
 						);
+					await supersede(output, output.resolutionTxid!);
+					continue;
+				}
+				if (confirmed && penaltyOfOwnCommitment(output, broadcast)) {
 					await supersede(output, output.resolutionTxid!);
 					continue;
 				}
