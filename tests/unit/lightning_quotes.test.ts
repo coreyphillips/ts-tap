@@ -816,3 +816,111 @@ describe('a quote whose payment is over', () => {
 		expect(book.list()).to.have.length(3);
 	});
 });
+
+describe('reservations taken together', () => {
+	const sellId = Buffer.alloc(32, 7);
+	let store: lightning.MemoryLightningStore;
+	let book: lightning.QuoteBook;
+	let now: bigint;
+	beforeEach(() => {
+		store = new lightning.MemoryLightningStore();
+		now = 100n;
+		book = new lightning.QuoteBook(store, { now: (): bigint => now });
+		// Ten units at one unit a millisatoshi, and a payment of 3 msat at
+		// one unit a millisatoshi: the two legs of a forward.
+		book.put(quoted(), 'local');
+		book.put(quoted({ id: sellId, sell: true, max: 3n }), 'local');
+	});
+	const held = (quoteId: Buffer): lightning.QuoteReservation[] =>
+		book.get(peer, quoteId)!.reservations;
+
+	it('keeps both reservations of a forward in one write, and gives back the same ones when asked again', () => {
+		const both = [
+			{ peer, id, reservation: reservation('forward:1', 10n) },
+			{ peer, id: sellId, reservation: reservation('channel:1', 3n, 3n) }
+		];
+		const taken = book.reserveAll(both);
+		expect(taken.map((r) => [r.circuit, r.amount, r.state])).to.deep.equal([
+			['forward:1', '10', 'reserved'],
+			['channel:1', '3', 'reserved']
+		]);
+		// A second ask about the same HTLC is answered as the first was.
+		expect(book.reserveAll(both)).to.deep.equal(taken);
+		expect(held(id)).to.have.length(1);
+		expect(held(sellId)).to.have.length(1);
+		expect(book.reserveAll([])).to.deep.equal([]);
+	});
+
+	it('keeps neither when one of them is refused', () => {
+		const first = { peer, id, reservation: reservation('forward:1', 10n) };
+		for (const [second, code] of [
+			// More than the quote's fill.
+			[
+				{ peer, id: sellId, reservation: reservation('channel:1', 4n, 4n) },
+				'ERR_LIGHTNING_QUOTE_EXHAUSTED'
+			],
+			// Units the quote does not price the payment at.
+			[
+				{ peer, id: sellId, reservation: reservation('channel:1', 2n, 3n) },
+				'ERR_LIGHTNING_INVALID_AMOUNT'
+			],
+			// A quote the book does not hold.
+			[
+				{ peer: otherPeer, id: sellId, reservation: reservation('c:1', 3n) },
+				'ERR_LIGHTNING_QUOTE_NOT_FOUND'
+			],
+			// A circuit no reservation may have, refused before the write.
+			[
+				{ peer, id: sellId, reservation: reservation('', 3n) },
+				'ERR_LIGHTNING_INVALID_RECORD'
+			]
+		] as const) {
+			expect(() => book.reserveAll([first, second]), code).to.throw(code);
+			expect(held(id), code).to.deep.equal([]);
+			expect(held(sellId), code).to.deep.equal([]);
+		}
+		// Two reservations of one quote count against its fill together.
+		expect(() =>
+			book.reserveAll([
+				{ peer, id, reservation: reservation('forward:1', 6n) },
+				{ peer, id, reservation: reservation('forward:2', 5n) }
+			])
+		).to.throw('ERR_LIGHTNING_QUOTE_EXHAUSTED');
+		expect(held(id)).to.deep.equal([]);
+	});
+
+	it('refuses a spent or expired quote as reserve does, and a reservation once failed', () => {
+		book.reserve(peer, sellId, reservation('channel:1', 3n, 3n));
+		book.resolve(peer, sellId, 'channel:1', 'failed');
+		// A quote to pay an invoice is spent by an HTLC that failed.
+		expect(() =>
+			book.reserveAll([
+				{ peer, id, reservation: reservation('forward:1', 10n) },
+				{ peer, id: sellId, reservation: reservation('channel:2', 3n, 3n) }
+			])
+		).to.throw('quote is spent');
+		expect(() =>
+			book.reserveAll([
+				{ peer, id: sellId, reservation: reservation('channel:1', 3n, 3n) }
+			])
+		).to.throw('failed HTLC circuit cannot be reused');
+		now = 190n;
+		expect(() =>
+			book.reserveAll([
+				{ peer, id, reservation: reservation('forward:1', 10n) }
+			])
+		).to.throw('quote expired');
+		expect(held(id)).to.deep.equal([]);
+	});
+
+	it('runs in a transaction of its own, never inside another', () => {
+		expect(() =>
+			store.transaction(() =>
+				book.reserveAll([
+					{ peer, id, reservation: reservation('forward:1', 10n) }
+				])
+			)
+		).to.throw('ERR_LIGHTNING_STORAGE');
+		expect(held(id)).to.deep.equal([]);
+	});
+});

@@ -122,6 +122,24 @@ const parse = (raw: string): StoredQuote => {
 	return value;
 };
 
+/** The fields of a reservation, checked before any store transaction. */
+const checkReservation = (
+	reservation: Omit<QuoteReservation, 'state' | 'amount'>
+): void => {
+	if (
+		!reservation.circuit ||
+		reservation.circuit.length > 256 ||
+		!/^[0-9a-f]{64}$/.test(reservation.paymentHash)
+	)
+		fail(E.InvalidRecord, 'invalid HTLC circuit or payment hash');
+	const assetAmount = BigInt(reservation.assetAmount),
+		milliSatoshi = BigInt(reservation.milliSatoshi);
+	checkAmount(assetAmount);
+	checkAmount(milliSatoshi);
+	if (!assetAmount || !milliSatoshi)
+		fail(E.InvalidAmount, 'HTLC value must be positive');
+};
+
 export const quoteAssetSpecifier = (request: QuoteRequest): AssetSpecifier =>
 	request.transferType === TransferType.ReceivePayment
 		? request.inAsset
@@ -300,73 +318,96 @@ export class QuoteBook {
 		id: Buffer,
 		reservation: Omit<QuoteReservation, 'state' | 'amount'>
 	): QuoteReservation {
-		if (
-			!reservation.circuit ||
-			reservation.circuit.length > 256 ||
-			!/^[0-9a-f]{64}$/.test(reservation.paymentHash)
-		)
-			fail(E.InvalidRecord, 'invalid HTLC circuit or payment hash');
+		checkReservation(reservation);
+		return this.store.transaction((tx) =>
+			this.reserveIn(tx, peer, id, reservation)
+		);
+	}
+
+	/**
+	 * Several reservations in one store transaction, each with exactly the
+	 * checks `reserve` makes: all of them are kept, or none is. A forward
+	 * with a quote on each leg takes both at once, so that no stop leaves
+	 * one without the other. Two of them under one quote count against its
+	 * fill together. Given again, the same reservations are given back.
+	 */
+	reserveAll(
+		entries: readonly {
+			peer: Buffer;
+			id: Buffer;
+			reservation: Omit<QuoteReservation, 'state' | 'amount'>;
+		}[]
+	): QuoteReservation[] {
+		for (const entry of entries) checkReservation(entry.reservation);
+		return this.store.transaction((tx) =>
+			entries.map((entry) =>
+				this.reserveIn(tx, entry.peer, entry.id, entry.reservation)
+			)
+		);
+	}
+
+	/** One reservation, inside the caller's transaction, once its fields were checked. */
+	private reserveIn(
+		tx: LightningStoreTransaction,
+		peer: Buffer,
+		id: Buffer,
+		reservation: Omit<QuoteReservation, 'state' | 'amount'>
+	): QuoteReservation {
 		const assetAmount = BigInt(reservation.assetAmount),
 			milliSatoshi = BigInt(reservation.milliSatoshi);
-		checkAmount(assetAmount);
-		checkAmount(milliSatoshi);
-		if (!assetAmount || !milliSatoshi)
-			fail(E.InvalidAmount, 'HTLC value must be positive');
-		return this.store.transaction((tx) => {
-			const record = this.require(tx, peer, id);
-			const request = decodeRequest(Buffer.from(record.request, 'hex'));
-			const accept = decodeAccept(Buffer.from(record.accept, 'hex'));
-			const budgetAmount =
-				request.transferType === TransferType.ReceivePayment
-					? assetAmount
-					: milliSatoshi;
-			const candidate: QuoteReservation = {
-				...reservation,
-				amount: budgetAmount.toString(),
-				state: 'reserved'
-			};
-			const old = record.reservations.find(
-				(r) => r.circuit === reservation.circuit
-			);
-			if (old) {
-				if (
-					old.paymentHash !== reservation.paymentHash ||
-					old.assetAmount !== candidate.assetAmount ||
-					old.milliSatoshi !== candidate.milliSatoshi
-				)
-					fail(E.QuoteConflict, 'HTLC circuit was reused');
-				if (old.state === 'failed')
-					fail(E.InvalidState, 'failed HTLC circuit cannot be reused');
-				return old;
-			}
-			// The payment this quote priced is over: no further HTLC names it.
-			if (record.spent)
-				fail(E.InvalidState, 'quote is spent: the payment it priced is over');
-			if (accept.expiry <= this.now()) fail(E.InvalidState, 'quote expired');
-			if (record.reservations.length >= this.maxReservations)
-				fail(E.TooManyRequests, 'quote reservation limit reached');
-			const maximum = accept.maxInAsset || request.maxInAsset;
-			const used = record.reservations
-				.filter((r) => r.state !== 'failed')
-				.reduce((sum, r) => sum + BigInt(r.amount), 0n);
-			if (used + budgetAmount > maximum)
-				fail(E.QuoteExhausted, 'HTLCs exceed accepted quote capacity');
-			// Buy quotes start with units, sell quotes start with millisatoshis.
-			// Reversing either rounded conversion can incorrectly lose one unit.
-			const matchesPrice =
-				request.transferType === TransferType.ReceivePayment
-					? milliSatoshi ===
-						unitsToMilliSatoshi(
-							{ coefficient: assetAmount, scale: 0 },
-							quoteAssetRate(request, accept)
-						)
-					: assetAmount === quotePaymentUnits(request, accept, milliSatoshi);
-			if (!matchesPrice)
-				fail(E.InvalidAmount, 'asset amount does not match quote price');
-			record.reservations.push(candidate);
-			tx.put(key(peer, id), JSON.stringify(record));
-			return candidate;
-		});
+		const record = this.require(tx, peer, id);
+		const request = decodeRequest(Buffer.from(record.request, 'hex'));
+		const accept = decodeAccept(Buffer.from(record.accept, 'hex'));
+		const budgetAmount =
+			request.transferType === TransferType.ReceivePayment
+				? assetAmount
+				: milliSatoshi;
+		const candidate: QuoteReservation = {
+			...reservation,
+			amount: budgetAmount.toString(),
+			state: 'reserved'
+		};
+		const old = record.reservations.find(
+			(r) => r.circuit === reservation.circuit
+		);
+		if (old) {
+			if (
+				old.paymentHash !== reservation.paymentHash ||
+				old.assetAmount !== candidate.assetAmount ||
+				old.milliSatoshi !== candidate.milliSatoshi
+			)
+				fail(E.QuoteConflict, 'HTLC circuit was reused');
+			if (old.state === 'failed')
+				fail(E.InvalidState, 'failed HTLC circuit cannot be reused');
+			return old;
+		}
+		// The payment this quote priced is over: no further HTLC names it.
+		if (record.spent)
+			fail(E.InvalidState, 'quote is spent: the payment it priced is over');
+		if (accept.expiry <= this.now()) fail(E.InvalidState, 'quote expired');
+		if (record.reservations.length >= this.maxReservations)
+			fail(E.TooManyRequests, 'quote reservation limit reached');
+		const maximum = accept.maxInAsset || request.maxInAsset;
+		const used = record.reservations
+			.filter((r) => r.state !== 'failed')
+			.reduce((sum, r) => sum + BigInt(r.amount), 0n);
+		if (used + budgetAmount > maximum)
+			fail(E.QuoteExhausted, 'HTLCs exceed accepted quote capacity');
+		// Buy quotes start with units, sell quotes start with millisatoshis.
+		// Reversing either rounded conversion can incorrectly lose one unit.
+		const matchesPrice =
+			request.transferType === TransferType.ReceivePayment
+				? milliSatoshi ===
+					unitsToMilliSatoshi(
+						{ coefficient: assetAmount, scale: 0 },
+						quoteAssetRate(request, accept)
+					)
+				: assetAmount === quotePaymentUnits(request, accept, milliSatoshi);
+		if (!matchesPrice)
+			fail(E.InvalidAmount, 'asset amount does not match quote price');
+		record.reservations.push(candidate);
+		tx.put(key(peer, id), JSON.stringify(record));
+		return candidate;
 	}
 
 	resolve(

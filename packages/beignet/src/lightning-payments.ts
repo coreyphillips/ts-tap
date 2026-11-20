@@ -111,6 +111,13 @@ export interface AssetPaymentsOptions {
 	price?: lightning.RfqServerOptions['price'];
 	/** Seconds a settled, cancelled or expired invoice is kept. A day by default. */
 	invoiceRetentionSeconds?: number;
+	/**
+	 * How many live quotes one peer may hold that this node issued at its
+	 * request: `lightning.MAX_ISSUED_QUOTES_PER_PEER`, 8, by default. A
+	 * primary whose wallets each hold a quote for every invoice they have
+	 * open may want more.
+	 */
+	maxIssuedQuotesPerPeer?: number;
 	now?: () => bigint;
 	randomBytes?: (length: number) => Uint8Array;
 	onError?: (error: unknown) => void;
@@ -401,8 +408,20 @@ export class AssetPayments {
 				'invoiceRetentionSeconds must be a whole number of seconds'
 			);
 		this.retention = BigInt(retention);
+		const perPeer = options.maxIssuedQuotesPerPeer;
+		if (
+			perPeer !== undefined &&
+			(!Number.isSafeInteger(perPeer) || perPeer < 1 || perPeer > 65536)
+		)
+			throw new TapError(
+				BeignetLightningErrorCode.Invalid,
+				'maxIssuedQuotesPerPeer must be a whole number from 1 to 65536'
+			);
 		this.sent = new SentPayments(options.store);
-		this.quotes = new lightning.QuoteBook(options.store, { now: this.now });
+		this.quotes = new lightning.QuoteBook(options.store, {
+			now: this.now,
+			...(perPeer === undefined ? {} : { maxIssuedQuotesPerPeer: perPeer })
+		});
 		this.invoices = new lightning.AssetInvoiceBook(options.store);
 		this.provider = new AssetChannelProvider(options.chainParamsHrp, {
 			onCloseRefused: (error): void => options.onError?.(error)

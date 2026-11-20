@@ -28,6 +28,11 @@ export interface AssetLightningHostOptions<F = unknown> {
 	/** Seconds a paid or expired invoice is kept. A day by default. */
 	invoiceRetentionSeconds?: number;
 	/**
+	 * How many live quotes one peer may hold that this wallet issued at its
+	 * request. 8 by default.
+	 */
+	maxIssuedQuotesPerPeer?: number;
+	/**
 	 * Whether a new channel with this peer may have its asset HTLC outputs
 	 * signed the way tapd signs them. The engine asks for every open, this
 	 * wallet's or the peer's, unless it and the peer both offered the
@@ -179,6 +184,7 @@ export const createAssetLightningHost = <F = unknown>(
 		price: (peer, request): ReturnType<lightning.RfqServerOptions['price']> =>
 			(price ?? waiting())(peer, request),
 		invoiceRetentionSeconds: options.invoiceRetentionSeconds,
+		maxIssuedQuotesPerPeer: options.maxIssuedQuotesPerPeer,
 		now: options.now,
 		onError: options.onError,
 		ready: (): boolean => !!service,
