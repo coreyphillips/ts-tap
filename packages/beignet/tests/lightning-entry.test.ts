@@ -34,11 +34,13 @@ describe('@ts-tap/beignet/lightning on an engine without asset channels', () => 
 			'ASSET_PAYMENT_REFUSALS',
 			'BeignetLightningErrorCode',
 			'NOMINAL_ASSET_RATE',
+			'PRIMARY_QUOTE_MAX_LIFETIME_SECONDS',
 			'assetLightningBackup',
 			'assetLightningSupport',
 			'createAssetLightningHost',
 			'isNominalAssetRate',
 			'lightningStore',
+			'primaryNodePrice',
 			'requireAssetLightningSupport',
 			'restoreAssetLightningBackup',
 			'userNodeAcceptIncoming'

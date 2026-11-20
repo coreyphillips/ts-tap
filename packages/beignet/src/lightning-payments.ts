@@ -2243,3 +2243,313 @@ export const userNodePrice =
 			expiry: request.expiry < limit ? request.expiry : limit
 		};
 	};
+
+/** What a primary quotes one asset at, and how much of it its live quotes may commit it to. */
+export interface PrimaryAssetPrice {
+	/** The asset, by its ID or its group key, as a request names it. */
+	asset: rfq.AssetSpecifier;
+	/**
+	 * The mid in asset units per BTC, read at each quote. Both rates are
+	 * given at its scale, so give it at a scale fine enough for the amounts.
+	 * A throw refuses the request.
+	 */
+	rate: () => rfq.FixedPoint;
+	/** What each side is off the mid, in millionths: the bid below it, the ask above. */
+	spreadPpm: number;
+	/**
+	 * The most units the node's live quotes to be paid in the asset
+	 * (`ReceivePayment`: bitcoin in, units out) may commit it to pay out.
+	 */
+	maxUnitsOut: bigint;
+	/**
+	 * The most units the node's live quotes to pay with the asset
+	 * (`PayInvoice`: units in, bitcoin out) may commit it to take in.
+	 */
+	maxUnitsIn: bigint;
+	/** Seconds a quote lives, at most and by default 3600. A request's own expiry stands when it is sooner. */
+	lifetimeSeconds?: number;
+}
+
+/** How a primary prices: the assets it converts, each with its own terms. */
+export interface PrimaryPricePolicy {
+	assets: readonly PrimaryAssetPrice[];
+	now?: () => bigint;
+}
+
+/** The longest a quote of a primary lives: an hour, as a user wallet's. */
+export const PRIMARY_QUOTE_MAX_LIFETIME_SECONDS = 3600;
+
+const PPM = 1_000_000n;
+const ceilDiv = (dividend: bigint, divisor: bigint): bigint =>
+	(dividend + divisor - 1n) / divisor;
+/** Whether two specifiers name one asset in the same way. */
+const sameAsset = (
+	one: rfq.AssetSpecifier,
+	other: rfq.AssetSpecifier
+): boolean =>
+	one.assetId !== undefined
+		? other.assetId?.equals(one.assetId) === true
+		: other.groupKey?.equals(one.groupKey) === true;
+
+const checkPrimaryPolicy = (policy: PrimaryPricePolicy): void => {
+	const bad = (message: string): never =>
+		refuse(BeignetLightningErrorCode.Invalid, message);
+	if (!policy || !Array.isArray(policy.assets) || !policy.assets.length)
+		bad('a primary prices at least one asset');
+	policy.assets.forEach((entry, index) => {
+		const asset = entry?.asset;
+		if (
+			!asset ||
+			(asset.assetId === undefined) === (asset.groupKey === undefined) ||
+			(asset.assetId !== undefined &&
+				(!Buffer.isBuffer(asset.assetId) || asset.assetId.length !== 32)) ||
+			(asset.groupKey !== undefined &&
+				(!Buffer.isBuffer(asset.groupKey) || asset.groupKey.length !== 33))
+		)
+			bad(
+				`asset ${index} is neither an asset ID of 32 bytes nor a group key of 33`
+			);
+		if (typeof entry.rate !== 'function') bad(`asset ${index} has no rate`);
+		if (
+			!Number.isSafeInteger(entry.spreadPpm) ||
+			entry.spreadPpm < 0 ||
+			entry.spreadPpm >= 1_000_000
+		)
+			bad(
+				`the spread of asset ${index} is not a whole number of millionths below a million`
+			);
+		for (const bound of [entry.maxUnitsOut, entry.maxUnitsIn])
+			if (typeof bound !== 'bigint' || bound < 0n)
+				bad(`the bounds of asset ${index} are not units`);
+		const lifetime =
+			entry.lifetimeSeconds ?? PRIMARY_QUOTE_MAX_LIFETIME_SECONDS;
+		if (
+			!Number.isSafeInteger(lifetime) ||
+			lifetime < 1 ||
+			lifetime > PRIMARY_QUOTE_MAX_LIFETIME_SECONDS
+		)
+			bad(`the lifetime of asset ${index} is not from 1 to 3600 seconds`);
+		if (
+			policy.assets.findIndex((other) => sameAsset(other.asset, asset)) !==
+			index
+		)
+			bad(`asset ${index} is priced twice`);
+	});
+};
+
+/** A quote priced here that the book does not hold yet. */
+interface PricedQuote {
+	peer: string;
+	scid: bigint;
+	asset: rfq.AssetSpecifier;
+	/** `ReceivePayment`: units out. Else `PayInvoice`: units in. */
+	buy: boolean;
+	units: bigint;
+	expiry: bigint;
+}
+
+/**
+ * The price policy of a primary: a node that converts between bitcoin and
+ * an asset for the wallets behind it, at a rate the application supplies.
+ * It answers both requests of a peer that shares an asset channel with it.
+ *
+ * - **To be paid** (`ReceivePayment`: the node pays the peer U units for
+ *   bitcoin that comes in) at the bid, the mid less the spread, rounded
+ *   down. The rate is lowered further so that the invoice's face also
+ *   covers the carrier the node pays with the units: the largest of the
+ *   peer's usable asset channels, since any may carry the forward. A
+ *   request is refused when the wallet asking would refuse the rate (one
+ *   unit, for instance), when no channel with the peer holds U on this
+ *   side, when the peer's live quotes and U pass what those channels hold,
+ *   and when all live quotes of the asset and U pass `maxUnitsOut`.
+ * - **To pay** (`PayInvoice`: the peer pays R millisatoshis through the
+ *   node with units) at the ask, the mid and the spread, rounded up. The
+ *   payer sends the units R comes to at the rate, rounded down, and the
+ *   forward is valued at R, so the rate is raised until those units are
+ *   worth R at the ask. The incoming carrier is the node's to keep. A
+ *   request is refused when no channel with the peer holds those units on
+ *   its side, and when all live quotes of the asset and those units pass
+ *   `maxUnitsIn`. The node's bitcoin is the engine's to refuse at the add.
+ *
+ * A quote counts its full fill while it is unexpired and unspent, or while
+ * it holds a reservation still reserved: counted from the book, and from
+ * the quotes priced here that the book does not hold yet, since the rfq
+ * server stores a quote only once its price is answered. A request whose
+ * quote ID gives a short channel id that another quote already has is
+ * refused, so that no peer can make a wallet's alias ambiguous.
+ */
+export const primaryNodePrice = (
+	payments: Pick<AssetPayments, 'listChannels' | 'matches' | 'quotes'>,
+	policy: PrimaryPricePolicy
+): lightning.RfqServerOptions['price'] => {
+	checkPrimaryPolicy(policy);
+	const clock =
+		policy.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)));
+	/** By peer and quote ID: dropped once the book holds one, or its time is over. */
+	const priced = new Map<string, PricedQuote>();
+	return (peer, request) => {
+		const now = clock();
+		const peerHex = peer.toString('hex');
+		const asset = lightning.quoteAssetSpecifier(request);
+		const entry = policy.assets.find((candidate) =>
+			sameAsset(candidate.asset, asset)
+		);
+		if (!entry)
+			return refuse(
+				BeignetLightningErrorCode.NoQuote,
+				'this node gives no price for that asset'
+			);
+		const book = payments.quotes.list();
+		const held = new Set(book.map((quote) => `${quote.peer}:${quote.id}`));
+		for (const [key, quote] of priced)
+			if (held.has(key) || quote.expiry <= now) priced.delete(key);
+		const scid = rfq.quoteIdToScid(request.id);
+		if (
+			book.some(
+				(quote) => rfq.quoteIdToScid(Buffer.from(quote.id, 'hex')) === scid
+			) ||
+			[...priced.values()].some((quote) => quote.scid === scid)
+		)
+			throw new TapError(
+				lightning.LightningErrorCode.QuoteConflict,
+				'the short channel id of this quote ID is already that of another quote'
+			);
+		const buy = request.transferType === rfq.TransferType.ReceivePayment;
+		/** What live quotes of this asset and side commit the node to, in units. */
+		const committed = (onlyPeer?: string): bigint => {
+			let total = 0n;
+			for (const quote of book) {
+				if (quote.origin !== 'local' || (onlyPeer && quote.peer !== onlyPeer))
+					continue;
+				const terms = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
+				const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
+				if (
+					(terms.transferType === rfq.TransferType.ReceivePayment) !== buy ||
+					!sameAsset(entry.asset, lightning.quoteAssetSpecifier(terms))
+				)
+					continue;
+				if (
+					(accept.expiry <= now || quote.spent) &&
+					!quote.reservations.some((r) => r.state === 'reserved')
+				)
+					continue;
+				const fill = accept.maxInAsset || terms.maxInAsset;
+				try {
+					total += buy
+						? fill
+						: lightning.quotePaymentUnits(terms, accept, fill);
+				} catch {
+					// A fill that comes to no unit commits the node to none.
+				}
+			}
+			for (const quote of priced.values())
+				if (
+					quote.buy === buy &&
+					sameAsset(quote.asset, entry.asset) &&
+					(!onlyPeer || quote.peer === onlyPeer)
+				)
+					total += quote.units;
+			return total;
+		};
+		const mid = entry.rate();
+		rfq.requirePositiveRate(mid);
+		/** A BTC in millisatoshis, at the mid's scale. */
+		const btc = rfq.MILLI_SATOSHIS_PER_BTC * 10n ** BigInt(mid.scale);
+		const spread = BigInt(entry.spreadPpm);
+		const channels = payments
+			.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === peerHex &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					payments.matches(info, asset)
+			);
+		let rate: rfq.FixedPoint;
+		let units: bigint;
+		if (buy) {
+			units = request.maxInAsset;
+			if (!channels.some((info) => info.localAssetBalance >= units))
+				refuse(
+					BeignetLightningErrorCode.InsufficientOutbound,
+					'no asset channel with the peer holds that many units on this side'
+				);
+			const bid = (mid.coefficient * (PPM - spread)) / PPM;
+			const carrier = channels.reduce((most, info) => {
+				const own = carrierMsat(info.dustLimitSatoshis);
+				return own > most ? own : most;
+			}, 0n);
+			const target =
+				(bid
+					? rfq.unitsToMilliSatoshi(
+							{ coefficient: units, scale: 0 },
+							{ coefficient: bid, scale: mid.scale }
+						)
+					: 0n) + carrier;
+			const coefficient = bid ? (units * btc) / target : 0n;
+			if (!coefficient)
+				refuse(
+					BeignetLightningErrorCode.RateTooCoarse,
+					`the bid comes to no rate at scale ${mid.scale}`
+				);
+			rate = { coefficient, scale: mid.scale };
+			// The wallet that asked checks this of the rate, and refuses a
+			// quote that fails it: refused here, with the reason.
+			const back = unitsAfterRoundTrip(units, rate);
+			if (back === 0n || back < units - 1n)
+				refuse(
+					BeignetLightningErrorCode.RateTooCoarse,
+					`at this node's rate an invoice for ${units} unit${
+						units === 1n ? '' : 's'
+					} has a face that a payer who rounds down turns into ${back}, so the wallet that asked would refuse the quote: ask to be paid more units`
+				);
+			const holds = channels.reduce(
+				(sum, info) => sum + info.localAssetBalance,
+				0n
+			);
+			if (committed(peerHex) + units > holds)
+				refuse(
+					BeignetLightningErrorCode.InsufficientOutbound,
+					"the peer's live quotes and this one pass what its channels hold on this side"
+				);
+			if (committed() + units > entry.maxUnitsOut)
+				refuse(
+					BeignetLightningErrorCode.PriceBound,
+					'live quotes would commit this node to pay out more of the asset than maxUnitsOut'
+				);
+		} else {
+			const milliSatoshi = request.maxInAsset;
+			const ask = ceilDiv(mid.coefficient * (PPM + spread), PPM);
+			const need = ceilDiv(milliSatoshi * ask, btc);
+			rate = {
+				coefficient: ceilDiv(need * btc, milliSatoshi),
+				scale: mid.scale
+			};
+			units = rfq.scaleFixedPoint(
+				rfq.milliSatoshiToUnits(milliSatoshi, rate),
+				0
+			).coefficient;
+			if (!channels.some((info) => info.remoteAssetBalance >= units))
+				refuse(
+					BeignetLightningErrorCode.InsufficientInbound,
+					"no asset channel with the peer holds the units on the peer's side"
+				);
+			if (committed() + units > entry.maxUnitsIn)
+				refuse(
+					BeignetLightningErrorCode.PriceBound,
+					'live quotes would commit this node to take in more of the asset than maxUnitsIn'
+				);
+		}
+		const limit =
+			now + BigInt(entry.lifetimeSeconds ?? PRIMARY_QUOTE_MAX_LIFETIME_SECONDS);
+		const expiry = request.expiry < limit ? request.expiry : limit;
+		priced.set(`${peerHex}:${request.id.toString('hex')}`, {
+			peer: peerHex,
+			scid,
+			asset: entry.asset,
+			buy,
+			units,
+			expiry
+		});
+		return { assetRate: rate, expiry };
+	};
+};
