@@ -7,6 +7,9 @@
  * have tapd verify every proof, and punish a revoked commitment on a third.
  * The second channel is of a grouped asset, minted with a group key as a
  * stablecoin is: tapd verifies the grouped proofs after its force close.
+ * Step 11 puts a primary between alice and bob, a node that converts
+ * between bitcoin and the asset for them at its application's rate, with a
+ * third wallet, carol, on an ordinary channel for the bitcoin side.
  *
  * Run it with `npm run regtest:lightning`. The engine is the one
  * `scripts/regtest-lightning.sh` puts in place: the tarball named in
@@ -22,7 +25,7 @@ import { join } from 'path';
 import { generateMnemonic, type Wallet } from 'beignet';
 import * as native from 'beignet/lightning';
 import { address, networks, Transaction } from 'bitcoinjs-lib';
-import { asset, proof, tapfreighter, tapgarden } from 'ts-tap';
+import { asset, proof, rfq, tapfreighter, tapgarden } from 'ts-tap';
 import { unwrap, type BeignetAdapter } from '@ts-tap/beignet';
 import {
 	assetLightningSupport,
@@ -30,7 +33,8 @@ import {
 	lightningStore,
 	type AssetLightningHost,
 	type AssetLightningHostOptions,
-	type LightningStoreBackend
+	type LightningStoreBackend,
+	type PrimaryPricePolicy
 } from '@ts-tap/beignet/lightning';
 import {
 	bitcoin,
@@ -83,9 +87,42 @@ interface EngineNode {
 		listener: (error: { code: string; message: string }) => void
 	): void;
 	destroy(): void;
-	getAuxiliaryChannelInfo(
-		channelId: Buffer
-	): { state: unknown; localAssetBalance: bigint } | undefined;
+	getAuxiliaryChannelInfo(channelId: Buffer):
+		| {
+				state: unknown;
+				localAssetBalance: bigint;
+				remoteAssetBalance: bigint;
+				dustLimitSatoshis: bigint;
+		  }
+		| undefined;
+	/** Any channel of the node, ordinary or not, with its Bitcoin balances. */
+	getChannel(channelId: Buffer):
+		| {
+				state: unknown;
+				localBalanceMsat: bigint;
+				remoteBalanceMsat: bigint;
+				fundingTxid?: string;
+		  }
+		| undefined;
+	/** Opens an ordinary channel, funded from the node's wallet. */
+	openChannel(
+		peerPubkey: string,
+		fundingSatoshis: bigint,
+		pushMsat?: bigint,
+		satsPerVbyte?: number
+	): { getChannelId(): Buffer | null };
+	/** Pays an invoice in Bitcoin over the node's ordinary channels. */
+	sendPayment(invoice: string): unknown;
+	getPayment(paymentHash: Buffer): { status: unknown } | undefined;
+	setChannelPolicy(
+		channelId: Buffer | 'all',
+		policy: {
+			feeBaseMsat?: number;
+			feeProportionalMillionths?: number;
+			cltvExpiryDelta?: number;
+		}
+	): void;
+	getChannelPolicy(channelId: Buffer): { cltvExpiryDelta: number } | null;
 	getRawChannel(channelId: Buffer): RawChannel | undefined;
 	createInvoice(request: Record<string, unknown>): unknown;
 	listHoldInvoices(): { paymentHash: string; state: string }[];
@@ -123,6 +160,13 @@ export interface HostExtras {
 	 * tapd is inside the peer) gives the peer the history by hand instead.
 	 */
 	publish?: boolean;
+	/**
+	 * Makes the host one that forwards (`forwards: true`), and starts it as a
+	 * primary that prices by this policy: the primary of step 11.
+	 */
+	primary?: PrimaryPricePolicy;
+	/** The clock of the host and its service, in place of the wall clock. */
+	now?: () => bigint;
 }
 
 export interface Host {
@@ -277,6 +321,8 @@ export const startHost = async (
 			? { allowLegacyHtlcSignatures: (): boolean => true }
 			: {}),
 		...extra.host,
+		...(extra.primary ? { forwards: true } : {}),
+		...(extra.now ? { now: extra.now } : {}),
 		fixedOutputFees: {
 			storage,
 			maxFeeSatoshis: 10_000n,
@@ -337,6 +383,7 @@ export const startHost = async (
 					(other) => other.node.getNodeId() === proposal.peer.toString('hex')
 				)) &&
 			proposal.assets.every((balance) => balance.amount <= CHANNEL_UNITS),
+		...(extra.primary ? { forwarding: true, primary: extra.primary } : {}),
 		onError: noted(name)
 	});
 	await service.resume();
@@ -1019,10 +1066,514 @@ const recovered = async (
 	}
 };
 
+/** The mid of the primary of step 11: a million units a BTC, a unit for 100 sat. */
+const PRIMARY_MID: rfq.FixedPoint = { coefficient: 1_000_000n, scale: 0 };
+/** What each side of the primary's price is off the mid: 1%. */
+const PRIMARY_SPREAD_PPM = 10_000;
+/** How long a quote of the primary lives, in seconds. */
+const PRIMARY_LIFETIME_SECONDS = 600;
+const MILLIONTHS = 1_000_000n;
+const ceilDiv = (dividend: bigint, divisor: bigint): bigint =>
+	(dividend + divisor - 1n) / divisor;
+/** A BTC in millisatoshis, at the scale of the primary's mid. */
+const PRIMARY_BTC =
+	rfq.MILLI_SATOSHIS_PER_BTC * 10n ** BigInt(PRIMARY_MID.scale);
+/** The Bitcoin an asset HTLC carries on a channel of this dust limit, as the adapter makes it. */
+const carrierOf = (dustLimitSatoshis: bigint): bigint =>
+	(dustLimitSatoshis + 1n) * 1000n > 354_000n
+		? (dustLimitSatoshis + 1n) * 1000n
+		: 354_000n;
 /**
- * The step the run starts at: 2 unless `LIGHTNING_REGTEST_FROM` says 5 (the
- * grouped channel that is force closed) or 6 (the revoked commitment). The
- * channels before it are left out, for a run that looks at a later one.
+ * The rate the primary quotes for being paid `units` (bitcoin in, units
+ * out), worked out here as the library is to: the bid, the mid less the
+ * spread rounded down, lowered so that the invoice's face also covers the
+ * carrier the primary pays with the units.
+ */
+const bidFor = (units: bigint, carrierMsat: bigint): rfq.FixedPoint => {
+	const bid = {
+		coefficient:
+			(PRIMARY_MID.coefficient * (MILLIONTHS - BigInt(PRIMARY_SPREAD_PPM))) /
+			MILLIONTHS,
+		scale: PRIMARY_MID.scale
+	};
+	const target =
+		rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, bid) +
+		carrierMsat;
+	return {
+		coefficient: (units * PRIMARY_BTC) / target,
+		scale: PRIMARY_MID.scale
+	};
+};
+/**
+ * The rate the primary quotes for a payment of `milliSatoshi` made with
+ * units (units in, bitcoin out): the ask, the mid and the spread rounded
+ * up, raised until the units a payer who rounds down sends are worth the
+ * payment at the ask.
+ */
+const askFor = (milliSatoshi: bigint): rfq.FixedPoint => {
+	const ask = ceilDiv(
+		PRIMARY_MID.coefficient * (MILLIONTHS + BigInt(PRIMARY_SPREAD_PPM)),
+		MILLIONTHS
+	);
+	const need = ceilDiv(milliSatoshi * ask, PRIMARY_BTC);
+	return {
+		coefficient: ceilDiv(need * PRIMARY_BTC, milliSatoshi),
+		scale: PRIMARY_MID.scale
+	};
+};
+/** The units a payer who rounds down sends for `milliSatoshi` at `rate`. */
+const unitsAt = (milliSatoshi: bigint, rate: rfq.FixedPoint): bigint =>
+	rfq.scaleFixedPoint(rfq.milliSatoshiToUnits(milliSatoshi, rate), 0)
+		.coefficient;
+
+/** Whether the engine forwards payments with an asset leg: its contract names prepareForward. */
+const forwardsWithAssets = (): boolean => {
+	const surfaces = (
+		native.channel as {
+			AUXILIARY_CHANNELS_API?: { surfaces?: readonly unknown[] };
+		}
+	).AUXILIARY_CHANNELS_API?.surfaces;
+	const named = Array.isArray(surfaces) && surfaces.includes('prepareForward');
+	console.log(
+		`Forwards with an asset leg: ${named ? 'run' : 'not run, the engine names no prepareForward'}`
+	);
+	return named;
+};
+
+/** An ordinary channel from `left` to `right`, open and confirmed. Returns its ID. */
+const openOrdinary = async (
+	left: Host,
+	right: Host,
+	fundingSatoshis: bigint,
+	pushMsat: bigint
+): Promise<Buffer> => {
+	unwrap(await left.wallet.refreshWallet({}));
+	const opened = left.node.openChannel(
+		right.node.getNodeId(),
+		fundingSatoshis,
+		pushMsat,
+		1
+	);
+	let channelId: Buffer | undefined;
+	await until('ordinary funding broadcast', async () => {
+		channelId = opened.getChannelId() ?? undefined;
+		const txid = channelId && left.node.getChannel(channelId)?.fundingTxid;
+		return !!txid && (await mempoolHas(txid));
+	});
+	await mine(6);
+	await until(
+		'ordinary channel ready',
+		() =>
+			[left, right].every(
+				(host) =>
+					host.node.getChannel(channelId!)?.state ===
+					native.channel.ChannelState.NORMAL
+			),
+		120000,
+		() =>
+			[left, right]
+				.map(
+					(host) =>
+						`${host.name}: ${String(host.node.getChannel(channelId!)?.state)}`
+				)
+				.join(', ')
+	);
+	return channelId!;
+};
+
+/** Pays `invoice` in Bitcoin from `from`'s node, and says how the payment ended. */
+const payBitcoin = async (
+	from: Host,
+	invoice: string
+): Promise<'complete' | 'failed'> => {
+	const paymentHash = native.invoice.decode(invoice).paymentHash;
+	const { COMPLETED, FAILED } = native.node.PaymentStatus;
+	try {
+		from.node.sendPayment(invoice);
+	} catch (error) {
+		noted(from.name)(error);
+		return 'failed';
+	}
+	let status: unknown;
+	await until(`${from.name}'s Bitcoin payment`, () => {
+		status = from.node.getPayment(paymentHash)?.status;
+		return status === COMPLETED || status === FAILED;
+	});
+	return status === COMPLETED ? 'complete' : 'failed';
+};
+
+/**
+ * 11. A primary: a node that converts between bitcoin and the asset for
+ * the wallets behind it, at the rate its application gives. Alice and bob
+ * each hold an asset channel with it, and carol an ordinary one. Each of the
+ * three directions settles at its quote's rate, with every side's units and
+ * Bitcoin moved as the quote says; a second payment under one quote and a
+ * quote past its expiry are refused. The asset channels are then closed, so
+ * that every unit is on the chain again.
+ */
+const primaryStep = async (
+	alice: Host,
+	bob: Host,
+	assetId: Buffer,
+	genesis: ReturnType<typeof asset.decodeAsset>['genesis'],
+	directory: string
+): Promise<{ primary: Host; carol: Host }> => {
+	// The primary's clock, which the example moves past a quote's expiry.
+	const clock = { offset: 0n };
+	const primaryNow = (): bigint =>
+		BigInt(Math.floor(Date.now() / 1000)) + clock.offset;
+	const named = { assetId };
+	const mnemonicP = generateMnemonic(),
+		mnemonicC = generateMnemonic();
+	const primary = await startHost(
+		'primary',
+		mnemonicP,
+		await makeWallet('lightningP', mnemonicP),
+		join(directory, 'primary.sqlite'),
+		undefined,
+		{
+			primary: {
+				assets: [
+					{
+						asset: named,
+						rate: (): rfq.FixedPoint => PRIMARY_MID,
+						spreadPpm: PRIMARY_SPREAD_PPM,
+						maxUnitsOut: CHANNEL_UNITS,
+						maxUnitsIn: CHANNEL_UNITS,
+						lifetimeSeconds: PRIMARY_LIFETIME_SECONDS
+					}
+				],
+				now: primaryNow
+			},
+			now: primaryNow
+		}
+	);
+	hosts.push(primary);
+	const carol = await startHost(
+		'carol',
+		mnemonicC,
+		await makeWallet('lightningC', mnemonicC),
+		join(directory, 'carol.sqlite')
+	);
+	hosts.push(carol);
+	for (const other of [alice, bob, carol]) await connect(other, primary);
+	// The units the primary pays bob with, sent to it on the chain.
+	const sent = await sendOn(alice, primary, genesis, CHANNEL_UNITS);
+	await primary.adapter.freighter.receive(sent.receive);
+	await until(
+		'the primary holds the units it was sent',
+		async () => (await assetBalance(primary, assetId)) === CHANNEL_UNITS
+	);
+	const aliceOnChain = await assetBalance(alice, assetId);
+	const bobOnChain = await assetBalance(bob, assetId);
+	assert(
+		aliceOnChain >= CHANNEL_UNITS,
+		`alice holds ${aliceOnChain} units, too few to open a channel`
+	);
+	const into = await timed('open, alice to the primary', () =>
+		open(alice, primary, assetId)
+	);
+	const out = await timed('open, the primary to bob', () =>
+		open(primary, bob, assetId)
+	);
+	// Carol's side pays bob's invoices, and the primary's side pays carol.
+	const ordinary = await timed('open, carol to the primary, ordinary', () =>
+		openOrdinary(carol, primary, 1_000_000n, 400_000_000n)
+	);
+	// The terms the primary forwards at over its asset channels: no fee,
+	// and the 40 blocks an asset forward needs.
+	for (const channelId of [into.channelId, out.channelId]) {
+		primary.node.setChannelPolicy(channelId, {
+			feeBaseMsat: 0,
+			feeProportionalMillionths: 0,
+			cltvExpiryDelta: 40
+		});
+		assert.equal(primary.node.getChannelPolicy(channelId)?.cltvExpiryDelta, 40);
+	}
+	// A forward with an asset leg is refused unless the fee coin pool can
+	// claim every asset HTLC on the chain: two for the forward with both.
+	type Pool = {
+		available?: boolean;
+		feeCoins?: { ready: number };
+		preparation?: { splitCoins?: number };
+	};
+	const poolSays = (): string =>
+		JSON.stringify(
+			primary.host.fixedOutputFeeStatus(),
+			(_key, value: unknown) =>
+				typeof value === 'bigint' ? value.toString() : value
+		);
+	await until(
+		"the primary's fee coin pool can pay for two asset HTLCs",
+		() => {
+			const pool = primary.host.fixedOutputFeeStatus() as Pool | undefined;
+			return (
+				pool?.available === true &&
+				(pool.feeCoins?.ready ?? 0) + (pool.preparation?.splitCoins ?? 0) >= 2
+			);
+		},
+		120000,
+		poolSays
+	);
+	console.log(`   the primary's fee coin pool: ${poolSays()}`);
+	const unitsOn = (host: Host, channelId: Buffer): bigint =>
+		host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance;
+	const msatOn = (host: Host, channelId: Buffer): bigint =>
+		host.node.getChannel(channelId)!.localBalanceMsat;
+	/** Every balance the step moves, on each side of each channel. */
+	const balances = (): Record<string, bigint> => ({
+		aliceUnits: unitsOn(alice, into.channelId),
+		primaryUnitsIn: unitsOn(primary, into.channelId),
+		primaryUnitsOut: unitsOn(primary, out.channelId),
+		bobUnits: unitsOn(bob, out.channelId),
+		aliceMsat: msatOn(alice, into.channelId),
+		primaryMsatIn: msatOn(primary, into.channelId),
+		primaryMsatOut: msatOn(primary, out.channelId),
+		bobMsat: msatOn(bob, out.channelId),
+		carolMsat: msatOn(carol, ordinary),
+		primaryMsatOrdinary: msatOn(primary, ordinary)
+	});
+	/** What moved since `before`: only the balances that changed. */
+	const moved = (before: Record<string, bigint>): Record<string, bigint> => {
+		const now = balances();
+		return Object.fromEntries(
+			Object.entries(now)
+				.map(([key, value]): [string, bigint] => [key, value - before[key]])
+				.filter(([, change]) => change !== 0n)
+		);
+	};
+	const settled = (): Promise<void> =>
+		until('every HTLC of the step removed for good', () =>
+			[
+				[alice, into.channelId],
+				[primary, into.channelId],
+				[primary, out.channelId],
+				[bob, out.channelId],
+				[carol, ordinary],
+				[primary, ordinary]
+			].every(
+				([host, channelId]) =>
+					(host as Host).node.getRawChannel(channelId as Buffer)!.getFullState()
+						.htlcs.size === 0
+			)
+		);
+	const bobPaid = (paymentHash: Buffer, units: bigint): Promise<void> =>
+		until('bob reads his invoice paid', () =>
+			bob.service
+				.invoices()
+				.some(
+					(item) =>
+						item.paymentHash.equals(paymentHash) &&
+						item.status === 'paid' &&
+						item.receivedAssetAmount === units
+				)
+		);
+	// The carriers: the primary pays bob's, and keeps alice's.
+	const carrierOut = carrierOf(
+		primary.node.getAuxiliaryChannelInfo(out.channelId)!.dustLimitSatoshis
+	);
+	const carrierIn = carrierOf(
+		alice.node.getAuxiliaryChannelInfo(into.channelId)!.dustLimitSatoshis
+	);
+	/** Bob's invoice for `units`, under a quote the primary gave him at its bid. */
+	const bobInvoice = async (
+		units: bigint
+	): Promise<{
+		quote: Awaited<ReturnType<Service['quoteInvoice']>>;
+		invoice: Awaited<ReturnType<Service['createInvoice']>>;
+	}> => {
+		const quote = await bob.service.quoteInvoice({
+			asset: named,
+			amount: units,
+			peer: nodeKey(primary)
+		});
+		assert.deepEqual(quote.assetRate, bidFor(units, carrierOut));
+		const invoice = await bob.service.createInvoice({
+			quoteId: quote.quoteId
+		});
+		assert.equal(
+			invoice.milliSatoshi,
+			rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, quote.assetRate)
+		);
+		return { quote, invoice };
+	};
+
+	// Bitcoin in, asset out: carol pays bob's asset invoice with Bitcoin.
+	{
+		const before = balances();
+		const { invoice } = await bobInvoice(100n);
+		assert.equal(await payBitcoin(carol, invoice.bolt11), 'complete');
+		await bobPaid(invoice.paymentHash, 100n);
+		await settled();
+		assert.deepEqual(moved(before), {
+			primaryUnitsOut: -100n,
+			bobUnits: 100n,
+			primaryMsatOut: -carrierOut,
+			bobMsat: carrierOut,
+			carolMsat: -invoice.milliSatoshi,
+			primaryMsatOrdinary: invoice.milliSatoshi
+		});
+	}
+	// Asset in, bitcoin out: alice pays carol's Bitcoin invoice with units.
+	{
+		const before = balances();
+		const amountMsat = 50_001_000n;
+		const invoice = carol.node.createInvoice({
+			amountMsat,
+			description: 'paid with units through the primary',
+			expiry: 3600
+		}) as { bolt11: string; paymentHash: Buffer };
+		const priced = await alice.service.quotePayment({
+			invoice: invoice.bolt11,
+			asset: named,
+			channelId: into.channelId
+		});
+		// What alice sends the primary, every fee beyond it included: none.
+		assert.equal(priced.milliSatoshi, amountMsat);
+		assert.deepEqual(priced.assetRate, askFor(amountMsat));
+		assert.equal(priced.assetAmount, unitsAt(amountMsat, priced.assetRate));
+		const paid = await alice.service.payInvoice({
+			quoteId: priced.quoteId,
+			maxAssetAmount: priced.assetAmount
+		});
+		assert.equal(paid.assetAmount, priced.assetAmount);
+		await until(
+			"alice's payment to carol",
+			() => alice.service.payment(invoice.paymentHash)?.status !== 'pending'
+		);
+		assert.equal(
+			alice.service.payment(invoice.paymentHash)?.status,
+			'complete'
+		);
+		await settled();
+		assert.deepEqual(moved(before), {
+			aliceUnits: -priced.assetAmount,
+			primaryUnitsIn: priced.assetAmount,
+			aliceMsat: -carrierIn,
+			primaryMsatIn: carrierIn,
+			carolMsat: amountMsat,
+			primaryMsatOrdinary: -amountMsat
+		});
+	}
+	// Asset in, asset out: alice pays bob's asset invoice with units.
+	{
+		const before = balances();
+		const { invoice } = await bobInvoice(50n);
+		const priced = await alice.service.quotePayment({
+			invoice: invoice.bolt11,
+			asset: named,
+			channelId: into.channelId
+		});
+		assert.equal(priced.milliSatoshi, invoice.milliSatoshi);
+		assert.deepEqual(priced.assetRate, askFor(invoice.milliSatoshi));
+		assert.equal(
+			priced.assetAmount,
+			unitsAt(invoice.milliSatoshi, priced.assetRate)
+		);
+		await alice.service.payInvoice({
+			quoteId: priced.quoteId,
+			maxAssetAmount: priced.assetAmount
+		});
+		await until(
+			"alice's payment to bob",
+			() => alice.service.payment(invoice.paymentHash)?.status !== 'pending'
+		);
+		assert.equal(
+			alice.service.payment(invoice.paymentHash)?.status,
+			'complete'
+		);
+		await bobPaid(invoice.paymentHash, 50n);
+		await settled();
+		assert.deepEqual(moved(before), {
+			aliceUnits: -priced.assetAmount,
+			primaryUnitsIn: priced.assetAmount,
+			primaryUnitsOut: -50n,
+			bobUnits: 50n,
+			aliceMsat: -carrierIn,
+			primaryMsatIn: carrierIn,
+			primaryMsatOut: -carrierOut,
+			bobMsat: carrierOut
+		});
+	}
+	// A second payment under one quote. A wallet makes one invoice under a
+	// quote and refuses a second, so no payer is given two. A second HTLC
+	// under a quote the primary already spent, which only a payer that
+	// builds its own route could send, is refused by the primary in the
+	// adapter tests (lightning-primary.test.ts, "a spent quote").
+	{
+		const { quote, invoice } = await bobInvoice(20n);
+		await assert.rejects(
+			bob.service.createInvoice({ quoteId: quote.quoteId }),
+			(error: unknown) => String(error).includes('ERR_BEIGNET_LN_QUOTE_EXPIRED')
+		);
+		assert.equal(await payBitcoin(carol, invoice.bolt11), 'complete');
+		await bobPaid(invoice.paymentHash, 20n);
+		await settled();
+	}
+	// A quote past its expiry: the primary's clock is moved past it before
+	// carol pays the invoice it priced.
+	{
+		const { quote, invoice } = await bobInvoice(20n);
+		const before = balances();
+		clock.offset = quote.expiresAt - BigInt(Math.floor(Date.now() / 1000)) + 1n;
+		try {
+			assert.equal(await payBitcoin(carol, invoice.bolt11), 'failed');
+			await settled();
+		} finally {
+			clock.offset = 0n;
+		}
+		assert.deepEqual(moved(before), {});
+		assert(
+			!bob.service
+				.invoices()
+				.some(
+					(item) =>
+						item.paymentHash.equals(invoice.paymentHash) &&
+						item.status === 'paid'
+				),
+			'bob was paid under an expired quote'
+		);
+	}
+	// Every unit back on the chain: both asset channels closed.
+	const end = balances();
+	await timed('cooperative close, alice and the primary', async () => {
+		await alice.service.closeChannel({ channelId: into.channelId });
+		await recovered(
+			'cooperative close, alice and the primary',
+			into.channelId,
+			assetId,
+			[
+				[alice, aliceOnChain - CHANNEL_UNITS + end.aliceUnits],
+				[primary, end.primaryUnitsIn]
+			]
+		);
+	});
+	await timed('cooperative close, the primary and bob', async () => {
+		await primary.service.closeChannel({ channelId: out.channelId });
+		await recovered(
+			'cooperative close, the primary and bob',
+			out.channelId,
+			assetId,
+			[
+				[primary, end.primaryUnitsIn + end.primaryUnitsOut],
+				[bob, bobOnChain + end.bobUnits]
+			]
+		);
+	});
+	await verifiedByTapd(primary, assetId);
+	assert.equal(await assetBalance(carol, assetId), 0n);
+	console.log(
+		'11. A primary between alice and bob converted at its quotes in all three directions, refused an expired quote (and bob refused a second invoice under one quote), and gave every unit back on the chain.'
+	);
+	return { primary, carol };
+};
+
+/**
+ * The step the run starts at: 2 unless `LIGHTNING_REGTEST_FROM` says a later
+ * one, such as 5 (the grouped channel that is force closed), 6 (the revoked
+ * commitment) or 11 (the primary). The channels before it are left out, for
+ * a run that looks at a later one: from 11, the mint, the four hosts, their
+ * channels and step 11.
  */
 const FROM = Number(process.env.LIGHTNING_REGTEST_FROM ?? '2');
 /**
@@ -1062,6 +1613,11 @@ const main = async (): Promise<void> => {
 		throw new Error(
 			'This Beignet cannot carry asset channels. Give a build that can in BEIGNET_ENGINE_TARBALL.'
 		);
+	// Step 11 runs in every run: a primary needs an engine that forwards.
+	if (!forwardsWithAssets())
+		throw new Error(
+			'This Beignet does not forward payments with an asset leg: its AUXILIARY_CHANNELS_API names no prepareForward, and step 11 needs it. Give a build that does in BEIGNET_ENGINE_TARBALL.'
+		);
 	if (process.argv.includes('--check')) return;
 	const chain = await bitcoin<{ chain: string }>('getblockchaininfo');
 	assert.equal(
@@ -1072,6 +1628,9 @@ const main = async (): Promise<void> => {
 	// tapd takes the issuance of a mint only once its universe allows it.
 	await configureTapd();
 	const directory = mkdtempSync(join(tmpdir(), 'ts-tap-lightning-'));
+	/** The primary and carol of step 11, once it ran. */
+	let primary: Host | undefined;
+	let carol: Host | undefined;
 	try {
 		const mnemonicA = generateMnemonic(),
 			mnemonicB = generateMnemonic();
@@ -1823,20 +2382,32 @@ const main = async (): Promise<void> => {
 			);
 		}
 
-		assert.equal(
-			(await assetBalance(alice, assetId)) + (await assetBalance(bob, assetId)),
-			UNITS
-		);
-		assert.equal(
-			(await assetBalance(alice, groupedId)) +
-				(await assetBalance(bob, groupedId)),
-			GROUPED_UNITS
-		);
+		if (FROM <= 11) {
+			({ primary, carol } = await primaryStep(
+				alice,
+				bob,
+				assetId,
+				asset.decodeAsset(Buffer.from(minted.asset, 'hex')).genesis,
+				directory
+			));
+		}
+
+		// Every unit is with alice, bob and the primary; carol holds none.
+		const holders = [alice, bob, ...(primary ? [primary] : [])];
+		for (const [id, total] of [
+			[assetId, UNITS],
+			[groupedId, GROUPED_UNITS]
+		] as const) {
+			let held = 0n;
+			for (const holder of holders) held += await assetBalance(holder, id);
+			assert.equal(held, total);
+			if (carol) assert.equal(await assetBalance(carol, id), 0n);
+		}
 		if (FROM > 2)
 			console.log(`Ran from step ${FROM}: this is not the whole gate.`);
 		else
 			console.log(
-				`Gate 1 passed: all ${UNITS} units and all ${GROUPED_UNITS} grouped units are with the two wallets, the 40 the cheater held in the channel with alice.`
+				`Gate 1 passed: all ${UNITS} units and all ${GROUPED_UNITS} grouped units are with alice, bob and the primary, the 40 the cheater held in the channel with alice.`
 			);
 	} finally {
 		for (const host of hosts) {

@@ -44,8 +44,19 @@ export type {
 	AssetReservationReport,
 	OpenAssetChannel
 } from './lightning-service';
-export { NOMINAL_ASSET_RATE, isNominalAssetRate } from './lightning-payments';
-export type { UnmatchedOutcome } from './lightning-payments';
+export {
+	ASSET_FORWARD_MIN_CLTV_DELTA,
+	NOMINAL_ASSET_RATE,
+	PRIMARY_QUOTE_MAX_LIFETIME_SECONDS,
+	isNominalAssetRate,
+	primaryNodePrice
+} from './lightning-payments';
+export type {
+	AssetForwardEnd,
+	PrimaryAssetPrice,
+	PrimaryPricePolicy,
+	UnmatchedOutcome
+} from './lightning-payments';
 export type {
 	FixedOutputFeeBudget,
 	FixedOutputFeeRefusal,

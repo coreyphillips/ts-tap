@@ -30,7 +30,8 @@ Between two user wallets that share a channel:
   that is to be paid asks its peer for the quote, so the invoice names a
   quote of the peer. The peer pays under its own quote, straight over the
   channel. A third wallet cannot pay the invoice: its payment would have to
-  pass through the peer, and a user wallet forwards nothing.
+  pass through the peer, and a user wallet forwards nothing. A primary
+  does ([A primary](beignet.md#a-primary)).
 - **The payer has to be online when the invoice is made**, because it is
   the payer that gives the quote. A wallet whose service is not running
   answers no quote request, and the invoice cannot be made

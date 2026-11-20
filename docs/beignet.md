@@ -1014,12 +1014,14 @@ node's row was restored from an older copy, makes no job: the report's
 hears it with `details.txid` and `details.channelId`. See
 [what is not covered](./lightning-limits.md#a-close-with-no-record).
 
-The wallet prices as one that only pays and is paid. It answers a peer's
+The wallet prices as one that only pays and is paid, unless it is started
+as a primary ([A primary](#a-primary)). It answers a peer's
 request to be paid over a channel the two share at one unit a satoshi, sells
 no asset for Bitcoin and forwards nothing. A quote it gives a peer lives an
 hour (`PEER_QUOTE_LIFETIME_SECONDS`), however long the peer asks for, and
 one peer holds at most eight live ones that nothing was paid under
-(`lightning.MAX_ISSUED_QUOTES_PER_PEER`): the ninth request is turned down
+(`lightning.MAX_ISSUED_QUOTES_PER_PEER`, or the host's
+`maxIssuedQuotesPerPeer`): the ninth request is turned down
 until one is over. A quote is spent by the payment made under it: from then
 on it does not count among the eight and takes no second HTLC.
 [lightning-limits.md](lightning-limits.md) has what that means in practice.
@@ -1204,6 +1206,87 @@ with auxiliary channels is still to do.
 [lightning-limits.md](lightning-limits.md) lists in one place what asset
 channels do and do not do, in sentences for an application's own
 documentation.
+
+### A primary
+
+A primary is a node that converts between bitcoin and an asset for the
+wallets behind it: a wallet that holds the asset in a channel with the
+primary is paid by a payer who pays bitcoin, pays a bitcoin invoice with
+its units, or pays another wallet of the primary in the asset. Each
+conversion is priced by a quote the wallet asked the primary for, and the
+primary forwards the payment against that quote.
+
+```ts
+const host = createAssetLightningHost({
+	store,
+	hrp,
+	fixedOutputFees,
+	forwards: true
+});
+// Once the engine has bound its node:
+const service = host.start(adapter, {
+	fetchProvenance,
+	forwarding: true,
+	primary: {
+		assets: [
+			{
+				asset: { assetId },
+				// The application's mid, in units per BTC, read at each quote.
+				rate: () => ({ coefficient: 100_000_000n, scale: 0 }),
+				spreadPpm: 5_000,
+				maxUnitsOut: 1_000_000n,
+				maxUnitsIn: 1_000_000n,
+				lifetimeSeconds: 600
+			}
+		]
+	}
+});
+```
+
+- `forwards: true` puts the engine's `prepareForward` and
+  `onForwardLegResolved` on the attachment. It needs `fixedOutputFees`,
+  since the engine refuses a forward with an asset leg without a fee coin
+  pool, and an engine whose `AUXILIARY_CHANNELS_API.surfaces` names
+  `prepareForward`: otherwise `createAssetLightningHost` refuses with
+  `ERR_BEIGNET_LN_INVALID` or `ERR_BEIGNET_LN_UNSUPPORTED`. A host made
+  without it hands the engine no forward hook, and `start` refuses
+  `forwarding` and `primary` as before.
+- `primary` is the price policy (`primaryNodePrice`), per asset ID or
+  group key. `rate()` is the application's mid; a throw refuses the
+  request, and both rates keep its scale, so give it at a scale fine
+  enough for the amounts. `spreadPpm` is what each side is off the mid.
+  `maxUnitsOut` and `maxUnitsIn` bound what live quotes may commit the node
+  to pay out and to take in, and `lifetimeSeconds` is at most and by
+  default 3600. `start` refuses `forwarding` without `primary`, `primary`
+  without `forwarding`, and both with `price`.
+- A quote to be paid in the asset (bitcoin in, units out) is priced at the
+  bid, lowered so that the invoice's face also covers the carrier the node
+  pays with the units. One the wallet asking would refuse as too coarse,
+  such as one unit, is refused with `ERR_BEIGNET_LN_RATE_TOO_COARSE`. A
+  quote to pay with the asset (units in, bitcoin out) is priced at the ask,
+  raised so that the units a payer who rounds down sends are worth the
+  payment. A quote counts its full fill against the bounds while it is
+  live or while a forward holds it, and each peer's quotes against what
+  its channels hold. `maxIssuedQuotesPerPeer`, given to
+  `createAssetLightningHost`, is how many live quotes one peer may hold, 8
+  by default.
+- Each forward is checked against its quote (the asset, the units, the
+  rate, the expiry, the peer, and one HTLC for the whole quote) and
+  reserved by its incoming HTLC before anything is offered. An expired or
+  used quote, a second payment on one quote, the wrong asset, too few or
+  too many units, part of a quote and a forward over an asset channel the
+  onion names are refused. The engine asks again about an HTLC only after
+  a stop, and is answered as before.
+- The fee and the CLTV delta of a forward are the node's own channel
+  policy (`setChannelPolicy`) for its asset channels, and a forward with
+  an asset leg needs a delta of at least 40 blocks: the hint of a wallet's
+  asset invoice names at least 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`),
+  whatever its peer's policy says.
+- The end of each leg comes to `onEvent` as `{ type: 'forward', ... }`:
+  the forward by its incoming HTLC, the leg, its quote, and its units or
+  the quote's face. `loss: true` marks an incoming leg the payer took back
+  on the chain after the node had paid the outgoing one.
+- Not yet: multi-part asset payments and several asset IDs per channel.
 
 ### Grouped assets
 

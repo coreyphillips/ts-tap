@@ -427,6 +427,89 @@ export interface IAuxiliaryIncomingHtlc {
 	}[];
 }
 
+/**
+ * Forwards with an asset leg, copied from the engine's
+ * `src/lightning/channel/auxiliary-forward.ts`: the build whose
+ * `AUXILIARY_CHANNELS_API.surfaces` names `prepareForward` asks its host
+ * about a forward when either leg is an asset leg. The contract is the
+ * engine's `docs/EXTENSIONS.md`, "Forwards with an asset leg".
+ */
+/** The HTLC a forward came in on, irrevocably committed on its channel. */
+export interface IAuxiliaryForwardIncoming {
+	channelId: Buffer;
+	peerPubkey: string;
+	htlcId: bigint;
+	/** The bitcoin the HTLC carries on the wire: for an asset leg, its carrier. */
+	wireAmountMsat: bigint;
+	cltvExpiry: number;
+	/** The asset units the HTLC carries. Absent for a plain bitcoin HTLC. */
+	auxiliaryAmount?: bigint;
+	/** The custom records it was added with. Empty for a plain bitcoin HTLC. */
+	customRecords: CustomRecords;
+	/** It came in on an asset channel. */
+	auxiliaryChannel: boolean;
+}
+
+/** A channel of the node that a forward's next hop names. */
+export interface IAuxiliaryForwardChannel {
+	channelId: Buffer;
+	peerPubkey: string;
+	/** It is an asset channel. */
+	auxiliaryChannel: boolean;
+}
+
+/** A forward the host is asked about, once for each incoming HTLC. */
+export interface IAuxiliaryForwardRequest {
+	paymentHash: Buffer;
+	incoming: IAuxiliaryForwardIncoming;
+	/** The next hop the onion names. */
+	shortChannelId: Buffer;
+	/** What the onion asks the node to forward: what the outgoing leg is worth. */
+	amountToForwardMsat: bigint;
+	/** The expiry the onion asks of the outgoing HTLC, a block height. */
+	outgoingCltvExpiry: number;
+	/** The channel of the node that `shortChannelId` names. Absent when it has none. */
+	outgoing?: IAuxiliaryForwardChannel;
+}
+
+/**
+ * What the host answers for a forward it takes on: exactly the fields the
+ * forward's legs call for, and no key whose value is undefined.
+ */
+export interface IAuxiliaryForwardTerms {
+	/** Given when the request has no `outgoing`, and only then. */
+	outgoingChannel?: { channelId: Buffer; peerPubkey: string };
+	/** Given when the incoming leg is an asset leg, and only then. */
+	incomingValueMsat?: bigint;
+	/** Given when the outgoing leg is an asset leg, and only then. */
+	outgoingHtlc?: { customRecords: CustomRecords; wireAmountMsat: bigint };
+}
+
+/** The end of one leg of a forward the host took on. */
+export interface IAuxiliaryForwardLegResolution {
+	paymentHash: Buffer;
+	/** The forward, by the HTLC it came in on. */
+	incomingChannelId: Buffer;
+	incomingHtlcId: bigint;
+	leg: 'incoming' | 'outgoing';
+	/** The channel of the leg. For a leg never offered, absent when there was none. */
+	channelId?: Buffer;
+	/** The id of its HTLC on that channel. Absent for a leg never offered. */
+	htlcId?: bigint;
+	outcome: 'fulfilled' | 'failed' | 'never-offered';
+	/** It ended on the chain, and not by a message in its channel. */
+	onChain: boolean;
+	/** The asset units its HTLC carried. Absent for a bitcoin leg. */
+	auxiliaryAmount?: bigint;
+	/** The custom records its HTLC carried. Empty for a bitcoin leg. */
+	customRecords: CustomRecords;
+	/**
+	 * Only on a failed incoming leg: the node had claimed it with the
+	 * preimage, and the payer took the output back all the same.
+	 */
+	preimageRevealed?: true;
+}
+
 /** A channel object, as far as the adapter reads one. */
 export interface IAssetChannel {
 	getFullState(): IChannelState;
@@ -462,6 +545,20 @@ export interface IAuxiliaryChannelConfig {
 	 */
 	onFundingSigned?(context: IAuxiliaryFundingSigned): void;
 	onHtlcResolved?(context: IAuxiliaryHtlcResolved): void;
+	/**
+	 * Asked once for each incoming HTLC of a forward with an asset leg, by
+	 * an engine whose surfaces name `prepareForward`, synchronously and
+	 * outside any storage transaction: terms, `undefined` ("not mine", for
+	 * a forward with no asset leg) or a throw, which refuses the forward.
+	 */
+	prepareForward?(
+		request: IAuxiliaryForwardRequest
+	): IAuxiliaryForwardTerms | undefined;
+	/**
+	 * The end of each leg of a forward the host answered with terms,
+	 * delivered again until a call returns.
+	 */
+	onForwardLegResolved?(resolution: IAuxiliaryForwardLegResolution): void;
 	beforeAccept?(channel: IAssetChannel, peerPubkey: string): Promise<void>;
 	beforeFundingCreated?(
 		channel: IAssetChannel,

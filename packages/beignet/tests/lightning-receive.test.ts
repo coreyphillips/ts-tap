@@ -632,6 +632,26 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			});
 		});
 
+		it("names a delta of at least 40 in its hint whatever the peer's terms say, since a node of this engine forwards with no less", async () => {
+			const made = ready();
+			(
+				made.channel.state as { remoteForwardingPolicy?: unknown }
+			).remoteForwardingPolicy = {
+				feeBaseMsat: 1000,
+				feeProportionalMillionths: 1,
+				cltvExpiryDelta: 18,
+				htlcMinimumMsat: 1000n,
+				htlcMaximumMsat: null,
+				timestamp: 1_795_104_451
+			};
+			const { invoice } = await invoiced(made);
+			expect(hintOf(invoice)).to.include({
+				feeBaseMsat: 1000,
+				feeProportionalMillionths: 1,
+				cltvExpiryDelta: 40
+			});
+		});
+
 		it('reads paid with the units the HTLC brought, beside the amount invoiced', async () => {
 			const made = ready(ROUNDING);
 			const { quote, invoice } = await invoiced(made);

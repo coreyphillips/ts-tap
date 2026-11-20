@@ -10,6 +10,9 @@ import {
 	type IAssetRoute,
 	type IAuxiliaryChannelConfig,
 	type IAuxiliaryChannelInfo,
+	type IAuxiliaryForwardLegResolution,
+	type IAuxiliaryForwardRequest,
+	type IAuxiliaryForwardTerms,
 	type IAuxiliaryHtlcResolved,
 	type IAuxiliaryIncomingHtlc,
 	type IAuxiliaryPayment,
@@ -90,6 +93,40 @@ export interface UnmatchedOutcome {
 	assetAmount: string;
 	reason: string;
 	at: string;
+	/**
+	 * Set for the end of a leg of a forward: the forward, by the HTLC it
+	 * came in on, and the leg. `channelId` and `htlcId` are then the leg's
+	 * own, or the incoming HTLC's for a leg that has none.
+	 */
+	forward?: { incomingChannelId: string; incomingHtlcId: string; leg: string };
+}
+
+/** A leg of a forward this node took on reached its end. */
+export interface AssetForwardEnd {
+	/** The forward, by the HTLC it came in on. */
+	incomingChannelId: Buffer;
+	incomingHtlcId: bigint;
+	paymentHash: Buffer;
+	leg: 'incoming' | 'outgoing';
+	outcome: 'fulfilled' | 'failed' | 'never-offered';
+	onChain: boolean;
+	/** The channel of the leg, when it has one. */
+	channelId?: Buffer;
+	/**
+	 * The quote that priced the leg: an asset leg's own, and for a bitcoin
+	 * leg the quote of the other leg. Absent when the book holds neither.
+	 */
+	quoteId?: Buffer;
+	/** The units an asset leg carried. */
+	assetAmount?: bigint;
+	/** For a bitcoin leg: the face of the quote of the other leg, in millisatoshis. */
+	milliSatoshi?: bigint;
+	/**
+	 * A failed incoming leg whose preimage this node had revealed: the
+	 * payer took the output back on the chain after the node had claimed
+	 * it, so the node paid the outgoing leg and has nothing for it.
+	 */
+	loss?: true;
 }
 
 /** Where an asset HTLC is to leave: the channel, and its id there. */
@@ -111,6 +148,13 @@ export interface AssetPaymentsOptions {
 	price?: lightning.RfqServerOptions['price'];
 	/** Seconds a settled, cancelled or expired invoice is kept. A day by default. */
 	invoiceRetentionSeconds?: number;
+	/**
+	 * How many live quotes one peer may hold that this node issued at its
+	 * request: `lightning.MAX_ISSUED_QUOTES_PER_PEER`, 8, by default. A
+	 * primary whose wallets each hold a quote for every invoice they have
+	 * open may want more.
+	 */
+	maxIssuedQuotesPerPeer?: number;
 	now?: () => bigint;
 	randomBytes?: (length: number) => Uint8Array;
 	onError?: (error: unknown) => void;
@@ -121,6 +165,13 @@ export interface AssetPaymentsOptions {
 	ready?: () => boolean;
 	/** Called after the engine reports the end of an asset HTLC, never inside it. */
 	onHtlc?: (outcome: AssetHtlcOutcome) => void;
+	/**
+	 * Whether this node takes a new forward with an asset leg: a primary is
+	 * started. A second ask about an HTLC is answered whatever this says.
+	 */
+	forwarding?: () => boolean;
+	/** Called after the engine reports the end of a leg of a forward, never inside it. */
+	onForward?: (end: AssetForwardEnd) => void;
 	/** Called when the engine reports an opening of this node at its point of no return. */
 	onFundingSigned?: (context: { channelId: Buffer }) => void;
 }
@@ -296,6 +347,14 @@ export const NOMINAL_ASSET_RATE: rfq.FixedPoint = {
  */
 export const FINAL_CLTV_PADDING = 3;
 
+/**
+ * The fewest blocks a node of this engine takes between the expiries of the
+ * two legs of a forward with an asset leg (the engine's own
+ * `ASSET_FORWARD_MIN_CLTV_DELTA`). The hint of an asset invoice never names
+ * less, so that a primary forwards the payment.
+ */
+export const ASSET_FORWARD_MIN_CLTV_DELTA = 40;
+
 export const isNominalAssetRate = (rate: rfq.FixedPoint): boolean =>
 	rfq.unitsToMilliSatoshi({ coefficient: 1n, scale: 0 }, rate) === 1000n &&
 	rfq.unitsToMilliSatoshi({ coefficient: 1_000_000n, scale: 0 }, rate) ===
@@ -303,6 +362,26 @@ export const isNominalAssetRate = (rate: rfq.FixedPoint): boolean =>
 
 const circuit = (channelId: Buffer, direction: string, id: bigint): string =>
 	`${channelId.toString('hex')}:${direction}:${id}`;
+/**
+ * Where the outgoing asset leg of a forward is reserved: by the HTLC the
+ * forward came in on, and touched only by the forward's ends and the
+ * backstop of `reconcileReservations`.
+ */
+const forwardCircuit = (channelId: Buffer, htlcId: bigint): string =>
+	`forward:${channelId.toString('hex')}:${htlcId}`;
+/** A reservation the book holds, with its quote. */
+interface HeldReservation {
+	quote: lightning.StoredQuote;
+	reservation: lightning.QuoteReservation;
+}
+/** What the book holds for the forward of one incoming HTLC, by leg. */
+interface ForwardHeld {
+	incoming?: HeldReservation;
+	outgoing?: HeldReservation;
+}
+type ForwardReservation = Parameters<
+	lightning.QuoteBook['reserveAll']
+>[0][number];
 const fail = (message: string): never => {
 	throw new TapError(BeignetLightningErrorCode.Payment, message);
 };
@@ -401,8 +480,20 @@ export class AssetPayments {
 				'invoiceRetentionSeconds must be a whole number of seconds'
 			);
 		this.retention = BigInt(retention);
+		const perPeer = options.maxIssuedQuotesPerPeer;
+		if (
+			perPeer !== undefined &&
+			(!Number.isSafeInteger(perPeer) || perPeer < 1 || perPeer > 65536)
+		)
+			throw new TapError(
+				BeignetLightningErrorCode.Invalid,
+				'maxIssuedQuotesPerPeer must be a whole number from 1 to 65536'
+			);
 		this.sent = new SentPayments(options.store);
-		this.quotes = new lightning.QuoteBook(options.store, { now: this.now });
+		this.quotes = new lightning.QuoteBook(options.store, {
+			now: this.now,
+			...(perPeer === undefined ? {} : { maxIssuedQuotesPerPeer: perPeer })
+		});
 		this.invoices = new lightning.AssetInvoiceBook(options.store);
 		this.provider = new AssetChannelProvider(options.chainParamsHrp, {
 			onCloseRefused: (error): void => options.onError?.(error)
@@ -600,9 +691,20 @@ export class AssetPayments {
 			reason: reason.slice(0, 300),
 			at: this.now().toString()
 		};
-		const key =
+		this.keepUnmatched(
 			UNMATCHED_PREFIX +
-			circuit(context.channelId, context.direction, context.htlcId);
+				circuit(context.channelId, context.direction, context.htlcId),
+			row,
+			`the end of an asset HTLC was taken and applied to nothing: ${reason}`
+		);
+	}
+
+	/** Keeps an unmatched row under `key`, the latest ones only, and says so. */
+	private keepUnmatched(
+		key: string,
+		row: UnmatchedOutcome,
+		said: string
+	): void {
 		this.options.store.transaction((tx) => {
 			tx.put(key, JSON.stringify(row));
 			const others = tx.keys(UNMATCHED_PREFIX).filter((kept) => kept !== key);
@@ -625,10 +727,7 @@ export class AssetPayments {
 		});
 		try {
 			this.options.onError?.(
-				new TapError(
-					BeignetLightningErrorCode.Payment,
-					`the end of an asset HTLC was taken and applied to nothing: ${reason}`
-				)
+				new TapError(BeignetLightningErrorCode.Payment, said)
 			);
 		} catch {
 			// A reporter that fails is not the engine's to hear of.
@@ -906,6 +1005,504 @@ export class AssetPayments {
 		);
 	}
 
+	/**
+	 * What the engine is told about a forward with an asset leg, asked once
+	 * for each incoming HTLC (`prepareForward` of the engine's contract).
+	 * Every reservation is kept by the incoming HTLC: an incoming quote's on
+	 * the HTLC's own circuit, which `htlcResolved` settles or fails as for a
+	 * wallet's received HTLC, and an outgoing quote's on its `forward:`
+	 * circuit, which only the forward's ends and the backstop touch. Both
+	 * are taken in one write, once every check has passed.
+	 *
+	 * - Bitcoin in, asset out: the short channel id is a quote this node
+	 *   gave to be paid. `undefined` when it is no quote of this node's, so
+	 *   that the engine fails the HTLC with unknown_next_peer.
+	 * - Asset in, bitcoin out: the incoming HTLC carries exactly the units
+	 *   its quote to pay takes, worth the quote's face.
+	 * - Asset in, asset out: both, each asset priced by its own quote.
+	 *
+	 * A second ask about an HTLC is answered from its reservations, the
+	 * records rebuilt from the channel, whether or not a primary is started
+	 * and whatever the quotes' expiry. Anything else throws, which refuses
+	 * the forward, and the forward's own outgoing reservation is let go of
+	 * first, since the engine tells nothing of a throw. Refused as well: a
+	 * forward over an asset channel the onion names, which has no price.
+	 */
+	prepareForward(
+		request: IAuxiliaryForwardRequest
+	): IAuxiliaryForwardTerms | undefined {
+		try {
+			return this.forwardTerms(request);
+		} catch (error) {
+			try {
+				const out = this.forwardHeld(
+					request.incoming.channelId,
+					request.incoming.htlcId
+				).outgoing;
+				if (out?.reservation.state === 'reserved')
+					this.quotes.releaseUnadmitted(
+						peerKey(out.quote.peer),
+						Buffer.from(out.quote.id, 'hex'),
+						out.reservation.circuit,
+						out.reservation.paymentHash
+					);
+			} catch (release) {
+				this.options.onError?.(release);
+			}
+			throw error;
+		}
+	}
+
+	private forwardTerms(
+		request: IAuxiliaryForwardRequest
+	): IAuxiliaryForwardTerms | undefined {
+		const incoming = request.incoming;
+		const assetIn =
+			incoming.auxiliaryChannel ||
+			incoming.auxiliaryAmount !== undefined ||
+			lightning.hasAssetHtlcRecords(incoming.customRecords);
+		const named = request.outgoing;
+		// No leg of it is an asset leg: not this node's business.
+		if (!assetIn && named && !named.auxiliaryChannel) return undefined;
+		if (named?.auxiliaryChannel)
+			fail(
+				'this node has no price for a forward over an asset channel the onion names'
+			);
+		let paid: lightning.StoredQuote | undefined;
+		if (!named) {
+			const quote = this.quotes.findByScid(
+				request.shortChannelId.readBigUInt64BE()
+			);
+			if (!quote || quote.origin !== 'local') {
+				if (!assetIn) return undefined;
+				fail('the short channel id is no quote of this node');
+			}
+			paid = quote;
+		}
+		const held = this.forwardHeld(incoming.channelId, incoming.htlcId);
+		const again = !!(held.incoming || held.outgoing);
+		if (!again && !this.options.forwarding?.())
+			refuse(
+				BeignetLightningErrorCode.NotReady,
+				'this node takes no new forward: no primary is started'
+			);
+		const reservations: ForwardReservation[] = [];
+		let incomingValueMsat: bigint | undefined;
+		if (assetIn) {
+			const leg = this.forwardIncoming(request, held.incoming, again);
+			incomingValueMsat = leg.face;
+			if (leg.reservation) reservations.push(leg.reservation);
+		}
+		let out: ReturnType<AssetPayments['forwardOutgoing']> | undefined;
+		if (paid) {
+			out = this.forwardOutgoing(request, paid, held.outgoing, again);
+			if (out.reservation) reservations.push(out.reservation);
+		}
+		if (reservations.length) this.quotes.reserveAll(reservations);
+		return {
+			...(out
+				? {
+						outgoingChannel: {
+							channelId: Buffer.from(out.channel.channelId),
+							peerPubkey: out.channel.peerPubkey
+						}
+					}
+				: {}),
+			...(incomingValueMsat === undefined ? {} : { incomingValueMsat }),
+			...(out ? { outgoingHtlc: out.htlc } : {})
+		};
+	}
+
+	/** The reservations of the forward of one incoming HTLC, by leg. */
+	private forwardHeld(channelId: Buffer, htlcId: bigint): ForwardHeld {
+		const into = circuit(channelId, RECEIVED, htlcId);
+		const out = forwardCircuit(channelId, htlcId);
+		const held: ForwardHeld = {};
+		for (const quote of this.quotes.list()) {
+			if (quote.origin !== 'local') continue;
+			for (const reservation of quote.reservations)
+				if (reservation.circuit === out) held.outgoing = { quote, reservation };
+				else if (reservation.circuit === into)
+					held.incoming = { quote, reservation };
+		}
+		return held;
+	}
+
+	/**
+	 * The incoming asset leg: an HTLC that carries exactly the units its
+	 * quote to pay takes, of the quote's asset, under asset IDs its channel
+	 * was funded with. It is worth the quote's face, whose rate already
+	 * holds the payer's rounding.
+	 */
+	private forwardIncoming(
+		request: IAuxiliaryForwardRequest,
+		held: HeldReservation | undefined,
+		again: boolean
+	): { face: bigint; reservation?: ForwardReservation } {
+		const incoming = request.incoming;
+		const htlc = lightning.htlcFromCustomRecords(incoming.customRecords);
+		const units = lightning.sumAssetBalances(htlc.balances);
+		if (!htlc.rfqId || !htlc.balances.length || units <= 0n)
+			fail('the incoming HTLC carries no units under a quote');
+		if (incoming.auxiliaryAmount !== units)
+			fail(
+				'the units the incoming HTLC carries are not those its records name'
+			);
+		const peer = peerKey(incoming.peerPubkey);
+		const quote = this.quotes.get(peer, htlc.rfqId!);
+		if (!quote || quote.origin !== 'local')
+			return fail('the incoming HTLC names no quote this node gave its peer');
+		const terms = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
+		const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
+		if (terms.transferType !== rfq.TransferType.PayInvoice)
+			fail('the quote of the incoming HTLC is not one to pay with the asset');
+		const info = this.requireNode().getAuxiliaryChannelInfo(incoming.channelId);
+		if (!info) return fail('the incoming HTLC came in on no asset channel');
+		const data = decodeAssetFunding(info.channelData);
+		// As valueIncoming reads them: an ID the channel was funded with, or
+		// the group's key without its first byte for a channel of a group.
+		const declared = data.channel.groupKey?.subarray(1);
+		if (
+			htlc.balances.some(
+				(balance) =>
+					!declared?.equals(balance.assetId) &&
+					!data.channel.fundedAssets.some((output) =>
+						output.assetId.equals(balance.assetId)
+					)
+			)
+		)
+			fail('the HTLC names an asset its channel was not funded with');
+		if (
+			!lightning.balancesMatchSpecifier(
+				htlc.balances,
+				lightning.quoteAssetSpecifier(terms),
+				(id) =>
+					declared?.equals(id)
+						? data.channel.groupKey
+						: data.channel.fundedAssets.find((output) =>
+								output.assetId.equals(id)
+							)?.proof.asset.groupKey?.groupPubKey
+			)
+		)
+			fail("the HTLC carries an asset other than its quote's");
+		const face = accept.maxInAsset || terms.maxInAsset;
+		const takes = lightning.quotePaymentUnits(terms, accept, face);
+		if (units !== takes)
+			fail(
+				`the HTLC carries ${units} units where its quote takes exactly ${takes}: one HTLC pays the whole quote`
+			);
+		if (held) {
+			if (held.quote.id !== quote.id || held.reservation.state !== 'reserved')
+				fail('the incoming HTLC of this forward ended already');
+			return { face };
+		}
+		if (again)
+			fail(
+				'a second ask about this HTLC finds no reservation of its incoming leg'
+			);
+		this.requireLiveQuote(quote, accept);
+		return {
+			face,
+			reservation: {
+				peer,
+				id: htlc.rfqId!,
+				reservation: {
+					circuit: circuit(incoming.channelId, RECEIVED, incoming.htlcId),
+					paymentHash: request.paymentHash.toString('hex'),
+					assetAmount: units.toString(),
+					milliSatoshi: face.toString()
+				}
+			}
+		};
+	}
+
+	/**
+	 * The outgoing asset leg: the whole of a quote this node gave to be
+	 * paid, over a usable asset channel with the quote's peer that holds its
+	 * units and is not the incoming one, with records and a carrier as a
+	 * payment of this node's has. Reserved at the face.
+	 */
+	private forwardOutgoing(
+		request: IAuxiliaryForwardRequest,
+		quote: lightning.StoredQuote,
+		held: HeldReservation | undefined,
+		again: boolean
+	): {
+		channel: Info;
+		htlc: { customRecords: CustomRecords; wireAmountMsat: bigint };
+		reservation?: ForwardReservation;
+	} {
+		const terms = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
+		const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
+		if (terms.transferType !== rfq.TransferType.ReceivePayment)
+			fail(
+				'the quote the short channel id names is not one to be paid in the asset'
+			);
+		const units = accept.maxInAsset || terms.maxInAsset;
+		const face = rfq.unitsToMilliSatoshi(
+			{ coefficient: units, scale: 0 },
+			lightning.quoteAssetRate(terms, accept)
+		);
+		if (request.amountToForwardMsat < face)
+			fail(
+				'the forward is worth less than the face of its quote: one HTLC pays the whole quote'
+			);
+		if (held) {
+			if (
+				held.quote.id !== quote.id ||
+				held.reservation.state !== 'reserved' ||
+				held.reservation.assetAmount !== units.toString()
+			)
+				fail('the outgoing leg of this forward ended already');
+		} else {
+			if (again)
+				fail(
+					'a second ask about this HTLC finds no reservation of its outgoing leg'
+				);
+			this.requireLiveQuote(quote, accept);
+		}
+		const specifier = lightning.quoteAssetSpecifier(terms);
+		const channel = this.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === quote.peer &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					!info.channelId.equals(request.incoming.channelId) &&
+					this.matches(info, specifier) &&
+					info.localAssetBalance >= units
+			)
+			.sort((a, b) => (a.localAssetBalance > b.localAssetBalance ? -1 : 1))[0];
+		if (!channel)
+			return refuse(
+				BeignetLightningErrorCode.InsufficientOutbound,
+				"no asset channel with the quote's peer holds its units on this side"
+			);
+		const id = Buffer.from(quote.id, 'hex');
+		return {
+			channel,
+			htlc: this.assetHtlc(channel, units, id),
+			...(held
+				? {}
+				: {
+						reservation: {
+							peer: peerKey(quote.peer),
+							id,
+							reservation: {
+								circuit: forwardCircuit(
+									request.incoming.channelId,
+									request.incoming.htlcId
+								),
+								paymentHash: request.paymentHash.toString('hex'),
+								assetAmount: units.toString(),
+								milliSatoshi: face.toString()
+							}
+						}
+					})
+		};
+	}
+
+	/** Refuses a quote that takes no new HTLC: spent, or past its expiry. */
+	private requireLiveQuote(
+		quote: lightning.StoredQuote,
+		accept: rfq.QuoteAccept
+	): void {
+		if (quote.spent)
+			refuse(
+				BeignetLightningErrorCode.QuoteExpired,
+				'the quote was used: the payment it priced is over'
+			);
+		if (accept.expiry <= this.now())
+			refuse(BeignetLightningErrorCode.QuoteExpired, 'the quote has expired');
+	}
+
+	/**
+	 * Takes the end of a leg of a forward this node took on, and returns
+	 * once it is applied: the engine tells it again until this returns.
+	 * The outgoing asset leg ends on its reservation: fulfilled settles it
+	 * and spends the quote, failed frees the quote for another try, never
+	 * offered lets it go. The incoming reservation is left to the incoming
+	 * HTLC's own end (`htlcResolved`). An end already applied, or one with
+	 * nothing reserved, changes nothing. One that will not apply the next
+	 * time either is written down as unmatched under a key of the forward's
+	 * own and taken, so that the engine's bound on ends it holds never
+	 * fills. Each end is said through `onForward`.
+	 */
+	onForwardLegResolved(resolution: IAuxiliaryForwardLegResolution): void {
+		const said: string = resolution.outcome;
+		const leg: string = resolution.leg;
+		if (
+			(leg !== 'incoming' && leg !== 'outgoing') ||
+			!['fulfilled', 'failed', 'never-offered'].includes(said)
+		)
+			return this.unmatchedForward(
+				resolution,
+				`the end ${JSON.stringify(said)} of a leg ${JSON.stringify(leg)} is not one this node knows, so nothing is ended on it`
+			);
+		let held: ForwardHeld = {};
+		this.forwardTaking(resolution, () => {
+			held = this.forwardHeld(
+				resolution.incomingChannelId,
+				resolution.incomingHtlcId
+			);
+		});
+		const out = held.outgoing;
+		if (leg === 'outgoing' && out)
+			this.forwardTaking(resolution, () => {
+				const { quote, reservation } = out;
+				if (
+					reservation.paymentHash !== resolution.paymentHash.toString('hex') ||
+					(typeof resolution.auxiliaryAmount === 'bigint' &&
+						resolution.auxiliaryAmount.toString() !== reservation.assetAmount)
+				)
+					fail("the end conflicts with the forward's reservation");
+				const peer = peerKey(quote.peer);
+				const id = Buffer.from(quote.id, 'hex');
+				if (said === 'never-offered') {
+					if (reservation.state !== 'reserved')
+						fail(
+							`an outgoing leg never offered had ended ${reservation.state} before`
+						);
+					this.quotes.releaseUnadmitted(
+						peer,
+						id,
+						reservation.circuit,
+						reservation.paymentHash
+					);
+				} else {
+					const state = said === 'fulfilled' ? 'settled' : 'failed';
+					if (reservation.state !== state)
+						this.quotes.resolve(peer, id, reservation.circuit, state);
+				}
+			});
+		this.announceForward(resolution, held);
+	}
+
+	/** One step of taking a forward's end, as `taking` is for an HTLC's. */
+	private forwardTaking(
+		resolution: IAuxiliaryForwardLegResolution,
+		step: () => void
+	): void {
+		try {
+			step();
+		} catch (error) {
+			if (!willNotPass(error)) throw error;
+			this.unmatchedForward(
+				resolution,
+				error instanceof Error ? error.message : String(error)
+			);
+		}
+	}
+
+	private unmatchedForward(
+		resolution: IAuxiliaryForwardLegResolution,
+		reason: string
+	): void {
+		const into = Buffer.from(resolution.incomingChannelId).toString('hex');
+		const id = String(resolution.incomingHtlcId);
+		const leg = String(resolution.leg);
+		this.keepUnmatched(
+			`${UNMATCHED_PREFIX}forward:${into}:${id}:${leg}`,
+			{
+				channelId: resolution.channelId
+					? Buffer.from(resolution.channelId).toString('hex')
+					: into,
+				direction: leg === 'outgoing' ? 'sent' : 'received',
+				htlcId:
+					resolution.htlcId === undefined ? id : String(resolution.htlcId),
+				paymentHash: Buffer.from(resolution.paymentHash).toString('hex'),
+				outcome: String(resolution.outcome),
+				assetAmount: (typeof resolution.auxiliaryAmount === 'bigint'
+					? resolution.auxiliaryAmount
+					: 0n
+				).toString(),
+				reason: reason.slice(0, 300),
+				at: this.now().toString(),
+				forward: { incomingChannelId: into, incomingHtlcId: id, leg }
+			},
+			`the end of a leg of a forward was taken and applied to nothing: ${reason}`
+		);
+	}
+
+	/** Says a forward's end after the engine's own call has returned. */
+	private announceForward(
+		resolution: IAuxiliaryForwardLegResolution,
+		held: ForwardHeld
+	): void {
+		const listener = this.options.onForward;
+		if (!listener) return;
+		const outgoing = resolution.leg === 'outgoing';
+		const own = outgoing ? held.outgoing : held.incoming;
+		const other = outgoing ? held.incoming : held.outgoing;
+		const units =
+			typeof resolution.auxiliaryAmount === 'bigint'
+				? resolution.auxiliaryAmount
+				: own && BigInt(own.reservation.assetAmount);
+		let quoteId = (units === undefined ? other : own)?.quote.id;
+		if (!quoteId && units !== undefined)
+			try {
+				quoteId = lightning
+					.htlcFromCustomRecords(resolution.customRecords)
+					.rfqId?.toString('hex');
+			} catch {
+				// Records that do not read name no quote.
+			}
+		const end: AssetForwardEnd = {
+			incomingChannelId: Buffer.from(resolution.incomingChannelId),
+			incomingHtlcId: resolution.incomingHtlcId,
+			paymentHash: Buffer.from(resolution.paymentHash),
+			leg: resolution.leg,
+			outcome: resolution.outcome,
+			onChain: resolution.onChain === true,
+			...(resolution.channelId
+				? { channelId: Buffer.from(resolution.channelId) }
+				: {}),
+			...(quoteId ? { quoteId: Buffer.from(quoteId, 'hex') } : {}),
+			...(units !== undefined
+				? { assetAmount: units }
+				: other
+					? { milliSatoshi: BigInt(other.reservation.milliSatoshi) }
+					: {}),
+			...(!outgoing &&
+			resolution.outcome === 'failed' &&
+			resolution.preimageRevealed === true
+				? { loss: true as const }
+				: {})
+		};
+		setImmediate(() => {
+			try {
+				listener(end);
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		});
+	}
+
+	/**
+	 * Whether a forward is over as far as its quote goes: the quote has
+	 * expired, and the incoming HTLC is gone from its channel, which is open
+	 * and whose state is current. It covers an end the engine never told.
+	 */
+	private forwardOver(
+		quote: lightning.StoredQuote,
+		channelId: Buffer,
+		htlcId: bigint
+	): boolean {
+		if (rfq.decodeAccept(Buffer.from(quote.accept, 'hex')).expiry > this.now())
+			return false;
+		const state = this.requireNode().getRawChannel(channelId)?.getFullState();
+		if (
+			!state ||
+			state.state !== native.channel.ChannelState.NORMAL ||
+			native.channel.isRecencyUnproven(state) ||
+			native.channel.mustNotBroadcastCommitment(state)
+		)
+			return false;
+		return ![
+			...state.htlcs.values(),
+			...(state.signedLocalRemovals ?? [])
+		].some((entry) => entry.direction === RECEIVED && entry.id === htlcId);
+	}
+
 	/** The hooks go into the node's config before it is built; bind it once it is. */
 	bind(node: unknown): void {
 		if (this.node) fail('Asset payment service is already bound');
@@ -961,6 +1558,27 @@ export class AssetPayments {
 		for (const quote of this.quotes.list()) {
 			for (const reservation of quote.reservations) {
 				if (reservation.state !== 'reserved') continue;
+				const forward = /^forward:([0-9a-f]{64}):(0|[1-9][0-9]*)$/.exec(
+					reservation.circuit
+				);
+				if (forward) {
+					if (
+						this.forwardOver(
+							quote,
+							Buffer.from(forward[1], 'hex'),
+							BigInt(forward[2])
+						)
+					) {
+						this.quotes.releaseUnadmitted(
+							peerKey(quote.peer),
+							Buffer.from(quote.id, 'hex'),
+							reservation.circuit,
+							reservation.paymentHash
+						);
+						result.released++;
+					} else result.retained++;
+					continue;
+				}
 				const parts =
 					/^([0-9a-f]{64}):(OFFERED|RECEIVED):(0|[1-9][0-9]*)$/.exec(
 						reservation.circuit
@@ -1496,18 +2114,7 @@ export class AssetPayments {
 				'the channel holds fewer asset units than the payment takes'
 			);
 		const side = this.requireCarrier(info);
-		let remaining = units;
-		const balances: lightning.AssetBalance[] = [];
-		const assets = [
-			...decodeAssetFunding(info.channelData).channel.fundedAssets
-		].sort((a, b) => Buffer.compare(a.assetId, b.assetId));
-		for (const asset of assets) {
-			const amount = remaining < asset.amount ? remaining : asset.amount;
-			if (amount) balances.push({ assetId: asset.assetId, amount });
-			remaining -= amount;
-			if (!remaining) break;
-		}
-		if (remaining) fail('HTLC exceeds the funded asset amount');
+		const built = this.assetHtlc(info, units, Buffer.from(quote.id, 'hex'));
 		const quotedMsat =
 			request.transferType === rfq.TransferType.ReceivePayment
 				? rfq.unitsToMilliSatoshi(
@@ -1533,11 +2140,36 @@ export class AssetPayments {
 				expectedHtlcId: info.nextLocalHtlcId,
 				channelId: info.channelId,
 				wireAmountMsat: carrier,
-				customRecords: lightning.htlcToCustomRecords({
-					balances,
-					rfqId: Buffer.from(quote.id, 'hex')
-				})
+				customRecords: built.customRecords
 			}
+		};
+	}
+
+	/**
+	 * An asset HTLC of `units` under a quote over `info`: its records, the
+	 * units split over the channel's funded asset IDs in order, and its
+	 * carrier.
+	 */
+	private assetHtlc(
+		info: Info,
+		units: bigint,
+		rfqId: Buffer
+	): { customRecords: CustomRecords; wireAmountMsat: bigint } {
+		let remaining = units;
+		const balances: lightning.AssetBalance[] = [];
+		const assets = [
+			...decodeAssetFunding(info.channelData).channel.fundedAssets
+		].sort((a, b) => Buffer.compare(a.assetId, b.assetId));
+		for (const asset of assets) {
+			const amount = remaining < asset.amount ? remaining : asset.amount;
+			if (amount) balances.push({ assetId: asset.assetId, amount });
+			remaining -= amount;
+			if (!remaining) break;
+		}
+		if (remaining) fail('HTLC exceeds the funded asset amount');
+		return {
+			customRecords: lightning.htlcToCustomRecords({ balances, rfqId }),
+			wireAmountMsat: carrierMsat(info.dustLimitSatoshis)
 		};
 	}
 
@@ -1770,7 +2402,9 @@ export class AssetPayments {
 	 * refused with incorrect_cltv_expiry at the peer, and its node then has to
 	 * learn the peer's terms from that refusal and try again. Without an
 	 * update from the peer, no fee and a delta of 40, the terms a node of
-	 * this engine forwards an asset invoice's payment at.
+	 * this engine forwards an asset invoice's payment at. The delta is never
+	 * below 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`), whatever the peer's policy
+	 * says: a node of this engine that forwards to the invoice refuses less.
 	 */
 	private hintTerms(
 		node: IAssetNode,
@@ -1808,9 +2442,16 @@ export class AssetPayments {
 			? {
 					feeBaseMsat: policy.feeBaseMsat,
 					feeProportionalMillionths: policy.feeProportionalMillionths,
-					cltvExpiryDelta: policy.cltvExpiryDelta
+					cltvExpiryDelta: Math.max(
+						policy.cltvExpiryDelta,
+						ASSET_FORWARD_MIN_CLTV_DELTA
+					)
 				}
-			: { feeBaseMsat: 0, feeProportionalMillionths: 0, cltvExpiryDelta: 40 };
+			: {
+					feeBaseMsat: 0,
+					feeProportionalMillionths: 0,
+					cltvExpiryDelta: ASSET_FORWARD_MIN_CLTV_DELTA
+				};
 	}
 
 	/** Every asset invoice still on record, with where it stands. */
@@ -2224,3 +2865,313 @@ export const userNodePrice =
 			expiry: request.expiry < limit ? request.expiry : limit
 		};
 	};
+
+/** What a primary quotes one asset at, and how much of it its live quotes may commit it to. */
+export interface PrimaryAssetPrice {
+	/** The asset, by its ID or its group key, as a request names it. */
+	asset: rfq.AssetSpecifier;
+	/**
+	 * The mid in asset units per BTC, read at each quote. Both rates are
+	 * given at its scale, so give it at a scale fine enough for the amounts.
+	 * A throw refuses the request.
+	 */
+	rate: () => rfq.FixedPoint;
+	/** What each side is off the mid, in millionths: the bid below it, the ask above. */
+	spreadPpm: number;
+	/**
+	 * The most units the node's live quotes to be paid in the asset
+	 * (`ReceivePayment`: bitcoin in, units out) may commit it to pay out.
+	 */
+	maxUnitsOut: bigint;
+	/**
+	 * The most units the node's live quotes to pay with the asset
+	 * (`PayInvoice`: units in, bitcoin out) may commit it to take in.
+	 */
+	maxUnitsIn: bigint;
+	/** Seconds a quote lives, at most and by default 3600. A request's own expiry stands when it is sooner. */
+	lifetimeSeconds?: number;
+}
+
+/** How a primary prices: the assets it converts, each with its own terms. */
+export interface PrimaryPricePolicy {
+	assets: readonly PrimaryAssetPrice[];
+	now?: () => bigint;
+}
+
+/** The longest a quote of a primary lives: an hour, as a user wallet's. */
+export const PRIMARY_QUOTE_MAX_LIFETIME_SECONDS = 3600;
+
+const PPM = 1_000_000n;
+const ceilDiv = (dividend: bigint, divisor: bigint): bigint =>
+	(dividend + divisor - 1n) / divisor;
+/** Whether two specifiers name one asset in the same way. */
+const sameAsset = (
+	one: rfq.AssetSpecifier,
+	other: rfq.AssetSpecifier
+): boolean =>
+	one.assetId !== undefined
+		? other.assetId?.equals(one.assetId) === true
+		: other.groupKey?.equals(one.groupKey) === true;
+
+const checkPrimaryPolicy = (policy: PrimaryPricePolicy): void => {
+	const bad = (message: string): never =>
+		refuse(BeignetLightningErrorCode.Invalid, message);
+	if (!policy || !Array.isArray(policy.assets) || !policy.assets.length)
+		bad('a primary prices at least one asset');
+	policy.assets.forEach((entry, index) => {
+		const asset = entry?.asset;
+		if (
+			!asset ||
+			(asset.assetId === undefined) === (asset.groupKey === undefined) ||
+			(asset.assetId !== undefined &&
+				(!Buffer.isBuffer(asset.assetId) || asset.assetId.length !== 32)) ||
+			(asset.groupKey !== undefined &&
+				(!Buffer.isBuffer(asset.groupKey) || asset.groupKey.length !== 33))
+		)
+			bad(
+				`asset ${index} is neither an asset ID of 32 bytes nor a group key of 33`
+			);
+		if (typeof entry.rate !== 'function') bad(`asset ${index} has no rate`);
+		if (
+			!Number.isSafeInteger(entry.spreadPpm) ||
+			entry.spreadPpm < 0 ||
+			entry.spreadPpm >= 1_000_000
+		)
+			bad(
+				`the spread of asset ${index} is not a whole number of millionths below a million`
+			);
+		for (const bound of [entry.maxUnitsOut, entry.maxUnitsIn])
+			if (typeof bound !== 'bigint' || bound < 0n)
+				bad(`the bounds of asset ${index} are not units`);
+		const lifetime =
+			entry.lifetimeSeconds ?? PRIMARY_QUOTE_MAX_LIFETIME_SECONDS;
+		if (
+			!Number.isSafeInteger(lifetime) ||
+			lifetime < 1 ||
+			lifetime > PRIMARY_QUOTE_MAX_LIFETIME_SECONDS
+		)
+			bad(`the lifetime of asset ${index} is not from 1 to 3600 seconds`);
+		if (
+			policy.assets.findIndex((other) => sameAsset(other.asset, asset)) !==
+			index
+		)
+			bad(`asset ${index} is priced twice`);
+	});
+};
+
+/** A quote priced here that the book does not hold yet. */
+interface PricedQuote {
+	peer: string;
+	scid: bigint;
+	asset: rfq.AssetSpecifier;
+	/** `ReceivePayment`: units out. Else `PayInvoice`: units in. */
+	buy: boolean;
+	units: bigint;
+	expiry: bigint;
+}
+
+/**
+ * The price policy of a primary: a node that converts between bitcoin and
+ * an asset for the wallets behind it, at a rate the application supplies.
+ * It answers both requests of a peer that shares an asset channel with it.
+ *
+ * - **To be paid** (`ReceivePayment`: the node pays the peer U units for
+ *   bitcoin that comes in) at the bid, the mid less the spread, rounded
+ *   down. The rate is lowered further so that the invoice's face also
+ *   covers the carrier the node pays with the units: the largest of the
+ *   peer's usable asset channels, since any may carry the forward. A
+ *   request is refused when the wallet asking would refuse the rate (one
+ *   unit, for instance), when no channel with the peer holds U on this
+ *   side, when the peer's live quotes and U pass what those channels hold,
+ *   and when all live quotes of the asset and U pass `maxUnitsOut`.
+ * - **To pay** (`PayInvoice`: the peer pays R millisatoshis through the
+ *   node with units) at the ask, the mid and the spread, rounded up. The
+ *   payer sends the units R comes to at the rate, rounded down, and the
+ *   forward is valued at R, so the rate is raised until those units are
+ *   worth R at the ask. The incoming carrier is the node's to keep. A
+ *   request is refused when no channel with the peer holds those units on
+ *   its side, and when all live quotes of the asset and those units pass
+ *   `maxUnitsIn`. The node's bitcoin is the engine's to refuse at the add.
+ *
+ * A quote counts its full fill while it is unexpired and unspent, or while
+ * it holds a reservation still reserved: counted from the book, and from
+ * the quotes priced here that the book does not hold yet, since the rfq
+ * server stores a quote only once its price is answered. A request whose
+ * quote ID gives a short channel id that another quote already has is
+ * refused, so that no peer can make a wallet's alias ambiguous.
+ */
+export const primaryNodePrice = (
+	payments: Pick<AssetPayments, 'listChannels' | 'matches' | 'quotes'>,
+	policy: PrimaryPricePolicy
+): lightning.RfqServerOptions['price'] => {
+	checkPrimaryPolicy(policy);
+	const clock =
+		policy.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)));
+	/** By peer and quote ID: dropped once the book holds one, or its time is over. */
+	const priced = new Map<string, PricedQuote>();
+	return (peer, request) => {
+		const now = clock();
+		const peerHex = peer.toString('hex');
+		const asset = lightning.quoteAssetSpecifier(request);
+		const entry = policy.assets.find((candidate) =>
+			sameAsset(candidate.asset, asset)
+		);
+		if (!entry)
+			return refuse(
+				BeignetLightningErrorCode.NoQuote,
+				'this node gives no price for that asset'
+			);
+		const book = payments.quotes.list();
+		const held = new Set(book.map((quote) => `${quote.peer}:${quote.id}`));
+		for (const [key, quote] of priced)
+			if (held.has(key) || quote.expiry <= now) priced.delete(key);
+		const scid = rfq.quoteIdToScid(request.id);
+		if (
+			book.some(
+				(quote) => rfq.quoteIdToScid(Buffer.from(quote.id, 'hex')) === scid
+			) ||
+			[...priced.values()].some((quote) => quote.scid === scid)
+		)
+			throw new TapError(
+				lightning.LightningErrorCode.QuoteConflict,
+				'the short channel id of this quote ID is already that of another quote'
+			);
+		const buy = request.transferType === rfq.TransferType.ReceivePayment;
+		/** What live quotes of this asset and side commit the node to, in units. */
+		const committed = (onlyPeer?: string): bigint => {
+			let total = 0n;
+			for (const quote of book) {
+				if (quote.origin !== 'local' || (onlyPeer && quote.peer !== onlyPeer))
+					continue;
+				const terms = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
+				const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
+				if (
+					(terms.transferType === rfq.TransferType.ReceivePayment) !== buy ||
+					!sameAsset(entry.asset, lightning.quoteAssetSpecifier(terms))
+				)
+					continue;
+				if (
+					(accept.expiry <= now || quote.spent) &&
+					!quote.reservations.some((r) => r.state === 'reserved')
+				)
+					continue;
+				const fill = accept.maxInAsset || terms.maxInAsset;
+				try {
+					total += buy
+						? fill
+						: lightning.quotePaymentUnits(terms, accept, fill);
+				} catch {
+					// A fill that comes to no unit commits the node to none.
+				}
+			}
+			for (const quote of priced.values())
+				if (
+					quote.buy === buy &&
+					sameAsset(quote.asset, entry.asset) &&
+					(!onlyPeer || quote.peer === onlyPeer)
+				)
+					total += quote.units;
+			return total;
+		};
+		const mid = entry.rate();
+		rfq.requirePositiveRate(mid);
+		/** A BTC in millisatoshis, at the mid's scale. */
+		const btc = rfq.MILLI_SATOSHIS_PER_BTC * 10n ** BigInt(mid.scale);
+		const spread = BigInt(entry.spreadPpm);
+		const channels = payments
+			.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === peerHex &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					payments.matches(info, asset)
+			);
+		let rate: rfq.FixedPoint;
+		let units: bigint;
+		if (buy) {
+			units = request.maxInAsset;
+			if (!channels.some((info) => info.localAssetBalance >= units))
+				refuse(
+					BeignetLightningErrorCode.InsufficientOutbound,
+					'no asset channel with the peer holds that many units on this side'
+				);
+			const bid = (mid.coefficient * (PPM - spread)) / PPM;
+			const carrier = channels.reduce((most, info) => {
+				const own = carrierMsat(info.dustLimitSatoshis);
+				return own > most ? own : most;
+			}, 0n);
+			const target =
+				(bid
+					? rfq.unitsToMilliSatoshi(
+							{ coefficient: units, scale: 0 },
+							{ coefficient: bid, scale: mid.scale }
+						)
+					: 0n) + carrier;
+			const coefficient = bid ? (units * btc) / target : 0n;
+			if (!coefficient)
+				refuse(
+					BeignetLightningErrorCode.RateTooCoarse,
+					`the bid comes to no rate at scale ${mid.scale}`
+				);
+			rate = { coefficient, scale: mid.scale };
+			// The wallet that asked checks this of the rate, and refuses a
+			// quote that fails it: refused here, with the reason.
+			const back = unitsAfterRoundTrip(units, rate);
+			if (back === 0n || back < units - 1n)
+				refuse(
+					BeignetLightningErrorCode.RateTooCoarse,
+					`at this node's rate an invoice for ${units} unit${
+						units === 1n ? '' : 's'
+					} has a face that a payer who rounds down turns into ${back}, so the wallet that asked would refuse the quote: ask to be paid more units`
+				);
+			const holds = channels.reduce(
+				(sum, info) => sum + info.localAssetBalance,
+				0n
+			);
+			if (committed(peerHex) + units > holds)
+				refuse(
+					BeignetLightningErrorCode.InsufficientOutbound,
+					"the peer's live quotes and this one pass what its channels hold on this side"
+				);
+			if (committed() + units > entry.maxUnitsOut)
+				refuse(
+					BeignetLightningErrorCode.PriceBound,
+					'live quotes would commit this node to pay out more of the asset than maxUnitsOut'
+				);
+		} else {
+			const milliSatoshi = request.maxInAsset;
+			const ask = ceilDiv(mid.coefficient * (PPM + spread), PPM);
+			const need = ceilDiv(milliSatoshi * ask, btc);
+			rate = {
+				coefficient: ceilDiv(need * btc, milliSatoshi),
+				scale: mid.scale
+			};
+			units = rfq.scaleFixedPoint(
+				rfq.milliSatoshiToUnits(milliSatoshi, rate),
+				0
+			).coefficient;
+			if (!channels.some((info) => info.remoteAssetBalance >= units))
+				refuse(
+					BeignetLightningErrorCode.InsufficientInbound,
+					"no asset channel with the peer holds the units on the peer's side"
+				);
+			if (committed() + units > entry.maxUnitsIn)
+				refuse(
+					BeignetLightningErrorCode.PriceBound,
+					'live quotes would commit this node to take in more of the asset than maxUnitsIn'
+				);
+		}
+		const limit =
+			now + BigInt(entry.lifetimeSeconds ?? PRIMARY_QUOTE_MAX_LIFETIME_SECONDS);
+		const expiry = request.expiry < limit ? request.expiry : limit;
+		priced.set(`${peerHex}:${request.id.toString('hex')}`, {
+			peer: peerHex,
+			scid,
+			asset: entry.asset,
+			buy,
+			units,
+			expiry
+		});
+		return { assetRate: rate, expiry };
+	};
+};

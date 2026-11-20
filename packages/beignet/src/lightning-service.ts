@@ -38,6 +38,8 @@ import {
 	p2trKey
 } from './lightning-channel';
 import type {
+	AssetForwardEnd,
+	PrimaryPricePolicy,
 	AssetHtlcOutcome,
 	UnmatchedOutcome,
 	AssetPaymentCircuit,
@@ -132,7 +134,14 @@ export type AssetLightningEvent =
 			feeMsat?: bigint;
 			failure?: string;
 	  }
-	| { type: 'recovery'; channelId: Buffer; status: 'pending' | 'complete' };
+	| { type: 'recovery'; channelId: Buffer; status: 'pending' | 'complete' }
+	/**
+	 * A leg of a forward this node took on as a primary reached its end:
+	 * the forward by its incoming HTLC, the leg, its quote, and its units or
+	 * the quote's face. `loss` marks an incoming leg the payer took back on
+	 * the chain after the node had paid the outgoing one.
+	 */
+	| ({ type: 'forward' } & AssetForwardEnd);
 
 export interface AssetLightningStartOptions {
 	/** The complete confirmed history of an asset a peer funds a channel with. */
@@ -176,8 +185,18 @@ export interface AssetLightningStartOptions {
 	 * one unit a satoshi.
 	 */
 	price?: lightning.RfqServerOptions['price'];
-	/** This entry routes for nobody. `true` is refused. */
+	/**
+	 * Takes new forwards with an asset leg, as a primary: given with
+	 * `primary`, on a host created with `forwards: true`. Refused otherwise.
+	 */
 	forwarding?: boolean;
+	/**
+	 * The price policy of a primary (`primaryNodePrice`): each asset it
+	 * converts, at the application's mid with a spread, the bounds of what
+	 * its live quotes may commit it to, and how long a quote lives. Given
+	 * with `forwarding: true`, in place of `price`.
+	 */
+	primary?: PrimaryPricePolicy;
 	now?: () => bigint;
 	onError?: (error: unknown) => void;
 	onEvent?: (event: AssetLightningEvent) => void;
@@ -1045,6 +1064,12 @@ export class AssetLightningService {
 				this.options.onError?.(error);
 			}
 		}
+	}
+
+	/** Says the end of a leg of a forward this node took on. */
+	forwardResolved(end: AssetForwardEnd): void {
+		if (this.stopped) return;
+		this.emit({ type: 'forward', ...end });
 	}
 
 	/** The payment rows, which the host object keeps. */

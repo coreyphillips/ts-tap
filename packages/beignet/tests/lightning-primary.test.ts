@@ -1,0 +1,1363 @@
+import * as native from 'beignet/lightning';
+import { expect } from 'chai';
+import { createHash } from 'crypto';
+import { lightning, rfq } from 'ts-tap';
+import {
+	createAssetLightningHost,
+	lightningStore,
+	type AssetLightningEvent,
+	type AssetLightningHost,
+	type AssetLightningHostOptions
+} from '../src/lightning';
+import type {
+	IAuxiliaryChannelConfig,
+	IAuxiliaryForwardLegResolution,
+	IAuxiliaryForwardRequest
+} from '../src/lightning-engine';
+import {
+	AssetPayments,
+	primaryNodePrice,
+	type AssetForwardEnd,
+	type PrimaryAssetPrice,
+	type PrimaryPricePolicy
+} from '../src/lightning-payments';
+import {
+	codeOf,
+	ENGINE_API,
+	fakeBackend,
+	fakeChannel,
+	fakeNode,
+	fakeWallet,
+	FUNDED_ASSET,
+	innards,
+	KEY,
+	startedService,
+	tick,
+	withAssetEngine,
+	type FakeChannel,
+	type FakeHtlc,
+	type FakeNode,
+	type Started
+} from './lightning-fakes';
+
+/** Another peer: the negation of the generator point. */
+const OTHER = Buffer.from('03' + KEY.subarray(1).toString('hex'), 'hex');
+
+/** One asset unit for one satoshi, in units per BTC. */
+const NOMINAL: rfq.FixedPoint = { coefficient: 100_000_000n, scale: 0 };
+
+/**
+ * A quote this node issued because `from` asked, as the rfq server keeps
+ * it: to be paid `units` (`ReceivePayment`) or, for `sell`, to pay `msat`
+ * with the asset (`PayInvoice`), at `rate`.
+ */
+const issued = (
+	seed: number,
+	options: {
+		sell?: boolean;
+		units?: bigint;
+		msat?: bigint;
+		rate?: rfq.FixedPoint;
+		expiry?: bigint;
+		from?: Buffer;
+		now?: bigint;
+	} = {}
+): rfq.AcceptedQuote => {
+	const id = Buffer.alloc(32, seed);
+	const now = options.now ?? 1_000n;
+	const expiry = options.expiry ?? now + 600n;
+	const from = options.from ?? KEY;
+	const bitcoin = { assetId: Buffer.alloc(32) };
+	const asset = { assetId: FUNDED_ASSET };
+	const rate = options.rate ?? NOMINAL;
+	const request: rfq.QuoteRequest = {
+		version: 1,
+		id,
+		transferType: options.sell
+			? rfq.TransferType.PayInvoice
+			: rfq.TransferType.ReceivePayment,
+		expiry,
+		inAsset: options.sell ? bitcoin : asset,
+		outAsset: options.sell ? asset : bitcoin,
+		maxInAsset: options.sell
+			? (options.msat ?? 25_000n)
+			: (options.units ?? 25n),
+		executionPolicy: rfq.ExecutionPolicy.FillOrKill
+	};
+	return new rfq.QuoteSession(from, request, now).receive(
+		from,
+		rfq.RFQ_ACCEPT_TYPE,
+		rfq.encodeAccept({
+			version: 1,
+			id,
+			expiry,
+			signature: Buffer.alloc(64),
+			inAssetRate: options.sell ? rfq.BTC_RATE : rate,
+			outAssetRate: options.sell ? rate : rfq.BTC_RATE
+		}),
+		now
+	) as rfq.AcceptedQuote;
+};
+
+describe('the quotes one peer may hold of a node', () => {
+	let undo: () => void;
+	before(() => {
+		undo = withAssetEngine();
+	});
+	after(() => undo());
+
+	const payments = (limit?: number): AssetPayments =>
+		new AssetPayments({
+			store: lightningStore(fakeBackend(), 'tap/ln/'),
+			chainParamsHrp: 'taprt',
+			now: (): bigint => 1_000n,
+			...(limit === undefined ? {} : { maxIssuedQuotesPerPeer: limit })
+		});
+
+	it('are as many as maxIssuedQuotesPerPeer says, and 8 without it', () => {
+		const two = payments(2);
+		two.quotes.put(issued(1), 'local');
+		two.quotes.put(issued(2), 'local');
+		expect(codeOf(() => two.quotes.put(issued(3), 'local'))).to.equal(
+			'ERR_LIGHTNING_TOO_MANY_REQUESTS'
+		);
+		const eight = payments();
+		for (let seed = 1; seed <= 8; seed++)
+			eight.quotes.put(issued(seed), 'local');
+		expect(codeOf(() => eight.quotes.put(issued(9), 'local'))).to.equal(
+			'ERR_LIGHTNING_TOO_MANY_REQUESTS'
+		);
+		for (const bad of [0, 1.5, 65537])
+			expect(
+				codeOf(() => payments(bad)),
+				String(bad)
+			).to.equal('ERR_BEIGNET_LN_INVALID');
+		expect(
+			codeOf(() =>
+				createAssetLightningHost({
+					store: lightningStore(fakeBackend(), 'tap/ln/'),
+					hrp: 'taprt',
+					maxIssuedQuotesPerPeer: 0
+				})
+			)
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+	});
+});
+
+/** A request of the peer's: to be paid `units`, or to pay `msat` with the asset. */
+const asking = (
+	seed: number,
+	options: {
+		sell?: boolean;
+		units?: bigint;
+		msat?: bigint;
+		expiry?: bigint;
+		asset?: rfq.AssetSpecifier;
+		id?: Buffer;
+	} = {}
+): rfq.QuoteRequest => {
+	const bitcoin = { assetId: Buffer.alloc(32) };
+	const asset = options.asset ?? { assetId: FUNDED_ASSET };
+	return {
+		version: 1,
+		id: options.id ?? Buffer.alloc(32, seed),
+		transferType: options.sell
+			? rfq.TransferType.PayInvoice
+			: rfq.TransferType.ReceivePayment,
+		expiry: options.expiry ?? 1_000n + 3600n,
+		inAsset: options.sell ? bitcoin : asset,
+		outAsset: options.sell ? asset : bitcoin,
+		maxInAsset: options.sell
+			? (options.msat ?? 250_000_000n)
+			: (options.units ?? 150n),
+		executionPolicy: rfq.ExecutionPolicy.FillOrKill
+	};
+};
+
+interface Primary extends Started {
+	channel: FakeChannel;
+	payments: AssetPayments;
+	price: (
+		request: rfq.QuoteRequest,
+		peer?: Buffer
+	) => lightning.AssetQuotePrice;
+	/** Keeps a priced quote in the book, as the rfq server does once it is priced. */
+	keep: (
+		request: rfq.QuoteRequest,
+		answer: lightning.AssetQuotePrice,
+		peer?: Buffer
+	) => lightning.StoredQuote;
+}
+
+/** The mid of the pricing tests: one unit a satoshi, at scale 3. */
+const MID: rfq.FixedPoint = { coefficient: 100_000_000_000n, scale: 3 };
+
+/**
+ * A started node with an asset channel to the peer that holds `local`
+ * units on the node's side and the rest of 300 on the peer's, priced as a
+ * primary at the mid with a spread of 1%.
+ */
+const primary = (
+	asset: Partial<PrimaryAssetPrice> = {},
+	local = 200n
+): Primary => {
+	const started = startedService();
+	const channel = fakeChannel(1, KEY.toString('hex'), 'NORMAL', local);
+	started.node.channels.push(channel);
+	const payments = innards(started.service)
+		.payments as unknown as AssetPayments;
+	const price = primaryNodePrice(payments, {
+		assets: [
+			{
+				asset: { assetId: FUNDED_ASSET },
+				rate: (): rfq.FixedPoint => MID,
+				spreadPpm: 10_000,
+				maxUnitsOut: 1_000n,
+				maxUnitsIn: 1_000n,
+				lifetimeSeconds: 600,
+				...asset
+			}
+		],
+		now: (): bigint => started.clock.now
+	});
+	const keep = (
+		request: rfq.QuoteRequest,
+		answer: lightning.AssetQuotePrice,
+		peer: Buffer = KEY
+	): lightning.StoredQuote => {
+		const buy = request.transferType === rfq.TransferType.ReceivePayment;
+		return payments.quotes.put(
+			new rfq.QuoteSession(peer, request, started.clock.now).receive(
+				peer,
+				rfq.RFQ_ACCEPT_TYPE,
+				rfq.encodeAccept({
+					version: 1,
+					id: request.id,
+					expiry: answer.expiry,
+					signature: Buffer.alloc(64),
+					inAssetRate: buy ? answer.assetRate : rfq.BTC_RATE,
+					outAssetRate: buy ? rfq.BTC_RATE : answer.assetRate
+				}),
+				started.clock.now
+			) as rfq.AcceptedQuote,
+			'local'
+		);
+	};
+	return {
+		...started,
+		channel,
+		payments,
+		price: (request, peer: Buffer = KEY): lightning.AssetQuotePrice =>
+			price(peer, request) as lightning.AssetQuotePrice,
+		keep
+	};
+};
+
+/** A whole number of units, as a fixed-point amount. */
+const whole = (amount: bigint): rfq.FixedPoint => ({
+	coefficient: amount,
+	scale: 0
+});
+
+describe('the price of a primary', () => {
+	let undo: () => void;
+	before(() => {
+		undo = withAssetEngine();
+	});
+	after(() => undo());
+
+	it("pays out at the bid, with the largest carrier of the peer's asset channels in the face", () => {
+		const node = primary();
+		// A second channel with the peer, holding none of the asset on this
+		// side, whose carrier is the larger: either may carry the forward.
+		const other = fakeChannel(2, KEY.toString('hex'), 'NORMAL', 0n);
+		other.info.dustLimitSatoshis = 600n;
+		node.node.channels.push(other);
+		const answer = node.price(asking(1, { units: 150n }));
+		// The bid: the mid less 1%, rounded down.
+		const bid = { coefficient: 99_000_000_000n, scale: 3 };
+		const target = rfq.unitsToMilliSatoshi(whole(150n), bid) + 601_000n;
+		const coefficient = (150n * 100_000_000_000n * 1_000n) / target;
+		expect(answer.assetRate).to.deep.equal({ coefficient, scale: 3 });
+		// The face covers the bid's value of the units and the carrier, and
+		// a rate one step higher would not.
+		const face = rfq.unitsToMilliSatoshi(whole(150n), answer.assetRate);
+		expect(face >= target).to.equal(true);
+		expect(
+			rfq.unitsToMilliSatoshi(whole(150n), {
+				coefficient: coefficient + 1n,
+				scale: 3
+			}) < target
+		).to.equal(true);
+		expect(face > 150_000n + 601_000n).to.equal(true);
+		// The quote lives as long as the policy says, or as the request asks
+		// when that is sooner.
+		expect(answer.expiry).to.equal(1_600n);
+		expect(
+			node.price(asking(2, { units: 50n, expiry: 1_100n })).expiry
+		).to.equal(1_100n);
+	});
+
+	it("takes in at the ask, with the payer's rounding folded into the rate", () => {
+		// A dear unit: 1,000 a BTC, so one is worth 100,000 sat, far more
+		// than a carrier. The payment is 250,000 sat.
+		const node = primary({ rate: () => ({ coefficient: 1_000n, scale: 0 }) });
+		const request = asking(1, { sell: true, msat: 250_000_000n });
+		const answer = node.price(request);
+		// The ask is 1,010 a BTC. At it, 2.525 units are worth the payment,
+		// and a payer that rounds down would send 2.
+		const ask = { coefficient: 1_010n, scale: 0 };
+		expect(
+			rfq.scaleFixedPoint(rfq.milliSatoshiToUnits(250_000_000n, ask), 0)
+				.coefficient
+		).to.equal(2n);
+		// So the rate is raised until the payer sends 3, which are worth the
+		// payment at the ask.
+		expect(answer.assetRate).to.deep.equal({ coefficient: 1_200n, scale: 0 });
+		const sent = rfq.scaleFixedPoint(
+			rfq.milliSatoshiToUnits(250_000_000n, answer.assetRate),
+			0
+		).coefficient;
+		expect(sent).to.equal(3n);
+		expect(rfq.unitsToMilliSatoshi(whole(sent), ask) >= 250_000_000n).to.equal(
+			true
+		);
+		// What the book keeps reserves those units at the face.
+		const kept = node.keep(request, answer);
+		expect(
+			lightning.quotePaymentUnits(
+				rfq.decodeRequest(Buffer.from(kept.request, 'hex')),
+				rfq.decodeAccept(Buffer.from(kept.accept, 'hex')),
+				250_000_000n
+			)
+		).to.equal(3n);
+	});
+
+	it('refuses one unit, which a payer that rounds down would send none of, with a clear error', () => {
+		const node = primary({
+			rate: () => ({ coefficient: 100_000_000n, scale: 0 })
+		});
+		let refusal: unknown;
+		try {
+			node.price(asking(1, { units: 1n }));
+		} catch (error) {
+			refusal = error;
+		}
+		expect((refusal as { code?: string }).code).to.equal(
+			'ERR_BEIGNET_LN_RATE_TOO_COARSE'
+		);
+		expect(String((refusal as Error).message)).to.contain('1 unit');
+		// More units are priced.
+		expect(
+			node.price(asking(2, { units: 150n })).assetRate.coefficient > 0n
+		).to.equal(true);
+	});
+
+	it('refuses an asset it has no price for, a peer without the units, and passes on a rate that throws', () => {
+		const node = primary();
+		expect(
+			codeOf(() =>
+				node.price(asking(1, { asset: { assetId: Buffer.alloc(32, 3) } }))
+			)
+		).to.equal('ERR_BEIGNET_LN_NO_QUOTE');
+		// The node's side holds 200.
+		expect(codeOf(() => node.price(asking(2, { units: 201n })))).to.equal(
+			'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND'
+		);
+		// The peer's side holds 100, and paying 2,000,000 sat at about a
+		// unit a satoshi takes some 2,020,000.
+		expect(
+			codeOf(() => node.price(asking(3, { sell: true, msat: 2_000_000_000n })))
+		).to.equal('ERR_BEIGNET_LN_INSUFFICIENT_INBOUND');
+		// No channel with that peer at all.
+		expect(codeOf(() => node.price(asking(4), OTHER))).to.equal(
+			'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND'
+		);
+		const broken = primary({
+			rate: (): never => {
+				throw new Error('the feed is down');
+			}
+		});
+		expect(() => broken.price(asking(5))).to.throw('the feed is down');
+	});
+
+	it('counts the quotes it priced and the book does not hold yet, so requests that pass one by one do not all pass together', () => {
+		const node = primary({ maxUnitsOut: 200n }, 300n);
+		const first = asking(1, { units: 120n });
+		const answer = node.price(first);
+		// The rfq server has not stored the first yet.
+		expect(codeOf(() => node.price(asking(2, { units: 120n })))).to.equal(
+			'ERR_BEIGNET_LN_PRICE_BOUND'
+		);
+		// Once it is in the book it is counted from there, and once only.
+		node.keep(first, answer);
+		expect(codeOf(() => node.price(asking(3, { units: 81n })))).to.equal(
+			'ERR_BEIGNET_LN_PRICE_BOUND'
+		);
+		node.price(asking(4, { units: 80n }));
+		// A quote whose time is over commits the node to nothing.
+		node.clock.now = 1_600n;
+		expect(
+			node.price(asking(5, { units: 120n, expiry: 5_000n })).expiry
+		).to.equal(2_200n);
+	});
+
+	it('counts a quote past its expiry while it holds a reservation still reserved', () => {
+		const node = primary({ maxUnitsOut: 200n }, 300n);
+		const first = asking(1, { units: 120n });
+		const answer = node.price(first);
+		node.keep(first, answer);
+		const face = rfq.unitsToMilliSatoshi(whole(120n), answer.assetRate);
+		node.payments.quotes.reserve(KEY, first.id, {
+			circuit: `forward:${'11'.repeat(32)}:0`,
+			paymentHash: '22'.repeat(32),
+			assetAmount: '120',
+			milliSatoshi: face.toString()
+		});
+		node.clock.now = 1_700n;
+		const later = (seed: number): rfq.QuoteRequest =>
+			asking(seed, { units: 120n, expiry: 5_000n });
+		expect(codeOf(() => node.price(later(2)))).to.equal(
+			'ERR_BEIGNET_LN_PRICE_BOUND'
+		);
+		node.payments.quotes.releaseUnadmitted(
+			KEY,
+			first.id,
+			`forward:${'11'.repeat(32)}:0`,
+			'22'.repeat(32)
+		);
+		expect(node.price(later(3)).expiry).to.equal(2_300n);
+	});
+
+	it('limits each peer by what its channels hold, and bounds what it takes in', () => {
+		const node = primary({ maxUnitsIn: 3n, rate: () => MID }, 100n);
+		const first = asking(1, { units: 70n });
+		node.keep(first, node.price(first));
+		// The channel holds 40 more, but 70 of its 100 are promised already.
+		expect(codeOf(() => node.price(asking(2, { units: 40n })))).to.equal(
+			'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND'
+		);
+		node.price(asking(3, { units: 30n }));
+		// Paying 2,970 msat takes 3 units at the ask, which is the bound.
+		node.price(asking(4, { sell: true, msat: 2_970n }));
+		expect(
+			codeOf(() => node.price(asking(5, { sell: true, msat: 1_000n })))
+		).to.equal('ERR_BEIGNET_LN_PRICE_BOUND');
+	});
+
+	it("refuses a quote ID whose alias is already another quote's, in the book or being priced", () => {
+		const node = primary();
+		// A quote of another peer's, whose ID ends as the request's does.
+		node.payments.quotes.put(issued(9, { from: OTHER }), 'local');
+		const alias = Buffer.alloc(32, 9);
+		alias.fill(1, 0, 24);
+		expect(codeOf(() => node.price(asking(0, { id: alias })))).to.equal(
+			'ERR_LIGHTNING_QUOTE_CONFLICT'
+		);
+		node.price(asking(10));
+		const again = Buffer.alloc(32, 10);
+		again.fill(2, 0, 24);
+		expect(codeOf(() => node.price(asking(0, { id: again })))).to.equal(
+			'ERR_LIGHTNING_QUOTE_CONFLICT'
+		);
+	});
+
+	it('refuses a policy it cannot price by', () => {
+		const node = primary();
+		const good: PrimaryAssetPrice = {
+			asset: { assetId: FUNDED_ASSET },
+			rate: (): rfq.FixedPoint => MID,
+			spreadPpm: 0,
+			maxUnitsOut: 0n,
+			maxUnitsIn: 0n
+		};
+		for (const [why, assets] of [
+			['no asset', []],
+			['a short asset ID', [{ ...good, asset: { assetId: Buffer.alloc(31) } }]],
+			['no rate', [{ ...good, rate: undefined }]],
+			['a spread of 100%', [{ ...good, spreadPpm: 1_000_000 }]],
+			['a negative bound', [{ ...good, maxUnitsIn: -1n }]],
+			['a lifetime over an hour', [{ ...good, lifetimeSeconds: 3601 }]],
+			['one asset twice', [good, good]]
+		] as const)
+			expect(
+				codeOf(() =>
+					primaryNodePrice(node.payments, {
+						assets: assets as unknown as PrimaryAssetPrice[]
+					})
+				),
+				why
+			).to.equal('ERR_BEIGNET_LN_INVALID');
+	});
+});
+
+const { RECEIVED } = native.channel.HtlcDirection;
+const HASH = createHash('sha256').update(Buffer.alloc(32, 0x77)).digest();
+/** The channel a bitcoin HTLC comes in on, with a third node. */
+const IN = Buffer.alloc(32, 0x31);
+/** The quote B was given to be paid 150 units, at one unit a satoshi. */
+const OUT_ID = Buffer.alloc(32, 0x51);
+/** The quote A was given to pay 50,000 msat with 50 units. */
+const PAY_ID = Buffer.alloc(32, 0x52);
+const alias = (id: Buffer): Buffer => {
+	const scid = Buffer.alloc(8);
+	scid.writeBigUInt64BE(rfq.quoteIdToScid(id));
+	return scid;
+};
+const carrying = (
+	amount: bigint,
+	rfqId = PAY_ID,
+	assetId = FUNDED_ASSET
+): Map<bigint, Buffer> =>
+	lightning.htlcToCustomRecords({
+		balances: [{ assetId, amount }],
+		rfqId
+	}) as Map<bigint, Buffer>;
+
+interface Forwarder {
+	backend: ReturnType<typeof fakeBackend>;
+	payments: AssetPayments;
+	node: FakeNode;
+	clock: { now: bigint };
+	/** Whether a primary is started. */
+	switch: { forwarding: boolean };
+	ends: AssetForwardEnd[];
+	errors: unknown[];
+	/** P's channel with B, which holds 200 units on P's side. */
+	out: FakeChannel;
+	/** A's channel with P, which holds 100 units on A's side. */
+	into: FakeChannel;
+	/** A forward of a bitcoin HTLC that came in on IN, to B's quote. */
+	btcIn: (more?: Partial<IAuxiliaryForwardRequest>) => IAuxiliaryForwardRequest;
+	/** A forward of A's asset HTLC under its quote, out over an ordinary channel. */
+	assetIn: (
+		units?: bigint,
+		more?: Partial<IAuxiliaryForwardRequest['incoming']>,
+		request?: Partial<IAuxiliaryForwardRequest>
+	) => IAuxiliaryForwardRequest;
+	reservations: (id: Buffer, peer?: Buffer) => lightning.QuoteReservation[];
+}
+
+const made: AssetPayments[] = [];
+/**
+ * A primary P between wallet B (KEY) and wallet A (OTHER), with B's quote to
+ * be paid and A's quote to pay in its book, and its hooks called directly.
+ */
+const forwarder = (): Forwarder => {
+	const backend = fakeBackend();
+	const clock = { now: 1_000n };
+	const toggle = { forwarding: true };
+	const ends: AssetForwardEnd[] = [];
+	const errors: unknown[] = [];
+	const payments = new AssetPayments({
+		store: lightningStore(backend, 'tap/ln/'),
+		chainParamsHrp: 'taprt',
+		now: (): bigint => clock.now,
+		forwarding: (): boolean => toggle.forwarding,
+		onForward: (end): number => ends.push(end),
+		onError: (error): number => errors.push(error)
+	});
+	made.push(payments);
+	const node = fakeNode(
+		[
+			{ pubkey: KEY.toString('hex'), remoteInit: {} },
+			{ pubkey: OTHER.toString('hex'), remoteInit: {} }
+		],
+		() => clock.now
+	);
+	node.hooks = payments.hooks as IAuxiliaryChannelConfig;
+	const out = fakeChannel(1, KEY.toString('hex'), 'NORMAL', 200n);
+	const into = fakeChannel(2, OTHER.toString('hex'), 'NORMAL', 200n);
+	node.channels.push(out, into);
+	payments.bind(node);
+	payments.quotes.put(issued(0x51, { units: 150n }), 'local');
+	payments.quotes.put(
+		issued(0x52, { sell: true, msat: 50_000n, from: OTHER }),
+		'local'
+	);
+	return {
+		backend,
+		payments,
+		node,
+		clock,
+		switch: toggle,
+		ends,
+		errors,
+		out,
+		into,
+		btcIn: (more = {}): IAuxiliaryForwardRequest => ({
+			paymentHash: HASH,
+			incoming: {
+				channelId: IN,
+				peerPubkey: OTHER.toString('hex'),
+				htlcId: 5n,
+				wireAmountMsat: 151_000n,
+				cltvExpiry: 600,
+				customRecords: new Map(),
+				auxiliaryChannel: false
+			},
+			shortChannelId: alias(OUT_ID),
+			amountToForwardMsat: 150_000n,
+			outgoingCltvExpiry: 500,
+			...more
+		}),
+		assetIn: (
+			units = 50n,
+			more = {},
+			request = {}
+		): IAuxiliaryForwardRequest => ({
+			paymentHash: HASH,
+			incoming: {
+				channelId: into.info.channelId,
+				peerPubkey: OTHER.toString('hex'),
+				htlcId: 7n,
+				wireAmountMsat: 354_000n,
+				cltvExpiry: 600,
+				auxiliaryAmount: units,
+				customRecords: carrying(units),
+				auxiliaryChannel: true,
+				...more
+			},
+			shortChannelId: Buffer.alloc(8, 0x61),
+			amountToForwardMsat: 49_000n,
+			outgoingCltvExpiry: 500,
+			outgoing: {
+				channelId: Buffer.alloc(32, 0x41),
+				peerPubkey: KEY.toString('hex'),
+				auxiliaryChannel: false
+			},
+			...request
+		}),
+		reservations: (id, peer = id.equals(PAY_ID) ? OTHER : KEY) =>
+			payments.quotes.get(peer, id)?.reservations ?? []
+	};
+};
+const ended = (
+	leg: 'incoming' | 'outgoing',
+	outcome: IAuxiliaryForwardLegResolution['outcome'],
+	more: Partial<IAuxiliaryForwardLegResolution> = {}
+): IAuxiliaryForwardLegResolution => ({
+	paymentHash: HASH,
+	incomingChannelId: IN,
+	incomingHtlcId: 5n,
+	leg,
+	outcome,
+	onChain: false,
+	customRecords: new Map(),
+	...more
+});
+const refusal = (run: () => unknown): string => {
+	try {
+		run();
+	} catch (error) {
+		return `${(error as { code?: string }).code}: ${(error as Error).message}`;
+	}
+	return 'answered';
+};
+const B_HTLC = {
+	customRecords: carrying(150n, OUT_ID),
+	wireAmountMsat: 355_000n
+};
+
+describe('a forward with an asset leg', () => {
+	let undo: () => void;
+	before(() => {
+		undo = withAssetEngine();
+	});
+	after(() => undo());
+	afterEach(() => {
+		for (const payments of made.splice(0)) payments.close();
+	});
+
+	it('answers bitcoin in and asset out with the channel and the HTLC, and reserves the quote at its face under the incoming HTLC', () => {
+		const p = forwarder();
+		const answer = p.payments.prepareForward(p.btcIn())!;
+		expect(Object.keys(answer).sort()).to.deep.equal([
+			'outgoingChannel',
+			'outgoingHtlc'
+		]);
+		expect(answer).to.deep.equal({
+			outgoingChannel: {
+				channelId: p.out.info.channelId,
+				peerPubkey: KEY.toString('hex')
+			},
+			outgoingHtlc: B_HTLC
+		});
+		expect(p.reservations(OUT_ID)).to.deep.equal([
+			{
+				circuit: `forward:${IN.toString('hex')}:5`,
+				paymentHash: HASH.toString('hex'),
+				assetAmount: '150',
+				milliSatoshi: '150000',
+				amount: '150',
+				state: 'reserved'
+			}
+		]);
+	});
+
+	it('answers asset in and bitcoin out with what the incoming HTLC is worth, reserved on its own circuit', () => {
+		const p = forwarder();
+		const answer = p.payments.prepareForward(p.assetIn())!;
+		expect(answer).to.deep.equal({ incomingValueMsat: 50_000n });
+		expect(Object.keys(answer)).to.deep.equal(['incomingValueMsat']);
+		expect(
+			p.reservations(PAY_ID).map((r) => [r.circuit, r.assetAmount, r.state])
+		).to.deep.equal([
+			[`${p.into.info.channelId.toString('hex')}:RECEIVED:7`, '50', 'reserved']
+		]);
+	});
+
+	it('answers asset in and asset out with both, each asset priced by its own quote', () => {
+		const p = forwarder();
+		const { outgoing: _named, ...request } = p.assetIn(
+			50n,
+			{},
+			{
+				shortChannelId: alias(OUT_ID),
+				amountToForwardMsat: 150_000n
+			}
+		);
+		const answer = p.payments.prepareForward(request)!;
+		expect(Object.keys(answer).sort()).to.deep.equal([
+			'incomingValueMsat',
+			'outgoingChannel',
+			'outgoingHtlc'
+		]);
+		expect(answer.incomingValueMsat).to.equal(50_000n);
+		expect(answer.outgoingHtlc).to.deep.equal(B_HTLC);
+		expect(p.reservations(PAY_ID)).to.have.length(1);
+		expect(p.reservations(OUT_ID)[0].circuit).to.equal(
+			`forward:${p.into.info.channelId.toString('hex')}:7`
+		);
+	});
+
+	it('answers undefined for a short channel id that is no quote of its own on bitcoin in, and refuses one on asset in', () => {
+		const p = forwarder();
+		expect(
+			p.payments.prepareForward(
+				p.btcIn({ shortChannelId: Buffer.alloc(8, 0x62) })
+			)
+		).to.equal(undefined);
+		// A quote another node gave this one is not this node's to forward on.
+		p.payments.quotes.put(issued(0x53, { from: OTHER }), 'peer');
+		expect(
+			p.payments.prepareForward(
+				p.btcIn({ shortChannelId: alias(Buffer.alloc(32, 0x53)) })
+			)
+		).to.equal(undefined);
+		// Bitcoin in over an ordinary channel the onion names is no asset forward.
+		expect(
+			p.payments.prepareForward(
+				p.btcIn({
+					outgoing: {
+						channelId: Buffer.alloc(32, 0x41),
+						peerPubkey: KEY.toString('hex'),
+						auxiliaryChannel: false
+					}
+				})
+			)
+		).to.equal(undefined);
+		const { outgoing: _named, ...unknown } = p.assetIn();
+		expect(refusal(() => p.payments.prepareForward(unknown))).to.contain(
+			'no quote of this node'
+		);
+		expect(p.reservations(PAY_ID)).to.deep.equal([]);
+	});
+
+	it('refuses a forward that does not match its quote', () => {
+		const named = {
+			outgoing: {
+				channelId: Buffer.alloc(32, 1),
+				peerPubkey: KEY.toString('hex'),
+				auxiliaryChannel: true
+			}
+		};
+		const cases: [
+			string,
+			(p: Forwarder) => IAuxiliaryForwardRequest,
+			string
+		][] = [
+			[
+				'part of a quote',
+				(p): IAuxiliaryForwardRequest =>
+					p.btcIn({ amountToForwardMsat: 149_999n }),
+				'whole quote'
+			],
+			[
+				'a named asset channel, bitcoin in',
+				(p): IAuxiliaryForwardRequest => p.btcIn(named),
+				'names'
+			],
+			[
+				'a named asset channel, asset in',
+				(p): IAuxiliaryForwardRequest => p.assetIn(50n, {}, named),
+				'names'
+			],
+			[
+				'too few units',
+				(p): IAuxiliaryForwardRequest => p.assetIn(49n),
+				'exactly 50'
+			],
+			[
+				'too many units',
+				(p): IAuxiliaryForwardRequest => p.assetIn(51n),
+				'exactly 50'
+			],
+			[
+				'units the records do not name',
+				(p): IAuxiliaryForwardRequest =>
+					p.assetIn(50n, { auxiliaryAmount: 51n }),
+				'records'
+			],
+			[
+				'an asset the channel was not funded with',
+				(p): IAuxiliaryForwardRequest =>
+					p.assetIn(50n, {
+						customRecords: carrying(50n, PAY_ID, Buffer.alloc(32, 3))
+					}),
+				'not funded'
+			],
+			[
+				"another node's quote, asset in",
+				(p): IAuxiliaryForwardRequest => {
+					p.payments.quotes.put(
+						issued(0x54, { sell: true, msat: 50_000n, from: OTHER }),
+						'peer'
+					);
+					return p.assetIn(50n, {
+						customRecords: carrying(50n, Buffer.alloc(32, 0x54))
+					});
+				},
+				'no quote this node gave'
+			],
+			[
+				'a quote to be paid as the incoming quote',
+				(p): IAuxiliaryForwardRequest => {
+					p.payments.quotes.put(issued(0x55, { from: OTHER }), 'local');
+					return p.assetIn(50n, {
+						customRecords: carrying(50n, Buffer.alloc(32, 0x55))
+					});
+				},
+				'not one to pay'
+			],
+			[
+				'a quote to pay as the outgoing one',
+				(p): IAuxiliaryForwardRequest =>
+					p.btcIn({ shortChannelId: alias(PAY_ID) }),
+				'not one to be paid'
+			],
+			[
+				'an expired quote',
+				(p): IAuxiliaryForwardRequest => {
+					p.clock.now = 1_600n;
+					return p.btcIn();
+				},
+				'ERR_BEIGNET_LN_QUOTE_EXPIRED'
+			],
+			[
+				'a spent quote',
+				(p): IAuxiliaryForwardRequest => {
+					p.payments.quotes.spend(KEY, OUT_ID);
+					return p.btcIn();
+				},
+				'ERR_BEIGNET_LN_QUOTE_EXPIRED'
+			],
+			[
+				'a spent quote, asset in',
+				(p): IAuxiliaryForwardRequest => {
+					p.payments.quotes.spend(OTHER, PAY_ID);
+					return p.assetIn();
+				},
+				'ERR_BEIGNET_LN_QUOTE_EXPIRED'
+			],
+			[
+				'a channel that holds too few units',
+				(p): IAuxiliaryForwardRequest => {
+					p.out.info.localAssetBalance = 149n;
+					return p.btcIn();
+				},
+				'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND'
+			]
+		];
+		for (const [why, request, said] of cases) {
+			const p = forwarder();
+			expect(
+				refusal(() => p.payments.prepareForward(request(p))),
+				why
+			).to.contain(said);
+			expect(p.reservations(OUT_ID), why).to.deep.equal([]);
+			expect(p.reservations(PAY_ID), why).to.deep.equal([]);
+		}
+	});
+
+	it('takes no new forward before a primary is started, and answers a second ask from the reservations, also before start and past expiry', () => {
+		const p = forwarder();
+		p.switch.forwarding = false;
+		expect(refusal(() => p.payments.prepareForward(p.btcIn()))).to.contain(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+		// Not this node's: said so whether or not a primary is started.
+		expect(
+			p.payments.prepareForward(
+				p.btcIn({ shortChannelId: Buffer.alloc(8, 0x62) })
+			)
+		).to.equal(undefined);
+		p.switch.forwarding = true;
+		const { outgoing: _named, ...both } = p.assetIn(
+			50n,
+			{},
+			{
+				shortChannelId: alias(OUT_ID),
+				amountToForwardMsat: 150_000n
+			}
+		);
+		const first = p.payments.prepareForward(both);
+		// The node stopped before it kept the answer, and asks again after
+		// the quotes expired, with no primary started.
+		p.switch.forwarding = false;
+		p.clock.now = 1_700n;
+		expect(p.payments.prepareForward(both)).to.deep.equal(first);
+		expect(p.reservations(OUT_ID)).to.have.length(1);
+		expect(p.reservations(PAY_ID)).to.have.length(1);
+	});
+
+	it('lets go of the outgoing reservation before it refuses a second ask', () => {
+		const p = forwarder();
+		p.payments.prepareForward(p.btcIn());
+		// The channel no longer holds the quote's units when the node asks again.
+		p.out.info.localAssetBalance = 10n;
+		expect(refusal(() => p.payments.prepareForward(p.btcIn()))).to.contain(
+			'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND'
+		);
+		expect(p.reservations(OUT_ID)).to.deep.equal([]);
+		expect(p.payments.quotes.get(KEY, OUT_ID)!.spent).to.equal(undefined);
+	});
+
+	it('takes both reservations or neither: a second HTLC on one quote is refused, and the other quote stays free', () => {
+		const p = forwarder();
+		p.payments.prepareForward(p.btcIn());
+		const { outgoing: _named, ...both } = p.assetIn(
+			50n,
+			{},
+			{
+				shortChannelId: alias(OUT_ID),
+				amountToForwardMsat: 150_000n
+			}
+		);
+		expect(refusal(() => p.payments.prepareForward(both))).to.contain(
+			'ERR_LIGHTNING_QUOTE_EXHAUSTED'
+		);
+		expect(p.reservations(PAY_ID)).to.deep.equal([]);
+		expect(p.reservations(OUT_ID)).to.have.length(1);
+		// The first forward's reservation is not this one's to let go of.
+		expect(p.reservations(OUT_ID)[0].circuit).to.equal(
+			`forward:${IN.toString('hex')}:5`
+		);
+	});
+
+	it('ends the outgoing asset leg on its reservation: fulfilled settles, failed frees the quote, never offered releases', async () => {
+		const settled = forwarder();
+		settled.payments.prepareForward(settled.btcIn());
+		settled.payments.onForwardLegResolved(
+			ended('outgoing', 'fulfilled', {
+				channelId: settled.out.info.channelId,
+				htlcId: 0n,
+				auxiliaryAmount: 150n,
+				customRecords: carrying(150n, OUT_ID)
+			})
+		);
+		settled.payments.onForwardLegResolved(ended('incoming', 'fulfilled'));
+		expect(settled.reservations(OUT_ID)[0].state).to.equal('settled');
+		expect(settled.payments.quotes.get(KEY, OUT_ID)!.spent).to.equal(true);
+		await tick();
+		expect(settled.ends).to.deep.equal([
+			{
+				incomingChannelId: IN,
+				incomingHtlcId: 5n,
+				paymentHash: HASH,
+				leg: 'outgoing',
+				outcome: 'fulfilled',
+				onChain: false,
+				channelId: settled.out.info.channelId,
+				quoteId: OUT_ID,
+				assetAmount: 150n
+			},
+			{
+				incomingChannelId: IN,
+				incomingHtlcId: 5n,
+				paymentHash: HASH,
+				leg: 'incoming',
+				outcome: 'fulfilled',
+				onChain: false,
+				quoteId: OUT_ID,
+				milliSatoshi: 150_000n
+			}
+		]);
+		const failed = forwarder();
+		failed.payments.prepareForward(failed.btcIn());
+		failed.payments.onForwardLegResolved(
+			ended('outgoing', 'failed', { auxiliaryAmount: 150n })
+		);
+		expect(failed.reservations(OUT_ID)[0].state).to.equal('failed');
+		// The quote of an invoice takes another try once one failed.
+		expect(failed.payments.quotes.get(KEY, OUT_ID)!.spent).to.equal(undefined);
+		expect(
+			failed.payments.prepareForward(
+				failed.btcIn({
+					incoming: { ...failed.btcIn().incoming, htlcId: 6n }
+				})
+			)
+		).to.not.equal(undefined);
+		const never = forwarder();
+		never.payments.prepareForward(never.btcIn());
+		never.payments.onForwardLegResolved(ended('outgoing', 'never-offered'));
+		expect(never.reservations(OUT_ID)).to.deep.equal([]);
+		expect(never.payments.quotes.get(KEY, OUT_ID)!.spent).to.equal(undefined);
+		await tick();
+		expect(never.ends[0]).to.include({
+			outcome: 'never-offered',
+			assetAmount: 150n
+		});
+		expect(never.payments.unmatchedOutcomes()).to.deep.equal([]);
+	});
+
+	it('takes an end it took already, or one with nothing reserved, as done, and records one that conflicts under a key of the forward', async () => {
+		const p = forwarder();
+		p.payments.prepareForward(p.btcIn());
+		const fulfilled = ended('outgoing', 'fulfilled', { auxiliaryAmount: 150n });
+		p.payments.onForwardLegResolved(fulfilled);
+		p.payments.onForwardLegResolved(fulfilled);
+		// A forward this node holds nothing for.
+		p.payments.onForwardLegResolved({
+			...ended('outgoing', 'failed'),
+			incomingHtlcId: 9n
+		});
+		expect(p.payments.unmatchedOutcomes()).to.deep.equal([]);
+		// Never offered after it was fulfilled cannot be applied, and will
+		// not apply the next time either: taken, and written down.
+		expect(() =>
+			p.payments.onForwardLegResolved(ended('outgoing', 'never-offered'))
+		).to.not.throw();
+		expect(
+			p.payments.unmatchedOutcomes().map((row) => row.outcome)
+		).to.deep.equal(['never-offered']);
+		// An end this node does not know, under the same key: the latest stays.
+		p.payments.onForwardLegResolved({
+			...ended('outgoing', 'failed'),
+			outcome: 'lost' as never
+		});
+		const rows = p.payments.unmatchedOutcomes();
+		expect(rows).to.have.length(1);
+		expect(rows[0]).to.include({
+			channelId: IN.toString('hex'),
+			direction: 'sent',
+			paymentHash: HASH.toString('hex'),
+			outcome: 'lost'
+		});
+		expect(rows[0].forward).to.deep.equal({
+			incomingChannelId: IN.toString('hex'),
+			incomingHtlcId: '5',
+			leg: 'outgoing'
+		});
+		expect(p.reservations(OUT_ID)[0].state).to.equal('settled');
+		// A store that fails can pass: thrown, so that the engine tells the
+		// end again.
+		p.backend.broken = 'transaction';
+		expect(() =>
+			p.payments.onForwardLegResolved(ended('outgoing', 'failed'))
+		).to.throw('ERR_LIGHTNING_STORAGE');
+		p.backend.broken = undefined;
+		await tick();
+	});
+
+	it('reports a failed incoming leg whose preimage was revealed as a loss', async () => {
+		const p = forwarder();
+		const { outgoing: _named, ...both } = p.assetIn(
+			50n,
+			{},
+			{
+				shortChannelId: alias(OUT_ID),
+				amountToForwardMsat: 150_000n
+			}
+		);
+		p.payments.prepareForward(both);
+		const incoming = {
+			incomingChannelId: p.into.info.channelId,
+			incomingHtlcId: 7n,
+			channelId: p.into.info.channelId,
+			htlcId: 7n,
+			auxiliaryAmount: 50n,
+			customRecords: carrying(50n)
+		};
+		p.payments.onForwardLegResolved(ended('incoming', 'fulfilled', incoming));
+		p.payments.onForwardLegResolved(
+			ended('incoming', 'failed', {
+				...incoming,
+				onChain: true,
+				preimageRevealed: true
+			})
+		);
+		await tick();
+		expect(p.ends.map((end) => [end.outcome, end.loss])).to.deep.equal([
+			['fulfilled', undefined],
+			['failed', true]
+		]);
+		expect(p.ends[1]).to.include({ assetAmount: 50n, onChain: true });
+		expect(p.ends[1].quoteId).to.deep.equal(PAY_ID);
+	});
+
+	it("leaves the incoming reservation to the incoming HTLC's own end", () => {
+		const p = forwarder();
+		p.payments.prepareForward(p.assetIn());
+		// A forward never offered fails its incoming HTLC back in the engine.
+		p.payments.onForwardLegResolved({
+			...ended('outgoing', 'never-offered'),
+			incomingChannelId: p.into.info.channelId,
+			incomingHtlcId: 7n
+		});
+		expect(p.reservations(PAY_ID)[0].state).to.equal('reserved');
+		p.payments.hooks.onHtlcResolved!({
+			htlcId: 7n,
+			direction: RECEIVED,
+			paymentHash: HASH,
+			auxiliaryAmount: 50n,
+			customRecords: carrying(50n),
+			outcome: 'failed',
+			state: p.into.state as never,
+			peerPubkey: OTHER.toString('hex'),
+			channelId: p.into.info.channelId
+		});
+		expect(p.reservations(PAY_ID)[0].state).to.equal('failed');
+		expect(p.payments.quotes.get(OTHER, PAY_ID)!.spent).to.equal(true);
+	});
+
+	it('lets go of a forward once its quote expired and the incoming HTLC is gone from an open incoming channel', () => {
+		const p = forwarder();
+		// The bitcoin channel the HTLC came in on, with the HTLC in it.
+		const bitcoin = fakeChannel(0x31, OTHER.toString('hex'), 'NORMAL', 0n);
+		const htlcs = bitcoin.state.htlcs as Map<string, FakeHtlc>;
+		htlcs.set('received-5', {
+			id: 5n,
+			direction: RECEIVED,
+			paymentHash: HASH,
+			amountMsat: 151_000n,
+			customRecords: new Map()
+		});
+		p.node.channels.push(bitcoin);
+		p.payments.prepareForward(p.btcIn());
+		expect(p.payments.reconcileReservations().released).to.equal(0);
+		p.clock.now = 1_600n;
+		expect(p.payments.reconcileReservations().released).to.equal(0);
+		expect(p.reservations(OUT_ID)).to.have.length(1);
+		htlcs.delete('received-5');
+		bitcoin.state.state = 'SHUTTING_DOWN';
+		expect(p.payments.reconcileReservations().released).to.equal(0);
+		bitcoin.state.state = 'NORMAL';
+		expect(p.payments.reconcileReservations().released).to.equal(1);
+		expect(p.reservations(OUT_ID)).to.deep.equal([]);
+	});
+});
+
+describe('a host that forwards', () => {
+	let undo: () => void;
+	before(() => {
+		undo = withAssetEngine();
+		ENGINE_API.surfaces.push('prepareForward');
+	});
+	after(() => {
+		ENGINE_API.surfaces.splice(
+			ENGINE_API.surfaces.indexOf('prepareForward'),
+			1
+		);
+		undo();
+	});
+	const fetchProvenance = async (): Promise<never> => {
+		throw new Error('not reached in this test');
+	};
+	const policy: PrimaryPricePolicy = {
+		assets: [
+			{
+				asset: { assetId: FUNDED_ASSET },
+				rate: (): rfq.FixedPoint => MID,
+				spreadPpm: 10_000,
+				maxUnitsOut: 1_000n,
+				maxUnitsIn: 1_000n
+			}
+		]
+	};
+	const hosted = (
+		more: Partial<AssetLightningHostOptions> = {}
+	): { host: AssetLightningHost<unknown>; clock: { now: bigint } } => {
+		const clock = { now: 1_000n };
+		const host = createAssetLightningHost<unknown>({
+			store: lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt',
+			fixedOutputFees: { budgetSatoshis: 10_000n },
+			forwards: true,
+			now: (): bigint => clock.now,
+			...more
+		});
+		const node = fakeNode(
+			[{ pubkey: KEY.toString('hex'), remoteInit: {} }],
+			() => clock.now
+		);
+		node.hooks = host.attachment.auxiliaryChannels as IAuxiliaryChannelConfig;
+		node.channels.push(fakeChannel(1, KEY.toString('hex'), 'NORMAL', 200n));
+		host.attachment.bind(node);
+		return { host, clock };
+	};
+	/** A bitcoin HTLC to B's quote, the HTLC `htlcId` of the channel IN. */
+	const toQuote = (htlcId: bigint): IAuxiliaryForwardRequest => ({
+		paymentHash: HASH,
+		incoming: {
+			channelId: IN,
+			peerPubkey: OTHER.toString('hex'),
+			htlcId,
+			wireAmountMsat: 151_000n,
+			cltvExpiry: 600,
+			customRecords: new Map(),
+			auxiliaryChannel: false
+		},
+		shortChannelId: alias(OUT_ID),
+		amountToForwardMsat: 150_000n,
+		outgoingCltvExpiry: 500
+	});
+
+	it('hands the engine the forward hooks only when made to forward, with a fee coin pool and an engine that names prepareForward', () => {
+		const plain = createAssetLightningHost({
+			store: lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt',
+			fixedOutputFees: {}
+		});
+		const hooks = plain.attachment.auxiliaryChannels as unknown as Record<
+			string,
+			unknown
+		>;
+		expect('prepareForward' in hooks).to.equal(false);
+		expect('onForwardLegResolved' in hooks).to.equal(false);
+		expect(codeOf(() => hosted({ fixedOutputFees: undefined }))).to.equal(
+			'ERR_BEIGNET_LN_INVALID'
+		);
+		ENGINE_API.surfaces.splice(
+			ENGINE_API.surfaces.indexOf('prepareForward'),
+			1
+		);
+		try {
+			expect(codeOf(() => hosted())).to.equal('ERR_BEIGNET_LN_UNSUPPORTED');
+		} finally {
+			ENGINE_API.surfaces.push('prepareForward');
+		}
+		const { host } = hosted();
+		expect(typeof host.attachment.auxiliaryChannels.prepareForward).to.equal(
+			'function'
+		);
+		expect(
+			typeof host.attachment.auxiliaryChannels.onForwardLegResolved
+		).to.equal('function');
+	});
+
+	it('starts a primary only with forwarding and its policy, and takes new forwards only while one runs', () => {
+		const plain = createAssetLightningHost({
+			store: lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt'
+		});
+		plain.attachment.bind(fakeNode([], () => 1_000n));
+		expect(
+			codeOf(() =>
+				plain.start(fakeWallet(), {
+					fetchProvenance,
+					forwarding: true,
+					primary: policy
+				})
+			)
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+		const { host, clock } = hosted();
+		const wallet = fakeWallet();
+		for (const options of [
+			{ forwarding: true },
+			{ primary: policy },
+			{
+				forwarding: true,
+				primary: policy,
+				price: (): lightning.AssetQuotePrice => ({
+					assetRate: NOMINAL,
+					expiry: 2_000n
+				})
+			},
+			{ forwarding: true, primary: { assets: [] } }
+		])
+			expect(
+				codeOf(() => host.start(wallet, { fetchProvenance, ...options })),
+				JSON.stringify(Object.keys(options))
+			).to.equal('ERR_BEIGNET_LN_INVALID');
+		expect(host.service()).to.equal(undefined);
+		const service = host.start(wallet, {
+			fetchProvenance,
+			forwarding: true,
+			primary: policy,
+			now: (): bigint => clock.now
+		});
+		const payments = innards(service).payments as unknown as AssetPayments;
+		const { price } = (
+			payments as unknown as {
+				options: { price: lightning.RfqServerOptions['price'] };
+			}
+		).options;
+		// It prices by its policy: at the bid, less than the mid.
+		const answer = price(KEY, asking(1)) as lightning.AssetQuotePrice;
+		expect(answer.assetRate.coefficient < MID.coefficient).to.equal(true);
+		payments.quotes.put(issued(0x51, { units: 150n }), 'local');
+		const hooks = host.attachment.auxiliaryChannels;
+		expect(hooks.prepareForward!(toQuote(5n))).to.have.keys([
+			'outgoingChannel',
+			'outgoingHtlc'
+		]);
+		service.close();
+		// A second ask is answered once the primary stopped; a new forward
+		// is not taken.
+		expect(hooks.prepareForward!(toQuote(5n))).to.have.keys([
+			'outgoingChannel',
+			'outgoingHtlc'
+		]);
+		expect(codeOf(() => hooks.prepareForward!(toQuote(6n)))).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+		// Started again as a wallet that only pays and is paid, it takes none.
+		const plainly = host.start(wallet, { fetchProvenance });
+		expect(codeOf(() => hooks.prepareForward!(toQuote(7n)))).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+		plainly.close();
+		host.close();
+	});
+
+	it("says the end of each leg of a forward to the host's onEvent", async () => {
+		const { host, clock } = hosted();
+		const events: AssetLightningEvent[] = [];
+		const service = host.start(fakeWallet(), {
+			fetchProvenance,
+			forwarding: true,
+			primary: policy,
+			now: (): bigint => clock.now,
+			onEvent: (event): number => events.push(event)
+		});
+		host.attachment.auxiliaryChannels.onForwardLegResolved!(
+			ended('outgoing', 'failed')
+		);
+		await tick();
+		await tick();
+		expect(events).to.deep.equal([
+			{
+				type: 'forward',
+				incomingChannelId: IN,
+				incomingHtlcId: 5n,
+				paymentHash: HASH,
+				leg: 'outgoing',
+				outcome: 'failed',
+				onChain: false
+			}
+		]);
+		service.close();
+		host.close();
+	});
+});

@@ -30,15 +30,18 @@ const connected = (): FakePeer[] => [
 describe('@ts-tap/beignet/lightning on an engine without asset channels', () => {
 	it('exports the host, the store, the detection and the error codes', () => {
 		expect(Object.keys(entry).sort()).to.deep.equal([
+			'ASSET_FORWARD_MIN_CLTV_DELTA',
 			'ASSET_OPEN_ENDED_REASONS',
 			'ASSET_PAYMENT_REFUSALS',
 			'BeignetLightningErrorCode',
 			'NOMINAL_ASSET_RATE',
+			'PRIMARY_QUOTE_MAX_LIFETIME_SECONDS',
 			'assetLightningBackup',
 			'assetLightningSupport',
 			'createAssetLightningHost',
 			'isNominalAssetRate',
 			'lightningStore',
+			'primaryNodePrice',
 			'requireAssetLightningSupport',
 			'restoreAssetLightningBackup',
 			'userNodeAcceptIncoming'
@@ -821,7 +824,11 @@ describe('the asset Lightning host', () => {
 		expect(
 			events.map((event) => [
 				event.type,
-				event.type === 'channel' ? event.phase : event.status
+				event.type === 'channel'
+					? event.phase
+					: event.type === 'forward'
+						? event.outcome
+						: event.status
 			])
 		).to.deep.equal([
 			['channel', 'closing'],
