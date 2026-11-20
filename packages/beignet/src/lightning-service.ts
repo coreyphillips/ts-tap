@@ -39,6 +39,7 @@ import {
 } from './lightning-channel';
 import type {
 	AssetForwardEnd,
+	PrimaryPricePolicy,
 	AssetHtlcOutcome,
 	UnmatchedOutcome,
 	AssetPaymentCircuit,
@@ -184,8 +185,18 @@ export interface AssetLightningStartOptions {
 	 * one unit a satoshi.
 	 */
 	price?: lightning.RfqServerOptions['price'];
-	/** This entry routes for nobody. `true` is refused. */
+	/**
+	 * Takes new forwards with an asset leg, as a primary: given with
+	 * `primary`, on a host created with `forwards: true`. Refused otherwise.
+	 */
 	forwarding?: boolean;
+	/**
+	 * The price policy of a primary (`primaryNodePrice`): each asset it
+	 * converts, at the application's mid with a spread, the bounds of what
+	 * its live quotes may commit it to, and how long a quote lives. Given
+	 * with `forwarding: true`, in place of `price`.
+	 */
+	primary?: PrimaryPricePolicy;
 	now?: () => bigint;
 	onError?: (error: unknown) => void;
 	onEvent?: (event: AssetLightningEvent) => void;

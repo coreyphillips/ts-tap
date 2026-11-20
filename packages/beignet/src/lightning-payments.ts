@@ -347,6 +347,14 @@ export const NOMINAL_ASSET_RATE: rfq.FixedPoint = {
  */
 export const FINAL_CLTV_PADDING = 3;
 
+/**
+ * The fewest blocks a node of this engine takes between the expiries of the
+ * two legs of a forward with an asset leg (the engine's own
+ * `ASSET_FORWARD_MIN_CLTV_DELTA`). The hint of an asset invoice never names
+ * less, so that a primary forwards the payment.
+ */
+export const ASSET_FORWARD_MIN_CLTV_DELTA = 40;
+
 export const isNominalAssetRate = (rate: rfq.FixedPoint): boolean =>
 	rfq.unitsToMilliSatoshi({ coefficient: 1n, scale: 0 }, rate) === 1000n &&
 	rfq.unitsToMilliSatoshi({ coefficient: 1_000_000n, scale: 0 }, rate) ===
@@ -2394,7 +2402,9 @@ export class AssetPayments {
 	 * refused with incorrect_cltv_expiry at the peer, and its node then has to
 	 * learn the peer's terms from that refusal and try again. Without an
 	 * update from the peer, no fee and a delta of 40, the terms a node of
-	 * this engine forwards an asset invoice's payment at.
+	 * this engine forwards an asset invoice's payment at. The delta is never
+	 * below 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`), whatever the peer's policy
+	 * says: a node of this engine that forwards to the invoice refuses less.
 	 */
 	private hintTerms(
 		node: IAssetNode,
@@ -2432,9 +2442,16 @@ export class AssetPayments {
 			? {
 					feeBaseMsat: policy.feeBaseMsat,
 					feeProportionalMillionths: policy.feeProportionalMillionths,
-					cltvExpiryDelta: policy.cltvExpiryDelta
+					cltvExpiryDelta: Math.max(
+						policy.cltvExpiryDelta,
+						ASSET_FORWARD_MIN_CLTV_DELTA
+					)
 				}
-			: { feeBaseMsat: 0, feeProportionalMillionths: 0, cltvExpiryDelta: 40 };
+			: {
+					feeBaseMsat: 0,
+					feeProportionalMillionths: 0,
+					cltvExpiryDelta: ASSET_FORWARD_MIN_CLTV_DELTA
+				};
 	}
 
 	/** Every asset invoice still on record, with where it stands. */

@@ -1,14 +1,22 @@
 import type { lightning } from 'ts-tap';
 import {
+	engineApi,
 	requireAssetLightningSupport,
 	requireAssetNode,
 	type AssetLightningAttachment,
 	type FixedOutputFeeStatus,
 	type IAssetNode,
+	type IAuxiliaryForwardLegResolution,
+	type IAuxiliaryForwardRequest,
+	type IAuxiliaryForwardTerms,
 	type IAuxiliaryOpeningCsvPolicy
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
-import { AssetPayments, userNodePrice } from './lightning-payments';
+import {
+	AssetPayments,
+	primaryNodePrice,
+	userNodePrice
+} from './lightning-payments';
 import {
 	AssetLightningService,
 	type AssetLightningStartOptions,
@@ -68,6 +76,18 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 * the engine never lets it be shorter than that.
 	 */
 	legacyCsvDelay?: Omit<IAuxiliaryOpeningCsvPolicy, 'mode'>;
+	/**
+	 * Whether this wallet may forward payments with an asset leg, as a
+	 * primary: a node that converts between bitcoin and an asset for the
+	 * wallets behind it. The attachment then carries the engine's
+	 * `prepareForward` and `onForwardLegResolved`, and
+	 * `start({ forwarding: true, primary })` takes new forwards. It needs
+	 * `fixedOutputFees`, since the engine refuses a forward with an asset
+	 * leg without a fee coin pool, and an engine that names
+	 * `prepareForward` among its surfaces. Left out, the engine is handed
+	 * no forward hook and refuses every forward with an asset leg.
+	 */
+	forwards?: boolean;
 	now?: () => bigint;
 	onError?: (error: unknown) => void;
 }
@@ -145,8 +165,23 @@ export const createAssetLightningHost = <F = unknown>(
 				}
 			}
 		: undefined;
+	const forwards = options.forwards === true;
+	if (forwards) {
+		if (options.fixedOutputFees === undefined)
+			refuse(
+				BeignetLightningErrorCode.Invalid,
+				'a host that forwards needs fixedOutputFees: the engine refuses a forward with an asset leg without a fee coin pool'
+			);
+		if (!engineApi()?.surfaces.includes('prepareForward'))
+			refuse(
+				BeignetLightningErrorCode.Unsupported,
+				'this Beignet forwards no payment with an asset leg: its AUXILIARY_CHANNELS_API names no prepareForward'
+			);
+	}
 	let node: IAssetNode | undefined;
 	let service: AssetLightningService | undefined;
+	/** A primary is started, and takes new forwards. */
+	let primary = false;
 	let reading = false;
 	/**
 	 * The delays of a channel with this peer, picked from what the peer
@@ -188,6 +223,7 @@ export const createAssetLightningHost = <F = unknown>(
 		now: options.now,
 		onError: options.onError,
 		ready: (): boolean => !!service,
+		forwarding: (): boolean => !!service && primary,
 		onHtlc: (outcome): void => service?.htlcResolved(outcome),
 		onForward: (end): void => service?.forwardResolved(end),
 		onFundingSigned: (context): void => service?.fundingSigned(context)
@@ -206,6 +242,17 @@ export const createAssetLightningHost = <F = unknown>(
 							}
 						},
 						openingCsvPolicy
+					}
+				: {}),
+			...(forwards
+				? {
+						prepareForward: (
+							request: IAuxiliaryForwardRequest
+						): IAuxiliaryForwardTerms | undefined =>
+							payments.prepareForward(request),
+						onForwardLegResolved: (
+							resolution: IAuxiliaryForwardLegResolution
+						): void => payments.onForwardLegResolved(resolution)
 					}
 				: {}),
 			resolveIncoming: (peer, id) => service?.hooks.resolveIncoming(peer, id),
@@ -250,12 +297,32 @@ export const createAssetLightningHost = <F = unknown>(
 					BeignetLightningErrorCode.Invalid,
 					'fetchProvenance is required'
 				);
-			if (startOptions.forwarding)
-				return refuse(
-					BeignetLightningErrorCode.Invalid,
-					'this entry forwards no payments'
-				);
+			if (startOptions.forwarding || startOptions.primary !== undefined) {
+				if (!forwards)
+					return refuse(
+						BeignetLightningErrorCode.Invalid,
+						'this wallet was not made to forward: createAssetLightningHost takes forwards: true'
+					);
+				if (startOptions.forwarding !== true || !startOptions.primary)
+					return refuse(
+						BeignetLightningErrorCode.Invalid,
+						'a primary starts with forwarding: true and its price policy as primary'
+					);
+				if (startOptions.price)
+					return refuse(
+						BeignetLightningErrorCode.Invalid,
+						'a primary prices by its policy: give primary or price, not both'
+					);
+			}
 			const now = startOptions.now ?? options.now;
+			// Before the service starts: a policy that cannot be priced by
+			// refuses the start.
+			const pricing = startOptions.primary
+				? primaryNodePrice(payments, {
+						...startOptions.primary,
+						now: startOptions.primary.now ?? now
+					})
+				: (startOptions.price ?? userNodePrice(payments, { now }));
 			const started: AssetLightningService = new AssetLightningService(
 				node,
 				adapter,
@@ -271,11 +338,13 @@ export const createAssetLightningHost = <F = unknown>(
 					if (service === started) {
 						service = undefined;
 						price = undefined;
+						primary = false;
 					}
 				}
 			);
 			service = started;
-			price = startOptions.price ?? userNodePrice(payments, { now });
+			price = pricing;
+			primary = startOptions.forwarding === true;
 			return started;
 		},
 		service: () => service,

@@ -2,7 +2,13 @@ import * as native from 'beignet/lightning';
 import { expect } from 'chai';
 import { createHash } from 'crypto';
 import { lightning, rfq } from 'ts-tap';
-import { createAssetLightningHost, lightningStore } from '../src/lightning';
+import {
+	createAssetLightningHost,
+	lightningStore,
+	type AssetLightningEvent,
+	type AssetLightningHost,
+	type AssetLightningHostOptions
+} from '../src/lightning';
 import type {
 	IAuxiliaryChannelConfig,
 	IAuxiliaryForwardLegResolution,
@@ -12,13 +18,16 @@ import {
 	AssetPayments,
 	primaryNodePrice,
 	type AssetForwardEnd,
-	type PrimaryAssetPrice
+	type PrimaryAssetPrice,
+	type PrimaryPricePolicy
 } from '../src/lightning-payments';
 import {
 	codeOf,
+	ENGINE_API,
 	fakeBackend,
 	fakeChannel,
 	fakeNode,
+	fakeWallet,
 	FUNDED_ASSET,
 	innards,
 	KEY,
@@ -1146,5 +1155,209 @@ describe('a forward with an asset leg', () => {
 		bitcoin.state.state = 'NORMAL';
 		expect(p.payments.reconcileReservations().released).to.equal(1);
 		expect(p.reservations(OUT_ID)).to.deep.equal([]);
+	});
+});
+
+describe('a host that forwards', () => {
+	let undo: () => void;
+	before(() => {
+		undo = withAssetEngine();
+		ENGINE_API.surfaces.push('prepareForward');
+	});
+	after(() => {
+		ENGINE_API.surfaces.splice(
+			ENGINE_API.surfaces.indexOf('prepareForward'),
+			1
+		);
+		undo();
+	});
+	const fetchProvenance = async (): Promise<never> => {
+		throw new Error('not reached in this test');
+	};
+	const policy: PrimaryPricePolicy = {
+		assets: [
+			{
+				asset: { assetId: FUNDED_ASSET },
+				rate: (): rfq.FixedPoint => MID,
+				spreadPpm: 10_000,
+				maxUnitsOut: 1_000n,
+				maxUnitsIn: 1_000n
+			}
+		]
+	};
+	const hosted = (
+		more: Partial<AssetLightningHostOptions> = {}
+	): { host: AssetLightningHost<unknown>; clock: { now: bigint } } => {
+		const clock = { now: 1_000n };
+		const host = createAssetLightningHost<unknown>({
+			store: lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt',
+			fixedOutputFees: { budgetSatoshis: 10_000n },
+			forwards: true,
+			now: (): bigint => clock.now,
+			...more
+		});
+		const node = fakeNode(
+			[{ pubkey: KEY.toString('hex'), remoteInit: {} }],
+			() => clock.now
+		);
+		node.hooks = host.attachment.auxiliaryChannels as IAuxiliaryChannelConfig;
+		node.channels.push(fakeChannel(1, KEY.toString('hex'), 'NORMAL', 200n));
+		host.attachment.bind(node);
+		return { host, clock };
+	};
+	/** A bitcoin HTLC to B's quote, the HTLC `htlcId` of the channel IN. */
+	const toQuote = (htlcId: bigint): IAuxiliaryForwardRequest => ({
+		paymentHash: HASH,
+		incoming: {
+			channelId: IN,
+			peerPubkey: OTHER.toString('hex'),
+			htlcId,
+			wireAmountMsat: 151_000n,
+			cltvExpiry: 600,
+			customRecords: new Map(),
+			auxiliaryChannel: false
+		},
+		shortChannelId: alias(OUT_ID),
+		amountToForwardMsat: 150_000n,
+		outgoingCltvExpiry: 500
+	});
+
+	it('hands the engine the forward hooks only when made to forward, with a fee coin pool and an engine that names prepareForward', () => {
+		const plain = createAssetLightningHost({
+			store: lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt',
+			fixedOutputFees: {}
+		});
+		const hooks = plain.attachment.auxiliaryChannels as unknown as Record<
+			string,
+			unknown
+		>;
+		expect('prepareForward' in hooks).to.equal(false);
+		expect('onForwardLegResolved' in hooks).to.equal(false);
+		expect(codeOf(() => hosted({ fixedOutputFees: undefined }))).to.equal(
+			'ERR_BEIGNET_LN_INVALID'
+		);
+		ENGINE_API.surfaces.splice(
+			ENGINE_API.surfaces.indexOf('prepareForward'),
+			1
+		);
+		try {
+			expect(codeOf(() => hosted())).to.equal('ERR_BEIGNET_LN_UNSUPPORTED');
+		} finally {
+			ENGINE_API.surfaces.push('prepareForward');
+		}
+		const { host } = hosted();
+		expect(typeof host.attachment.auxiliaryChannels.prepareForward).to.equal(
+			'function'
+		);
+		expect(
+			typeof host.attachment.auxiliaryChannels.onForwardLegResolved
+		).to.equal('function');
+	});
+
+	it('starts a primary only with forwarding and its policy, and takes new forwards only while one runs', () => {
+		const plain = createAssetLightningHost({
+			store: lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt'
+		});
+		plain.attachment.bind(fakeNode([], () => 1_000n));
+		expect(
+			codeOf(() =>
+				plain.start(fakeWallet(), {
+					fetchProvenance,
+					forwarding: true,
+					primary: policy
+				})
+			)
+		).to.equal('ERR_BEIGNET_LN_INVALID');
+		const { host, clock } = hosted();
+		const wallet = fakeWallet();
+		for (const options of [
+			{ forwarding: true },
+			{ primary: policy },
+			{
+				forwarding: true,
+				primary: policy,
+				price: (): lightning.AssetQuotePrice => ({
+					assetRate: NOMINAL,
+					expiry: 2_000n
+				})
+			},
+			{ forwarding: true, primary: { assets: [] } }
+		])
+			expect(
+				codeOf(() => host.start(wallet, { fetchProvenance, ...options })),
+				JSON.stringify(Object.keys(options))
+			).to.equal('ERR_BEIGNET_LN_INVALID');
+		expect(host.service()).to.equal(undefined);
+		const service = host.start(wallet, {
+			fetchProvenance,
+			forwarding: true,
+			primary: policy,
+			now: (): bigint => clock.now
+		});
+		const payments = innards(service).payments as unknown as AssetPayments;
+		const { price } = (
+			payments as unknown as {
+				options: { price: lightning.RfqServerOptions['price'] };
+			}
+		).options;
+		// It prices by its policy: at the bid, less than the mid.
+		const answer = price(KEY, asking(1)) as lightning.AssetQuotePrice;
+		expect(answer.assetRate.coefficient < MID.coefficient).to.equal(true);
+		payments.quotes.put(issued(0x51, { units: 150n }), 'local');
+		const hooks = host.attachment.auxiliaryChannels;
+		expect(hooks.prepareForward!(toQuote(5n))).to.have.keys([
+			'outgoingChannel',
+			'outgoingHtlc'
+		]);
+		service.close();
+		// A second ask is answered once the primary stopped; a new forward
+		// is not taken.
+		expect(hooks.prepareForward!(toQuote(5n))).to.have.keys([
+			'outgoingChannel',
+			'outgoingHtlc'
+		]);
+		expect(codeOf(() => hooks.prepareForward!(toQuote(6n)))).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+		// Started again as a wallet that only pays and is paid, it takes none.
+		const plainly = host.start(wallet, { fetchProvenance });
+		expect(codeOf(() => hooks.prepareForward!(toQuote(7n)))).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
+		plainly.close();
+		host.close();
+	});
+
+	it("says the end of each leg of a forward to the host's onEvent", async () => {
+		const { host, clock } = hosted();
+		const events: AssetLightningEvent[] = [];
+		const service = host.start(fakeWallet(), {
+			fetchProvenance,
+			forwarding: true,
+			primary: policy,
+			now: (): bigint => clock.now,
+			onEvent: (event): number => events.push(event)
+		});
+		host.attachment.auxiliaryChannels.onForwardLegResolved!(
+			ended('outgoing', 'failed')
+		);
+		await tick();
+		await tick();
+		expect(events).to.deep.equal([
+			{
+				type: 'forward',
+				incomingChannelId: IN,
+				incomingHtlcId: 5n,
+				paymentHash: HASH,
+				leg: 'outgoing',
+				outcome: 'failed',
+				onChain: false
+			}
+		]);
+		service.close();
+		host.close();
 	});
 });

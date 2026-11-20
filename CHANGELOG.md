@@ -5,6 +5,25 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, a primary (#159): a node that converts between
+  bitcoin and an asset for the wallets behind it.
+  `createAssetLightningHost({ forwards: true })` hands the engine
+  `prepareForward` and `onForwardLegResolved`, and needs `fixedOutputFees`
+  and an engine that names `prepareForward` among its surfaces.
+  `start({ forwarding: true, primary })` prices both quote requests with
+  `primaryNodePrice` at the application's rate, a spread and bounds, and
+  forwards the three directions (bitcoin in and asset out, asset in and
+  bitcoin out, asset in and asset out) against the quote book.
+  `QuoteBook.reserveAll` keeps a forward's reservations in one
+  transaction, and `maxIssuedQuotesPerPeer` is an option of the host, 8
+  by default. A host made without `forwards` is unchanged.
+- Asset Lightning, the event union widens: `AssetLightningEvent` gains
+  `{ type: 'forward' }`, the end of a leg of a forward, which carries no
+  `status`. Code that reads `status` from every event that is not a
+  channel's narrows on `type` first.
+- Asset Lightning, the hint of a wallet's asset invoice: its CLTV delta is
+  at least 40 blocks, whatever the peer's policy says, since a primary on
+  this engine forwards a payment with an asset leg at no less.
 - Asset Lightning, a commitment of the wallet's own that the peer
   punished: a wallet restored from an old copy of its data can publish a
   commitment it has revoked, and the peer then takes its outputs with the

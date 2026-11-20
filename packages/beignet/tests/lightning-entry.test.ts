@@ -30,6 +30,7 @@ const connected = (): FakePeer[] => [
 describe('@ts-tap/beignet/lightning on an engine without asset channels', () => {
 	it('exports the host, the store, the detection and the error codes', () => {
 		expect(Object.keys(entry).sort()).to.deep.equal([
+			'ASSET_FORWARD_MIN_CLTV_DELTA',
 			'ASSET_OPEN_ENDED_REASONS',
 			'ASSET_PAYMENT_REFUSALS',
 			'BeignetLightningErrorCode',

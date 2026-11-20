@@ -545,6 +545,20 @@ export interface IAuxiliaryChannelConfig {
 	 */
 	onFundingSigned?(context: IAuxiliaryFundingSigned): void;
 	onHtlcResolved?(context: IAuxiliaryHtlcResolved): void;
+	/**
+	 * Asked once for each incoming HTLC of a forward with an asset leg, by
+	 * an engine whose surfaces name `prepareForward`, synchronously and
+	 * outside any storage transaction: terms, `undefined` ("not mine", for
+	 * a forward with no asset leg) or a throw, which refuses the forward.
+	 */
+	prepareForward?(
+		request: IAuxiliaryForwardRequest
+	): IAuxiliaryForwardTerms | undefined;
+	/**
+	 * The end of each leg of a forward the host answered with terms,
+	 * delivered again until a call returns.
+	 */
+	onForwardLegResolved?(resolution: IAuxiliaryForwardLegResolution): void;
 	beforeAccept?(channel: IAssetChannel, peerPubkey: string): Promise<void>;
 	beforeFundingCreated?(
 		channel: IAssetChannel,

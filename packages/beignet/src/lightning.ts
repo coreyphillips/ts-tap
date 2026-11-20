@@ -45,6 +45,7 @@ export type {
 	OpenAssetChannel
 } from './lightning-service';
 export {
+	ASSET_FORWARD_MIN_CLTV_DELTA,
 	NOMINAL_ASSET_RATE,
 	PRIMARY_QUOTE_MAX_LIFETIME_SECONDS,
 	isNominalAssetRate,
