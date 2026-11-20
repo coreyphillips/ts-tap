@@ -189,6 +189,7 @@ export const createAssetLightningHost = <F = unknown>(
 		onError: options.onError,
 		ready: (): boolean => !!service,
 		onHtlc: (outcome): void => service?.htlcResolved(outcome),
+		onForward: (end): void => service?.forwardResolved(end),
 		onFundingSigned: (context): void => service?.fundingSigned(context)
 	});
 	const attachment: AssetLightningAttachment<F | undefined> = {

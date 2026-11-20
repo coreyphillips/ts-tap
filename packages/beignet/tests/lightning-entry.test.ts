@@ -823,7 +823,11 @@ describe('the asset Lightning host', () => {
 		expect(
 			events.map((event) => [
 				event.type,
-				event.type === 'channel' ? event.phase : event.status
+				event.type === 'channel'
+					? event.phase
+					: event.type === 'forward'
+						? event.outcome
+						: event.status
 			])
 		).to.deep.equal([
 			['channel', 'closing'],

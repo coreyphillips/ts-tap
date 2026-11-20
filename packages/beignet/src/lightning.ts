@@ -51,6 +51,7 @@ export {
 	primaryNodePrice
 } from './lightning-payments';
 export type {
+	AssetForwardEnd,
 	PrimaryAssetPrice,
 	PrimaryPricePolicy,
 	UnmatchedOutcome
