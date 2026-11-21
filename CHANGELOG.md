@@ -5,6 +5,14 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- The adapter's peer range is now `beignet >=0.41.0 <0.45.0`, so Beignet
+  0.44.0 can be its peer. That release holds part A of beignet#2098:
+  forwards with an asset leg, a forwarding node's fee coins kept ready for
+  its spends, and asset forwards in its history behind a gate. On it a
+  primary takes a forward with an asset leg only while its fee coins ready
+  pay to claim it, so the Lightning regtest's primary waits for them, and
+  `docs/beignet.md` says so. The adapter is still built and tested on
+  Beignet 0.41.0.
 - Asset Lightning, a primary (#159): a node that converts between
   bitcoin and an asset for the wallets behind it.
   `createAssetLightningHost({ forwards: true })` hands the engine

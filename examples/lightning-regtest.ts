@@ -1290,12 +1290,16 @@ const primaryStep = async (
 		});
 		assert.equal(primary.node.getChannelPolicy(channelId)?.cltvExpiryDelta, 40);
 	}
-	// A forward with an asset leg is refused unless the fee coin pool can
-	// claim every asset HTLC on the chain: two for the forward with both.
+	// A forward with an asset leg is refused unless the fee coins ready pay
+	// to claim every asset HTLC on the chain: two for the forward with both.
+	// An engine that reports `reserve` (Beignet 0.44.0) counts only coins
+	// ready, so a block is mined while the primary's coins are made; one
+	// without it counted a split it could still make.
 	type Pool = {
 		available?: boolean;
 		feeCoins?: { ready: number };
 		preparation?: { splitCoins?: number };
+		reserve?: { need: number; fundable: number };
 	};
 	const poolSays = (): string =>
 		JSON.stringify(
@@ -1303,14 +1307,22 @@ const primaryStep = async (
 			(_key, value: unknown) =>
 				typeof value === 'bigint' ? value.toString() : value
 		);
+	let minedAt = 0;
 	await until(
-		"the primary's fee coin pool can pay for two asset HTLCs",
-		() => {
+		"the primary's fee coins pay for two asset HTLCs",
+		async () => {
 			const pool = primary.host.fixedOutputFeeStatus() as Pool | undefined;
-			return (
-				pool?.available === true &&
-				(pool.feeCoins?.ready ?? 0) + (pool.preparation?.splitCoins ?? 0) >= 2
-			);
+			if (pool?.available !== true) return false;
+			if (pool.reserve === undefined)
+				return (
+					(pool.feeCoins?.ready ?? 0) + (pool.preparation?.splitCoins ?? 0) >= 2
+				);
+			if (pool.reserve.fundable - pool.reserve.need >= 2) return true;
+			if (Date.now() - minedAt >= 3000) {
+				minedAt = Date.now();
+				await mine();
+			}
+			return false;
 		},
 		120000,
 		poolSays
