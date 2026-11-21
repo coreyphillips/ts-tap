@@ -168,6 +168,33 @@ describe('the asset Lightning host', () => {
 		}
 	});
 
+	it('counts an engine whose surfaces do not name createInvoice:assetInvoice as one without asset channels, and makes no host on it', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
+		const { surfaces } = ENGINE_API;
+		try {
+			ENGINE_API.surfaces = surfaces.filter(
+				(name) => name !== 'createInvoice:assetInvoice'
+			);
+			expect(entry.assetLightningSupport()).to.deep.include({
+				supported: false,
+				missing: ['surface createInvoice:assetInvoice']
+			});
+			expect(codeOf(() => entry.requireAssetLightningSupport())).to.equal(
+				'ERR_BEIGNET_LN_UNSUPPORTED'
+			);
+			expect(
+				codeOf(() =>
+					entry.createAssetLightningHost({
+						store: entry.lightningStore(fakeBackend()),
+						hrp: 'taprt'
+					})
+				)
+			).to.equal('ERR_BEIGNET_LN_UNSUPPORTED');
+		} finally {
+			ENGINE_API.surfaces = surfaces;
+		}
+	});
+
 	it('says whether the node advertises asset channels, and why not', () => {
 		const { host, node } = make();
 		host.attachment.bind(node);

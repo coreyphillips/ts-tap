@@ -58,12 +58,13 @@ Whoever the peer is:
   channel. An invoice is settled only by the invoiced asset, under the
   quote the invoice names, over a channel funded with that asset.
 - **One HTLC pays an invoice.** A payment is not split into parts, on the
-  way out or on the way in. The node refuses to send an asset payment in
-  several parts (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`) and fails back at
-  once an HTLC that is worth less than the whole invoice. The HTLC carries
-  the invoiced amount, or one unit less where the rate rounds the payer
-  down by one, and never less. It does not carry more than the quote
-  covers either.
+  way out or on the way in. An asset invoice of the wallet offers no
+  basic_mpp, so a payer sends it as one HTLC. The node refuses to send an
+  asset payment in several parts (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`)
+  and fails back at once an HTLC that is worth less than the whole
+  invoice. The HTLC carries the invoiced amount, or one unit less where
+  the rate rounds the payer down by one, and never less. It does not
+  carry more than the quote covers either.
 - **Rounding costs one unit at most, and is absorbed.** A payer turns the
   invoice's face in millisatoshis into units and rounds down, so at a rate
   under which a unit is not a whole number of millisatoshis it can come to

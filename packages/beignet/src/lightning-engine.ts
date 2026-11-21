@@ -792,7 +792,8 @@ export const REQUIRED_SURFACES = [
 	'queryAuxiliaryRoute',
 	'fundAuxiliaryChannel:unsigned',
 	'onFundingSigned',
-	'abandonAuxiliaryOpen'
+	'abandonAuxiliaryOpen',
+	'createInvoice:assetInvoice'
 ] as const;
 
 /**
@@ -952,27 +953,71 @@ export const requireAssetNode = (node: unknown): IAssetNode => {
 };
 
 /**
- * Asks the engine for an invoice whose only routing hint is the peer's quote
- * alias. An asset invoice must not advertise the wallet's ordinary channels:
- * a payment arriving over one would settle it in satoshis.
+ * Asks the engine for an asset invoice (`assetInvoice`) whose only routing
+ * hint is the peer's quote alias. The engine adds no hint of the wallet's
+ * ordinary channels to such an invoice, and offers basic_mpp on it only
+ * where it collects the parts of an asset payment, which this wallet does
+ * not ask of it. The invoice names one way in, through the peer that gave
+ * the quote, and is paid by one HTLC.
+ *
+ * The engine refuses an asset invoice before it keeps anything of it, with
+ * an `AuxiliaryInvoiceError` that names the option at fault. That refusal is
+ * `Unsupported` when the node makes no asset invoice
+ * (`ASSET_INVOICE_UNSUPPORTED`), and `Payment` for any other, such as a hint
+ * the node does not take (`ASSET_INVOICE_INVALID`). The engine's error is the
+ * cause, and the option it names is in `details.option`.
  */
 export const createAssetInvoice = (
 	node: IAssetNode,
 	request: IAssetInvoiceRequest
-): ICreateInvoiceResult =>
-	node.createInvoice({
-		amountMsat: request.amountMsat,
-		description: request.description,
-		expiry: request.expiry,
-		minFinalCltvExpiry: request.minFinalCltvExpiry,
-		omitAutomaticRoutingHints: true,
-		extraRoutingHints: request.routingHints
-	});
+): ICreateInvoiceResult => {
+	try {
+		return node.createInvoice({
+			amountMsat: request.amountMsat,
+			description: request.description,
+			expiry: request.expiry,
+			minFinalCltvExpiry: request.minFinalCltvExpiry,
+			extraRoutingHints: request.routingHints,
+			assetInvoice: {}
+		});
+	} catch (error) {
+		throw invoiceRefusal(error) ?? error;
+	}
+};
 
 /** The code of an error the engine throws, when it gives one. */
 const engineCode = (error: unknown): string | undefined => {
 	const code = (error as { code?: unknown } | undefined)?.code;
 	return typeof code === 'string' ? code : undefined;
+};
+
+/**
+ * The adapter's own refusal for an asset invoice the engine refused, read
+ * from the engine's error by its name, its `code` and its `option`, or
+ * undefined for any other error.
+ */
+const invoiceRefusal = (error: unknown): TapError | undefined => {
+	if (
+		(error as { name?: unknown } | undefined)?.name !== 'AuxiliaryInvoiceError'
+	)
+		return undefined;
+	const option = (error as { option?: unknown }).option;
+	const told = error instanceof Error ? error.message : String(error);
+	const more = {
+		cause: error,
+		details: typeof option === 'string' ? { option } : {}
+	};
+	return engineCode(error) === 'ASSET_INVOICE_UNSUPPORTED'
+		? new TapError(
+				BeignetLightningErrorCode.Unsupported,
+				`the node makes no asset invoice: ${told}`,
+				more
+			)
+		: new TapError(
+				BeignetLightningErrorCode.Payment,
+				`the node refused the asset invoice and kept nothing of it: ${told}`,
+				more
+			);
 };
 
 /**
