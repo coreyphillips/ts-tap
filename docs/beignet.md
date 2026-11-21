@@ -2,7 +2,7 @@
 
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
 is built and tested on Beignet 0.41.0, accepts any Beignet from 0.41.0 up to
-but not including 0.44.0 as its peer, and uses the public APIs of `ts-tap`.
+but not including 0.45.0 as its peer, and uses the public APIs of `ts-tap`.
 Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core
 library's `src/` imports Node built-ins, and the adapter loads none beyond

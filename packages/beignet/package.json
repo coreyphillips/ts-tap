@@ -40,7 +40,7 @@
   },
   "homepage": "https://github.com/coreyphillips/ts-tap/blob/main/docs/beignet.md",
   "peerDependencies": {
-    "beignet": ">=0.41.0 <0.44.0",
+    "beignet": ">=0.41.0 <0.45.0",
     "ts-tap": "0.0.1"
   },
   "dependencies": {
