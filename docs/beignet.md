@@ -1248,9 +1248,14 @@ const service = host.start(adapter, {
   since the engine refuses a forward with an asset leg without a fee coin
   pool, and an engine whose `AUXILIARY_CHANNELS_API.surfaces` names
   `prepareForward`: otherwise `createAssetLightningHost` refuses with
-  `ERR_BEIGNET_LN_INVALID` or `ERR_BEIGNET_LN_UNSUPPORTED`. A host made
-  without it hands the engine no forward hook, and `start` refuses
-  `forwarding` and `primary` as before.
+  `ERR_BEIGNET_LN_INVALID` or `ERR_BEIGNET_LN_UNSUPPORTED`. From Beignet
+  0.44.0 the engine takes such a forward only while the fee coins ready
+  pay to claim it with every other spend that has a deadline
+  (`getFixedOutputFeeStatus().reserve`), so a primary that has just
+  started refuses forwards with an asset leg until its first coins are
+  made and confirmed, which it does on each block. A host made without it
+  hands the engine no forward hook, and `start` refuses `forwarding` and
+  `primary` as before.
 - `primary` is the price policy (`primaryNodePrice`), per asset ID or
   group key. `rate()` is the application's mid; a throw refuses the
   request, and both rates keep its scale, so give it at a scale fine
