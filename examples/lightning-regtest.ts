@@ -14,7 +14,10 @@
  * their quote's hint; they offer basic_mpp. Step 12 has a fourth wallet,
  * dave, whose two ordinary channels with the primary are each too small for
  * the payment, pay one of bob's asset invoices in two parts, which the
- * primary forwards as two asset HTLCs and bob settles together.
+ * primary forwards as two asset HTLCs and bob settles together. In step 13
+ * alice's wallet pays a Bitcoin invoice of carol's in two parts, one over
+ * each of two asset channels with the primary, neither of which holds the
+ * units alone.
  *
  * Run it with `npm run regtest:lightning`. The engine is the one
  * `scripts/regtest-lightning.sh` puts in place: the tarball named in
@@ -36,6 +39,7 @@ import {
 	assetLightningSupport,
 	createAssetLightningHost,
 	lightningStore,
+	type AssetLightningEvent,
 	type AssetLightningHost,
 	type AssetLightningHostOptions,
 	type LightningStoreBackend,
@@ -181,6 +185,8 @@ export interface HostExtras {
 	primary?: PrimaryPricePolicy;
 	/** The clock of the host and its service, in place of the wall clock. */
 	now?: () => bigint;
+	/** What the host's service says, read when it says it: a step sets it to listen. */
+	onEvent?: (event: AssetLightningEvent) => void;
 }
 
 export interface Host {
@@ -401,6 +407,7 @@ export const startHost = async (
 				)) &&
 			proposal.assets.every((balance) => balance.amount <= CHANNEL_UNITS),
 		...(extra.primary ? { forwarding: true, primary: extra.primary } : {}),
+		onEvent: (event) => extra.onEvent?.(event),
 		onError: noted(name)
 	});
 	await service.resume();
@@ -861,14 +868,15 @@ const open = async (
 	left: Host,
 	right: Host,
 	assetId: Buffer,
-	// The Bitcoin of the channel and how much of it starts on the peer's side.
-	terms: { fundingSatoshis?: bigint; pushMsat?: bigint } = {}
+	// The Bitcoin of the channel and how much of it starts on the peer's
+	// side, and the units it is funded with.
+	terms: { fundingSatoshis?: bigint; pushMsat?: bigint; units?: bigint } = {}
 ): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> => {
 	unwrap(await left.wallet.refreshWallet({}));
 	const opened = await left.service.openChannel({
 		pendingChannelId: randomBytes(32),
 		peer: nodeKey(right),
-		assets: [{ assetId, amount: CHANNEL_UNITS }],
+		assets: [{ assetId, amount: terms.units ?? CHANNEL_UNITS }],
 		fundingSatoshis: terms.fundingSatoshis ?? 2_000_000n,
 		pushMsat: terms.pushMsat ?? 500_000_000n,
 		feeRate: 1,
@@ -1232,6 +1240,10 @@ const payBitcoin = async (
  *
  * 12, before the closes: dave pays one of bob's asset invoices in two parts
  * through the primary.
+ *
+ * 13, before the closes: alice opens a second asset channel with the
+ * primary and pays a Bitcoin invoice of carol's in two parts, one over each
+ * of her asset channels.
  *
  * The asset channels are then closed, so that every unit is on the chain
  * again.
@@ -1959,8 +1971,284 @@ const primaryStep = async (
 		}
 		partsSaid = `12. Dave paid bob's asset invoice of 500 units in two parts, one over each of his two ordinary channels with the primary, neither enough alone: the primary forwarded each as an asset HTLC with the units its amount comes to and a carrier of its own, was paid for each part at least its units at the mid and its carrier, ${ahead} msat ahead over the payment at the mid, and bob's node settled the two as one payment, bob receiving ${received} units, with the quote spent and nothing left reserved.`;
 	}
-	// Every unit back on the chain: both asset channels closed.
+	// 13. A payment in parts that a wallet sends. Alice opens a second asset
+	// channel with the primary, of 300 units, so that neither of her two
+	// channels holds the units of a payment of 55,000 sat at the primary's
+	// ask, and the two together do: 556 units at 1,010,910 units a BTC, the
+	// ask raised for the payer's rounding, against about 404 units left on
+	// her first channel. Carol makes a Bitcoin invoice for it, which offers
+	// basic_mpp. Alice's wallet quotes it naming no channel: under one quote,
+	// it goes in two parts as even as her channels allow, one over each,
+	// each with a carrier of its own and the fewest units worth its amount at
+	// the quote's rate. The primary takes each part at what its units are
+	// worth at the ask, forwards it to carol over the ordinary channel, and
+	// carol's node settles the two as one payment. Only the split over two
+	// channels runs here: every ordinary channel of the run is a private one
+	// reached through an invoice's hint, which carries no HTLC maximum, so no
+	// payer sees a route's limit; the split by such a limit is in the
+	// adapter's tests.
+	const SECOND_UNITS = 300n;
+	const aliceBeforeSecond = await assetBalance(alice, assetId);
+	assert(
+		aliceBeforeSecond >= SECOND_UNITS,
+		`alice holds ${aliceBeforeSecond} units on the chain, too few for a second channel of ${SECOND_UNITS}`
+	);
+	const second = await timed('open, alice to the primary, a second', () =>
+		open(alice, primary, assetId, {
+			units: SECOND_UNITS,
+			fundingSatoshis: 1_000_000n,
+			pushMsat: 250_000_000n
+		})
+	);
+	primary.node.setChannelPolicy(second.channelId, {
+		feeBaseMsat: 0,
+		feeProportionalMillionths: 0,
+		cltvExpiryDelta: 40
+	});
+	let sentSaid = '';
+	{
+		const amountMsat = 55_000_000n;
+		const rate = askFor(amountMsat);
+		/** The fewest units worth at least `milliSatoshi` at `rate`, rounded down as the protocol rounds. */
+		const fewestAt = (milliSatoshi: bigint): bigint => {
+			let units = unitsAt(milliSatoshi, rate);
+			while (
+				rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, rate) <
+				milliSatoshi
+			)
+				units += 1n;
+			return units;
+		};
+		const atAsk = (units: bigint): bigint =>
+			rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, rate);
+		const atMid = (units: bigint): bigint =>
+			rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, PRIMARY_MID);
+		const whole = unitsAt(amountMsat, rate);
+		const half = amountMsat / 2n;
+		const channels = [
+			{ channelId: into.channelId, units: unitsOn(alice, into.channelId) },
+			{
+				channelId: second.channelId,
+				units: unitsOn(alice, second.channelId)
+			}
+		];
+		assert.equal(channels[1].units, SECOND_UNITS);
+		// Neither channel holds the payment, and each holds half of it: the
+		// two halves are the even split. The fuller channel's part goes first.
+		for (const { units } of channels)
+			assert(
+				units < whole && units >= fewestAt(half),
+				`alice's channel holds ${units} units, and the payment takes ${whole}, half of it ${fewestAt(half)}`
+			);
+		assert.notEqual(channels[0].units, channels[1].units);
+		const order = [...channels].sort((a, b) =>
+			a.units > b.units ? -1 : a.units < b.units ? 1 : 0
+		);
+		assert(whole <= CHANNEL_UNITS, 'the payment passes maxUnitsIn');
+		// Each part is a forward with an asset leg: two at once.
+		await feeCoinsReady(2);
+		const invoice = carol.node.createInvoice({
+			amountMsat,
+			description: 'paid in two parts with units through the primary',
+			expiry: 3600
+		}) as { bolt11: string; paymentHash: Buffer };
+		assert.equal(
+			native.invoice
+				.decode(invoice.bolt11)
+				.featureBits?.hasFeature(native.features.Feature.BASIC_MPP) ?? false,
+			true,
+			"carol's invoice offers no basic_mpp"
+		);
+		const carrierSecond = carrierOf(
+			alice.node.getAuxiliaryChannelInfo(second.channelId)!.dustLimitSatoshis
+		);
+		const sides = (): Record<string, bigint> => ({
+			...balances(),
+			aliceUnitsSecond: unitsOn(alice, second.channelId),
+			primaryUnitsSecond: unitsOn(primary, second.channelId),
+			aliceMsatSecond: msatOn(alice, second.channelId),
+			primaryMsatSecond: msatOn(primary, second.channelId)
+		});
+		const before = sides();
+		const said: Extract<AssetLightningEvent, { type: 'payment' }>[] = [];
+		alice.extra.onEvent = (event): void => {
+			if (
+				event.type === 'payment' &&
+				event.paymentHash.equals(invoice.paymentHash)
+			)
+				said.push(event);
+		};
+		try {
+			const priced = await alice.service.quotePayment({
+				invoice: invoice.bolt11,
+				asset: named
+			});
+			assert.equal(priced.parts, 2, 'the payment is not quoted in two parts');
+			assert.deepEqual(
+				priced.channelIds.map((id) => id.toString('hex')),
+				order.map(({ channelId }) => channelId.toString('hex')),
+				'the parts are not one over each channel, the fuller first'
+			);
+			assert.deepEqual(priced.assetRate, rate);
+			assert.equal(priced.milliSatoshi, amountMsat);
+			assert.equal(priced.feeMsat, 0n);
+			assert.equal(priced.assetAmount, 2n * fewestAt(half));
+			assert.equal(priced.carrierMsat, carrierIn + carrierSecond);
+			const paid = await alice.service.payInvoice({
+				quoteId: priced.quoteId,
+				maxAssetAmount: priced.assetAmount
+			});
+			assert.deepEqual([paid.parts, paid.planned], [2, 2]);
+			await until(
+				"alice's payment to carol in two parts",
+				() => alice.service.payment(invoice.paymentHash)?.status !== 'pending'
+			);
+			assert.equal(
+				alice.service.payment(invoice.paymentHash)?.status,
+				'complete'
+			);
+			await settled();
+			await until('every HTLC of the second channel removed for good', () =>
+				[alice, primary].every(
+					(host) =>
+						host.node.getRawChannel(second.channelId)!.getFullState().htlcs
+							.size === 0
+				)
+			);
+			// Alice's own record: each part over its channel, half the
+			// payment, with the fewest units worth it at the quote's rate.
+			const hash = invoice.paymentHash.toString('hex');
+			const row = JSON.parse(
+				alice.store.transaction((tx) => tx.get(`tap/channel/v1/sent/${hash}`))!
+			) as {
+				status: string;
+				planned: number;
+				parts: {
+					channelId: string;
+					assetAmount: string;
+					valueMsat: string;
+					status: string;
+				}[];
+			};
+			assert.equal(row.status, 'complete');
+			assert.equal(row.planned, 2);
+			assert.deepEqual(
+				row.parts.map((part) => [
+					part.channelId,
+					BigInt(part.valueMsat),
+					BigInt(part.assetAmount),
+					part.status
+				]),
+				order.map(({ channelId }) => [
+					channelId.toString('hex'),
+					half,
+					fewestAt(half),
+					'complete'
+				]),
+				"alice's record of the parts is not what was planned"
+			);
+			const units = fewestAt(half);
+			const byChannel = new Map(
+				order.map(({ channelId }) => [channelId.toString('hex'), units])
+			);
+			const unitsInto = byChannel.get(into.channelId.toString('hex'))!;
+			const unitsSecond = byChannel.get(second.channelId.toString('hex'))!;
+			// Each part's units and carrier moved from alice to the primary,
+			// and the payment from the primary to carol.
+			const after = sides();
+			assert.deepEqual(
+				Object.fromEntries(
+					Object.entries(after)
+						.map(([key, value]): [string, bigint] => [key, value - before[key]])
+						.filter(([, change]) => change !== 0n)
+				),
+				{
+					aliceUnits: -unitsInto,
+					primaryUnitsIn: unitsInto,
+					aliceUnitsSecond: -unitsSecond,
+					primaryUnitsSecond: unitsSecond,
+					aliceMsat: -carrierIn,
+					primaryMsatIn: carrierIn,
+					aliceMsatSecond: -carrierSecond,
+					primaryMsatSecond: carrierSecond,
+					carolMsat: amountMsat,
+					primaryMsatOrdinary: -amountMsat
+				}
+			);
+			// The primary reserved each part at what it forwarded, which its
+			// units are worth at the ask, and each settled: the quote is spent
+			// on both sides, and nothing is left reserved in either book.
+			const wallClock = (): bigint => BigInt(Math.floor(Date.now() / 1000));
+			const book = new lightning.QuoteBook(primary.store, { now: wallClock });
+			const stored = book.get(nodeKey(alice), priced.quoteId);
+			assert.equal(stored?.spent, true, 'the primary holds the quote unspent');
+			assert.deepEqual(
+				stored.reservations.map((reservation) => [
+					BigInt(reservation.assetAmount),
+					BigInt(reservation.milliSatoshi),
+					reservation.state
+				]),
+				[
+					[units, half, 'settled'],
+					[units, half, 'settled']
+				],
+				'the primary reserved the parts otherwise'
+			);
+			for (const reservation of stored.reservations)
+				assert(
+					atAsk(BigInt(reservation.assetAmount)) >=
+						BigInt(reservation.milliSatoshi),
+					`the primary forwarded ${reservation.milliSatoshi} msat for ${reservation.assetAmount} units, worth ${atAsk(BigInt(reservation.assetAmount))} at the ask`
+				);
+			for (const [host, peer] of [
+				[primary, nodeKey(alice)],
+				[alice, nodeKey(primary)]
+			] as const) {
+				const own = new lightning.QuoteBook(host.store, { now: wallClock });
+				assert.equal(
+					own.get(peer, priced.quoteId)?.spent,
+					true,
+					`${host.name} holds the quote unspent`
+				);
+				assert(
+					!own
+						.list()
+						.some((kept) =>
+							kept.reservations.some(
+								(reservation) => reservation.state === 'reserved'
+							)
+						),
+					`${host.name} holds a reservation still reserved`
+				);
+			}
+			// Over the payment the primary is ahead at the mid: the units it
+			// took and the carriers it kept, less what it paid carol.
+			const ahead = atMid(2n * units) + carrierIn + carrierSecond - amountMsat;
+			assert(ahead > 0n, `the primary's net over the payment is ${ahead} msat`);
+			// One event for the payment, with its two parts.
+			await until('alice says the payment', () => said.length > 0, 30000);
+			await delay(2000);
+			assert.equal(said.length, 1, 'alice said the payment more than once');
+			assert.deepEqual(
+				{
+					status: said[0].status,
+					parts: said[0].parts,
+					assetAmount: said[0].assetAmount
+				},
+				{ status: 'complete', parts: 2, assetAmount: 2n * units }
+			);
+			sentSaid = `13. Alice paid carol's Bitcoin invoice of ${amountMsat / 1000n} sat in two parts under one quote, one over each of her two asset channels with the primary, neither of which held the ${whole} units the payment takes at the ask: each part ${half / 1000n} sat with ${units} units, the fewest worth it at the quote's rate, and a carrier of its own; the primary forwarded each to carol over the ordinary channel at no more than its units are worth at the ask, ${ahead} msat ahead at the mid, carol's node settled the two as one payment, the quote is spent with nothing left reserved, and alice said the payment once.`;
+		} finally {
+			alice.extra.onEvent = undefined;
+		}
+	}
+	// Every unit back on the chain: the three asset channels closed.
 	const end = balances();
+	const endSecond = {
+		alice: unitsOn(alice, second.channelId),
+		primary: unitsOn(primary, second.channelId)
+	};
+	const aliceAfterInto = aliceBeforeSecond - SECOND_UNITS + end.aliceUnits;
 	await timed('cooperative close, alice and the primary', async () => {
 		await alice.service.closeChannel({ channelId: into.channelId });
 		await recovered(
@@ -1968,11 +2256,26 @@ const primaryStep = async (
 			into.channelId,
 			assetId,
 			[
-				[alice, aliceOnChain - CHANNEL_UNITS + end.aliceUnits],
+				[alice, aliceAfterInto],
 				[primary, end.primaryUnitsIn]
 			]
 		);
 	});
+	await timed(
+		'cooperative close, alice and the primary, the second',
+		async () => {
+			await alice.service.closeChannel({ channelId: second.channelId });
+			await recovered(
+				'cooperative close, alice and the primary, the second',
+				second.channelId,
+				assetId,
+				[
+					[alice, aliceAfterInto + endSecond.alice],
+					[primary, end.primaryUnitsIn + endSecond.primary]
+				]
+			);
+		}
+	);
 	await timed('cooperative close, the primary and bob', async () => {
 		await primary.service.closeChannel({ channelId: out.channelId });
 		await recovered(
@@ -1980,7 +2283,7 @@ const primaryStep = async (
 			out.channelId,
 			assetId,
 			[
-				[primary, end.primaryUnitsIn + end.primaryUnitsOut],
+				[primary, end.primaryUnitsIn + endSecond.primary + end.primaryUnitsOut],
 				[bob, bobOnChain + end.bobUnits]
 			]
 		);
@@ -1991,6 +2294,7 @@ const primaryStep = async (
 		"11. A primary between alice and bob converted at its quotes in all three directions, forwarded to bob through his quote's hint, the only one in his asset invoices though he also held an ordinary channel, refused an expired quote (and bob refused a second invoice under one quote), and gave every unit back on the chain."
 	);
 	console.log(partsSaid);
+	console.log(sentSaid);
 	return { primary, carol, dave };
 };
 
