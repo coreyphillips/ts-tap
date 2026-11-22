@@ -1384,7 +1384,9 @@ const service = host.start(adapter, {
   quote. One worth less is a part of a payment a payer split: it carries
   the units its amount comes to at the quote's rate, rounded down, and a
   carrier of its own, over a usable channel with the quote's peer that
-  holds them (the fullest first), and is reserved at what those units are
+  holds them (the one whose carrier is the smallest, the fullest of those,
+  so a second ask after a stop takes no larger carrier than its first
+  found it pays), and is reserved at what those units are
   worth at the rate, within the quote's fill. A part goes only when it
   pays its own way at the policy's mid now: what it pays covers what its
   units are worth at the mid and the carrier of the channel it goes out
