@@ -5,6 +5,34 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, an asset invoice paid in parts (#165): every host sets
+  `receiveInParts: true`, so the engine collects the HTLCs that pay an
+  asset invoice in parts from the quote's peer and settles them together,
+  and `assetLightningSupport()` asks for `receiveInParts` among the
+  engine's surfaces, as Beignet 0.45.0 names it. `createInvoice` lets the
+  engine offer basic_mpp (`assetInvoice: {}`) unless the caller passes
+  `inParts: false` or one unit at the quote's rate is worth at least the
+  carrier of the peer's asset channels, and then asks with
+  `assetInvoice: { inParts: false }`. `inParts` of the invoice's view and
+  of the payments object's result says whether the string offers
+  basic_mpp, and an `inParts` that is not a boolean is refused with
+  `ERR_BEIGNET_LN_INVALID`. Each HTLC that pays an invoice that offered
+  basic_mpp, a part or the whole, is valued at what its onion declares,
+  and refused unless its units are at least what that comes to at the
+  rate, rounded down (`valueAtDeclared` of the core's
+  `valueIncomingAssetPayment`); an invoice that offered none keeps the
+  check of one HTLC. Each settled HTLC is said as an `invoice` event with
+  the `receivedAssetAmount` of that moment. An HTLC the payer took back on
+  the chain after the node revealed its preimage leaves the invoice's
+  received units for a lost row of its own (`tap/channel/v1/lost/`), keeps
+  its reservation settled, and is said as an `invoice` event with
+  `status: 'lost'`; an invoice with nothing left received reads `lost`,
+  and `AssetHtlcOutcome` has `lost`. A primary forwards a part of a quote
+  to be paid, a forward worth less than the quote's face: the units its
+  amount comes to at the rate, rounded down, with a carrier of its own, and
+  at most `1 + floor(margin / carrier)` parts of one quote, the margin
+  counted at the mid of the started primary's policy
+  (`ERR_BEIGNET_LN_PRICE_BOUND` past it).
 - Asset Lightning, a wallet's asset invoice (#167): `createInvoice` asks the
   engine for an asset invoice, `assetInvoice: {}` with the quote's hint as
   its one routing hint. The invoice carries that hint alone, whatever

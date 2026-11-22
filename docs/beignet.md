@@ -1125,23 +1125,26 @@ Each call of `payInvoice` is one try, and the record stands for the latest:
 An incoming HTLC is the wallet's asset business when its payment hash is
 that of an invoice made here or when it carries an asset record. Such an
 HTLC is accepted only when it pays the invoice with the invoiced asset,
-under the quote the invoice names, in the amount the invoice comes to, over
-a channel funded with that asset. Bitcoin never settles an asset invoice,
-at any amount and on any channel, and an asset HTLC that is to be forwarded
-is refused. The engine's hook has three answers: a value in millisatoshis
-accepts, a throw refuses, and `undefined` says the HTLC is none of the
-wallet's asset business, which the engine then treats as it would with no
-provider. While its rows cannot be read the hook refuses every HTLC, and
-while the service is not running it refuses the ones that are its business.
+under the quote the invoice names, in the amount the invoice comes to (for
+a payment in parts, the amount each part declares), over a channel funded
+with that asset. Bitcoin never settles an asset invoice, at any amount and
+on any channel, and an asset HTLC that is to be forwarded is refused. The
+engine's hook has three answers: a value in millisatoshis accepts, a throw
+refuses, and `undefined` says the HTLC is none of the wallet's asset
+business, which the engine then treats as it would with no provider. While
+its rows cannot be read the hook refuses every HTLC, and while the service
+is not running it refuses the ones that are its business, but for a part
+it valued before whose reservation still stands.
 
-`createInvoice` asks the engine for an asset invoice (`assetInvoice: {}`)
+`createInvoice` asks the engine for an asset invoice (`assetInvoice`)
 whose one routing hint is its quote's: the peer, the quote's alias as the
 short channel id, and the peer's terms for the channel. The engine adds no
-hint of the wallet's ordinary channels to such an invoice, and offers
-basic_mpp on it only where it collects the parts of an asset payment, which
-this wallet does not ask of it. The invoice names one way in, through the
-peer that gave the quote, whatever other channels the wallet holds, and a
-payer pays it with one HTLC. The engine refuses an asset invoice before it
+hint of the wallet's ordinary channels to such an invoice. The invoice
+names one way in, through the peer that gave the quote, whatever other
+channels the wallet holds. It offers basic_mpp where the engine can
+collect its parts, so that a payer may split the payment (see "An invoice
+paid in parts" below), and otherwise a payer pays it with one HTLC. The
+engine refuses an asset invoice before it
 keeps anything of it, and `createInvoice` then rejects with
 `ERR_BEIGNET_LN_UNSUPPORTED` when the node makes no asset invoice (the
 engine's `ASSET_INVOICE_UNSUPPORTED`), and with `ERR_BEIGNET_LN_PAYMENT`
@@ -1160,17 +1163,21 @@ wallet holds it to the amount:
   unit whose face comes back as no unit at all: a payer that turns the
   face into units and rounds down, as the upstream implementation does,
   would have nothing to send. Nothing of the peer's answer is kept.
-- The engine fails back at once an HTLC that is valued below the total its
-  onion declares. An HTLC that carries the invoiced amount, or the one
-  unit less, is therefore answered with the invoice's whole face, never
-  with less.
-- An HTLC settles an invoice only when it carries the invoiced amount, or
-  one unit less where the rate rounds a payer who reads the face down by
-  one. It is never less, whatever the face comes to.
+- An invoice that offered no basic_mpp is paid by one HTLC. That HTLC
+  settles it only when it carries the invoiced amount, or one unit less
+  where the rate rounds a payer who reads the face down by one, whatever
+  its onion declares. It is never less, whatever the face comes to. Such an
+  HTLC is answered with the invoice's whole face, never with less: the
+  engine settles a payment once the values reach the total its onion
+  declares, and one valued below that would wait for parts that never
+  come.
+- An invoice that offered basic_mpp values each HTLC, a part or the whole,
+  at what its onion declares, as "An invoice paid in parts" says.
 - `invoices()` gives `assetAmount`, the amount invoiced, and
   `receivedAssetAmount`, the units actually received: the sum over the
   HTLCs that settled the invoice, written down by the host object when the
-  engine reports each one settled. The `invoice` event carries both. A paid
+  engine reports each one settled, less those the payer took back on the
+  chain after. The `invoice` event carries both, once for each HTLC. A paid
   invoice keeps reading `paid` after the engine has forgotten the payment.
 
 The engine keeps an invoice past its expiry, looks at no expiry when an HTLC
@@ -1223,6 +1230,71 @@ with auxiliary channels is still to do.
 [lightning-limits.md](lightning-limits.md) lists in one place what asset
 channels do and do not do, in sentences for an application's own
 documentation.
+
+### An invoice paid in parts
+
+A payer may split a payment whenever the invoice lets it. A payment that
+comes through a primary then reaches the wallet as one asset HTLC for each
+part, under one payment hash. Every host sets `receiveInParts: true` in
+the engine's configuration, so the engine collects such HTLCs from the
+quote's peer into one set, has the wallet value each, and settles them
+together once the values reach the total the payer declared. The engine
+needs `receiveInParts` among its surfaces, as Beignet 0.45.0 names it:
+`assetLightningSupport()` asks for it, and on an engine that does not name
+it `createAssetLightningHost` refuses with `ERR_BEIGNET_LN_UNSUPPORTED`.
+
+- **What an invoice offers.** The engine offers basic_mpp on an asset
+  invoice only where it can collect the parts: no hold invoice, a hint
+  that ends at one peer, and that peer's asset channels holding two HTLCs
+  at once toward the wallet. `createInvoice` lets it (`assetInvoice: {}`)
+  unless the caller passes `inParts: false`, for a peer that does not
+  forward the parts of one payment under its quote, or one unit at the
+  quote's rate is worth at least the carrier of the peer's asset channels
+  (the smallest, since a part may come over any): there a part could come
+  short of what it declares by more than the carrier it brings. In both
+  cases it asks with `assetInvoice: { inParts: false }`. `inParts` of the
+  invoice's view says whether the string the engine returned offers
+  basic_mpp. An `inParts` that is neither `true` nor `false` is refused
+  with `ERR_BEIGNET_LN_INVALID` before anything is kept, and nothing new is
+  stored for it.
+- **What each part is worth.** Each HTLC that pays an invoice that offered
+  basic_mpp, a part or the whole, is valued at what its onion declares it
+  delivers. It is refused when it declares nothing, and unless its units
+  are at least what that amount comes to at the invoice's rate, rounded
+  down. So a part falls
+  short of what it declares by less than one unit, which the wallet
+  carries and the carrier the part brings is worth more than, and no part
+  takes an allowance meant for another: the set completes only once the
+  declared amounts reach the payer's total. The parts reserve against the
+  quote's fill, and one past it is refused
+  (`ERR_LIGHTNING_QUOTE_EXHAUSTED`). A part asked about again, after a
+  restart or in another order, gets the same value and its one
+  reservation; one whose reservation still stands is valued while the
+  service is not running, since the engine collects a set anew as its
+  channels come back.
+- **What is said.** Each HTLC that settles comes to `onEvent` as an
+  `invoice` event with `status: 'paid'` and the `receivedAssetAmount` of
+  that moment, so a payment in three parts is said three times, rising.
+  `receivedAssetAmount` can end under `assetAmount` by less than a unit for
+  each HTLC that paid the invoice.
+- **A part lost on the chain.** The engine never gives up a set it
+  committed: each part is settled in its channel or claimed on the chain.
+  A part the payer takes back on the chain after the node revealed its
+  preimage, or a single HTLC lost the same way, is reported failed with
+  `preimageRevealed`. Its units leave the invoice's received row for a lost
+  row of the invoice (`tap/channel/v1/lost/`), its reservation stays
+  settled when it had settled, and an `invoice` event says
+  `status: 'lost'` with the lowered `receivedAssetAmount`. The invoice
+  reads `paid` while units stay received, and `lost`, never `open` again,
+  once none does. A primary's incoming leg lost that way is the forward's
+  (`loss: true` on its `forward` event) and changes no invoice.
+- **Going back.** Nothing new is stored but the lost row. A library before
+  this change sets no `receiveInParts`, so the engine fails back the parts
+  of an invoice that offered basic_mpp: a host goes back only once such
+  invoices have expired. On a primary, an older library refuses a second
+  ask about a part and releases it, so the part fails back, and matches a
+  part's end by its circuit. An older library writes a lost HTLC down as
+  unmatched and keeps counting its units as received.
 
 ### A primary
 
@@ -1293,12 +1365,30 @@ const service = host.start(adapter, {
   `createAssetLightningHost`, is how many live quotes one peer may hold, 8
   by default.
 - Each forward is checked against its quote (the asset, the units, the
-  rate, the expiry, the peer, and one HTLC for the whole quote) and
-  reserved by its incoming HTLC before anything is offered. An expired or
-  used quote, a second payment on one quote, the wrong asset, too few or
-  too many units, part of a quote and a forward over an asset channel the
-  onion names are refused. The engine asks again about an HTLC only after
-  a stop, and is answered as before.
+  rate, the expiry, the peer) and reserved by its incoming HTLC before
+  anything is offered. An expired or used quote, a second payment on one
+  quote, the wrong asset, too few or too many units, a part worth less
+  than one unit and a forward over an asset channel the onion names are
+  refused. The engine asks again about an HTLC only after a stop, and is
+  answered from its reservation, whether or not a primary is started.
+- A forward worth at least the face of a quote to be paid pays the whole
+  quote. One worth less is a part of a payment a payer split: it carries
+  the units its amount comes to at the quote's rate, rounded down, and a
+  carrier of its own, over a usable channel with the quote's peer that
+  holds them (the fullest first), and is reserved at what those units are
+  worth at the rate, within the quote's fill. Each part past the first
+  costs the primary one more carrier, which the quote's price pays only
+  out of its margin: the face, less one carrier, less what the quote's
+  units are worth at the policy's mid now. So at most
+  `1 + floor(margin / carrier)` parts of a quote that have not failed go
+  out, with the largest carrier of the peer's usable asset channels for
+  the asset. A part past that is refused with `ERR_BEIGNET_LN_PRICE_BOUND`
+  before anything is reserved, a failed part frees its place, and a
+  forward of the whole quote is never refused by it. With no primary
+  started, no policy for the asset or no margin left, the bound is one.
+  At a mid of 1,000,000 units a BTC, a spread of 1% and a carrier of 355
+  sat, a quote of 500 units has a face of about 50,860 sat and a margin of
+  about 505 sat: two parts.
 - The fee and the CLTV delta of a forward are the node's own channel
   policy (`setChannelPolicy`) for its asset channels, and a forward with
   an asset leg needs a delta of at least 40 blocks: the hint of a wallet's
@@ -1308,7 +1398,8 @@ const service = host.start(adapter, {
   the forward by its incoming HTLC, the leg, its quote, and its units or
   the quote's face. `loss: true` marks an incoming leg the payer took back
   on the chain after the node had paid the outgoing one.
-- Not yet: multi-part asset payments and several asset IDs per channel.
+- Not yet: a wallet that sends an asset payment in parts, and several
+  asset IDs per channel.
 
 ### Grouped assets
 

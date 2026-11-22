@@ -29,7 +29,13 @@ export const BeignetLightningErrorCode = {
 	NoQuote: 'ERR_BEIGNET_LN_NO_QUOTE',
 	/** The quote is used up, too old, or was never given. */
 	QuoteExpired: 'ERR_BEIGNET_LN_QUOTE_EXPIRED',
-	/** Paying would take more of the asset than the bound the caller gave. */
+	/**
+	 * Paying would take more of the asset than the bound the caller gave.
+	 * On a primary: live quotes would commit the node past `maxUnitsOut` or
+	 * `maxUnitsIn`, or a forward of a part of a quote to be paid would cost
+	 * a carrier that the quote's price, at the mid now, no longer pays for.
+	 * Nothing was reserved.
+	 */
 	PriceBound: 'ERR_BEIGNET_LN_PRICE_BOUND',
 	/** The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. */
 	RateTooCoarse: 'ERR_BEIGNET_LN_RATE_TOO_COARSE',

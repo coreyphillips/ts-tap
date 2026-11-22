@@ -15,7 +15,8 @@ import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import {
 	AssetPayments,
 	primaryNodePrice,
-	userNodePrice
+	userNodePrice,
+	type PrimaryPricePolicy
 } from './lightning-payments';
 import {
 	AssetLightningService,
@@ -182,6 +183,8 @@ export const createAssetLightningHost = <F = unknown>(
 	let service: AssetLightningService | undefined;
 	/** A primary is started, and takes new forwards. */
 	let primary = false;
+	/** The price policy of the started primary, for the bound on parts of a quote. */
+	let primaryPolicy: PrimaryPricePolicy | undefined;
 	let reading = false;
 	/**
 	 * The delays of a channel with this peer, picked from what the peer
@@ -224,6 +227,8 @@ export const createAssetLightningHost = <F = unknown>(
 		onError: options.onError,
 		ready: (): boolean => !!service,
 		forwarding: (): boolean => !!service && primary,
+		primaryPolicy: (): PrimaryPricePolicy | undefined =>
+			service && primary ? primaryPolicy : undefined,
 		onHtlc: (outcome): void => service?.htlcResolved(outcome),
 		onForward: (end): void => service?.forwardResolved(end),
 		onFundingSigned: (context): void => service?.fundingSigned(context)
@@ -317,11 +322,12 @@ export const createAssetLightningHost = <F = unknown>(
 			const now = startOptions.now ?? options.now;
 			// Before the service starts: a policy that cannot be priced by
 			// refuses the start.
-			const pricing = startOptions.primary
-				? primaryNodePrice(payments, {
-						...startOptions.primary,
-						now: startOptions.primary.now ?? now
-					})
+			const policy: PrimaryPricePolicy | undefined = startOptions.primary && {
+				...startOptions.primary,
+				now: startOptions.primary.now ?? now
+			};
+			const pricing = policy
+				? primaryNodePrice(payments, policy)
 				: (startOptions.price ?? userNodePrice(payments, { now }));
 			const started: AssetLightningService = new AssetLightningService(
 				node,
@@ -339,12 +345,14 @@ export const createAssetLightningHost = <F = unknown>(
 						service = undefined;
 						price = undefined;
 						primary = false;
+						primaryPolicy = undefined;
 					}
 				}
 			);
 			service = started;
 			price = pricing;
 			primary = startOptions.forwarding === true;
+			primaryPolicy = policy;
 			return started;
 		},
 		service: () => service,

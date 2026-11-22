@@ -75,6 +75,19 @@ export interface AssetHtlcOutcome {
 	outcome: 'settled' | 'failed';
 	/** On a failed try that was recorded and never sent: nothing left the wallet. */
 	neverSent?: true;
+	/**
+	 * On a failed HTLC received for an invoice made here whose preimage the
+	 * node had revealed: the payer took it back on the chain all the same,
+	 * so its units were not received. They are counted as lost, and no
+	 * longer as received.
+	 */
+	lost?: true;
+	/**
+	 * For an HTLC received for an invoice made here, settled or lost: the
+	 * units the invoice had received once this end was counted, summed over
+	 * the HTLCs that settled it and were not lost.
+	 */
+	receivedAssetAmount?: bigint;
 }
 
 /**
@@ -170,6 +183,12 @@ export interface AssetPaymentsOptions {
 	 * started. A second ask about an HTLC is answered whatever this says.
 	 */
 	forwarding?: () => boolean;
+	/**
+	 * The price policy of the primary that is started, or `undefined` when
+	 * none is. Read at each first ask about a forward of a part of a quote
+	 * to be paid, for the mid its bound on parts is counted at.
+	 */
+	primaryPolicy?: () => PrimaryPricePolicy | undefined;
 	/** Called after the engine reports the end of a leg of a forward, never inside it. */
 	onForward?: (end: AssetForwardEnd) => void;
 	/** Called when the engine reports an opening of this node at its point of no return. */
@@ -191,6 +210,14 @@ export interface AssetReceiveOptions {
 	 * new one. Refused with `ERR_LIGHTNING_QUOTE_NOT_FOUND` once it is gone.
 	 */
 	quoteId?: Buffer;
+	/**
+	 * `false` for an invoice paid by one HTLC: it offers no basic_mpp, for
+	 * a peer that does not forward the parts of one payment under its
+	 * quote. Left out, the invoice offers basic_mpp where the engine can
+	 * collect its parts, unless one unit at the quote's rate is worth at
+	 * least the carrier of the peer's channels.
+	 */
+	inParts?: boolean;
 }
 
 /** What a peer agreed to carry an invoice of this wallet for. */
@@ -211,6 +238,8 @@ export interface AssetInvoiceResult extends ICreateInvoiceResult {
 	assetAmount: bigint;
 	milliSatoshi: bigint;
 	quote: AssetReceiveQuote;
+	/** Whether the invoice offers basic_mpp, as read from its string: a payer may pay it in parts. */
+	inParts: boolean;
 }
 
 export interface AssetPayQuoteOptions {
@@ -325,10 +354,16 @@ export const requireFineRate = (amount: bigint, rate: rfq.FixedPoint): void => {
 export interface AssetInvoiceStatus extends lightning.AssetInvoice {
 	/**
 	 * The units actually received for the invoice: the sum over the HTLCs
-	 * that settled it. `amount` is what was invoiced.
+	 * that settled it, less those the payer took back on the chain after.
+	 * `amount` is what was invoiced.
 	 */
 	received: bigint;
-	status: 'open' | 'settled' | 'cancelled' | 'expired';
+	/**
+	 * `lost` once HTLCs that paid it were taken back on the chain and none
+	 * that stays received is left: the node had revealed the preimage, and
+	 * the units went back to the payer.
+	 */
+	status: 'open' | 'settled' | 'lost' | 'cancelled' | 'expired';
 }
 
 /** One asset unit for one satoshi, in asset units per BTC. */
@@ -415,7 +450,40 @@ interface MakingRow {
 }
 /** What each HTLC brought an invoice made here, by payment hash. */
 const RECEIVED_PREFIX = 'tap/channel/v1/received/';
+/**
+ * What each HTLC that paid an invoice made here and that the payer took
+ * back on the chain had brought, by payment hash: counted as lost, and no
+ * longer under `RECEIVED_PREFIX`.
+ */
+const LOST_PREFIX = 'tap/channel/v1/lost/';
 const UNMATCHED_PREFIX = 'tap/channel/v1/unmatched/';
+/** Whether an invoice offers basic_mpp: a payer may pay it in parts. */
+const offersBasicMpp = (invoice: IInvoice): boolean =>
+	invoice.featureBits?.hasFeature(native.features.Feature.BASIC_MPP) === true;
+/**
+ * Whether the invoice an HTLC pays offered basic_mpp, read from the
+ * engine's record of it that comes with the HTLC. No record, a hold
+ * invoice, which stays paid by one HTLC, and a string that does not read
+ * or names another payment hash offered nothing.
+ */
+const offeredParts = (context: IAuxiliaryIncomingHtlc): boolean => {
+	const record = context.invoice;
+	if (!record || record.hold === true || typeof record.bolt11 !== 'string')
+		return false;
+	try {
+		const invoice = native.invoice.decode(record.bolt11);
+		return (
+			invoice.paymentHash.equals(context.paymentHash) && offersBasicMpp(invoice)
+		);
+	} catch {
+		return false;
+	}
+};
+/** A row of units by HTLC (`<channel id>:<HTLC id>`), empty when absent. */
+const readUnitsRow = (raw: string | undefined): Record<string, string> =>
+	raw === undefined ? {} : (JSON.parse(raw) as Record<string, string>);
+const sumUnitsRow = (row: Record<string, string>): bigint =>
+	Object.values(row).reduce((total, units) => total + BigInt(units), 0n);
 /** How many unmatched outcomes are kept: the latest. */
 export const MAX_UNMATCHED_OUTCOMES = 256;
 
@@ -454,6 +522,7 @@ export class AssetPayments {
 		Config,
 		| 'provider'
 		| 'initCustomRecords'
+		| 'receiveInParts'
 		| 'valueIncomingHtlc'
 		| 'onFundingSigned'
 		| 'onHtlcResolved'
@@ -501,6 +570,9 @@ export class AssetPayments {
 		this.hooks = {
 			provider: this.provider,
 			initCustomRecords: lightning.nativeAssetFeatures(),
+			// The engine collects the parts of an asset payment, each valued
+			// here at what it declares (`valueIncoming`).
+			receiveInParts: true,
 			valueIncomingHtlc: (context): bigint | undefined =>
 				this.valueIncoming(context),
 			// Idempotent: the engine may call it again after a restart. What
@@ -542,6 +614,13 @@ export class AssetPayments {
 				`the outcome ${JSON.stringify(said)} is not one this wallet knows, so nothing is ended on it`
 			);
 		const outcome = said === 'fulfilled' ? 'settled' : 'failed';
+		if (
+			outcome === 'failed' &&
+			context.direction === RECEIVED &&
+			context.preimageRevealed === true &&
+			this.madeHere(context.paymentHash)
+		)
+			return this.lostReceived(context);
 		this.taking(context, () =>
 			this.resolveReservation(
 				context.peerPubkey,
@@ -553,8 +632,9 @@ export class AssetPayments {
 				outcome
 			)
 		);
+		let received: bigint | undefined;
 		if (context.direction === RECEIVED && outcome === 'settled')
-			this.taking(context, () =>
+			received = this.taking(context, () =>
 				this.noteReceived(
 					context.paymentHash,
 					context.channelId,
@@ -581,7 +661,78 @@ export class AssetPayments {
 			paymentHash: Buffer.from(context.paymentHash),
 			htlcId: context.htlcId,
 			assetAmount: context.auxiliaryAmount,
-			outcome
+			outcome,
+			...(received === undefined ? {} : { receivedAssetAmount: received })
+		});
+	}
+
+	/**
+	 * Whether `paymentHash` is that of an invoice made here, kept or pruned.
+	 * A record that cannot be read is taken as none, and the outcome is
+	 * then taken as that of an HTLC of no invoice made here; a store that
+	 * cannot be asked throws, so that the engine delivers it again.
+	 */
+	private madeHere(paymentHash: Buffer): boolean {
+		try {
+			return !!this.invoices.get(paymentHash) || this.gone(paymentHash);
+		} catch (error) {
+			if (!willNotPass(error)) throw error;
+			return false;
+		}
+	}
+
+	/**
+	 * An HTLC received for an invoice made here that the payer took back on
+	 * the chain after the node had revealed its preimage, a part of a
+	 * payment or the whole. Its units leave the invoice's received row, if
+	 * they were counted, for its lost row, in one write, so that they are
+	 * counted once. Its reservation stays settled when it had settled, the
+	 * quote's payment having happened, and ends failed while it is still
+	 * reserved. Said through `onHtlc` with `lost`.
+	 */
+	private lostReceived(context: IAuxiliaryHtlcResolved): void {
+		this.taking(context, () => {
+			const records = context.customRecords;
+			if (!records) return;
+			const htlc = lightning.htlcFromCustomRecords(records);
+			if (!htlc.rfqId) return;
+			const identity = circuit(context.channelId, RECEIVED, context.htlcId);
+			const reservation = this.quotes
+				.get(peerKey(context.peerPubkey), htlc.rfqId)
+				?.reservations.find((candidate) => candidate.circuit === identity);
+			if (!reservation) return;
+			if (
+				reservation.paymentHash !== context.paymentHash.toString('hex') ||
+				reservation.assetAmount !==
+					lightning.sumAssetBalances(htlc.balances).toString()
+			)
+				fail('HTLC outcome conflicts with its quote reservation');
+			if (reservation.state === 'reserved')
+				this.quotes.resolve(
+					peerKey(context.peerPubkey),
+					htlc.rfqId,
+					identity,
+					'failed'
+				);
+		});
+		const received = this.taking(context, () =>
+			this.noteLost(
+				context.paymentHash,
+				context.channelId,
+				context.htlcId,
+				context.auxiliaryAmount
+			)
+		);
+		this.announce({
+			direction: 'received',
+			channelId: Buffer.from(context.channelId),
+			peer: peerKey(context.peerPubkey),
+			paymentHash: Buffer.from(context.paymentHash),
+			htlcId: context.htlcId,
+			assetAmount: context.auxiliaryAmount,
+			outcome: 'failed',
+			lost: true,
+			...(received === undefined ? {} : { receivedAssetAmount: received })
 		});
 	}
 
@@ -756,39 +907,83 @@ export class AssetPayments {
 
 	/**
 	 * Writes down the units an HTLC brought an invoice made here, under the
-	 * HTLC's own circuit so that a second delivery counts nothing twice.
+	 * HTLC's own circuit so that a second delivery counts nothing twice,
+	 * and returns what the invoice has received with them. An HTLC already
+	 * counted as lost is not counted again. `undefined` for an HTLC of no
+	 * invoice kept here.
 	 */
 	private noteReceived(
 		paymentHash: Buffer,
 		channelId: Buffer,
 		htlcId: bigint,
 		units: bigint
-	): void {
-		if (typeof units !== 'bigint' || units <= 0n) return;
+	): bigint | undefined {
+		if (typeof units !== 'bigint' || units <= 0n) return undefined;
 		// Only for an invoice made here, and while its record is kept.
-		if (!this.invoices.get(paymentHash)) return;
-		const key = RECEIVED_PREFIX + paymentHash.toString('hex');
-		this.options.store.transaction((tx) => {
-			const raw = tx.get(key);
-			const row = (raw === undefined ? {} : JSON.parse(raw)) as Record<
-				string,
-				string
-			>;
-			row[`${channelId.toString('hex')}:${htlcId}`] = units.toString();
-			tx.put(key, JSON.stringify(row));
+		if (!this.invoices.get(paymentHash)) return undefined;
+		const hash = paymentHash.toString('hex');
+		const entry = `${channelId.toString('hex')}:${htlcId}`;
+		return this.options.store.transaction((tx) => {
+			const row = readUnitsRow(tx.get(RECEIVED_PREFIX + hash));
+			if (readUnitsRow(tx.get(LOST_PREFIX + hash))[entry] === undefined) {
+				row[entry] = units.toString();
+				tx.put(RECEIVED_PREFIX + hash, JSON.stringify(row));
+			}
+			return sumUnitsRow(row);
 		});
 	}
 
-	/** The units received for an invoice, summed over the HTLCs that settled it. */
+	/**
+	 * Moves the units of an HTLC the payer took back on the chain from the
+	 * received row of an invoice made here to its lost row, in one write,
+	 * and returns what the invoice has received without them. The lost row
+	 * is a key of its own, so that a library that reads only the received
+	 * row finds nothing it does not know. `undefined` for an HTLC of no
+	 * invoice kept here.
+	 */
+	private noteLost(
+		paymentHash: Buffer,
+		channelId: Buffer,
+		htlcId: bigint,
+		units: bigint
+	): bigint | undefined {
+		if (!this.invoices.get(paymentHash)) return undefined;
+		const hash = paymentHash.toString('hex');
+		const entry = `${channelId.toString('hex')}:${htlcId}`;
+		return this.options.store.transaction((tx) => {
+			const received = readUnitsRow(tx.get(RECEIVED_PREFIX + hash));
+			const lost = readUnitsRow(tx.get(LOST_PREFIX + hash));
+			const counted = received[entry];
+			const brought =
+				typeof units === 'bigint' && units > 0n ? units.toString() : counted;
+			if (brought !== undefined) {
+				lost[entry] = brought;
+				tx.put(LOST_PREFIX + hash, JSON.stringify(lost));
+			}
+			if (counted !== undefined) {
+				delete received[entry];
+				if (Object.keys(received).length)
+					tx.put(RECEIVED_PREFIX + hash, JSON.stringify(received));
+				else tx.remove(RECEIVED_PREFIX + hash);
+			}
+			return sumUnitsRow(received);
+		});
+	}
+
+	/** The units received for an invoice, summed over the HTLCs that settled it and were not lost. */
 	receivedUnits(paymentHash: Buffer): bigint {
 		const raw = this.options.store.transaction((tx) =>
 			tx.get(RECEIVED_PREFIX + paymentHash.toString('hex'))
 		);
-		if (raw === undefined) return 0n;
-		return Object.values(JSON.parse(raw) as Record<string, string>).reduce(
-			(total, units) => total + BigInt(units),
-			0n
+		return sumUnitsRow(readUnitsRow(raw));
+	}
+
+	/** The units of the HTLCs that paid an invoice and that the payer took back on the chain. */
+	lostUnits(paymentHash: Buffer): bigint {
+		const raw = this.options.store.transaction((tx) =>
+			tx.get(LOST_PREFIX + paymentHash.toString('hex'))
 		);
+		return sumUnitsRow(readUnitsRow(raw));
 	}
 
 	private gone(paymentHash: Buffer): boolean {
@@ -886,12 +1081,20 @@ export class AssetPayments {
 	 * HTLC that is neither answers `undefined`.
 	 *
 	 * An HTLC for an invoice made here is refused unless it carries the
-	 * invoiced asset, under the quote the invoice names, in the amount the
-	 * invoice comes to at the rate it fixed: Bitcoin never settles an asset
-	 * invoice, at any amount and on any channel. An HTLC that carries assets
-	 * is refused unless it pays such an invoice over a channel funded with
-	 * them. Whatever cannot be decided, because a row cannot be read or the
-	 * wallet's service is not running, is refused.
+	 * invoiced asset, under the quote the invoice names: Bitcoin never
+	 * settles an asset invoice, at any amount and on any channel. What it
+	 * must carry depends on what the invoice offered, read from the
+	 * engine's record of it that comes with the HTLC. An invoice that
+	 * offered basic_mpp may be paid in parts, which the engine collects
+	 * into one set: each HTLC, a part or the whole, is valued at what its
+	 * onion declares it delivers, and refused unless its units come to that
+	 * at the invoice's rate, rounded down, so that it falls short by less
+	 * than one unit. Any other is paid by one HTLC, which carries the
+	 * amount the invoice comes to at the rate it fixed. An HTLC that carries
+	 * assets is refused unless it pays such an invoice over a channel funded
+	 * with them. Whatever cannot be decided, because a row cannot be read or
+	 * the wallet's service is not running, is refused, but for a part valued
+	 * here before whose reservation still stands.
 	 */
 	private valueIncoming(context: IAuxiliaryIncomingHtlc): bigint | undefined {
 		const carries = lightning.hasAssetHtlcRecords(context.customRecords);
@@ -911,7 +1114,14 @@ export class AssetPayments {
 			invoice = this.adopt(context.paymentHash);
 		}
 		if (!carries && !invoice) return undefined;
-		if (this.options.ready && !this.options.ready())
+		// A part valued before is valued again whatever the service does:
+		// the engine collects a set anew after a restart as its channels
+		// come back, which can be before the service has started.
+		if (
+			this.options.ready &&
+			!this.options.ready() &&
+			!this.valuedBefore(context)
+		)
 			refuse(
 				BeignetLightningErrorCode.NotReady,
 				'asset channels have not started on this wallet'
@@ -958,6 +1168,10 @@ export class AssetPayments {
 				BeignetLightningErrorCode.Payment,
 				'the HTLC names an asset the channel was not funded with'
 			);
+		// An invoice that offered basic_mpp may be paid in parts: each HTLC,
+		// a part or the whole, is worth what its onion declares, as long as
+		// its units come to that at the rate within one unit.
+		let declaredMsat: bigint | undefined;
 		if (context.isFinalHop && invoice) {
 			const peer = peerKey(context.peerPubkey);
 			const hint = invoice.quotes.find(
@@ -968,15 +1182,25 @@ export class AssetPayments {
 					BeignetLightningErrorCode.Payment,
 					'the invoice does not name this peer and quote'
 				);
-			// The invoiced amount, less the one unit a payer loses where the
-			// way through millisatoshis rounds it down, and never less: the
-			// face in millisatoshis says nothing about how few units are
-			// enough. This entry is paid with one HTLC, so one carries it all.
-			if (units < fewestInvoiceUnits(invoice.amount, hint.rate))
-				refuse(
-					BeignetLightningErrorCode.Payment,
-					'the HTLC carries less of the asset than the invoice asks for'
-				);
+			if (offeredParts(context)) {
+				declaredMsat = context.hopPayload.amountToForwardMsat;
+				if (typeof declaredMsat !== 'bigint' || declaredMsat <= 0n)
+					refuse(
+						BeignetLightningErrorCode.Payment,
+						'the HTLC declares no amount: an HTLC that pays an invoice that offered parts is worth what it declares'
+					);
+			} else {
+				// The invoiced amount, less the one unit a payer loses where
+				// the way through millisatoshis rounds it down, and never less:
+				// the face in millisatoshis says nothing about how few units
+				// are enough. Such an invoice is paid with one HTLC, so one
+				// carries it all, whatever its onion declares.
+				if (units < fewestInvoiceUnits(invoice.amount, hint.rate))
+					refuse(
+						BeignetLightningErrorCode.Payment,
+						'the HTLC carries less of the asset than the invoice asks for'
+					);
+			}
 		}
 		return lightning.valueIncomingAssetPayment(
 			{
@@ -986,7 +1210,12 @@ export class AssetPayments {
 				customRecords: context.customRecords,
 				wireMilliSatoshi: context.wireAmountMsat,
 				declaredMilliSatoshi:
-					context.hopPayload.amountToForwardMsat ?? context.wireAmountMsat,
+					declaredMsat ??
+					context.hopPayload.amountToForwardMsat ??
+					context.wireAmountMsat,
+				...(declaredMsat === undefined
+					? {}
+					: { valueAtDeclared: true as const }),
 				finalHop: context.isFinalHop,
 				now: this.now(),
 				group: (id) =>
@@ -1003,6 +1232,34 @@ export class AssetPayments {
 			this.quotes,
 			this.invoices
 		);
+	}
+
+	/**
+	 * Whether an HTLC was valued here before and its reservation is still
+	 * reserved: one on its circuit, for its payment hash and its units.
+	 */
+	private valuedBefore(context: IAuxiliaryIncomingHtlc): boolean {
+		try {
+			const htlc = lightning.htlcFromCustomRecords(context.customRecords);
+			if (!htlc.rfqId) return false;
+			const identity = circuit(context.channelId, RECEIVED, context.htlcId);
+			const hash = context.paymentHash.toString('hex');
+			const units = lightning.sumAssetBalances(htlc.balances).toString();
+			return (
+				this.quotes
+					.get(peerKey(context.peerPubkey), htlc.rfqId)
+					?.reservations.some(
+						(reservation) =>
+							reservation.circuit === identity &&
+							reservation.state === 'reserved' &&
+							reservation.paymentHash === hash &&
+							reservation.assetAmount === units
+					) === true
+			);
+		} catch {
+			// What cannot be read was not valued here.
+			return false;
+		}
 	}
 
 	/**
@@ -1217,10 +1474,18 @@ export class AssetPayments {
 	}
 
 	/**
-	 * The outgoing asset leg: the whole of a quote this node gave to be
-	 * paid, over a usable asset channel with the quote's peer that holds its
-	 * units and is not the incoming one, with records and a carrier as a
-	 * payment of this node's has. Reserved at the face.
+	 * The outgoing asset leg of a quote this node gave to be paid, over a
+	 * usable asset channel with the quote's peer that holds its units and is
+	 * not the incoming one, the fullest first, with records and a carrier as
+	 * a payment of this node's has.
+	 *
+	 * A forward worth at least the quote's face pays the whole quote, and
+	 * is reserved at the face. One worth less is a part of a payment in
+	 * parts: its units are what it is worth at the quote's rate, rounded
+	 * down, and it is reserved at what those are worth at the rate. On a
+	 * first ask a part is taken only within the bound of the quote's price
+	 * (`partBound`), counted before anything is reserved. A second ask is
+	 * answered from the reservation by the same rule, whatever the bound.
 	 */
 	private forwardOutgoing(
 		request: IAuxiliaryForwardRequest,
@@ -1238,15 +1503,21 @@ export class AssetPayments {
 			fail(
 				'the quote the short channel id names is not one to be paid in the asset'
 			);
-		const units = accept.maxInAsset || terms.maxInAsset;
-		const face = rfq.unitsToMilliSatoshi(
-			{ coefficient: units, scale: 0 },
-			lightning.quoteAssetRate(terms, accept)
-		);
-		if (request.amountToForwardMsat < face)
-			fail(
-				'the forward is worth less than the face of its quote: one HTLC pays the whole quote'
-			);
+		const fill = accept.maxInAsset || terms.maxInAsset;
+		const rate = lightning.quoteAssetRate(terms, accept);
+		const face = rfq.unitsToMilliSatoshi({ coefficient: fill, scale: 0 }, rate);
+		const whole = request.amountToForwardMsat >= face;
+		const units = whole
+			? fill
+			: rfq.scaleFixedPoint(
+					rfq.milliSatoshiToUnits(request.amountToForwardMsat, rate),
+					0
+				).coefficient;
+		if (!units)
+			fail('the forward is worth less than one unit at the rate of its quote');
+		const worth = whole
+			? face
+			: rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, rate);
 		if (held) {
 			if (
 				held.quote.id !== quote.id ||
@@ -1260,6 +1531,19 @@ export class AssetPayments {
 					'a second ask about this HTLC finds no reservation of its outgoing leg'
 				);
 			this.requireLiveQuote(quote, accept);
+			if (!whole) {
+				const bound = this.partBound(quote, terms, fill, face);
+				const taken = quote.reservations.filter(
+					(reservation) => reservation.state !== 'failed'
+				).length;
+				if (BigInt(taken) + 1n > bound)
+					refuse(
+						BeignetLightningErrorCode.PriceBound,
+						`the quote's price pays for no further part's carrier: at the mid now it pays for ${bound} part${
+							bound === 1n ? '' : 's'
+						} in all`
+					);
+			}
 		}
 		const specifier = lightning.quoteAssetSpecifier(terms);
 		const channel = this.listChannels()
@@ -1294,11 +1578,59 @@ export class AssetPayments {
 								),
 								paymentHash: request.paymentHash.toString('hex'),
 								assetAmount: units.toString(),
-								milliSatoshi: face.toString()
+								milliSatoshi: worth.toString()
 							}
 						}
 					})
 		};
+	}
+
+	/**
+	 * How many parts of a quote to be paid this node forwards, each with a
+	 * carrier of its own: as many as the quote's price pays the carriers
+	 * of. The price holds one carrier and a margin over what the quote's
+	 * units are worth at the mid (`primaryNodePrice`): each part past the
+	 * first costs one more carrier out of that margin, counted at the mid
+	 * of the started primary's policy now, and with the largest carrier of
+	 * the peer's usable asset channels for the asset, as the price takes
+	 * it. One with no primary started, no policy for the asset, a mid that
+	 * cannot be read, no such channel, or no margin left.
+	 */
+	private partBound(
+		quote: lightning.StoredQuote,
+		terms: rfq.QuoteRequest,
+		fill: bigint,
+		face: bigint
+	): bigint {
+		const asset = lightning.quoteAssetSpecifier(terms);
+		const entry = this.options
+			.primaryPolicy?.()
+			?.assets.find((candidate) => sameAsset(candidate.asset, asset));
+		if (!entry) return 1n;
+		const carrier = this.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === quote.peer &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					this.matches(info, asset)
+			)
+			.reduce((most, info) => {
+				const own = carrierMsat(info.dustLimitSatoshis);
+				return own > most ? own : most;
+			}, 0n);
+		if (!carrier) return 1n;
+		let atMid: bigint;
+		try {
+			atMid = rfq.unitsToMilliSatoshi(
+				{ coefficient: fill, scale: 0 },
+				entry.rate()
+			);
+		} catch {
+			// A mid that cannot be read pays for no further carrier.
+			return 1n;
+		}
+		const margin = face - carrier - atMid;
+		return margin > 0n ? 1n + margin / carrier : 1n;
 	}
 
 	/** Refuses a quote that takes no new HTLC: spent, or past its expiry. */
@@ -1779,8 +2111,10 @@ export class AssetPayments {
 						if (tx.get(key) === undefined) continue;
 						tx.put(GONE_PREFIX + hash, row);
 						tx.remove(key);
-						// What was received for an invoice goes with its record.
+						// What was received for an invoice, and what was lost of
+						// it, goes with its record.
 						tx.remove(RECEIVED_PREFIX + hash);
+						tx.remove(LOST_PREFIX + hash);
 						pruned++;
 					}
 					return pruned;
@@ -2249,10 +2583,19 @@ export class AssetPayments {
 		return result;
 	}
 
-	/** An invoice for `amount` of the asset, payable through the peer's quote. */
+	/**
+	 * An invoice for `amount` of the asset, payable through the peer's
+	 * quote. It offers basic_mpp where the engine can collect its parts
+	 * (`asksInParts`), and `inParts` in the result says whether it does.
+	 */
 	async createInvoice(
 		params: AssetReceiveOptions
 	): Promise<AssetInvoiceResult> {
+		if (params.inParts !== undefined && typeof params.inParts !== 'boolean')
+			refuse(
+				BeignetLightningErrorCode.Invalid,
+				'inParts of an asset invoice is true or false'
+			);
 		const { lifetime } = this.lifetimes(params);
 		const node = this.requireNode();
 		// An invoice the peer has no Bitcoin left to pay through is not
@@ -2381,16 +2724,54 @@ export class AssetPayments {
 						...this.hintTerms(node, params)
 					}
 				]
-			]
+			],
+			...(this.asksInParts(params, quote.rate) ? {} : { inParts: false })
 		});
 		// The row above stays if this write fails, and stands in for it.
 		this.keep(row, invoice.paymentHash);
+		let inParts = false;
+		try {
+			inParts = offersBasicMpp(native.invoice.decode(invoice.bolt11));
+		} catch {
+			// A string that does not read is said to offer nothing.
+		}
 		return {
 			...invoice,
 			assetAmount: params.amount,
 			milliSatoshi: quote.milliSatoshi,
-			quote
+			quote,
+			inParts
 		};
+	}
+
+	/**
+	 * Whether the engine is let offer basic_mpp on an invoice for `params`
+	 * at `rate`: not when the caller passed `inParts: false`, and not when
+	 * one unit at the rate is worth at least the carrier of the peer's
+	 * asset channels for the asset, the smallest of them since a part may
+	 * come over any. Below that, each part brings the wallet a carrier
+	 * worth more than the part can come short of what it declares, which is
+	 * less than a unit, so the wallet loses no value however a payer splits.
+	 * Without such a channel, the smallest carrier there is.
+	 */
+	private asksInParts(
+		params: AssetReceiveOptions,
+		rate: rfq.FixedPoint
+	): boolean {
+		if (params.inParts === false) return false;
+		const carriers = this.listChannels()
+			.filter(
+				(info) =>
+					info.peerPubkey === params.peer.toString('hex') &&
+					this.matches(info, params.asset)
+			)
+			.map((info) => carrierMsat(info.dustLimitSatoshis));
+		const carrier = carriers.length
+			? carriers.reduce((least, own) => (own < least ? own : least))
+			: carrierMsat(0n);
+		return (
+			rfq.unitsToMilliSatoshi({ coefficient: 1n, scale: 0 }, rate) < carrier
+		);
 	}
 
 	/**
@@ -2461,24 +2842,31 @@ export class AssetPayments {
 		return this.invoices.list().map((invoice) => {
 			const hash = invoice.paymentHash;
 			const received = this.receivedUnits(hash);
+			const lost = this.lostUnits(hash);
 			const kept = node.getInvoice(hash.toString('hex'));
 			// The wallet's own record of what an HTLC brought counts first: the
-			// engine forgets a payment a day after it ended.
+			// engine forgets a payment a day after it ended. An invoice whose
+			// HTLCs the payer took back, with none left received, is lost,
+			// whatever the engine says of its settling.
 			const settled =
 				received > 0n ||
-				!!kept?.settledAt ||
-				node.getPayment(hash)?.status === native.node.PaymentStatus.COMPLETED;
+				(lost === 0n &&
+					(!!kept?.settledAt ||
+						node.getPayment(hash)?.status ===
+							native.node.PaymentStatus.COMPLETED));
 			const cancelled = !!kept?.cancelledAt;
 			return {
 				...invoice,
 				received,
 				status: settled
 					? 'settled'
-					: cancelled
-						? 'cancelled'
-						: invoice.expiresAt <= now
-							? 'expired'
-							: 'open'
+					: lost > 0n
+						? 'lost'
+						: cancelled
+							? 'cancelled'
+							: invoice.expiresAt <= now
+								? 'expired'
+								: 'open'
 			};
 		});
 	}

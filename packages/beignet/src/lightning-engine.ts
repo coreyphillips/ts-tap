@@ -114,6 +114,13 @@ export interface IAuxiliaryHtlcResolution {
 	auxiliaryAmount: bigint;
 	customRecords?: CustomRecords;
 	outcome: 'fulfilled' | 'failed';
+	/**
+	 * Only on a failed outcome of an HTLC this node received: the node had
+	 * decided to settle it and its preimage left the node, in a fulfil made
+	 * in the channel or in a claim it signed for the chain, and the payer
+	 * took the output back all the same. The HTLC was not received.
+	 */
+	preimageRevealed?: true;
 }
 
 /**
@@ -418,13 +425,28 @@ export interface IAuxiliaryIncomingHtlc {
 	paymentHash: Buffer;
 	wireAmountMsat: bigint;
 	customRecords: CustomRecords;
-	hopPayload: { amountToForwardMsat?: bigint };
+	/**
+	 * The onion's own figures: what the payer says this HTLC delivers, and
+	 * for a payment in parts the total it declares for all of them.
+	 */
+	hopPayload: { amountToForwardMsat?: bigint; totalMsat?: bigint };
 	isFinalHop: boolean;
+	/**
+	 * For a part of a payment the engine collects (`receiveInParts`), the
+	 * other parts of its set still committed, each at the value this hook
+	 * gave it.
+	 */
 	acceptedHtlcs: readonly {
 		channelId: Buffer;
 		htlcId: bigint;
 		amountMsat: bigint;
 	}[];
+	/**
+	 * The engine's record of the invoice of the payment hash, when it has
+	 * one: its string, from which what it offered is read, and whether it
+	 * is a hold invoice.
+	 */
+	invoice?: { paymentHash?: string; bolt11: string; hold?: boolean };
 }
 
 /**
@@ -527,6 +549,14 @@ export interface IAssetChannel {
  * `auxiliaryChannels`.
  */
 export interface IAuxiliaryChannelConfig {
+	/**
+	 * The engine collects the HTLCs that pay an asset invoice in parts, all
+	 * from one peer, into one set, each at the value `valueIncomingHtlc`
+	 * gives it, and settles them together once the values reach the total
+	 * the payer declared. It also lets an asset invoice offer basic_mpp.
+	 * Left out, the engine fails back every part.
+	 */
+	receiveInParts?: boolean;
 	openingCsvPolicy?(peerPubkey: string): IAuxiliaryOpeningCsvPolicy | undefined;
 	allowLegacyHtlcSignatures?(peerPubkey: string): boolean;
 	provider: IChannelAuxiliaryProvider;
@@ -610,6 +640,12 @@ export interface IAssetInvoiceRequest {
 	minFinalCltvExpiry: number;
 	/** The hint through the peer that carries the quote's alias. */
 	routingHints: IAssetRoutingHint[][];
+	/**
+	 * `false` asks the engine not to offer basic_mpp on the invoice, so
+	 * that it is paid by one HTLC. Left out, the engine offers it where it
+	 * can collect the invoice's parts.
+	 */
+	inParts?: boolean;
 }
 
 /** An asset payment along a route the engine found. */
@@ -793,7 +829,8 @@ export const REQUIRED_SURFACES = [
 	'fundAuxiliaryChannel:unsigned',
 	'onFundingSigned',
 	'abandonAuxiliaryOpen',
-	'createInvoice:assetInvoice'
+	'createInvoice:assetInvoice',
+	'receiveInParts'
 ] as const;
 
 /**
@@ -955,10 +992,11 @@ export const requireAssetNode = (node: unknown): IAssetNode => {
 /**
  * Asks the engine for an asset invoice (`assetInvoice`) whose only routing
  * hint is the peer's quote alias. The engine adds no hint of the wallet's
- * ordinary channels to such an invoice, and offers basic_mpp on it only
- * where it collects the parts of an asset payment, which this wallet does
- * not ask of it. The invoice names one way in, through the peer that gave
- * the quote, and is paid by one HTLC.
+ * ordinary channels to such an invoice. It offers basic_mpp on it where it
+ * collects the parts of an asset payment, as this wallet asks of it
+ * (`receiveInParts`), unless asked with `inParts: false`: the invoice is
+ * then paid by one HTLC. Either way it names one way in, through the peer
+ * that gave the quote.
  *
  * The engine refuses an asset invoice before it keeps anything of it, with
  * an `AuxiliaryInvoiceError` that names the option at fault. That refusal is
@@ -978,7 +1016,7 @@ export const createAssetInvoice = (
 			expiry: request.expiry,
 			minFinalCltvExpiry: request.minFinalCltvExpiry,
 			extraRoutingHints: request.routingHints,
-			assetInvoice: {}
+			assetInvoice: request.inParts === false ? { inParts: false } : {}
 		});
 	} catch (error) {
 		throw invoiceRefusal(error) ?? error;
