@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { lightning } from 'ts-tap';
 import * as entry from '../src/lightning';
+import { REQUIRED_SURFACES } from '../src/lightning-engine';
 import {
 	codeOf,
 	fakeBackend,
@@ -192,6 +193,67 @@ describe('the asset Lightning host', () => {
 			).to.equal('ERR_BEIGNET_LN_UNSUPPORTED');
 		} finally {
 			ENGINE_API.surfaces = surfaces;
+		}
+	});
+
+	it('names receiveInParts among the surfaces it needs of the engine', () => {
+		expect(REQUIRED_SURFACES).to.include('receiveInParts');
+	});
+
+	it('counts an engine whose surfaces do not name receiveInParts as one without asset channels, and makes no host on it', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
+		const { surfaces } = ENGINE_API;
+		try {
+			ENGINE_API.surfaces = surfaces.filter(
+				(name) => name !== 'receiveInParts'
+			);
+			expect(entry.assetLightningSupport()).to.deep.include({
+				supported: false,
+				missing: ['surface receiveInParts']
+			});
+			expect(codeOf(() => entry.requireAssetLightningSupport())).to.equal(
+				'ERR_BEIGNET_LN_UNSUPPORTED'
+			);
+			expect(
+				codeOf(() =>
+					entry.createAssetLightningHost({
+						store: entry.lightningStore(fakeBackend()),
+						hrp: 'taprt'
+					})
+				)
+			).to.equal('ERR_BEIGNET_LN_UNSUPPORTED');
+		} finally {
+			ENGINE_API.surfaces = surfaces;
+		}
+	});
+
+	it('has the engine collect the parts of an asset payment: every host sets receiveInParts, a host that forwards as well', () => {
+		const { host } = make();
+		expect(host.attachment.auxiliaryChannels.receiveInParts).to.equal(true);
+		const plain = entry.createAssetLightningHost({
+			store: entry.lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt'
+		});
+		expect(plain.attachment.auxiliaryChannels.receiveInParts).to.equal(true);
+		// A host that forwards needs an engine that names prepareForward.
+		const named = ENGINE_API.surfaces.includes('prepareForward');
+		if (!named) ENGINE_API.surfaces.push('prepareForward');
+		try {
+			const forwarding = entry.createAssetLightningHost({
+				store: entry.lightningStore(fakeBackend(), 'tap/ln/'),
+				hrp: 'taprt',
+				fixedOutputFees: {},
+				forwards: true
+			});
+			expect(forwarding.attachment.auxiliaryChannels.receiveInParts).to.equal(
+				true
+			);
+		} finally {
+			if (!named)
+				ENGINE_API.surfaces.splice(
+					ENGINE_API.surfaces.indexOf('prepareForward'),
+					1
+				);
 		}
 	});
 

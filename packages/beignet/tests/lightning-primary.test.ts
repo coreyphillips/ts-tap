@@ -18,6 +18,7 @@ import {
 	AssetPayments,
 	primaryNodePrice,
 	type AssetForwardEnd,
+	type AssetHtlcOutcome,
 	type PrimaryAssetPrice,
 	type PrimaryPricePolicy
 } from '../src/lightning-payments';
@@ -520,9 +521,14 @@ interface Forwarder {
 	payments: AssetPayments;
 	node: FakeNode;
 	clock: { now: bigint };
-	/** Whether a primary is started. */
-	switch: { forwarding: boolean };
+	/**
+	 * Whether a primary is started, and the price policy of the started
+	 * primary that the payments object reads: none unless a test gives one.
+	 */
+	switch: { forwarding: boolean; policy?: PrimaryPricePolicy };
 	ends: AssetForwardEnd[];
+	/** The end of each asset HTLC, as the payments object says it. */
+	htlcs: AssetHtlcOutcome[];
 	errors: unknown[];
 	/** P's channel with B, which holds 200 units on P's side. */
 	out: FakeChannel;
@@ -547,15 +553,18 @@ const made: AssetPayments[] = [];
 const forwarder = (): Forwarder => {
 	const backend = fakeBackend();
 	const clock = { now: 1_000n };
-	const toggle = { forwarding: true };
+	const toggle: Forwarder['switch'] = { forwarding: true };
 	const ends: AssetForwardEnd[] = [];
+	const htlcs: AssetHtlcOutcome[] = [];
 	const errors: unknown[] = [];
 	const payments = new AssetPayments({
 		store: lightningStore(backend, 'tap/ln/'),
 		chainParamsHrp: 'taprt',
 		now: (): bigint => clock.now,
 		forwarding: (): boolean => toggle.forwarding,
+		primaryPolicy: (): PrimaryPricePolicy | undefined => toggle.policy,
 		onForward: (end): number => ends.push(end),
+		onHtlc: (outcome): number => htlcs.push(outcome),
 		onError: (error): number => errors.push(error)
 	});
 	made.push(payments);
@@ -583,6 +592,7 @@ const forwarder = (): Forwarder => {
 		clock,
 		switch: toggle,
 		ends,
+		htlcs,
 		errors,
 		out,
 		into,
@@ -778,12 +788,6 @@ describe('a forward with an asset leg', () => {
 			(p: Forwarder) => IAuxiliaryForwardRequest,
 			string
 		][] = [
-			[
-				'part of a quote',
-				(p): IAuxiliaryForwardRequest =>
-					p.btcIn({ amountToForwardMsat: 149_999n }),
-				'whole quote'
-			],
 			[
 				'a named asset channel, bitcoin in',
 				(p): IAuxiliaryForwardRequest => p.btcIn(named),
@@ -1107,6 +1111,40 @@ describe('a forward with an asset leg', () => {
 		expect(p.ends[1].quoteId).to.deep.equal(PAY_ID);
 	});
 
+	it('takes an incoming leg the payer took back on the chain as no invoice of its own: it writes no row of the payment hash and says no loss of an invoice', async () => {
+		const p = forwarder();
+		p.payments.prepareForward(p.assetIn());
+		const leg = {
+			htlcId: 7n,
+			direction: RECEIVED,
+			paymentHash: HASH,
+			auxiliaryAmount: 50n,
+			customRecords: carrying(50n),
+			state: p.into.state as never,
+			peerPubkey: OTHER.toString('hex'),
+			channelId: p.into.info.channelId
+		};
+		p.payments.hooks.onHtlcResolved!({ ...leg, outcome: 'fulfilled' });
+		p.payments.hooks.onHtlcResolved!({
+			...leg,
+			outcome: 'failed',
+			preimageRevealed: true
+		});
+		await tick();
+		expect(p.payments.listInvoices()).to.deep.equal([]);
+		expect(
+			[...p.backend.rows.keys()].filter((key) =>
+				key.includes(HASH.toString('hex'))
+			)
+		).to.deep.equal([]);
+		expect(
+			p.htlcs.map((outcome) => [outcome.outcome, outcome.lost])
+		).to.deep.equal([
+			['settled', undefined],
+			['failed', undefined]
+		]);
+	});
+
 	it("leaves the incoming reservation to the incoming HTLC's own end", () => {
 		const p = forwarder();
 		p.payments.prepareForward(p.assetIn());
@@ -1156,6 +1194,291 @@ describe('a forward with an asset leg', () => {
 		bitcoin.state.state = 'NORMAL';
 		expect(p.payments.reconcileReservations().released).to.equal(1);
 		expect(p.reservations(OUT_ID)).to.deep.equal([]);
+	});
+});
+
+/** The mid of the tests of parts: 400,000 units a BTC, a unit worth 250 sat. */
+const PART_MID: rfq.FixedPoint = { coefficient: 400_000n, scale: 0 };
+/**
+ * The rate a primary at that mid and a spread of 1% gives a quote to be
+ * paid 200 units, over a channel whose carrier is 355 sat: the face,
+ * 50,860,172 msat, is the bid's worth of the units and one carrier.
+ */
+const PART_RATE: rfq.FixedPoint = { coefficient: 393_235n, scale: 0 };
+/** B's quote to be paid 200 units at that rate. */
+const PART_ID = Buffer.alloc(32, 0x56);
+/** Half the face of that quote, which comes to 99 units. */
+const HALF = 25_430_086n;
+/** A primary's policy for the asset at the mid `rate` gives, with a spread of 1%. */
+const partPolicy = (
+	rate: () => rfq.FixedPoint = (): rfq.FixedPoint => PART_MID,
+	assetId: Buffer = FUNDED_ASSET
+): PrimaryPricePolicy => ({
+	assets: [
+		{
+			asset: { assetId },
+			rate,
+			spreadPpm: 10_000,
+			maxUnitsOut: 1_000n,
+			maxUnitsIn: 1_000n
+		}
+	]
+});
+/** Keeps B's quote of 200 units at that rate in the book of `payments`. */
+const keepPartQuote = (payments: AssetPayments): void => {
+	payments.quotes.put(issued(0x56, { units: 200n, rate: PART_RATE }), 'local');
+};
+/** A bitcoin HTLC to B's quote of 200 units worth `msat`: the HTLC `htlcId` of the channel IN. */
+const partOf = (htlcId: bigint, msat: bigint): IAuxiliaryForwardRequest => ({
+	paymentHash: HASH,
+	incoming: {
+		channelId: IN,
+		peerPubkey: OTHER.toString('hex'),
+		htlcId,
+		wireAmountMsat: msat + 1_000n,
+		cltvExpiry: 600,
+		customRecords: new Map(),
+		auxiliaryChannel: false
+	},
+	shortChannelId: alias(PART_ID),
+	amountToForwardMsat: msat,
+	outgoingCltvExpiry: 500
+});
+/** The units `msat` come to at the quote's rate, rounded down. */
+const partUnits = (msat: bigint): bigint =>
+	rfq.scaleFixedPoint(rfq.milliSatoshiToUnits(msat, PART_RATE), 0).coefficient;
+
+describe('a forward of a part of a quote to be paid', () => {
+	let undo: () => void;
+	before(() => {
+		undo = withAssetEngine();
+	});
+	after(() => undo());
+	afterEach(() => {
+		for (const payments of made.splice(0)) payments.close();
+	});
+
+	it('is of a quote a primary prices at the mid of these tests, whose face leaves the price of one more carrier: a bound of two parts', () => {
+		const p = forwarder();
+		// The quote of 150 units commits nothing once spent.
+		p.payments.quotes.spend(KEY, OUT_ID);
+		const answer = primaryNodePrice(p.payments, partPolicy())(
+			KEY,
+			asking(0x56, { units: 200n })
+		) as lightning.AssetQuotePrice;
+		expect(answer.assetRate).to.deep.equal(PART_RATE);
+		const face = rfq.unitsToMilliSatoshi(whole(200n), PART_RATE);
+		expect(face).to.equal(50_860_172n);
+		// The face, less one carrier, less what the units are worth at the
+		// mid: 505,172 msat, one carrier and a part of another.
+		expect(
+			face - 355_000n - rfq.unitsToMilliSatoshi(whole(200n), PART_MID)
+		).to.equal(505_172n);
+	});
+
+	it('forwards a part with the units its amount comes to at the rate, rounded down, and its own carrier, reserved under its incoming HTLC at their worth', () => {
+		const p = forwarder();
+		keepPartQuote(p.payments);
+		expect(partUnits(HALF)).to.equal(99n);
+		expect(p.payments.prepareForward(partOf(5n, HALF))).to.deep.equal({
+			outgoingChannel: {
+				channelId: p.out.info.channelId,
+				peerPubkey: KEY.toString('hex')
+			},
+			outgoingHtlc: {
+				customRecords: carrying(99n, PART_ID),
+				wireAmountMsat: 355_000n
+			}
+		});
+		expect(p.reservations(PART_ID)).to.deep.equal([
+			{
+				circuit: `forward:${IN.toString('hex')}:5`,
+				paymentHash: HASH.toString('hex'),
+				assetAmount: '99',
+				milliSatoshi: rfq.unitsToMilliSatoshi(whole(99n), PART_RATE).toString(),
+				amount: '99',
+				state: 'reserved'
+			}
+		]);
+		expect(p.reservations(PART_ID)[0].milliSatoshi).to.equal('25175785');
+		// A part worth less than a unit is refused, and reserves nothing.
+		expect(partUnits(250n)).to.equal(0n);
+		expect(
+			refusal(() => p.payments.prepareForward(partOf(6n, 250n)))
+		).to.not.equal('answered');
+		expect(p.reservations(PART_ID)).to.have.length(1);
+	});
+
+	it("forwards a part over a usable channel with the quote's peer that holds its units, though not the quote's, the fullest first", () => {
+		const p = forwarder();
+		keepPartQuote(p.payments);
+		p.switch.policy = partPolicy();
+		p.out.info.localAssetBalance = 120n;
+		const fuller = fakeChannel(3, KEY.toString('hex'), 'NORMAL', 150n);
+		p.node.channels.push(fuller);
+		expect(
+			p.payments.prepareForward(partOf(5n, HALF))!.outgoingChannel
+		).to.deep.equal({
+			channelId: fuller.info.channelId,
+			peerPubkey: KEY.toString('hex')
+		});
+		// The fuller one no longer holds a part's units.
+		fuller.info.localAssetBalance = 50n;
+		expect(
+			p.payments.prepareForward(partOf(6n, HALF))!.outgoingChannel
+		).to.deep.equal({
+			channelId: p.out.info.channelId,
+			peerPubkey: KEY.toString('hex')
+		});
+	});
+
+	it('forwards two parts within the bound, refuses a third with ERR_BEIGNET_LN_PRICE_BOUND before anything is reserved, and takes it once a part failed', () => {
+		const p = forwarder();
+		keepPartQuote(p.payments);
+		p.switch.policy = partPolicy();
+		p.payments.prepareForward(partOf(5n, HALF));
+		p.payments.prepareForward(partOf(6n, HALF));
+		// The third would fill the quote's 200 units exactly: only the
+		// bound refuses it.
+		expect(partUnits(600_000n)).to.equal(2n);
+		expect(
+			refusal(() => p.payments.prepareForward(partOf(7n, 600_000n)))
+		).to.contain('ERR_BEIGNET_LN_PRICE_BOUND');
+		expect(
+			p
+				.reservations(PART_ID)
+				.map((reservation) => [
+					reservation.circuit,
+					reservation.assetAmount,
+					reservation.state
+				])
+		).to.deep.equal([
+			[`forward:${IN.toString('hex')}:5`, '99', 'reserved'],
+			[`forward:${IN.toString('hex')}:6`, '99', 'reserved']
+		]);
+		// The first part's outgoing leg failed: its place is free.
+		p.payments.onForwardLegResolved(
+			ended('outgoing', 'failed', { auxiliaryAmount: 99n })
+		);
+		expect(
+			p.payments.prepareForward(partOf(7n, 600_000n))!.outgoingHtlc
+		).to.deep.equal({
+			customRecords: carrying(2n, PART_ID),
+			wireAmountMsat: 355_000n
+		});
+		expect(
+			p
+				.reservations(PART_ID)
+				.map((reservation) => [reservation.assetAmount, reservation.state])
+		).to.deep.equal([
+			['99', 'failed'],
+			['99', 'reserved'],
+			['2', 'reserved']
+		]);
+	});
+
+	it('answers a second ask about a part from its reservation alone, with no primary started and past the expiry of the quote, and takes no new part', () => {
+		const p = forwarder();
+		keepPartQuote(p.payments);
+		p.switch.policy = partPolicy();
+		const first = p.payments.prepareForward(partOf(5n, HALF));
+		const second = p.payments.prepareForward(partOf(6n, HALF));
+		// The node stopped before it kept the answers, and asks again with
+		// no primary started, after the quote expired.
+		p.switch.forwarding = false;
+		p.switch.policy = undefined;
+		p.clock.now = 1_700n;
+		expect(p.payments.prepareForward(partOf(6n, HALF))).to.deep.equal(second);
+		expect(p.payments.prepareForward(partOf(5n, HALF))).to.deep.equal(first);
+		expect(
+			p.reservations(PART_ID).map((reservation) => reservation.state)
+		).to.deep.equal(['reserved', 'reserved']);
+		expect(
+			refusal(() => p.payments.prepareForward(partOf(7n, 600_000n)))
+		).to.contain('ERR_BEIGNET_LN_NOT_READY');
+	});
+
+	it('counts a bound of one part with no primary started, with no policy for the asset, and with a mid at which the margin is gone, and reads the mid at each first ask', () => {
+		const moved: rfq.FixedPoint = { coefficient: 390_000n, scale: 0 };
+		// At that mid the units are worth more than the face less a carrier.
+		expect(rfq.unitsToMilliSatoshi(whole(200n), moved)).to.equal(51_282_051n);
+		for (const [why, policy] of [
+			['no primary started', undefined],
+			['no policy for the asset', partPolicy(undefined, Buffer.alloc(32, 3))],
+			['no margin at the mid', partPolicy(() => moved)]
+		] as const) {
+			const p = forwarder();
+			keepPartQuote(p.payments);
+			p.switch.policy = policy;
+			expect(p.payments.prepareForward(partOf(5n, HALF)), why).to.not.equal(
+				undefined
+			);
+			expect(
+				refusal(() => p.payments.prepareForward(partOf(6n, HALF))),
+				why
+			).to.contain('ERR_BEIGNET_LN_PRICE_BOUND');
+			expect(p.reservations(PART_ID), why).to.have.length(1);
+		}
+		const p = forwarder();
+		keepPartQuote(p.payments);
+		let mid = moved;
+		p.switch.policy = partPolicy(() => mid);
+		p.payments.prepareForward(partOf(5n, HALF));
+		expect(
+			refusal(() => p.payments.prepareForward(partOf(6n, HALF)))
+		).to.contain('ERR_BEIGNET_LN_PRICE_BOUND');
+		// Back at the mid the quote was priced at, a second part goes.
+		mid = PART_MID;
+		expect(p.payments.prepareForward(partOf(6n, HALF))).to.not.equal(undefined);
+		expect(p.reservations(PART_ID)).to.have.length(2);
+	});
+
+	it("refuses a part when no usable channel with the quote's peer is left, a carrier of 0, for want of a channel or by the bound but never by a division, and reserves nothing", () => {
+		const p = forwarder();
+		keepPartQuote(p.payments);
+		p.switch.policy = partPolicy();
+		p.out.info.state = 'SHUTTING_DOWN';
+		expect(
+			refusal(() => p.payments.prepareForward(partOf(5n, HALF)))
+		).to.contain('ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND');
+		expect(p.reservations(PART_ID)).to.deep.equal([]);
+		// A part reserved while the channel took HTLCs, and then it is gone.
+		p.out.info.state = 'NORMAL';
+		p.payments.prepareForward(partOf(5n, HALF));
+		p.out.info.state = 'SHUTTING_DOWN';
+		expect(refusal(() => p.payments.prepareForward(partOf(6n, HALF)))).to.match(
+			/^ERR_BEIGNET_LN_(PRICE_BOUND|INSUFFICIENT_OUTBOUND): /
+		);
+		expect(p.reservations(PART_ID)).to.have.length(1);
+	});
+
+	it('never refuses a forward worth the whole face by the bound: beside a part it is the fill that refuses it, and once the part failed it goes as today', () => {
+		const p = forwarder();
+		keepPartQuote(p.payments);
+		p.payments.prepareForward(partOf(5n, HALF));
+		const full = partOf(6n, 50_860_172n);
+		expect(refusal(() => p.payments.prepareForward(full))).to.contain(
+			'ERR_LIGHTNING_QUOTE_EXHAUSTED'
+		);
+		p.payments.onForwardLegResolved(
+			ended('outgoing', 'failed', { auxiliaryAmount: 99n })
+		);
+		expect(p.payments.prepareForward(full)!.outgoingHtlc).to.deep.equal({
+			customRecords: carrying(200n, PART_ID),
+			wireAmountMsat: 355_000n
+		});
+		expect(
+			p
+				.reservations(PART_ID)
+				.map((reservation) => [
+					reservation.assetAmount,
+					reservation.milliSatoshi,
+					reservation.state
+				])
+		).to.deep.equal([
+			['99', '25175785', 'failed'],
+			['200', '50860172', 'reserved']
+		]);
 	});
 });
 
@@ -1333,6 +1656,34 @@ describe('a host that forwards', () => {
 			'ERR_BEIGNET_LN_NOT_READY'
 		);
 		plainly.close();
+		host.close();
+	});
+
+	it("hands the started primary's policy to the forward of a part, and none once it stopped: a part is then answered again from its reservation, and a new one is not taken", () => {
+		const { host, clock } = hosted();
+		const service = host.start(fakeWallet(), {
+			fetchProvenance,
+			forwarding: true,
+			primary: partPolicy(),
+			now: (): bigint => clock.now
+		});
+		const payments = innards(service).payments as unknown as AssetPayments;
+		keepPartQuote(payments);
+		const hooks = host.attachment.auxiliaryChannels;
+		const first = hooks.prepareForward!(partOf(5n, HALF));
+		expect(first).to.have.keys(['outgoingChannel', 'outgoingHtlc']);
+		expect(hooks.prepareForward!(partOf(6n, HALF))).to.have.keys([
+			'outgoingChannel',
+			'outgoingHtlc'
+		]);
+		expect(codeOf(() => hooks.prepareForward!(partOf(7n, 600_000n)))).to.equal(
+			'ERR_BEIGNET_LN_PRICE_BOUND'
+		);
+		service.close();
+		expect(hooks.prepareForward!(partOf(5n, HALF))).to.deep.equal(first);
+		expect(codeOf(() => hooks.prepareForward!(partOf(7n, 600_000n)))).to.equal(
+			'ERR_BEIGNET_LN_NOT_READY'
+		);
 		host.close();
 	});
 
