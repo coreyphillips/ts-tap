@@ -1449,6 +1449,12 @@ What may refuse a part that the payer cannot see:
   the payment, as any refused part does.
 - A payer that rounds each part's units down, as another implementation's
   sender may, has every part refused by a primary of this library.
+- On a channel the peer opened, the commitment fee each further HTLC adds
+  is the peer's to pay, and the engine keeps room in the peer's balance
+  for one more HTLC only. A second part over such a channel (a split a
+  route's limit asks for) can be refused at its add when the peer's
+  balance does not cover that fee; the sending then stops with the first
+  part out.
 
 Going back to a library without parts: stop paying with assets, wait until
 no asset channel lists an `offered` HTLC and every payment record with
