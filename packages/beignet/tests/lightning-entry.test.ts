@@ -32,6 +32,7 @@ describe('@ts-tap/beignet/lightning on an engine without asset channels', () => 
 	it('exports the host, the store, the detection and the error codes', () => {
 		expect(Object.keys(entry).sort()).to.deep.equal([
 			'ASSET_FORWARD_MIN_CLTV_DELTA',
+			'ASSET_HINT_DEFAULT_TERMS',
 			'ASSET_OPEN_ENDED_REASONS',
 			'ASSET_PAYMENT_REFUSALS',
 			'BeignetLightningErrorCode',
@@ -93,6 +94,15 @@ describe('@ts-tap/beignet/lightning on an engine without asset channels', () => 
 		expect(entry.isNominalAssetRate({ coefficient: 5n, scale: 0 })).to.equal(
 			false
 		);
+	});
+
+	it("names lnd's default terms, which an asset invoice's hint names while the wallet holds none of its peer's, and keeps them from being changed", () => {
+		expect(entry.ASSET_HINT_DEFAULT_TERMS).to.deep.equal({
+			feeBaseMsat: 1000,
+			feeProportionalMillionths: 1,
+			cltvExpiryDelta: 80
+		});
+		expect(Object.isFrozen(entry.ASSET_HINT_DEFAULT_TERMS)).to.equal(true);
 	});
 });
 

@@ -614,14 +614,14 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 
 		it("names the peer's own terms for the channel in its hint, as the peer's channel_update gives them", async () => {
 			const made = ready();
-			// lnd's defaults, as a peer that runs Lightning Labs' daemons sends
-			// them for a channel it holds with this wallet.
+			// The terms of a peer whose operator changed lnd's defaults: each
+			// is other than what the hint names without the peer's terms.
 			(
 				made.channel.state as { remoteForwardingPolicy?: unknown }
 			).remoteForwardingPolicy = {
-				feeBaseMsat: 1000,
-				feeProportionalMillionths: 1,
-				cltvExpiryDelta: 80,
+				feeBaseMsat: 2500,
+				feeProportionalMillionths: 300,
+				cltvExpiryDelta: 100,
 				htlcMinimumMsat: 1000n,
 				htlcMaximumMsat: null,
 				timestamp: 1_795_104_451
@@ -632,14 +632,24 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			expect(hintOf(invoice)).to.deep.equal({
 				pubkey: PEER,
 				scid: scid.toString('hex'),
-				feeBaseMsat: 1000,
-				feeProportionalMillionths: 1,
-				cltvExpiryDelta: 80
+				feeBaseMsat: 2500,
+				feeProportionalMillionths: 300,
+				cltvExpiryDelta: 100
 			});
 		});
 
-		it('names no fee and a delta of 40 in its hint while the peer has sent no terms for the channel', async () => {
+		it("names a peer's terms of no fee as they are, as a primary of this engine sends them, and not lnd's defaults", async () => {
 			const made = ready();
+			(
+				made.channel.state as { remoteForwardingPolicy?: unknown }
+			).remoteForwardingPolicy = {
+				feeBaseMsat: 0,
+				feeProportionalMillionths: 0,
+				cltvExpiryDelta: 40,
+				htlcMinimumMsat: 1000n,
+				htlcMaximumMsat: null,
+				timestamp: 1_795_104_451
+			};
 			const { invoice } = await invoiced(made);
 			expect(hintOf(invoice)).to.include({
 				pubkey: PEER,
@@ -647,6 +657,32 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				feeProportionalMillionths: 0,
 				cltvExpiryDelta: 40
 			});
+		});
+
+		it("names lnd's default terms in its hint while the wallet holds none of the peer's for the channel, as Lightning Labs peers keep them", async () => {
+			const made = ready();
+			const lnd = {
+				feeBaseMsat: 1000,
+				feeProportionalMillionths: 1,
+				cltvExpiryDelta: 80
+			};
+			// The peer has sent no terms for the channel.
+			expect(made.channel.state).to.not.have.property('remoteForwardingPolicy');
+			expect(hintOf((await invoiced(made)).invoice)).to.include({
+				pubkey: PEER,
+				...lnd
+			});
+			// None, as the engine writes it, and terms with no delta, which do
+			// not read.
+			for (const held of [
+				null,
+				{ feeBaseMsat: 0, feeProportionalMillionths: 0, timestamp: 1 }
+			]) {
+				(
+					made.channel.state as { remoteForwardingPolicy?: unknown }
+				).remoteForwardingPolicy = held;
+				expect(hintOf((await invoiced(made)).invoice)).to.include(lnd);
+			}
 		});
 
 		it("names a delta of at least 40 in its hint whatever the peer's terms say, since a node of this engine forwards with no less", async () => {
