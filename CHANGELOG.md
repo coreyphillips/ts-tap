@@ -40,8 +40,12 @@ published yet; both packages are at 0.0.1 and marked private.
   (`ERR_BEIGNET_LN_PRICE_BOUND` otherwise). In step 11 of the Lightning
   regtest bob's asset invoices offer basic_mpp, and in step 12 a fourth
   wallet, dave, pays one of them for 500 units in two parts through the
-  primary, over two ordinary channels each too small for it alone; the
-  step checks each part's units, one carrier for each, the quote spent and
+  primary, over two ordinary channels of 29,000 sat, each too small for it
+  alone and small enough that each part pays its own carrier at the
+  primary's mid however dave's node splits the payment; the step checks
+  each part's units, one carrier for each, that what the primary was paid
+  for each part covers its units at the mid and its carrier, that the
+  primary is ahead over the payment at the mid, the quote spent and
   nothing left reserved.
 - Asset Lightning, a wallet's asset invoice (#167): `createInvoice` asks the
   engine for an asset invoice, `assetInvoice: {}` with the quote's hint as

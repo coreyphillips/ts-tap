@@ -60,6 +60,8 @@ interface RawChannel {
 		needsCommitment?: boolean;
 	};
 	isAwaitingRemoteRevocation(): boolean;
+	/** What the channel can send now, as the node's sender caps it. */
+	getSpendableOutboundMsat(): bigint;
 	getSigner(): unknown;
 	prepareForceClose(signer: unknown): {
 		ok?: boolean;
@@ -1685,8 +1687,11 @@ const primaryStep = async (
 	// total, each valued by bob's wallet at what it declares. At the
 	// primary's mid and spread a quote of 500 units has a face of about
 	// 50,860 sat, which pays one carrier of 355 sat and leaves a margin of
-	// about 505 sat over what the units are worth at the mid: the carrier of
-	// one part more, so the primary forwards two parts of it.
+	// about 505 sat over what the units are worth at the mid. The primary
+	// forwards a part only when what it pays covers its units at the mid and
+	// its own carrier: every part from 20,955 sat (206 units, worth 20,600
+	// sat at the mid) does, about two fifths of the face. Dave's channels
+	// are sized so that each of his two parts is well above that.
 	const mnemonicD = generateMnemonic();
 	const dave = await startHost(
 		'dave',
@@ -1696,16 +1701,28 @@ const primaryStep = async (
 	);
 	hosts.push(dave);
 	await connect(dave, primary);
-	// 40,000 sat each, all on dave's side: less the reserve and the fees of
-	// the commitment each is under the face of the invoice, and the two
-	// together are well over it.
+	// 29,000 sat each, all on dave's side. Dave's node caps each channel at
+	// what it can send now: the channel less the reserve the primary asks
+	// (546 sat) and the commitment's cost to its funder at twice its feerate
+	// with two HTLCs more (about 1,402 sat at 253 sat/kw), about 27,052 sat.
+	// Its sender tries the whole payment, which neither channel carries,
+	// then half of it, which either does, and widens that part to what its
+	// channel can send: parts of about 27,052 and 23,808 sat, or two halves
+	// of 25,430 sat where it does not widen. Each is over the least part by
+	// about 2,850 sat or more, and since no part is over 29,000 sat, the
+	// other is at least 21,860 sat however little the reserve and the
+	// commitment take. Together the channels can send about 3,240 sat more
+	// than the face, so the payment still routes at a commitment feerate of
+	// up to about 800 sat/kw. At 40,000 sat each the second part would be
+	// about 12,800 sat, which the primary refuses.
+	const daveSatoshis = 29_000n;
 	const daveOne = await timed(
 		'open, dave to the primary, ordinary, the first',
-		() => openOrdinary(dave, primary, 40_000n, 0n)
+		() => openOrdinary(dave, primary, daveSatoshis, 0n)
 	);
 	const daveTwo = await timed(
 		'open, dave to the primary, ordinary, the second',
-		() => openOrdinary(dave, primary, 40_000n, 0n)
+		() => openOrdinary(dave, primary, daveSatoshis, 0n)
 	);
 	let partsSaid = '';
 	{
@@ -1734,15 +1751,42 @@ const primaryStep = async (
 		);
 		assert.equal(invoice.inParts, true, "bob's invoice view says no parts");
 		const before = partsSide();
-		for (const balance of [before.daveMsatOne, before.daveMsatTwo])
+		/** What `units` of the asset are worth at the primary's mid, in millisatoshis. */
+		const atMid = (units: bigint): bigint =>
+			rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, PRIMARY_MID);
+		/** Whether a part of `milliSatoshi` pays the primary its units at the mid and its own carrier. */
+		const paysItsWay = (milliSatoshi: bigint): boolean =>
+			milliSatoshi - atMid(unitsAt(milliSatoshi, quote.assetRate)) >=
+			carrierOut;
+		// What each of dave's channels can send now, as his node's sender
+		// caps it: neither pays the invoice alone, the two together do.
+		const sendable = [daveOne, daveTwo].map((channelId) =>
+			dave.node.getRawChannel(channelId)!.getSpendableOutboundMsat()
+		);
+		for (const can of sendable)
 			assert(
-				balance < invoice.milliSatoshi,
-				`one of dave's channels holds ${balance} msat on his side, enough to pay ${invoice.milliSatoshi} alone`
+				can < invoice.milliSatoshi,
+				`one of dave's channels can send ${can} msat, enough to pay ${invoice.milliSatoshi} alone`
 			);
 		assert(
-			before.daveMsatOne + before.daveMsatTwo > invoice.milliSatoshi,
-			"dave's two channels together hold too little to pay the invoice"
+			sendable[0] + sendable[1] >= invoice.milliSatoshi,
+			`dave's two channels can send ${sendable[0] + sendable[1]} msat together, too little to pay ${invoice.milliSatoshi}`
 		);
+		// His node splits the payment into halves, or into what one channel
+		// can send and the rest. Each part of either pays its own way, and so
+		// does any split between them, since every part over the least one
+		// does.
+		const half = invoice.milliSatoshi / 2n;
+		for (const part of [
+			half,
+			invoice.milliSatoshi - half,
+			...sendable,
+			...sendable.map((can) => invoice.milliSatoshi - can)
+		])
+			assert(
+				paysItsWay(part),
+				`a part of ${part} msat would not pay the primary its units at the mid and its own carrier, so the primary would refuse it`
+			);
 		assert.equal(await payBitcoin(dave, invoice.bolt11), 'complete');
 		const hash = invoice.paymentHash.toString('hex');
 		/** Bob's own record of what each HTLC brought, by `<channel id>:<HTLC id>`. */
@@ -1821,7 +1865,7 @@ const primaryStep = async (
 		assert.equal(declared, invoice.milliSatoshi);
 		// What the face comes to at the rate, rounded down, or one unit
 		// less: each of the two parts rounds down on its own. Under 500 by
-		// less than a unit for each part, and the face's own rounding.
+		// up to one unit for each part, the face's own rounding included.
 		const faceUnits = unitsAt(invoice.milliSatoshi, quote.assetRate);
 		assert(
 			(received === faceUnits || received === faceUnits - 1n) &&
@@ -1855,6 +1899,28 @@ const primaryStep = async (
 			primaryMsatOut: -2n * carrierOut,
 			bobMsat: 2n * carrierOut
 		});
+		// What the primary was paid for each part, the amount it declared
+		// (the parts left dave's channels as they declared, with no fee),
+		// covers the part's units at the mid and the carrier sent with them.
+		for (const [key, value] of Object.entries(values)) {
+			const units = BigInt(row[key]);
+			assert(
+				BigInt(value) - atMid(units) >= carrierOut,
+				`the primary was paid ${value} msat for the part ${key}, less than its ${units} units at the mid (${atMid(units)} msat) and its carrier (${carrierOut} msat)`
+			);
+		}
+		// Over the payment the primary is ahead at the mid: what it was paid
+		// on dave's channels, less the carriers it paid bob and the units it
+		// gave him.
+		const ahead =
+			change.primaryMsatOne +
+			change.primaryMsatTwo +
+			change.primaryMsatOut -
+			atMid(-change.primaryUnitsOut);
+		assert(
+			ahead > 0n,
+			`the primary's net over the payment is ${ahead} msat at the mid`
+		);
 		// The quote is spent on both sides. The primary reserved each part
 		// at its own units, bob each HTLC at its units, and every one of
 		// them settled: nothing is left reserved in either book.
@@ -1891,7 +1957,7 @@ const primaryStep = async (
 				`${host.name} holds a reservation still reserved`
 			);
 		}
-		partsSaid = `12. Dave paid bob's asset invoice of 500 units in two parts, one over each of his two ordinary channels with the primary, neither enough alone: the primary forwarded each as an asset HTLC with its own units and carrier, as many parts as its price pays the carriers of, and bob settled the two together, receiving ${received} units, with the quote spent and nothing left reserved.`;
+		partsSaid = `12. Dave paid bob's asset invoice of 500 units in two parts, one over each of his two ordinary channels with the primary, neither enough alone: the primary forwarded each as an asset HTLC with the units its amount comes to and a carrier of its own, was paid for each part at least its units at the mid and its carrier, ${ahead} msat ahead over the payment at the mid, and bob's node settled the two as one payment, bob receiving ${received} units, with the quote spent and nothing left reserved.`;
 	}
 	// Every unit back on the chain: both asset channels closed.
 	const end = balances();
