@@ -1975,6 +1975,73 @@ describe('a forward of the parts of a quote to pay with the asset', () => {
 		).to.contain('ERR_BEIGNET_LN_PAYMENT:');
 		expect(held(p)).to.have.length(8);
 	});
+
+	it('takes two HTLCs of one payment from one peer, over two channels, each the whole of its own quote with its units rounded down: each valued and reserved at its fill, and each quote spent with its one reservation settled once its HTLC settled', () => {
+		const p = forwarder();
+		const second = fakeChannel(3, OTHER.toString('hex'), 'NORMAL', 200n);
+		p.node.channels.push(second);
+		const channels = [p.into, second];
+		// A's two quotes to pay 25,000,500 msat at the ask, one a channel:
+		// what one HTLC of each carries is 253 units, rounded down.
+		const fill = PARTS_FACE / 2n;
+		const ids = [0x5a, 0x5b].map((seed) => {
+			p.payments.quotes.put(
+				issued(seed, { sell: true, msat: fill, rate: ASK, from: OTHER }),
+				'local'
+			);
+			return Buffer.alloc(32, seed);
+		});
+		expect(
+			rfq.scaleFixedPoint(rfq.milliSatoshiToUnits(fill, ASK), 0).coefficient
+		).to.equal(253n);
+		channels.forEach((channel, index) =>
+			expect(
+				p.payments.prepareForward(
+					p.assetIn(
+						253n,
+						{
+							channelId: channel.info.channelId,
+							htlcId: 7n + BigInt(index),
+							customRecords: carrying(253n, ids[index])
+						},
+						{ amountToForwardMsat: 25_000_000n }
+					)
+				)
+			).to.deep.equal({ incomingValueMsat: fill })
+		);
+		const book = (id: Buffer): string[][] =>
+			p
+				.reservations(id, OTHER)
+				.map((r) => [r.circuit, r.assetAmount, r.milliSatoshi, r.state]);
+		ids.forEach((id, index) =>
+			expect(book(id)).to.deep.equal([
+				[
+					`${channels[index].info.channelId.toString('hex')}:RECEIVED:${7 + index}`,
+					'253',
+					'25000500',
+					'reserved'
+				]
+			])
+		);
+		channels.forEach((channel, index) =>
+			p.payments.hooks.onHtlcResolved!({
+				htlcId: 7n + BigInt(index),
+				direction: RECEIVED,
+				paymentHash: HASH,
+				auxiliaryAmount: 253n,
+				customRecords: carrying(253n, ids[index]),
+				outcome: 'fulfilled',
+				state: channel.state as never,
+				peerPubkey: OTHER.toString('hex'),
+				channelId: channel.info.channelId
+			})
+		);
+		for (const id of ids) {
+			expect(p.payments.quotes.get(OTHER, id)!.spent).to.equal(true);
+			expect(book(id).map((row) => row[3])).to.deep.equal(['settled']);
+		}
+		expect(p.errors).to.deep.equal([]);
+	});
 });
 
 describe('a host that forwards', () => {

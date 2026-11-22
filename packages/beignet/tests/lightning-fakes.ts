@@ -13,7 +13,10 @@ import {
 	type AssetLightningWallet,
 	type LightningStoreBackend
 } from '../src/lightning';
-import { encodeAssetFunding } from '../src/lightning-channel';
+import {
+	decodeAssetFunding,
+	encodeAssetFunding
+} from '../src/lightning-channel';
 import type { IAuxiliaryChannelConfig } from '../src/lightning-engine';
 
 /** The generator point: a key every curve check accepts. */
@@ -1880,11 +1883,28 @@ export const payable = (
 };
 
 /**
+ * How a peer answers one quote request: an accept at `rate`, of no more
+ * than `fill` where it is given (the accept's `maxInAsset`), or a reject
+ * with its code and message.
+ */
+export type FakeQuoteAnswer =
+	| { rate: rfq.FixedPoint; fill?: bigint }
+	| { reject: { code: number; message: string } };
+
+/** Decides how a peer answers a request, by the request and the peer it was sent to. */
+export type FakeQuoteAnswering = (
+	request: rfq.QuoteRequest,
+	peer: string
+) => FakeQuoteAnswer | undefined;
+
+/**
  * Makes the peer of the fake node answer quote requests, as a peer's RFQ
  * service does: an accept at the rate `rate()` gives, or a reject when it
  * gives none. Returns the requests it was sent. The price is held until the
  * expiry asked for, or until `held(request)` when given: an upstream peer
- * holds it until the expiry of its own price.
+ * holds it until the expiry of its own price. `answer`, when given, decides
+ * each request on its own: where it gives an answer that is the answer, and
+ * where it gives none `rate()` decides.
  */
 export const quotingPeer = (
 	started: Started,
@@ -1893,7 +1913,8 @@ export const quotingPeer = (
 		scale: 0
 	}),
 	held: (request: rfq.QuoteRequest) => bigint = (request): bigint =>
-		request.expiry
+		request.expiry,
+	answer?: FakeQuoteAnswering
 ): rfq.QuoteRequest[] => {
 	const asked: rfq.QuoteRequest[] = [];
 	started.node.sendRawCustomMessage = (
@@ -1904,29 +1925,94 @@ export const quotingPeer = (
 		if (type !== rfq.RFQ_REQUEST_TYPE) return;
 		const request = rfq.decodeRequest(payload);
 		asked.push(request);
-		const answer = rate();
+		const decided: FakeQuoteAnswer | undefined =
+			answer?.(request, peer) ??
+			((priced): FakeQuoteAnswer | undefined =>
+				priced ? { rate: priced } : undefined)(rate());
+		const accepted = decided && 'rate' in decided ? decided : undefined;
+		const rejected =
+			decided && 'reject' in decided ? decided.reject : undefined;
 		const selling = request.transferType === rfq.TransferType.PayInvoice;
 		setImmediate(() =>
 			started.node.emit('raw-custom-message', {
 				peerPubkey: peer,
-				type: answer ? rfq.RFQ_ACCEPT_TYPE : rfq.RFQ_REJECT_TYPE,
-				payload: answer
+				type: accepted ? rfq.RFQ_ACCEPT_TYPE : rfq.RFQ_REJECT_TYPE,
+				payload: accepted
 					? rfq.encodeAccept({
 							version: 1,
 							id: request.id,
 							expiry: held(request),
 							signature: Buffer.alloc(64),
-							inAssetRate: selling ? rfq.BTC_RATE : answer,
-							outAssetRate: selling ? answer : rfq.BTC_RATE
+							inAssetRate: selling ? rfq.BTC_RATE : accepted.rate,
+							outAssetRate: selling ? accepted.rate : rfq.BTC_RATE,
+							...(accepted.fill === undefined
+								? {}
+								: { maxInAsset: accepted.fill })
 						})
 					: rfq.encodeReject({
 							version: 1,
 							id: request.id,
-							code: 1,
-							message: Buffer.from('no price')
+							code: rejected?.code ?? 1,
+							message: Buffer.from(rejected?.message ?? 'no price')
 						})
 			})
 		);
 	};
 	return asked;
 };
+
+/** True when the fake channel is funded with the asset `specifier` names. */
+const fundedWith = (
+	channel: FakeChannel,
+	specifier: rfq.AssetSpecifier
+): boolean => {
+	const funded = decodeAssetFunding(channel.info.channelData).channel;
+	const { assetId, groupKey } = specifier;
+	if (assetId)
+		return funded.fundedAssets.some((output) => output.assetId.equals(assetId));
+	if (!groupKey) return false;
+	return (
+		funded.groupKey?.equals(groupKey) ??
+		funded.fundedAssets.some(
+			(output) =>
+				output.proof.asset.groupKey?.groupPubKey.equals(groupKey) === true
+		)
+	);
+};
+
+/**
+ * Prices a request to pay with the asset as a tapd v0.8.8 peer does, for
+ * `quotingPeer`'s `answer`: it fills such a request only up to what the
+ * requester's side of the largest open asset channel with that peer for the
+ * asset holds, at `rate`, whatever its other channels hold, and rejects one
+ * whose minimum is above that with code 2, "minimum fill not met". Within it,
+ * it accepts in full. It reads the channels' asset balances from the fake
+ * node at each request. Any other request it leaves to `rate()`.
+ */
+export const pricesOneChannel =
+	(started: Started, rate: rfq.FixedPoint): FakeQuoteAnswering =>
+	(request, peer): FakeQuoteAnswer | undefined => {
+		if (request.transferType !== rfq.TransferType.PayInvoice) return undefined;
+		let largest = 0n;
+		for (const channel of started.node.channels)
+			if (
+				channel.info.peerPubkey === peer &&
+				channel.info.state === 'NORMAL' &&
+				!!channel.state.auxiliaryState &&
+				fundedWith(channel, request.outAsset) &&
+				channel.info.localAssetBalance > largest
+			)
+				largest = channel.info.localAssetBalance;
+		const most =
+			largest > 0n
+				? rfq.unitsToMilliSatoshi({ coefficient: largest, scale: 0 }, rate)
+				: 0n;
+		return (request.minOutAsset ?? 0n) > most
+			? {
+					reject: {
+						code: rfq.RejectCode.MinFillNotMet,
+						message: 'minimum fill not met'
+					}
+				}
+			: { rate };
+	};
