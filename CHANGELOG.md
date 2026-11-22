@@ -32,7 +32,12 @@ published yet; both packages are at 0.0.1 and marked private.
   amount comes to at the rate, rounded down, with a carrier of its own, and
   at most `1 + floor(margin / carrier)` parts of one quote, the margin
   counted at the mid of the started primary's policy
-  (`ERR_BEIGNET_LN_PRICE_BOUND` past it).
+  (`ERR_BEIGNET_LN_PRICE_BOUND` past it). In step 11 of the Lightning
+  regtest bob's asset invoices offer basic_mpp, and in step 12 a fourth
+  wallet, dave, pays one of them for 500 units in two parts through the
+  primary, over two ordinary channels each too small for it alone; the
+  step checks each part's units, one carrier for each, the quote spent and
+  nothing left reserved.
 - Asset Lightning, a wallet's asset invoice (#167): `createInvoice` asks the
   engine for an asset invoice, `assetInvoice: {}` with the quote's hint as
   its one routing hint. The invoice carries that hint alone, whatever

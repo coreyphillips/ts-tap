@@ -11,7 +11,10 @@
  * between bitcoin and the asset for them at its application's rate, with a
  * third wallet, carol, on an ordinary channel for the bitcoin side. Bob then
  * holds an ordinary channel as well, and his asset invoices still carry only
- * their quote's hint.
+ * their quote's hint; they offer basic_mpp. Step 12 has a fourth wallet,
+ * dave, whose two ordinary channels with the primary are each too small for
+ * the payment, pay one of bob's asset invoices in two parts, which the
+ * primary forwards as two asset HTLCs and bob settles together.
  *
  * Run it with `npm run regtest:lightning`. The engine is the one
  * `scripts/regtest-lightning.sh` puts in place: the tarball named in
@@ -27,7 +30,7 @@ import { join } from 'path';
 import { generateMnemonic, type Wallet } from 'beignet';
 import * as native from 'beignet/lightning';
 import { address, networks, Transaction } from 'bitcoinjs-lib';
-import { asset, proof, rfq, tapfreighter, tapgarden } from 'ts-tap';
+import { asset, lightning, proof, rfq, tapfreighter, tapgarden } from 'ts-tap';
 import { unwrap, type BeignetAdapter } from '@ts-tap/beignet';
 import {
 	assetLightningSupport,
@@ -115,7 +118,14 @@ interface EngineNode {
 	): { getChannelId(): Buffer | null };
 	/** Pays an invoice in Bitcoin over the node's ordinary channels. */
 	sendPayment(invoice: string): unknown;
-	getPayment(paymentHash: Buffer): { status: unknown } | undefined;
+	/**
+	 * A payment's record. For an asset invoice paid in parts, `metadata`
+	 * holds `_auxiliaryReceivedParts`: the value of each part, by
+	 * `<channel id>:<HTLC id>`, as JSON.
+	 */
+	getPayment(
+		paymentHash: Buffer
+	): { status: unknown; metadata?: Record<string, string> } | undefined;
 	setChannelPolicy(
 		channelId: Buffer | 'all',
 		policy: {
@@ -180,6 +190,8 @@ export interface Host {
 	node: EngineNode;
 	adapter: BeignetAdapter;
 	host: AssetLightningHost;
+	/** The rows of the host, in the node's database: read by step 12. */
+	store: ReturnType<typeof lightningStore>;
 	service: Service;
 	destination: Buffer;
 	listeningPort?: number;
@@ -308,11 +320,12 @@ export const startHost = async (
 	const adapter = connectAdapter(wallet, kept?.stores, kept?.keyIndexes, {
 		publish: extra.publish !== false
 	});
+	const store = lightningStore(
+		backendOf(storage as unknown as EngineStorage),
+		'tap/ln/'
+	);
 	const host = createAssetLightningHost({
-		store: lightningStore(
-			backendOf(storage as unknown as EngineStorage),
-			'tap/ln/'
-		),
+		store,
 		hrp: 'taprt',
 		// An engine that offers no fixed HTLC outputs opens a channel only
 		// with a peer the wallet allows the tapd form of HTLC signatures
@@ -397,6 +410,7 @@ export const startHost = async (
 		node,
 		adapter,
 		host,
+		store,
 		service,
 		destination,
 		extra
@@ -1211,8 +1225,12 @@ const payBitcoin = async (
  * three directions settles at its quote's rate, with every side's units and
  * Bitcoin moved as the quote says. Bob then opens an ordinary channel with
  * alice: an asset invoice of his carries its quote's hint alone and offers
- * no basic_mpp, and is paid through that hint with Bitcoin and with units. A
+ * basic_mpp, and is paid through that hint with Bitcoin and with units. A
  * second payment under one quote and a quote past its expiry are refused.
+ *
+ * 12, before the closes: dave pays one of bob's asset invoices in two parts
+ * through the primary.
+ *
  * The asset channels are then closed, so that every unit is on the chain
  * again.
  */
@@ -1222,7 +1240,7 @@ const primaryStep = async (
 	assetId: Buffer,
 	genesis: ReturnType<typeof asset.decodeAsset>['genesis'],
 	directory: string
-): Promise<{ primary: Host; carol: Host }> => {
+): Promise<{ primary: Host; carol: Host; dave: Host }> => {
 	// The primary's clock, which the example moves past a quote's expiry.
 	const clock = { offset: 0n };
 	const primaryNow = (): bigint =>
@@ -1312,27 +1330,32 @@ const primaryStep = async (
 			(_key, value: unknown) =>
 				typeof value === 'bigint' ? value.toString() : value
 		);
-	let minedAt = 0;
-	await until(
-		"the primary's fee coins pay for two asset HTLCs",
-		async () => {
-			const pool = primary.host.fixedOutputFeeStatus() as Pool | undefined;
-			if (pool?.available !== true) return false;
-			if (pool.reserve === undefined)
-				return (
-					(pool.feeCoins?.ready ?? 0) + (pool.preparation?.splitCoins ?? 0) >= 2
-				);
-			if (pool.reserve.fundable - pool.reserve.need >= 2) return true;
-			if (Date.now() - minedAt >= 3000) {
-				minedAt = Date.now();
-				await mine();
-			}
-			return false;
-		},
-		120000,
-		poolSays
-	);
-	console.log(`   the primary's fee coin pool: ${poolSays()}`);
+	/** Waits until the primary's fee coins ready pay to claim `count` asset HTLCs at once. */
+	const feeCoinsReady = async (count: number): Promise<void> => {
+		let minedAt = 0;
+		await until(
+			`the primary's fee coins pay for ${count} asset HTLCs`,
+			async () => {
+				const pool = primary.host.fixedOutputFeeStatus() as Pool | undefined;
+				if (pool?.available !== true) return false;
+				if (pool.reserve === undefined)
+					return (
+						(pool.feeCoins?.ready ?? 0) + (pool.preparation?.splitCoins ?? 0) >=
+						count
+					);
+				if (pool.reserve.fundable - pool.reserve.need >= count) return true;
+				if (Date.now() - minedAt >= 3000) {
+					minedAt = Date.now();
+					await mine();
+				}
+				return false;
+			},
+			120000,
+			poolSays
+		);
+		console.log(`   the primary's fee coin pool: ${poolSays()}`);
+	};
+	await feeCoinsReady(2);
 	const unitsOn = (host: Host, channelId: Buffer): bigint =>
 		host.node.getAuxiliaryChannelInfo(channelId)!.localAssetBalance;
 	const msatOn = (host: Host, channelId: Buffer): bigint =>
@@ -1514,8 +1537,12 @@ const primaryStep = async (
 	}
 	// A wallet that also holds an ordinary channel: bob opens one with
 	// alice. The asset invoices he makes carry their quote's hint alone and
-	// offer no basic_mpp, and carol pays one with Bitcoin and alice one with
-	// units, each through that hint: nothing moves on his ordinary channel.
+	// offer basic_mpp, since bob's node collects the parts of an asset
+	// payment, the primary's channel with him holds two HTLCs at once toward
+	// him (eight each way), and a unit at the quote's rate (about 102 sat) is
+	// worth less than the carrier (355 sat). Carol pays one with Bitcoin and
+	// alice one with units, each in one HTLC through that hint: nothing moves
+	// on his ordinary channel.
 	{
 		await connect(bob, alice);
 		const bobOrdinary = await timed('open, bob to alice, ordinary', () =>
@@ -1524,7 +1551,7 @@ const primaryStep = async (
 		const onOrdinary = (): bigint[] =>
 			[bob, alice].map((host) => msatOn(host, bobOrdinary));
 		const atOpen = onOrdinary();
-		/** Bob's invoice for `units`, checked to carry only its quote's hint and no basic_mpp. */
+		/** Bob's invoice for `units`, checked to carry only its quote's hint and to offer basic_mpp. */
 		const throughQuote = async (
 			units: bigint
 		): Promise<Awaited<ReturnType<Service['createInvoice']>>> => {
@@ -1542,12 +1569,15 @@ const primaryStep = async (
 				[[`${primary.node.getNodeId()}/${alias.toString('hex')}`]],
 				"bob's asset invoice carries a hint besides its quote's"
 			);
+			// A payer may split the payment: the string offers basic_mpp, and
+			// the invoice's view says so.
 			assert.equal(
 				decoded.featureBits?.hasFeature(native.features.Feature.BASIC_MPP) ??
 					false,
-				false,
-				"bob's asset invoice offers basic_mpp"
+				true,
+				"bob's asset invoice offers no basic_mpp"
 			);
+			assert.equal(invoice.inParts, true, "bob's invoice view says no parts");
 			return invoice;
 		};
 		// Bitcoin in, asset out.
@@ -1645,6 +1675,224 @@ const primaryStep = async (
 			'bob was paid under an expired quote'
 		);
 	}
+	// 12. A payment in parts. Dave pays bob's asset invoice of 500 units
+	// with Bitcoin over two ordinary channels with the primary, neither of
+	// which carries it alone. The invoice offers basic_mpp, so dave's node
+	// splits the payment, one part over each channel. The primary forwards
+	// each part as an asset HTLC of its own: the units its amount comes to
+	// at the quote's rate, rounded down, and a carrier. Bob's node collects
+	// the two and settles them together once what they declare reaches the
+	// total, each valued by bob's wallet at what it declares. At the
+	// primary's mid and spread a quote of 500 units has a face of about
+	// 50,860 sat, which pays one carrier of 355 sat and leaves a margin of
+	// about 505 sat over what the units are worth at the mid: the carrier of
+	// one part more, so the primary forwards two parts of it.
+	const mnemonicD = generateMnemonic();
+	const dave = await startHost(
+		'dave',
+		mnemonicD,
+		await makeWallet('lightningD', mnemonicD),
+		join(directory, 'dave.sqlite')
+	);
+	hosts.push(dave);
+	await connect(dave, primary);
+	// 40,000 sat each, all on dave's side: less the reserve and the fees of
+	// the commitment each is under the face of the invoice, and the two
+	// together are well over it.
+	const daveOne = await timed(
+		'open, dave to the primary, ordinary, the first',
+		() => openOrdinary(dave, primary, 40_000n, 0n)
+	);
+	const daveTwo = await timed(
+		'open, dave to the primary, ordinary, the second',
+		() => openOrdinary(dave, primary, 40_000n, 0n)
+	);
+	let partsSaid = '';
+	{
+		// Two asset HTLCs leave the primary at once, one for each part.
+		await feeCoinsReady(2);
+		/** The balances the payment moves: dave's two channels, and the primary's with bob. */
+		const partsSide = (): Record<string, bigint> => ({
+			daveMsatOne: msatOn(dave, daveOne),
+			primaryMsatOne: msatOn(primary, daveOne),
+			daveMsatTwo: msatOn(dave, daveTwo),
+			primaryMsatTwo: msatOn(primary, daveTwo),
+			primaryUnitsOut: unitsOn(primary, out.channelId),
+			bobUnits: unitsOn(bob, out.channelId),
+			primaryMsatOut: msatOn(primary, out.channelId),
+			bobMsat: msatOn(bob, out.channelId)
+		});
+		const ascending = (one: bigint, other: bigint): number =>
+			one < other ? -1 : one > other ? 1 : 0;
+		const { quote, invoice } = await bobInvoice(500n);
+		assert.equal(
+			native.invoice
+				.decode(invoice.bolt11)
+				.featureBits?.hasFeature(native.features.Feature.BASIC_MPP) ?? false,
+			true,
+			"bob's asset invoice of 500 units offers no basic_mpp"
+		);
+		assert.equal(invoice.inParts, true, "bob's invoice view says no parts");
+		const before = partsSide();
+		for (const balance of [before.daveMsatOne, before.daveMsatTwo])
+			assert(
+				balance < invoice.milliSatoshi,
+				`one of dave's channels holds ${balance} msat on his side, enough to pay ${invoice.milliSatoshi} alone`
+			);
+		assert(
+			before.daveMsatOne + before.daveMsatTwo > invoice.milliSatoshi,
+			"dave's two channels together hold too little to pay the invoice"
+		);
+		assert.equal(await payBitcoin(dave, invoice.bolt11), 'complete');
+		const hash = invoice.paymentHash.toString('hex');
+		/** Bob's own record of what each HTLC brought, by `<channel id>:<HTLC id>`. */
+		const receivedRow = (): Record<string, string> => {
+			const raw = bob.store.transaction((tx) =>
+				tx.get(`tap/channel/v1/received/${hash}`)
+			);
+			return raw === undefined
+				? {}
+				: (JSON.parse(raw) as Record<string, string>);
+		};
+		const unitsIn = (row: Record<string, string>): bigint =>
+			Object.values(row).reduce((total, units) => total + BigInt(units), 0n);
+		// Waits on the step's own figures: two HTLCs counted, and the invoice
+		// read paid with what they brought.
+		await until('bob reads his invoice paid by two HTLCs', () => {
+			const row = receivedRow();
+			return (
+				Object.keys(row).length === 2 &&
+				bob.service
+					.invoices()
+					.some(
+						(item) =>
+							item.paymentHash.equals(invoice.paymentHash) &&
+							item.status === 'paid' &&
+							item.receivedAssetAmount === unitsIn(row)
+					)
+			);
+		});
+		await until('every HTLC of the payment in parts removed for good', () =>
+			(
+				[
+					[dave, daveOne],
+					[primary, daveOne],
+					[dave, daveTwo],
+					[primary, daveTwo],
+					[primary, out.channelId],
+					[bob, out.channelId]
+				] as const
+			).every(
+				([host, channelId]) =>
+					host.node.getRawChannel(channelId)!.getFullState().htlcs.size === 0
+			)
+		);
+		const row = receivedRow();
+		const received = unitsIn(row);
+		// Bob's node settled two parts, each at the value bob's wallet gave
+		// it: what the part declared. The wallet's record names the same two
+		// HTLCs, each with the units its amount comes to at the quote's rate,
+		// rounded down, so each is less than one unit short of what it
+		// declares.
+		const record = bob.node.getPayment(invoice.paymentHash);
+		assert.equal(record?.status, native.node.PaymentStatus.COMPLETED);
+		const values = JSON.parse(
+			record?.metadata?._auxiliaryReceivedParts ?? '{}'
+		) as Record<string, string>;
+		assert.deepEqual(
+			Object.keys(values).sort(),
+			Object.keys(row).sort(),
+			"bob's node and his wallet name other HTLCs of the payment"
+		);
+		assert.equal(
+			Object.keys(values).length,
+			2,
+			'the payment was not in two parts'
+		);
+		let declared = 0n;
+		for (const [key, value] of Object.entries(values)) {
+			declared += BigInt(value);
+			assert.equal(
+				BigInt(row[key]),
+				unitsAt(BigInt(value), quote.assetRate),
+				`the part ${key} declares ${value} msat and carried ${row[key]} units`
+			);
+		}
+		assert.equal(declared, invoice.milliSatoshi);
+		// What the face comes to at the rate, rounded down, or one unit
+		// less: each of the two parts rounds down on its own. Under 500 by
+		// less than a unit for each part, and the face's own rounding.
+		const faceUnits = unitsAt(invoice.milliSatoshi, quote.assetRate);
+		assert(
+			(received === faceUnits || received === faceUnits - 1n) &&
+				500n - received <= 2n,
+			`bob received ${received} units for 500, whose face comes to ${faceUnits}`
+		);
+		// Each of dave's channels carried one part, and the two the face,
+		// with no fee. The primary paid bob the units and one carrier for
+		// each part.
+		const after = partsSide();
+		const change = Object.fromEntries(
+			Object.entries(after).map(([key, value]): [string, bigint] => [
+				key,
+				value - before[key]
+			])
+		);
+		const [one, two] = [-change.daveMsatOne, -change.daveMsatTwo];
+		assert(one > 0n && two > 0n, "one of dave's channels carried no part");
+		assert.deepEqual(
+			[one, two].sort(ascending),
+			Object.values(values).map(BigInt).sort(ascending),
+			"the parts bob's node settled are not what left dave's channels"
+		);
+		assert.deepEqual(change, {
+			daveMsatOne: -one,
+			primaryMsatOne: one,
+			daveMsatTwo: -two,
+			primaryMsatTwo: two,
+			primaryUnitsOut: -received,
+			bobUnits: received,
+			primaryMsatOut: -2n * carrierOut,
+			bobMsat: 2n * carrierOut
+		});
+		// The quote is spent on both sides. The primary reserved each part
+		// at its own units, bob each HTLC at its units, and every one of
+		// them settled: nothing is left reserved in either book.
+		const wallClock = (): bigint => BigInt(Math.floor(Date.now() / 1000));
+		const books = [
+			[primary, nodeKey(bob)],
+			[bob, nodeKey(primary)]
+		] as const;
+		for (const [host, peer] of books) {
+			const book = new lightning.QuoteBook(host.store, { now: wallClock });
+			const stored = book.get(peer, quote.quoteId);
+			assert.equal(stored?.spent, true, `${host.name} holds the quote unspent`);
+			assert.deepEqual(
+				stored.reservations
+					.map((reservation) => [
+						BigInt(reservation.assetAmount),
+						reservation.state
+					])
+					.sort(([a], [b]) => ascending(a as bigint, b as bigint)),
+				Object.values(row)
+					.map(BigInt)
+					.sort(ascending)
+					.map((units) => [units, 'settled']),
+				`${host.name} reserved the parts of the quote otherwise`
+			);
+			assert(
+				!book
+					.list()
+					.some((kept) =>
+						kept.reservations.some(
+							(reservation) => reservation.state === 'reserved'
+						)
+					),
+				`${host.name} holds a reservation still reserved`
+			);
+		}
+		partsSaid = `12. Dave paid bob's asset invoice of 500 units in two parts, one over each of his two ordinary channels with the primary, neither enough alone: the primary forwarded each as an asset HTLC with its own units and carrier, as many parts as its price pays the carriers of, and bob settled the two together, receiving ${received} units, with the quote spent and nothing left reserved.`;
+	}
 	// Every unit back on the chain: both asset channels closed.
 	const end = balances();
 	await timed('cooperative close, alice and the primary', async () => {
@@ -1676,7 +1924,8 @@ const primaryStep = async (
 	console.log(
 		"11. A primary between alice and bob converted at its quotes in all three directions, forwarded to bob through his quote's hint, the only one in his asset invoices though he also held an ordinary channel, refused an expired quote (and bob refused a second invoice under one quote), and gave every unit back on the chain."
 	);
-	return { primary, carol };
+	console.log(partsSaid);
+	return { primary, carol, dave };
 };
 
 /**
@@ -1684,7 +1933,7 @@ const primaryStep = async (
  * one, such as 5 (the grouped channel that is force closed), 6 (the revoked
  * commitment) or 11 (the primary). The channels before it are left out, for
  * a run that looks at a later one: from 11, the mint, the four hosts, their
- * channels and step 11.
+ * channels and steps 11 and 12.
  */
 const FROM = Number(process.env.LIGHTNING_REGTEST_FROM ?? '2');
 /**
@@ -1739,9 +1988,10 @@ const main = async (): Promise<void> => {
 	// tapd takes the issuance of a mint only once its universe allows it.
 	await configureTapd();
 	const directory = mkdtempSync(join(tmpdir(), 'ts-tap-lightning-'));
-	/** The primary and carol of step 11, once it ran. */
+	/** The primary and carol of step 11, and dave of step 12, once they ran. */
 	let primary: Host | undefined;
 	let carol: Host | undefined;
+	let dave: Host | undefined;
 	try {
 		const mnemonicA = generateMnemonic(),
 			mnemonicB = generateMnemonic();
@@ -2494,7 +2744,7 @@ const main = async (): Promise<void> => {
 		}
 
 		if (FROM <= 11) {
-			({ primary, carol } = await primaryStep(
+			({ primary, carol, dave } = await primaryStep(
 				alice,
 				bob,
 				assetId,
@@ -2503,7 +2753,8 @@ const main = async (): Promise<void> => {
 			));
 		}
 
-		// Every unit is with alice, bob and the primary; carol holds none.
+		// Every unit is with alice, bob and the primary; carol and dave hold
+		// none.
 		const holders = [alice, bob, ...(primary ? [primary] : [])];
 		for (const [id, total] of [
 			[assetId, UNITS],
@@ -2513,6 +2764,7 @@ const main = async (): Promise<void> => {
 			for (const holder of holders) held += await assetBalance(holder, id);
 			assert.equal(held, total);
 			if (carol) assert.equal(await assetBalance(carol, id), 0n);
+			if (dave) assert.equal(await assetBalance(dave, id), 0n);
 		}
 		if (FROM > 2)
 			console.log(`Ran from step ${FROM}: this is not the whole gate.`);
