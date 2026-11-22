@@ -5,24 +5,25 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
-- Asset Lightning, a wallet's asset invoice (#167): `createInvoice` asks
-  the engine for an asset invoice, `assetInvoice: {}` with the quote's hint
-  as its one routing hint. The invoice carries that hint alone, whatever
+- Asset Lightning, a wallet's asset invoice (#167): `createInvoice` asks the
+  engine for an asset invoice, `assetInvoice: {}` with the quote's hint as
+  its one routing hint. The invoice carries that hint alone, whatever
   ordinary channels the wallet holds, and offers no basic_mpp, since the
-  wallet collects no parts of an asset payment: it names one way in,
-  through the peer that gave the quote, and a payer pays it with one HTLC.
-  The engine's refusal of an asset invoice, an `AuxiliaryInvoiceError`
-  made before it keeps anything, is `ERR_BEIGNET_LN_UNSUPPORTED` for
+  wallet collects no parts of an asset payment: it names one way in, through
+  the peer that gave the quote, and a payer pays it with one HTLC. The
+  engine's refusal of an asset invoice, an `AuxiliaryInvoiceError` made
+  before it keeps anything, is `ERR_BEIGNET_LN_UNSUPPORTED` for
   `ASSET_INVOICE_UNSUPPORTED` and `ERR_BEIGNET_LN_PAYMENT` for any other
   code, with the engine's error as its `cause` and the option it names in
-  `details.option`; the quote stays usable.
-  `assetLightningSupport()` asks for `createInvoice:assetInvoice`
-  among the engine's surfaces: on an engine that does not name it,
-  `supported` is false and `createAssetLightningHost` refuses with
-  `ERR_BEIGNET_LN_UNSUPPORTED`. The peer range is not changed here. In
-  step 11 of the Lightning regtest, bob opens an ordinary channel with
-  alice, and his asset invoices carry only their quote's hint and are paid
-  through it with Bitcoin and with units.
+  `details.option`; the quote stays usable. `assetLightningSupport()` asks
+  for `createInvoice:assetInvoice` among the engine's surfaces: on an engine
+  that does not name it, `supported` is false and `createAssetLightningHost`
+  refuses with `ERR_BEIGNET_LN_UNSUPPORTED`. The adapter's peer range is now
+  `beignet >=0.45.0 <0.46.0`, and it is built and tested on Beignet 0.45.0,
+  the first engine that names `createInvoice:assetInvoice` (beignet#2129,
+  step 10 of beignet#2098). In step 11 of the Lightning regtest, bob opens
+  an ordinary channel with alice, and his asset invoices carry only their
+  quote's hint and are paid through it with Bitcoin and with units.
 - The adapter's peer range is now `beignet >=0.41.0 <0.45.0`, so Beignet
   0.44.0 can be its peer. That release holds part A of beignet#2098:
   forwards with an asset leg, a forwarding node's fee coins kept ready for
