@@ -9,16 +9,21 @@ published yet; both packages are at 0.0.1 and marked private.
   `sendInParts: true`, and `assetLightningSupport()` asks for
   `sendInParts` among the engine's surfaces, as Beignet 0.45.0 names it,
   so every asset HTLC the wallet sends takes the engine's path for parts.
-  `quotePayment` splits a payment one HTLC cannot carry, when its invoice
-  offers basic_mpp with a payment secret and is not the peer's own under
-  this wallet's quote, over the asset channels of one peer: the fewest
-  parts, at most `MAX_ASSET_PAYMENT_PARTS` (8), within each channel's
-  slots and carriers and the routes' limit, as evenly as the channels
-  allow, under one quote asked after the routes it prices (a second when
-  a hop charges a base fee). Each part carries the fewest units worth
-  what its route carries (`lightning.quotePartUnits`), and a quote to pay
-  takes any units at or above what its millisatoshis come to, rounded
-  down. The quote's view has `parts`, `channelIds` and `carrierMsat`.
+  `quotePayment` first tries one HTLC over every channel of every peer,
+  each priced by its own peer, as before. When none carries the payment,
+  and its invoice offers basic_mpp with a payment secret and is not the
+  peer's own under this wallet's quote, it splits the payment over the
+  asset channels of one peer: the first, by what its channels hold
+  together, whose channels carry it at the rate of its own quote. The
+  parts are the fewest, at most `MAX_ASSET_PAYMENT_PARTS` (8), within
+  each channel's slots, its carriers at the commitment feerate the engine
+  keeps, and the routes' limit, as evenly as the channels allow, under
+  one quote asked after the routes it prices (a second when a hop
+  charges a base fee; no peer gives a call more than two). Each part
+  carries the fewest units worth what its route carries
+  (`lightning.quotePartUnits`), and a quote to pay takes any units at or
+  above what its millisatoshis come to, rounded down. The quote's view
+  has `parts`, `channelIds` and `carrierMsat`.
   `payInvoice` starts a split only with 20 seconds of its quote left,
   checks every part before the first is sent, sends each part once, and
   resolves `pending` with the parts sent when a later part is refused.

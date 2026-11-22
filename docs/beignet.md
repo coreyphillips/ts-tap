@@ -1332,39 +1332,51 @@ A payment of one HTLC keeps its call, its record and its event; a
 channel's refusal at the add now rejects with
 `ERR_BEIGNET_LN_HTLC_NOT_ADMITTED`.
 
-`quotePayment` splits a payment only when one HTLC cannot carry it: no
-channel of the peer holds the units it takes at the quote's rate, or no
-route carries it whole within the fee limit. And only when the invoice
-offers basic_mpp and carries a payment secret, and is not an invoice of
-the peer's own that names a quote this wallet gave it; otherwise one HTLC
-is refused as before.
+`quotePayment` splits a payment only when one HTLC cannot carry it over
+any channel: none holds the units it takes at the rate of its peer's
+quote, or no route carries it whole within the fee limit. And only when
+the invoice offers basic_mpp and carries a payment secret, and is not an
+invoice of the peer's own that names a quote this wallet gave it;
+otherwise one HTLC is refused as before.
 
-- **One peer.** First one HTLC, over the channels of the first peer in the
-  order the wallet tries them: the payee's peer first, then the channel
-  that holds the most. Failing that, the parts go over the asset channels
-  of one peer, the one whose channels with a slot and a carrier hold the
-  most units together, as `paymentLimits()` orders them. A `channelId`
-  given to `quotePayment` pins one HTLC and every part to that channel.
+- **One peer.** First one HTLC, over every channel in the order the wallet
+  tries them, whatever its peer, as before: the payee's channels first,
+  then the channel that holds the most, each priced by a quote of its own
+  peer. Failing that, the parts go over the asset channels of one peer:
+  the first, in the order of what its channels with a slot and a carrier
+  hold together (the first is the peer `paymentLimits()` names), whose
+  channels carry the payment at the rate of its own quote, never at
+  another peer's. A `channelId` given to `quotePayment` pins one HTLC and
+  every part to that channel.
 - **The fewest parts, at most 8** (`MAX_ASSET_PAYMENT_PARTS`). A channel
   takes a part while it has a slot, the peer's `max_accepted_htlcs` and the
   engine's default of 8 asset HTLCs it offers at once less those it offered
   that are still there, and while its bitcoin covers one more carrier and
   the commitment fee each HTLC past the first adds, 172 weight units at
-  twice the channel's feerate; a channel whose feerate cannot be read takes
-  one part. A route that carries no more than some amount caps each part:
-  the parts are then the fewest whose routes carry them, and each part
-  pays at most its share of the fee limit.
+  twice the feerate of the channel's commitments as the engine keeps it:
+  the rate the side that opened the channel committed to, or a higher one
+  an update of the fee stages, counted whichever side opened it. A channel
+  whose feerate cannot be read takes one part. A route that carries no
+  more than some amount caps each part: the parts are then the fewest
+  whose routes carry them, and each part pays at most its share of the
+  fee limit.
 - **As even as the channels allow.** Each part's value is as near the
   payment over the number of parts as its channel's units permit, the rest
   spread over the others, an odd millisatoshi to the first part. A part
   goes on each channel, the fullest first, and a channel takes a second
   only when a route's limit asks it. No small last part is left: behind
   the same primary such a part could be refused.
-- **One quote.** The quote is asked after the routes it prices, for what
-  they carry together. The quote of the whole payment prices the parts
-  when it covers them, which it does unless a hop charges a base fee;
-  otherwise a second quote is asked for the parts and the first lapses
-  unspent. A call never asks more than two.
+- **One quote.** A quote is asked after the routes it prices, for what
+  they carry together, of the peer whose channels they leave on. A quote
+  a peer gave in the call serves that peer again when it covers what the
+  routes carry: the quote of the whole payment prices its parts unless a
+  hop charges a base fee, and otherwise a second quote is asked for the
+  parts and the first lapses unspent. No peer gives a call more than two
+  quotes: where a third would be needed, that channel or that peer is
+  passed over, its refusal `ERR_BEIGNET_LN_PAYMENT`. A peer that refuses
+  is asked again for its next channel, as before, so a call asks it once
+  for each of its channels a route leaves on, and a split passes over a
+  peer whose last answer in the call was a refusal.
 - **The payer bears the rounding.** Each part carries the fewest units
   worth at least what its route asks the first hop to carry, at the
   quote's rate (`lightning.quotePartUnits`): under a unit a part more than
@@ -1380,7 +1392,8 @@ is refused as before.
   with `details.partsNeeded` when it is the slots or the bitcoin), when
   the routes would take more than 8 parts (`ERR_BEIGNET_LN_PAYMENT`,
   `partsNeeded: 9`), and when a part would carry as many units as one HTLC
-  of the whole.
+  of the whole. Where no peer's channels carry the parts, the refusal is
+  that of the first peer tried.
 
 `payInvoice` starts a payment in parts only with at least 20 seconds of
 its quote left; otherwise `ERR_BEIGNET_LN_QUOTE_EXPIRED`, and the payment
@@ -1420,8 +1433,11 @@ being paid; each later part is written into that record.
 What may refuse a part that the payer cannot see:
 
 - The engine's own bound on the asset HTLCs it offers on one channel at
-  once (`maxHtlcs`) cannot be read: a host that lowers it under 8 has
-  parts refused at the add.
+  once (`maxHtlcs`) cannot be read: a host that lowers it under 8 has a
+  part past it refused before anything of the part is recorded, with
+  `ERR_BEIGNET_LN_HTLC_LIMIT`. For the first part `payInvoice` rejects
+  with nothing sent; for a later part the sending stops, and the payment
+  resolves with the parts already out.
 - A daemon's per-payment spending limit judges the parts together at its
   gate, so a later part can be refused there.
 - A second quote can be refused by the primary's `maxUnitsIn` or by its
