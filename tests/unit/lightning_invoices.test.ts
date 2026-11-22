@@ -448,8 +448,9 @@ describe('an asset HTLC valued at the amount its onion declares', () => {
 		expect(() => value(all, 2n, 30_410_543n)).to.throw(
 			'ERR_LIGHTNING_INVALID_AMOUNT'
 		);
-		// The face comes back as the 10 units invoiced: 9 do not cover it.
-		expect(() => value(all, 9n, all.face)).to.throw(
+		// At this rate the face comes back as 9.99999996 units, 9 rounded
+		// down: 8 do not cover it.
+		expect(() => value(all, 8n, all.face)).to.throw(
 			'ERR_LIGHTNING_INVALID_AMOUNT'
 		);
 		let nothing: unknown;
@@ -460,6 +461,12 @@ describe('an asset HTLC valued at the amount its onion declares', () => {
 		}
 		expect(isTapError(nothing)).to.equal(true);
 		expect(all.quotes.get(peer, id)!.reservations).to.deep.equal([]);
+	});
+
+	it('takes 9 units that declare the face of a 10-unit invoice where the face comes back as 9 units rounded down, as the check of one HTLC without the option does', () => {
+		const all = setup();
+		expect(value(all, 9n, all.face, 'c:9')).to.equal(all.face);
+		expect(held(all)).to.deep.equal([['c:9', '9', '91231626', 'reserved']]);
 	});
 
 	it("takes the rate units are credited at, the higher of the quote's and the invoice's pinned one, for the units a declared amount needs", () => {
