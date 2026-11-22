@@ -24,15 +24,20 @@ published yet; both packages are at 0.0.1 and marked private.
   check of one HTLC. Each settled HTLC is said as an `invoice` event with
   the `receivedAssetAmount` of that moment. An HTLC the payer took back on
   the chain after the node revealed its preimage leaves the invoice's
-  received units for a lost row of its own (`tap/channel/v1/lost/`), keeps
-  its reservation settled, and is said as an `invoice` event with
+  received units for a lost row of its own (`tap/channel/v1/lost/`), leaves
+  its reservation settled if it had settled and ends it failed if it was
+  still reserved, and is said as an `invoice` event with
   `status: 'lost'`; an invoice with nothing left received reads `lost`,
-  and `AssetHtlcOutcome` has `lost`. A primary forwards a part of a quote
-  to be paid, a forward worth less than the quote's face: the units its
-  amount comes to at the rate, rounded down, with a carrier of its own, and
-  at most `1 + floor(margin / carrier)` parts of one quote, the margin
-  counted at the mid of the started primary's policy
-  (`ERR_BEIGNET_LN_PRICE_BOUND` past it). In step 11 of the Lightning
+  and `AssetHtlcOutcome` has `lost`. A primary's incoming leg lost that way
+  changes no invoice and leaves its reservation the same way, with nothing
+  written down as unmatched. A primary forwards a part of a quote to be
+  paid, a forward worth less than the quote's face, only when what it pays
+  covers its units at the mid of the started primary's policy and the
+  carrier of its channel, and none with no primary started or no policy
+  for the asset: the units its amount comes to at the rate, rounded down,
+  with a carrier of its own, and at most `1 + floor(margin / carrier)`
+  parts of one quote, the margin counted at that mid
+  (`ERR_BEIGNET_LN_PRICE_BOUND` otherwise). In step 11 of the Lightning
   regtest bob's asset invoices offer basic_mpp, and in step 12 a fourth
   wallet, dave, pays one of them for 500 units in two parts through the
   primary, over two ordinary channels each too small for it alone; the

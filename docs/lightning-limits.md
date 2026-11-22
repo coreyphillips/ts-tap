@@ -73,10 +73,15 @@ Whoever the peer is:
   parts. The node refuses to send an asset payment in several parts
   (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`). No HTLC carries more than the
   quote covers, and the parts of one payment share its quote. A primary
-  forwards the parts of one quote only as far as the quote's price pays
-  for the Bitcoin each part carries, and refuses a part past that
-  (`ERR_BEIGNET_LN_PRICE_BOUND`), so a payer that splits into more parts
-  sees its payment fail.
+  forwards a part of a quote only when what the part pays covers its
+  units at the primary's mid and the Bitcoin it carries, and only as many
+  parts as the quote's price pays that Bitcoin for; it refuses any other
+  part (`ERR_BEIGNET_LN_PRICE_BOUND`). So a part has to be worth at least
+  about its carrier over the primary's spread: with a carrier of 355 sat
+  and a spread of 1%, about 21,000 sat of a quote of 50,000 sat and up to
+  about 35,000 sat of a large one. A payer that splits into smaller parts,
+  or into more parts than the price pays carriers for, sees its payment
+  fail. A primary with no price for the asset forwards no part at all.
 - **Rounding costs less than one unit an HTLC, and is absorbed.** A payer
   turns millisatoshis into units and rounds down, so at a rate under which
   a unit is not a whole number of millisatoshis an HTLC can come to one
@@ -91,9 +96,9 @@ Whoever the peer is:
   where nothing rounds, it does not take one unit less. For an invoice
   paid in parts each part is valued at what it declares, and carries at
   least the units that comes to, rounded down, so it falls short by less
-  than one unit: the units received can be under the invoiced amount by
-  less than one unit for each part, and each part brings a carrier worth
-  more than a unit.
+  than one unit. With the face's own rounding on top, the units received
+  can be under the invoiced amount by up to one unit for each part, and
+  each part brings a carrier worth more than a unit.
 - **A part can be lost on the chain.** A part, or a single HTLC, that the
   payer takes back on the chain after the node revealed its preimage is
   counted as lost: the invoice's received units fall by it, an `invoice`

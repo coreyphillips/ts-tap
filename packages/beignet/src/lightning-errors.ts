@@ -32,8 +32,10 @@ export const BeignetLightningErrorCode = {
 	/**
 	 * Paying would take more of the asset than the bound the caller gave.
 	 * On a primary: live quotes would commit the node past `maxUnitsOut` or
-	 * `maxUnitsIn`, or a forward of a part of a quote to be paid would cost
-	 * a carrier that the quote's price, at the mid now, no longer pays for.
+	 * `maxUnitsIn`, or a forward of a part of a quote to be paid pays less
+	 * than its units are worth at the mid now and its own carrier, would
+	 * cost a carrier that the quote's price no longer pays for, or has no
+	 * mid to be priced at (no primary started, or no policy for the asset).
 	 * Nothing was reserved.
 	 */
 	PriceBound: 'ERR_BEIGNET_LN_PRICE_BOUND',

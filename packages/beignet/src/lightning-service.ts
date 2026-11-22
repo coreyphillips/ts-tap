@@ -149,9 +149,11 @@ export type AssetLightningEvent =
 	| { type: 'recovery'; channelId: Buffer; status: 'pending' | 'complete' }
 	/**
 	 * A leg of a forward this node took on as a primary reached its end:
-	 * the forward by its incoming HTLC, the leg, its quote, and its units or
-	 * the quote's face. `loss` marks an incoming leg the payer took back on
-	 * the chain after the node had paid the outgoing one.
+	 * the forward by its incoming HTLC, the leg, its quote, and its units or,
+	 * for a bitcoin leg, what the other leg was reserved at: the quote's
+	 * face, or for a part of a quote to be paid, what the part's units are
+	 * worth at the quote's rate. `loss` marks an incoming leg the payer took
+	 * back on the chain after the node had paid the outgoing one.
 	 */
 	| ({ type: 'forward' } & AssetForwardEnd);
 
@@ -424,9 +426,10 @@ export interface AssetInvoiceStatusView {
 	 * The units actually received: the sum over the HTLCs that settled the
 	 * invoice, 0 while none has. Each HTLC that paid it can come short of
 	 * what it declared by less than a unit where the rate rounds a payer
-	 * down, so this can be under `assetAmount` by less than a unit for each
-	 * HTLC that paid it. It is lower after a loss: an HTLC the payer took
-	 * back on the chain is no longer counted.
+	 * down, and the face itself can come back as a unit less, so this can
+	 * be under `assetAmount` by up to one unit for each HTLC that paid it.
+	 * It is lower after a loss: an HTLC the payer took back on the chain is
+	 * no longer counted.
 	 */
 	receivedAssetAmount: bigint;
 	milliSatoshi: bigint;

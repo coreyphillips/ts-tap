@@ -132,7 +132,11 @@ export interface AssetForwardEnd {
 	quoteId?: Buffer;
 	/** The units an asset leg carried. */
 	assetAmount?: bigint;
-	/** For a bitcoin leg: the face of the quote of the other leg, in millisatoshis. */
+	/**
+	 * For a bitcoin leg: what the other leg was reserved at, in
+	 * millisatoshis. The face of its quote, or for a part of a quote to be
+	 * paid, what the part's units are worth at the quote's rate.
+	 */
 	milliSatoshi?: bigint;
 	/**
 	 * A failed incoming leg whose preimage this node had revealed: the
@@ -617,10 +621,11 @@ export class AssetPayments {
 		if (
 			outcome === 'failed' &&
 			context.direction === RECEIVED &&
-			context.preimageRevealed === true &&
-			this.madeHere(context.paymentHash)
+			context.preimageRevealed === true
 		)
-			return this.lostReceived(context);
+			return this.madeHere(context.paymentHash)
+				? this.lostReceived(context)
+				: this.lostIncoming(context);
 		this.taking(context, () =>
 			this.resolveReservation(
 				context.peerPubkey,
@@ -691,30 +696,7 @@ export class AssetPayments {
 	 * reserved. Said through `onHtlc` with `lost`.
 	 */
 	private lostReceived(context: IAuxiliaryHtlcResolved): void {
-		this.taking(context, () => {
-			const records = context.customRecords;
-			if (!records) return;
-			const htlc = lightning.htlcFromCustomRecords(records);
-			if (!htlc.rfqId) return;
-			const identity = circuit(context.channelId, RECEIVED, context.htlcId);
-			const reservation = this.quotes
-				.get(peerKey(context.peerPubkey), htlc.rfqId)
-				?.reservations.find((candidate) => candidate.circuit === identity);
-			if (!reservation) return;
-			if (
-				reservation.paymentHash !== context.paymentHash.toString('hex') ||
-				reservation.assetAmount !==
-					lightning.sumAssetBalances(htlc.balances).toString()
-			)
-				fail('HTLC outcome conflicts with its quote reservation');
-			if (reservation.state === 'reserved')
-				this.quotes.resolve(
-					peerKey(context.peerPubkey),
-					htlc.rfqId,
-					identity,
-					'failed'
-				);
-		});
+		this.taking(context, () => this.lostReservation(context));
 		const received = this.taking(context, () =>
 			this.noteLost(
 				context.paymentHash,
@@ -734,6 +716,60 @@ export class AssetPayments {
 			lost: true,
 			...(received === undefined ? {} : { receivedAssetAmount: received })
 		});
+	}
+
+	/**
+	 * A received HTLC of no invoice made here, such as a primary's incoming
+	 * asset leg of a forward, that the payer took back on the chain after
+	 * the node had revealed its preimage. Its reservation is left as for an
+	 * invoice's HTLC (`lostReservation`): settled stays settled, with
+	 * nothing written down as unmatched, and still reserved ends failed. No
+	 * invoice changes, and nothing is counted as lost: the forward's own end
+	 * comes through `onForwardLegResolved`. Said through `onHtlc` as failed.
+	 */
+	private lostIncoming(context: IAuxiliaryHtlcResolved): void {
+		this.taking(context, () => this.lostReservation(context));
+		this.announce({
+			direction: 'received',
+			channelId: Buffer.from(context.channelId),
+			peer: peerKey(context.peerPubkey),
+			paymentHash: Buffer.from(context.paymentHash),
+			htlcId: context.htlcId,
+			assetAmount: context.auxiliaryAmount,
+			outcome: 'failed'
+		});
+	}
+
+	/**
+	 * The reservation of a received HTLC the payer took back on the chain
+	 * after the node revealed its preimage: it stays settled when it had
+	 * settled, the quote's payment having happened, and ends failed while
+	 * it is still reserved. One that names another payment or other units
+	 * conflicts, and is written down as unmatched by the caller.
+	 */
+	private lostReservation(context: IAuxiliaryHtlcResolved): void {
+		const records = context.customRecords;
+		if (!records) return;
+		const htlc = lightning.htlcFromCustomRecords(records);
+		if (!htlc.rfqId) return;
+		const identity = circuit(context.channelId, RECEIVED, context.htlcId);
+		const reservation = this.quotes
+			.get(peerKey(context.peerPubkey), htlc.rfqId)
+			?.reservations.find((candidate) => candidate.circuit === identity);
+		if (!reservation) return;
+		if (
+			reservation.paymentHash !== context.paymentHash.toString('hex') ||
+			reservation.assetAmount !==
+				lightning.sumAssetBalances(htlc.balances).toString()
+		)
+			fail('HTLC outcome conflicts with its quote reservation');
+		if (reservation.state === 'reserved')
+			this.quotes.resolve(
+				peerKey(context.peerPubkey),
+				htlc.rfqId,
+				identity,
+				'failed'
+			);
 	}
 
 	/**
@@ -1483,9 +1519,11 @@ export class AssetPayments {
 	 * is reserved at the face. One worth less is a part of a payment in
 	 * parts: its units are what it is worth at the quote's rate, rounded
 	 * down, and it is reserved at what those are worth at the rate. On a
-	 * first ask a part is taken only within the bound of the quote's price
-	 * (`partBound`), counted before anything is reserved. A second ask is
-	 * answered from the reservation by the same rule, whatever the bound.
+	 * first ask a part is taken only when it pays its own carrier at the
+	 * mid and stays within the bound of the quote's price
+	 * (`requirePartPays`), checked before anything is reserved. A second
+	 * ask is answered from the reservation by the same rule, whatever the
+	 * mid and the bound.
 	 */
 	private forwardOutgoing(
 		request: IAuxiliaryForwardRequest,
@@ -1531,19 +1569,6 @@ export class AssetPayments {
 					'a second ask about this HTLC finds no reservation of its outgoing leg'
 				);
 			this.requireLiveQuote(quote, accept);
-			if (!whole) {
-				const bound = this.partBound(quote, terms, fill, face);
-				const taken = quote.reservations.filter(
-					(reservation) => reservation.state !== 'failed'
-				).length;
-				if (BigInt(taken) + 1n > bound)
-					refuse(
-						BeignetLightningErrorCode.PriceBound,
-						`the quote's price pays for no further part's carrier: at the mid now it pays for ${bound} part${
-							bound === 1n ? '' : 's'
-						} in all`
-					);
-			}
 		}
 		const specifier = lightning.quoteAssetSpecifier(terms);
 		const channel = this.listChannels()
@@ -1561,6 +1586,8 @@ export class AssetPayments {
 				BeignetLightningErrorCode.InsufficientOutbound,
 				"no asset channel with the quote's peer holds its units on this side"
 			);
+		if (!held && !whole)
+			this.requirePartPays(request, quote, terms, units, fill, face, channel);
 		const id = Buffer.from(quote.id, 'hex');
 		return {
 			channel,
@@ -1586,27 +1613,96 @@ export class AssetPayments {
 	}
 
 	/**
-	 * How many parts of a quote to be paid this node forwards, each with a
-	 * carrier of its own: as many as the quote's price pays the carriers
-	 * of. The price holds one carrier and a margin over what the quote's
-	 * units are worth at the mid (`primaryNodePrice`): each part past the
-	 * first costs one more carrier out of that margin, counted at the mid
-	 * of the started primary's policy now, and with the largest carrier of
-	 * the peer's usable asset channels for the asset, as the price takes
-	 * it. One with no primary started, no policy for the asset, a mid that
-	 * cannot be read, no such channel, or no margin left.
+	 * Refuses, on a first ask, a part of a quote to be paid that does not
+	 * pay its own way, before anything is reserved: what the part pays has
+	 * to cover what its units are worth at the mid of the started primary's
+	 * policy now and the carrier of the channel it goes out on, so that the
+	 * node never pays out more than a part brought, whatever the payer and
+	 * the receiver do; and the quote's price has to pay for one more part's
+	 * carrier (`partBound`). With no primary started, no policy for the
+	 * asset, or a mid that cannot be read or is not positive, no part is
+	 * taken, only a forward of the whole quote. Each refusal is
+	 * `ERR_BEIGNET_LN_PRICE_BOUND`.
 	 */
-	private partBound(
+	private requirePartPays(
+		request: IAuxiliaryForwardRequest,
 		quote: lightning.StoredQuote,
 		terms: rfq.QuoteRequest,
+		units: bigint,
 		fill: bigint,
-		face: bigint
-	): bigint {
+		face: bigint,
+		channel: Info
+	): void {
+		const mid = this.partMid(terms);
+		if (!mid)
+			return refuse(
+				BeignetLightningErrorCode.PriceBound,
+				'this node forwards no part of a quote without a mid to price it at: no primary is started, its policy has no entry for the asset, or its mid cannot be read'
+			);
+		const carrier = carrierMsat(channel.dustLimitSatoshis);
+		const worth = rfq.unitsToMilliSatoshi(
+			{ coefficient: units, scale: 0 },
+			mid
+		);
+		if (request.amountToForwardMsat - worth < carrier)
+			refuse(
+				BeignetLightningErrorCode.PriceBound,
+				`the part pays less than its own carrier at the quote's price: ${request.amountToForwardMsat} msat for ${units} units worth ${worth} msat at the mid now and a carrier of ${carrier} msat`
+			);
+		const bound = this.partBound(quote, terms, mid, fill, face);
+		const taken = quote.reservations.filter(
+			(reservation) => reservation.state !== 'failed'
+		).length;
+		if (BigInt(taken) + 1n > bound)
+			refuse(
+				BeignetLightningErrorCode.PriceBound,
+				`the quote's price pays for no further part's carrier: at the mid now it pays for ${bound} part${
+					bound === 1n ? '' : 's'
+				} in all`
+			);
+	}
+
+	/**
+	 * The mid a part of a quote to be paid is priced at: the current
+	 * `rate()` of the started primary's policy for the quote's asset, found
+	 * as the price finds it, groups included. `undefined` with no primary
+	 * started, no entry for the asset, or a mid that throws or is not a
+	 * positive rate.
+	 */
+	private partMid(terms: rfq.QuoteRequest): rfq.FixedPoint | undefined {
 		const asset = lightning.quoteAssetSpecifier(terms);
 		const entry = this.options
 			.primaryPolicy?.()
 			?.assets.find((candidate) => sameAsset(candidate.asset, asset));
-		if (!entry) return 1n;
+		if (!entry) return undefined;
+		try {
+			const mid = entry.rate();
+			rfq.requirePositiveRate(mid);
+			return mid;
+		} catch {
+			// A mid that cannot be read prices no part.
+			return undefined;
+		}
+	}
+
+	/**
+	 * How many parts of a quote to be paid this node forwards, each with a
+	 * carrier of its own: as many as the quote's price pays the carriers
+	 * of. The price holds one carrier and a margin over what the quote's
+	 * units are worth at the mid (`primaryNodePrice`): each part past the
+	 * first costs one more carrier out of that margin, counted at `mid`,
+	 * and with the largest carrier of the peer's usable asset channels for
+	 * the asset, as the price takes it. One with no such channel, or no
+	 * margin left.
+	 */
+	private partBound(
+		quote: lightning.StoredQuote,
+		terms: rfq.QuoteRequest,
+		mid: rfq.FixedPoint,
+		fill: bigint,
+		face: bigint
+	): bigint {
+		const asset = lightning.quoteAssetSpecifier(terms);
 		const carrier = this.listChannels()
 			.filter(
 				(info) =>
@@ -1619,17 +1715,10 @@ export class AssetPayments {
 				return own > most ? own : most;
 			}, 0n);
 		if (!carrier) return 1n;
-		let atMid: bigint;
-		try {
-			atMid = rfq.unitsToMilliSatoshi(
-				{ coefficient: fill, scale: 0 },
-				entry.rate()
-			);
-		} catch {
-			// A mid that cannot be read pays for no further carrier.
-			return 1n;
-		}
-		const margin = face - carrier - atMid;
+		const margin =
+			face -
+			carrier -
+			rfq.unitsToMilliSatoshi({ coefficient: fill, scale: 0 }, mid);
 		return margin > 0n ? 1n + margin / carrier : 1n;
 	}
 

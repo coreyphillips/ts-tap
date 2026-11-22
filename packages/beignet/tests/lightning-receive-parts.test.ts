@@ -278,7 +278,8 @@ describe('an asset invoice that a payer may pay in parts', () => {
 				);
 				expect(values).to.deep.equal(declared);
 				await settle();
-				// Under the invoiced amount by less than a unit for each part.
+				// Under the invoiced amount by up to one unit for each part:
+				// here by one.
 				expect(made.service.invoices()[0]).to.include({
 					status: 'paid',
 					assetAmount: 250n,
@@ -293,6 +294,27 @@ describe('an asset invoice that a payer may pay in parts', () => {
 				expect(made.errors).to.deep.equal([]);
 				expect(made.service.unmatchedOutcomes()).to.deep.equal([]);
 			}
+		});
+
+		it('can leave the invoice a whole unit short for each HTLC that paid it, since the face rounds down and so does each part', async () => {
+			const made = ready(ROUNDING);
+			const { quote, invoice } = await invoiced(made, 4n);
+			// The face of 4 units comes back as 3, and each half of it as 1.
+			expect(invoice.milliSatoshi).to.equal(61_538n);
+			expect(unitsFor(invoice.milliSatoshi, ROUNDING)).to.equal(3n);
+			expect(unitsFor(30_769n, ROUNDING)).to.equal(1n);
+			const values = [
+				part(made, invoice, quote.quoteId, 1n, 30_769n).value,
+				part(made, invoice, quote.quoteId, 1n, 30_769n).value
+			];
+			expect(values).to.deep.equal([30_769n, 30_769n]);
+			await settle();
+			expect(made.service.invoices()[0]).to.include({
+				status: 'paid',
+				assetAmount: 4n,
+				receivedAssetAmount: 2n
+			});
+			expect(made.errors).to.deep.equal([]);
 		});
 
 		it('says each settled part as an invoice event of its own, with what had been received by then', async () => {

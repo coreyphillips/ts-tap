@@ -1275,8 +1275,9 @@ it `createAssetLightningHost` refuses with `ERR_BEIGNET_LN_UNSUPPORTED`.
 - **What is said.** Each HTLC that settles comes to `onEvent` as an
   `invoice` event with `status: 'paid'` and the `receivedAssetAmount` of
   that moment, so a payment in three parts is said three times, rising.
-  `receivedAssetAmount` can end under `assetAmount` by less than a unit for
-  each HTLC that paid the invoice.
+  `receivedAssetAmount` can end under `assetAmount` by up to one unit for
+  each HTLC that paid the invoice: each part rounds down on its own, and
+  the face itself can come back as a unit less.
 - **A part lost on the chain.** The engine never gives up a set it
   committed: each part is settled in its channel or claimed on the chain.
   A part the payer takes back on the chain after the node revealed its
@@ -1287,14 +1288,22 @@ it `createAssetLightningHost` refuses with `ERR_BEIGNET_LN_UNSUPPORTED`.
   `status: 'lost'` with the lowered `receivedAssetAmount`. The invoice
   reads `paid` while units stay received, and `lost`, never `open` again,
   once none does. A primary's incoming leg lost that way is the forward's
-  (`loss: true` on its `forward` event) and changes no invoice.
+  (`loss: true` on its `forward` event) and changes no invoice: no invoice
+  row or event is written, its reservation stays settled when it had
+  settled and ends failed while still reserved, and nothing is written
+  down as unmatched or said to `onError`.
 - **Going back.** Nothing new is stored but the lost row. A library before
   this change sets no `receiveInParts`, so the engine fails back the parts
   of an invoice that offered basic_mpp: a host goes back only once such
   invoices have expired. On a primary, an older library refuses a second
   ask about a part and releases it, so the part fails back, and matches a
   part's end by its circuit. An older library writes a lost HTLC down as
-  unmatched and keeps counting its units as received.
+  unmatched and keeps counting its units as received. It knows nothing of
+  the lost rows (`tap/channel/v1/lost/<hash>`): its prune leaves them, and
+  this library prunes only the rows of invoices it still holds a record
+  of, so they stay in the store for good. It reads an invoice whose every
+  HTLC was lost as paid with nothing received, since the engine's record
+  of the payment says it settled.
 
 ### A primary
 
@@ -1376,28 +1385,39 @@ const service = host.start(adapter, {
   the units its amount comes to at the quote's rate, rounded down, and a
   carrier of its own, over a usable channel with the quote's peer that
   holds them (the fullest first), and is reserved at what those units are
-  worth at the rate, within the quote's fill. Each part past the first
-  costs the primary one more carrier, which the quote's price pays only
-  out of its margin: the face, less one carrier, less what the quote's
-  units are worth at the policy's mid now. So at most
-  `1 + floor(margin / carrier)` parts of a quote that have not failed go
-  out, with the largest carrier of the peer's usable asset channels for
-  the asset. A part past that is refused with `ERR_BEIGNET_LN_PRICE_BOUND`
-  before anything is reserved, a failed part frees its place, and a
-  forward of the whole quote is never refused by it. With no primary
-  started, no policy for the asset or no margin left, the bound is one.
-  At a mid of 1,000,000 units a BTC, a spread of 1% and a carrier of 355
-  sat, a quote of 500 units has a face of about 50,860 sat and a margin of
-  about 505 sat: two parts.
+  worth at the rate, within the quote's fill. A part goes only when it
+  pays its own way at the policy's mid now: what it pays covers what its
+  units are worth at the mid and the carrier of the channel it goes out
+  on. So the primary never pays out more than a part brought, at the mid,
+  whoever sends and receives it, and a part has to be a large share of
+  the payment: at least about `face * carrier / (carrier + margin)`, the
+  margin being the face, less one carrier, less what the quote's units
+  are worth at the mid. Each part past the first costs one more carrier
+  out of that margin, so beside it at most `1 + floor(margin / carrier)`
+  parts of a quote that have not failed go out, with the largest carrier
+  of the peer's usable asset channels for the asset. A part that pays
+  less, or one past that bound, is refused with
+  `ERR_BEIGNET_LN_PRICE_BOUND` before anything is reserved, a failed part
+  frees its place, and a forward of the whole quote is never refused by
+  either. With no primary started, no policy for the asset, or a mid that
+  cannot be read, no part goes, only a forward of the whole quote. At a
+  mid of 1,000,000 units a BTC, a spread of 1% and a carrier of 355 sat, a
+  quote of 500 units has a face of about 50,860 sat and a margin of about
+  505 sat: two parts at most, and every part from 20,955 sat (206 units)
+  pays its own way, a smaller one only where it pays nearly a unit more
+  than its units are worth.
 - The fee and the CLTV delta of a forward are the node's own channel
   policy (`setChannelPolicy`) for its asset channels, and a forward with
   an asset leg needs a delta of at least 40 blocks: the hint of a wallet's
   asset invoice names at least 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`),
   whatever its peer's policy says.
 - The end of each leg comes to `onEvent` as `{ type: 'forward', ... }`:
-  the forward by its incoming HTLC, the leg, its quote, and its units or
-  the quote's face. `loss: true` marks an incoming leg the payer took back
-  on the chain after the node had paid the outgoing one.
+  the forward by its incoming HTLC, the leg, its quote, and its units or,
+  for a bitcoin leg, what the other leg was reserved at (`milliSatoshi`):
+  the quote's face, or for a part of a quote to be paid, what the part's
+  units are worth at the quote's rate. `loss: true` marks an incoming leg
+  the payer took back on the chain after the node had paid the outgoing
+  one.
 - Not yet: a wallet that sends an asset payment in parts, and several
   asset IDs per channel.
 
@@ -1414,8 +1434,10 @@ What holds, for the side that funds and the side that accepts:
   down before `acceptIncoming` is asked, with the same code to `onError`.
   The code also refuses a collectible, and a `groupKey` the asset is not
   of. A wallet that holds units of several issuances opens a channel for
-  each asset ID. A payment is never split across channels, so one payment
-  carries units of one asset ID.
+  each asset ID. A payment the wallet sends is never split across
+  channels, so it carries units of one asset ID. The parts of a payment it
+  receives for an invoice that names the group may come over channels of
+  different asset IDs of the group.
 - **A channel of a grouped asset is a channel of its group.**
   `openChannel({ assets: [{ assetId, amount }] })` reads the asset's group
   from the wallet's own record of it and declares it; `groupKey` may be
