@@ -616,7 +616,8 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 					attempt: 1,
 					status: 'complete',
 					assetAmount: 25n,
-					channelId: made.channel.info.channelId
+					channelId: made.channel.info.channelId,
+					parts: 1
 				}
 			]);
 			// The end is the wallet's own: the engine may forget it.

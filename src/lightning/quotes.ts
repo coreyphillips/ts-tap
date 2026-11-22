@@ -170,6 +170,50 @@ export const quotePaymentUnits = (
 };
 
 /**
+ * The fewest whole asset units worth at least `milliSatoshi` at the quote's
+ * rate, each conversion rounded down as the protocol rounds: what one part
+ * of a payment in parts carries for the millisatoshis it asks its first hop
+ * to carry. The payer bears the rounding, less than a unit a part, so the
+ * node that takes the part never pays out more than the units are worth.
+ * `quotePaymentUnits` rounds the other way, for a payment of one HTLC.
+ */
+export const quotePartUnits = (
+	request: QuoteRequest,
+	accept: QuoteAccept,
+	milliSatoshi: bigint
+): bigint => {
+	checkAmount(milliSatoshi);
+	if (milliSatoshi === 0n)
+		fail(E.InvalidAmount, 'a part of a payment must be worth something');
+	const rate = quoteAssetRate(request, accept);
+	const worth = (units: bigint): bigint =>
+		unitsToMilliSatoshi({ coefficient: units, scale: 0 }, rate);
+	// What the amount comes to, rounded down, is never worth more than the
+	// amount, and no fewer units are worth it: the count starts there.
+	let low = scaleFixedPoint(
+		milliSatoshiToUnits(milliSatoshi, rate),
+		0
+	).coefficient;
+	if (worth(low) >= milliSatoshi) return low;
+	// A unit worth less than a millisatoshi, at a fine rate, can take more
+	// than one step: found by doubling, then halving.
+	let step = 1n;
+	let high = low + step;
+	while (worth(high) < milliSatoshi) {
+		low = high;
+		step *= 2n;
+		high = low + step;
+	}
+	while (high - low > 1n) {
+		const middle = (low + high) / 2n;
+		if (worth(middle) >= milliSatoshi) high = middle;
+		else low = middle;
+	}
+	checkAmount(high);
+	return high;
+};
+
+/**
  * Durable accepted quotes and atomically reserved per-HTLC budgets. A settled
  * reservation never releases capacity; a durable failure or proof of no admission does. Keep
  * uncertain reservations through restart until channel recovery resolves them.
@@ -395,6 +439,11 @@ export class QuoteBook {
 			fail(E.QuoteExhausted, 'HTLCs exceed accepted quote capacity');
 		// Buy quotes start with units, sell quotes start with millisatoshis.
 		// Reversing either rounded conversion can incorrectly lose one unit.
+		// A quote to pay takes any units at or above what its millisatoshis
+		// come to at the rate, rounded down: one HTLC of the whole carries
+		// that many, and a part of a payment in parts carries the fewest
+		// worth its millisatoshis, up to a unit more (`quotePartUnits`). The
+		// payer bears that rounding; more units are never less pay.
 		const matchesPrice =
 			request.transferType === TransferType.ReceivePayment
 				? milliSatoshi ===
@@ -402,7 +451,11 @@ export class QuoteBook {
 						{ coefficient: assetAmount, scale: 0 },
 						quoteAssetRate(request, accept)
 					)
-				: assetAmount === quotePaymentUnits(request, accept, milliSatoshi);
+				: assetAmount >=
+					scaleFixedPoint(
+						milliSatoshiToUnits(milliSatoshi, quoteAssetRate(request, accept)),
+						0
+					).coefficient;
 		if (!matchesPrice)
 			fail(E.InvalidAmount, 'asset amount does not match quote price');
 		record.reservations.push(candidate);
