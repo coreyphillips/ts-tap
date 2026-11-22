@@ -375,11 +375,18 @@ export const MAX_ASSET_PAYMENT_PARTS = 8;
 /**
  * The engine's own bound on the asset HTLCs it offers on one channel at
  * once, by default (`maxHtlcs`), which the library cannot read: a host
- * that lowers it has parts refused at the add.
+ * that lowers it has a part past its bound refused before anything of the
+ * part is recorded (`ERR_BEIGNET_LN_HTLC_LIMIT`).
  */
 const ENGINE_OFFERED_HTLCS = 8;
 /** The weight one more HTLC output adds to a commitment transaction. */
 const HTLC_OUTPUT_WEIGHT = 172n;
+/**
+ * The most quotes one peer gives one `quotePayment` call: one for the
+ * whole payment, and one more for its parts when a hop's base fee makes
+ * them carry more than the first covers.
+ */
+const PEER_QUOTES_A_CALL = 2;
 
 /** A channel a payment may leave on, as it stands when the payment is planned. */
 interface SendChannel {
@@ -3482,23 +3489,51 @@ export class AssetPayments {
 	}
 
 	/**
+	 * The feerate in sat per kw the engine builds a channel's commitments
+	 * at, as it reads it when it says what this side can spend: the rate
+	 * committed by the side that opened the channel (this side's config when
+	 * this node opened it, the peer's when the peer did), or the rate an
+	 * update of the fee stages when that is higher. Undefined when the
+	 * channel's state does not say. Dual funding's `commitmentFeeratePerkw`
+	 * is not it: the engine leaves it at 0 on a channel opened the first way.
+	 */
+	private commitmentFeerate(info: Info): number | undefined {
+		const state = this.node?.getRawChannel(info.channelId)?.getFullState() as
+			| {
+					role?: unknown;
+					localConfig?: { feeratePerKw?: unknown };
+					remoteConfig?: { feeratePerKw?: unknown };
+					pendingFeeratePerKw?: unknown;
+			  }
+			| undefined;
+		const readable = (value: unknown): value is number =>
+			typeof value === 'number' && Number.isFinite(value) && value >= 0;
+		const committed =
+			state?.role === native.channel.ChannelRole.OPENER
+				? state.localConfig?.feeratePerKw
+				: state?.role === native.channel.ChannelRole.ACCEPTOR
+					? state.remoteConfig?.feeratePerKw
+					: undefined;
+		if (!readable(committed)) return undefined;
+		const pending = state?.pendingFeeratePerKw;
+		return readable(pending) && pending > committed ? pending : committed;
+	}
+
+	/**
 	 * How many HTLCs this side's bitcoin carries at once over a channel:
 	 * each takes its carrier, and each past the first the commitment fee
-	 * its output adds, 172 weight units at twice the channel's feerate, as
-	 * the engine sets it aside. One when the channel's feerate or what this
-	 * side can spend cannot be read and it covers one carrier, none when it
-	 * does not.
+	 * its output adds, 172 weight units at twice the channel's commitment
+	 * feerate, as the engine sets it aside on the side that opened the
+	 * channel, counted here whichever side did. One when that feerate or
+	 * what this side can spend cannot be read and it covers one carrier,
+	 * none when it does not.
 	 */
 	private carriersOf(info: Info): number {
 		const side = this.bitcoinSide(info);
 		if (side.spendableMsat === undefined) return 1;
 		if (side.spendableMsat < side.carrierMsat) return 0;
-		const feerate = (
-			this.node?.getRawChannel(info.channelId)?.getFullState() as
-				{ commitmentFeeratePerkw?: unknown } | undefined
-		)?.commitmentFeeratePerkw;
-		if (typeof feerate !== 'number' || !Number.isFinite(feerate) || feerate < 0)
-			return 1;
+		const feerate = this.commitmentFeerate(info);
+		if (feerate === undefined) return 1;
 		const further =
 			side.carrierMsat + 2n * HTLC_OUTPUT_WEIGHT * BigInt(Math.ceil(feerate));
 		const more = (side.spendableMsat - side.carrierMsat) / further;
@@ -3540,14 +3575,8 @@ export class AssetPayments {
 		total: bigint,
 		limit: bigint | undefined,
 		rate: rfq.FixedPoint | undefined,
-		feeMsat: bigint,
-		inParts: boolean
+		feeMsat: bigint
 	): never {
-		if (!inParts)
-			return refuse(
-				BeignetLightningErrorCode.InsufficientOutbound,
-				'the channel holds fewer asset units than the payment takes'
-			);
 		for (let count = fewest; count <= MAX_ASSET_PAYMENT_PARTS; count++)
 			if (placeParts(channels, count, total, limit, rate, feeMsat, true))
 				throw new TapError(
@@ -3565,24 +3594,31 @@ export class AssetPayments {
 	 * What paying `invoice` takes, with nothing sent: its quote, and the
 	 * HTLCs it goes out as.
 	 *
-	 * First one HTLC, over the channels of the first channel's peer in the
-	 * order given, under one quote of that peer: for an invoice of the peer
-	 * that names a quote this wallet gave it, that quote and no other.
-	 * Failing that, the payment goes in parts over the asset channels of one
-	 * peer: the one whose channels with a slot and a carrier hold the most
-	 * units together, or the channel `channelId` names. Only an invoice that
-	 * offers basic_mpp with a payment secret is split, and never the peer's
-	 * own invoice under this wallet's quote: one HTLC is refused as before.
-	 * The parts are the fewest, at most `MAX_ASSET_PAYMENT_PARTS`, whose
-	 * routes carry them within their shares of the fee limit and whose
-	 * channels hold their units at the quote's rate, as evenly as the
-	 * channels allow, each with a carrier of its own. Each part carries the
-	 * fewest units worth what its route carries: the payer bears the
-	 * rounding, under a unit a part. The quote is asked after the routes it
-	 * prices, for what they carry together: the one already asked when it
-	 * covers them, never more than two in a call. Refused with nothing sent,
-	 * and with `details.partsNeeded` when slots or bitcoin fall short; a
-	 * payment whose routes take more than 8 parts is refused with
+	 * First one HTLC, over each channel in the order given, whatever its
+	 * peer, each priced by a quote of its own peer: for an invoice of the
+	 * channel's peer that names a quote this wallet gave it, that quote and
+	 * no other. Failing that, and only when a channel lacked the units or a
+	 * route for the whole, the payment goes in parts over the asset channels
+	 * of one peer: the first, in the order of the units its channels with a
+	 * slot and a carrier hold together, whose channels carry it at the rate
+	 * of its own quote, or the channel `channelId` names. Only an invoice
+	 * that offers basic_mpp with a payment secret is split, and never the
+	 * peer's own invoice under this wallet's quote. The parts are the
+	 * fewest, at most `MAX_ASSET_PAYMENT_PARTS`, whose routes carry them
+	 * within their shares of the fee limit and whose channels hold their
+	 * units at the quote's rate, as evenly as the channels allow, each with
+	 * a carrier of its own. Each part carries the fewest units worth what
+	 * its route carries: the payer bears the rounding, under a unit a part.
+	 *
+	 * A quote is asked after the routes it prices, for what they carry
+	 * together. A quote a peer gave in the call serves that peer again when
+	 * it covers what the routes carry, and no peer gives a call more than
+	 * `PEER_QUOTES_A_CALL`: where one more would be needed, the channel or
+	 * the peer is passed over. A peer that refuses is asked again for its
+	 * next channel, and a split passes over a peer whose last answer in the
+	 * call was a refusal. Refused with nothing sent, and with
+	 * `details.partsNeeded` when slots or bitcoin fall short; a payment
+	 * whose routes take more than 8 parts is refused with
 	 * `ERR_BEIGNET_LN_PAYMENT`.
 	 */
 	async quotePayment(params: AssetPayQuoteOptions): Promise<AssetPayQuote> {
@@ -3603,28 +3639,6 @@ export class AssetPayments {
 			fee: feeLimit,
 			destination
 		} = this.readInvoice(params);
-		let asks = 0;
-		const askFor = async (
-			peer: string,
-			milliSatoshi: bigint
-		): Promise<lightning.StoredQuote> => {
-			const lifetime = params.quoteLifetimeSeconds ?? 60;
-			if (!Number.isInteger(lifetime) || lifetime < 1 || lifetime > 3600)
-				fail('Invalid quote lifetime');
-			asks += 1;
-			const response = await this.ask(client, peerKey(peer), {
-				version: 1,
-				id: rfq.generateQuoteId(this.random),
-				transferType: rfq.TransferType.PayInvoice,
-				expiry: this.now() + BigInt(lifetime),
-				inAsset: { assetId: Buffer.alloc(32) },
-				outAsset: params.asset,
-				maxInAsset: milliSatoshi,
-				minOutAsset: milliSatoshi,
-				executionPolicy: rfq.ExecutionPolicy.FillOrKill
-			});
-			return this.quotes.put(response, 'peer');
-		};
 		const fillOf = (stored: lightning.StoredQuote): bigint => {
 			const request = rfq.decodeRequest(Buffer.from(stored.request, 'hex'));
 			const accept = rfq.decodeAccept(Buffer.from(stored.accept, 'hex'));
@@ -3635,17 +3649,60 @@ export class AssetPayments {
 				rfq.decodeRequest(Buffer.from(stored.request, 'hex')),
 				rfq.decodeAccept(Buffer.from(stored.accept, 'hex'))
 			);
-		// One HTLC, over the channels of the first channel's peer.
-		const firstPeer = node.getAuxiliaryChannelInfo(ids[0])?.peerPubkey;
+		/** The quotes each peer gave in this call: the last one, and how many. */
+		const given = new Map<
+			string,
+			{ quote: lightning.StoredQuote; count: number }
+		>();
+		/** The peers whose last answer in this call was a refusal. */
+		const refused = new Set<string>();
+		/**
+		 * A quote of `peer` for at least `milliSatoshi`: the last it gave in
+		 * this call when that covers it, or a new one.
+		 */
+		const quoteOf = async (
+			peer: string,
+			milliSatoshi: bigint
+		): Promise<lightning.StoredQuote> => {
+			const known = given.get(peer);
+			if (known && fillOf(known.quote) >= milliSatoshi) return known.quote;
+			if (known && known.count >= PEER_QUOTES_A_CALL)
+				fail(
+					`the payment would take more than ${PEER_QUOTES_A_CALL} quotes of the peer: ask for its price again`
+				);
+			const lifetime = params.quoteLifetimeSeconds ?? 60;
+			if (!Number.isInteger(lifetime) || lifetime < 1 || lifetime > 3600)
+				fail('Invalid quote lifetime');
+			let response: rfq.AcceptedQuote;
+			try {
+				response = await this.ask(client, peerKey(peer), {
+					version: 1,
+					id: rfq.generateQuoteId(this.random),
+					transferType: rfq.TransferType.PayInvoice,
+					expiry: this.now() + BigInt(lifetime),
+					inAsset: { assetId: Buffer.alloc(32) },
+					outAsset: params.asset,
+					maxInAsset: milliSatoshi,
+					minOutAsset: milliSatoshi,
+					executionPolicy: rfq.ExecutionPolicy.FillOrKill
+				});
+			} catch (error) {
+				refused.add(peer);
+				throw error;
+			}
+			refused.delete(peer);
+			const quote = this.quotes.put(response, 'peer');
+			given.set(peer, { quote, count: (known?.count ?? 0) + 1 });
+			return quote;
+		};
+		// One HTLC, over each channel in turn, priced by the channel's peer.
 		let failure: unknown;
-		let asked: lightning.StoredQuote | undefined;
 		let direct = false;
+		/** A channel lacked the units or a route for the whole payment. */
 		let short = false;
 		/** The route of the whole payment over each channel tried: null for none. */
 		const whole = new Map<string, IAssetRoute | null>();
 		for (const id of ids) {
-			const info = node.getAuxiliaryChannelInfo(id);
-			if (info && info.peerPubkey !== firstPeer) continue;
 			try {
 				const plan = this.plan({ ...params, channelId: id });
 				whole.set(id.toString('hex'), plan.route);
@@ -3671,11 +3728,7 @@ export class AssetPayments {
 							'the quote this invoice names has expired'
 						);
 					stored = plan.direct;
-				} else {
-					if (!asked || fillOf(asked) < plan.routed)
-						asked = await askFor(plan.selected.peerPubkey, plan.routed);
-					stored = asked;
-				}
+				} else stored = await quoteOf(plan.selected.peerPubkey, plan.routed);
 				const one = this.payQuoteOf(plan, stored);
 				if (one.assetAmount > plan.selected.localAssetBalance) {
 					short = true;
@@ -3693,12 +3746,12 @@ export class AssetPayments {
 				failure = error;
 			}
 		}
-		if (direct) throw failure;
-		// In parts, or as one HTLC over another peer's channel.
+		// In parts, over the channels of one peer.
 		const inParts =
 			this.hooks.sendInParts === true &&
 			offersBasicMpp(invoice) &&
 			!!invoice.paymentSecret?.length;
+		if (direct || !inParts || !short) throw failure;
 		const usable = ids
 			.map((id) => node.getAuxiliaryChannelInfo(id))
 			.filter(
@@ -3715,15 +3768,6 @@ export class AssetPayments {
 				channel.info.peerPubkey,
 				(held.get(channel.info.peerPubkey) ?? 0n) + channel.free
 			);
-		let peer: string | undefined;
-		for (const [candidate, units] of held)
-			if (peer === undefined || units > held.get(peer)!) peer = candidate;
-		if (peer === undefined || (peer === firstPeer && !(inParts && short)))
-			throw failure;
-		const own = usable
-			.filter((channel) => channel.info.peerPubkey === peer)
-			.sort((a, b) => (a.free > b.free ? -1 : a.free < b.free ? 1 : 0));
-		const most = inParts ? MAX_ASSET_PAYMENT_PARTS : 1;
 		const cltv = (invoice.minFinalCltvExpiry ?? 18) + FINAL_CLTV_PADDING;
 		/** A route of `value` over `channel` within its share of the fee limit. */
 		const routeOf = (
@@ -3743,98 +3787,110 @@ export class AssetPayments {
 				? route
 				: undefined;
 		};
-		const fullest = own[0];
-		let route = whole.get(fullest.info.channelId.toString('hex'));
-		if (route === undefined) route = routeOf(fullest, total) ?? null;
-		/** The most one part carries, when the routes bound it. */
-		let limit: bigint | undefined;
-		let feeMsat = route?.totalFeeMsat ?? 0n;
-		let fewest = 1;
-		if (!route) {
-			if (!inParts) throw failure;
-			// The fewest parts whose routes carry them: a part is capped at
-			// what the first route found carries.
-			for (let count = 2; count <= MAX_ASSET_PAYMENT_PARTS; count++) {
-				const value = (total + BigInt(count) - 1n) / BigInt(count);
-				const found = routeOf(fullest, value);
-				if (found) {
-					limit = value;
-					feeMsat = found.totalFeeMsat;
-					fewest = count;
-					break;
+		/** The payment in parts over the channels of `peer`, at the rates of its own quotes. */
+		const splitOver = async (peer: string): Promise<AssetPayQuote> => {
+			const own = usable
+				.filter((channel) => channel.info.peerPubkey === peer)
+				.sort((a, b) => (a.free > b.free ? -1 : a.free < b.free ? 1 : 0));
+			const fullest = own[0];
+			let route = whole.get(fullest.info.channelId.toString('hex'));
+			if (route === undefined) route = routeOf(fullest, total) ?? null;
+			/** The most one part carries, when the routes bound it. */
+			let limit: bigint | undefined;
+			let feeMsat = route?.totalFeeMsat ?? 0n;
+			let fewest = 1;
+			if (!route) {
+				// The fewest parts whose routes carry them: a part is capped at
+				// what the first route found carries.
+				for (let count = 2; count <= MAX_ASSET_PAYMENT_PARTS; count++) {
+					const value = (total + BigInt(count) - 1n) / BigInt(count);
+					const found = routeOf(fullest, value);
+					if (found) {
+						limit = value;
+						feeMsat = found.totalFeeMsat;
+						fewest = count;
+						break;
+					}
 				}
-			}
-			if (limit === undefined)
-				throw new TapError(
-					BeignetLightningErrorCode.Payment,
-					`no route carries the payment within the fee limit in ${MAX_ASSET_PAYMENT_PARTS} parts or fewer`,
-					{ details: { partsNeeded: MAX_ASSET_PAYMENT_PARTS + 1 } }
-				);
-		}
-		let quote = peer === firstPeer ? asked : undefined;
-		let priced = quote ?? asked;
-		let rate = priced ? rateOf(priced) : undefined;
-		for (let round = 0; round < 3; round++) {
-			let placed: PlacedPart[] | undefined;
-			for (let count = fewest; count <= most && !placed; count++)
-				placed = placeParts(own, count, total, limit, rate, feeMsat);
-			if (!placed)
-				return this.refuseParts(
-					own,
-					fewest,
-					total,
-					limit,
-					rate,
-					feeMsat,
-					inParts
-				);
-			const parts: RoutedPart[] = placed.map((part) => {
-				const found = routeOf(part.channel, part.valueMsat);
-				if (!found)
-					return noRoute(
-						'No asset payment route within the fee limit for a part of the payment'
+				if (limit === undefined)
+					throw new TapError(
+						BeignetLightningErrorCode.Payment,
+						`no route carries the payment within the fee limit in ${MAX_ASSET_PAYMENT_PARTS} parts or fewer`,
+						{ details: { partsNeeded: MAX_ASSET_PAYMENT_PARTS + 1 } }
 					);
-				return {
-					...part,
-					route: found,
-					routed: found.hops[0].amountToForwardMsat
-				};
-			});
-			const carried = sumOf(parts.map((part) => part.routed));
-			if (!quote || fillOf(quote) < carried) {
-				if (asks >= 2)
-					fail(
-						'the payment in parts would take a third quote: ask for its price again'
-					);
-				quote = await askFor(peer, carried);
 			}
-			const units = this.unitsOf(quote, parts);
-			// A part that carries as many units as one HTLC of the whole
-			// would makes the payer pay more for the split than it is worth.
-			if (parts.length > 1) {
-				let one = 0n;
-				try {
-					one = this.outgoingUnits(quote, carried);
-				} catch {
-					// Worth no unit whole: too small to split.
+			// Placed at the rate of a quote of this peer once it gave one, and
+			// never at another peer's.
+			let quote = given.get(peer)?.quote;
+			let rate = quote ? rateOf(quote) : undefined;
+			for (;;) {
+				let placed: PlacedPart[] | undefined;
+				for (
+					let count = fewest;
+					count <= MAX_ASSET_PAYMENT_PARTS && !placed;
+					count++
+				)
+					placed = placeParts(own, count, total, limit, rate, feeMsat);
+				if (!placed)
+					return this.refuseParts(own, fewest, total, limit, rate, feeMsat);
+				const parts: RoutedPart[] = placed.map((part) => {
+					const found = routeOf(part.channel, part.valueMsat);
+					if (!found)
+						return noRoute(
+							'No asset payment route within the fee limit for a part of the payment'
+						);
+					return {
+						...part,
+						route: found,
+						routed: found.hops[0].amountToForwardMsat
+					};
+				});
+				const carried = sumOf(parts.map((part) => part.routed));
+				const priced = quote;
+				quote = await quoteOf(peer, carried);
+				const units = this.unitsOf(quote, parts);
+				// A part that carries as many units as one HTLC of the whole
+				// would makes the payer pay more for the split than it is worth.
+				if (parts.length > 1) {
+					let one = 0n;
+					try {
+						one = this.outgoingUnits(quote, carried);
+					} catch {
+						// Worth no unit whole: too small to split.
+					}
+					if (units.some((count) => count >= one))
+						fail(
+							'the payment is too small to split: a part would carry as many units as the whole'
+						);
 				}
-				if (units.some((count) => count >= one))
-					fail(
-						'the payment is too small to split: a part would carry as many units as the whole'
-					);
+				const fits = own.every(
+					(channel) =>
+						sumOf(
+							units.filter((_, index) => parts[index].channel === channel)
+						) <= channel.free
+				);
+				if (fits) return this.partsQuoteOf(quote, invoice, parts, units);
+				if (priced?.id === quote.id)
+					return this.refuseParts(own, fewest, total, limit, rate, feeMsat);
+				// Placed again at the rate of the quote that prices them.
+				rate = rateOf(quote);
 			}
-			const fits = own.every(
-				(channel) =>
-					sumOf(units.filter((_, index) => parts[index].channel === channel)) <=
-					channel.free
-			);
-			if (fits) return this.partsQuoteOf(quote, invoice, parts, units);
-			if (priced?.id === quote.id) break;
-			// Placed again at the rate of the quote that prices it.
-			priced = quote;
-			rate = rateOf(quote);
+		};
+		// The peers in the order of what their channels hold together, the
+		// first the one `paymentLimits()` names; the first refusal is said.
+		const peers = [...held.keys()].sort((a, b) =>
+			held.get(a)! > held.get(b)! ? -1 : held.get(a)! < held.get(b)! ? 1 : 0
+		);
+		let refusal: unknown;
+		for (const peer of peers) {
+			if (refused.has(peer)) continue;
+			try {
+				return await splitOver(peer);
+			} catch (error) {
+				if (refusal === undefined) refusal = error;
+			}
 		}
-		return this.refuseParts(own, fewest, total, limit, rate, feeMsat, inParts);
+		throw refusal ?? failure;
 	}
 
 	/**

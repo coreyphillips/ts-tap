@@ -339,6 +339,10 @@ const fakeChannelParts = (
 		state: {
 			// The engine's own state of an opener, so that what the engine
 			// does with a state (it serializes one whole) works on this one.
+			// As for any channel opened the first way, the commitments'
+			// feerate is the opener's `localConfig.feeratePerKw` (an update
+			// stages `pendingFeeratePerKw`), and dual funding's
+			// `commitmentFeeratePerkw` stays at 0.
 			...native.channel.createOpenerState({
 				temporaryChannelId,
 				fundingSatoshis: 100_000n,

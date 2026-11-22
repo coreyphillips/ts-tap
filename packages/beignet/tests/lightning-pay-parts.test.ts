@@ -34,6 +34,8 @@ const PAYEE_KEY = Buffer.from('00'.repeat(31) + '02', 'hex');
 const NOMINAL: rfq.FixedPoint = { coefficient: 100_000_000n, scale: 0 };
 /** 1,011,980 units a BTC: a primary's ask at a mid of 1,000,000 with a spread of 1%, raised for the payer's rounding. */
 const ASK: rfq.FixedPoint = { coefficient: 1_011_980n, scale: 0 };
+/** Two units a satoshi: a unit worth half a satoshi. */
+const HALF: rfq.FixedPoint = { coefficient: 200_000_000n, scale: 0 };
 /** The carrier of an HTLC over a fake channel, whose dust limit is 354 sat. */
 const CARRIER = 355_000n;
 const { Feature, FeatureFlags } = native.features;
@@ -83,8 +85,25 @@ interface ChannelTerms {
 	peer?: string;
 	/** What the engine says this side can still add in HTLCs; ample when left out. */
 	spendableMsat?: bigint;
-	/** The channel's commitment feerate in sat per kw; `null` when it cannot be read. */
+	/**
+	 * The channel's commitment feerate in sat per kw, where the engine keeps
+	 * it: in the config of the side that opened the channel. The engine's
+	 * default when left out; `null` when it cannot be read.
+	 */
 	feeratePerKw?: number | null;
+	/** The peer opened the channel, so its config holds the feerate. */
+	acceptor?: true;
+	/** A feerate an update of the fee stages, in sat per kw. */
+	pendingFeeratePerKw?: number;
+}
+
+/** Where the engine keeps the feerates of a channel's commitments. */
+interface FeeState {
+	role: string;
+	commitmentFeeratePerkw: number;
+	localConfig: { feeratePerKw?: number };
+	remoteConfig: { feeratePerKw?: number };
+	pendingFeeratePerKw?: number;
 }
 
 interface World extends Started {
@@ -138,9 +157,17 @@ const world = (options: {
 		);
 		(channel as { spendableMsat?: bigint }).spendableMsat =
 			terms.spendableMsat ?? 90_000_000n;
-		if (terms.feeratePerKw === null)
-			delete channel.state.commitmentFeeratePerkw;
-		else channel.state.commitmentFeeratePerkw = terms.feeratePerKw ?? 0;
+		// The engine's own state of a channel opened the first way: dual
+		// funding's commitmentFeeratePerkw stays at 0, and the commitment's
+		// feerate is in the opener's config, or staged by an update.
+		const state = channel.state as unknown as FeeState;
+		if (terms.acceptor) state.role = native.channel.ChannelRole.ACCEPTOR;
+		const config = terms.acceptor ? state.remoteConfig : state.localConfig;
+		if (terms.feeratePerKw === null) delete config.feeratePerKw;
+		else if (terms.feeratePerKw !== undefined)
+			config.feeratePerKw = terms.feeratePerKw;
+		if (terms.pendingFeeratePerKw !== undefined)
+			state.pendingFeeratePerKw = terms.pendingFeeratePerKw;
 		started.node.channels.push(channel);
 		return channel;
 	});
@@ -308,6 +335,38 @@ const refusal = async (
 	}
 	return {};
 };
+
+/**
+ * Has each peer quote at its own rate, refusing where it has none, and
+ * gives the requests each peer was asked, by peer in the order first asked.
+ */
+const quotingPeers = (
+	made: World,
+	rates: Record<string, () => rfq.FixedPoint | undefined>
+): Map<string, rfq.QuoteRequest[]> => {
+	const asked = new Map<string, rfq.QuoteRequest[]>();
+	let asking = '';
+	quotingPeer(made, () => rates[asking]?.());
+	const answer = made.node.sendRawCustomMessage as (
+		peer: string,
+		type: number,
+		payload: Buffer
+	) => void;
+	made.node.sendRawCustomMessage = (
+		peer: string,
+		type: number,
+		payload: Buffer
+	): void => {
+		asking = peer;
+		if (type === rfq.RFQ_REQUEST_TYPE)
+			asked.set(peer, [...(asked.get(peer) ?? []), rfq.decodeRequest(payload)]);
+		answer(peer, type, payload);
+	};
+	return asked;
+};
+/** How many quotes each peer was asked for, in the order first asked. */
+const askedOf = (asked: Map<string, rfq.QuoteRequest[]>): [string, number][] =>
+	[...asked].map(([peer, requests]) => [peer, requests.length]);
 
 /**
  * Payments in parts made for real: the service, the payments and the quote
@@ -682,6 +741,134 @@ describe('a payment sent in parts over the asset channels of one peer', () => {
 			expect(made.reservations(quote.quoteId, OTHER)).to.have.length(2);
 		});
 
+		for (const mpp of [false, true])
+			it(`sends one HTLC over a second peer's channel when the first and fullest peer's channel has no route, before any split (basic_mpp ${mpp ? 'offered' : 'not offered'})`, async () => {
+				const made = world({
+					channels: [
+						{ local: 300n, peer: OTHER.toString('hex') },
+						{ local: 100n }
+					],
+					amountMsat: 50_000n,
+					mpp
+				});
+				const route = made.node.queryAuxiliaryRoute as (
+					...args: unknown[]
+				) => unknown;
+				made.node.queryAuxiliaryRoute = (...args: unknown[]): unknown =>
+					(args[0] as Buffer).equals(made.channels[0].info.channelId)
+						? null
+						: route(...args);
+				const quote = await made.quote();
+				expect({
+					peer: hexOf(quote.peer),
+					channelId: hexOf(quote.channelId),
+					assetAmount: quote.assetAmount
+				}).to.deep.equal({
+					peer: PEER,
+					channelId: hexOf(made.channels[1].info.channelId),
+					assetAmount: 50n
+				});
+				// Only the peer whose channel routes it was asked.
+				expect(made.asked).to.have.length(1);
+			});
+
+		it("tries one HTLC over every channel of every peer before it splits, each at the rate of its own peer's quote", async () => {
+			const made = world({
+				channels: [
+					{ local: 300n, peer: OTHER.toString('hex') },
+					{ local: 250n }
+				],
+				amountMsat: 200_000n
+			});
+			// The other peer prices a unit at half a satoshi: the 300 units of
+			// its channel are short of the 400 the payment takes there.
+			const asked = quotingPeers(made, {
+				[OTHER.toString('hex')]: () => HALF,
+				[PEER]: () => NOMINAL
+			});
+			const quote = await made.quote();
+			// One HTLC, as a library without parts quoted it.
+			expect([quote.parts ?? 1, quote.assetAmount]).to.deep.equal([1, 200n]);
+			expect(hexOf(quote.peer)).to.equal(PEER);
+			expect(hexOf(quote.channelId)).to.equal(
+				hexOf(made.channels[1].info.channelId)
+			);
+			expect(askedOf(asked)).to.deep.equal([
+				[OTHER.toString('hex'), 1],
+				[PEER, 1]
+			]);
+			expect(quote.quoteId.equals(asked.get(PEER)![0].id)).to.equal(true);
+		});
+
+		it("places a split over a peer at the rate of that peer's own quote, never at another peer's", async () => {
+			const made = world({
+				channels: [
+					{ local: 200n },
+					{ local: 150n, peer: OTHER.toString('hex') },
+					{ local: 140n, peer: OTHER.toString('hex') }
+				],
+				amountMsat: 250_000n
+			});
+			// This node's usual peer prices a unit at half a satoshi, the other
+			// at one: at the usual peer's rate the other's channels would hold
+			// 145 sat's worth, at its own 290.
+			const asked = quotingPeers(made, {
+				[PEER]: () => HALF,
+				[OTHER.toString('hex')]: () => NOMINAL
+			});
+			const quote = await made.quote();
+			expect(hexOf(quote.peer)).to.equal(OTHER.toString('hex'));
+			expect(quote).to.deep.include({ parts: 2, assetAmount: 250n });
+			expect(quote.channelIds!.map(hexOf)).to.deep.equal([
+				hexOf(made.channels[1].info.channelId),
+				hexOf(made.channels[2].info.channelId)
+			]);
+			// Each peer asked once, for one HTLC; the other's quote prices the parts.
+			expect(askedOf(asked)).to.deep.equal([
+				[PEER, 1],
+				[OTHER.toString('hex'), 1]
+			]);
+			expect(
+				quote.quoteId.equals(asked.get(OTHER.toString('hex'))![0].id)
+			).to.equal(true);
+			await made.pay(quote.quoteId, 250n);
+			expect(made.reservations(quote.quoteId, OTHER)).to.have.length(2);
+		});
+
+		it('passes over a peer that refuses quotes: asked once for each of its channels, as before, and not again for a split, which goes over the next peer', async () => {
+			const made = world({
+				channels: [
+					{ local: 200n, peer: OTHER.toString('hex') },
+					{ local: 160n },
+					{ local: 150n, peer: OTHER.toString('hex') },
+					{ local: 140n }
+				],
+				amountMsat: 290_000n
+			});
+			const asked = quotingPeers(made, {
+				[OTHER.toString('hex')]: () => undefined,
+				[PEER]: () => NOMINAL
+			});
+			const quote = await made.quote();
+			expect(hexOf(quote.peer)).to.equal(PEER);
+			expect(quote).to.deep.include({ parts: 2, assetAmount: 290n });
+			expect(askedOf(asked)).to.deep.equal([
+				[OTHER.toString('hex'), 2],
+				[PEER, 1]
+			]);
+		});
+
+		it('asks a peer that refuses quotes once for each of its channels, as before, and refuses with ERR_BEIGNET_LN_NO_QUOTE', async () => {
+			const made = world({
+				channels: [{ local: 120n }, { local: 110n }, { local: 100n }],
+				amountMsat: 50_000n
+			});
+			const asked = quotingPeer(made, () => undefined);
+			expect(await rejection(made.quote())).to.equal('ERR_BEIGNET_LN_NO_QUOTE');
+			expect(asked).to.have.length(3);
+			expect(made.node.sends).to.deep.equal([]);
+		});
+
 		it("splits by a route's limit over one channel, the fewest parts whose routes carry them, with the HTLC ids in order", async () => {
 			const made = world({
 				channels: [{ local: 300n }],
@@ -794,6 +981,121 @@ describe('a payment sent in parts over the asset channels of one peer', () => {
 				'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND'
 			);
 		});
+
+		it("reads the feerate the engine builds an asset channel's commitments at: the opener's, the peer's when the peer opened it, a higher one an update stages, and never dual funding's", async () => {
+			// Two parts over one channel take 2 carriers and 344 sat at 1,000
+			// sat per kw.
+			const enough = 2n * CARRIER + 344_000n;
+			const cases: [string, ChannelTerms][] = [
+				['this node opened it', { local: 300n, feeratePerKw: 1_000 }],
+				[
+					'the peer opened it',
+					{ local: 300n, feeratePerKw: 1_000, acceptor: true }
+				],
+				[
+					'an update stages a higher rate',
+					{ local: 300n, feeratePerKw: 253, pendingFeeratePerKw: 1_000 }
+				],
+				[
+					'an update stages a lower rate',
+					{ local: 300n, feeratePerKw: 1_000, pendingFeeratePerKw: 100 }
+				]
+			];
+			for (const [name, terms] of cases) {
+				const short = world({
+					channels: [{ ...terms, spendableMsat: enough - 1n }],
+					amountMsat: 250_000n,
+					route: { limitMsat: 150_000n }
+				});
+				// What the engine keeps for a channel opened the first way.
+				expect(
+					(short.channels[0].state as unknown as FeeState)
+						.commitmentFeeratePerkw,
+					name
+				).to.equal(0);
+				const refused = await refusal(short.quote());
+				expect(refused.code, name).to.equal(
+					'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND'
+				);
+				expect(refused.details, name).to.deep.include({ partsNeeded: 2 });
+				const just = world({
+					channels: [{ ...terms, spendableMsat: enough }],
+					amountMsat: 250_000n,
+					route: { limitMsat: 150_000n }
+				});
+				expect(await just.quote(), name).to.deep.include({ parts: 2 });
+			}
+			// Dual funding's field is not the commitment's feerate.
+			const dual = world({
+				channels: [
+					{ local: 300n, spendableMsat: 2n * CARRIER, feeratePerKw: 0 }
+				],
+				amountMsat: 250_000n,
+				route: { limitMsat: 150_000n }
+			});
+			(dual.channels[0].state as unknown as FeeState).commitmentFeeratePerkw =
+				1_000;
+			expect(await dual.quote()).to.deep.include({ parts: 2 });
+		});
+
+		it('counts the HTLCs a channel already has out against its slots: with one slot left, a split over it is refused with partsNeeded, and with two it goes', async () => {
+			const made = world({
+				channels: [{ local: 300n }],
+				amountMsat: 250_000n,
+				route: { limitMsat: 150_000n }
+			});
+			const state = made.channels[0].state as unknown as {
+				remoteConfig: { maxAcceptedHtlcs: number };
+				htlcs: Map<string, unknown>;
+			};
+			state.remoteConfig.maxAcceptedHtlcs = 3;
+			for (const id of [7n, 8n])
+				state.htlcs.set(`offered-${id}`, {
+					id,
+					direction: OFFERED,
+					amountMsat: 1_000n,
+					paymentHash: Buffer.alloc(32, 0xbb),
+					cltvExpiry: 500,
+					state: 'COMMITTED'
+				});
+			const refused = await refusal(made.quote());
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND');
+			expect(refused.details).to.deep.include({ partsNeeded: 2 });
+			state.htlcs.delete('offered-8');
+			expect(await made.quote()).to.deep.include({ parts: 2 });
+			expect(made.node.sends).to.deep.equal([]);
+		});
+
+		it('refuses with ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND and no partsNeeded when the channels of the peer hold fewer units than the payment takes however it is split', async () => {
+			const made = world({
+				channels: [{ local: 100n }, { local: 90n }],
+				amountMsat: 250_000n
+			});
+			const refused = await refusal(made.quote());
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND');
+			expect(refused.details ?? {}).to.not.have.property('partsNeeded');
+			expect(made.node.sends).to.deep.equal([]);
+		});
+
+		it('refuses with ERR_BEIGNET_LN_PAYMENT, nothing sent, a split in which a part would carry as many units as one HTLC of the whole', async () => {
+			// A unit is worth 100 sat: the whole, a unit and a half's worth,
+			// takes 1 unit as one HTLC, and each part of 75 sat takes 1 too.
+			const made = world({
+				channels: [{ local: 300n }],
+				amountMsat: 150_000n,
+				rate: { coefficient: 1_000_000n, scale: 0 },
+				route: { limitMsat: 100_000n }
+			});
+			const refused = await refusal(made.quote());
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_PAYMENT');
+			expect(made.asked).to.have.length(1);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(
+				[...made.backend.rows.keys()].filter((key) =>
+					key.startsWith(ROWS + 'pay-quote/')
+				)
+			).to.deep.equal([]);
+		});
 	});
 
 	describe('the quote', () => {
@@ -838,6 +1140,29 @@ describe('a payment sent in parts over the asset channels of one peer', () => {
 				feeMsat: 1_000n,
 				assetAmount: 252n
 			});
+		});
+
+		it('takes no more than two quotes of a peer in one call: a split whose parts would need a third is refused with ERR_BEIGNET_LN_PAYMENT, nothing sent', async () => {
+			const made = world({
+				channels: [{ local: 150n }, { local: 140n }, { local: 100n }],
+				amountMsat: 280_000n,
+				route: { feeBaseMsat: 1_000n }
+			});
+			// The peer's price worsens after its first quote: the second
+			// places the parts again, over three channels, whose routes then
+			// carry more than it covers.
+			const worse: rfq.FixedPoint = { coefficient: 120_000_000n, scale: 0 };
+			const asked: rfq.QuoteRequest[] = quotingPeer(made, () =>
+				asked.length > 1 ? worse : NOMINAL
+			);
+			const refused = await refusal(made.quote());
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_PAYMENT');
+			expect((refused as { message?: string }).message).to.match(/quote/);
+			expect(asked.map((request) => request.maxInAsset)).to.deep.equal([
+				281_000n,
+				282_000n
+			]);
+			expect(made.node.sends).to.deep.equal([]);
 		});
 
 		it('starts a split only with at least 20 seconds of the quote left: otherwise ERR_BEIGNET_LN_QUOTE_EXPIRED, nothing sent', async () => {
@@ -971,6 +1296,54 @@ describe('a payment sent in parts over the asset channels of one peer', () => {
 			});
 			expect(made.payments()).to.have.length(1);
 			expect(made.payments()[0]).to.deep.include({ status: 'failed' });
+		});
+
+		it('refuses a part past the bound the host gave the engine (maxHtlcs) before anything of it is recorded: ERR_BEIGNET_LN_HTLC_LIMIT for part 1, nothing kept, and for a later part the sending stops', async () => {
+			/** The engine refuses the send numbered `call`, from 1, at its bound on its own asset HTLCs. */
+			const atBound = (made: World, call: number): void => {
+				const send = made.node.sendPaymentToRoute as (
+					...args: unknown[]
+				) => unknown;
+				let calls = 0;
+				made.node.sendPaymentToRoute = (...args: unknown[]): unknown => {
+					calls += 1;
+					if (calls !== call) return send(...args);
+					const payment = (args[8] as { assetPayment: { channelId: Buffer } })
+						.assetPayment;
+					throw Object.assign(
+						new Error(
+							'This node has 1 asset HTLCs of its own open on the channel and offers no more than 1 at once: the payment can be sent once one of them has ended'
+						),
+						{
+							name: 'AuxiliaryPaymentError',
+							code: 'ASSET_HTLC_LIMIT_REACHED',
+							channelId: payment.channelId.toString('hex')
+						}
+					);
+				};
+			};
+			const first = twoChannels();
+			const quote = await first.quote();
+			expect(quote.parts).to.equal(2);
+			atBound(first, 1);
+			const refused = await refusal(first.pay(quote.quoteId, 250n));
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_HTLC_LIMIT');
+			expect(refused.details).to.deep.include({ maxHtlcs: 1, pendingHtlcs: 1 });
+			expect(first.node.sends).to.deep.equal([]);
+			expect(first.row()).to.equal(undefined);
+			expect(first.reservations(quote.quoteId)).to.deep.equal([]);
+			const later = twoChannels();
+			const again = await later.quote();
+			atBound(later, 2);
+			const view = await later.pay(again.quoteId, 250n);
+			expect(view).to.deep.include({ status: 'pending', parts: 1, planned: 2 });
+			expect(later.node.sends).to.have.length(1);
+			expect(String(later.row()!.stopped)).to.match(
+				/^ERR_BEIGNET_LN_HTLC_LIMIT/
+			);
+			expect(later.row()!.parts!.map((part) => part.channelId)).to.deep.equal([
+				later.channels[0].info.channelId.toString('hex')
+			]);
 		});
 
 		it('keeps a part whose call threw after its HTLC entered the channel, stops the sending, and resolves pending', async () => {

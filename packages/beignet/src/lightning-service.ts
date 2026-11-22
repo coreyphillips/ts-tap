@@ -4020,18 +4020,22 @@ export class AssetLightningService {
 
 	/**
 	 * What paying `invoice` with the asset takes, with nothing sent. The
-	 * channel is chosen here unless `channelId` names one: the channel with
-	 * the payee first. `amountMsat` is for an invoice that names no amount.
+	 * channel is chosen here unless `channelId` names one: one HTLC is tried
+	 * over each channel in turn, whatever its peer, the payee's channels
+	 * first and then the one that holds the most, each priced by a quote of
+	 * its own peer. `amountMsat` is for an invoice that names no amount.
 	 *
 	 * A payment one HTLC cannot carry, because no channel holds its units
 	 * or no route carries it whole, goes in parts over the asset channels of
 	 * one peer when its invoice offers basic_mpp with a payment secret: the
-	 * fewest parts, at most `MAX_ASSET_PAYMENT_PARTS`, as evenly as the
-	 * channels allow, under one quote. `channelId` pins every part to that
-	 * channel. The quote says so in `parts` and `channelIds`. A part bound
-	 * for another wallet behind the same primary has to pay its own carrier
-	 * there, which a payer cannot see: a part the primary refuses ends the
-	 * payment, as any refused part does.
+	 * first peer, in the order of the units its channels hold together,
+	 * whose channels carry it at its own quote's rate; the fewest parts, at
+	 * most `MAX_ASSET_PAYMENT_PARTS`, as evenly as the channels allow, under
+	 * one quote. `channelId` pins every part to that channel. The quote
+	 * says so in `parts` and `channelIds`. A part bound for another wallet
+	 * behind the same primary has to pay its own carrier there, which a
+	 * payer cannot see: a part the primary refuses ends the payment, as any
+	 * refused part does.
 	 */
 	async quotePayment(params: {
 		invoice: string;
