@@ -1580,7 +1580,19 @@ export class AssetPayments {
 					this.matches(info, specifier) &&
 					info.localAssetBalance >= units
 			)
-			.sort((a, b) => (a.localAssetBalance > b.localAssetBalance ? -1 : 1))[0];
+			// A part goes over the channel whose carrier is the smallest,
+			// the fullest of those, on a first ask and a second alike: a
+			// second ask after a stop then takes no channel whose carrier
+			// is larger than the one its first ask found the part pays.
+			// The whole quote goes over the fullest channel, as before.
+			.sort((a, b) => {
+				if (!whole) {
+					const left = carrierMsat(a.dustLimitSatoshis);
+					const right = carrierMsat(b.dustLimitSatoshis);
+					if (left !== right) return left < right ? -1 : 1;
+				}
+				return a.localAssetBalance > b.localAssetBalance ? -1 : 1;
+			})[0];
 		if (!channel)
 			return refuse(
 				BeignetLightningErrorCode.InsufficientOutbound,

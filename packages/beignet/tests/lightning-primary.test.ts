@@ -1431,6 +1431,39 @@ describe('a forward of a part of a quote to be paid', () => {
 		]);
 	});
 
+	it('sends a part over the channel with the smallest carrier, the fullest of those, so a second ask after a stop takes no channel whose carrier the part was not found to pay', () => {
+		const p = forwarder();
+		keepPartQuote(p.payments);
+		p.switch.policy = partPolicy();
+		const first = p.payments.prepareForward(partOf(5n, HALF))!;
+		expect(first.outgoingHtlc!.wireAmountMsat).to.equal(355_000n);
+		// A fuller channel with the same peer, whose carrier is larger,
+		// comes up before the engine kept the first answer.
+		const fuller = fakeChannel(3, KEY.toString('hex'), 'NORMAL', 1_000n);
+		fuller.info.dustLimitSatoshis = 1_000n;
+		p.node.channels.push(fuller);
+		const again = p.payments.prepareForward(partOf(5n, HALF))!;
+		expect(again.outgoingHtlc!.wireAmountMsat).to.equal(355_000n);
+		expect(again.outgoingChannel!.channelId).to.deep.equal(
+			first.outgoingChannel!.channelId
+		);
+		expect(
+			HALF - rfq.unitsToMilliSatoshi(whole(99n), PART_MID) >=
+				again.outgoingHtlc!.wireAmountMsat
+		).to.equal(true);
+		// With both channels up from the start, a first ask takes the
+		// smaller carrier as well, and the part pays it.
+		const q = forwarder();
+		keepPartQuote(q.payments);
+		q.switch.policy = partPolicy();
+		const big = fakeChannel(3, KEY.toString('hex'), 'NORMAL', 1_000n);
+		big.info.dustLimitSatoshis = 1_000n;
+		q.node.channels.push(big);
+		expect(
+			q.payments.prepareForward(partOf(5n, HALF))!.outgoingHtlc!.wireAmountMsat
+		).to.equal(355_000n);
+	});
+
 	it('forwards a part that pays its own carrier at the mid and refuses one a millisatoshi short with ERR_BEIGNET_LN_PRICE_BOUND, reserving nothing for it, and reads the mid at each first ask', () => {
 		const p = forwarder();
 		keepPartQuote(p.payments);
