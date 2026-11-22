@@ -159,7 +159,8 @@ export const ENGINE_API: { version: number; surfaces: string[] } = {
 		'IChannelInfo.auxiliary',
 		'setAuxiliaryPaymentGate',
 		'createInvoice:assetInvoice',
-		'receiveInParts'
+		'receiveInParts',
+		'sendInParts'
 	]
 };
 
@@ -437,6 +438,39 @@ interface FakeAssetPayment {
 	customRecords: Map<bigint, Buffer>;
 }
 
+/** An HTLC an asset payment went out as, as the fake engine lists it. */
+interface FakeSent {
+	channelId: Buffer;
+	htlcId: bigint;
+	/**
+	 * What the HTLC is worth to the payment: for a host that sets
+	 * `sendInParts`, what its route's final hop receives; before that, its
+	 * carrier.
+	 */
+	amountMsat: bigint;
+	/** For a host that sets `sendInParts`: what its route asked its first hop to carry. */
+	routeAmountMsat?: bigint;
+	/** For a host that sets `sendInParts`: the carrier it went out with. */
+	wireAmountMsat?: bigint;
+	/** For a host that sets `sendInParts`: set once it ended without paying. */
+	failed?: true;
+}
+
+/** The engine's default bound on the asset HTLCs it offers on one channel at once. */
+const MAX_OFFERED_ASSET_HTLCS = 8;
+
+/** A refusal of an asset payment as the engine throws one, before anything is sent. */
+const auxiliaryPaymentError = (
+	code: string,
+	channelId: Buffer,
+	message: string
+): Error =>
+	Object.assign(new Error(message), {
+		name: 'AuxiliaryPaymentError',
+		code,
+		channelId: channelId.toString('hex')
+	});
+
 export interface FakePeer {
 	pubkey: string;
 	remoteInit?: unknown;
@@ -525,11 +559,19 @@ export interface FakeNode {
 	loseReceived: (channel: FakeChannel, htlcId: bigint) => void;
 	/**
 	 * How the engine answers the next asset payment: `take` puts the HTLC in
-	 * the channel, `refuse` throws with nothing taken, `fail` records the
-	 * payment as failed with nothing taken, and `lose` takes the HTLC and
-	 * then throws, as a call that fails after its work was done.
+	 * the channel, `refuse` throws with nothing taken, and `lose` takes the
+	 * HTLC and then throws, as a call that fails after its work was done.
+	 * `not-admitted` is the channel's refusal at the add: for a host that
+	 * sets `sendInParts` the part is recorded, leaves the record again, the
+	 * record fails when no other part of the payment is out, and the send
+	 * throws `ASSET_HTLC_NOT_ADMITTED`; for a host without the field the
+	 * payment is recorded failed with nothing taken and marked as not
+	 * admitted, and returned. `fail` is that same refusal: for a host
+	 * without the field it is returned without the mark, as an engine
+	 * before the mark did, and for a host with the field it is thrown, the
+	 * one way the engine says it there.
 	 */
-	answer: 'take' | 'refuse' | 'fail' | 'lose';
+	answer: 'take' | 'refuse' | 'fail' | 'lose' | 'not-admitted';
 	/** Makes the engine put the HTLC out without the asset records. */
 	dropsRecords?: boolean;
 	/** Makes the engine put the HTLC out with other records than it was given. */
@@ -598,12 +640,198 @@ export const fakeNode = (
 	/** When each ended payment was first seen ended, for what is forgotten. */
 	const endedAt = new Map<string, bigint>();
 	/** The HTLCs each asset payment went out as. */
-	const went = new Map<
-		string,
-		{ channelId: Buffer; htlcId: bigint; amountMsat: bigint }[]
-	>();
+	const went = new Map<string, FakeSent[]>();
 	const ended = (record: FakePayment): boolean =>
 		record.status === COMPLETED || record.status === FAILED;
+	/** Whether the host sends every asset HTLC by the engine's path for parts. */
+	const sendsInParts = (): boolean =>
+		(node.hooks as { sendInParts?: unknown } | undefined)?.sendInParts === true;
+	/** The parts of a payment still in their channels, not failed. */
+	const outOf = (key: string): FakeSent[] =>
+		(went.get(key) ?? []).filter(
+			(sent) =>
+				!sent.failed &&
+				(
+					node.channels.find((c) => c.info.channelId.equals(sent.channelId))
+						?.state.htlcs as Map<string, FakeHtlc> | undefined
+				)?.has(`offered-${sent.htlcId}`) === true
+		);
+	/** Puts an HTLC this node offers in its channel, with the records the engine gives it. */
+	const offer = (
+		channel: FakeChannel,
+		paymentHash: Buffer,
+		payment: FakeAssetPayment
+	): bigint => {
+		const id = channel.info.nextLocalHtlcId;
+		const records = node.dropsRecords
+			? new Map<bigint, Buffer>()
+			: (node.altersRecords?.(new Map(payment.customRecords)) ??
+				new Map(payment.customRecords));
+		(channel.state.htlcs as Map<string, FakeHtlc>).set(`offered-${id}`, {
+			id,
+			direction: OFFERED,
+			paymentHash,
+			amountMsat: payment.wireAmountMsat,
+			customRecords: records,
+			...(node.dropsRecords
+				? {}
+				: {
+						auxiliaryAmount: lightning.sumAssetBalances(
+							lightning.htlcFromCustomRecords(records).balances
+						)
+					})
+		});
+		channel.info.nextLocalHtlcId = id + 1n;
+		return id;
+	};
+	/**
+	 * The engine's path for a host that sets `sendInParts`: every asset HTLC
+	 * is a part, a payment of one HTLC a set of one. Checked before anything
+	 * is recorded, in the engine's order: the record (none for a payment
+	 * paid, given up while a part is out, or pending with nothing out), the
+	 * peer of the payment's first part, the total and the payment secret,
+	 * the values of the parts out and this one within the total, the bound
+	 * on the node's own asset HTLCs on the channel, the route's first hop,
+	 * and the HTLC id. Then the part is recorded, joining the record while
+	 * another part is out, and added.
+	 */
+	const sendPart = (
+		args: unknown[],
+		payment: FakeAssetPayment | undefined
+	): unknown => {
+		const route = args[0] as {
+			hops: { pubkey: Buffer; amountToForwardMsat: bigint }[];
+		};
+		const paymentHash = args[1] as Buffer;
+		const secret = args[3] as Buffer | undefined;
+		const declared = args[4] as bigint | undefined;
+		const key = paymentHash.toString('hex');
+		if (node.answer === 'refuse') throw new Error('no route');
+		const channel = node.channels.find(
+			(c) => !!payment && c.info.channelId.equals(payment.channelId)
+		);
+		if (!payment || !channel)
+			throw new Error('ASSET_CHANNEL_NEEDS_ASSET_PAYMENT');
+		const id = channel.info.channelId;
+		const hops = route.hops;
+		const value = hops[hops.length - 1].amountToForwardMsat;
+		const routeAmountMsat = hops[0].amountToForwardMsat;
+		const total = declared ?? value;
+		const prior = node.payments.get(key) as FakePayment | undefined;
+		const out = outOf(key);
+		if (
+			prior?.status === COMPLETED ||
+			(prior?.status === PENDING && !out.length)
+		)
+			throw new Error('the payment is in flight or paid');
+		if (prior?.status === FAILED && out.length)
+			throw auxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				id,
+				'The asset payment was given up while a part of it is still out: a part may be sent once none is'
+			);
+		const joins = prior?.status === PENDING && out.length > 0;
+		if (joins && prior!.metadata?._auxiliaryPeer !== channel.info.peerPubkey)
+			throw auxiliaryPaymentError(
+				'ASSET_PAYMENT_ROUTE_REQUIRED',
+				id,
+				'Every part of an asset payment leaves over an asset channel of the peer of its first'
+			);
+		if (declared !== undefined && declared > value && !secret)
+			throw auxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				id,
+				'A part of an asset payment needs the payment secret, which carries its total'
+			);
+		if (total < value)
+			throw auxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				id,
+				'The total of an asset payment is below what this HTLC is worth'
+			);
+		if (joins && prior!.metadata?._auxiliaryPartsTotalMsat !== total.toString())
+			throw auxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				id,
+				'A part of an asset payment declares another total than the parts out'
+			);
+		const valuesOut = out.reduce((sum, sent) => sum + sent.amountMsat, 0n);
+		if (valuesOut + value > total)
+			throw auxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				id,
+				`The parts out and this one would be worth ${valuesOut + value} msat, more than the total of ${total} msat the payment declares`
+			);
+		const offered = [
+			...(channel.state.htlcs as Map<string, FakeHtlc>).keys()
+		].filter((name) => name.startsWith('offered-')).length;
+		if (offered >= MAX_OFFERED_ASSET_HTLCS)
+			throw auxiliaryPaymentError(
+				'ASSET_HTLC_LIMIT_REACHED',
+				id,
+				`This node has ${offered} asset HTLCs of its own open on the channel and offers no more than ${MAX_OFFERED_ASSET_HTLCS} at once: the payment can be sent once one of them has ended`
+			);
+		if (hops[0].pubkey.toString('hex') !== channel.info.peerPubkey)
+			throw auxiliaryPaymentError(
+				'ASSET_PAYMENT_CHANNEL_MISMATCH',
+				id,
+				"The asset payment's channel is not an asset channel to the route's first hop"
+			);
+		if (
+			payment.expectedHtlcId !== undefined &&
+			payment.expectedHtlcId !== channel.info.nextLocalHtlcId
+		)
+			throw auxiliaryPaymentError(
+				'ASSET_PAYMENT_CIRCUIT_CHANGED',
+				id,
+				`The asset payment was prepared for HTLC ${payment.expectedHtlcId} and the channel's next is ${channel.info.nextLocalHtlcId}`
+			);
+		// Recorded before the add, joining the record while a part is out.
+		const record: FakePayment = joins
+			? prior!
+			: {
+					paymentHash,
+					direction: OUTGOING,
+					status: PENDING,
+					metadata: {
+						_auxiliaryChannelId: id.toString('hex'),
+						_auxiliaryPeer: channel.info.peerPubkey,
+						_auxiliaryPartsTotalMsat: total.toString()
+					}
+				};
+		const sent: FakeSent = {
+			channelId: id,
+			htlcId: channel.info.nextLocalHtlcId,
+			amountMsat: value,
+			routeAmountMsat,
+			wireAmountMsat: payment.wireAmountMsat
+		};
+		node.payments.set(key, record);
+		endedAt.delete(key);
+		went.set(key, [...(went.get(key) ?? []), sent]);
+		if (node.answer === 'not-admitted' || node.answer === 'fail') {
+			// The channel refused it at the add: it leaves the record again,
+			// which fails when no other part of the payment is out.
+			went.set(
+				key,
+				(went.get(key) ?? []).filter((entry) => entry !== sent)
+			);
+			if (record.status === PENDING && !outOf(key).length) {
+				record.status = FAILED;
+				record.failureReason =
+					'Local failure: could not add HTLC to the channel';
+				endedAt.set(key, now());
+			}
+			throw auxiliaryPaymentError(
+				'ASSET_HTLC_NOT_ADMITTED',
+				id,
+				'The channel did not take the HTLC: the peer accepts no more HTLCs. Nothing of it was sent'
+			);
+		}
+		offer(channel, paymentHash, payment);
+		if (node.answer === 'lose') throw new Error('the socket closed');
+		return { ...record };
+	};
 	let made = 0;
 	const received = new Map<string, bigint>();
 	const { INCOMING } = native.node.PaymentDirection;
@@ -915,7 +1143,32 @@ export const fakeNode = (
 			htlcs.delete(`offered-${htlcId}`);
 			const key = entry.paymentHash.toString('hex');
 			const record = node.payments.get(key) as FakePayment | undefined;
-			if (record && record.status === PENDING) {
+			if (record?.metadata?._auxiliaryPartsTotalMsat !== undefined) {
+				// A payment sent by the engine's path for parts: the first part
+				// that settles completes it, also once a cancel gave it up, and
+				// it fails when the last part out ends without paying. A part
+				// that fails after it completed changes nothing of it.
+				if (outcome === 'fulfilled') {
+					if (record.status !== COMPLETED) {
+						record.status = COMPLETED;
+						record.preimage = more.preimage;
+						delete record.failureReason;
+						endedAt.set(key, now());
+					}
+				} else {
+					const sent = (went.get(key) ?? []).find(
+						(item) =>
+							item.channelId.equals(channel.info.channelId) &&
+							item.htlcId === htlcId
+					);
+					if (sent) sent.failed = true;
+					if (record.status === PENDING && !outOf(key).length) {
+						record.status = FAILED;
+						record.failureReason = more.failureReason ?? 'temporary';
+						endedAt.set(key, now());
+					}
+				}
+			} else if (record && record.status === PENDING) {
 				record.status = outcome === 'fulfilled' ? COMPLETED : FAILED;
 				if (outcome === 'fulfilled') record.preimage = more.preimage;
 				else record.failureReason = more.failureReason ?? 'temporary';
@@ -1022,9 +1275,20 @@ export const fakeNode = (
 				)?.get(`offered-${sent.htlcId}`);
 				// As the engine: each part is listed with what it is worth for as
 				// long as the payment's record is in memory, and with what it
-				// carries only while the HTLC is in its channel.
+				// carries only while the HTLC is in its channel. A part sent by
+				// the path for parts also with what its route asked its first
+				// hop to carry, its carrier, and whether it failed.
 				return {
-					...sent,
+					channelId: sent.channelId,
+					htlcId: sent.htlcId,
+					amountMsat: sent.amountMsat,
+					...(sent.routeAmountMsat === undefined
+						? {}
+						: {
+								routeAmountMsat: sent.routeAmountMsat,
+								wireAmountMsat: sent.wireAmountMsat
+							}),
+					...(sent.failed ? { failed: true } : {}),
 					...(entry
 						? {
 								htlc: {
@@ -1184,6 +1448,7 @@ export const fakeNode = (
 			const paymentHash = args[1] as Buffer;
 			const payment = (args[8] as { assetPayment?: FakeAssetPayment })
 				?.assetPayment;
+			if (sendsInParts()) return sendPart(args, payment);
 			const key = paymentHash.toString('hex');
 			const prior = node.payments.get(key) as FakePayment | undefined;
 			if (prior && prior.status !== FAILED)
@@ -1201,41 +1466,26 @@ export const fakeNode = (
 				throw Object.assign(new Error('the circuit moved'), {
 					auxiliaryAdmissionRejected: true
 				});
+			const refused = node.answer === 'fail' || node.answer === 'not-admitted';
 			const record: FakePayment = {
 				paymentHash,
 				direction: OUTGOING,
-				status: node.answer === 'fail' ? FAILED : PENDING,
-				...(node.answer === 'fail' ? { failureReason: 'no capacity' } : {}),
+				status: refused ? FAILED : PENDING,
+				...(refused ? { failureReason: 'no capacity' } : {}),
 				metadata: {
-					_auxiliaryChannelId: payment.channelId.toString('hex')
+					_auxiliaryChannelId: payment.channelId.toString('hex'),
+					...(node.answer === 'not-admitted'
+						? { _auxiliaryAdmissionRejected: 'true' }
+						: {})
 				}
 			};
 			node.payments.set(key, record);
 			endedAt.delete(key);
-			if (node.answer === 'fail') {
+			if (refused) {
 				endedAt.set(key, now());
 				return { ...record };
 			}
-			const id = channel.info.nextLocalHtlcId;
-			const records = node.dropsRecords
-				? new Map<bigint, Buffer>()
-				: (node.altersRecords?.(new Map(payment.customRecords)) ??
-					new Map(payment.customRecords));
-			(channel.state.htlcs as Map<string, FakeHtlc>).set(`offered-${id}`, {
-				id,
-				direction: OFFERED,
-				paymentHash,
-				amountMsat: payment.wireAmountMsat,
-				customRecords: records,
-				...(node.dropsRecords
-					? {}
-					: {
-							auxiliaryAmount: lightning.sumAssetBalances(
-								lightning.htlcFromCustomRecords(records).balances
-							)
-						})
-			});
-			channel.info.nextLocalHtlcId = id + 1n;
+			const id = offer(channel, paymentHash, payment);
 			went.set(key, [
 				...(went.get(key) ?? []),
 				{
@@ -1396,6 +1646,96 @@ const routes = (started: Started): void => {
 		],
 		totalFeeMsat: 0n
 	});
+};
+
+/** The terms of the routes `routesThrough` finds. */
+export interface FakeRouteTerms {
+	/**
+	 * The most a route carries to the payee: an HTLC maximum on the way.
+	 * Nothing above it is routed.
+	 */
+	limitMsat?: bigint;
+	/** What the peer charges to forward a payment to a payee behind it. */
+	feeBaseMsat?: bigint;
+	feeProportionalMillionths?: bigint;
+}
+
+/** A route query the fake node was asked, as it was asked. */
+export interface FakeRouteQuery {
+	channelId: Buffer;
+	destination: Buffer;
+	amountMsat: bigint;
+	maxAmountMsat: bigint;
+}
+
+/**
+ * Makes the fake node find routes as the engine does, over the asset
+ * channel it is given: none over a channel that is not an open asset
+ * channel of the node, and none for more than `limitMsat`. A payment to the
+ * channel's peer is one hop at no fee; one to a payee behind the peer is two
+ * hops, the first asking the peer to carry the amount and its fee, which
+ * must stay within the most the query allows. Returns the queries, in the
+ * order they came.
+ */
+export const routesThrough = (
+	started: Started,
+	terms: FakeRouteTerms = {}
+): FakeRouteQuery[] => {
+	const asked: FakeRouteQuery[] = [];
+	started.node.queryAuxiliaryRoute = (
+		channelId: Buffer,
+		destination: Buffer,
+		amountMsat: bigint,
+		maxAmountMsat: bigint,
+		finalCltvDelta: number
+	): unknown => {
+		asked.push({ channelId, destination, amountMsat, maxAmountMsat });
+		const channel = started.node.channels.find(
+			(item) =>
+				item.info.channelId.equals(channelId) &&
+				!!item.state.auxiliaryState &&
+				item.info.state === 'NORMAL'
+		);
+		if (!channel) return null;
+		if (terms.limitMsat !== undefined && amountMsat > terms.limitMsat)
+			return null;
+		const peer = Buffer.from(channel.info.peerPubkey, 'hex');
+		const scid = Buffer.alloc(8, channel.info.channelId[0]);
+		if (destination.equals(peer))
+			return {
+				hops: [
+					{
+						pubkey: peer,
+						shortChannelId: scid,
+						amountToForwardMsat: amountMsat,
+						outgoingCltvValue: finalCltvDelta
+					}
+				],
+				totalFeeMsat: 0n
+			};
+		const fee =
+			(terms.feeBaseMsat ?? 0n) +
+			(amountMsat * (terms.feeProportionalMillionths ?? 0n)) / 1_000_000n;
+		if (amountMsat + fee > maxAmountMsat) return null;
+		return {
+			hops: [
+				{
+					pubkey: peer,
+					shortChannelId: scid,
+					amountToForwardMsat: amountMsat + fee,
+					outgoingCltvValue: finalCltvDelta + 40
+				},
+				{
+					pubkey: destination,
+					shortChannelId: Buffer.alloc(8, 0xee),
+					amountToForwardMsat: amountMsat,
+					outgoingCltvValue: finalCltvDelta
+				}
+			],
+			totalFeeMsat: fee
+		};
+	};
+	return asked;
 };
 
 /**

@@ -438,7 +438,7 @@ describe('quote book guards', () => {
 		).to.throw('ERR_LIGHTNING_QUOTE_CONFLICT');
 	});
 
-	it('budgets a sell quote in millisatoshis and prices it with the sender rounding', () => {
+	it('budgets a sell quote in millisatoshis and takes any units at or above what they come to at the rate, rounded down', () => {
 		const sellId = Buffer.alloc(32, 7);
 		// Three units per BTC: one unit needs 33_333_333_334 msat.
 		const sell = quoted({
@@ -467,14 +467,18 @@ describe('quote book guards', () => {
 			reservation('channel:1', 1n, 33_333_333_334n)
 		);
 		expect(held.amount).to.equal('33333333334');
-		expect(() =>
-			book.reserve(peer, sellId, reservation('channel:2', 2n, 33_333_333_334n))
-		).to.throw('ERR_LIGHTNING_INVALID_AMOUNT');
-		expect(() =>
-			book.reserve(peer, sellId, reservation('channel:2', 2n, 66_666_666_667n))
-		).to.throw('ERR_LIGHTNING_QUOTE_EXHAUSTED');
+		// A unit more than the millisatoshis come to, as a part of a payment
+		// in parts carries, is kept: the payer bears the rounding.
 		expect(
-			book.reserve(peer, sellId, reservation('channel:2', 1n, 33_333_333_334n))
+			book.reserve(peer, sellId, reservation('channel:2', 2n, 33_333_333_334n))
+				.amount
+		).to.equal('33333333334');
+		expect(() =>
+			book.reserve(peer, sellId, reservation('channel:3', 2n, 66_666_666_667n))
+		).to.throw('ERR_LIGHTNING_QUOTE_EXHAUSTED');
+		// Millisatoshis that come to no unit, rounded down, take any unit.
+		expect(
+			book.reserve(peer, sellId, reservation('channel:3', 1n, 33_333_333_332n))
 				.state
 		).to.equal('reserved');
 	});
@@ -558,6 +562,195 @@ describe('quote book guards', () => {
 		expect(() =>
 			store.transaction(() => store.transaction(() => undefined))
 		).to.throw('ERR_LIGHTNING_STORAGE');
+	});
+});
+
+describe('a quote to pay an invoice in parts', () => {
+	const PART_ID = Buffer.alloc(32, 0x21);
+	/** A quote this wallet was given to pay `max` msat with the asset at `rate`. */
+	const sellAt = (rate: rfq.FixedPoint, max: bigint): rfq.AcceptedQuote => {
+		const bitcoin = { assetId: Buffer.alloc(32) };
+		const request: rfq.QuoteRequest = {
+			version: 1,
+			id: PART_ID,
+			transferType: rfq.TransferType.PayInvoice,
+			expiry: 200n,
+			inAsset: bitcoin,
+			outAsset: { assetId },
+			maxInAsset: max
+		};
+		return new rfq.QuoteSession(peer, request, 100n).receive(
+			peer,
+			rfq.RFQ_ACCEPT_TYPE,
+			rfq.encodeAccept({
+				version: 1,
+				id: PART_ID,
+				expiry: 190n,
+				signature: Buffer.alloc(64),
+				inAssetRate: rfq.BTC_RATE,
+				outAssetRate: rate
+			}),
+			100n
+		) as rfq.AcceptedQuote;
+	};
+	/** What `units` are worth at the quote's rate, rounded down as the protocol rounds. */
+	const worth = (quote: rfq.AcceptedQuote, units: bigint): bigint =>
+		rfq.unitsToMilliSatoshi(
+			{ coefficient: units, scale: 0 },
+			lightning.quoteAssetRate(quote.request, quote.accept)
+		);
+	const partUnits = (quote: rfq.AcceptedQuote, milliSatoshi: bigint): bigint =>
+		lightning.quotePartUnits(quote.request, quote.accept, milliSatoshi);
+	const paymentUnits = (
+		quote: rfq.AcceptedQuote,
+		milliSatoshi: bigint
+	): bigint =>
+		lightning.quotePaymentUnits(quote.request, quote.accept, milliSatoshi);
+	/** 1,011,980 units a BTC: the ask of a primary at a mid of 1,000,000 with a spread of 1%, raised for the payer's rounding. */
+	const ASK: rfq.FixedPoint = { coefficient: 1_011_980n, scale: 0 };
+	const book = (): lightning.QuoteBook =>
+		new lightning.QuoteBook(new lightning.MemoryLightningStore(), {
+			now: (): bigint => 100n
+		});
+
+	it('counts the fewest units worth at least an amount at the rate: exactly, a unit over what the amount comes to rounded down, under one unit, and at scale 12', () => {
+		// One unit a satoshi: exact.
+		const nominal = sellAt({ coefficient: 100_000_000n, scale: 0 }, 250_000n);
+		expect(partUnits(nominal, 25_000n)).to.equal(25n);
+		expect(partUnits(nominal, 25_001n)).to.equal(26n);
+		// Three units a BTC: a unit is worth 33,333,333,333 msat, rounded down,
+		// so a millisatoshi more takes a second unit, where the payment's own
+		// count, rounded down, says one.
+		const three = sellAt({ coefficient: 3n, scale: 0 }, 100_000_000_000n);
+		expect(worth(three, 1n)).to.equal(33_333_333_333n);
+		expect(partUnits(three, 33_333_333_333n)).to.equal(1n);
+		expect(paymentUnits(three, 33_333_333_334n)).to.equal(1n);
+		expect(partUnits(three, 33_333_333_334n)).to.equal(2n);
+		// Under one unit: one, where the payment's own count refuses none.
+		expect(partUnits(three, 1n)).to.equal(1n);
+		expect(() => paymentUnits(three, 1n)).to.throw(
+			'ERR_LIGHTNING_INVALID_AMOUNT'
+		);
+		// The figures of a primary's ask: half of 50,001,000 msat comes to 253
+		// units rounded down, and 253 are worth 6 msat less.
+		const ask = sellAt(ASK, 50_001_000n);
+		expect(paymentUnits(ask, 25_000_500n)).to.equal(253n);
+		expect(worth(ask, 253n)).to.equal(25_000_494n);
+		expect(partUnits(ask, 25_000_500n)).to.equal(254n);
+		expect(partUnits(ask, 25_000_494n)).to.equal(253n);
+		// Scale 12: 3,000.000000000001 units a BTC. A BTC comes to 3,000
+		// units rounded down, and they are worth a millisatoshi less.
+		const fine = sellAt(
+			{ coefficient: 3_000_000_000_000_001n, scale: 12 },
+			100_000_000_000n
+		);
+		expect(paymentUnits(fine, 100_000_000_000n)).to.equal(3_000n);
+		expect(worth(fine, 3_000n)).to.equal(99_999_999_999n);
+		expect(partUnits(fine, 100_000_000_000n)).to.equal(3_001n);
+		expect(partUnits(fine, 99_999_999_999n)).to.equal(3_000n);
+		// Each count is worth the amount, and one unit fewer is not.
+		for (const [quote, amount] of [
+			[nominal, 25_001n],
+			[three, 33_333_333_334n],
+			[three, 1n],
+			[ask, 25_000_500n],
+			[fine, 100_000_000_000n],
+			[fine, 99_999_999_999n]
+		] as const) {
+			const units = partUnits(quote, amount);
+			expect(worth(quote, units) >= amount, String(amount)).to.equal(true);
+			expect(worth(quote, units - 1n) < amount, String(amount)).to.equal(true);
+		}
+	});
+
+	it('keeps a reservation of a quote to pay with any units at or above what its millisatoshis come to at the rate, rounded down, refuses fewer, and keeps the quote of an invoice exact', () => {
+		const kept = book();
+		kept.put(sellAt({ coefficient: 3n, scale: 0 }, 200_000_000_000n), 'peer');
+		// 33,333,333,334 msat come to one unit rounded down: two are kept.
+		expect(
+			kept.reserve(peer, PART_ID, reservation('channel:1', 2n, 33_333_333_334n))
+				.state
+		).to.equal('reserved');
+		// 66,666,666,667 msat come to two: one is refused, two are kept.
+		expect(() =>
+			kept.reserve(peer, PART_ID, reservation('channel:2', 1n, 66_666_666_667n))
+		).to.throw('ERR_LIGHTNING_INVALID_AMOUNT');
+		expect(
+			kept.reserve(peer, PART_ID, reservation('channel:2', 2n, 66_666_666_667n))
+				.amount
+		).to.equal('66666666667');
+		// Millisatoshis that come to no unit take one: no zero refusal.
+		expect(
+			kept.reserve(peer, PART_ID, reservation('channel:3', 1n, 1n)).state
+		).to.equal('reserved');
+		// The quote of an invoice: its units at exactly their worth.
+		const exact = book();
+		const buyId = Buffer.alloc(32, 0x22);
+		exact.put(quoted({ id: buyId, rate: 3n }), 'peer');
+		for (const msat of [33_333_333_332n, 33_333_333_334n])
+			expect(() =>
+				exact.reserve(peer, buyId, reservation('channel:4', 1n, msat))
+			).to.throw('ERR_LIGHTNING_INVALID_AMOUNT');
+		expect(
+			exact.reserve(peer, buyId, reservation('channel:4', 1n, 33_333_333_333n))
+				.state
+		).to.equal('reserved');
+	});
+
+	it('takes two parts that fill a quote to pay, each with the units quotePartUnits gives, and refuses a third past the fill', () => {
+		const parts = book();
+		const quote = sellAt(ASK, 50_001_000n);
+		parts.put(quote, 'peer');
+		// One HTLC would carry 506 units; two parts carry 254 each.
+		expect(paymentUnits(quote, 50_001_000n)).to.equal(506n);
+		expect(partUnits(quote, 25_000_500n)).to.equal(254n);
+		for (const n of [1, 2])
+			expect(
+				parts.reserve(
+					peer,
+					PART_ID,
+					reservation(`channel:OFFERED:${n}`, 254n, 25_000_500n)
+				).amount
+			).to.equal('25000500');
+		expect(() =>
+			parts.reserve(peer, PART_ID, reservation('channel:OFFERED:3', 1n, 1n))
+		).to.throw('ERR_LIGHTNING_QUOTE_EXHAUSTED');
+		expect(
+			parts
+				.get(peer, PART_ID)!
+				.reservations.map((r) => [r.assetAmount, r.milliSatoshi, r.state])
+		).to.deep.equal([
+			['254', '25000500', 'reserved'],
+			['254', '25000500', 'reserved']
+		]);
+	});
+
+	it('is spent by the first part that fails, as by one that settles: no part is taken after it, and the other part still settles', () => {
+		const parts = book();
+		parts.put(sellAt(ASK, 50_001_000n), 'peer');
+		for (const n of [1, 2])
+			parts.reserve(
+				peer,
+				PART_ID,
+				reservation(`channel:OFFERED:${n}`, 254n, 25_000_500n)
+			);
+		expect(
+			parts.resolve(peer, PART_ID, 'channel:OFFERED:1', 'failed').state
+		).to.equal('failed');
+		expect(parts.get(peer, PART_ID)!.spent).to.equal(true);
+		expect(() =>
+			parts.reserve(
+				peer,
+				PART_ID,
+				reservation('channel:OFFERED:3', 254n, 25_000_500n)
+			)
+		).to.throw('quote is spent');
+		expect(
+			parts.resolve(peer, PART_ID, 'channel:OFFERED:2', 'settled').state
+		).to.equal('settled');
+		expect(
+			parts.get(peer, PART_ID)!.reservations.map((r) => r.state)
+		).to.deep.equal(['failed', 'settled']);
 	});
 });
 

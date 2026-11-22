@@ -35,6 +35,7 @@ describe('@ts-tap/beignet/lightning on an engine without asset channels', () => 
 			'ASSET_OPEN_ENDED_REASONS',
 			'ASSET_PAYMENT_REFUSALS',
 			'BeignetLightningErrorCode',
+			'MAX_ASSET_PAYMENT_PARTS',
 			'NOMINAL_ASSET_RATE',
 			'PRIMARY_QUOTE_MAX_LIFETIME_SECONDS',
 			'assetLightningBackup',
@@ -248,6 +249,79 @@ describe('the asset Lightning host', () => {
 			expect(forwarding.attachment.auxiliaryChannels.receiveInParts).to.equal(
 				true
 			);
+		} finally {
+			if (!named)
+				ENGINE_API.surfaces.splice(
+					ENGINE_API.surfaces.indexOf('prepareForward'),
+					1
+				);
+		}
+	});
+
+	it('names sendInParts among the surfaces it needs of the engine, and pays in at most 8 parts', () => {
+		expect(REQUIRED_SURFACES).to.include('sendInParts');
+		expect(
+			(entry as unknown as { MAX_ASSET_PAYMENT_PARTS?: number })
+				.MAX_ASSET_PAYMENT_PARTS
+		).to.equal(8);
+		expect(
+			(entry.BeignetLightningErrorCode as Record<string, string>)
+				.HtlcNotAdmitted
+		).to.equal('ERR_BEIGNET_LN_HTLC_NOT_ADMITTED');
+		expect(entry.ASSET_PAYMENT_REFUSALS).to.include(
+			'ERR_BEIGNET_LN_HTLC_NOT_ADMITTED'
+		);
+	});
+
+	it('counts an engine whose surfaces do not name sendInParts as one without asset channels, and makes no host on it', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
+		const { surfaces } = ENGINE_API;
+		try {
+			ENGINE_API.surfaces = surfaces.filter((name) => name !== 'sendInParts');
+			expect(entry.assetLightningSupport()).to.deep.include({
+				supported: false,
+				missing: ['surface sendInParts']
+			});
+			expect(codeOf(() => entry.requireAssetLightningSupport())).to.equal(
+				'ERR_BEIGNET_LN_UNSUPPORTED'
+			);
+			expect(
+				codeOf(() =>
+					entry.createAssetLightningHost({
+						store: entry.lightningStore(fakeBackend()),
+						hrp: 'taprt'
+					})
+				)
+			).to.equal('ERR_BEIGNET_LN_UNSUPPORTED');
+		} finally {
+			ENGINE_API.surfaces = surfaces;
+		}
+	});
+
+	it('has every asset HTLC the host sends take the engine path for parts: every host sets sendInParts, a host that forwards as well', () => {
+		const sendsInParts = (host: entry.AssetLightningHost<unknown>): unknown =>
+			(host.attachment.auxiliaryChannels as { sendInParts?: unknown })
+				.sendInParts;
+		const { host } = make();
+		expect(sendsInParts(host as entry.AssetLightningHost<unknown>)).to.equal(
+			true
+		);
+		const plain = entry.createAssetLightningHost({
+			store: entry.lightningStore(fakeBackend(), 'tap/ln/'),
+			hrp: 'taprt'
+		});
+		expect(sendsInParts(plain)).to.equal(true);
+		// A host that forwards needs an engine that names prepareForward.
+		const named = ENGINE_API.surfaces.includes('prepareForward');
+		if (!named) ENGINE_API.surfaces.push('prepareForward');
+		try {
+			const forwarding = entry.createAssetLightningHost({
+				store: entry.lightningStore(fakeBackend(), 'tap/ln/'),
+				hrp: 'taprt',
+				fixedOutputFees: {},
+				forwards: true
+			});
+			expect(sendsInParts(forwarding)).to.equal(true);
 		} finally {
 			if (!named)
 				ENGINE_API.surfaces.splice(
