@@ -5,6 +5,41 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, a payment in parts through a peer that prices no more
+  than one channel holds (#172): a tapd peer prices a request to pay only
+  up to what the wallet's largest single asset channel with it holds at
+  the quote's rate, whatever the wallet's other channels with it hold,
+  and refuses one for more with code 2, a minimum fill not met. A payment
+  worth more than either of two such channels and less than both was
+  refused with `ERR_BEIGNET_LN_NO_QUOTE`, with nothing sent. A refusal for
+  its size (code 2, or code 4, a fill-or-kill the peer cannot fill) now
+  counts as a channel that cannot carry the payment, and a split through
+  that peer goes under a quote a channel: each channel the parts use is
+  asked one quote for what its parts' routes carry, all before anything
+  is sent, and its parts go under it. The parts are placed first at the
+  rate of a quote the peer gave in the call or, with none, over every
+  channel of the peer, one part each where the route limit allows, never
+  in fewer than two; and once more, at the dearest of those quotes'
+  rates, when a channel does not hold its parts' units or when that takes
+  fewer parts, a channel whose quote covers its new parts keeping it. No
+  channel is asked more than two quotes a call, and the first refusal
+  ends the split over the peer. A part alone under its quote whose route
+  carries the quote's fill carries what one HTLC of the quote does,
+  rounded down; a part under a quote of several parts that would carry as
+  many units as one HTLC of the quote's fill is refused as too small to
+  split. The quote names each part's quote (`parts[i].quoteId`, and
+  `quoteIds` in the service's view): `quoteId` is the first part's,
+  `assetRate` its rate, `expiresAt` the end of the first to end, and
+  `priced` false when any of the rates is the nominal one. The quote's
+  row keeps a part's quote where it is not the row's own, and
+  `payInvoice` sends each part under its quote, every quote checked
+  before the first part is sent. Any other refusal, and no answer, pass
+  the peer over as before. A primary of this library refuses with code 1,
+  so a split through it goes under one quote, as before.
+  `ERR_BEIGNET_LN_NO_QUOTE` from a peer's refusal has `details.peerCode`
+  and `details.peerMessage`. Going back: stop paying with assets, and
+  wait until no payment in parts is pending and the pay quotes have
+  expired; an older library sends nothing for a row of quotes a channel.
 - Asset Lightning, the hint of a wallet's asset invoice where the wallet
   holds no forwarding policy of its peer for the channel, as for a channel
   a Lightning Labs peer opened to it: the hint names lnd's default terms, a
