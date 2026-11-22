@@ -57,8 +57,9 @@ Whoever the peer is:
 - **Bitcoin never settles an asset invoice,** at any amount and over any
   channel. An invoice is settled only by the invoiced asset, under the
   quote the invoice names, over a channel funded with that asset.
-- **An invoice may be paid in parts; a payment the wallet sends is one
-  HTLC.** An asset invoice of the wallet offers basic_mpp where the node
+- **An invoice may be paid in parts, and a payment the wallet sends may
+  go in parts over the channels of one peer.** An asset invoice of the
+  wallet offers basic_mpp where the node
   can collect its parts: the quote's peer has asset channels with the
   wallet that hold two HTLCs at once, and one unit at the quote's rate is
   worth less than the Bitcoin each part carries. A payer may then split
@@ -70,8 +71,23 @@ Whoever the peer is:
   the invoiced amount, or one unit less where the rate rounds the payer
   down by one, and never less. An application passes `inParts: false` to
   `createInvoice` for an invoice through a peer that does not forward
-  parts. The node refuses to send an asset payment in several parts
-  (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`). No HTLC carries more than the
+  parts. The wallet sends a payment in parts when one HTLC cannot carry
+  it over any of its channels, whatever their peers, and the invoice
+  offers basic_mpp with a payment secret: over the asset channels of one
+  peer, at the rate of that peer's own quote, in at most 8 parts
+  (`MAX_ASSET_PAYMENT_PARTS`), the fewest its channels and routes allow,
+  each with a carrier of its own, under one quote. Each part carries the
+  fewest units worth what its route carries at the quote's rate, so the
+  payer pays up to a unit a part more than one HTLC would, and every
+  carrier leaves with the payment. A part is never sent again: one
+  refused ends the sending, and the parts already out fail by the payee's
+  timeout. Still refused: a payment over the channels of more than one
+  peer or in more than 8 parts, a split of the peer's own invoice under
+  this wallet's quote, and what the node does not send as an asset
+  payment (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`): an invoice of its own, a
+  payment it gave up while a part is still out, asset HTLCs mixed with
+  ones that carry no units, and a blinded path that starts at it. No
+  HTLC carries more than the
   quote covers, and the parts of one payment share its quote. A primary
   forwards a part of a quote only when what the part pays covers its
   units at the primary's mid and the Bitcoin it carries, and only as many
@@ -98,7 +114,11 @@ Whoever the peer is:
   least the units that comes to, rounded down, so it falls short by less
   than one unit. With the face's own rounding on top, the units received
   can be under the invoiced amount by up to one unit for each part, and
-  each part brings a carrier worth more than a unit.
+  each part brings a carrier worth more than a unit. A payment the wallet
+  sends in parts is the other way round: each part carries the fewest
+  units worth its amount at the quote's rate, and a primary takes each at
+  what those units are worth, so the payer bears the rounding, under a
+  unit a part.
 - **A part can be lost on the chain.** A part, or a single HTLC, that the
   payer takes back on the chain after the node revealed its preimage is
   counted as lost: the invoice's received units fall by it, an `invoice`
@@ -324,7 +344,14 @@ refuses the next one before anything is recorded or sent
 (`maxHtlcs`) and how many were under way (`pendingHtlcs`) when the node
 states them. The refusal is one of `ASSET_PAYMENT_REFUSALS`, and the quote
 stays usable: the payment can be asked for again, with the same quote
-while it lasts, once one of the others has ended.
+while it lasts, once one of the others has ended. Each part of a payment
+in parts counts on its channel, and a payment is split only over channels
+with a slot for its parts. The engine's bound is not one the wallet can
+read: a host that gives the engine a lower `maxHtlcs` than 8 has a part
+past it refused the same way, before anything of the part is recorded
+(`ERR_BEIGNET_LN_HTLC_LIMIT`). For the first part `payInvoice` rejects
+with nothing sent; for a later one the sending stops, and the payment
+resolves with the parts already out.
 
 ## An open a peer began and did not fund
 

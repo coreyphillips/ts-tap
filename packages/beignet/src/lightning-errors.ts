@@ -42,11 +42,24 @@ export const BeignetLightningErrorCode = {
 	/** The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. */
 	RateTooCoarse: 'ERR_BEIGNET_LN_RATE_TOO_COARSE',
 	/**
-	 * The node does not send the payment as an asset payment: one that
-	 * would go out in several parts, a pay-all, or one the node retries on
-	 * its own. Nothing was recorded or sent.
+	 * The node does not send the payment as an asset payment: an invoice
+	 * of this node's own, a payment given up while a part of it is still
+	 * out, one that would mix asset HTLCs with HTLCs that carry no units, a
+	 * blinded path that starts at this node, a pay-all, or one the node
+	 * retries on its own. Nothing was recorded or sent. A payment in parts
+	 * is not among them: the wallet sends each part itself.
 	 */
 	PaymentUnsupported: 'ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED',
+	/**
+	 * The channel did not take the HTLC at its add: the peer accepts no
+	 * more HTLCs, or no more value in flight, or the HTLC would leave a
+	 * side below its reserve. Nothing of it was sent, though the engine may
+	 * have recorded the payment as failed in the same step, and the quote
+	 * stays usable while it lasts. `details` has `channelId`, hex, and
+	 * `reason`, the engine's own words. For a later part of a payment in
+	 * parts the call resolves instead, with the parts already out.
+	 */
+	HtlcNotAdmitted: 'ERR_BEIGNET_LN_HTLC_NOT_ADMITTED',
 	/**
 	 * The channel holds more ends of earlier asset HTLCs than the node
 	 * keeps while this wallet has not taken them, and the node sends no

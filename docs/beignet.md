@@ -1056,8 +1056,12 @@ says how many payments the side's Bitcoin still carries
 through with `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`. See
 [the Bitcoin a payment carries](./lightning-limits.md#the-bitcoin-a-payment-carries).
 `ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED` is the node refusing to send the
-payment as an asset payment, which it does for one that would go out in
-several parts, and `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` a channel that
+payment as an asset payment: an invoice of the node's own, a payment given
+up while a part of it is still out, one that would mix asset HTLCs with
+HTLCs that carry no units, or a blinded path that starts at the node. A
+payment in parts is not among them: the wallet sends each part itself
+([a payment sent in parts](#a-payment-sent-in-parts)).
+`ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` is a channel that
 holds more than 1,000 ends of earlier asset HTLCs this wallet has not
 taken: the count is in the error's `details` (`undeliveredOutcomes`) and,
 while there are any, in the channel's entry of `channels()` under the same
@@ -1068,6 +1072,12 @@ engine was given another `maxHtlcs`): nothing was recorded or sent, the
 error's `details` give `maxHtlcs` and `pendingHtlcs` when the node states
 them, and the same quote pays once one of the others has ended. See
 [how many payments can be under way on a channel](./lightning-limits.md#how-many-payments-can-be-under-way-on-a-channel).
+`ERR_BEIGNET_LN_HTLC_NOT_ADMITTED` is the channel refusing the HTLC at its
+add: the peer accepts no more HTLCs or no more value in flight, or the HTLC
+would leave a side below its reserve. Nothing of it was sent, though the
+engine may have recorded the payment as failed in the same step; the
+error's `details` give `channelId` and the engine's `reason`, and the same
+quote pays once the channel takes it.
 Once the engine has the
 payment it resolves, with `pending` while the end is not known, and the end
 arrives as an event. There is one rejection after that point, and it is not
@@ -1079,8 +1089,15 @@ has already ended is listed without its records, and a payment the engine
 no longer remembers is not listed at all, and neither is held against the
 payment. The engine holds a payment under the hash all
 the same, so the record stays, carries `assetRecordsUnconfirmed: true`, and
-ends as the engine reports; its units are not known to have left. A payment goes over one channel: `paymentLimits()` gives, for each
-asset, the most one payment can send and can receive.
+ends as the engine reports; its units are not known to have left. Only
+the call's own HTLC is read back: the other parts of a payment in parts
+carry records of their own. A payment goes over the asset channels of one
+peer, in parts when one channel does not carry it, and is received over
+one channel: `paymentLimits()` gives, for each asset, the most one payment
+can send, what the best peer's channels hold together, each with a slot
+and a carrier for one more HTLC (`sendPeer`, and its fullest channel in
+`sendChannelId`), and the most it can receive, over the best single
+channel.
 
 Each call of `payInvoice` is one try, and the record stands for the latest:
 
@@ -1305,6 +1322,147 @@ it `createAssetLightningHost` refuses with `ERR_BEIGNET_LN_UNSUPPORTED`.
   HTLC was lost as paid with nothing received, since the engine's record
   of the payment says it settled.
 
+### A payment sent in parts
+
+Every host sets `sendInParts: true` in its attachment, and
+`assetLightningSupport()` asks for `sendInParts` among the engine's
+surfaces, as Beignet 0.45.0 names it: every asset HTLC the wallet sends
+takes the engine's path for parts, a payment of one HTLC as a set of one.
+A payment of one HTLC keeps its call, its record and its event; a
+channel's refusal at the add now rejects with
+`ERR_BEIGNET_LN_HTLC_NOT_ADMITTED`.
+
+`quotePayment` splits a payment only when one HTLC cannot carry it over
+any channel: none holds the units it takes at the rate of its peer's
+quote, or no route carries it whole within the fee limit. And only when
+the invoice offers basic_mpp and carries a payment secret, and is not an
+invoice of the peer's own that names a quote this wallet gave it;
+otherwise one HTLC is refused as before.
+
+- **One peer.** First one HTLC, over every channel in the order the wallet
+  tries them, whatever its peer, as before: the payee's channels first,
+  then the channel that holds the most, each priced by a quote of its own
+  peer. Failing that, the parts go over the asset channels of one peer:
+  the first, in the order of what its channels with a slot and a carrier
+  hold together (the first is the peer `paymentLimits()` names), whose
+  channels carry the payment at the rate of its own quote, never at
+  another peer's. A `channelId` given to `quotePayment` pins one HTLC and
+  every part to that channel.
+- **The fewest parts, at most 8** (`MAX_ASSET_PAYMENT_PARTS`). A channel
+  takes a part while it has a slot, the peer's `max_accepted_htlcs` and the
+  engine's default of 8 asset HTLCs it offers at once less those it offered
+  that are still there, and while its bitcoin covers one more carrier and
+  the commitment fee each HTLC past the first adds, 172 weight units at
+  twice the feerate of the channel's commitments as the engine keeps it:
+  the rate the side that opened the channel committed to, or a higher one
+  an update of the fee stages, counted whichever side opened it. A channel
+  whose feerate cannot be read takes one part. A route that carries no
+  more than some amount caps each part: the parts are then the fewest
+  whose routes carry them, and each part pays at most its share of the
+  fee limit.
+- **As even as the channels allow.** Each part's value is as near the
+  payment over the number of parts as its channel's units permit, the rest
+  spread over the others, an odd millisatoshi to the first part. A part
+  goes on each channel, the fullest first, and a channel takes a second
+  only when a route's limit asks it. No small last part is left: behind
+  the same primary such a part could be refused.
+- **One quote.** A quote is asked after the routes it prices, for what
+  they carry together, of the peer whose channels they leave on. A quote
+  a peer gave in the call serves that peer again when it covers what the
+  routes carry: the quote of the whole payment prices its parts unless a
+  hop charges a base fee, and otherwise a second quote is asked for the
+  parts and the first lapses unspent. No peer gives a call more than two
+  quotes: where a third would be needed, that channel or that peer is
+  passed over, its refusal `ERR_BEIGNET_LN_PAYMENT`. A peer that refuses
+  is asked again for its next channel, as before, so a call asks it once
+  for each of its channels a route leaves on, and a split passes over a
+  peer whose last answer in the call was a refusal.
+- **The payer bears the rounding.** Each part carries the fewest units
+  worth at least what its route asks the first hop to carry, at the
+  quote's rate (`lightning.quotePartUnits`): under a unit a part more than
+  one HTLC of the whole would carry. A quote to pay takes any units at or
+  above what its millisatoshis come to at the rate, rounded down.
+- **What the quote says.** `parts`, 1 for one HTLC; `channelIds`, each
+  part's channel in the order they are sent; `carrierMsat`, their carriers
+  together, which leave with the payment beside the fee and outside
+  `maxFeeMsat`; `assetAmount`, the units of every part; `milliSatoshi`,
+  what the routes carry together; and `feeMsat`, what they charge.
+- **Refused with nothing sent** when the units, the slots or the bitcoin of
+  the peer's channels fall short (`ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND`,
+  with `details.partsNeeded` when it is the slots or the bitcoin), when
+  the routes would take more than 8 parts (`ERR_BEIGNET_LN_PAYMENT`,
+  `partsNeeded: 9`), and when a part would carry as many units as one HTLC
+  of the whole. Where no peer's channels carry the parts, the refusal is
+  that of the first peer tried.
+
+`payInvoice` starts a payment in parts only with at least 20 seconds of
+its quote left; otherwise `ERR_BEIGNET_LN_QUOTE_EXPIRED`, and the payment
+is quoted again. Everything is checked before the first part is sent: each
+part's route again, what the routes carry against the quote, the units
+against `maxAssetAmount`, and each channel's units, slots and carriers.
+Then each part in turn, in one synchronous step: its units reserved on the
+HTLC id it is to take, the part written into the record, and the part
+sent, declaring the payment's total. The first part is written as a
+payment of one HTLC is, with the check that the invoice is not paid or
+being paid; each later part is written into that record.
+
+- **One try.** A part is never sent again. A part refused before it
+  entered its channel, by its reservation, or because the quote was spent
+  has its reservation let go of and its entry removed, and no further part
+  is sent: the parts already out fail by the payee's timeout. A part whose
+  call fails after its HTLC entered the channel stays, with its
+  reservation, and the sending stops too. `payInvoice` rejects only when
+  the first part is refused; otherwise it resolves `pending`, with
+  `parts` under `planned` and why it stopped in the record's `stopped`.
+- **The record.** One record a payment hash: `channelId` and `htlcId` are
+  the first part's, `assetAmount` the units of every part sent, and
+  `parts` lists each part with its channel, HTLC id, units, value and
+  status. The payment completes at the first part that settles, with the
+  preimage, and fails once no part is pending and none settled. Each
+  part's end is written on its own entry whatever the payment's status: a
+  complete payment keeps the figures it completed with. The engine's
+  failed record does not end it while a part may still settle, since a
+  cancel or a part's expiry fails the engine's record whole. A part the
+  engine never sent fails on its own entry and lets go of its reservation,
+  and the payment reads `neverSent` only when no part was sent. A record
+  without `parts` reads and ends as before.
+- **What is said.** `payment(hash)` has `parts`, the HTLCs the try went out
+  as, and `planned`. One `payment` event a payment, with `parts`, on the
+  end of the part that ended it; each HTLC's end is still told on its own.
+
+What may refuse a part that the payer cannot see:
+
+- The engine's own bound on the asset HTLCs it offers on one channel at
+  once (`maxHtlcs`) cannot be read: a host that lowers it under 8 has a
+  part past it refused before anything of the part is recorded, with
+  `ERR_BEIGNET_LN_HTLC_LIMIT`. For the first part `payInvoice` rejects
+  with nothing sent; for a later part the sending stops, and the payment
+  resolves with the parts already out.
+- A daemon's per-payment spending limit judges the parts together at its
+  gate, so a later part can be refused there.
+- A second quote can be refused by the primary's `maxUnitsIn` or by its
+  8 live quotes a peer, the first quote counting until it expires.
+- A part bound for another wallet behind the same primary, asset in and
+  asset out, also has to pay its own carrier at the primary's mid on its
+  outgoing leg (see [a primary](#a-primary)). The wallet splits into the
+  fewest parts and cannot see that rule: a part the primary refuses ends
+  the payment, as any refused part does.
+- A payer that rounds each part's units down, as another implementation's
+  sender may, has every part refused by a primary of this library.
+- On a channel the peer opened, the commitment fee each further HTLC adds
+  is the peer's to pay, and the engine keeps room in the peer's balance
+  for one more HTLC only. A second part over such a channel (a split a
+  route's limit asks for) can be refused at its add when the peer's
+  balance does not cover that fee; the sending then stops with the first
+  part out.
+
+Going back to a library without parts: stop paying with assets, wait until
+no asset channel lists an `offered` HTLC and every payment record with
+`parts` has ended (a primary: until no forward with an asset leg is in
+flight), then go back. Before that an older library would end a record on
+its first part alone, pay a quote's row that lists parts as one HTLC, and,
+as a primary, refuse every part.
+
 ### A primary
 
 A primary is a node that converts between bitcoin and an asset for the
@@ -1368,18 +1526,33 @@ const service = host.start(adapter, {
   such as one unit, is refused with `ERR_BEIGNET_LN_RATE_TOO_COARSE`. A
   quote to pay with the asset (units in, bitcoin out) is priced at the ask,
   raised so that the units a payer who rounds down sends are worth the
-  payment. A quote counts its full fill against the bounds while it is
-  live or while a forward holds it, and each peer's quotes against what
+  payment; the peer's asset channels count together for the units it
+  takes, since a payment in parts may come over each of them. A quote
+  counts its full fill against the bounds while it is live or while a
+  forward holds it, a quote to pay the units its parts reserved where
+  they pass what its fill comes to, and each peer's quotes against what
   its channels hold. `maxIssuedQuotesPerPeer`, given to
   `createAssetLightningHost`, is how many live quotes one peer may hold, 8
   by default.
 - Each forward is checked against its quote (the asset, the units, the
   rate, the expiry, the peer) and reserved by its incoming HTLC before
   anything is offered. An expired or used quote, a second payment on one
-  quote, the wrong asset, too few or too many units, a part worth less
-  than one unit and a forward over an asset channel the onion names are
-  refused. The engine asks again about an HTLC only after a stop, and is
+  quote, the wrong asset, units worth less than what the forward asks, a
+  part worth less than one unit and a forward over an asset channel the
+  onion names are refused. The engine asks again about an HTLC only after a stop, and is
   answered from its reservation, whether or not a primary is started.
+- A quote to pay with the asset takes one HTLC of the whole as before:
+  the units its face comes to, rounded down, under a quote that holds no
+  other HTLC, valued and reserved at the face. Any other HTLC under it is
+  a part of a payment a wallet sent in parts: it is valued at what its
+  units are worth at the quote's rate, never more than the face, refused
+  unless that covers what it asks the node to forward (the engine also
+  refuses it below that and the node's fee), and reserved at what it
+  forwards, so the parts fill the quote up to its face in what the node
+  pays out. A part's units are worth at least what it forwards at the
+  ask, and its carrier comes in besides: the primary is ahead on every
+  part it takes. A quote takes at most 8 parts that have not failed, and
+  refuses the next with `ERR_BEIGNET_LN_PAYMENT`.
 - A forward worth at least the face of a quote to be paid pays the whole
   quote. One worth less is a part of a payment a payer split: it carries
   the units its amount comes to at the quote's rate, rounded down, and a
@@ -1416,12 +1589,13 @@ const service = host.start(adapter, {
 - The end of each leg comes to `onEvent` as `{ type: 'forward', ... }`:
   the forward by its incoming HTLC, the leg, its quote, and its units or,
   for a bitcoin leg, what the other leg was reserved at (`milliSatoshi`):
-  the quote's face, or for a part of a quote to be paid, what the part's
-  units are worth at the quote's rate. `loss: true` marks an incoming leg
+  the quote's face; for a part of a quote to be paid, what the part's
+  units are worth at the quote's rate; and for a part of a quote to pay
+  with the asset, what the part asked the node to forward, not the face.
+  `loss: true` marks an incoming leg
   the payer took back on the chain after the node had paid the outgoing
   one.
-- Not yet: a wallet that sends an asset payment in parts, and several
-  asset IDs per channel.
+- Not yet: several asset IDs per channel.
 
 ### Grouped assets
 

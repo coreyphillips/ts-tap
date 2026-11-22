@@ -523,16 +523,38 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 				expect(await made.pay()).to.deep.include({ status: 'pending' });
 			});
 
-		it('resolves failed when the engine took the payment and failed it at once, with nothing in the channel', async () => {
+		it('rejects with ERR_BEIGNET_LN_HTLC_NOT_ADMITTED when the channel refuses the HTLC at its add, though the engine failed its record of it, keeps nothing, and pays with the same quote once the channel takes it', async () => {
 			const made = ready();
-			made.node.answer = 'fail';
-			expect(await made.pay()).to.deep.include({
-				status: 'failed',
-				failure: 'no capacity',
-				attempt: 1
+			const quoteId = made.quote(0x34);
+			made.node.answer = 'not-admitted';
+			let refused: { code?: string; details?: Record<string, unknown> } = {};
+			try {
+				await made.service.payInvoice({ quoteId, maxAssetAmount: 25n });
+			} catch (error) {
+				refused = error as typeof refused;
+			}
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_HTLC_NOT_ADMITTED');
+			expect(refused.details).to.deep.include({
+				channelId: made.channel.info.channelId.toString('hex')
 			});
-			// Nothing went into the channel, so the quote is free again.
+			expect(refused.details?.reason).to.be.a('string');
+			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(
+				'ERR_BEIGNET_LN_HTLC_NOT_ADMITTED'
+			);
+			// The engine failed its record in the same write, and nothing left:
+			// no row, nothing reserved, the HTLC id unused.
+			expect(made.node.getPayment(made.paymentHash)).to.deep.include({
+				status: FAILED
+			});
+			expect(made.service.payment(made.paymentHash)).to.equal(undefined);
+			expect(made.backend.rows.has(ROWS + 'sent/' + made.key)).to.equal(false);
 			expect(made.service.channels()[0]).to.deep.include({ reserved: 0n });
+			expect(made.channel.info.nextLocalHtlcId).to.equal(0n);
+			expect(made.errors).to.deep.equal([]);
+			made.node.answer = 'take';
+			expect(
+				await made.service.payInvoice({ quoteId, maxAssetAmount: 25n })
+			).to.deep.include({ status: 'pending', attempt: 1, htlcId: 0n });
 		});
 
 		it('rejects when the engine took nothing, and the record of the try before stands', async () => {
@@ -594,7 +616,8 @@ describe('a payment of the Lightning entry, and the record the wallet keeps of i
 					attempt: 1,
 					status: 'complete',
 					assetAmount: 25n,
-					channelId: made.channel.info.channelId
+					channelId: made.channel.info.channelId,
+					parts: 1
 				}
 			]);
 			// The end is the wallet's own: the engine may forget it.

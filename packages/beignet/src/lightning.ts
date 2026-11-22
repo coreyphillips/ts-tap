@@ -46,6 +46,7 @@ export type {
 } from './lightning-service';
 export {
 	ASSET_FORWARD_MIN_CLTV_DELTA,
+	MAX_ASSET_PAYMENT_PARTS,
 	NOMINAL_ASSET_RATE,
 	PRIMARY_QUOTE_MAX_LIFETIME_SECONDS,
 	isNominalAssetRate,

@@ -144,7 +144,7 @@ describe('what the host of the Lightning entry can rely on', () => {
 	});
 
 	describe('what one payment can move', () => {
-		it('is the best single channel each way, and nothing without a connected peer', () => {
+		it("is the best peer's channels together to send, the best single channel to receive, and nothing without a connected peer", () => {
 			const { node, service } = start();
 			expect(service.paymentLimits()).to.deep.equal([]);
 			const a = fakeChannel(1, PEER, 'NORMAL', 5n);
@@ -160,9 +160,12 @@ describe('what the host of the Lightning entry can rely on', () => {
 			const [limit, ...rest] = service.paymentLimits();
 			expect(rest).to.deep.equal([]);
 			expect(limit.assetId!.equals(ASSET)).to.equal(true);
-			// Not 14 and 10: a payment goes over one channel.
-			expect(limit).to.deep.include({ maxSend: 9n, maxReceive: 7n });
+			// A payment is sent over the channels of one peer, in parts when
+			// one channel does not hold it, and received over one channel:
+			// 14 and 7, not 9 and 10.
+			expect(limit).to.deep.include({ maxSend: 14n, maxReceive: 7n });
 			expect(limit.sendChannelId!.equals(b.info.channelId)).to.equal(true);
+			expect(limit.sendPeer!.toString('hex')).to.equal(PEER);
 			expect(limit.receiveChannelId!.equals(a.info.channelId)).to.equal(true);
 			node.peers.length = 0;
 			expect(service.paymentLimits()).to.deep.equal([]);

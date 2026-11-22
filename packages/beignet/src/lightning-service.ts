@@ -17,6 +17,7 @@ import {
 	abandonAssetOpen,
 	fundAssetChannel,
 	native,
+	refusedUnsent,
 	scripts,
 	type IAssetChannel,
 	type IAssetNode,
@@ -45,7 +46,12 @@ import type {
 	AssetPaymentCircuit,
 	AssetPayments
 } from './lightning-payments';
-import { SENT_PREFIX, SentPayments, type SentRow } from './lightning-sent';
+import {
+	SENT_PREFIX,
+	SentPayments,
+	type SentPart,
+	type SentRow
+} from './lightning-sent';
 import {
 	AssetRecoveryService,
 	type AssetRecoveryOptions,
@@ -135,6 +141,10 @@ export type AssetLightningEvent =
 			/** The channel of the HTLC whose end this is. */
 			channelId: Buffer;
 	  }
+	/**
+	 * A payment of this wallet's reached its end: one event for each, a
+	 * payment in parts included, on the end of the part that ended it.
+	 */
 	| {
 			type: 'payment';
 			paymentHash: Buffer;
@@ -143,6 +153,8 @@ export type AssetLightningEvent =
 			status: 'complete' | 'failed';
 			assetAmount: bigint;
 			channelId: Buffer;
+			/** The HTLCs the payment went out as: 1 for a payment of one HTLC. */
+			parts: number;
 			feeMsat?: bigint;
 			failure?: string;
 	  }
@@ -446,8 +458,25 @@ export interface AssetInvoiceStatusView {
 
 export interface AssetPaymentQuoteView extends AssetInvoiceQuoteView {
 	paymentHash: Buffer;
+	/** The channel of the payment's first HTLC. */
 	channelId: Buffer;
+	/** What the routes of its HTLCs charge, summed. */
 	feeMsat: bigint;
+	/**
+	 * The HTLCs the payment goes out as: 1 for one HTLC, more for a payment
+	 * in parts over the asset channels of one peer, at most
+	 * `MAX_ASSET_PAYMENT_PARTS`. `assetAmount` is then the units of every
+	 * part, each the fewest worth what its route carries at the rate, and
+	 * `milliSatoshi` what the routes carry together.
+	 */
+	parts: number;
+	/** The channel of each HTLC, in the order they are sent. */
+	channelIds: Buffer[];
+	/**
+	 * The bitcoin the HTLCs carry, summed: one carrier each, which leaves
+	 * this side with the payment, beside the fee and outside `maxFeeMsat`.
+	 */
+	carrierMsat: bigint;
 }
 
 export interface AssetPaymentView {
@@ -461,10 +490,19 @@ export interface AssetPaymentView {
 	status: 'pending' | 'complete' | 'failed';
 	/** Which try at this payment hash the record stands for: 1 for the first. */
 	attempt: number;
-	/** The channel the try left on. */
+	/** The channel the try left on: that of its first part, for a payment in parts. */
 	channelId: Buffer;
 	/** The HTLC the try left as, on `channelId`. */
 	htlcId?: bigint;
+	/** The HTLCs the try went out as: 1 for a payment of one HTLC. */
+	parts: number;
+	/**
+	 * How many HTLCs its quote was given for. More than `parts` when the
+	 * sending of a payment in parts stopped short: a part is never sent
+	 * again, and the parts out end as they end, by the payee's timeout when
+	 * the payee does not take them.
+	 */
+	planned: number;
 	feeMsat?: bigint;
 	failure?: string;
 	/** The proof of payment, once the engine gave it. */
@@ -528,17 +566,29 @@ export interface AssetReservationReport {
 }
 
 /**
- * The most one payment can move of an asset. A payment goes over one
- * channel, so each number is that of the best single channel.
+ * The most one payment can move of an asset. A payment is sent over the
+ * asset channels of one peer, in parts when one channel does not hold it,
+ * and is received over one channel, so `maxSend` is that of the best peer
+ * and `maxReceive` that of the best single channel.
  */
 export interface AssetPaymentLimit {
 	/** Set for an asset with no group. */
 	assetId?: Buffer;
 	/** Set for the assets of a group, which one channel carries together. */
 	groupKey?: Buffer;
+	/**
+	 * What the channels of one peer hold together on this side, each with
+	 * a slot and a carrier for one more HTLC. A payment of N parts takes up
+	 * to N units more than one HTLC of it would, the payer's rounding; one
+	 * that one channel cannot carry goes in parts only when its invoice
+	 * offers basic_mpp.
+	 */
 	maxSend: bigint;
 	maxReceive: bigint;
+	/** The fullest channel of `sendPeer`. */
 	sendChannelId?: Buffer;
+	/** The peer whose channels hold `maxSend`. */
+	sendPeer?: Buffer;
 	receiveChannelId?: Buffer;
 }
 
@@ -583,7 +633,15 @@ interface PayQuoteRow {
 	paymentHash: string;
 	assetAmount: string;
 	expiresAt: string;
+	/** For a payment in parts: each part's channel and value, in the order they are sent. */
+	parts?: { channelId: string; valueMsat: string }[];
 }
+
+/**
+ * The seconds of its quote's life a payment in parts starts with at least,
+ * so that its parts go out while the quote lasts.
+ */
+const PARTS_QUOTE_MARGIN_SECONDS = 20n;
 
 const prefix = 'tap/channel/v1/';
 const keyRecord = (key: keychain.KeyDescriptor): tapgarden.KeyRecord => ({
@@ -719,13 +777,23 @@ const committedPhases: readonly lightning.FundingPhase[] = [
 const message = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
 const codeOf = (error: unknown): unknown => (error as { code?: unknown })?.code;
+/** Why the sending of a payment in parts stopped, as its row keeps it. */
+const stoppedBy = (error: unknown): string => {
+	const code = codeOf(error);
+	return typeof code === 'string'
+		? `${code}: ${message(error)}`
+		: message(error);
+};
 /**
  * Every code `payInvoice` rejects with. Each means that no HTLC left this
  * wallet: once a payment is handed to the engine, `payInvoice` resolves.
  * Among them are `ERR_BEIGNET_LN_PEER_OFFLINE`, for a channel whose peer is
  * not connected when the payment is asked for, which can be well after the
- * quote was given, and `ERR_BEIGNET_LN_HTLC_LIMIT`, for a channel that
- * carries as many asset HTLCs of this wallet's as the node offers at once.
+ * quote was given, `ERR_BEIGNET_LN_HTLC_LIMIT`, for a channel that
+ * carries as many asset HTLCs of this wallet's as the node offers at once,
+ * and `ERR_BEIGNET_LN_HTLC_NOT_ADMITTED`, for a channel that did not take
+ * the HTLC at its add. For a payment in parts each means that no part
+ * left: a later part's refusal resolves with the parts already out.
  */
 export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.Unsupported,
@@ -747,6 +815,7 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.PaymentUnsupported,
 	BeignetLightningErrorCode.OutcomesUndelivered,
 	BeignetLightningErrorCode.HtlcLimit,
+	BeignetLightningErrorCode.HtlcNotAdmitted,
 	BeignetLightningErrorCode.Payment
 ];
 const specifierRow = (
@@ -1107,20 +1176,29 @@ export class AssetLightningService {
 		return this.payments.sent;
 	}
 
-	/** Says the end of a payment, when its record has one. */
+	/**
+	 * Says the end of a payment, when its record has one. A payment in parts
+	 * is said once, whichever part's end comes after it ended.
+	 */
 	private sayPayment(paymentHash: Buffer): void {
 		const view = this.payment(paymentHash);
-		if (view && view.status !== 'pending')
-			this.emit({
-				type: 'payment',
-				paymentHash,
-				attempt: view.attempt,
-				status: view.status,
-				assetAmount: view.assetAmount,
-				channelId: view.channelId,
-				...(view.feeMsat === undefined ? {} : { feeMsat: view.feeMsat }),
-				...(view.failure ? { failure: view.failure } : {})
-			});
+		if (!view || view.status === 'pending') return;
+		const row = this.sent.get(paymentHash);
+		if (row?.parts) {
+			if (row.said) return;
+			this.sent.put(paymentHash, { ...row, said: true });
+		}
+		this.emit({
+			type: 'payment',
+			paymentHash,
+			attempt: view.attempt,
+			status: view.status,
+			assetAmount: view.assetAmount,
+			channelId: view.channelId,
+			parts: view.parts,
+			...(view.feeMsat === undefined ? {} : { feeMsat: view.feeMsat }),
+			...(view.failure ? { failure: view.failure } : {})
+		});
 	}
 
 	private active(): void {
@@ -3188,14 +3266,21 @@ export class AssetLightningService {
 	}
 
 	/**
-	 * The most one payment can send and can receive of each asset: the best
-	 * single open channel whose peer is connected, less what payments under
-	 * way have set aside. A payment is never split across channels, so these
-	 * are bounds on one invoice and one payment, not sums.
+	 * The most one payment can send and can receive of each asset, over
+	 * open channels whose peer is connected, less what payments under way
+	 * have set aside: to send, what the channels of the best peer hold
+	 * together, each with a slot and a carrier for one more HTLC, since a
+	 * payment may go in parts over the channels of one peer; to receive,
+	 * the best single channel.
 	 */
 	paymentLimits(): AssetPaymentLimit[] {
 		this.active();
 		const limits = new Map<string, AssetPaymentLimit>();
+		/** By asset, then by peer: what its channels hold to send, and its fullest. */
+		const sending = new Map<
+			string,
+			Map<string, { units: bigint; fullest: bigint; channelId?: Buffer }>
+		>();
 		for (const info of this.payments.listChannels()) {
 			if (info.state !== NORMAL || !this.connected(unhex(info.peerPubkey)))
 				continue;
@@ -3212,18 +3297,30 @@ export class AssetLightningService {
 				maxSend: 0n,
 				maxReceive: 0n
 			};
-			const held = this.reserved(info);
-			const send =
-				info.localAssetBalance > held ? info.localAssetBalance - held : 0n;
-			if (send > limit.maxSend) {
-				limit.maxSend = send;
-				limit.sendChannelId = Buffer.from(info.channelId);
+			const send = this.payments.sendableUnits(info);
+			const peers = sending.get(name) ?? new Map();
+			const peer = peers.get(info.peerPubkey) ?? { units: 0n, fullest: 0n };
+			peer.units += send;
+			if (send > peer.fullest) {
+				peer.fullest = send;
+				peer.channelId = Buffer.from(info.channelId);
 			}
+			peers.set(info.peerPubkey, peer);
+			sending.set(name, peers);
 			if (info.remoteAssetBalance > limit.maxReceive) {
 				limit.maxReceive = info.remoteAssetBalance;
 				limit.receiveChannelId = Buffer.from(info.channelId);
 			}
 			limits.set(name, limit);
+		}
+		for (const [name, peers] of sending) {
+			const limit = limits.get(name)!;
+			for (const [peer, held] of peers)
+				if (held.units > limit.maxSend) {
+					limit.maxSend = held.units;
+					limit.sendChannelId = held.channelId;
+					limit.sendPeer = unhex(peer);
+				}
 		}
 		return [...limits.values()];
 	}
@@ -3923,8 +4020,22 @@ export class AssetLightningService {
 
 	/**
 	 * What paying `invoice` with the asset takes, with nothing sent. The
-	 * channel is chosen here unless `channelId` names one: the channel with
-	 * the payee first. `amountMsat` is for an invoice that names no amount.
+	 * channel is chosen here unless `channelId` names one: one HTLC is tried
+	 * over each channel in turn, whatever its peer, the payee's channels
+	 * first and then the one that holds the most, each priced by a quote of
+	 * its own peer. `amountMsat` is for an invoice that names no amount.
+	 *
+	 * A payment one HTLC cannot carry, because no channel holds its units
+	 * or no route carries it whole, goes in parts over the asset channels of
+	 * one peer when its invoice offers basic_mpp with a payment secret: the
+	 * first peer, in the order of the units its channels hold together,
+	 * whose channels carry it at its own quote's rate; the fewest parts, at
+	 * most `MAX_ASSET_PAYMENT_PARTS`, as evenly as the channels allow, under
+	 * one quote. `channelId` pins every part to that channel. The quote
+	 * says so in `parts` and `channelIds`. A part bound for another wallet
+	 * behind the same primary has to pay its own carrier there, which a
+	 * payer cannot see: a part the primary refuses ends the payment, as any
+	 * refused part does.
 	 */
 	async quotePayment(params: {
 		invoice: string;
@@ -3965,53 +4076,54 @@ export class AssetLightningService {
 				"the channel's peer is not connected",
 				BeignetLightningErrorCode.PeerOffline
 			);
-		let failure: unknown = new TapError(
-			BeignetLightningErrorCode.InsufficientOutbound,
-			'no open asset channel carries this asset'
-		);
-		for (const info of reachable) {
-			try {
-				const quote = await this.payments.quotePayment({
-					channelId: info.channelId,
-					invoice: params.invoice,
-					asset: params.asset,
-					...(params.amountMsat === undefined
-						? {}
-						: { amountMsat: params.amountMsat })
-				});
-				if (quote.assetAmount > info.localAssetBalance)
-					fail(
-						'the channel holds fewer asset units than the payment takes',
-						BeignetLightningErrorCode.InsufficientOutbound
-					);
-				this.write('pay-quote/' + hex(quote.quoteId), {
-					invoice: params.invoice,
-					asset: specifierRow(params.asset),
-					channelId: hex(info.channelId),
-					...(params.amountMsat === undefined
-						? {}
-						: { amountMsat: params.amountMsat.toString() }),
-					paymentHash: hex(quote.paymentHash),
-					assetAmount: quote.assetAmount.toString(),
-					expiresAt: quote.expiresAt.toString()
-				} satisfies PayQuoteRow);
-				return {
-					quoteId: quote.quoteId,
-					paymentHash: quote.paymentHash,
-					peer: quote.peer,
-					channelId: quote.channelId,
-					assetAmount: quote.assetAmount,
-					milliSatoshi: quote.milliSatoshi,
-					feeMsat: quote.feeMsat,
-					assetRate: quote.rate,
-					expiresAt: quote.expiresAt,
-					priced: quote.priced
-				};
-			} catch (error) {
-				failure = error;
-			}
-		}
-		throw failure;
+		if (!reachable.length)
+			fail(
+				'no open asset channel carries this asset',
+				BeignetLightningErrorCode.InsufficientOutbound
+			);
+		const quote = await this.payments.quotePayment({
+			channelIds: reachable.map((info) => info.channelId),
+			invoice: params.invoice,
+			asset: params.asset,
+			...(params.amountMsat === undefined
+				? {}
+				: { amountMsat: params.amountMsat })
+		});
+		const split = quote.parts.length > 1;
+		this.write('pay-quote/' + hex(quote.quoteId), {
+			invoice: params.invoice,
+			asset: specifierRow(params.asset),
+			channelId: hex(quote.channelId),
+			...(params.amountMsat === undefined
+				? {}
+				: { amountMsat: params.amountMsat.toString() }),
+			paymentHash: hex(quote.paymentHash),
+			assetAmount: quote.assetAmount.toString(),
+			expiresAt: quote.expiresAt.toString(),
+			...(split
+				? {
+						parts: quote.parts.map((part) => ({
+							channelId: hex(part.channelId),
+							valueMsat: part.valueMsat.toString()
+						}))
+					}
+				: {})
+		} satisfies PayQuoteRow);
+		return {
+			quoteId: quote.quoteId,
+			paymentHash: quote.paymentHash,
+			peer: quote.peer,
+			channelId: quote.channelId,
+			assetAmount: quote.assetAmount,
+			milliSatoshi: quote.milliSatoshi,
+			feeMsat: quote.feeMsat,
+			assetRate: quote.rate,
+			expiresAt: quote.expiresAt,
+			priced: quote.priced,
+			parts: quote.parts.length,
+			channelIds: quote.parts.map((part) => Buffer.from(part.channelId)),
+			carrierMsat: quote.carrierMsat
+		};
 	}
 
 	/**
@@ -4026,7 +4138,15 @@ export class AssetLightningService {
 	 * `payment()` has the record.
 	 *
 	 * Each call is one try, with an attempt number of its own, and goes out
-	 * as one HTLC. A failed invoice can be tried again, but only once the
+	 * as the HTLCs its quote was given for: one, or the parts of a payment
+	 * in parts, each written into the try's record before it is sent. A
+	 * payment in parts starts only with at least 20 seconds of its quote
+	 * left, and every part is checked before the first is sent. A part is
+	 * never sent again: when one is refused, or its call fails after its
+	 * HTLC entered the channel, no further part is sent and this resolves
+	 * with the parts sent (`parts` below `planned`); the parts out end as
+	 * the payee takes them or by its timeout. Only the first part's refusal
+	 * rejects. A failed invoice can be tried again, but only once the
 	 * engine has reported the failure of the try before: while that try is
 	 * pending, for whatever reason, this refuses with
 	 * `ERR_BEIGNET_LN_ALREADY_PAID`.
@@ -4041,6 +4161,15 @@ export class AssetLightningService {
 		if (!row || BigInt(row.expiresAt) <= this.now())
 			return fail(
 				'the payment quote is used up or too old: ask for a new one',
+				BeignetLightningErrorCode.QuoteExpired
+			);
+		const parts = row.parts && row.parts.length > 1 ? row.parts : undefined;
+		if (
+			parts &&
+			BigInt(row.expiresAt) - this.now() < PARTS_QUOTE_MARGIN_SECONDS
+		)
+			return fail(
+				`the payment quote has under ${PARTS_QUOTE_MARGIN_SECONDS} seconds left, too little to send its parts under: ask for a new one`,
 				BeignetLightningErrorCode.QuoteExpired
 			);
 		const paymentHash = unhex(row.paymentHash);
@@ -4061,6 +4190,32 @@ export class AssetLightningService {
 		let before: SentRow | undefined;
 		let written: SentRow | undefined;
 		let admitted: boolean | undefined;
+		/** A part as the row keeps it. */
+		const entry = (circuit: AssetPaymentCircuit): SentPart => ({
+			channelId: hex(circuit.channelId),
+			htlcId: circuit.htlcId.toString(),
+			assetAmount: circuit.assetAmount.toString(),
+			valueMsat: circuit.part!.valueMsat.toString(),
+			status: 'pending'
+		});
+		const sameHtlc =
+			(circuit: AssetPaymentCircuit) =>
+			(part: SentPart): boolean =>
+				part.channelId === hex(circuit.channelId) &&
+				part.htlcId === circuit.htlcId.toString();
+		/** Rewrites the parts of the try in the row, and the units they carry. */
+		const parted = (change: (parts: SentPart[]) => SentPart[]): void => {
+			const current = this.tryRow(paymentHash, written);
+			if (!current?.parts) return;
+			const next = change(current.parts);
+			this.sent.put(paymentHash, {
+				...current,
+				parts: next,
+				assetAmount: next
+					.reduce((sum, part) => sum + BigInt(part.assetAmount), 0n)
+					.toString()
+			});
+		};
 		try {
 			const result = await this.payments.payInvoice({
 				invoice: row.invoice,
@@ -4069,6 +4224,14 @@ export class AssetLightningService {
 				...(row.amountMsat === undefined
 					? {}
 					: { amountMsat: BigInt(row.amountMsat) }),
+				...(parts
+					? {
+							parts: parts.map((part) => ({
+								channelId: unhex(part.channelId),
+								valueMsat: BigInt(part.valueMsat)
+							}))
+						}
+					: {}),
 				quoteId: params.quoteId,
 				maxAssetAmount: params.maxAssetAmount,
 				// The one write that precedes the engine call: the try, the
@@ -4087,11 +4250,29 @@ export class AssetLightningService {
 						status: 'pending',
 						attempt: (before?.attempt ?? (before ? 1 : 0)) + 1,
 						handedOver: true,
-						htlcId: circuit.htlcId.toString()
+						htlcId: circuit.htlcId.toString(),
+						...(circuit.part
+							? { parts: [entry(circuit)], planned: circuit.part.planned }
+							: {})
 					};
 					this.sent.put(paymentHash, next);
 					written = next;
 				},
+				// Each later part of a payment in parts: written into the try
+				// part 1 began, before it is sent. Whether the invoice was paid
+				// was asked of part 1, in this same step.
+				onPart: (circuit: AssetPaymentCircuit): void =>
+					parted((kept) => [...kept, entry(circuit)]),
+				onPartRefused: (circuit: AssetPaymentCircuit): void =>
+					parted((kept) => kept.filter((part) => !sameHtlc(circuit)(part))),
+				onPartUnconfirmed: (circuit: AssetPaymentCircuit): void =>
+					parted((kept) =>
+						kept.map((part) =>
+							sameHtlc(circuit)(part)
+								? { ...part, recordsUnconfirmed: true as const }
+								: part
+						)
+					),
 				onAnswer: (took: boolean): void => {
 					admitted = took;
 				}
@@ -4108,7 +4289,10 @@ export class AssetLightningService {
 						JSON.stringify({
 							...answered,
 							assetAmount: result.assetAmount.toString(),
-							accepted: true
+							accepted: true,
+							...(result.stopped === undefined
+								? {}
+								: { stopped: stoppedBy(result.stopped) })
 						} satisfies SentRow)
 					);
 			});
@@ -4116,9 +4300,13 @@ export class AssetLightningService {
 			const now = this.node.getPayment(paymentHash);
 			// Whether anything of this try is with the engine: an HTLC in the
 			// channel, or a record of the payment the engine did not have, or
-			// had as failed, before.
+			// had as failed, before. A refusal the engine gave before the
+			// HTLC was sent, or at its add, is never that, though the engine
+			// may have failed its record of the payment in the same step.
 			const handed =
 				!!written &&
+				!refusedUnsent(error) &&
+				codeOf(error) !== BeignetLightningErrorCode.HtlcNotAdmitted &&
 				(admitted !== false ||
 					(!!now &&
 						now.direction === native.node.PaymentDirection.OUTGOING &&
@@ -4155,7 +4343,19 @@ export class AssetLightningService {
 					JSON.stringify({
 						...kept,
 						accepted: true,
-						...(unconfirmed ? { recordsUnconfirmed: true as const } : {})
+						...(unconfirmed ? { recordsUnconfirmed: true as const } : {}),
+						// A payment in parts sends nothing after a first part that
+						// went out this way.
+						...(kept.parts
+							? {
+									parts: kept.parts.map((part, index) =>
+										index === 0 && unconfirmed
+											? { ...part, recordsUnconfirmed: true as const }
+											: part
+									),
+									stopped: stoppedBy(error)
+								}
+							: {})
 					} satisfies SentRow)
 				);
 			});
@@ -4209,6 +4409,8 @@ export class AssetLightningService {
 			attempt: row.attempt ?? 1,
 			channelId: unhex(row.channelId),
 			...(row.htlcId === undefined ? {} : { htlcId: BigInt(row.htlcId) }),
+			parts: row.parts?.length ?? 1,
+			planned: row.planned ?? 1,
 			...(row.feeMsat === undefined ? {} : { feeMsat: BigInt(row.feeMsat) }),
 			...(row.failure === undefined ? {} : { failure: row.failure }),
 			...(row.neverSent ? { neverSent: true as const } : {}),

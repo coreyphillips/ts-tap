@@ -5,6 +5,42 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, a payment sent in parts (#166): every host sets
+  `sendInParts: true`, and `assetLightningSupport()` asks for
+  `sendInParts` among the engine's surfaces, as Beignet 0.45.0 names it,
+  so every asset HTLC the wallet sends takes the engine's path for parts.
+  `quotePayment` first tries one HTLC over every channel of every peer,
+  each priced by its own peer, as before. When none carries the payment,
+  and its invoice offers basic_mpp with a payment secret and is not the
+  peer's own under this wallet's quote, it splits the payment over the
+  asset channels of one peer: the first, by what its channels hold
+  together, whose channels carry it at the rate of its own quote. The
+  parts are the fewest, at most `MAX_ASSET_PAYMENT_PARTS` (8), within
+  each channel's slots, its carriers at the commitment feerate the engine
+  keeps, and the routes' limit, as evenly as the channels allow, under
+  one quote asked after the routes it prices (a second when a hop
+  charges a base fee; no peer gives a call more than two). Each part
+  carries the fewest units worth what its route carries
+  (`lightning.quotePartUnits`), and a quote to pay takes any units at or
+  above what its millisatoshis come to, rounded down. The quote's view
+  has `parts`, `channelIds` and `carrierMsat`.
+  `payInvoice` starts a split only with 20 seconds of its quote left,
+  checks every part before the first is sent, sends each part once, and
+  resolves `pending` with the parts sent when a later part is refused.
+  The payment's record lists its `parts`, `planned` and `stopped`,
+  completes at the first part that settles, fails once no part can
+  settle, and is said in one `payment` event with `parts`; `payment()`
+  has `parts` and `planned`. `paymentLimits()` gives what the best peer's
+  channels hold together, with `sendPeer`. A channel's refusal at the add
+  rejects with the new `ERR_BEIGNET_LN_HTLC_NOT_ADMITTED`, among
+  `ASSET_PAYMENT_REFUSALS`, and a send reads back its own HTLC only. A
+  primary takes several HTLCs under one quote to pay: each part valued at
+  what its units are worth at the ask, at most the face, refused unless
+  that covers what it forwards and reserved at that, at most 8 a quote;
+  the quote's price counts the peer's channels' units together, and
+  `maxUnitsIn` the units its parts reserved where they pass its fill. The
+  Lightning regtest's step 13 has alice pay a Bitcoin invoice of carol's
+  in two parts over two asset channels with the primary.
 - Asset Lightning, an asset invoice paid in parts (#165): every host sets
   `receiveInParts: true`, so the engine collects the HTLCs that pay an
   asset invoice in parts from the quote's peer and settles them together,

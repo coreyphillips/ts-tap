@@ -411,7 +411,17 @@ export interface IAuxiliaryFundingSigned {
 export interface IAuxiliaryPaymentHtlc {
 	channelId: Buffer;
 	htlcId: bigint;
+	/**
+	 * What the HTLC is worth to the payment: for a host that sets
+	 * `sendInParts`, what its route's final hop receives.
+	 */
 	amountMsat: bigint;
+	/** For a host that sets `sendInParts`: what its route asked its first hop to carry. */
+	routeAmountMsat?: bigint;
+	/** For a host that sets `sendInParts`: the carrier it went out with. */
+	wireAmountMsat?: bigint;
+	/** For a host that sets `sendInParts`: set once it ended without paying. */
+	failed?: true;
 	/** The HTLC as its channel holds it, while it is in flight there. */
 	htlc?: IAuxiliaryChannelHtlc;
 }
@@ -557,6 +567,15 @@ export interface IAuxiliaryChannelConfig {
 	 * Left out, the engine fails back every part.
 	 */
 	receiveInParts?: boolean;
+	/**
+	 * Every asset HTLC the host sends takes the engine's path for parts, a
+	 * payment of one HTLC as a set of one: the host may send a payment as
+	 * several HTLCs over the asset channels of one peer, each its own
+	 * `sendPaymentToRoute` declaring the payment's total, and the engine
+	 * keeps one record of them, complete at the first that settles. A
+	 * channel's refusal at the add is thrown (`ASSET_HTLC_NOT_ADMITTED`).
+	 */
+	sendInParts?: boolean;
 	openingCsvPolicy?(peerPubkey: string): IAuxiliaryOpeningCsvPolicy | undefined;
 	allowLegacyHtlcSignatures?(peerPubkey: string): boolean;
 	provider: IChannelAuxiliaryProvider;
@@ -830,7 +849,8 @@ export const REQUIRED_SURFACES = [
 	'onFundingSigned',
 	'abandonAuxiliaryOpen',
 	'createInvoice:assetInvoice',
-	'receiveInParts'
+	'receiveInParts',
+	'sendInParts'
 ] as const;
 
 /**
@@ -1073,8 +1093,23 @@ const carriesRecords = (live: unknown, sent: CustomRecords): boolean => {
 	return true;
 };
 
+/** The refusals of `sendAssetPayment` given before anything was recorded or sent. */
+const UNSENT = new WeakSet<object>();
+const unsent = (error: TapError): TapError => {
+	UNSENT.add(error);
+	return error;
+};
 /**
- * Sends one asset HTLC along `route`. The asset records travel in the
+ * Whether `error` is a refusal of `sendAssetPayment` given before anything
+ * of the HTLC was sent: its reservation can be let go of.
+ */
+export const refusedUnsent = (error: unknown): boolean =>
+	typeof error === 'object' && error !== null && UNSENT.has(error);
+
+/**
+ * Sends one asset HTLC along `route`: a payment of one HTLC, or one part
+ * of a payment in parts, which declares the payment's total in
+ * `totalMsat` above what its route delivers. The asset records travel in the
  * trailing options object of `sendPaymentToRoute`, the one convention of an
  * engine that states `sendPaymentToRoute:assetPayment`. An engine that
  * does not state it is not handed the payment at all: handed the records in
@@ -1094,7 +1129,10 @@ const carriesRecords = (live: unknown, sent: CustomRecords): boolean => {
  * A wallet's spending limits can refuse the payment before anything is
  * recorded or sent. That is `SpendingLimit`. A node that already has as
  * many asset HTLCs of its own open on the channel as it offers at once
- * refuses it the same way: that is `HtlcLimit`.
+ * refuses it the same way: that is `HtlcLimit`. A channel that does not
+ * take the HTLC at its add is `HtlcNotAdmitted`, and an HTLC id taken by
+ * another HTLC first is `Payment`: nothing of the HTLC was sent either
+ * way. Each such refusal is told by `refusedUnsent`.
  */
 export const sendAssetPayment = (
 	node: IAssetNode,
@@ -1130,31 +1168,39 @@ export const sendAssetPayment = (
 				details: typeof reason === 'string' ? { reason } : {}
 			};
 			if (reason === 'SERVICE_DRAINING')
-				throw new TapError(
-					BeignetLightningErrorCode.ServiceDraining,
-					`the node is shutting down or draining and takes no new payments: ${said}`,
-					more
+				throw unsent(
+					new TapError(
+						BeignetLightningErrorCode.ServiceDraining,
+						`the node is shutting down or draining and takes no new payments: ${said}`,
+						more
+					)
 				);
 			if (reason === undefined || reason === 'SPENDING_LIMIT_EXCEEDED')
-				throw new TapError(
-					BeignetLightningErrorCode.SpendingLimit,
-					`the wallet's spending limits refused the payment: ${said}`,
-					more
+				throw unsent(
+					new TapError(
+						BeignetLightningErrorCode.SpendingLimit,
+						`the wallet's spending limits refused the payment: ${said}`,
+						more
+					)
 				);
-			throw new TapError(
-				BeignetLightningErrorCode.Payment,
-				`the node refused the payment before anything was sent: ${said}`,
-				more
+			throw unsent(
+				new TapError(
+					BeignetLightningErrorCode.Payment,
+					`the node refused the payment before anything was sent: ${said}`,
+					more
+				)
 			);
 		}
 		// Two more refusals of the engine's, each before anything is
 		// recorded or sent.
 		const told = error instanceof Error ? error.message : String(error);
 		if (engineCode(error) === 'ASSET_PAYMENT_UNSUPPORTED')
-			throw new TapError(
-				BeignetLightningErrorCode.PaymentUnsupported,
-				`the node does not send this as an asset payment: ${told}`,
-				{ cause: error }
+			throw unsent(
+				new TapError(
+					BeignetLightningErrorCode.PaymentUnsupported,
+					`the node does not send this as an asset payment: ${told}`,
+					{ cause: error }
+				)
 			);
 		if (engineCode(error) === 'ASSET_OUTCOMES_UNDELIVERED') {
 			let held: number | undefined;
@@ -1165,44 +1211,81 @@ export const sendAssetPayment = (
 			} catch {
 				// The refusal stands without the count.
 			}
-			throw new TapError(
-				BeignetLightningErrorCode.OutcomesUndelivered,
-				`the channel holds ends of earlier asset HTLCs that this wallet has not taken, and the node sends no further one until it has: ${told}`,
-				{
-					cause: error,
-					details: typeof held === 'number' ? { undeliveredOutcomes: held } : {}
-				}
+			throw unsent(
+				new TapError(
+					BeignetLightningErrorCode.OutcomesUndelivered,
+					`the channel holds ends of earlier asset HTLCs that this wallet has not taken, and the node sends no further one until it has: ${told}`,
+					{
+						cause: error,
+						details:
+							typeof held === 'number' ? { undeliveredOutcomes: held } : {}
+					}
+				)
 			);
 		}
+		if (engineCode(error) === 'ASSET_HTLC_NOT_ADMITTED')
+			throw unsent(
+				new TapError(
+					BeignetLightningErrorCode.HtlcNotAdmitted,
+					`the channel did not take the HTLC, and nothing of it was sent: ${told}`,
+					{
+						cause: error,
+						details: {
+							channelId: request.assetPayment.channelId.toString('hex'),
+							reason: told
+						}
+					}
+				)
+			);
+		// The HTLC id the records were made for was taken by another HTLC
+		// before this one was added: nothing of it was recorded or sent.
+		if (engineCode(error) === 'ASSET_PAYMENT_CIRCUIT_CHANGED')
+			throw unsent(
+				new TapError(
+					BeignetLightningErrorCode.Payment,
+					`the payment was not sent: the channel gave the HTLC id it was prepared for to another HTLC first: ${told}`,
+					{
+						cause: error,
+						details: {
+							channelId: request.assetPayment.channelId.toString('hex')
+						}
+					}
+				)
+			);
 		if (engineCode(error) === 'ASSET_HTLC_LIMIT_REACHED') {
 			// The node states its limit, and how many it has open, in its
 			// sentence alone.
 			const most = /no more than (\d+) at once/.exec(told);
 			const open = /has (\d+) asset HTLCs/.exec(told);
-			throw new TapError(
-				BeignetLightningErrorCode.HtlcLimit,
-				`the node has as many asset HTLCs of its own open on the channel as it offers at once, and sends no further one until one of them has ended: ${told}`,
-				{
-					cause: error,
-					details: {
-						...(most ? { maxHtlcs: Number(most[1]) } : {}),
-						...(open ? { pendingHtlcs: Number(open[1]) } : {})
+			throw unsent(
+				new TapError(
+					BeignetLightningErrorCode.HtlcLimit,
+					`the node has as many asset HTLCs of its own open on the channel as it offers at once, and sends no further one until one of them has ended: ${told}`,
+					{
+						cause: error,
+						details: {
+							...(most ? { maxHtlcs: Number(most[1]) } : {}),
+							...(open ? { pendingHtlcs: Number(open[1]) } : {})
+						}
 					}
-				}
+				)
 			);
 		}
 		throw error;
 	}
 	if (payment.status === native.node.PaymentStatus.FAILED) return payment;
+	// Only this call's own HTLC: the other parts of a payment in parts carry
+	// records of their own.
+	const own = request.assetPayment;
 	const wrong = (
 		node.getAuxiliaryPaymentHtlcs?.(request.paymentHash) ?? []
 	).find(
 		(item) =>
 			item.htlc !== undefined &&
-			!carriesRecords(
-				item.htlc.customRecords,
-				request.assetPayment.customRecords
-			)
+			Buffer.from(item.channelId).equals(own.channelId) &&
+			(own.expectedHtlcId === undefined ||
+				item.htlcId === own.expectedHtlcId) &&
+			!carriesRecords(item.htlc.customRecords, own.customRecords)
 	);
 	if (wrong)
 		throw new TapError(
