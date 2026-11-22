@@ -24,6 +24,7 @@ import {
 import {
 	codeOf,
 	ENGINE_API,
+	engineStatesItsOwnContract,
 	fakeBackend,
 	fakeChannel,
 	fakeNode,
@@ -1238,6 +1239,17 @@ describe('a host that forwards', () => {
 		expect(codeOf(() => hosted({ fixedOutputFees: undefined }))).to.equal(
 			'ERR_BEIGNET_LN_INVALID'
 		);
+		const { host } = hosted();
+		expect(typeof host.attachment.auxiliaryChannels.prepareForward).to.equal(
+			'function'
+		);
+		expect(
+			typeof host.attachment.auxiliaryChannels.onForwardLegResolved
+		).to.equal('function');
+	});
+
+	it('makes no host that forwards on an engine whose surfaces do not name prepareForward', function (this: Mocha.Context): void {
+		if (engineStatesItsOwnContract()) this.skip();
 		ENGINE_API.surfaces.splice(
 			ENGINE_API.surfaces.indexOf('prepareForward'),
 			1
@@ -1247,13 +1259,6 @@ describe('a host that forwards', () => {
 		} finally {
 			ENGINE_API.surfaces.push('prepareForward');
 		}
-		const { host } = hosted();
-		expect(typeof host.attachment.auxiliaryChannels.prepareForward).to.equal(
-			'function'
-		);
-		expect(
-			typeof host.attachment.auxiliaryChannels.onForwardLegResolved
-		).to.equal('function');
 	});
 
 	it('starts a primary only with forwarding and its policy, and takes new forwards only while one runs', () => {

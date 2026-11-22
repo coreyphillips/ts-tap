@@ -9,7 +9,9 @@
  * stablecoin is: tapd verifies the grouped proofs after its force close.
  * Step 11 puts a primary between alice and bob, a node that converts
  * between bitcoin and the asset for them at its application's rate, with a
- * third wallet, carol, on an ordinary channel for the bitcoin side.
+ * third wallet, carol, on an ordinary channel for the bitcoin side. Bob then
+ * holds an ordinary channel as well, and his asset invoices still carry only
+ * their quote's hint.
  *
  * Run it with `npm run regtest:lightning`. The engine is the one
  * `scripts/regtest-lightning.sh` puts in place: the tarball named in
@@ -1207,9 +1209,12 @@ const payBitcoin = async (
  * the wallets behind it, at the rate its application gives. Alice and bob
  * each hold an asset channel with it, and carol an ordinary one. Each of the
  * three directions settles at its quote's rate, with every side's units and
- * Bitcoin moved as the quote says; a second payment under one quote and a
- * quote past its expiry are refused. The asset channels are then closed, so
- * that every unit is on the chain again.
+ * Bitcoin moved as the quote says. Bob then opens an ordinary channel with
+ * alice: an asset invoice of his carries its quote's hint alone and offers
+ * no basic_mpp, and is paid through that hint with Bitcoin and with units. A
+ * second payment under one quote and a quote past its expiry are refused.
+ * The asset channels are then closed, so that every unit is on the chain
+ * again.
  */
 const primaryStep = async (
 	alice: Host,
@@ -1507,6 +1512,100 @@ const primaryStep = async (
 			bobMsat: carrierOut
 		});
 	}
+	// A wallet that also holds an ordinary channel: bob opens one with
+	// alice. The asset invoices he makes carry their quote's hint alone and
+	// offer no basic_mpp, and carol pays one with Bitcoin and alice one with
+	// units, each through that hint: nothing moves on his ordinary channel.
+	{
+		await connect(bob, alice);
+		const bobOrdinary = await timed('open, bob to alice, ordinary', () =>
+			openOrdinary(bob, alice, 1_000_000n, 400_000_000n)
+		);
+		const onOrdinary = (): bigint[] =>
+			[bob, alice].map((host) => msatOn(host, bobOrdinary));
+		const atOpen = onOrdinary();
+		/** Bob's invoice for `units`, checked to carry only its quote's hint and no basic_mpp. */
+		const throughQuote = async (
+			units: bigint
+		): Promise<Awaited<ReturnType<Service['createInvoice']>>> => {
+			const { quote, invoice } = await bobInvoice(units);
+			const alias = Buffer.alloc(8);
+			alias.writeBigUInt64BE(rfq.quoteIdToScid(quote.quoteId));
+			const decoded = native.invoice.decode(invoice.bolt11);
+			assert.deepEqual(
+				(decoded.routingHints ?? []).map((hint) =>
+					hint.map(
+						(hop) =>
+							`${hop.pubkey.toString('hex')}/${hop.shortChannelId.toString('hex')}`
+					)
+				),
+				[[`${primary.node.getNodeId()}/${alias.toString('hex')}`]],
+				"bob's asset invoice carries a hint besides its quote's"
+			);
+			assert.equal(
+				decoded.featureBits?.hasFeature(native.features.Feature.BASIC_MPP) ??
+					false,
+				false,
+				"bob's asset invoice offers basic_mpp"
+			);
+			return invoice;
+		};
+		// Bitcoin in, asset out.
+		{
+			const before = balances();
+			const invoice = await throughQuote(30n);
+			assert.equal(await payBitcoin(carol, invoice.bolt11), 'complete');
+			await bobPaid(invoice.paymentHash, 30n);
+			await settled();
+			assert.deepEqual(moved(before), {
+				primaryUnitsOut: -30n,
+				bobUnits: 30n,
+				primaryMsatOut: -carrierOut,
+				bobMsat: carrierOut,
+				carolMsat: -invoice.milliSatoshi,
+				primaryMsatOrdinary: invoice.milliSatoshi
+			});
+		}
+		// Asset in, asset out.
+		{
+			const before = balances();
+			const invoice = await throughQuote(30n);
+			const priced = await alice.service.quotePayment({
+				invoice: invoice.bolt11,
+				asset: named,
+				channelId: into.channelId
+			});
+			await alice.service.payInvoice({
+				quoteId: priced.quoteId,
+				maxAssetAmount: priced.assetAmount
+			});
+			await until(
+				"alice's payment to bob through his quote's hint",
+				() => alice.service.payment(invoice.paymentHash)?.status !== 'pending'
+			);
+			assert.equal(
+				alice.service.payment(invoice.paymentHash)?.status,
+				'complete'
+			);
+			await bobPaid(invoice.paymentHash, 30n);
+			await settled();
+			assert.deepEqual(moved(before), {
+				aliceUnits: -priced.assetAmount,
+				primaryUnitsIn: priced.assetAmount,
+				primaryUnitsOut: -30n,
+				bobUnits: 30n,
+				aliceMsat: -carrierIn,
+				primaryMsatIn: carrierIn,
+				primaryMsatOut: -carrierOut,
+				bobMsat: carrierOut
+			});
+		}
+		assert.deepEqual(
+			onOrdinary(),
+			atOpen,
+			"a payment of bob's asset invoices moved Bitcoin on his ordinary channel"
+		);
+	}
 	// A second payment under one quote. A wallet makes one invoice under a
 	// quote and refuses a second, so no payer is given two. A second HTLC
 	// under a quote the primary already spent, which only a payer that
@@ -1575,7 +1674,7 @@ const primaryStep = async (
 	await verifiedByTapd(primary, assetId);
 	assert.equal(await assetBalance(carol, assetId), 0n);
 	console.log(
-		'11. A primary between alice and bob converted at its quotes in all three directions, refused an expired quote (and bob refused a second invoice under one quote), and gave every unit back on the chain.'
+		"11. A primary between alice and bob converted at its quotes in all three directions, forwarded to bob through his quote's hint, the only one in his asset invoices though he also held an ordinary channel, refused an expired quote (and bob refused a second invoice under one quote), and gave every unit back on the chain."
 	);
 	return { primary, carol };
 };

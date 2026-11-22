@@ -1,8 +1,8 @@
 # Using Taproot Assets with Beignet
 
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
-is built and tested on Beignet 0.41.0, accepts any Beignet from 0.41.0 up to
-but not including 0.45.0 as its peer, and uses the public APIs of `ts-tap`.
+is built and tested on Beignet 0.45.0, accepts any Beignet from 0.45.0 up to
+but not including 0.46.0 as its peer, and uses the public APIs of `ts-tap`.
 Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core
 library's `src/` imports Node built-ins, and the adapter loads none beyond
@@ -417,7 +417,7 @@ which is more than 1,000 sats where the output also carries the wallet's
 Bitcoin, as the sweep of a channel closed by force does.
 
 Three chain calls work around Beignet behaviour first met in 0.36.1, pass
-the adapter's tests unchanged on 0.41.0, and are marked in
+the adapter's tests unchanged on 0.45.0, and are marked in
 `packages/beignet/src/chain.ts`: the tip height comes from
 `subscribeToHeader()`, which registers a header subscription; script hash
 queries pass placeholder address rows; and the merkle response is accepted in
@@ -656,7 +656,9 @@ Beignet subpath (`beignet/lightning`, from one module).
   present. Nothing is concluded from the shape of a function. It never
   throws. On an engine that states no contract, which is every release up
   to 0.42.0, `supported` is false and `createAssetLightningHost` refuses
-  with `ERR_BEIGNET_LN_UNSUPPORTED`.
+  with `ERR_BEIGNET_LN_UNSUPPORTED`. The same holds for an engine whose
+  surfaces do not name `createInvoice:assetInvoice`, the asset invoice
+  every invoice of the wallet is made as.
 - `lightningStore(backend, prefix)` is the library's Lightning store over an
   extension's rows in the node's database: `backend` has the shape of the
   engine's `IExtensionStorage`. Every key is written under `prefix`, a
@@ -1131,6 +1133,21 @@ accepts, a throw refuses, and `undefined` says the HTLC is none of the
 wallet's asset business, which the engine then treats as it would with no
 provider. While its rows cannot be read the hook refuses every HTLC, and
 while the service is not running it refuses the ones that are its business.
+
+`createInvoice` asks the engine for an asset invoice (`assetInvoice: {}`)
+whose one routing hint is its quote's: the peer, the quote's alias as the
+short channel id, and the peer's terms for the channel. The engine adds no
+hint of the wallet's ordinary channels to such an invoice, and offers
+basic_mpp on it only where it collects the parts of an asset payment, which
+this wallet does not ask of it. The invoice names one way in, through the
+peer that gave the quote, whatever other channels the wallet holds, and a
+payer pays it with one HTLC. The engine refuses an asset invoice before it
+keeps anything of it, and `createInvoice` then rejects with
+`ERR_BEIGNET_LN_UNSUPPORTED` when the node makes no asset invoice (the
+engine's `ASSET_INVOICE_UNSUPPORTED`), and with `ERR_BEIGNET_LN_PAYMENT`
+for any other refusal, such as a hint the node does not take
+(`ASSET_INVOICE_INVALID`). The engine's error is the `cause`, the option it
+names is in `details.option`, and the quote stays usable.
 
 An invoice is for an amount of the asset, and its face in millisatoshis is
 that amount at the rate the peer gave. The peer names the rate, so the

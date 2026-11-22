@@ -3,7 +3,9 @@ import { expect } from 'chai';
 import { lightning, rfq } from 'ts-tap';
 import type * as entry from '../src/lightning';
 import {
+	auxiliaryInvoiceError,
 	fakeChannel,
+	fakeOrdinaryChannel,
 	FUNDED_ASSET,
 	KEY,
 	peerInvoice,
@@ -27,6 +29,21 @@ const COARSE: rfq.FixedPoint = { coefficient: 12_500_005_000_000n, scale: 0 };
 /** Lets what was put off until after an engine hook run. */
 const settle = async (): Promise<void> => {
 	for (let i = 0; i < 5; i++) await tick();
+};
+const { Feature } = native.features;
+/** Each routing hint of an invoice, as `node/short channel id` of each hop. */
+const hopsOf = (hints: native.invoice.IRoutingHintHop[][] = []): string[][] =>
+	hints.map((hint) =>
+		hint.map(
+			(hop) =>
+				`${hop.pubkey.toString('hex')}/${hop.shortChannelId.toString('hex')}`
+		)
+	);
+/** The short channel id of a quote's alias, in hex. */
+const aliasOf = (quoteId: Buffer): string => {
+	const scid = Buffer.alloc(8);
+	scid.writeBigUInt64BE(rfq.quoteIdToScid(quoteId));
+	return scid.toString('hex');
 };
 
 /**
@@ -652,6 +669,75 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			});
 		});
 
+		it("carries only its quote's hint and offers no basic_mpp on a wallet that also holds an ordinary channel, and is paid through that hint", async () => {
+			const made = ready();
+			const scid = Buffer.alloc(8, 0x22);
+			const ordinary = fakeOrdinaryChannel(2, PEER, scid);
+			made.node.channels.push(ordinary);
+			// An ordinary invoice of the node has the channel's hint, and
+			// offers basic_mpp.
+			const create = made.node.createInvoice as (
+				params: Record<string, unknown>
+			) => { bolt11: string };
+			const plain = native.invoice.decode(
+				create({ amountMsat: 1_000n, description: 'Bitcoin' }).bolt11
+			);
+			expect(hopsOf(plain.routingHints)).to.deep.equal([
+				[`${PEER}/${scid.toString('hex')}`]
+			]);
+			expect(plain.featureBits?.hasFeature(Feature.BASIC_MPP)).to.equal(true);
+			// The asset invoice has the quote's hint alone, and no basic_mpp.
+			const { quote, invoice } = await invoiced(made);
+			const decoded = native.invoice.decode(invoice.bolt11);
+			expect(hopsOf(decoded.routingHints)).to.deep.equal([
+				[`${PEER}/${aliasOf(quote.quoteId)}`]
+			]);
+			const features = decoded.featureBits!;
+			expect(features.hasFeature(Feature.BASIC_MPP)).to.equal(false);
+			expect(features.isCompulsory(Feature.TLV_ONION)).to.equal(true);
+			expect(features.isCompulsory(Feature.PAYMENT_SECRET)).to.equal(true);
+			// The ordinary channel is none of the wallet's asset channels.
+			expect(
+				made.service.channels().map((channel) => channel.channelId)
+			).to.deep.equal([made.channel.info.channelId]);
+			// Bitcoin over the ordinary channel does not settle the invoice;
+			// the asset HTLC over the quote's channel does.
+			expect(() =>
+				made.node.receiveHtlc(ordinary, {
+					paymentHash: invoice.paymentHash,
+					wireAmountMsat: invoice.milliSatoshi
+				})
+			).to.throw('never with Bitcoin');
+			const { htlcId } = made.pays(invoice, quote.quoteId, 250n);
+			made.node.settleReceived(made.channel, htlcId);
+			await settle();
+			expect(made.service.invoices()[0]).to.include({
+				status: 'paid',
+				receivedAssetAmount: 250n
+			});
+		});
+
+		it('is asked of the engine as an asset invoice, with the hint of its quote and no other option', async () => {
+			const made = ready();
+			const { quote, invoice } = await invoiced(made);
+			expect(made.node.invoiceCalls).to.have.length(1);
+			const [asked] = made.node.invoiceCalls;
+			expect(Object.keys(asked).sort()).to.deep.equal([
+				'amountMsat',
+				'assetInvoice',
+				'description',
+				'expiry',
+				'extraRoutingHints',
+				'minFinalCltvExpiry'
+			]);
+			// The field alone, with no inParts in it.
+			expect(asked.assetInvoice).to.deep.equal({});
+			expect(asked.amountMsat).to.equal(invoice.milliSatoshi);
+			expect(
+				hopsOf(asked.extraRoutingHints as native.invoice.IRoutingHintHop[][])
+			).to.deep.equal([[`${PEER}/${aliasOf(quote.quoteId)}`]]);
+		});
+
 		it('reads paid with the units the HTLC brought, beside the amount invoiced', async () => {
 			const made = ready(ROUNDING);
 			const { quote, invoice } = await invoiced(made);
@@ -812,6 +898,77 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				status: 'open',
 				receivedAssetAmount: 0n
 			});
+		});
+	});
+
+	describe('an asset invoice the engine refuses', () => {
+		type Refusal = {
+			code?: string;
+			message?: string;
+			cause?: unknown;
+			details?: Record<string, unknown>;
+		};
+		/**
+		 * The wallet asks for an invoice under a quote of the peer, and the
+		 * engine throws `error` in place of making it. Returns what the
+		 * wallet rejected with, and the quote.
+		 */
+		const refusedWith = async (
+			made: Made,
+			error: unknown
+		): Promise<{ said: Refusal; quoteId: Buffer }> => {
+			const { quoteId } = await made.service.quoteInvoice({
+				asset: { assetId: FUNDED_ASSET },
+				amount: 250n
+			});
+			const create = made.node.createInvoice;
+			made.node.createInvoice = (): never => {
+				throw error;
+			};
+			let said: Refusal = {};
+			try {
+				await made.service.createInvoice({ quoteId });
+			} catch (thrown) {
+				said = thrown as Refusal;
+			} finally {
+				made.node.createInvoice = create;
+			}
+			return { said, quoteId };
+		};
+
+		for (const [engine, option, code] of [
+			[
+				'ASSET_INVOICE_UNSUPPORTED',
+				'assetInvoice',
+				'ERR_BEIGNET_LN_UNSUPPORTED'
+			],
+			['ASSET_INVOICE_INVALID', 'extraRoutingHints', 'ERR_BEIGNET_LN_PAYMENT'],
+			// A code this adapter does not know is still the engine's refusal.
+			['ASSET_INVOICE_DECLINED', 'assetInvoice', 'ERR_BEIGNET_LN_PAYMENT']
+		] as const)
+			it(`is ${code} for the engine's ${engine}, with the engine's error and the option it names, and the quote makes the invoice after`, async () => {
+				const made = ready();
+				const error = auxiliaryInvoiceError(engine, option, 'Not made');
+				const { said, quoteId } = await refusedWith(made, error);
+				expect(said.code).to.equal(code);
+				expect(said.cause).to.equal(error);
+				expect(said.details).to.deep.equal({ option });
+				expect(said.message).to.include(`Not made (${option})`);
+				expect(made.node.invoices.size).to.equal(0);
+				expect(made.service.invoices()).to.deep.equal([]);
+				const invoice = await made.service.createInvoice({ quoteId });
+				expect(invoice.assetAmount).to.equal(250n);
+				expect(made.service.invoices()).to.have.length(1);
+			});
+
+		it('passes on as it is an error of the engine that is no AuxiliaryInvoiceError, whatever its code', async () => {
+			const made = ready();
+			const error = Object.assign(new Error('the engine is going away'), {
+				code: 'ASSET_INVOICE_INVALID',
+				option: 'extraRoutingHints'
+			});
+			const { said } = await refusedWith(made, error);
+			expect(said).to.equal(error);
 		});
 	});
 });

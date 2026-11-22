@@ -157,7 +157,8 @@ export const ENGINE_API: { version: number; surfaces: string[] } = {
 		'onFundingSigned',
 		'abandonAuxiliaryOpen',
 		'IChannelInfo.auxiliary',
-		'setAuxiliaryPaymentGate'
+		'setAuxiliaryPaymentGate',
+		'createInvoice:assetInvoice'
 	]
 };
 
@@ -250,6 +251,44 @@ export const fakeChannel = (
 	};
 	return channel;
 };
+
+/**
+ * An ordinary channel of the fake node: no asset state, and the short
+ * channel id `scid` the peer forwards to this node by. The engine lists it
+ * with the asset channels and gives no asset view of it.
+ */
+export const fakeOrdinaryChannel = (
+	seed: number,
+	peer: string,
+	scid: Buffer = Buffer.alloc(8, seed)
+): FakeChannel => {
+	const channel = fakeChannelParts(
+		seed,
+		peer,
+		'NORMAL',
+		0n,
+		Buffer.alloc(32, seed),
+		Buffer.alloc(32, seed + 100)
+	);
+	channel.state.shortChannelId = scid;
+	return channel;
+};
+
+/**
+ * A refusal of an asset invoice as the engine throws one: an
+ * `AuxiliaryInvoiceError`, with its code and the option of `createInvoice`
+ * it concerns.
+ */
+export const auxiliaryInvoiceError = (
+	code: string,
+	option: string,
+	message: string
+): Error =>
+	Object.assign(new Error(`${message} (${option})`), {
+		name: 'AuxiliaryInvoiceError',
+		code,
+		option
+	});
 
 const fakeChannelParts = (
 	seed: number,
@@ -383,6 +422,8 @@ export interface FakeNode {
 	hooks?: IAuxiliaryChannelConfig;
 	/** Every call of `sendPaymentToRoute`, as it was made. */
 	sends: unknown[][];
+	/** What each call of `createInvoice` was given. */
+	invoiceCalls: Record<string, unknown>[];
 	getPayment: (hash: Buffer) => unknown;
 	/** The invoices the engine made, by payment hash. It keeps them, expired or not. */
 	invoices: Map<string, FakeInvoice>;
@@ -437,6 +478,26 @@ export interface FakeNode {
 /** The private key of `KEY`, the generator point: what signs a test invoice. */
 const ONE = Buffer.from('00'.repeat(31) + '01', 'hex');
 
+/**
+ * The hop of an ordinary channel's hint, as the engine writes it: the peer,
+ * the short channel id it forwards to this node by, and the peer's terms for
+ * the channel when it sent them, the node's own (no fee, a delta of 40)
+ * otherwise.
+ */
+const ordinaryHint = (channel: FakeChannel): native.invoice.IRoutingHintHop => {
+	const terms = channel.state.remoteForwardingPolicy as
+		| Omit<native.invoice.IRoutingHintHop, 'pubkey' | 'shortChannelId'>
+		| null
+		| undefined;
+	return {
+		pubkey: Buffer.from(channel.info.peerPubkey, 'hex'),
+		shortChannelId: channel.state.shortChannelId as Buffer,
+		feeBaseMsat: terms?.feeBaseMsat ?? 0,
+		feeProportionalMillionths: terms?.feeProportionalMillionths ?? 0,
+		cltvExpiryDelta: terms?.cltvExpiryDelta ?? 40
+	};
+};
+
 /** How long the engine keeps the record of a payment that ended, in seconds. */
 const ENDED_PAYMENT_TTL = 86_400n;
 
@@ -477,6 +538,7 @@ export const fakeNode = (
 		payments: new Map<string, unknown>(),
 		closed: [] as unknown[][],
 		sends: [] as unknown[][],
+		invoiceCalls: [] as Record<string, unknown>[],
 		invoices: new Map<string, FakeInvoice>(),
 		answer: 'take',
 		receiveHtlc: (channel, htlc) => {
@@ -613,8 +675,11 @@ export const fakeNode = (
 		},
 		getPeerCustomRecords: (peer: string): Map<bigint, Buffer> =>
 			node.peers.find((item) => item.pubkey === peer)?.records ?? new Map(),
+		// As the engine: no asset view of an ordinary channel.
 		getAuxiliaryChannelInfo: (id: Buffer): unknown =>
-			node.channels.find((c) => c.info.channelId.equals(id))?.info,
+			node.channels.find(
+				(c) => c.info.channelId.equals(id) && c.state.auxiliaryState
+			)?.info,
 		getAuxiliaryHtlcMode: (peer: string): string => {
 			if (!node.peers.some((item) => item.pubkey === peer))
 				throw new Error('peer is not connected');
@@ -693,8 +758,46 @@ export const fakeNode = (
 			description?: string;
 			expiry?: number;
 			minFinalCltvExpiry?: number;
-			extraRoutingHints?: never;
+			extraRoutingHints?: native.invoice.IRoutingHintHop[][];
+			assetInvoice?: unknown;
 		}): unknown => {
+			node.invoiceCalls.push({ ...params });
+			const { Feature, FeatureFlags } = native.features;
+			// An object makes an asset invoice; left out, null or false, the
+			// invoice is made as any other.
+			const assetInvoice =
+				params.assetInvoice !== undefined &&
+				params.assetInvoice !== null &&
+				params.assetInvoice !== false;
+			// A node whose host collects the parts of an asset payment
+			// (receiveInParts) offers basic_mpp by a rule this fake does not
+			// play.
+			const hooks = node.hooks as unknown as
+				{ receiveInParts?: unknown } | undefined;
+			if (assetInvoice && hooks?.receiveInParts === true) unreached();
+			// As the engine: an ordinary invoice has a hint for each ordinary
+			// channel that takes HTLCs, and an asset invoice only the hints
+			// it is given.
+			const routingHints = [
+				...(assetInvoice
+					? []
+					: node.channels
+							.filter(
+								(channel) =>
+									!channel.state.auxiliaryState &&
+									channel.info.state === 'NORMAL' &&
+									Buffer.isBuffer(channel.state.shortChannelId)
+							)
+							.map((channel) => [ordinaryHint(channel)])),
+				...(params.extraRoutingHints ?? [])
+			];
+			// TLV onion and payment secret required, and basic_mpp offered on
+			// an ordinary invoice. An asset invoice offers it only where the
+			// node collects its parts, which this one does not.
+			const featureBits = FeatureFlags.empty();
+			featureBits.setCompulsory(Feature.TLV_ONION);
+			featureBits.setCompulsory(Feature.PAYMENT_SECRET);
+			if (!assetInvoice) featureBits.setOptional(Feature.BASIC_MPP);
 			const preimage = Buffer.alloc(32, 0xa0 + ++made);
 			const paymentHash = createHash('sha256').update(preimage).digest();
 			const paymentSecret = Buffer.alloc(32, 7);
@@ -707,7 +810,8 @@ export const fakeNode = (
 				description: params.description ?? '',
 				expiry: params.expiry ?? 3600,
 				minFinalCltvExpiry: params.minFinalCltvExpiry ?? 18,
-				routingHints: params.extraRoutingHints,
+				routingHints: routingHints.length ? routingHints : undefined,
+				featureBits,
 				privateKey: ONE
 			});
 			node.invoices.set(paymentHash.toString('hex'), {
