@@ -1169,6 +1169,21 @@ for any other refusal, such as a hint the node does not take
 (`ASSET_INVOICE_INVALID`). The engine's error is the `cause`, the option it
 names is in `details.option`, and the quote stays usable.
 
+The hint's terms are the peer's own for the channel the payment comes in
+by: those of the latest channel_update the peer sent for it, which the
+engine keeps with the channel, as tapd names a channel's inbound policy in
+the hint of its asset invoices. Where the wallet holds none, the hint names
+lnd's defaults (`ASSET_HINT_DEFAULT_TERMS`): a base fee of 1,000 msat,
+1 ppm and a CLTV delta of 80, the terms Lightning Labs peers keep unless
+their operator changes them. A payer that takes less from the hint than the
+peer forwards at is refused at the peer: one that pays with one HTLC learns
+the peer's terms from the refusal and tries again, but one that splits the
+payment has every part refused at once, and the payment fails. A peer that
+forwards for less than the hint names keeps the difference, at most about a
+sat and a millionth of the amount a part, and a CLTV delta above the peer's
+own only lengthens the payment's lock by those blocks. The delta is never
+under 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`), whatever the peer's terms say.
+
 An invoice is for an amount of the asset, and its face in millisatoshis is
 that amount at the rate the peer gave. The peer names the rate, so the
 wallet holds it to the amount:
@@ -1585,7 +1600,11 @@ const service = host.start(adapter, {
   policy (`setChannelPolicy`) for its asset channels, and a forward with
   an asset leg needs a delta of at least 40 blocks: the hint of a wallet's
   asset invoice names at least 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`),
-  whatever its peer's policy says.
+  whatever its peer's policy says. A wallet names the policy in its hint
+  once it holds the channel_update the primary's node sends it for the
+  channel, and lnd's defaults (`ASSET_HINT_DEFAULT_TERMS`) while it holds
+  none, so a payer then pays a primary that forwards for less a little more
+  than it asks.
 - The end of each leg comes to `onEvent` as `{ type: 'forward', ... }`:
   the forward by its incoming HTLC, the leg, its quote, and its units or,
   for a bitcoin leg, what the other leg was reserved at (`milliSatoshi`):

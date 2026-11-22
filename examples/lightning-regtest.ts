@@ -1318,13 +1318,16 @@ const primaryStep = async (
 		openOrdinary(carol, primary, 1_000_000n, 400_000_000n)
 	);
 	// The terms the primary forwards at over its asset channels: no fee,
-	// and the 40 blocks an asset forward needs.
+	// and the 40 blocks an asset forward needs. Its node sends them to the
+	// peer of each channel in a channel_update, and bob's asset invoices
+	// name them in their hint.
+	const primaryTerms = {
+		feeBaseMsat: 0,
+		feeProportionalMillionths: 0,
+		cltvExpiryDelta: 40
+	};
 	for (const channelId of [into.channelId, out.channelId]) {
-		primary.node.setChannelPolicy(channelId, {
-			feeBaseMsat: 0,
-			feeProportionalMillionths: 0,
-			cltvExpiryDelta: 40
-		});
+		primary.node.setChannelPolicy(channelId, primaryTerms);
 		assert.equal(primary.node.getChannelPolicy(channelId)?.cltvExpiryDelta, 40);
 	}
 	// A forward with an asset leg is refused unless the fee coins ready pay
@@ -1448,6 +1451,22 @@ const primaryStep = async (
 		assert.equal(
 			invoice.milliSatoshi,
 			rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, quote.assetRate)
+		);
+		// Its hint names the primary's own terms for the channel, which bob
+		// holds from the primary's channel_update, so a payer pays the
+		// primary no fee, as every figure of these steps counts. Without
+		// them it would name lnd's defaults (`ASSET_HINT_DEFAULT_TERMS`), and
+		// each HTLC would pay the primary 1,000 msat and a millionth of its
+		// amount, which no figure here counts.
+		const hop = native.invoice.decode(invoice.bolt11).routingHints?.[0]?.[0];
+		assert.deepEqual(
+			hop && {
+				feeBaseMsat: hop.feeBaseMsat,
+				feeProportionalMillionths: hop.feeProportionalMillionths,
+				cltvExpiryDelta: hop.cltvExpiryDelta
+			},
+			primaryTerms,
+			"bob's asset invoice names other terms than the primary's for their channel"
 		);
 		return { quote, invoice };
 	};

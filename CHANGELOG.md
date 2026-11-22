@@ -5,6 +5,25 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, the hint of a wallet's asset invoice where the wallet
+  holds no forwarding policy of its peer for the channel, as for a channel
+  a Lightning Labs peer opened to it: the hint names lnd's default terms, a
+  base fee of 1,000 msat, 1 ppm and a CLTV delta of 80
+  (`ASSET_HINT_DEFAULT_TERMS`, exported from `@ts-tap/beignet/lightning`),
+  where it named no fee and a delta of 40. Lightning Labs peers keep those
+  terms unless their operator changes them. A payer that took the lower
+  delta from the hint was refused at the peer: one that pays with one HTLC
+  tried again with the terms the refusal carried, but one that splits the
+  payment, as an invoice that offers basic_mpp lets it, had every part
+  refused at once, and the payment failed. A peer that forwards for less
+  keeps the difference, at most about a sat and a millionth of the amount
+  a part, and a delta above the peer's own only lengthens the payment's
+  lock by those blocks. With the peer's policy the hint names it as
+  before, its delta never under 40. In steps 11 and 12 of the Lightning
+  regtest each of bob's asset invoices is checked to name the primary's
+  own terms for their channel (no fee and a delta of 40), which bob holds
+  from the primary's channel_update, so that the steps' figures, which
+  count no fee, stand.
 - Asset Lightning, a payment sent in parts (#166): every host sets
   `sendInParts: true`, and `assetLightningSupport()` asks for
   `sendInParts` among the engine's surfaces, as Beignet 0.45.0 names it,

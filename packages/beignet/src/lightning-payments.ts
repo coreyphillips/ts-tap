@@ -604,6 +604,29 @@ export const FINAL_CLTV_PADDING = 3;
  */
 export const ASSET_FORWARD_MIN_CLTV_DELTA = 40;
 
+/**
+ * The terms the hint of an asset invoice names when the wallet holds no
+ * forwarding policy of its peer for the channel: lnd's defaults, a base fee
+ * of 1,000 msat, 1 ppm and a CLTV delta of 80. Lightning Labs peers (lnd
+ * with tapd) keep them unless their operator changes them. A hint that names
+ * less than the peer forwards at has the payer refused at the peer: a payer
+ * that pays one HTLC learns the peer's terms from the refusal and tries
+ * again, but one that splits the payment has every part refused at once,
+ * and the payment fails. Naming these costs a payer little where the peer
+ * asks less: a peer that forwards for less keeps the difference, at most
+ * about a sat and a millionth of the amount a part, and a CLTV delta above
+ * the peer's own only lengthens the payment's lock by those blocks.
+ */
+export const ASSET_HINT_DEFAULT_TERMS: Readonly<{
+	feeBaseMsat: number;
+	feeProportionalMillionths: number;
+	cltvExpiryDelta: number;
+}> = Object.freeze({
+	feeBaseMsat: 1000,
+	feeProportionalMillionths: 1,
+	cltvExpiryDelta: 80
+});
+
 export const isNominalAssetRate = (rate: rfq.FixedPoint): boolean =>
 	rfq.unitsToMilliSatoshi({ coefficient: 1n, scale: 0 }, rate) === 1000n &&
 	rfq.unitsToMilliSatoshi({ coefficient: 1_000_000n, scale: 0 }, rate) ===
@@ -3143,11 +3166,13 @@ export class AssetPayments {
 	 * channel's inbound policy into the hint of its asset invoices. A payer
 	 * that took a lower CLTV delta from the hint than the peer's node keeps is
 	 * refused with incorrect_cltv_expiry at the peer, and its node then has to
-	 * learn the peer's terms from that refusal and try again. Without an
-	 * update from the peer, no fee and a delta of 40, the terms a node of
-	 * this engine forwards an asset invoice's payment at. The delta is never
-	 * below 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`), whatever the peer's policy
-	 * says: a node of this engine that forwards to the invoice refuses less.
+	 * learn the peer's terms from that refusal and try again; a payer that
+	 * splits the payment has every part refused at once, and fails. Without
+	 * such an update, or with one whose terms are not whole numbers, lnd's
+	 * defaults (`ASSET_HINT_DEFAULT_TERMS`), which Lightning Labs peers keep.
+	 * The delta is never below 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`), whatever
+	 * the peer's policy says: a node of this engine that forwards to the
+	 * invoice refuses less.
 	 */
 	private hintTerms(
 		node: IAssetNode,
@@ -3178,23 +3203,21 @@ export class AssetPayments {
 					| undefined)
 			: undefined;
 		const policy = state?.remoteForwardingPolicy;
-		return policy &&
+		const terms =
+			policy &&
 			Number.isInteger(policy.feeBaseMsat) &&
 			Number.isInteger(policy.feeProportionalMillionths) &&
 			Number.isInteger(policy.cltvExpiryDelta)
-			? {
-					feeBaseMsat: policy.feeBaseMsat,
-					feeProportionalMillionths: policy.feeProportionalMillionths,
-					cltvExpiryDelta: Math.max(
-						policy.cltvExpiryDelta,
-						ASSET_FORWARD_MIN_CLTV_DELTA
-					)
-				}
-			: {
-					feeBaseMsat: 0,
-					feeProportionalMillionths: 0,
-					cltvExpiryDelta: ASSET_FORWARD_MIN_CLTV_DELTA
-				};
+				? policy
+				: ASSET_HINT_DEFAULT_TERMS;
+		return {
+			feeBaseMsat: terms.feeBaseMsat,
+			feeProportionalMillionths: terms.feeProportionalMillionths,
+			cltvExpiryDelta: Math.max(
+				terms.cltvExpiryDelta,
+				ASSET_FORWARD_MIN_CLTV_DELTA
+			)
+		};
 	}
 
 	/** Every asset invoice still on record, with where it stands. */
