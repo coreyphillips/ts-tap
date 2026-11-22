@@ -340,6 +340,221 @@ describe('native asset invoice settlement policy', () => {
 	});
 });
 
+describe('an asset HTLC valued at the amount its onion declares', () => {
+	/**
+	 * Units a BTC at which a 10-unit invoice has a face of 101,368,474 msat:
+	 * a unit is worth some 10,137 sat.
+	 */
+	const RATE = 9_865n;
+	const records = (units: bigint): Map<bigint, Buffer> =>
+		lightning.htlcToCustomRecords({
+			balances: [{ assetId, amount: units }],
+			rfqId: id
+		});
+	/**
+	 * A quote of the peer at RATE for up to 100 units and an invoice of 10
+	 * under it, pinned at `hint` units a BTC when given; the context values
+	 * at the declared amount.
+	 */
+	const setup = (
+		change: { hint?: bigint; minimumParts?: number } = {}
+	): Setup & { face: bigint } => {
+		const store = new lightning.MemoryLightningStore(),
+			quotes = new lightning.QuoteBook(store, { now: (): bigint => 100n }),
+			invoices = new lightning.AssetInvoiceBook(store);
+		const quote = accepted(RATE);
+		quotes.put(quote, 'peer');
+		const pinned =
+			change.hint === undefined
+				? quote.assetRate
+				: { coefficient: change.hint, scale: 0 };
+		const face = rfq.unitsToMilliSatoshi(
+			{ coefficient: 10n, scale: 0 },
+			pinned
+		);
+		invoices.put({
+			paymentHash: hash,
+			asset: { assetId },
+			amount: 10n,
+			milliSatoshi: face,
+			expiresAt: 200n,
+			minimumParts: change.minimumParts,
+			quotes: [{ peer, id, rate: pinned }]
+		});
+		const context: lightning.IncomingAssetValue = {
+			peer,
+			paymentHash: hash,
+			circuit: 'channel:RECEIVED:0',
+			customRecords: records(10n),
+			declaredMilliSatoshi: face,
+			wireMilliSatoshi: 354_000n,
+			finalHop: true,
+			now: 100n,
+			group: () => undefined,
+			valueAtDeclared: true
+		};
+		return { quotes, invoices, context, face };
+	};
+	/** What an HTLC of `units` on `circuit` that declares `declared` is valued at. */
+	const value = (
+		all: Setup,
+		units: bigint,
+		declared: bigint,
+		circuit = 'channel:RECEIVED:0',
+		more: Partial<lightning.IncomingAssetValue> = {}
+	): bigint =>
+		lightning.valueIncomingAssetPayment(
+			{
+				...all.context,
+				customRecords: records(units),
+				declaredMilliSatoshi: declared,
+				circuit,
+				...more
+			},
+			all.quotes,
+			all.invoices
+		);
+	const held = (all: Setup): (string | undefined)[][] =>
+		all.quotes
+			.get(peer, id)!
+			.reservations.map((reservation) => [
+				reservation.circuit,
+				reservation.assetAmount,
+				reservation.milliSatoshi,
+				reservation.state
+			]);
+
+	it('values an HTLC at its declared amount, the whole or a part, and reserves its units at the rate as without the option', () => {
+		const all = setup();
+		expect(all.face).to.equal(101_368_474n);
+		expect(value(all, 10n, all.face, 'c:0')).to.equal(all.face);
+		// A part declaring more than its units are worth at the rate, by less
+		// than a unit.
+		expect(value(all, 3n, 40_547_389n, 'c:1')).to.equal(40_547_389n);
+		// One declaring less than its units are worth: what it declares.
+		expect(value(all, 2n, 20_000_000n, 'c:2')).to.equal(20_000_000n);
+		expect(held(all)).to.deep.equal([
+			['c:0', '10', '101368474', 'reserved'],
+			['c:1', '3', '30410542', 'reserved'],
+			['c:2', '2', '20273694', 'reserved']
+		]);
+	});
+
+	it('refuses an HTLC whose units are fewer than its declared amount comes to at the rate, rounded down, and a declared amount of nothing, and reserves nothing', () => {
+		const all = setup();
+		expect(() => value(all, 3n, 40_547_390n)).to.throw(
+			'ERR_LIGHTNING_INVALID_AMOUNT'
+		);
+		expect(() => value(all, 2n, 30_410_543n)).to.throw(
+			'ERR_LIGHTNING_INVALID_AMOUNT'
+		);
+		// At this rate the face comes back as 9.99999996 units, 9 rounded
+		// down: 8 do not cover it.
+		expect(() => value(all, 8n, all.face)).to.throw(
+			'ERR_LIGHTNING_INVALID_AMOUNT'
+		);
+		let nothing: unknown;
+		try {
+			value(all, 10n, 0n);
+		} catch (error) {
+			nothing = error;
+		}
+		expect(isTapError(nothing)).to.equal(true);
+		expect(all.quotes.get(peer, id)!.reservations).to.deep.equal([]);
+	});
+
+	it('takes 9 units that declare the face of a 10-unit invoice where the face comes back as 9 units rounded down, as the check of one HTLC without the option does', () => {
+		const all = setup();
+		expect(value(all, 9n, all.face, 'c:9')).to.equal(all.face);
+		expect(held(all)).to.deep.equal([['c:9', '9', '91231626', 'reserved']]);
+	});
+
+	it("takes the rate units are credited at, the higher of the quote's and the invoice's pinned one, for the units a declared amount needs", () => {
+		// The invoice pinned twice the quote's units a BTC: a unit is worth
+		// half, and 30,410,542 msat need 5 units where at the quote's rate 3
+		// would do.
+		const pinned = setup({ hint: 19_730n });
+		expect(() => value(pinned, 4n, 30_410_542n)).to.throw(
+			'ERR_LIGHTNING_INVALID_AMOUNT'
+		);
+		expect(value(pinned, 5n, 30_410_542n, 'c:1')).to.equal(30_410_542n);
+		expect(value(setup(), 3n, 30_410_542n)).to.equal(30_410_542n);
+	});
+
+	it('ignores the parts accepted before it and the parts an invoice compels', () => {
+		const all = setup();
+		// Without the option the set allowance would top this part up to
+		// the face.
+		expect(
+			value(all, 2n, 20_273_694n, 'c:0', {
+				acceptedHtlcs: [
+					{ circuit: 'a', milliSatoshi: 40_547_389n },
+					{ circuit: 'b', milliSatoshi: 30_410_542n }
+				]
+			})
+		).to.equal(20_273_694n);
+		const compelled = setup({ minimumParts: 2 });
+		expect(value(compelled, 10n, compelled.face)).to.equal(compelled.face);
+	});
+
+	it('never lets parts of 3, 2 and 2 units reach a 10-unit invoice: what each declares is worth no more than its units cover', () => {
+		const all = setup();
+		const most = [
+			value(all, 3n, 40_547_389n, 'p:0'),
+			value(all, 2n, 30_410_542n, 'p:1'),
+			value(all, 2n, 30_410_542n, 'p:2')
+		];
+		const total = most.reduce((sum, credit) => sum + credit, 0n);
+		expect(total).to.equal(101_368_473n);
+		expect(total < all.face).to.equal(true);
+		// A millisatoshi more on any part is a unit more than it carries.
+		expect(() => value(all, 3n, 40_547_390n, 'p:3')).to.throw(
+			'ERR_LIGHTNING_INVALID_AMOUNT'
+		);
+		expect(() => value(all, 2n, 30_410_543n, 'p:4')).to.throw(
+			'ERR_LIGHTNING_INVALID_AMOUNT'
+		);
+	});
+
+	it('gives an HTLC asked again the same value and its one reservation, also past the expiry of the quote', () => {
+		const all = setup();
+		expect(value(all, 3n, 40_547_389n, 'c:1')).to.equal(40_547_389n);
+		expect(value(all, 3n, 40_547_389n, 'c:1')).to.equal(40_547_389n);
+		expect(value(all, 3n, 40_547_389n, 'c:1', { now: 201n })).to.equal(
+			40_547_389n
+		);
+		expect(() => value(all, 3n, 40_547_389n, 'c:2', { now: 201n })).to.throw(
+			'expired'
+		);
+		expect(held(all)).to.deep.equal([['c:1', '3', '30410542', 'reserved']]);
+	});
+
+	it('prices parts of 3, 2 and 2 units without the option as today: the set allowance tops the third up to the face', () => {
+		const all = setup();
+		const { valueAtDeclared: _on, ...plain } = all.context;
+		const before: { circuit: string; milliSatoshi: bigint }[] = [];
+		const credits = [3n, 2n, 2n].map((units, index) => {
+			const circuit = `p:${index}`;
+			const credit = lightning.valueIncomingAssetPayment(
+				{
+					...plain,
+					circuit,
+					customRecords: records(units),
+					acceptedHtlcs: [...before]
+				},
+				all.quotes,
+				all.invoices
+			);
+			before.push({ circuit, milliSatoshi: credit });
+			return credit;
+		});
+		expect(credits).to.deep.equal([30_410_542n, 20_273_694n, 50_684_238n]);
+		expect(credits.reduce((sum, credit) => sum + credit, 0n)).to.equal(
+			all.face
+		);
+	});
+});
+
 const groupKey = Buffer.from(
 	'02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5',
 	'hex'

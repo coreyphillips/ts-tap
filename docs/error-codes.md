@@ -115,7 +115,7 @@ the module that throws it. Branch on the code, not the message.
 | `ERR_BEIGNET_LN_UNKNOWN_CHANNEL` | `UnknownChannel` | No asset channel, and no open, has this ID. |
 | `ERR_BEIGNET_LN_NO_QUOTE` | `NoQuote` | The peer gave no price. |
 | `ERR_BEIGNET_LN_QUOTE_EXPIRED` | `QuoteExpired` | The quote is used up, too old, or was never given. |
-| `ERR_BEIGNET_LN_PRICE_BOUND` | `PriceBound` | Paying would take more of the asset than the bound the caller gave. |
+| `ERR_BEIGNET_LN_PRICE_BOUND` | `PriceBound` | Paying would take more of the asset than the bound the caller gave. On a primary: live quotes would commit the node past `maxUnitsOut` or `maxUnitsIn`, or a forward of a part of a quote to be paid pays less than its units are worth at the mid now and its own carrier, would cost a carrier that the quote's price no longer pays for, or has no mid to be priced at (no primary started, or no policy for the asset). Nothing was reserved. |
 | `ERR_BEIGNET_LN_RATE_TOO_COARSE` | `RateTooCoarse` | The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. |
 | `ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED` | `PaymentUnsupported` | The node does not send the payment as an asset payment: one that would go out in several parts, a pay-all, or one the node retries on its own. Nothing was recorded or sent. |
 | `ERR_BEIGNET_LN_OUTCOMES_UNDELIVERED` | `OutcomesUndelivered` | The channel holds more ends of earlier asset HTLCs than the node keeps while this wallet has not taken them, and the node sends no further asset payment over it until it has. Nothing was recorded or sent. `details` has `undeliveredOutcomes`, the count, when the node gives it. |

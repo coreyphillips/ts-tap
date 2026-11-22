@@ -5,6 +5,8 @@ import {
 	compareFixedPoint,
 	decodeAccept,
 	decodeRequest,
+	milliSatoshiToUnits,
+	scaleFixedPoint,
 	TransferType,
 	unitsToMilliSatoshi,
 	type AssetSpecifier,
@@ -217,6 +219,19 @@ export interface IncomingAssetValue {
 	group: AssetGroupResolver;
 	/** Already accepted live shards, using credited value, excluding canceled shards. */
 	acceptedHtlcs?: readonly { circuit: string; milliSatoshi: bigint }[];
+	/**
+	 * Values an HTLC that pays an invoice at what its onion declares it
+	 * delivers (`declaredMilliSatoshi`), whether it is a part of a payment
+	 * or the whole, for an invoice that offered to be paid in parts. The
+	 * HTLC is refused when it declares nothing, or when its units are fewer
+	 * than its declared amount comes to at the credited rate, rounded down,
+	 * so that it falls short of what it declares by less than one unit.
+	 * `acceptedHtlcs` and the invoice's `minimumParts` are not used: no part
+	 * takes an allowance meant for another, and the parts complete only
+	 * once their declared amounts reach the payment's total. Without an
+	 * invoice it changes nothing.
+	 */
+	valueAtDeclared?: true;
 }
 const fail = (code: TapErrorCode, message: string): never => {
 	throw new TapError(code, message);
@@ -297,6 +312,25 @@ export const valueIncomingAssetPayment = (
 	const credit = unitsToMilliSatoshi({ coefficient: units, scale: 0 }, rate);
 	if (!units || !credit)
 		fail(E.InvalidAmount, 'asset payment has no creditable value');
+	if (invoice && params.valueAtDeclared) {
+		const declared = params.declaredMilliSatoshi;
+		if (typeof declared !== 'bigint' || declared <= 0n)
+			fail(E.InvalidAmount, 'asset payment declares no amount');
+		// The units the declared amount comes to at the rate, rounded down
+		// as the protocol rounds: a part may come short of what it declares
+		// by less than one unit, and never by more.
+		const needed = scaleFixedPoint(
+			milliSatoshiToUnits(declared, rate),
+			0
+		).coefficient;
+		if (units < needed)
+			fail(
+				E.InvalidAmount,
+				'asset HTLC carries less of the asset than its declared amount comes to at the rate'
+			);
+		reserveReceivedQuote(quotes, quote, htlc, params);
+		return declared;
+	}
 	let authorized = credit;
 	if (invoice) {
 		const accepted = params.acceptedHtlcs ?? [];

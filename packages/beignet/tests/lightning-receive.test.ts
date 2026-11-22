@@ -669,7 +669,7 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			});
 		});
 
-		it("carries only its quote's hint and offers no basic_mpp on a wallet that also holds an ordinary channel, and is paid through that hint", async () => {
+		it("carries only its quote's hint on a wallet that also holds an ordinary channel, offers basic_mpp as the engine's rule allows, and is paid through that hint", async () => {
 			const made = ready();
 			const scid = Buffer.alloc(8, 0x22);
 			const ordinary = fakeOrdinaryChannel(2, PEER, scid);
@@ -686,14 +686,16 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				[`${PEER}/${scid.toString('hex')}`]
 			]);
 			expect(plain.featureBits?.hasFeature(Feature.BASIC_MPP)).to.equal(true);
-			// The asset invoice has the quote's hint alone, and no basic_mpp.
+			// The asset invoice has the quote's hint alone. It offers
+			// basic_mpp: the node collects its parts, the peer's channel holds
+			// two HTLCs at once, and a unit is worth less than a carrier.
 			const { quote, invoice } = await invoiced(made);
 			const decoded = native.invoice.decode(invoice.bolt11);
 			expect(hopsOf(decoded.routingHints)).to.deep.equal([
 				[`${PEER}/${aliasOf(quote.quoteId)}`]
 			]);
 			const features = decoded.featureBits!;
-			expect(features.hasFeature(Feature.BASIC_MPP)).to.equal(false);
+			expect(features.hasFeature(Feature.BASIC_MPP)).to.equal(true);
 			expect(features.isCompulsory(Feature.TLV_ONION)).to.equal(true);
 			expect(features.isCompulsory(Feature.PAYMENT_SECRET)).to.equal(true);
 			// The ordinary channel is none of the wallet's asset channels.

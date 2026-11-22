@@ -113,14 +113,26 @@ export type AssetLightningEvent =
 			phase?: lightning.FundingPhase | 'cancelled' | 'closing';
 			error?: string;
 	  }
+	/**
+	 * An HTLC that pays an invoice of this wallet reached its end: one
+	 * event for each. `paid` for each HTLC that settled it, a part of a
+	 * payment in parts or the whole; `lost` for one the payer took back on
+	 * the chain after the node had revealed its preimage.
+	 */
 	| {
 			type: 'invoice';
 			paymentHash: Buffer;
-			status: 'paid';
+			status: 'paid' | 'lost';
 			/** The amount invoiced. */
 			assetAmount: bigint;
-			/** The units actually received, summed over the HTLCs that settled it. */
+			/**
+			 * The units received by then: summed over the HTLCs that had
+			 * settled the invoice once this one's end was counted, less those
+			 * lost. It rises with each part of a payment in parts, and falls
+			 * with a loss.
+			 */
 			receivedAssetAmount: bigint;
+			/** The channel of the HTLC whose end this is. */
 			channelId: Buffer;
 	  }
 	| {
@@ -137,9 +149,11 @@ export type AssetLightningEvent =
 	| { type: 'recovery'; channelId: Buffer; status: 'pending' | 'complete' }
 	/**
 	 * A leg of a forward this node took on as a primary reached its end:
-	 * the forward by its incoming HTLC, the leg, its quote, and its units or
-	 * the quote's face. `loss` marks an incoming leg the payer took back on
-	 * the chain after the node had paid the outgoing one.
+	 * the forward by its incoming HTLC, the leg, its quote, and its units or,
+	 * for a bitcoin leg, what the other leg was reserved at: the quote's
+	 * face, or for a part of a quote to be paid, what the part's units are
+	 * worth at the quote's rate. `loss` marks an incoming leg the payer took
+	 * back on the chain after the node had paid the outgoing one.
 	 */
 	| ({ type: 'forward' } & AssetForwardEnd);
 
@@ -396,6 +410,12 @@ export interface AssetInvoiceView {
 	assetAmount: bigint;
 	milliSatoshi: bigint;
 	expiresAt: bigint;
+	/**
+	 * Whether the invoice offers basic_mpp, as read from its string: a
+	 * payer may then pay it in parts, which reach this wallet as asset
+	 * HTLCs of their own through the quote's peer.
+	 */
+	inParts: boolean;
 }
 
 export interface AssetInvoiceStatusView {
@@ -404,13 +424,21 @@ export interface AssetInvoiceStatusView {
 	assetAmount: bigint;
 	/**
 	 * The units actually received: the sum over the HTLCs that settled the
-	 * invoice, 0 while none has. It can be one unit under `assetAmount`
-	 * where the rate rounds a payer down, and never less.
+	 * invoice, 0 while none has. Each HTLC that paid it can come short of
+	 * what it declared by less than a unit where the rate rounds a payer
+	 * down, and the face itself can come back as a unit less, so this can
+	 * be under `assetAmount` by up to one unit for each HTLC that paid it.
+	 * It is lower after a loss: an HTLC the payer took back on the chain is
+	 * no longer counted.
 	 */
 	receivedAssetAmount: bigint;
 	milliSatoshi: bigint;
 	expiresAt: bigint;
-	status: 'open' | 'paid' | 'expired';
+	/**
+	 * `lost` once HTLCs that paid the invoice were taken back on the chain
+	 * and none that stays received is left; it is never `open` again.
+	 */
+	status: 'open' | 'paid' | 'lost' | 'expired';
 	/** As the engine keeps them, while it keeps the invoice. */
 	bolt11?: string;
 	description?: string;
@@ -1046,18 +1074,20 @@ export class AssetLightningService {
 			} catch (error) {
 				this.options.onError?.(error);
 			}
-		} else if (outcome.outcome === 'settled') {
+		} else if (outcome.outcome === 'settled' || outcome.lost) {
 			try {
 				const invoice = this.payments.invoices.get(outcome.paymentHash);
 				if (invoice)
 					this.emit({
 						type: 'invoice',
 						paymentHash: outcome.paymentHash,
-						status: 'paid',
+						status: outcome.lost ? 'lost' : 'paid',
 						assetAmount: invoice.amount,
-						receivedAssetAmount: this.payments.receivedUnits(
-							outcome.paymentHash
-						),
+						// What was received as this HTLC's end was counted, so
+						// that each part of a payment says its own step.
+						receivedAssetAmount:
+							outcome.receivedAssetAmount ??
+							this.payments.receivedUnits(outcome.paymentHash),
 						channelId: outcome.channelId
 					});
 			} catch (error) {
@@ -3793,13 +3823,26 @@ export class AssetLightningService {
 	 * Makes the invoice a quote of `quoteInvoice` was given for. It lives
 	 * `expirySeconds`, or as long as the quote does when that is shorter. A
 	 * quote makes one invoice.
+	 *
+	 * The invoice offers basic_mpp where the engine can collect its parts,
+	 * so that a payer may pay it in parts, unless one unit at the quote's
+	 * rate is worth at least the carrier of the peer's channels. Pass
+	 * `inParts: false` for an invoice paid by one HTLC: through a peer that
+	 * does not forward the parts of one payment under its quote. The view
+	 * says what the invoice offers.
 	 */
 	async createInvoice(params: {
 		quoteId: Buffer;
 		description?: string;
 		expirySeconds?: number;
+		inParts?: boolean;
 	}): Promise<AssetInvoiceView> {
 		this.active();
+		if (params.inParts !== undefined && typeof params.inParts !== 'boolean')
+			fail(
+				'inParts of an asset invoice is true or false',
+				BeignetLightningErrorCode.Invalid
+			);
 		const key = 'invoice-quote/' + hex(params.quoteId);
 		const row = this.row<InvoiceQuoteRow>(key);
 		if (!row || BigInt(row.expiresAt) <= this.now())
@@ -3821,7 +3864,8 @@ export class AssetLightningService {
 			...(params.description === undefined
 				? {}
 				: { description: params.description }),
-			expirySeconds: params.expirySeconds ?? 3600
+			expirySeconds: params.expirySeconds ?? 3600,
+			...(params.inParts === undefined ? {} : { inParts: params.inParts })
 		});
 		this.store.transaction((tx) => tx.remove(prefix + key));
 		return {
@@ -3831,7 +3875,8 @@ export class AssetLightningService {
 			milliSatoshi: invoice.milliSatoshi,
 			expiresAt:
 				this.payments.invoices.get(invoice.paymentHash)?.expiresAt ??
-				invoice.quote.expiresAt
+				invoice.quote.expiresAt,
+			inParts: invoice.inParts
 		};
 	}
 
@@ -3849,8 +3894,8 @@ export class AssetLightningService {
 				status:
 					invoice.status === 'settled'
 						? 'paid'
-						: invoice.status === 'open'
-							? 'open'
+						: invoice.status === 'lost' || invoice.status === 'open'
+							? invoice.status
 							: 'expired',
 				...(typeof kept?.bolt11 === 'string' ? { bolt11: kept.bolt11 } : {}),
 				...(typeof kept?.description === 'string'

@@ -57,25 +57,53 @@ Whoever the peer is:
 - **Bitcoin never settles an asset invoice,** at any amount and over any
   channel. An invoice is settled only by the invoiced asset, under the
   quote the invoice names, over a channel funded with that asset.
-- **One HTLC pays an invoice.** A payment is not split into parts, on the
-  way out or on the way in. An asset invoice of the wallet offers no
-  basic_mpp, so a payer sends it as one HTLC. The node refuses to send an
-  asset payment in several parts (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`)
-  and fails back at once an HTLC that is worth less than the whole
-  invoice. The HTLC carries the invoiced amount, or one unit less where
-  the rate rounds the payer down by one, and never less. It does not
-  carry more than the quote covers either.
-- **Rounding costs one unit at most, and is absorbed.** A payer turns the
-  invoice's face in millisatoshis into units and rounds down, so at a rate
-  under which a unit is not a whole number of millisatoshis it can come to
-  one unit less than was invoiced. The wallet takes that HTLC and values
-  it at the invoice's whole face. The upstream implementation does the
-  same sum on its side: it values what arrived, and takes it as the whole
-  invoice when it falls short by no more than the worth of one unit and
-  one millisatoshi. What this wallet sends for an upstream peer's invoice
-  is within that, and what an upstream payer sends for an invoice of this
+- **An invoice may be paid in parts; a payment the wallet sends is one
+  HTLC.** An asset invoice of the wallet offers basic_mpp where the node
+  can collect its parts: the quote's peer has asset channels with the
+  wallet that hold two HTLCs at once, and one unit at the quote's rate is
+  worth less than the Bitcoin each part carries. A payer may then split
+  the payment, and each part reaches the wallet through the peer as an
+  asset HTLC of its own; the node settles the parts together once what
+  they declare reaches the payer's total. The parts may come over several
+  channels with that peer, never over another peer's. Otherwise the
+  invoice offers no basic_mpp and a payer sends one HTLC, which carries
+  the invoiced amount, or one unit less where the rate rounds the payer
+  down by one, and never less. An application passes `inParts: false` to
+  `createInvoice` for an invoice through a peer that does not forward
+  parts. The node refuses to send an asset payment in several parts
+  (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`). No HTLC carries more than the
+  quote covers, and the parts of one payment share its quote. A primary
+  forwards a part of a quote only when what the part pays covers its
+  units at the primary's mid and the Bitcoin it carries, and only as many
+  parts as the quote's price pays that Bitcoin for; it refuses any other
+  part (`ERR_BEIGNET_LN_PRICE_BOUND`). So a part has to be worth at least
+  about its carrier over the primary's spread: with a carrier of 355 sat
+  and a spread of 1%, about 21,000 sat of a quote of 50,000 sat and up to
+  about 35,000 sat of a large one. A payer that splits into smaller parts,
+  or into more parts than the price pays carriers for, sees its payment
+  fail. A primary with no price for the asset forwards no part at all.
+- **Rounding costs less than one unit an HTLC, and is absorbed.** A payer
+  turns millisatoshis into units and rounds down, so at a rate under which
+  a unit is not a whole number of millisatoshis an HTLC can come to one
+  unit less than its amount is worth. For an invoice paid by one HTLC the
+  wallet takes the invoiced amount less that unit and values it at the
+  invoice's whole face. The upstream implementation does the same sum on
+  its side: it values what arrived, and takes it as the whole invoice when
+  it falls short by no more than the worth of one unit and one
+  millisatoshi. What this wallet sends for an upstream peer's invoice is
+  within that, and what an upstream payer sends for an invoice of this
   wallet is taken here. This wallet is stricter in one case: at a rate
-  where nothing rounds, it does not take one unit less.
+  where nothing rounds, it does not take one unit less. For an invoice
+  paid in parts each part is valued at what it declares, and carries at
+  least the units that comes to, rounded down, so it falls short by less
+  than one unit. With the face's own rounding on top, the units received
+  can be under the invoiced amount by up to one unit for each part, and
+  each part brings a carrier worth more than a unit.
+- **A part can be lost on the chain.** A part, or a single HTLC, that the
+  payer takes back on the chain after the node revealed its preimage is
+  counted as lost: the invoice's received units fall by it, an `invoice`
+  event says `lost`, and an invoice with nothing left received reads
+  `lost` and never `open` again.
 - **One unit cannot be invoiced at every rate.** When the face of one unit
   comes back from millisatoshis as no unit at all, a payer that rounds
   down would have nothing to send, and the invoice is not made
@@ -128,8 +156,10 @@ library as it stands, not of the protocol.
   is turned down.
 - A wallet that holds units of several issuances opens one channel for
   each asset ID.
-- A payment uses one channel, so one payment carries units of one asset
-  ID. Two channels cannot be added up to pay one invoice.
+- A payment the wallet sends uses one channel, so it carries units of one
+  asset ID, and two channels cannot be added up to pay one invoice. The
+  parts of a payment the wallet receives may come over several channels
+  with the quote's peer.
 - A collectible cannot be in a channel.
 
 ## Grouped assets and the resolver
