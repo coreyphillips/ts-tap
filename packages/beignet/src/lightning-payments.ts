@@ -410,15 +410,26 @@ const PEER_QUOTES_A_CALL = 2;
 const CHANNEL_QUOTES_A_CALL = 2;
 /** The most code points of a peer's refusal `ERR_BEIGNET_LN_NO_QUOTE` says. */
 const PEER_MESSAGE_LENGTH = 200;
+/**
+ * The seconds of its quote's life a payment in parts starts with at least,
+ * so that its parts go out while the quote lasts: of the first of its
+ * quotes to end, under quotes a channel. `quotePayment` keeps a first
+ * placing of quotes a channel, once the second fails, only with as much
+ * of its quotes left.
+ */
+export const PARTS_QUOTE_MARGIN_SECONDS = 20n;
 
 /**
- * True for a character a peer's refusal is said without: a control, or a
- * character that turns the direction of the text around it.
+ * True for a character a peer's refusal is said without: a control, a
+ * separator of lines or paragraphs, or a character that sets or turns the
+ * direction of the text around it.
  */
 const unsaid = (point: number): boolean =>
 	point <= 0x1f ||
 	(point >= 0x7f && point <= 0x9f) ||
-	(point >= 0x202a && point <= 0x202e) ||
+	point === 0x200e ||
+	point === 0x200f ||
+	(point >= 0x2028 && point <= 0x202e) ||
 	(point >= 0x2066 && point <= 0x2069);
 
 /**
@@ -3884,8 +3895,11 @@ export class AssetPayments {
 		 * answer, other than one for its size.
 		 */
 		const refused = new Set<string>();
-		/** The peers whose last answer in this call was a refusal for its size. */
-		const rejected = new Set<string>();
+		/**
+		 * The peers whose last answer in this call was a refusal for its size,
+		 * each with that refusal.
+		 */
+		const rejected = new Map<string, unknown>();
 		/** A new quote of `peer` for `milliSatoshi`, its answer kept in `refused` and `rejected`. */
 		const askFor = async (
 			peer: string,
@@ -3909,7 +3923,7 @@ export class AssetPayments {
 				});
 			} catch (error) {
 				if (refusedForSize(error)) {
-					rejected.add(peer);
+					rejected.set(peer, error);
 					refused.delete(peer);
 				} else {
 					refused.add(peer);
@@ -4069,6 +4083,34 @@ export class AssetPayments {
 			}
 			return undefined;
 		};
+		/**
+		 * `placed`, placed with no rate, in the next multiple of the channels
+		 * it uses when it has more parts than those channels, so that each
+		 * channel carries an even share of the payment and is asked a quote
+		 * for no more: placed as `placeParts` places that many, where they
+		 * come to at most `MAX_ASSET_PAYMENT_PARTS` and the slots, carriers
+		 * and route limit put as many on each channel. Otherwise as placed.
+		 */
+		const evenly = (
+			own: readonly SendChannel[],
+			placed: PlacedPart[],
+			limit: bigint | undefined,
+			feeMsat: bigint
+		): PlacedPart[] => {
+			const used = new Set(placed.map((part) => part.channel));
+			const each = Math.ceil(placed.length / used.size);
+			const count = each * used.size;
+			if (count === placed.length || count > MAX_ASSET_PAYMENT_PARTS)
+				return placed;
+			const spread = placeParts(own, count, total, limit, undefined, feeMsat);
+			return spread &&
+				[...used].every(
+					(channel) =>
+						spread.filter((part) => part.channel === channel).length === each
+				)
+				? spread
+				: placed;
+		};
 		/** `placed` with their routes: refused when a part has none within its share of the fee limit. */
 		const routed = (placed: readonly PlacedPart[]): RoutedPart[] =>
 			placed.map((part) => {
@@ -4138,7 +4180,8 @@ export class AssetPayments {
 			own: readonly SendChannel[],
 			fewest: number,
 			limit: bigint | undefined,
-			feeMsat: bigint
+			feeMsat: bigint,
+			forSize: unknown
 		): Promise<AssetPayQuote> => {
 			const known = given.get(peer)?.quote;
 			const rate = known ? rateOf(known) : undefined;
@@ -4147,10 +4190,31 @@ export class AssetPayments {
 				fewest,
 				rate ? 2 : Math.min(own.length, MAX_ASSET_PAYMENT_PARTS)
 			);
+			/**
+			 * Refuses quotes a channel whose units the channels do not hold,
+			 * the parts placed from `start` at `at`: when the channels' slots
+			 * and carriers take the payment at that rate, the quotes came to
+			 * more units than the rates they were placed at said, and more
+			 * slots or bitcoin would not help; otherwise as any split its
+			 * channels cannot carry.
+			 */
+			const refuseAt = (start: number, at: rfq.FixedPoint): never => {
+				if (placeFrom(own, start, limit, at, feeMsat))
+					return refuse(
+						BeignetLightningErrorCode.InsufficientOutbound,
+						'the quotes of the peer came to more units than its asset channels hold: ask for its price again'
+					);
+				return this.refuseParts(own, start, total, limit, at, feeMsat);
+			};
 			const placed = placeFrom(own, from, limit, rate, feeMsat);
-			if (!placed)
-				return this.refuseParts(own, from, total, limit, rate, feeMsat);
-			const parts = routed(placed);
+			if (!placed) {
+				// With no rate only the slots, the carriers and the route limit
+				// bound the parts, which says nothing of the units the payment
+				// takes: the peer's refusal for its size stands.
+				if (!rate) throw forSize;
+				return refuseAt(from, rate);
+			}
+			const parts = routed(rate ? placed : evenly(own, placed, limit, feeMsat));
 			const quotes = new Map<SendChannel, lightning.StoredQuote>();
 			for (const [channel, carried] of carriedBy(parts))
 				quotes.set(channel, await channelQuoteOf(peer, channel, carried));
@@ -4195,15 +4259,25 @@ export class AssetPayments {
 				}
 			}
 			if (second?.fits) return done(second);
-			if (first.fits) return done(first);
+			if (first.fits) {
+				// The first placing, kept only while its quotes leave a payment
+				// in parts the time it starts with.
+				const ends = first.quotes
+					.map(expiryOf)
+					.reduce((earliest, expiry) =>
+						expiry < earliest ? expiry : earliest
+					);
+				if (ends - this.now() < PARTS_QUOTE_MARGIN_SECONDS)
+					return refuse(
+						BeignetLightningErrorCode.QuoteExpired,
+						`the quotes of the peer for the parts have under ${PARTS_QUOTE_MARGIN_SECONDS} seconds left, too little to send the parts under: ask for a new quote`
+					);
+				return done(first);
+			}
 			if (refusal !== undefined) throw refusal;
-			return this.refuseParts(
-				own,
+			return refuseAt(
 				Math.max(2, fewest),
-				total,
-				limit,
-				second ? dearestOf(second.quotes.map(rateOf)) : dearest,
-				feeMsat
+				second ? dearestOf(second.quotes.map(rateOf)) : dearest
 			);
 		};
 		/** The payment in parts over the channels of `peer`, at the rates of its own quotes. */
@@ -4241,7 +4315,14 @@ export class AssetPayments {
 			// A peer that refused the whole for its size prices a channel at a
 			// time.
 			if (rejected.has(peer))
-				return splitByChannel(peer, own, fewest, limit, feeMsat);
+				return splitByChannel(
+					peer,
+					own,
+					fewest,
+					limit,
+					feeMsat,
+					rejected.get(peer)
+				);
 			// Placed at the rate of a quote of this peer once it gave one, and
 			// never at another peer's.
 			let quote = given.get(peer)?.quote;
@@ -4260,7 +4341,7 @@ export class AssetPayments {
 					// Refused for its size: the peer prices no more than one
 					// channel holds, and is asked a quote a channel.
 					if (!refusedForSize(error)) throw error;
-					return splitByChannel(peer, own, fewest, limit, feeMsat);
+					return splitByChannel(peer, own, fewest, limit, feeMsat, error);
 				}
 				quote = current;
 				const under = parts.map(() => current);

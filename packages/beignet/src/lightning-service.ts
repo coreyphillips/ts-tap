@@ -38,13 +38,14 @@ import {
 	encodeAssetFunding,
 	p2trKey
 } from './lightning-channel';
-import type {
-	AssetForwardEnd,
-	PrimaryPricePolicy,
-	AssetHtlcOutcome,
-	UnmatchedOutcome,
-	AssetPaymentCircuit,
-	AssetPayments
+import {
+	PARTS_QUOTE_MARGIN_SECONDS,
+	type AssetForwardEnd,
+	type PrimaryPricePolicy,
+	type AssetHtlcOutcome,
+	type UnmatchedOutcome,
+	type AssetPaymentCircuit,
+	type AssetPayments
 } from './lightning-payments';
 import {
 	SENT_PREFIX,
@@ -649,12 +650,6 @@ interface PayQuoteRow {
 	 */
 	parts?: { channelId: string; valueMsat: string; quoteId?: string }[];
 }
-
-/**
- * The seconds of its quote's life a payment in parts starts with at least,
- * so that its parts go out while the quote lasts.
- */
-const PARTS_QUOTE_MARGIN_SECONDS = 20n;
 
 const prefix = 'tap/channel/v1/';
 const keyRecord = (key: keychain.KeyDescriptor): tapgarden.KeyRecord => ({

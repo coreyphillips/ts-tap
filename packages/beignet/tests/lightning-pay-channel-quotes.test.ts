@@ -378,6 +378,19 @@ const unanswered = (made: World, peer: string): rfq.QuoteRequest[] => {
 	};
 	return lost;
 };
+/** The wallet's own view of `channel`, as its payments read it. */
+const infoOf = (
+	made: World,
+	channel: FakeChannel
+): ReturnType<AssetPayments['listChannels']>[number] =>
+	made.payer
+		.listChannels()
+		.find((info) => info.channelId.equals(channel.info.channelId))!;
+/** Leaves `channel` the bitcoin of one carrier: it takes one HTLC at a time. */
+const oneCarrier = (made: World, channel: FakeChannel): void => {
+	(channel as { spendableMsat?: bigint }).spendableMsat =
+		made.payer.bitcoinSide(infoOf(made, channel)).carrierMsat;
+};
 
 /**
  * Payments in parts through a peer that prices a payment only up to what
@@ -568,12 +581,15 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 
 		it("gives a part alone under its quote and routing the quote's fill what one HTLC of the quote carries, rounded down, and each of two parts under one quote the fewest units worth what it routes", async () => {
 			// No route carries more than 13,000,000 msat: three parts of
-			// 12,000,000, two of them over the larger channel.
+			// 12,000,000, two of them over the larger channel. The smaller
+			// channel has the bitcoin of one carrier, so the parts cannot go
+			// two a channel, and the three are kept as placed.
 			const made = world({
 				channels: [{ local: 300n }, { local: 290n }],
 				amountMsat: 36_000_000n,
 				route: { limitMsat: 13_000_000n }
 			});
+			oneCarrier(made, made.channels[1]);
 			const quote = await made.quote();
 			// No route carries the whole, so nothing was asked for it: the
 			// split's one quote for its parts, refused for its size, then one a
@@ -611,6 +627,92 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 			expect(made.reservations(smaller)).to.deep.equal([
 				[offered(made.channels[1], 0n), '121', '12000000', 'reserved']
 			]);
+		});
+
+		it("spreads the parts evenly over the channels when no rate is known and the route limit takes more parts than there are channels: three parts over two become four, two a channel, and each channel's quote is for its half", async () => {
+			// No route carries more than 17,000,000 msat, so the payment of
+			// 50,001,000 takes three parts at least. Two of three on the larger
+			// channel would ask it for 33,334,000 msat, more than its 300 units
+			// are worth at the ask (29,644,854), which the peer refuses for its
+			// size. Two a channel ask each 25,000,500, which the peer prices.
+			const made = pastOne({ route: { limitMsat: 17_000_000n } });
+			const quote = await made.quote();
+			// No route carries the whole, so nothing was asked for it: the
+			// split's one quote for its parts, refused for its size, then one a
+			// channel, each for its two parts.
+			expect(amounts(made)).to.deep.equal([
+				50_001_000n,
+				25_000_500n,
+				25_000_500n
+			]);
+			expect(made.answered).to.deep.equal([
+				MIN_FILL,
+				{ rate: ASK },
+				{ rate: ASK }
+			]);
+			const [, larger, smaller] = made.asked.map((request) => request.id);
+			expect(quote.channelIds.map(hexOf)).to.deep.equal(
+				[
+					made.channels[0],
+					made.channels[0],
+					made.channels[1],
+					made.channels[1]
+				].map(idOf)
+			);
+			expect(quote.quoteIds.map(hexOf)).to.deep.equal(
+				[larger, larger, smaller, smaller].map(hexOf)
+			);
+			// 12,500,250 msat come to 126.50 units at the ask: 127 a part.
+			expect(quote).to.deep.include({
+				parts: 4,
+				assetAmount: 508n,
+				milliSatoshi: 50_001_000n
+			});
+			expect(await made.pay(quote.quoteId, 508n)).to.deep.include({
+				status: 'pending',
+				parts: 4,
+				planned: 4
+			});
+			expect(sends(made)).to.deep.equal([
+				[idOf(made.channels[0]), 0n, 127n, larger.toString('hex')],
+				[idOf(made.channels[0]), 1n, 127n, larger.toString('hex')],
+				[idOf(made.channels[1]), 0n, 127n, smaller.toString('hex')],
+				[idOf(made.channels[1]), 1n, 127n, smaller.toString('hex')]
+			]);
+			made.node.sends.forEach((_, index) =>
+				expect(sent(made, index)).to.deep.include({
+					value: 12_500_250n,
+					routed: 12_500_250n
+				})
+			);
+		});
+
+		it('keeps the parts as placed when spreading them evenly would take more than 8: seven parts over three channels, three on the fullest, are not made nine', async () => {
+			// 300, 290 and 280 units, and a payment worth 700 at one unit a
+			// satoshi. No route carries more than 110,000 msat, so it takes
+			// seven parts of 100,000; three a channel would be nine.
+			const made = world({
+				channels: [{ local: 300n }, { local: 290n }, { local: 280n }],
+				amountMsat: 700_000n,
+				rate: NOMINAL,
+				route: { limitMsat: 110_000n }
+			});
+			const quote = await made.quote();
+			expect(amounts(made)).to.deep.equal([
+				700_000n,
+				300_000n,
+				200_000n,
+				200_000n
+			]);
+			expect(quote).to.deep.include({ parts: 7, assetAmount: 700n });
+			const [, fullest, second, third] = made.asked.map(
+				(request) => request.id
+			);
+			expect(quote.quoteIds.map(hexOf)).to.deep.equal(
+				[fullest, fullest, fullest, second, second, third, third].map(hexOf)
+			);
+			await made.pay(quote.quoteId, 700n);
+			expect(made.node.sends).to.have.length(7);
 		});
 
 		it('places the parts again, once, at the dearest rate of the quotes a channel when a channel does not hold its part: the larger channel is asked once more, the smaller keeps its quote, and it is paid', async () => {
@@ -796,6 +898,63 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 			);
 		});
 
+		it('keeps the first placing when an ask of the second is refused only while the quotes of the first have the 20 seconds left that a payment in parts starts with: otherwise ERR_BEIGNET_LN_QUOTE_EXPIRED, nothing sent', async () => {
+			/**
+			 * Three channels and a payment worth 450 units: three parts of 150
+			 * fit, and at the rate two of 225 would. The peer takes `seconds`
+			 * to answer each ask for 225, and refuses the second.
+			 */
+			const slow = (seconds: bigint): World => {
+				let late = 0;
+				const made: World = world({
+					channels: [{ local: 300n }, { local: 290n }, { local: 280n }],
+					amountMsat: 450_000n,
+					rate: NOMINAL,
+					answer:
+						(tapd) =>
+						(request, peer): FakeQuoteAnswer | undefined => {
+							if (request.maxInAsset !== 225_000n) return tapd(request, peer);
+							made.clock.now += seconds;
+							return ++late === 2
+								? { reject: { code: 1, message: 'price oracle unavailable' } }
+								: tapd(request, peer);
+						}
+				});
+				return made;
+			};
+			// 25 seconds an ask: the first placing's quotes, asked for a
+			// minute, have 10 seconds left.
+			const late = slow(25n);
+			const refused = await refusal(late.quote());
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_QUOTE_EXPIRED');
+			expect(amounts(late)).to.deep.equal([
+				450_000n,
+				450_000n,
+				450_000n,
+				150_000n,
+				150_000n,
+				150_000n,
+				225_000n,
+				225_000n
+			]);
+			expect(late.node.sends).to.deep.equal([]);
+			expect(late.quoteRows()).to.deep.equal([]);
+			expect(late.row()).to.equal(undefined);
+			// 20 seconds an ask: 20 seconds left, and the first placing is
+			// kept and paid.
+			const timely = slow(20n);
+			const quote = await timely.quote();
+			expect(quote.expiresAt - timely.clock.now).to.equal(20n);
+			expect(quote).to.deep.include({ parts: 3, assetAmount: 450n });
+			expect(quote.quoteIds.map(hexOf)).to.deep.equal(
+				timely.asked.slice(3, 6).map((request) => hexOf(request.id))
+			);
+			expect(await timely.pay(quote.quoteId, 450n)).to.deep.include({
+				status: 'pending',
+				parts: 3
+			});
+		});
+
 		it('refuses with ERR_BEIGNET_LN_PAYMENT, nothing sent, a split in which a part under a quote of several parts would carry as many units as one HTLC of that quote', async () => {
 			// A unit is worth 100 sat and each channel holds 4: the whole, 4.2
 			// units' worth, is refused for its size. No route carries more
@@ -876,6 +1035,71 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 				])
 			);
 		});
+
+		it('tries one HTLC over every channel of every peer before any split: a peer that refuses the whole for its size does not keep another peer from carrying it in one', async () => {
+			const made = world({
+				channels: [
+					{ local: 300n, peer: OTHER_PEER },
+					{ local: 290n, peer: OTHER_PEER },
+					{ local: 280n }
+				],
+				amountMsat: 270_000n,
+				rate: NOMINAL,
+				answer:
+					() =>
+					(_request, peer): FakeQuoteAnswer | undefined =>
+						peer === OTHER_PEER ? MIN_FILL : undefined
+			});
+			const quote = await made.quote();
+			expect(askedOf(made)).to.deep.equal([
+				[OTHER_PEER, 2],
+				[PEER, 1]
+			]);
+			expect(made.answered).to.deep.equal([MIN_FILL, MIN_FILL, undefined]);
+			expect(hexOf(quote.peer)).to.equal(PEER);
+			expect(quote).to.deep.include({ parts: 1, assetAmount: 270n });
+			expect(hexOf(quote.channelId)).to.equal(idOf(made.channels[2]));
+		});
+
+		it("splits a peer that gave a quote for the whole and then refused the split's own quote for its size one quote a channel, at the rate it gave, and puts no part under the quote of the whole", async () => {
+			// A base fee of 1,000 msat a route: the parts carry 1,000 msat more
+			// than the whole, so the split asks a quote of its own for them.
+			let index = 0;
+			const made = pastOne({
+				route: { feeBaseMsat: 1_000n },
+				answer: () => (): FakeQuoteAnswer | undefined =>
+					index++ === 1 ? MIN_FILL : undefined
+			});
+			const quote = await made.quote();
+			expect(amounts(made)).to.deep.equal([
+				50_002_000n,
+				50_003_000n,
+				25_001_500n,
+				25_001_500n
+			]);
+			expect(made.answered).to.deep.equal([
+				undefined,
+				MIN_FILL,
+				undefined,
+				undefined
+			]);
+			const [whole, , first, second] = made.asked.map((request) => request.id);
+			expect(quote.parts).to.equal(2);
+			expect(quote.quoteIds.map(hexOf)).to.deep.equal(
+				[first, second].map(hexOf)
+			);
+			await made.pay(quote.quoteId, quote.assetAmount);
+			expect(sends(made).map((part) => part[3])).to.deep.equal(
+				[first, second].map(hexOf)
+			);
+			made.channels.forEach((_, part) =>
+				expect(sent(made, part).routed).to.equal(
+					made.asked[2 + part].maxInAsset
+				)
+			);
+			// The quote of the whole lapses unspent.
+			expect(made.reservations(whole)).to.deep.equal([]);
+		});
 	});
 
 	describe('the quote', () => {
@@ -951,6 +1175,88 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 			expect(made.payer.quotes.get(KEY, made.asked[2].id)).to.deep.include({
 				reservations: []
 			});
+		});
+
+		it("rejects with the peer's refusal for its size, ERR_BEIGNET_LN_NO_QUOTE with its code and message and no partsNeeded, when no rate is known and the slots and the bitcoin of the peer's channels cannot take the parts", async () => {
+			// One channel of 300 units with the bitcoin of one carrier, and a
+			// payment worth 306: it takes one HTLC, which the peer refuses for
+			// its size, and two parts could not take 306 units from 300.
+			const made = world({
+				channels: [{ local: 300n }],
+				amountMsat: 306_000n,
+				rate: NOMINAL
+			});
+			oneCarrier(made, made.channels[0]);
+			expect(made.payer.sendableUnits(infoOf(made, made.channels[0]))).to.equal(
+				300n
+			);
+			const refused = await refusal(made.quote());
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_NO_QUOTE');
+			expect(refused.details).to.deep.equal({
+				peerCode: 2,
+				peerMessage: 'minimum fill not met'
+			});
+			expect(amounts(made)).to.deep.equal([306_000n]);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.quoteRows()).to.deep.equal([]);
+		});
+
+		it('refuses with ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND and no partsNeeded when the quotes of the second placing, dearer than the first, come to more units than the channels hold, though the channels have the slots and the bitcoin for the parts', async () => {
+			// 240, 60 and 240 units, and a payment worth 470 at one unit a
+			// satoshi. The first placing, a third a channel, gives the 60-unit
+			// channel 157 units; placed again at the rate, in two parts of
+			// 235,000 msat, the peer prices each 3% dearer: 242 units, of 240.
+			const DEARER: rfq.FixedPoint = { coefficient: 103_000_000n, scale: 0 };
+			const made = world({
+				channels: [{ local: 240n }, { local: 60n }, { local: 240n }],
+				amountMsat: 470_000n,
+				rate: NOMINAL,
+				answer:
+					(tapd) =>
+					(request, peer): FakeQuoteAnswer | undefined =>
+						request.maxInAsset === 235_000n
+							? { rate: DEARER }
+							: tapd(request, peer)
+			});
+			const refused = await refusal(made.quote());
+			expect(amounts(made)).to.deep.equal([
+				470_000n,
+				470_000n,
+				470_000n,
+				156_667n,
+				156_667n,
+				156_666n,
+				235_000n,
+				235_000n
+			]);
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND');
+			expect(refused.message).to.equal(
+				'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND: the quotes of the peer came to more units than its asset channels hold: ask for its price again'
+			);
+			expect(refused.details?.partsNeeded).to.equal(undefined);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.quoteRows()).to.deep.equal([]);
+		});
+
+		it("ends the split over a peer whose quote a channel is an accept short of fill-or-kill: ERR_BEIGNET_LN_NO_QUOTE with the session's refusal as its cause and no peer code, nothing sent", async () => {
+			const made = world({
+				channels: [{ local: 300n }, { local: 290n }],
+				amountMsat: 500_000n,
+				rate: NOMINAL,
+				answer:
+					(tapd) =>
+					(request, peer): FakeQuoteAnswer | undefined =>
+						request.maxInAsset === 250_000n
+							? { rate: NOMINAL, fill: 249_000n }
+							: tapd(request, peer)
+			});
+			const refused = await refusal(made.quote());
+			expect(refused.code).to.equal('ERR_BEIGNET_LN_NO_QUOTE');
+			expect(refused.details?.peerCode).to.equal(undefined);
+			expect((refused.cause as { code?: string }).code).to.match(/^ERR_RFQ_/);
+			expect(amounts(made)).to.deep.equal([500_000n, 500_000n, 250_000n]);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.quoteRows()).to.deep.equal([]);
 		});
 
 		it('passes over a peer that gives no answer, as before: asked once for each of its channels and not again for the split, which goes over the next peer; alone, it is refused with that refusal, which keeps its cause', async () => {
@@ -1040,12 +1346,15 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 				expect(refused.code).to.equal('ERR_BEIGNET_LN_NO_QUOTE');
 				return refused.details;
 			};
+			// Controls, the separators of lines and paragraphs, and the controls
+			// and marks of direction.
 			const controls =
-				'\u0000\u0007\u001b\u001f\u007f\u0080\u0085\u009f‪‫‬‭‮⁦⁧⁨⁩';
+				'\u0000\u0007\u001b\u001f\u007f\u0080\u0085\u009f‪‫‬‭‮⁦⁧⁨⁩' +
+				'\u2028\u2029\u200e\u200f';
 			expect(
 				await refusedWith(
 					1,
-					`  ${controls}price\t oracle\u0000 unavailable\r\n${controls}  `
+					`  ${controls}price\t${controls} oracle\u0000 unavailable\r\n${controls}  `
 				)
 			).to.deep.include({
 				peerCode: 1,
@@ -1301,6 +1610,42 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 			expect(made.reservations(c)).to.deep.equal([
 				[offered(made.channels[1], 0n), '253', '25000500', 'reserved']
 			]);
+		});
+
+		it('sends each part under quotes a channel within what a tapd peer allows under its own quote, over routes that charge a fee: what it asks the peer to carry within the quote, its units and one more worth what the peer forwards, and its units at least what it carries comes to', async () => {
+			const made = pastOne({
+				route: { feeBaseMsat: 1_000n, feeProportionalMillionths: 1_000n }
+			});
+			const quote = await made.quote();
+			expect(quote.parts).to.equal(2);
+			expect(new Set(quote.quoteIds.map(hexOf)).size).to.equal(2);
+			await made.pay(quote.quoteId, quote.assetAmount);
+			expect(made.node.sends).to.have.length(2);
+			let units = 0n;
+			made.channels.forEach((_, index) => {
+				const part = sent(made, index);
+				const request = made.asked.find(
+					(asked) => asked.id.toString('hex') === part.rfqId
+				)!;
+				// The peer's checks: the units and one more cover what it
+				// forwards, and what it carries under the quote is within it.
+				expect(
+					rfq.unitsToMilliSatoshi(
+						{ coefficient: part.units + 1n, scale: 0 },
+						ASK
+					) >= part.value
+				).to.equal(true);
+				expect(part.routed <= request.maxInAsset).to.equal(true);
+				// The wallet's own book: at least what the millisatoshis it
+				// carries come to, rounded down.
+				expect(
+					part.units >=
+						rfq.scaleFixedPoint(rfq.milliSatoshiToUnits(part.routed, ASK), 0)
+							.coefficient
+				).to.equal(true);
+				units += part.units;
+			});
+			expect(units).to.equal(quote.assetAmount);
 		});
 	});
 });
