@@ -703,6 +703,28 @@ Beignet subpath (`beignet/lightning`, from one module).
   when no channel could. `payInvoice()` and `createInvoice()` refuse with
   it too when the peer went away after the quote was given: nothing is
   written or sent, and the quote stays usable for when the peer is back.
+- A channel that is reconnecting is waited for: its peer is connected and
+  the channel awaits its reestablish, marked by the engine to return to
+  the open state. The engine makes it usable without the wallet doing
+  anything. `quotePayment()` waits up to 5 seconds while no channel of
+  the asset (or the one `channelId` names) can send and one that holds
+  units to send is reconnecting, and `payInvoice()` while a channel its
+  quote sends over is reconnecting, reading the engine's channels and
+  peers every 100 ms. Each goes on as soon as the channel is usable, and
+  asks, writes and sends nothing meanwhile. Still reconnecting after 5
+  seconds, they refuse with `ERR_BEIGNET_LN_CHANNEL_SETTLING`, and the
+  quote stays usable. `quotePayment()` refuses an invoice paid during its
+  wait with `ERR_BEIGNET_LN_ALREADY_PAID`, and `payInvoice()` refuses
+  before its wait what needs no channel: a `maxAssetAmount` that is not a
+  positive bigint, a quote that is gone or, for a payment in parts, has
+  under 20 seconds left, an invoice paid or being paid, and, only when it
+  is to wait, a `maxAssetAmount` below the quote's units. A payment that
+  does not wait has the units its route takes when it is paid held to
+  `maxAssetAmount`. The wait covers a connected peer's reestablish only: from
+  the dial until the peer's init the engine does not list the peer, so a
+  payment over its channel is refused at once with
+  `ERR_BEIGNET_LN_PEER_OFFLINE`. `quoteInvoice()` and `createInvoice()`
+  do not wait.
 - `fixedOutputFeeStatus(forFeeSatoshis?)` of the host object is the
   engine's read of its fee coin pool, which pays the fees of a channel's
   fixed outputs, handed through unchanged: `available: true` with `budget`,
@@ -1046,6 +1068,10 @@ asset side of a payment: it is handed nothing.
 `ERR_BEIGNET_LN_PEER_OFFLINE` is the channel's peer not connected when the
 payment is asked for, which can be well after the quote was given: nothing
 is recorded or sent, and the same quote pays once the peer is back.
+`ERR_BEIGNET_LN_CHANNEL_SETTLING` is a channel of the quote still
+reconnecting after `payInvoice` waited 5 seconds for it, its peer connected
+and the channel awaiting its reestablish: nothing is recorded or sent, and
+the same quote pays once the channel is usable.
 `ERR_BEIGNET_LN_CARRIER_UNFUNDED` is this side of the channel without the
 Bitcoin a payment carries, though it has the units: every asset payment
 moves a few hundred satoshis to the payee's side for good. Its `details`
@@ -1097,7 +1123,13 @@ one channel: `paymentLimits()` gives, for each asset, the most one payment
 can send, what the best peer's channels hold together, each with a slot
 and a carrier for one more HTLC (`sendPeer`, and its fullest channel in
 `sendChannelId`), and the most it can receive, over the best single
-channel.
+channel. A channel that is reconnecting is in neither figure:
+`pendingSend` and `pendingReceive` give what such channels would add to
+`maxSend` and `maxReceive` once usable, counted the same way, and are 0n
+when they would add nothing. An application that reads `maxSend` 0 and
+`pendingSend` above 0 can ask for the quote, which waits for the channel.
+An asset whose channels are all reconnecting has an entry with no
+`sendPeer`, `sendChannelId` or `receiveChannelId`.
 
 Each call of `payInvoice` is one try, and the record stands for the latest:
 
@@ -1367,9 +1399,11 @@ is refused as before.
 - **The fewest parts, at most 8** (`MAX_ASSET_PAYMENT_PARTS`). A channel
   takes a part while it has a slot, the peer's `max_accepted_htlcs` and the
   engine's default of 8 asset HTLCs it offers at once less those it offered
-  that are still there, and while its bitcoin covers one more carrier and
-  the commitment fee each HTLC past the first adds, 172 weight units at
-  twice the feerate of the channel's commitments as the engine keeps it:
+  that are pending or committed, as the engine counts them (one settled or
+  failed that waits for the peer's final revoke takes no slot), and while
+  its bitcoin covers one more carrier and the commitment fee each HTLC
+  past the first adds, 172 weight units at twice the feerate of the
+  channel's commitments as the engine keeps it:
   the rate the side that opened the channel committed to, or a higher one
   an update of the fee stages, counted whichever side opened it. A channel
   whose feerate cannot be read takes one part. A route that carries no

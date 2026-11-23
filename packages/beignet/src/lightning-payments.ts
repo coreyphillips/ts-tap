@@ -775,6 +775,8 @@ const peerKey = (peer: string): Buffer => Buffer.from(peer, 'hex');
 const randomBytes = (length: number): Uint8Array =>
 	globalThis.crypto.getRandomValues(new Uint8Array(length));
 const { OFFERED, RECEIVED } = native.channel.HtlcDirection;
+const { PENDING: HTLC_PENDING, COMMITTED: HTLC_COMMITTED } =
+	native.channel.HtlcState;
 /**
  * The payment hash of every invoice whose record was pruned, kept for good
  * with how the invoice ended. The engine keeps an invoice past its expiry,
@@ -3702,7 +3704,9 @@ export class AssetPayments {
 	 * How many more HTLCs a channel takes from this side now: the peer's
 	 * `max_accepted_htlcs` and the engine's default bound on the asset
 	 * HTLCs it offers at once, whichever is lower, less those it offered
-	 * that are still there. One when the channel's state does not say.
+	 * that are pending or committed, as the engine counts them: one settled
+	 * or failed that waits for the peer's final revoke takes no slot. One
+	 * when the channel's state does not say.
 	 */
 	private freeSlots(info: Info): number {
 		const state = this.node?.getRawChannel(info.channelId)?.getFullState();
@@ -3710,7 +3714,11 @@ export class AssetPayments {
 		if (!state || typeof accepted !== 'number') return 1;
 		let offered = 0;
 		for (const htlc of state.htlcs.values())
-			if (htlc.direction === OFFERED) offered += 1;
+			if (
+				htlc.direction === OFFERED &&
+				(htlc.state === HTLC_PENDING || htlc.state === HTLC_COMMITTED)
+			)
+				offered += 1;
 		return Math.max(0, Math.min(ENGINE_OFFERED_HTLCS, accepted) - offered);
 	}
 
