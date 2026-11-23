@@ -1050,9 +1050,13 @@ const open = async (
 		groupKey?: Buffer;
 		pendingChannelId?: Buffer;
 	} = {}
-): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> => {
+): Promise<{
+	pendingChannelId: Buffer;
+	channelId: Buffer;
+	request: Parameters<Service['openChannel']>[0];
+}> => {
 	unwrap(await left.wallet.refreshWallet({}));
-	const opened = await left.service.openChannel({
+	const request = {
 		pendingChannelId: terms.pendingChannelId ?? randomBytes(32),
 		peer: nodeKey(right),
 		assets: terms.assets ?? [{ assetId, amount: terms.units ?? CHANNEL_UNITS }],
@@ -1061,7 +1065,8 @@ const open = async (
 		pushMsat: terms.pushMsat ?? 500_000_000n,
 		feeRate: 1,
 		maxFee: 10_000n
-	});
+	};
+	const opened = await left.service.openChannel(request);
 	// The node was shown the funding transaction without a witness and
 	// publishes nothing of it: this wallet does, once the peer has signed.
 	await until('asset funding broadcast', async () => {
@@ -1086,7 +1091,7 @@ const open = async (
 		() =>
 			[left, right].map((host) => stateOf(host, opened.channelId)).join('\n')
 	);
-	return opened;
+	return { ...opened, request };
 };
 
 /** One asset payment from an invoice of `to`, settled. Returns its payment hash. */
@@ -2722,7 +2727,7 @@ const mixedStep = async (
 	};
 	observed = sample;
 	try {
-		const { channelId } = await open(left, right, assets[0].assetId, {
+		const { channelId, request } = await open(left, right, assets[0].assetId, {
 			assets,
 			groupKey,
 			pendingChannelId
@@ -2796,27 +2801,14 @@ const mixedStep = async (
 			assert.equal(outpoints.size, 1);
 		}
 		// Retrying the signed open reuses its funding and destination terms.
-		const retry = await left.service.openChannel({
-			pendingChannelId,
-			peer: nodeKey(right),
-			assets,
-			groupKey,
-			fundingSatoshis: 2_000_000n,
-			pushMsat: 500_000_000n,
-			feeRate: 1
-		});
+		const retry = await left.service.openChannel(request);
 		assert.deepEqual(retry.channelId, channelId);
 		await assert.rejects(
 			left.service.openChannel({
-				pendingChannelId,
-				peer: nodeKey(right),
-				assets: assets.map((out, i) =>
+				...request,
+				assets: request.assets.map((out, i) =>
 					i ? out : { ...out, amount: out.amount + 1n }
-				),
-				groupKey,
-				fundingSatoshis: 2_000_000n,
-				pushMsat: 500_000_000n,
-				feeRate: 1
+				)
 			}),
 			/terms.*changed/
 		);
