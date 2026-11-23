@@ -1405,18 +1405,27 @@ is refused as before.
   split's own quote for its parts, goes under a quote a channel. Each
   channel the parts use is asked one quote for what the routes of its
   parts carry together, in the order of the parts, and its parts go under
-  it: within one channel's units, which such a peer prices. All are asked
-  before anything is sent; the first refusal ends the split over the peer,
-  and the quotes it had given lapse unspent. The parts are placed first at
-  the rate of a quote the peer gave in the call or, with none, over every
-  channel of the peer, one part each where the route limit allows, never
-  in fewer than two. They are placed once more, at the dearest of those
-  quotes' rates, when a channel does not hold its parts' units at its own
-  quote's rate, or when that takes fewer parts: a channel whose quote
-  covers its new parts keeps it, and any other is asked once more. When
-  the second placing cannot be made, or one of its quotes is refused, the
-  first stands where its channels hold its units. There is no third, so no
-  channel is asked more than two quotes a call. A primary of this library
+  it. All are asked before anything is sent. The parts are placed first
+  at the rate of a quote the peer gave in the call or, with none, over
+  every channel of the peer, one part each where the route limit allows,
+  never in fewer than two. With no rate, parts that the route limit makes
+  more than the channels are raised to the next multiple of the channels,
+  as many on each, where that is at most 8 parts and the channels' slots
+  and carriers take them, and otherwise stay as placed. Each quote is so
+  for what its channel's parts carry, which a peer that prices up to the
+  wallet's largest channel with it prices when the payment, shared evenly
+  over the channels, is within that channel. The parts are placed once
+  more, at the dearest of those quotes' rates, when a channel does not
+  hold its parts' units at its own quote's rate, or when that takes fewer
+  parts: a channel whose quote covers its new parts keeps it, and any
+  other is asked once more. There is no third, so no channel is asked
+  more than two quotes a call. A refusal in the first placing ends the
+  split over the peer, and the quotes it had given lapse unspent. When
+  the second placing cannot be made, one of its quotes is refused, or its
+  channels do not hold its units, the first is returned where its own
+  channels hold its units and its quotes have at least 20 seconds left,
+  the time a payment in parts starts with; with less, `quotePayment`
+  rejects with `ERR_BEIGNET_LN_QUOTE_EXPIRED`. A primary of this library
   prices a payment over the peer's channels together and refuses with
   code 1, so a split through it goes under one quote, as before.
 - **The payer bears the rounding.** Each part carries the fewest units
@@ -1438,17 +1447,27 @@ is refused as before.
   the first part's quote, which names the payment, `assetRate` its rate,
   `expiresAt` the end of the first of the quotes to end, and `priced`
   false when any of their rates is the nominal one.
-- **Refused with nothing sent** when the units, the slots or the bitcoin of
-  the peer's channels fall short (`ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND`,
-  with `details.partsNeeded` when it is the slots or the bitcoin), when
-  the routes would take more than 8 parts (`ERR_BEIGNET_LN_PAYMENT`,
-  `partsNeeded: 9`), when a part would carry as many units as one HTLC
-  of the whole, and when a part under a quote of several parts would
-  carry as many as one HTLC of that quote's fill, which a primary would
-  take as the whole of its quote. A quote a channel the peer refuses
-  rejects with its refusal, `ERR_BEIGNET_LN_NO_QUOTE` with
-  `details.peerCode` and `details.peerMessage`. Where no peer's channels
-  carry the parts, the refusal is that of the first peer tried.
+- **Refused with nothing sent** when the units, the slots or the bitcoin
+  of the peer's channels fall short
+  (`ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND`, with `details.partsNeeded` when
+  it is the slots or the bitcoin), when the routes would take more than 8
+  parts (`ERR_BEIGNET_LN_PAYMENT`, `partsNeeded: 9`), when a part would
+  carry as many units as one HTLC of the whole, and when a part under a
+  quote of several parts would carry as many as one HTLC of that quote's
+  fill, which a primary would take as the whole of its quote. A quote a
+  channel the peer refuses rejects with its refusal,
+  `ERR_BEIGNET_LN_NO_QUOTE` with `details.peerCode` and
+  `details.peerMessage`. Under quotes a channel with no rate known, parts
+  that the slots and the bitcoin of the peer's channels cannot take reject
+  with the peer's refusal for its size: with no rate the wallet cannot
+  tell whether more slots or bitcoin would carry the payment. Quotes a
+  channel that come to more units than the channels hold, where their
+  slots and bitcoin take the parts at the quotes' rate, as when the peer's
+  price moved between the two placings, are refused with
+  `ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND`, "the quotes of the peer came to
+  more units than its asset channels hold: ask for its price again",
+  without `partsNeeded`. Where no peer's channels carry the parts, the
+  refusal is that of the first peer tried.
 
 `payInvoice` starts a payment in parts only with at least 20 seconds left
 of its quote, or of the first of its quotes to end; otherwise

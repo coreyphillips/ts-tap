@@ -3852,20 +3852,35 @@ export class AssetPayments {
 	 * the parts use is asked one quote for what its parts' routes carry, in
 	 * the order of the parts and before anything is sent, and its parts go
 	 * under it. They are placed at the rate of a quote the peer gave in the
-	 * call or, with none, over every channel of the peer, one part each
-	 * where the route limit allows, never in fewer than two. They are placed
-	 * once more, at the dearest of those quotes' rates, when a channel does
-	 * not hold its parts' units at its own quote's rate, or when that takes
-	 * fewer parts: a channel whose quote covers its new parts keeps it, and
-	 * any other is asked once more. When that fails, the first placing
-	 * stands where its channels hold its units. A part alone under its quote
-	 * whose route carries that quote's fill carries what one HTLC of the
-	 * quote does, rounded down. The first refusal of a quote a channel ends
-	 * the split over the peer, and no channel is asked more than two.
+	 * call or, with none, over every channel of the peer, one part each where
+	 * the route limit allows, never in fewer than two; with none, parts that
+	 * the route limit makes more than the channels are raised to the next
+	 * multiple of the channels, as many on each, where that is at most
+	 * `MAX_ASSET_PAYMENT_PARTS` and the slots and carriers take them. Each
+	 * quote is so for what its channel's parts carry, which a peer that
+	 * prices up to the wallet's largest channel with it prices when the
+	 * payment, shared evenly over the channels, is within that channel. They
+	 * are placed once more, at the dearest of those quotes' rates, when a
+	 * channel does not hold its parts' units at its own quote's rate, or when
+	 * that takes fewer parts: a channel whose quote covers its new parts
+	 * keeps it, and any other is asked once more, no channel more than two. A
+	 * refusal of a quote a channel in the first placing ends the split over
+	 * the peer. When the second placing cannot be made, one of its quotes is
+	 * refused or its channels do not hold its units, the first stands where
+	 * its channels hold its units and its quotes have
+	 * `PARTS_QUOTE_MARGIN_SECONDS` left; with less, the call is refused with
+	 * `ERR_BEIGNET_LN_QUOTE_EXPIRED`. A part alone under its quote whose
+	 * route carries that quote's fill carries what one HTLC of the quote
+	 * does, rounded down.
 	 *
-	 * Refused with nothing sent, and with `details.partsNeeded` when slots
-	 * or bitcoin fall short; a payment whose routes take more than 8 parts
-	 * is refused with `ERR_BEIGNET_LN_PAYMENT`.
+	 * Refused with nothing sent, and with `details.partsNeeded` when slots or
+	 * bitcoin fall short; a payment whose routes take more than 8 parts is
+	 * refused with `ERR_BEIGNET_LN_PAYMENT`. Under quotes a channel, parts
+	 * that the slots and bitcoin cannot take with no rate known are refused
+	 * with the peer's refusal for its size, and quotes that come to more
+	 * units than the channels hold, whose slots and bitcoin take the parts at
+	 * the quotes' rate, with `ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND` and no
+	 * `partsNeeded`.
 	 */
 	async quotePayment(params: AssetPayQuoteOptions): Promise<AssetPayQuote> {
 		const client = this.requireClient();
@@ -4164,16 +4179,21 @@ export class AssetPayments {
 		/**
 		 * The payment in parts over the channels of `peer`, under a quote a
 		 * channel: for a peer that prices no more than one channel holds, as a
-		 * tapd peer does. Each channel the parts use is asked a quote for what
-		 * its parts' routes carry, in the order of the parts, before anything
-		 * is sent; the first refusal ends the split. Placed first at the rate
-		 * of a quote the peer gave in the call, or without one over every
-		 * channel of the peer, one part each where the route limit allows.
-		 * Placed once more, at the dearest of those quotes' rates, when a
-		 * channel does not hold its parts' units at its own quote's rate, or
-		 * when that takes fewer parts: a channel whose quote covers its new
-		 * parts keeps it, and any other is asked once more. When that fails,
-		 * the first placing stands where its channels hold its units.
+		 * tapd peer does, whose refusal for its size is `forSize`. Each channel
+		 * the parts use is asked a quote for what its parts' routes carry, in
+		 * the order of the parts, before anything is sent; a refusal in the
+		 * first placing ends the split. Placed first at the rate of a quote the
+		 * peer gave in the call, or without one over every channel of the peer,
+		 * one part each where the route limit allows and as many on each where
+		 * it takes more (`evenly`); without one and with nothing placed,
+		 * `forSize` stands. Placed once more, at the dearest of those quotes'
+		 * rates, when a channel does not hold its parts' units at its own
+		 * quote's rate, or when that takes fewer parts: a channel whose quote
+		 * covers its new parts keeps it, and any other is asked once more. When
+		 * that cannot be placed, is refused or does not fit, the first placing
+		 * stands where its channels hold its units and its quotes have
+		 * `PARTS_QUOTE_MARGIN_SECONDS` left (`ERR_BEIGNET_LN_QUOTE_EXPIRED`
+		 * with less). What does not fit otherwise is refused by `refuseAt`.
 		 */
 		const splitByChannel = async (
 			peer: string,
