@@ -488,8 +488,10 @@ same on both sides. What differs is what the peer does with them:
   cover the payment, the peer refuses with code 2, a minimum fill not met.
   A payment worth more than that channel holds then goes in parts when its
   invoice offers basic_mpp, under a quote a channel, each quote for what
-  its channel's parts carry, which the peer prices when the payment,
-  shared evenly over the channels, is within that channel.
+  its channel's parts carry, which the peer prices when that is within
+  its largest channel with the wallet; parts spread evenly over the
+  channels are within it whenever the payment, shared evenly over them,
+  is.
 - **The peer's price has its own expiry.** The peer answers with the
   expiry of the price its oracle gave, which can be later than the wallet
   asked for. The wallet takes the quote and uses it no longer than it
