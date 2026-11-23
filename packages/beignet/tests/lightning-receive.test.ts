@@ -862,6 +862,8 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			const statusOf = (made: Started, hash: Buffer): unknown =>
 				(made.node.getPayment(hash) as { status?: unknown } | undefined)
 					?.status;
+			/** The peer of a second asset channel: the negation of the generator point. */
+			const OTHER_PEER = '03' + KEY.subarray(1).toString('hex');
 
 			it('takes a plain HTLC for it at its wire amount, and its settle moves that bitcoin to the wallet side of the asset channel and no units', async () => {
 				const made = beside();
@@ -886,6 +888,40 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				expect(invoiceEvents(made)).to.deep.equal([]);
 				expect(made.service.invoices()).to.deep.equal([]);
 				expect(made.errors).to.deep.equal([]);
+			});
+
+			it('answers its wire amount for a plain HTLC that carries less than its onion declares or the invoice asks, and the engine refuses it with nothing moved', () => {
+				const made = beside();
+				const said = answers(made);
+				const hash = ordinaryInvoice(made, 2_000_000n);
+				const before = sides(made.channel);
+				// The onion declares what the HTLC carries, short of the face.
+				expect(() =>
+					made.node.receiveHtlc(made.channel, {
+						paymentHash: hash,
+						wireAmountMsat: 1_500_000n,
+						declaredMsat: 1_500_000n
+					})
+				).to.throw('incorrect_or_unknown_payment_details');
+				// The onion declares the face, and the HTLC carries less.
+				expect(() =>
+					made.node.receiveHtlc(made.channel, {
+						paymentHash: hash,
+						wireAmountMsat: 1_500_000n
+					})
+				).to.throw('final_incorrect_htlc_amount');
+				// A part of a declared total below the face.
+				expect(() =>
+					made.node.receiveHtlc(made.channel, {
+						paymentHash: hash,
+						wireAmountMsat: 500_000n,
+						declaredMsat: 500_000n,
+						totalMsat: 1_000_000n
+					})
+				).to.throw('incorrect_or_unknown_payment_details');
+				expect(said).to.deep.equal([1_500_000n, 1_500_000n, 500_000n]);
+				expect(sides(made.channel)).to.deep.equal(before);
+				expect(statusOf(made, hash)).to.equal(undefined);
 			});
 
 			it('takes a plain HTLC for an ordinary hold invoice at its wire amount and holds it until it is settled, and another until it is failed back, with nothing moved', async () => {
@@ -976,6 +1012,84 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				});
 			});
 
+			it('collects two plain parts that both come over the asset channel, and settles them whole', async () => {
+				const made = beside();
+				const told = outcomes(made);
+				const said = answers(made);
+				const hash = ordinaryInvoice(made, 2_000_000n);
+				const before = sides(made.channel);
+				for (const part of [1_200_000n, 800_000n])
+					expect(
+						made.node.receiveHtlc(made.channel, {
+							paymentHash: hash,
+							wireAmountMsat: part,
+							declaredMsat: part,
+							totalMsat: 2_000_000n
+						}).value
+					).to.equal(part);
+				await settle();
+				expect(said).to.deep.equal([1_200_000n, 800_000n]);
+				expect(statusOf(made, hash)).to.equal(COMPLETED);
+				expect(sides(made.channel)).to.deep.equal({
+					...before,
+					localBalanceMsat: before.localBalanceMsat + 2_000_000n,
+					remoteBalanceMsat: before.remoteBalanceMsat - 2_000_000n
+				});
+				expect(told).to.deep.equal([]);
+			});
+
+			it('takes a plain part over an asset channel of another peer at its wire amount, in one set with a part over the first', async () => {
+				const made = beside();
+				const other = fakeChannel(3, OTHER_PEER, 'NORMAL', 50n);
+				made.node.channels.push(other);
+				const said = answers(made);
+				const hash = ordinaryInvoice(made, 2_000_000n);
+				const before = [sides(made.channel), sides(other)];
+				for (const channel of [made.channel, other])
+					made.node.receiveHtlc(channel, {
+						paymentHash: hash,
+						wireAmountMsat: 1_000_000n,
+						declaredMsat: 1_000_000n,
+						totalMsat: 2_000_000n
+					});
+				await settle();
+				expect(said).to.deep.equal([1_000_000n, 1_000_000n]);
+				expect(statusOf(made, hash)).to.equal(COMPLETED);
+				expect([sides(made.channel), sides(other)]).to.deep.equal(
+					before.map((side) => ({
+						...side,
+						localBalanceMsat: side.localBalanceMsat + 1_000_000n,
+						remoteBalanceMsat: side.remoteBalanceMsat - 1_000_000n
+					}))
+				);
+			});
+
+			it('refuses a part with units for it while a plain set of it is collected, and the plain set still completes', async () => {
+				const made = beside();
+				const hash = ordinaryInvoice(made, 2_000_000n);
+				const plainPart = {
+					paymentHash: hash,
+					wireAmountMsat: 1_000_000n,
+					declaredMsat: 1_000_000n,
+					totalMsat: 2_000_000n
+				};
+				made.node.receiveHtlc(made.channel, plainPart);
+				expect(() =>
+					made.node.receiveHtlc(made.channel, {
+						...plainPart,
+						wireAmountMsat: 354_000n,
+						customRecords: lightning.htlcToCustomRecords({
+							balances: [{ assetId: FUNDED_ASSET, amount: 100n }],
+							rfqId: Buffer.alloc(32, 3)
+						})
+					})
+				).to.throw('cannot settle a Bitcoin invoice');
+				expect(statusOf(made, hash)).to.equal(undefined);
+				made.node.receiveHtlc(made.ordinary, plainPart);
+				await settle();
+				expect(statusOf(made, hash)).to.equal(COMPLETED);
+			});
+
 			it('refuses a plain HTLC over the asset channel of a hash the node is paying before the wallet is asked', () => {
 				const made = beside();
 				const said = answers(made);
@@ -1020,6 +1134,38 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 					status: 'open',
 					receivedAssetAmount: 0n
 				});
+			});
+
+			it('takes a plain HTLC for it over the asset channel while the row of an asset invoice the engine failed to make stands, and leaves the row', async () => {
+				const made = beside();
+				const quote = await made.service.quoteInvoice({
+					asset: { assetId: FUNDED_ASSET },
+					amount: 250n
+				});
+				const create = made.node.createInvoice;
+				made.node.createInvoice = (): never => {
+					throw new Error('the engine is going away');
+				};
+				expect(
+					await rejection(
+						made.service.createInvoice({ quoteId: quote.quoteId })
+					)
+				).to.contain('going away');
+				made.node.createInvoice = create;
+				const rows = (): string[] =>
+					[...made.backend.rows.keys()].filter((key) =>
+						key.startsWith(ROWS + 'invoice-making/')
+					);
+				expect(rows()).to.have.length(1);
+				const hash = ordinaryInvoice(made, 2_000_000n);
+				expect(
+					made.node.receiveHtlc(made.channel, {
+						paymentHash: hash,
+						wireAmountMsat: 2_000_000n
+					}).value
+				).to.equal(2_000_000n);
+				expect(rows()).to.have.length(1);
+				expect(made.service.invoices()).to.deep.equal([]);
 			});
 
 			it('answers the same plain HTLC the same when it is asked again, and after a restart', async () => {

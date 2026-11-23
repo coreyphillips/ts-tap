@@ -535,6 +535,18 @@ describe('what the engine is told about an incoming HTLC', () => {
 			);
 		});
 
+		it('is taken at its wire amount when its onion declares more, which the engine then holds against the onion', () => {
+			const { value } = setup();
+			expect(
+				value(
+					plain({
+						wireAmountMsat: 354_000n,
+						hopPayload: { amountToForwardMsat: FACE }
+					})
+				)
+			).to.equal(354_000n);
+		});
+
 		it('is taken at its wire amount while the wallet service is not running, which still refuses what it knows', () => {
 			const { value } = setup({ ready: () => false });
 			expect(value(plain())).to.equal(354_000n);
@@ -574,7 +586,7 @@ describe('what the engine is told about an incoming HTLC', () => {
 
 		it('is taken at its wire amount with records of the peer that are none of the asset ones', () => {
 			const { value } = setup();
-			for (const type of [65537n, 65542n, 70_000n])
+			for (const type of [65542n, 65551n, 70_000n])
 				expect(
 					value(
 						plain({
@@ -591,7 +603,7 @@ describe('what the engine is told about an incoming HTLC', () => {
 				new Map([[NO_OP, Buffer.alloc(0)]]),
 				new Map([
 					[NO_OP, Buffer.alloc(0)],
-					[65537n, Buffer.from('01', 'hex')]
+					[65551n, Buffer.from('01', 'hex')]
 				])
 			]) {
 				expect(codeOf(() => value(plain({ customRecords })))).to.equal(
@@ -611,12 +623,12 @@ describe('what the engine is told about an incoming HTLC', () => {
 					undefined
 				);
 			// Over an asset channel for a hash the engine has no invoice of, a
-			// keysend among them.
-			for (const customRecords of [
-				new Map<bigint, Buffer>(),
-				new Map([[5482373484n, Buffer.alloc(32, 7)]])
-			])
-				expect(value(htlc({ paymentHash: UNKNOWN, customRecords }))).to.equal(
+			// keysend among them, whose preimage travels in the onion's records.
+			const keysend = {
+				customRecords: new Map([[5482373484, Buffer.alloc(32, 7)]])
+			} as IAuxiliaryIncomingHtlc['hopPayload'];
+			for (const hopPayload of [{}, keysend])
+				expect(value(htlc({ paymentHash: UNKNOWN, hopPayload }))).to.equal(
 					undefined
 				);
 			// One the engine would forward is no final hop's.
@@ -675,6 +687,50 @@ describe('what the engine is told about an incoming HTLC', () => {
 			}
 			backend.broken = undefined;
 			expect(value(htlc({ paymentHash: UNKNOWN }))).to.equal(undefined);
+		});
+
+		it('is taken at its wire amount for a BOLT 12 invoice of the engine while the row of an asset invoice being made stands, which is never matched to that invoice', () => {
+			const { value, payments, backend } = setup();
+			const node = fakeNode();
+			// The engine keeps a BOLT 12 invoice, made for an offer, with an
+			// empty bolt11.
+			node.invoices.set(UNKNOWN.toString('hex'), {
+				bolt11: '',
+				description: 'offer',
+				amountMsat: FACE,
+				preimage: Buffer.alloc(32, 1),
+				bolt12: true
+			});
+			payments.bind(node as never);
+			const offered = plain({
+				invoice: {
+					paymentHash: UNKNOWN.toString('hex'),
+					bolt11: '',
+					bolt12: true
+				} as NonNullable<IAuxiliaryIncomingHtlc['invoice']>
+			});
+			expect(value(offered)).to.equal(354_000n);
+			// The row written before the engine was asked for an asset
+			// invoice, left over when the engine made nothing.
+			const quoteId = '09'.repeat(32);
+			const making = 'ln/tap/channel/v1/invoice-making/' + quoteId;
+			backend.rows.set(
+				making,
+				JSON.stringify({
+					peer: KEY.toString('hex'),
+					quoteId,
+					scid: '00'.repeat(8),
+					asset: { assetId: ASSET.toString('hex') },
+					amount: '250',
+					milliSatoshi: '250000',
+					expiresAt: '1000',
+					rate: { coefficient: '100000000', scale: 0 }
+				})
+			);
+			expect(value(offered)).to.equal(354_000n);
+			expect(value({ ...offered, state: ordinaryChannel })).to.equal(undefined);
+			expect(backend.rows.has(making)).to.equal(true);
+			payments.close();
 		});
 	});
 });

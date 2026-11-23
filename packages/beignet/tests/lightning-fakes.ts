@@ -397,6 +397,8 @@ export interface FakeInvoice {
 	 * `failReceivedHtlc`, and none is collected into a set.
 	 */
 	hold?: boolean;
+	/** A BOLT 12 invoice, made for an offer: the engine keeps it with an empty `bolt11`. */
+	bolt12?: boolean;
 }
 
 /**
