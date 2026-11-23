@@ -25,8 +25,10 @@ published yet; both packages are at 0.0.1 and marked private.
   quote stays usable. `quotePayment` refuses with
   `ERR_BEIGNET_LN_ALREADY_PAID` an invoice paid during its wait, and
   `payInvoice` checks before its wait what needs no channel: its
-  `maxAssetAmount`, against the quote's units too, the quote, the 20
-  seconds a quote in parts needs, and whether the invoice is paid. From
+  `maxAssetAmount`, the quote, the 20 seconds a quote in parts needs, and
+  whether the invoice is paid, and, only when it is to wait, the quote's
+  units against `maxAssetAmount`. A payment that does not wait has the
+  units its route takes when it is paid held to `maxAssetAmount`. From
   the dial until the peer's init the engine does not list the peer, so a
   payment over its channel is refused at once with
   `ERR_BEIGNET_LN_PEER_OFFLINE`, as one whose peer is away. `quoteInvoice`

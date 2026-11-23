@@ -8,6 +8,7 @@ import {
 	KEY,
 	payable,
 	quotingPeer,
+	routesThrough,
 	startedService,
 	withAssetEngine,
 	type FakeChannel,
@@ -462,6 +463,37 @@ describe('an asset channel that becomes usable on its own', () => {
 					undefined
 				);
 			}
+		});
+
+		it('pays a quote with no channel to wait for under a maxAssetAmount below the units of the quote, holding to it the units its route takes when it is paid', async () => {
+			const made = holding('NORMAL');
+			// A payee behind the peer, which asks a fee of 1,000 msat.
+			routesThrough(made, { feeBaseMsat: 1_000n });
+			const invoice = native.invoice.encode({
+				network: native.invoice.Network.REGTEST,
+				amountMsat: 25_000n,
+				timestamp: Number(made.clock.now),
+				paymentHash: Buffer.alloc(32, 0x42),
+				paymentSecret: Buffer.alloc(32, 7),
+				description: 'a test',
+				expiry: 3600,
+				minFinalCltvExpiry: 18,
+				privateKey: Buffer.alloc(32, 2)
+			});
+			quotingPeer(made);
+			const quote = await made.service.quotePayment({ invoice, asset });
+			expect(quote.assetAmount, 'the units of the quote, its fee in').to.equal(
+				26n
+			);
+			// The peer asks no fee now: the payment takes 25 units.
+			routesThrough(made, { feeBaseMsat: 0n });
+			expect(
+				await made.service.payInvoice({
+					quoteId: quote.quoteId,
+					maxAssetAmount: 25n
+				})
+			).to.deep.include({ status: 'pending', assetAmount: 25n });
+			expect(made.node.sends).to.have.length(1);
 		});
 
 		it('refuses with ERR_BEIGNET_LN_ALREADY_PAID a quote whose invoice was paid while it waited, with no quote asked and nothing kept', async () => {

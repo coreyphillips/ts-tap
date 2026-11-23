@@ -716,9 +716,11 @@ Beignet subpath (`beignet/lightning`, from one module).
   quote stays usable. `quotePayment()` refuses an invoice paid during its
   wait with `ERR_BEIGNET_LN_ALREADY_PAID`, and `payInvoice()` refuses
   before its wait what needs no channel: a `maxAssetAmount` that is not a
-  positive bigint or is below the quote's units, a quote that is gone or,
-  for a payment in parts, has under 20 seconds left, and an invoice paid
-  or being paid. The wait covers a connected peer's reestablish only: from
+  positive bigint, a quote that is gone or, for a payment in parts, has
+  under 20 seconds left, an invoice paid or being paid, and, only when it
+  is to wait, a `maxAssetAmount` below the quote's units. A payment that
+  does not wait has the units its route takes when it is paid held to
+  `maxAssetAmount`. The wait covers a connected peer's reestablish only: from
   the dial until the peer's init the engine does not list the peer, so a
   payment over its channel is refused at once with
   `ERR_BEIGNET_LN_PEER_OFFLINE`. `quoteInvoice()` and `createInvoice()`

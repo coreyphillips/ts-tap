@@ -373,9 +373,11 @@ on as soon as it is usable. Still reconnecting after that, they refuse
 with `ERR_BEIGNET_LN_CHANNEL_SETTLING` before anything is asked, recorded
 or sent. The refusal is one of `ASSET_PAYMENT_REFUSALS`, and the quote
 stays usable: the payment can be asked for again a moment later. A quote
-waits only for a channel that holds units to send, and a payment checks
-first what needs no channel, so a call wrong in itself is refused at
-once with its own code.
+waits only for a channel that holds units to send, and a payment that
+is to wait checks first what needs no channel, the units of its quote
+against `maxAssetAmount` among them, so a call wrong in itself is
+refused at once with its own code. A payment that does not wait has the
+units its route takes when it is paid held to `maxAssetAmount`.
 
 The wait covers a connected peer's reestablish: the channel awaits it,
 and the engine marked the channel to return to the open state. From the

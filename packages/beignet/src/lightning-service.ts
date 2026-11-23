@@ -4349,13 +4349,15 @@ export class AssetLightningService {
 	 * quote and goes on. Still so at the end, it refuses with
 	 * `ERR_BEIGNET_LN_CHANNEL_SETTLING`, and the quote stays usable. What
 	 * needs no channel is checked before the wait: a `maxAssetAmount` that
-	 * is not a positive bigint (`ERR_BEIGNET_LN_INVALID`) or is below the
-	 * units of the quote (`ERR_BEIGNET_LN_PRICE_BOUND`), a quote that is
+	 * is not a positive bigint (`ERR_BEIGNET_LN_INVALID`), a quote that is
 	 * gone, or a quote in parts with under 20 seconds left
-	 * (`ERR_BEIGNET_LN_QUOTE_EXPIRED`), and an invoice paid or being paid.
-	 * A peer the engine dialed is not listed until its init has arrived:
-	 * meanwhile a payment over its channel is refused with
-	 * `ERR_BEIGNET_LN_PEER_OFFLINE` at once.
+	 * (`ERR_BEIGNET_LN_QUOTE_EXPIRED`), an invoice paid or being paid, and,
+	 * only when it is to wait, the units of the quote against
+	 * `maxAssetAmount` (`ERR_BEIGNET_LN_PRICE_BOUND`). A payment that does
+	 * not wait has the units its route takes when it is paid held to
+	 * `maxAssetAmount`. A peer the engine dialed is not listed until its
+	 * init has arrived: meanwhile a payment over its channel is refused
+	 * with `ERR_BEIGNET_LN_PEER_OFFLINE` at once.
 	 */
 	async payInvoice(params: {
 		quoteId: Buffer;
@@ -4393,15 +4395,18 @@ export class AssetLightningService {
 				);
 			return row;
 		};
-		// What needs no channel is checked before the wait for one.
+		// What needs no channel is checked before any wait for one.
 		const quoted = quoteRow();
-		if (BigInt(quoted.assetAmount) > params.maxAssetAmount)
-			refuse(
-				BeignetLightningErrorCode.PriceBound,
-				`the payment takes ${quoted.assetAmount} asset units, above the limit of ${params.maxAssetAmount}`
-			);
 		this.refusePaid(unhex(quoted.paymentHash));
-		await this.settle(() => this.quoteReconnecting(quoted));
+		if (this.quoteReconnecting(quoted)) {
+			// Before the wait, the units of the quote are held to the bound.
+			if (BigInt(quoted.assetAmount) > params.maxAssetAmount)
+				refuse(
+					BeignetLightningErrorCode.PriceBound,
+					`the payment quote takes ${quoted.assetAmount} asset units, above the limit of ${params.maxAssetAmount}`
+				);
+			await this.settle(() => this.quoteReconnecting(quoted));
+		}
 		const row = quoteRow();
 		const parts = row.parts && row.parts.length > 1 ? row.parts : undefined;
 		const paymentHash = unhex(row.paymentHash);
