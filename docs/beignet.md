@@ -1349,10 +1349,11 @@ channel's refusal at the add now rejects with
 
 `quotePayment` splits a payment only when one HTLC cannot carry it over
 any channel: none holds the units it takes at the rate of its peer's
-quote, or no route carries it whole within the fee limit. And only when
-the invoice offers basic_mpp and carries a payment secret, and is not an
-invoice of the peer's own that names a quote this wallet gave it;
-otherwise one HTLC is refused as before.
+quote, no route carries it whole within the fee limit, or the peer
+refuses to price it whole for its size (below). And only when the invoice
+offers basic_mpp and carries a payment secret, and is not an invoice of
+the peer's own that names a quote this wallet gave it; otherwise one HTLC
+is refused as before.
 
 - **One peer.** First one HTLC, over every channel in the order the wallet
   tries them, whatever its peer, as before: the payee's channels first,
@@ -1360,7 +1361,7 @@ otherwise one HTLC is refused as before.
   peer. Failing that, the parts go over the asset channels of one peer:
   the first, in the order of what its channels with a slot and a carrier
   hold together (the first is the peer `paymentLimits()` names), whose
-  channels carry the payment at the rate of its own quote, never at
+  channels carry the payment at the rates of its own quotes, never at
   another peer's. A `channelId` given to `quotePayment` pins one HTLC and
   every part to that channel.
 - **The fewest parts, at most 8** (`MAX_ASSET_PAYMENT_PARTS`). A channel
@@ -1381,45 +1382,109 @@ otherwise one HTLC is refused as before.
   goes on each channel, the fullest first, and a channel takes a second
   only when a route's limit asks it. No small last part is left: behind
   the same primary such a part could be refused.
-- **One quote.** A quote is asked after the routes it prices, for what
-  they carry together, of the peer whose channels they leave on. A quote
-  a peer gave in the call serves that peer again when it covers what the
-  routes carry: the quote of the whole payment prices its parts unless a
-  hop charges a base fee, and otherwise a second quote is asked for the
-  parts and the first lapses unspent. No peer gives a call more than two
-  quotes: where a third would be needed, that channel or that peer is
-  passed over, its refusal `ERR_BEIGNET_LN_PAYMENT`. A peer that refuses
-  is asked again for its next channel, as before, so a call asks it once
-  for each of its channels a route leaves on, and a split passes over a
-  peer whose last answer in the call was a refusal.
+- **One quote, or one a channel.** A quote is asked after the routes it
+  prices, for what they carry together, of the peer whose channels they
+  leave on. A quote a peer gave in the call serves that peer again when
+  it covers what the routes carry: the quote of the whole payment prices
+  its parts unless a hop charges a base fee, and otherwise a second quote
+  is asked for the parts and the first lapses unspent. No peer gives a
+  call more than two such quotes: where a third would be needed, that
+  channel or that peer is passed over, its refusal
+  `ERR_BEIGNET_LN_PAYMENT`. A peer that refuses is asked again for its
+  next channel, as before, so a call asks it once for each of its
+  channels a route leaves on, and a split passes over a peer whose last
+  answer in the call was no answer, or a refusal other than one for its
+  size.
+
+  A refusal for its size is a reject with code 2, a minimum fill not met,
+  or code 4, a fill-or-kill the peer cannot fill. A tapd peer (v0.8.8)
+  prices a payment only up to what the wallet's largest single channel
+  with it holds at the quote's rate, whatever the wallet's other channels
+  with it hold, and refuses a quote for more with code 2. A split through
+  a peer that refused the whole for its size, or that so refuses the
+  split's own quote for its parts, goes under a quote a channel. Each
+  channel the parts use is asked one quote for what the routes of its
+  parts carry together, in the order of the parts, and its parts go under
+  it. All are asked before anything is sent. The parts are placed first
+  at the rate of a quote the peer gave in the call or, with none, over
+  every channel of the peer, one part each where the route limit allows,
+  never in fewer than two. With no rate, parts that the route limit makes
+  more than the channels are raised to the next multiple of the channels,
+  as many on each, where that is at most 8 parts, the channels' slots and
+  carriers take them and each part has a route within its share of the
+  fee limit, and otherwise stay as placed. Each quote is for what its
+  channel's parts carry, which a peer that prices up to the wallet's
+  largest channel with it prices when that is within the largest channel;
+  parts spread evenly are within it whenever the payment, shared evenly
+  over the channels, is. The parts are placed once more, at the dearest
+  of those quotes' rates, when a channel does not hold its parts' units
+  at its own quote's rate, or when that takes fewer parts: a channel
+  whose quote covers its new parts keeps it, and any other is asked once
+  more. There is no third, so no channel is asked more than two quotes a
+  call. A refusal in the first placing ends the split over the peer, and
+  the quotes it had given lapse unspent. When the second placing cannot
+  be made, one of its quotes is refused, or its channels do not hold its
+  units, the first is returned where its own channels hold its units and
+  its quotes have at least 20 seconds left, the time a payment in parts
+  starts with; with less, `quotePayment` rejects with
+  `ERR_BEIGNET_LN_QUOTE_EXPIRED`. A primary of this library prices a
+  payment over the peer's channels together and refuses with code 1, so a
+  split through it goes under one quote, as before.
 - **The payer bears the rounding.** Each part carries the fewest units
   worth at least what its route asks the first hop to carry, at the
   quote's rate (`lightning.quotePartUnits`): under a unit a part more than
   one HTLC of the whole would carry. A quote to pay takes any units at or
-  above what its millisatoshis come to at the rate, rounded down.
+  above what its millisatoshis come to at the rate, rounded down. Under a
+  quote a channel, a part alone under its quote whose route carries the
+  quote's fill carries what one HTLC of the quote does, rounded down: a
+  primary of this library takes it as the whole of its quote, and a tapd
+  peer within its allowance of one unit.
 - **What the quote says.** `parts`, 1 for one HTLC; `channelIds`, each
-  part's channel in the order they are sent; `carrierMsat`, their carriers
-  together, which leave with the payment beside the fee and outside
-  `maxFeeMsat`; `assetAmount`, the units of every part; `milliSatoshi`,
-  what the routes carry together; and `feeMsat`, what they charge.
-- **Refused with nothing sent** when the units, the slots or the bitcoin of
-  the peer's channels fall short (`ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND`,
-  with `details.partsNeeded` when it is the slots or the bitcoin), when
-  the routes would take more than 8 parts (`ERR_BEIGNET_LN_PAYMENT`,
-  `partsNeeded: 9`), and when a part would carry as many units as one HTLC
-  of the whole. Where no peer's channels carry the parts, the refusal is
-  that of the first peer tried.
+  part's channel in the order they are sent; `quoteIds`, each part's
+  quote in that order, `quoteId` for every part of a payment in one
+  quote; `carrierMsat`, their carriers together, which leave with the
+  payment beside the fee and outside `maxFeeMsat`; `assetAmount`, the
+  units of every part; `milliSatoshi`, what the routes carry together;
+  and `feeMsat`, what they charge. Under a quote a channel, `quoteId` is
+  the first part's quote, which names the payment, `assetRate` its rate,
+  `expiresAt` the end of the first of the quotes to end, and `priced`
+  false when any of their rates is the nominal one.
+- **Refused with nothing sent** when the units, the slots or the bitcoin
+  of the peer's channels fall short
+  (`ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND`, with `details.partsNeeded` when
+  it is the slots or the bitcoin), when the routes would take more than 8
+  parts (`ERR_BEIGNET_LN_PAYMENT`, `partsNeeded: 9`), when a part would
+  carry as many units as one HTLC of the whole, and when a part under a
+  quote of several parts would carry as many as one HTLC of that quote's
+  fill, which a primary would take as the whole of its quote. A quote a
+  channel the peer refuses rejects with its refusal,
+  `ERR_BEIGNET_LN_NO_QUOTE` with `details.peerCode` and
+  `details.peerMessage`. Under quotes a channel with no rate known, parts
+  that the slots and the bitcoin of the peer's channels cannot take reject
+  with the peer's refusal for its size: with no rate the wallet cannot
+  tell whether more slots or bitcoin would carry the payment. Quotes a
+  channel that come to more units than the channels hold, where their
+  slots and bitcoin take the parts at the quotes' rate, as when the peer's
+  price moved between the two placings, are refused with
+  `ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND`, "the quotes of the peer came to
+  more units than its asset channels hold: ask for its price again",
+  without `partsNeeded`. Where no peer's channels carry the parts, the
+  refusal is that of the first peer tried.
 
-`payInvoice` starts a payment in parts only with at least 20 seconds of
-its quote left; otherwise `ERR_BEIGNET_LN_QUOTE_EXPIRED`, and the payment
-is quoted again. Everything is checked before the first part is sent: each
-part's route again, what the routes carry against the quote, the units
-against `maxAssetAmount`, and each channel's units, slots and carriers.
-Then each part in turn, in one synchronous step: its units reserved on the
-HTLC id it is to take, the part written into the record, and the part
-sent, declaring the payment's total. The first part is written as a
-payment of one HTLC is, with the check that the invoice is not paid or
-being paid; each later part is written into that record.
+`payInvoice` starts a payment in parts only with at least 20 seconds left
+of its quote, or of the first of its quotes to end; otherwise
+`ERR_BEIGNET_LN_QUOTE_EXPIRED`, and the payment is quoted again.
+Everything is checked before the first part is sent: each of its quotes,
+held, unspent and unexpired (`ERR_BEIGNET_LN_QUOTE_EXPIRED` otherwise),
+each part's route again, what the routes of each quote's parts carry
+against that quote, the units of every part against `maxAssetAmount`,
+and each channel's units, slots and carriers. Then each part in turn, in
+one synchronous step: its units reserved under its quote on the HTLC id
+it is to take, the part written into the record, and the part sent with
+its quote's ID in its records, declaring the payment's total. The first
+part is written as a payment of one HTLC is, with the check that the
+invoice is not paid or being paid; each later part is written into that
+record.
 
 - **One try.** A part is never sent again. A part refused before it
   entered its channel, by its reservation, or because the quote was spent
@@ -1456,7 +1521,10 @@ What may refuse a part that the payer cannot see:
 - A daemon's per-payment spending limit judges the parts together at its
   gate, so a later part can be refused there.
 - A second quote can be refused by the primary's `maxUnitsIn` or by its
-  8 live quotes a peer, the first quote counting until it expires.
+  8 live quotes a peer, the first quote counting until it expires. Quotes
+  a channel are asked only of a peer that refused one for its size, which
+  a primary of this library never does; a tapd peer holds each to its own
+  cap, which the parts under it stay within.
 - A part bound for another wallet behind the same primary, asset in and
   asset out, also has to pay its own carrier at the primary's mid on its
   outgoing leg (see [a primary](#a-primary)). The wallet splits into the
@@ -1477,6 +1545,14 @@ no asset channel lists an `offered` HTLC and every payment record with
 flight), then go back. Before that an older library would end a record on
 its first part alone, pay a quote's row that lists parts as one HTLC, and,
 as a primary, refuse every part.
+
+Going back to a library without quotes a channel: stop paying with
+assets, and wait until no payment in parts is pending and the pay quotes
+have expired (a pay quote lasts a minute by default). An older library
+reading a quote's row whose parts name quotes a channel sends nothing: it
+puts every part under the first quote, which covers one channel's parts,
+and refuses, before any part is sent, routes that carry more than the
+quote covers (`ERR_BEIGNET_LN_PAYMENT`).
 
 ### A primary
 

@@ -74,30 +74,34 @@ Whoever the peer is:
   parts. The wallet sends a payment in parts when one HTLC cannot carry
   it over any of its channels, whatever their peers, and the invoice
   offers basic_mpp with a payment secret: over the asset channels of one
-  peer, at the rate of that peer's own quote, in at most 8 parts
+  peer, at the rates of that peer's own quotes, in at most 8 parts
   (`MAX_ASSET_PAYMENT_PARTS`), the fewest its channels and routes allow,
-  each with a carrier of its own, under one quote. Each part carries the
-  fewest units worth what its route carries at the quote's rate, so the
-  payer pays up to a unit a part more than one HTLC would, and every
-  carrier leaves with the payment. A part is never sent again: one
-  refused ends the sending, and the parts already out fail by the payee's
-  timeout. Still refused: a payment over the channels of more than one
-  peer or in more than 8 parts, a split of the peer's own invoice under
-  this wallet's quote, and what the node does not send as an asset
+  each with a carrier of its own, under one quote. Through a peer that
+  prices no more than one channel holds, as a tapd peer does, it goes
+  under a quote a channel instead: each channel the parts use is asked a
+  quote for its own parts once the peer refuses the whole for its size.
+  Each part carries the fewest units worth what its route carries at the
+  quote's rate, so the payer pays up to a unit a part more than one HTLC
+  would, and every carrier leaves with the payment. A part is never sent
+  again: one refused ends the sending, and the parts already out fail by
+  the payee's timeout. Still refused: a payment over the channels of more
+  than one peer or in more than 8 parts, a split of the peer's own invoice
+  under this wallet's quote, and what the node does not send as an asset
   payment (`ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED`): an invoice of its own, a
   payment it gave up while a part is still out, asset HTLCs mixed with
-  ones that carry no units, and a blinded path that starts at it. No
-  HTLC carries more than the
-  quote covers, and the parts of one payment share its quote. A primary
-  forwards a part of a quote only when what the part pays covers its
-  units at the primary's mid and the Bitcoin it carries, and only as many
-  parts as the quote's price pays that Bitcoin for; it refuses any other
-  part (`ERR_BEIGNET_LN_PRICE_BOUND`). So a part has to be worth at least
-  about its carrier over the primary's spread: with a carrier of 355 sat
-  and a spread of 1%, about 21,000 sat of a quote of 50,000 sat and up to
-  about 35,000 sat of a large one. A payer that splits into smaller parts,
-  or into more parts than the price pays carriers for, sees its payment
-  fail. A primary with no price for the asset forwards no part at all.
+  ones that carry no units, and a blinded path that starts at it. No HTLC
+  carries more than its quote covers, and the parts of one payment share
+  its quote, or under a quote a channel the parts of each channel share
+  that channel's quote. A primary forwards a part of a quote only when
+  what the part pays covers its units at the primary's mid and the Bitcoin
+  it carries, and only as many parts as the quote's price pays that
+  Bitcoin for; it refuses any other part (`ERR_BEIGNET_LN_PRICE_BOUND`).
+  So a part has to be worth at least about its carrier over the primary's
+  spread: with a carrier of 355 sat and a spread of 1%, about 21,000 sat
+  of a quote of 50,000 sat and up to about 35,000 sat of a large one. A
+  payer that splits into smaller parts, or into more parts than the price
+  pays carriers for, sees its payment fail. A primary with no price for
+  the asset forwards no part at all.
 - **Rounding costs less than one unit an HTLC, and is absorbed.** A payer
   turns millisatoshis into units and rounds down, so at a rate under which
   a unit is not a whole number of millisatoshis an HTLC can come to one
@@ -176,10 +180,11 @@ library as it stands, not of the protocol.
   is turned down.
 - A wallet that holds units of several issuances opens one channel for
   each asset ID.
-- A payment the wallet sends uses one channel, so it carries units of one
-  asset ID, and two channels cannot be added up to pay one invoice. The
-  parts of a payment the wallet receives may come over several channels
-  with the quote's peer.
+- An HTLC the wallet sends uses one channel, so it carries units of one
+  asset ID. A payment the wallet sends may go in parts over the asset
+  channels of one peer, each part over one of them. The parts of a
+  payment the wallet receives may come over several channels with the
+  quote's peer.
 - A collectible cannot be in a channel.
 
 ## Grouped assets and the resolver
@@ -471,15 +476,22 @@ same on both sides. What differs is what the peer does with them:
 - **The peer needs a price oracle.** Without one it refuses every quote
   request, and the wallet reports `ERR_BEIGNET_LN_NO_QUOTE`.
 - **The wallet asks for all or nothing.** A request is for the whole
-  amount of the invoice or the payment, and a peer that can fill only part
-  of it refuses.
+  amount of the invoice or the payment, or of the parts one channel
+  carries, and a peer that can fill only part of it refuses.
 - **To be paid,** the wallet asks the peer to buy the asset. The peer
   agrees when its oracle prices the asset and the amount is worth at least
   one millisatoshi at that price.
 - **To pay,** the wallet asks the peer to sell Bitcoin for the asset. The
-  peer answers for no more than the wallet's own balance in its asset
-  channels with that peer is worth at the peer's price. When that does not
-  cover the payment, the peer refuses.
+  peer answers for no more than the wallet's own balance in its largest
+  single asset channel with that peer is worth at the peer's price,
+  whatever the wallet's other channels with it hold. When that does not
+  cover the payment, the peer refuses with code 2, a minimum fill not met.
+  A payment worth more than that channel holds then goes in parts when its
+  invoice offers basic_mpp, under a quote a channel, each quote for what
+  its channel's parts carry, which the peer prices when that is within
+  its largest channel with the wallet; parts spread evenly over the
+  channels are within it whenever the payment, shared evenly over them,
+  is.
 - **The peer's price has its own expiry.** The peer answers with the
   expiry of the price its oracle gave, which can be later than the wallet
   asked for. The wallet takes the quote and uses it no longer than it

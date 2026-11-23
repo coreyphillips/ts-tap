@@ -38,13 +38,14 @@ import {
 	encodeAssetFunding,
 	p2trKey
 } from './lightning-channel';
-import type {
-	AssetForwardEnd,
-	PrimaryPricePolicy,
-	AssetHtlcOutcome,
-	UnmatchedOutcome,
-	AssetPaymentCircuit,
-	AssetPayments
+import {
+	PARTS_QUOTE_MARGIN_SECONDS,
+	type AssetForwardEnd,
+	type PrimaryPricePolicy,
+	type AssetHtlcOutcome,
+	type UnmatchedOutcome,
+	type AssetPaymentCircuit,
+	type AssetPayments
 } from './lightning-payments';
 import {
 	SENT_PREFIX,
@@ -473,6 +474,15 @@ export interface AssetPaymentQuoteView extends AssetInvoiceQuoteView {
 	/** The channel of each HTLC, in the order they are sent. */
 	channelIds: Buffer[];
 	/**
+	 * The quote each HTLC goes under, in the order they are sent: `quoteId`
+	 * for every one of a payment in one quote. Through a peer that prices no
+	 * more than one channel holds, as a tapd peer does, a payment in parts
+	 * goes under a quote a channel: `quoteId` is then the first part's,
+	 * `assetRate` its rate, `expiresAt` the end of the first quote to end,
+	 * and `priced` false when any of their rates is the nominal one.
+	 */
+	quoteIds: Buffer[];
+	/**
 	 * The bitcoin the HTLCs carry, summed: one carrier each, which leaves
 	 * this side with the payment, beside the fee and outside `maxFeeMsat`.
 	 */
@@ -633,15 +643,13 @@ interface PayQuoteRow {
 	paymentHash: string;
 	assetAmount: string;
 	expiresAt: string;
-	/** For a payment in parts: each part's channel and value, in the order they are sent. */
-	parts?: { channelId: string; valueMsat: string }[];
+	/**
+	 * For a payment in parts: each part's channel and value, in the order
+	 * they are sent, and the quote it goes under where that is not the one
+	 * the row is kept under. A part without one goes under that quote.
+	 */
+	parts?: { channelId: string; valueMsat: string; quoteId?: string }[];
 }
-
-/**
- * The seconds of its quote's life a payment in parts starts with at least,
- * so that its parts go out while the quote lasts.
- */
-const PARTS_QUOTE_MARGIN_SECONDS = 20n;
 
 const prefix = 'tap/channel/v1/';
 const keyRecord = (key: keychain.KeyDescriptor): tapgarden.KeyRecord => ({
@@ -4029,10 +4037,14 @@ export class AssetLightningService {
 	 * or no route carries it whole, goes in parts over the asset channels of
 	 * one peer when its invoice offers basic_mpp with a payment secret: the
 	 * first peer, in the order of the units its channels hold together,
-	 * whose channels carry it at its own quote's rate; the fewest parts, at
+	 * whose channels carry it at its own quotes' rates; the fewest parts, at
 	 * most `MAX_ASSET_PAYMENT_PARTS`, as evenly as the channels allow, under
-	 * one quote. `channelId` pins every part to that channel. The quote
-	 * says so in `parts` and `channelIds`. A part bound for another wallet
+	 * one quote. A peer that refuses a quote for its size, as a tapd peer
+	 * refuses one worth more than the largest channel of the wallet with it
+	 * holds, prices a quote a channel instead: each channel the parts use is
+	 * asked one for its parts, and its parts go under it. `channelId` pins
+	 * every part to that channel. The quote says so in `parts`, `channelIds`
+	 * and `quoteIds`. A part bound for another wallet
 	 * behind the same primary has to pay its own carrier there, which a
 	 * payer cannot see: a part the primary refuses ends the payment, as any
 	 * refused part does.
@@ -4104,7 +4116,10 @@ export class AssetLightningService {
 				? {
 						parts: quote.parts.map((part) => ({
 							channelId: hex(part.channelId),
-							valueMsat: part.valueMsat.toString()
+							valueMsat: part.valueMsat.toString(),
+							...(part.quoteId.equals(quote.quoteId)
+								? {}
+								: { quoteId: hex(part.quoteId) })
 						}))
 					}
 				: {})
@@ -4122,6 +4137,7 @@ export class AssetLightningService {
 			priced: quote.priced,
 			parts: quote.parts.length,
 			channelIds: quote.parts.map((part) => Buffer.from(part.channelId)),
+			quoteIds: quote.parts.map((part) => Buffer.from(part.quoteId)),
 			carrierMsat: quote.carrierMsat
 		};
 	}
@@ -4140,8 +4156,9 @@ export class AssetLightningService {
 	 * Each call is one try, with an attempt number of its own, and goes out
 	 * as the HTLCs its quote was given for: one, or the parts of a payment
 	 * in parts, each written into the try's record before it is sent. A
-	 * payment in parts starts only with at least 20 seconds of its quote
-	 * left, and every part is checked before the first is sent. A part is
+	 * payment in parts starts only with at least 20 seconds left of its
+	 * quote, or of the first of its quotes to end, and every part is checked
+	 * before the first is sent, each under its own quote. A part is
 	 * never sent again: when one is refused, or its call fails after its
 	 * HTLC entered the channel, no further part is sent and this resolves
 	 * with the parts sent (`parts` below `planned`); the parts out end as
@@ -4228,7 +4245,10 @@ export class AssetLightningService {
 					? {
 							parts: parts.map((part) => ({
 								channelId: unhex(part.channelId),
-								valueMsat: BigInt(part.valueMsat)
+								valueMsat: BigInt(part.valueMsat),
+								...(part.quoteId === undefined
+									? {}
+									: { quoteId: unhex(part.quoteId) })
 							}))
 						}
 					: {}),
