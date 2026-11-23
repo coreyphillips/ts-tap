@@ -126,6 +126,7 @@ interface PeerPayment {
 interface PeerChannel {
 	chan_id?: string;
 	channel_point?: string;
+	active?: boolean;
 }
 /** lnd's lnrpc.ChannelCloseSummary, as far as these steps read it. */
 interface PeerClosed {
@@ -866,6 +867,12 @@ const main = async (): Promise<void> => {
 		// minted for it.
 		const heldId = await mintAsset('Ordinary hold credits', CHANNEL_UNITS);
 		const third = await open(heldId);
+		// lnd sends over a channel only once its link is up, a moment after
+		// the wallet has the channel ready.
+		await until(
+			'the peer has the new channel active',
+			async () => (await peerChannel(third))?.active === true
+		);
 		const thirdPeer = (await peerChannel(third))!;
 		const holdBefore = host.node.getChannel(third)!;
 		const unitsBefore = view(host, third)!;
@@ -886,7 +893,7 @@ const main = async (): Promise<void> => {
 		assert.deepEqual(
 			cameIn.map((entry) => [entry.data.channelId, entry.data.amountMsat]),
 			[[third.toString('hex'), HELD_MSAT.toString()]],
-			'The ordinary HTLC did not come in once, on the asset channel'
+			`The ordinary HTLC did not come in once, on the asset channel: the peer's payment ended ${refusedPayment.status}: ${refusedPayment.failure_reason}`
 		);
 		const refusal = logged.find(
 			(entry) =>
