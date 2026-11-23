@@ -40,9 +40,11 @@ import {
 	rfq,
 	tapchannel,
 	tapchannelmsg,
+	tappsbt,
 	tapfreighter,
 	tapgarden
 } from 'ts-tap';
+import { prepareUpstreamCommitmentImport } from '../packages/beignet/src/lightning-upstream-recovery';
 import { unwrap, type BeignetAdapter } from '@ts-tap/beignet';
 import {
 	assetLightningBackup,
@@ -2562,6 +2564,117 @@ const localCommitment = (
 	return tapchannelmsg.decodeCommitment(signed.customData);
 };
 
+/** Check the import request and complete files for a confirmed grouped force close. */
+const groupedUpstreamImport = async (
+	host: Host,
+	state: Parameters<typeof prepareUpstreamCommitmentImport>[0]['state'],
+	fundingOutpoint: asset.OutPoint,
+	assets: readonly lightning.AssetBalance[],
+	signed: tapchannelmsg.Commitment
+): Promise<void> => {
+	let transaction: proof.MsgTx | undefined;
+	await until('the grouped commitment is confirmed', async () => {
+		await mine(1);
+		const spend = await host.adapter.chain.spender(fundingOutpoint);
+		if (spend && spend.height > 0) transaction = spend.transaction;
+		return !!transaction;
+	});
+	const confirmed = transaction!;
+	const point =
+		Buffer.from(fundingOutpoint.hash).reverse().toString('hex') +
+		':' +
+		fundingOutpoint.index;
+	const histories = new Map<string, proof.File>();
+	for (const { assetId } of assets) {
+		const bytes = await host.adapter.freighter.exportProof(
+			assetId,
+			tapchannel.channelFundingScriptKey(assetId),
+			point
+		);
+		histories.set(assetId.toString('hex'), proof.decodeFile(bytes));
+	}
+	const verifier = host.adapter.freighter.verifierContext();
+	const tx = Transaction.fromBuffer(proof.encodeTx(confirmed));
+	const imported = await prepareUpstreamCommitmentImport({
+		state,
+		transaction: tx,
+		fundingProofs: [...histories.values()],
+		block: await host.adapter.chain.waitForConfirmation(confirmed),
+		verifier,
+		chainParamsHrp: 'taprt'
+	});
+	assert.equal(imported.transactionId, tx.getId());
+	assert.equal(imported.request.skip_anchor_tx_broadcast, true);
+	const expected = [
+		...signed.localAssets,
+		...signed.remoteAssets,
+		...[...signed.outgoingHtlcAssets.values()].flat(),
+		...[...signed.incomingHtlcAssets.values()].flat()
+	];
+	const outputKey = (
+		id: Buffer,
+		index: number,
+		script: Buffer,
+		amount: bigint
+	): string =>
+		[id.toString('hex'), index, script.toString('hex'), amount].join('/');
+	const expectedOutputs = expected
+		.map((out) =>
+			outputKey(
+				out.assetId,
+				out.proof.inclusionProof.outputIndex,
+				out.proof.asset.scriptKey,
+				out.amount
+			)
+		)
+		.sort();
+	const packetIds: string[] = [],
+		packetOutputs: string[] = [];
+	for (const encoded of imported.request.virtual_psbts) {
+		const packet = tappsbt.decodePacket(Buffer.from(encoded, 'base64'));
+		assert.equal(packet.inputs.length, 1);
+		const prev = packet.inputs[0].prevId;
+		assert.deepEqual(prev.outPoint, fundingOutpoint);
+		assert.deepEqual(
+			prev.scriptKey,
+			tapchannel.channelFundingScriptKey(prev.id)
+		);
+		tapchannel.validatePacketWitnesses(packet);
+		packetIds.push(prev.id.toString('hex'));
+		for (const out of packet.outputs)
+			packetOutputs.push(
+				outputKey(
+					prev.id,
+					out.anchorOutputIndex,
+					out.scriptKey.pubKey,
+					out.amount
+				)
+			);
+	}
+	assert.deepEqual(packetIds.sort(), [...histories.keys()].sort());
+	assert.deepEqual(packetOutputs.sort(), expectedOutputs);
+	const provenOutputs: string[] = [];
+	for (const file of imported.proofFiles) {
+		const proven = await proof.verifyFile(file, verifier);
+		const id = asset.assetId(proven.asset);
+		assert.deepEqual(proven.outPoint.hash, proof.txid(confirmed));
+		const history = histories.get(id.toString('hex'))!;
+		assert.deepEqual(
+			file.proofs.slice(0, -1).map((entry) => entry.proofBytes),
+			history.proofs.map((entry) => entry.proofBytes)
+		);
+		provenOutputs.push(
+			outputKey(
+				id,
+				proven.outputIndex,
+				proven.asset.scriptKey,
+				proven.asset.amount
+			)
+		);
+	}
+	assert.deepEqual(provenOutputs.sort(), expectedOutputs);
+};
+
 /** Capture the matching on-chain wallet records and the extension backup before closing. */
 const snapshotGroupWallet = async (
 	host: Host,
@@ -2909,7 +3022,20 @@ const mixedStep = async (
 			payout = proposal.commitment;
 		} else {
 			payout = localCommitment(left, channelId);
+			const raw = left.node.getRawChannel(channelId)!.getFullState();
+			const state = native.storage.deserializeChannelState(
+				native.storage.serializeChannelState(
+					raw as native.channel.IChannelState
+				)
+			);
 			await left.service.closeChannel({ channelId, force: true });
+			await groupedUpstreamImport(
+				left,
+				state as Parameters<typeof groupedUpstreamImport>[1],
+				fundingOutpoint!,
+				assets,
+				payout
+			);
 		}
 		for (const { assetId: id, amount } of assets) {
 			const alice =
