@@ -543,6 +543,23 @@ describe('what the engine is told about an incoming HTLC', () => {
 			);
 		});
 
+		it('is refused for a hold invoice whose record marks it with any truthy value, as the engine holds one so marked', () => {
+			const { value } = setup();
+			// The engine holds an invoice whose `hold` is truthy, which a host
+			// in JavaScript may set to other values than `true`.
+			for (const mark of [true, 1, 'yes'])
+				expect(
+					codeOf(() =>
+						value(
+							plain({
+								invoice: { ...engineInvoice(UNKNOWN), hold: mark as boolean }
+							})
+						)
+					),
+					`hold: ${JSON.stringify(mark)}`
+				).to.equal('ERR_BEIGNET_LN_PAYMENT');
+		});
+
 		it('is taken at its wire amount when its onion declares more, which the engine then holds against the onion', () => {
 			const { value } = setup();
 			expect(
