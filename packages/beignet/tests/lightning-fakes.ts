@@ -393,8 +393,9 @@ export interface FakeInvoice {
 	/** Set when the engine was asked to remove the invoice. */
 	removed?: boolean;
 	/**
-	 * A hold invoice: each HTLC that pays it is held, for `settleReceived` or
-	 * `failReceivedHtlc`, and none is collected into a set.
+	 * A hold invoice: each HTLC that pays it and that the engine takes stays
+	 * in its channel, as Beignet keeps one while the invoice is held, and
+	 * none is collected into a set.
 	 */
 	hold?: boolean;
 	/** A BOLT 12 invoice, made for an offer: the engine keeps it with an empty `bolt11`. */
