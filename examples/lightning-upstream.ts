@@ -754,6 +754,12 @@ const main = async (): Promise<void> => {
 			description: 'Ordinary payment over the asset channel',
 			expiry: 600
 		});
+		// After the restarts lnd sends over the channel once its link is up
+		// again, a moment after the wallet has the channel back.
+		await until(
+			'the peer has the channel active again',
+			async () => (await peerChannel(first))?.active === true
+		);
 		const firstPeer = (await peerChannel(first))!;
 		const plain = await peerPays(ordinary.bolt11, firstPeer.chan_id!);
 		arrived(ordinary.paymentHash, first, PLAIN_MSAT);

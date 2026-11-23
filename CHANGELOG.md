@@ -13,9 +13,10 @@ published yet; both packages are at 0.0.1 and marked private.
   whether the service is running or not, and the engine judges it against
   its onion and its invoice as on an ordinary channel. A part of a
   payment in parts waits on the asset channel until its set is complete,
-  or until the engine fails the set back once its first part came in
-  longer ago than the MPP timeout (`mppTimeoutMs`, 60 seconds by
-  default), which it looks for every 30 seconds. One for a hold invoice
+  or, on a node that offers basic_mpp as Beignet does by default, until
+  the engine fails the set back once its first part came in longer ago
+  than the MPP timeout (`mppTimeoutMs`, 60 seconds by default), which it
+  looks for every 30 seconds. One for a hold invoice
   of the node's, which would keep it on the channel while held, is
   refused with `ERR_BEIGNET_LN_PAYMENT`, and that ends the payer's
   payment: the engine fails it back with

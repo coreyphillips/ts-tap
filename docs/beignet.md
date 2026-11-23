@@ -1194,10 +1194,11 @@ it carries on the wire, whatever amount its onion declares, whether the
 service is running or not, and the engine judges it against its onion and
 its invoice as on an ordinary channel: the amount, the payment secret, a
 payment in parts. A part of a payment in parts waits on the asset channel
-until its set is complete, or until the engine fails the set back once
-its first part came in longer ago than the engine's MPP timeout
-(`mppTimeoutMs`, 60 seconds by default), which it looks for every 30
-seconds. Such an HTLC for a hold invoice of the node's, which would keep
+until its set is complete, or, on a node that offers basic_mpp as Beignet
+does by default, until the engine fails the set back once its first part
+came in longer ago than the engine's MPP timeout (`mppTimeoutMs`, 60
+seconds by default), which it looks for every 30 seconds. Such an HTLC
+for a hold invoice of the node's, which would keep
 it on the asset channel while held, is refused with
 `ERR_BEIGNET_LN_PAYMENT`, and that ends the payer's payment: the engine
 fails the HTLC back with `incorrect_or_unknown_payment_details`, which a

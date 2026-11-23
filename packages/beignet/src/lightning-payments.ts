@@ -1482,8 +1482,9 @@ export class AssetPayments {
 	 * the wallet's service is running or not, and the engine judges it
 	 * against its onion and its invoice as over an ordinary channel. A part
 	 * of a payment in parts waits on the asset channel until its set is
-	 * complete, or until the engine fails the set back once its first part
-	 * came in longer ago than the engine's MPP timeout (`mppTimeoutMs`, 60
+	 * complete, or, on a node that offers basic_mpp as Beignet does by
+	 * default, until the engine fails the set back once its first part came
+	 * in longer ago than the engine's MPP timeout (`mppTimeoutMs`, 60
 	 * seconds by default), which it looks for every 30 seconds. For a hold
 	 * invoice, one whose record's `hold` is truthy as the engine reads it,
 	 * it is refused, since the engine would keep it on the asset channel
