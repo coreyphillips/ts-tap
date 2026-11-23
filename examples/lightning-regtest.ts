@@ -3054,6 +3054,9 @@ const mixedStep = async (
 			]);
 			assert((await verifiedByTapd(left, id)) > 0);
 			assert.equal((await verifiedByTapd(right, id)) > 0, bob > 0n);
+			console.log(
+				`   Verified receipts for ${id.toString('hex')}: ${left.name} ${alice + change}, ${right.name} ${bob}.`
+			);
 			const source = htlcSources.get(id.toString('hex'));
 			if (count === 2 && source) {
 				// Find this issuance's timeout and delayed sweep in its own imported
