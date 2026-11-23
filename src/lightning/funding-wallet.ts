@@ -529,7 +529,9 @@ export class FundingWallet {
 				// By value: a retry after a restart hands over the terms as
 				// the controller's store gives them back.
 				if (canonical(flow.request) !== canonical(savedRequest))
-					fail(E.Conflict, 'funding wallet terms changed');
+					throw new TapError(E.Conflict, 'funding wallet terms changed', {
+						details: { reason: 'funding-terms-changed' }
+					});
 			} else {
 				flow = {
 					version: 1,
