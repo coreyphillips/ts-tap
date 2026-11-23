@@ -199,6 +199,27 @@ describe('an asset channel that becomes usable on its own', () => {
 				expect(made.service.paymentLimits(), state).to.deep.equal([]);
 			}
 		});
+
+		it('leaves out a channel awaiting its reestablish that the engine returns to a closing state, and refuses a quote over it at once', async () => {
+			const made = holding('AWAITING_REESTABLISH');
+			// The engine keeps the state it returns the channel to.
+			made.channel.state.preReestablishState = 'SHUTTING_DOWN';
+			expect(made.service.paymentLimits()).to.deep.equal([]);
+			const { invoice } = payable(made, 25n);
+			const asked = quotingPeer(made);
+			const quoting = follow(() =>
+				made.service.quotePayment({ invoice, asset })
+			);
+			await quoting.ended;
+			expect(quoting.status).to.equal('ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND');
+			expect(quoting.ms).to.be.below(2_000);
+			expect(asked).to.deep.equal([]);
+			made.channel.state.preReestablishState = 'NORMAL';
+			expect(limitOf(made)).to.deep.include({
+				maxSend: 0n,
+				pendingSend: 50n
+			});
+		});
 	});
 
 	describe('a payment whose channel is pending', function () {
@@ -418,6 +439,29 @@ describe('an asset channel that becomes usable on its own', () => {
 				SETTLING
 			);
 			expect(entry.ASSET_PAYMENT_REFUSALS).to.include(SETTLING);
+		});
+
+		it('waits beside a usable channel that can send nothing, and is quoted over the pending one once it is NORMAL', async () => {
+			const made = startedService();
+			const empty = fakeChannel(1, PEER, 'NORMAL', 0n);
+			const pending = fakeChannel(2, PEER, 'AWAITING_REESTABLISH', 50n);
+			made.node.channels.push(empty, pending);
+			const { invoice } = payable(made, 25n);
+			const asked = quotingPeer(made);
+			const quoting = follow(() =>
+				made.service.quotePayment({ invoice, asset })
+			);
+			await pause(250);
+			expect(quoting.status).to.equal('waiting');
+			expect(asked).to.deep.equal([]);
+			turn(pending, 'NORMAL');
+			await quoting.ended;
+			expect(quoting.status).to.equal('resolved');
+			expect(quoting.ms).to.be.below(SETTLING_MS - 1_000);
+			expect(quoting.value!.channelId.equals(pending.info.channelId)).to.equal(
+				true
+			);
+			expect(quoting.value!.assetAmount).to.equal(25n);
 		});
 	});
 

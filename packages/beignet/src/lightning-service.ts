@@ -579,7 +579,9 @@ export interface AssetReservationReport {
  * The most one payment can move of an asset. A payment is sent over the
  * asset channels of one peer, in parts when one channel does not hold it,
  * and is received over one channel, so `maxSend` is that of the best peer
- * and `maxReceive` that of the best single channel.
+ * and `maxReceive` that of the best single channel. A channel that is
+ * reconnecting is in neither: what it would add is in `pendingSend` and
+ * `pendingReceive`.
  */
 export interface AssetPaymentLimit {
 	/** Set for an asset with no group. */
@@ -595,6 +597,22 @@ export interface AssetPaymentLimit {
 	 */
 	maxSend: bigint;
 	maxReceive: bigint;
+	/**
+	 * What `maxSend` would gain were the asset's reconnecting channels
+	 * usable, each counted with the other channels of its peer: those whose
+	 * peer is connected and that await their reestablish, having been open
+	 * before it, and open ones whose peer's init has not arrived. The engine
+	 * makes them usable without the wallet doing anything. 0n when there
+	 * are none, or when they would not raise `maxSend`. `quotePayment` waits
+	 * up to 5 seconds for such a channel while no other can send, and
+	 * `payInvoice` while its quote's channel is one.
+	 */
+	pendingSend: bigint;
+	/**
+	 * What `maxReceive` would gain were those channels usable: 0n when
+	 * none of them would receive more than the best usable channel.
+	 */
+	pendingReceive: bigint;
 	/** The fullest channel of `sendPeer`. */
 	sendChannelId?: Buffer;
 	/** The peer whose channels hold `maxSend`. */
@@ -682,8 +700,21 @@ const pendingPhases: readonly lightning.FundingPhase[] = [
 	'broadcasting',
 	'broadcast'
 ];
-const { CLOSED, FORCE_CLOSED, NEGOTIATING_CLOSING, NORMAL, SHUTTING_DOWN } =
-	native.channel.ChannelState;
+const {
+	AWAITING_REESTABLISH,
+	CLOSED,
+	FORCE_CLOSED,
+	NEGOTIATING_CLOSING,
+	NORMAL,
+	SHUTTING_DOWN
+} = native.channel.ChannelState;
+/**
+ * How long `quotePayment` and `payInvoice` wait, in milliseconds, for a
+ * channel that becomes usable on its own.
+ */
+const SETTLING_MS = 5_000;
+/** How often, in milliseconds, that wait reads the engine's channels and peers. */
+const SETTLING_POLL_MS = 100;
 /**
  * The engine's name for a channel it holds as failed: the peer answered
  * with an error, as one that no longer knows the channel does.
@@ -797,7 +828,9 @@ const stoppedBy = (error: unknown): string => {
  * wallet: once a payment is handed to the engine, `payInvoice` resolves.
  * Among them are `ERR_BEIGNET_LN_PEER_OFFLINE`, for a channel whose peer is
  * not connected when the payment is asked for, which can be well after the
- * quote was given, `ERR_BEIGNET_LN_HTLC_LIMIT`, for a channel that
+ * quote was given, `ERR_BEIGNET_LN_CHANNEL_SETTLING`, for a channel still
+ * reconnecting at the end of the wait for it,
+ * `ERR_BEIGNET_LN_HTLC_LIMIT`, for a channel that
  * carries as many asset HTLCs of this wallet's as the node offers at once,
  * and `ERR_BEIGNET_LN_HTLC_NOT_ADMITTED`, for a channel that did not take
  * the HTLC at its add. For a payment in parts each means that no part
@@ -816,6 +849,7 @@ export const ASSET_PAYMENT_REFUSALS: readonly BeignetLightningErrorCode[] = [
 	BeignetLightningErrorCode.InsufficientOutbound,
 	BeignetLightningErrorCode.CarrierUnfunded,
 	BeignetLightningErrorCode.PeerOffline,
+	BeignetLightningErrorCode.ChannelSettling,
 	BeignetLightningErrorCode.BadInvoice,
 	BeignetLightningErrorCode.InvoiceExpired,
 	BeignetLightningErrorCode.AmountRequired,
@@ -1507,6 +1541,99 @@ export class AssetLightningService {
 		return this.node
 			.listPeers()
 			.some((item) => item.pubkey === key && !!item.remoteInit);
+	}
+
+	/**
+	 * The peers the engine lists, by public key: true once the peer's init
+	 * has arrived, false while it has not.
+	 */
+	private peerInits(): Map<string, boolean> {
+		const inits = new Map<string, boolean>();
+		for (const item of this.node.listPeers())
+			inits.set(
+				item.pubkey,
+				inits.get(item.pubkey) === true || !!item.remoteInit
+			);
+		return inits;
+	}
+
+	/**
+	 * What a payment can make of a channel now. `usable`: open, its peer's
+	 * init in. `reconnecting`, a channel the engine makes usable without
+	 * the wallet doing anything: open with its peer's init not arrived, or
+	 * awaiting its reestablish with its peer listed, where the state the
+	 * engine returns it to is the open one or is not named. Undefined for
+	 * any other: its peer away, or a channel that closes or is not open.
+	 */
+	private readiness(
+		info: IAuxiliaryChannelInfo,
+		inits: ReadonlyMap<string, boolean>
+	): 'usable' | 'reconnecting' | undefined {
+		const init = inits.get(info.peerPubkey);
+		if (init === undefined) return undefined;
+		if (info.state === NORMAL) return init ? 'usable' : 'reconnecting';
+		if (info.state !== AWAITING_REESTABLISH) return undefined;
+		const returnsTo = this.node
+			.getRawChannel(info.channelId)
+			?.getFullState().preReestablishState;
+		return returnsTo === undefined || returnsTo === null || returnsTo === NORMAL
+			? 'reconnecting'
+			: undefined;
+	}
+
+	/**
+	 * Whether a quote waits: no channel of the asset, or no channel
+	 * `channelId` names, can send now, and one of them is reconnecting.
+	 */
+	private sendReconnecting(
+		asset: rfq.AssetSpecifier,
+		channelId?: Buffer
+	): boolean {
+		const inits = this.peerInits();
+		let reconnecting = false;
+		for (const info of this.payments.listChannels()) {
+			if (
+				(channelId && !info.channelId.equals(channelId)) ||
+				!this.payments.matches(info, asset)
+			)
+				continue;
+			const readiness = this.readiness(info, inits);
+			if (readiness === 'usable' && this.payments.sendableUnits(info) > 0n)
+				return false;
+			if (readiness === 'reconnecting') reconnecting = true;
+		}
+		return reconnecting;
+	}
+
+	/** Whether a payment waits: a channel its quote sends over is reconnecting. */
+	private quoteReconnecting(row: PayQuoteRow): boolean {
+		const inits = this.peerInits();
+		return [row.channelId, ...(row.parts ?? []).map((part) => part.channelId)]
+			.map((id) => this.node.getAuxiliaryChannelInfo(unhex(id)))
+			.some((info) => !!info && this.readiness(info, inits) === 'reconnecting');
+	}
+
+	/**
+	 * Waits while `waiting()` holds, reading it again every
+	 * `SETTLING_POLL_MS` for up to `SETTLING_MS`, and refuses with
+	 * `ERR_BEIGNET_LN_CHANNEL_SETTLING` when it holds at the end. Resolves
+	 * at once when it does not hold; refuses with `ERR_BEIGNET_LN_NOT_READY`
+	 * once the service is closed.
+	 */
+	private async settle(waiting: () => boolean): Promise<void> {
+		if (!waiting()) return;
+		const until = Date.now() + SETTLING_MS;
+		do {
+			await new Promise<void>((resolve) =>
+				setTimeout(resolve, SETTLING_POLL_MS)
+			);
+			this.active();
+			if (!waiting()) return;
+		} while (Date.now() < until);
+		refuse(
+			BeignetLightningErrorCode.ChannelSettling,
+			'the asset channel is reconnecting: try again in a moment'
+		);
 	}
 
 	/** Refuses while the engine says it turned down the fee policy it was given. */
@@ -3279,19 +3406,31 @@ export class AssetLightningService {
 	 * have set aside: to send, what the channels of the best peer hold
 	 * together, each with a slot and a carrier for one more HTLC, since a
 	 * payment may go in parts over the channels of one peer; to receive,
-	 * the best single channel.
+	 * the best single channel. What the asset's reconnecting channels would
+	 * add to each, counted the same way, is in `pendingSend` and
+	 * `pendingReceive`: an asset whose channels are all reconnecting has an
+	 * entry that names no channel and no peer.
 	 */
 	paymentLimits(): AssetPaymentLimit[] {
 		this.active();
+		const inits = this.peerInits();
 		const limits = new Map<string, AssetPaymentLimit>();
-		/** By asset, then by peer: what its channels hold to send, and its fullest. */
+		/**
+		 * By asset, then by peer: what its usable channels hold to send, and
+		 * its fullest, and what its reconnecting channels would add.
+		 */
 		const sending = new Map<
 			string,
-			Map<string, { units: bigint; fullest: bigint; channelId?: Buffer }>
+			Map<
+				string,
+				{ units: bigint; pending: bigint; fullest: bigint; channelId?: Buffer }
+			>
 		>();
+		/** By asset: the most one reconnecting channel would receive. */
+		const receiving = new Map<string, bigint>();
 		for (const info of this.payments.listChannels()) {
-			if (info.state !== NORMAL || !this.connected(unhex(info.peerPubkey)))
-				continue;
+			const readiness = this.readiness(info, inits);
+			if (!readiness) continue;
 			const data = decodeAssetFunding(info.channelData).channel;
 			const first = data.fundedAssets[0];
 			if (!first) continue;
@@ -3303,22 +3442,34 @@ export class AssetLightningService {
 					? { groupKey: Buffer.from(data.groupKey) }
 					: { assetId: Buffer.from(first.assetId) }),
 				maxSend: 0n,
-				maxReceive: 0n
+				maxReceive: 0n,
+				pendingSend: 0n,
+				pendingReceive: 0n
 			};
 			const send = this.payments.sendableUnits(info);
 			const peers = sending.get(name) ?? new Map();
-			const peer = peers.get(info.peerPubkey) ?? { units: 0n, fullest: 0n };
-			peer.units += send;
-			if (send > peer.fullest) {
-				peer.fullest = send;
-				peer.channelId = Buffer.from(info.channelId);
+			const peer = peers.get(info.peerPubkey) ?? {
+				units: 0n,
+				pending: 0n,
+				fullest: 0n
+			};
+			if (readiness === 'usable') {
+				peer.units += send;
+				if (send > peer.fullest) {
+					peer.fullest = send;
+					peer.channelId = Buffer.from(info.channelId);
+				}
+				if (info.remoteAssetBalance > limit.maxReceive) {
+					limit.maxReceive = info.remoteAssetBalance;
+					limit.receiveChannelId = Buffer.from(info.channelId);
+				}
+			} else {
+				peer.pending += send;
+				if (info.remoteAssetBalance > (receiving.get(name) ?? 0n))
+					receiving.set(name, info.remoteAssetBalance);
 			}
 			peers.set(info.peerPubkey, peer);
 			sending.set(name, peers);
-			if (info.remoteAssetBalance > limit.maxReceive) {
-				limit.maxReceive = info.remoteAssetBalance;
-				limit.receiveChannelId = Buffer.from(info.channelId);
-			}
 			limits.set(name, limit);
 		}
 		for (const [name, peers] of sending) {
@@ -3329,6 +3480,12 @@ export class AssetLightningService {
 					limit.sendChannelId = held.channelId;
 					limit.sendPeer = unhex(peer);
 				}
+			for (const held of peers.values())
+				if (held.units + held.pending - limit.maxSend > limit.pendingSend)
+					limit.pendingSend = held.units + held.pending - limit.maxSend;
+			const receive = receiving.get(name) ?? 0n;
+			if (receive > limit.maxReceive)
+				limit.pendingReceive = receive - limit.maxReceive;
 		}
 		return [...limits.values()];
 	}
@@ -4048,6 +4205,13 @@ export class AssetLightningService {
 	 * behind the same primary has to pay its own carrier there, which a
 	 * payer cannot see: a part the primary refuses ends the payment, as any
 	 * refused part does.
+	 *
+	 * While no channel of the asset, or no channel `channelId` names, can
+	 * send and one of them is reconnecting (its peer connected and the
+	 * channel awaiting its reestablish, or its peer's init not arrived), it
+	 * waits up to 5 seconds for that to end, asking the peer nothing
+	 * meanwhile, and goes on as soon as it has. Still so at the end, it
+	 * refuses with `ERR_BEIGNET_LN_CHANNEL_SETTLING`.
 	 */
 	async quotePayment(params: {
 		invoice: string;
@@ -4058,6 +4222,9 @@ export class AssetLightningService {
 		this.active();
 		const { invoice, destination } = this.payments.readInvoice(params);
 		this.refusePaid(invoice.paymentHash);
+		await this.settle(() =>
+			this.sendReconnecting(params.asset, params.channelId)
+		);
 		const payee = hex(destination);
 		const candidates = this.open(params.asset)
 			.filter(
@@ -4167,6 +4334,13 @@ export class AssetLightningService {
 	 * engine has reported the failure of the try before: while that try is
 	 * pending, for whatever reason, this refuses with
 	 * `ERR_BEIGNET_LN_ALREADY_PAID`.
+	 *
+	 * While a channel the quote sends over is reconnecting (its peer
+	 * connected and the channel awaiting its reestablish, or its peer's
+	 * init not arrived), it waits up to 5 seconds for that to end, with
+	 * nothing written, and then reads the quote and goes on. Still so at the
+	 * end, it refuses with `ERR_BEIGNET_LN_CHANNEL_SETTLING`, and the quote
+	 * stays usable.
 	 */
 	async payInvoice(params: {
 		quoteId: Buffer;
@@ -4174,6 +4348,11 @@ export class AssetLightningService {
 	}): Promise<AssetPaymentView> {
 		this.active();
 		const key = 'pay-quote/' + hex(params.quoteId);
+		const quoted = this.row<PayQuoteRow>(key);
+		if (quoted && BigInt(quoted.expiresAt) > this.now()) {
+			this.refusePaid(unhex(quoted.paymentHash));
+			await this.settle(() => this.quoteReconnecting(quoted));
+		}
 		const row = this.row<PayQuoteRow>(key);
 		if (!row || BigInt(row.expiresAt) <= this.now())
 			return fail(

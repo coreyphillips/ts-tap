@@ -349,14 +349,39 @@ refuses the next one before anything is recorded or sent
 (`maxHtlcs`) and how many were under way (`pendingHtlcs`) when the node
 states them. The refusal is one of `ASSET_PAYMENT_REFUSALS`, and the quote
 stays usable: the payment can be asked for again, with the same quote
-while it lasts, once one of the others has ended. Each part of a payment
-in parts counts on its channel, and a payment is split only over channels
-with a slot for its parts. The engine's bound is not one the wallet can
-read: a host that gives the engine a lower `maxHtlcs` than 8 has a part
-past it refused the same way, before anything of the part is recorded
+while it lasts, once one of the others has ended. A payment is under way
+from the add of its HTLC until it settles or fails, as the engine counts
+it: one that has ended takes no slot while it waits for the peer's final
+revoke. Each part of a payment in parts counts on its channel, and a
+payment is split only over channels with a slot for its parts. The
+engine's bound is not one the wallet can read: a host that gives the
+engine a lower `maxHtlcs` than 8 has a part past it refused the same way,
+before anything of the part is recorded
 (`ERR_BEIGNET_LN_HTLC_LIMIT`). For the first part `payInvoice` rejects
 with nothing sent; for a later one the sending stops, and the payment
 resolves with the parts already out.
+
+## A channel that is reconnecting
+
+When the node starts, or a peer connects again, a channel carries no
+payment until the peer's init has arrived and the two nodes have
+reestablished the channel. That takes a moment and needs nothing of the
+wallet. Meanwhile `paymentLimits()` counts the channel in `pendingSend`
+and `pendingReceive`, and in neither `maxSend` nor `maxReceive`.
+`quotePayment` and `payInvoice` wait up to 5 seconds for such a channel
+when the payment has no other that can send, and go on as soon as it is
+usable. Still reconnecting after that, they refuse with
+`ERR_BEIGNET_LN_CHANNEL_SETTLING` before anything is asked, recorded or
+sent. The refusal is one of `ASSET_PAYMENT_REFUSALS`, and the quote stays
+usable: the payment can be asked for again a moment later. A channel
+whose peer is away is not reconnecting: a payment over it is refused at
+once with `ERR_BEIGNET_LN_PEER_OFFLINE`. Nor is a channel that was
+closing, or not yet open, when the node stopped or its peer went away.
+
+What is not covered: `quoteInvoice` and `createInvoice` do not wait for a
+reconnecting channel. A quote waits only while no channel of the asset can
+send at all: beside a channel that can send part of a payment, it does not
+wait for a reconnecting one.
 
 ## An open a peer began and did not fund
 

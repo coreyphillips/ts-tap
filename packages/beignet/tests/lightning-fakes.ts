@@ -433,6 +433,8 @@ interface FakeSet {
 export interface FakeHtlc {
 	id: bigint;
 	direction: unknown;
+	/** The engine's `HtlcState`. An HTLC the fake node offers is committed as it is added. */
+	state?: unknown;
 	paymentHash: Buffer;
 	amountMsat: bigint;
 	auxiliaryAmount?: bigint;
@@ -644,6 +646,7 @@ export const fakeNode = (
 	const { OUTGOING } = native.node.PaymentDirection;
 	const { COMPLETED, FAILED, PENDING } = native.node.PaymentStatus;
 	const { OFFERED, RECEIVED } = native.channel.HtlcDirection;
+	const HTLC = native.channel.HtlcState;
 	/** When each ended payment was first seen ended, for what is forgotten. */
 	const endedAt = new Map<string, bigint>();
 	/** The HTLCs each asset payment went out as. */
@@ -677,6 +680,7 @@ export const fakeNode = (
 		(channel.state.htlcs as Map<string, FakeHtlc>).set(`offered-${id}`, {
 			id,
 			direction: OFFERED,
+			state: HTLC.COMMITTED,
 			paymentHash,
 			amountMsat: payment.wireAmountMsat,
 			customRecords: records,
@@ -769,9 +773,14 @@ export const fakeNode = (
 				id,
 				`The parts out and this one would be worth ${valuesOut + value} msat, more than the total of ${total} msat the payment declares`
 			);
+		// As the engine counts them: offered, and pending or committed.
 		const offered = [
-			...(channel.state.htlcs as Map<string, FakeHtlc>).keys()
-		].filter((name) => name.startsWith('offered-')).length;
+			...(channel.state.htlcs as Map<string, FakeHtlc>).entries()
+		].filter(
+			([name, htlc]) =>
+				name.startsWith('offered-') &&
+				(htlc.state === HTLC.PENDING || htlc.state === HTLC.COMMITTED)
+		).length;
 		if (offered >= MAX_OFFERED_ASSET_HTLCS)
 			throw auxiliaryPaymentError(
 				'ASSET_HTLC_LIMIT_REACHED',
