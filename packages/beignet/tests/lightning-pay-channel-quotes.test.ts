@@ -715,6 +715,52 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 			expect(made.node.sends).to.have.length(7);
 		});
 
+		it('keeps the parts as placed, and pays them, when spreading them evenly would leave a part with no route within its share of the fee limit: three parts whose shares cover a base fee of 100,000 msat are not made four whose shares would not', async () => {
+			// No route carries more than 13,000,000 msat, and each charges a
+			// base fee of 100,000. The fee limit of the 36,000,000 msat is
+			// 361,000: a share of 120,333 for each of three parts of
+			// 12,000,000, which covers the fee, and of 90,250 for each of four
+			// of 9,000,000, which does not.
+			const made = world({
+				channels: [{ local: 300n }, { local: 290n }],
+				amountMsat: 36_000_000n,
+				route: { limitMsat: 13_000_000n, feeBaseMsat: 100_000n }
+			});
+			const quote = await made.quote();
+			// The split's one quote for what its three parts carry, refused for
+			// its size, then one a channel for what each channel's parts carry.
+			expect(amounts(made)).to.deep.equal([
+				36_300_000n,
+				24_200_000n,
+				12_100_000n
+			]);
+			expect(made.answered).to.deep.equal([
+				MIN_FILL,
+				{ rate: ASK },
+				{ rate: ASK }
+			]);
+			const [, larger, smaller] = made.asked.map((request) => request.id);
+			expect(quote.channelIds.map(hexOf)).to.deep.equal(
+				[made.channels[0], made.channels[0], made.channels[1]].map(idOf)
+			);
+			expect(quote.quoteIds.map(hexOf)).to.deep.equal(
+				[larger, larger, smaller].map(hexOf)
+			);
+			// 12,100,000 msat come to 122.45 units at the ask.
+			expect(quote).to.deep.include({
+				parts: 3,
+				assetAmount: 368n,
+				milliSatoshi: 36_300_000n,
+				feeMsat: 300_000n
+			});
+			await made.pay(quote.quoteId, 368n);
+			expect(sends(made)).to.deep.equal([
+				[idOf(made.channels[0]), 0n, 123n, larger.toString('hex')],
+				[idOf(made.channels[0]), 1n, 123n, larger.toString('hex')],
+				[idOf(made.channels[1]), 0n, 122n, smaller.toString('hex')]
+			]);
+		});
+
 		it('places the parts again, once, at the dearest rate of the quotes a channel when a channel does not hold its part: the larger channel is asked once more, the smaller keeps its quote, and it is paid', async () => {
 			// 240 and 60 units, and a payment worth 270, at one unit a satoshi.
 			const made = world({
@@ -1350,7 +1396,7 @@ describe('a payment in parts through a peer that prices one channel a quote', ()
 			// and marks of direction.
 			const controls =
 				'\u0000\u0007\u001b\u001f\u007f\u0080\u0085\u009f‪‫‬‭‮⁦⁧⁨⁩' +
-				'\u2028\u2029\u200e\u200f';
+				'\u2028\u2029\u200e\u200f\u061c';
 			expect(
 				await refusedWith(
 					1,

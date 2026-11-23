@@ -21,10 +21,12 @@ published yet; both packages are at 0.0.1 and marked private.
   of the peer, one part each where the route limit allows, never in fewer
   than two; with none, parts that the route limit makes more than the
   channels are raised to the next multiple of the channels, as many on
-  each, where that is at most 8 parts and the channels' slots and carriers
-  take them. Each quote is so for what its channel's parts carry, which
-  such a peer prices when the payment, shared evenly over the channels, is
-  within the largest of them. The parts are placed once more, at the
+  each, where that is at most 8 parts, the channels' slots and carriers
+  take them and each part has a route within its share of the fee limit,
+  and otherwise stay as placed. Each quote is for what its channel's parts
+  carry, which such a peer prices when that is within the largest of the
+  channels; parts spread evenly are within it whenever the payment, shared
+  evenly over the channels, is. The parts are placed once more, at the
   dearest of those quotes' rates, when a channel does not hold its parts'
   units or when that takes fewer parts, a channel whose quote covers its
   new parts keeping it. No channel is asked more than two quotes a call. A

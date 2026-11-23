@@ -1410,24 +1410,26 @@ is refused as before.
   every channel of the peer, one part each where the route limit allows,
   never in fewer than two. With no rate, parts that the route limit makes
   more than the channels are raised to the next multiple of the channels,
-  as many on each, where that is at most 8 parts and the channels' slots
-  and carriers take them, and otherwise stay as placed. Each quote is so
-  for what its channel's parts carry, which a peer that prices up to the
-  wallet's largest channel with it prices when the payment, shared evenly
-  over the channels, is within that channel. The parts are placed once
-  more, at the dearest of those quotes' rates, when a channel does not
-  hold its parts' units at its own quote's rate, or when that takes fewer
-  parts: a channel whose quote covers its new parts keeps it, and any
-  other is asked once more. There is no third, so no channel is asked
-  more than two quotes a call. A refusal in the first placing ends the
-  split over the peer, and the quotes it had given lapse unspent. When
-  the second placing cannot be made, one of its quotes is refused, or its
-  channels do not hold its units, the first is returned where its own
-  channels hold its units and its quotes have at least 20 seconds left,
-  the time a payment in parts starts with; with less, `quotePayment`
-  rejects with `ERR_BEIGNET_LN_QUOTE_EXPIRED`. A primary of this library
-  prices a payment over the peer's channels together and refuses with
-  code 1, so a split through it goes under one quote, as before.
+  as many on each, where that is at most 8 parts, the channels' slots and
+  carriers take them and each part has a route within its share of the
+  fee limit, and otherwise stay as placed. Each quote is for what its
+  channel's parts carry, which a peer that prices up to the wallet's
+  largest channel with it prices when that is within the largest channel;
+  parts spread evenly are within it whenever the payment, shared evenly
+  over the channels, is. The parts are placed once more, at the dearest
+  of those quotes' rates, when a channel does not hold its parts' units
+  at its own quote's rate, or when that takes fewer parts: a channel
+  whose quote covers its new parts keeps it, and any other is asked once
+  more. There is no third, so no channel is asked more than two quotes a
+  call. A refusal in the first placing ends the split over the peer, and
+  the quotes it had given lapse unspent. When the second placing cannot
+  be made, one of its quotes is refused, or its channels do not hold its
+  units, the first is returned where its own channels hold its units and
+  its quotes have at least 20 seconds left, the time a payment in parts
+  starts with; with less, `quotePayment` rejects with
+  `ERR_BEIGNET_LN_QUOTE_EXPIRED`. A primary of this library prices a
+  payment over the peer's channels together and refuses with code 1, so a
+  split through it goes under one quote, as before.
 - **The payer bears the rounding.** Each part carries the fewest units
   worth at least what its route asks the first hop to carry, at the
   quote's rate (`lightning.quotePartUnits`): under a unit a part more than

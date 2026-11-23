@@ -427,6 +427,7 @@ export const PARTS_QUOTE_MARGIN_SECONDS = 20n;
 const unsaid = (point: number): boolean =>
 	point <= 0x1f ||
 	(point >= 0x7f && point <= 0x9f) ||
+	point === 0x061c ||
 	point === 0x200e ||
 	point === 0x200f ||
 	(point >= 0x2028 && point <= 0x202e) ||
@@ -3856,22 +3857,23 @@ export class AssetPayments {
 	 * the route limit allows, never in fewer than two; with none, parts that
 	 * the route limit makes more than the channels are raised to the next
 	 * multiple of the channels, as many on each, where that is at most
-	 * `MAX_ASSET_PAYMENT_PARTS` and the slots and carriers take them. Each
-	 * quote is so for what its channel's parts carry, which a peer that
-	 * prices up to the wallet's largest channel with it prices when the
-	 * payment, shared evenly over the channels, is within that channel. They
-	 * are placed once more, at the dearest of those quotes' rates, when a
-	 * channel does not hold its parts' units at its own quote's rate, or when
-	 * that takes fewer parts: a channel whose quote covers its new parts
-	 * keeps it, and any other is asked once more, no channel more than two. A
-	 * refusal of a quote a channel in the first placing ends the split over
-	 * the peer. When the second placing cannot be made, one of its quotes is
-	 * refused or its channels do not hold its units, the first stands where
-	 * its channels hold its units and its quotes have
-	 * `PARTS_QUOTE_MARGIN_SECONDS` left; with less, the call is refused with
-	 * `ERR_BEIGNET_LN_QUOTE_EXPIRED`. A part alone under its quote whose
-	 * route carries that quote's fill carries what one HTLC of the quote
-	 * does, rounded down.
+	 * `MAX_ASSET_PAYMENT_PARTS`, the slots and carriers take them and each
+	 * part has a route within its share of the fee limit, and otherwise stay
+	 * as placed. Each quote is for what its channel's parts carry, which a
+	 * peer that prices up to the wallet's largest channel with it prices when
+	 * that is within the largest channel; parts spread evenly are within it
+	 * whenever the payment, shared evenly over the channels, is. They are
+	 * placed once more, at the dearest of those quotes' rates, when a channel
+	 * does not hold its parts' units at its own quote's rate, or when that
+	 * takes fewer parts: a channel whose quote covers its new parts keeps it,
+	 * and any other is asked once more, no channel more than two. A refusal
+	 * of a quote a channel in the first placing ends the split over the peer.
+	 * When the second placing cannot be made, one of its quotes is refused or
+	 * its channels do not hold its units, the first stands where its channels
+	 * hold its units and its quotes have `PARTS_QUOTE_MARGIN_SECONDS` left;
+	 * with less, the call is refused with `ERR_BEIGNET_LN_QUOTE_EXPIRED`. A
+	 * part alone under its quote whose route carries that quote's fill
+	 * carries what one HTLC of the quote does, rounded down.
 	 *
 	 * Refused with nothing sent, and with `details.partsNeeded` when slots or
 	 * bitcoin fall short; a payment whose routes take more than 8 parts is
@@ -4098,48 +4100,61 @@ export class AssetPayments {
 			}
 			return undefined;
 		};
+		/** `placed` with their routes, or none when a part has none within its share of the fee limit. */
+		const routesOf = (
+			placed: readonly PlacedPart[]
+		): RoutedPart[] | undefined => {
+			const parts: RoutedPart[] = [];
+			for (const part of placed) {
+				const found = routeOf(part.channel, part.valueMsat);
+				if (!found) return undefined;
+				parts.push({
+					...part,
+					route: found,
+					routed: found.hops[0].amountToForwardMsat
+				});
+			}
+			return parts;
+		};
+		/** `placed` with their routes: refused when a part has none within its share of the fee limit. */
+		const routed = (placed: readonly PlacedPart[]): RoutedPart[] =>
+			routesOf(placed) ??
+			noRoute(
+				'No asset payment route within the fee limit for a part of the payment'
+			);
 		/**
-		 * `placed`, placed with no rate, in the next multiple of the channels
-		 * it uses when it has more parts than those channels, so that each
-		 * channel carries an even share of the payment and is asked a quote
-		 * for no more: placed as `placeParts` places that many, where they
-		 * come to at most `MAX_ASSET_PAYMENT_PARTS` and the slots, carriers
-		 * and route limit put as many on each channel. Otherwise as placed.
+		 * `placed`, placed with no rate, with their routes: in the next
+		 * multiple of the channels it uses when it has more parts than those
+		 * channels, so that each channel carries an even share of the payment
+		 * and is asked a quote for no more. Placed as `placeParts` places that
+		 * many, where they come to at most `MAX_ASSET_PAYMENT_PARTS`, the
+		 * slots, carriers and route limit put as many on each channel, and
+		 * each part has a route within its share of the fee limit. Otherwise
+		 * as placed, refused as `routed` refuses.
 		 */
 		const evenly = (
 			own: readonly SendChannel[],
-			placed: PlacedPart[],
+			placed: readonly PlacedPart[],
 			limit: bigint | undefined,
 			feeMsat: bigint
-		): PlacedPart[] => {
+		): RoutedPart[] => {
 			const used = new Set(placed.map((part) => part.channel));
 			const each = Math.ceil(placed.length / used.size);
 			const count = each * used.size;
-			if (count === placed.length || count > MAX_ASSET_PAYMENT_PARTS)
-				return placed;
-			const spread = placeParts(own, count, total, limit, undefined, feeMsat);
-			return spread &&
+			const spread =
+				count === placed.length || count > MAX_ASSET_PAYMENT_PARTS
+					? undefined
+					: placeParts(own, count, total, limit, undefined, feeMsat);
+			const even =
+				spread &&
 				[...used].every(
 					(channel) =>
 						spread.filter((part) => part.channel === channel).length === each
 				)
-				? spread
-				: placed;
+					? routesOf(spread)
+					: undefined;
+			return even ?? routed(placed);
 		};
-		/** `placed` with their routes: refused when a part has none within its share of the fee limit. */
-		const routed = (placed: readonly PlacedPart[]): RoutedPart[] =>
-			placed.map((part) => {
-				const found = routeOf(part.channel, part.valueMsat);
-				if (!found)
-					return noRoute(
-						'No asset payment route within the fee limit for a part of the payment'
-					);
-				return {
-					...part,
-					route: found,
-					routed: found.hops[0].amountToForwardMsat
-				};
-			});
 		/** True when each channel of `own` holds the units of its parts. */
 		const fitsIn = (
 			own: readonly SendChannel[],
@@ -4234,7 +4249,7 @@ export class AssetPayments {
 				if (!rate) throw forSize;
 				return refuseAt(from, rate);
 			}
-			const parts = routed(rate ? placed : evenly(own, placed, limit, feeMsat));
+			const parts = rate ? routed(placed) : evenly(own, placed, limit, feeMsat);
 			const quotes = new Map<SendChannel, lightning.StoredQuote>();
 			for (const [channel, carried] of carriedBy(parts))
 				quotes.set(channel, await channelQuoteOf(peer, channel, carried));
