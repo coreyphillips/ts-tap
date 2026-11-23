@@ -5,6 +5,8 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- `@ts-tap/beignet` is built and tested on Beignet 0.45.1 and accepts
+  `beignet >=0.45.1 <0.46.0` as its peer.
 - Asset Lightning, a channel that is reconnecting: when the node starts,
   or a peer connects again, a channel carries no payment until the two
   nodes have reestablished it, which takes a moment and needs nothing of
