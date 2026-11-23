@@ -455,6 +455,29 @@ const main = async (): Promise<void> => {
 					!!funding && channel.channel_point?.split(':')[0] === funding
 			);
 		};
+		/**
+		 * Waits until the channel is in the peer's graph with both sides'
+		 * policies: lnd neither routes over a channel nor prices an invoice
+		 * over it before then.
+		 */
+		const inPeersGraph = async (channelId: Buffer): Promise<void> =>
+			until("the channel is in the peer's graph", async () => {
+				// lnd's RPC names the short channel ID `chan_id`.
+				const scid = (await peerChannel(channelId))?.chan_id;
+				if (!scid) return false;
+				// And with this node's policy on it: tapd at the pinned commit
+				// prices the invoice from the policy toward it, and a missing
+				// one ends AddInvoice in a nil pointer dereference.
+				try {
+					const edge = await integratedRpc<{
+						node1_policy?: unknown;
+						node2_policy?: unknown;
+					}>('channel-info', { chan_id: scid });
+					return !!edge.node1_policy && !!edge.node2_policy;
+				} catch {
+					return false;
+				}
+			});
 		/** Pays an invoice of the peer for this many units, to the end. */
 		const payPeer = async (
 			channelId: Buffer,
@@ -472,23 +495,7 @@ const main = async (): Promise<void> => {
 			// then lnd answers "edge not found", after the peer has already
 			// asked this wallet for a quote that it keeps. So the graph is
 			// waited for, and not the invoice retried.
-			await until("the channel is in the peer's graph", async () => {
-				// lnd's RPC names the short channel ID `chan_id`.
-				const scid = (await peerChannel(channelId))?.chan_id;
-				if (!scid) return false;
-				// And with this node's policy on it: tapd at the pinned commit
-				// prices the invoice from the policy toward it, and a missing
-				// one ends AddInvoice in a nil pointer dereference.
-				try {
-					const edge = await integratedRpc<{
-						node1_policy?: unknown;
-						node2_policy?: unknown;
-					}>('channel-info', { chan_id: scid });
-					return !!edge.node1_policy && !!edge.node2_policy;
-				} catch {
-					return false;
-				}
-			});
+			await inPeersGraph(channelId);
 			const invoice = await integratedRpc<{
 				invoice_result: { payment_request: string };
 			}>('invoice', {
@@ -865,12 +872,13 @@ const main = async (): Promise<void> => {
 		// minted for it.
 		const heldId = await mintAsset('Ordinary hold credits', CHANNEL_UNITS);
 		const third = await open(heldId);
-		// lnd sends over a channel only once its link is up, a moment after
-		// the wallet has the channel ready.
+		// lnd sends over a channel only once its link is up and the channel
+		// is in its graph, a moment after the wallet has the channel ready.
 		await until(
 			'the peer has the new channel active',
 			async () => (await peerChannel(third))?.active === true
 		);
+		await inPeersGraph(third);
 		const thirdPeer = (await peerChannel(third))!;
 		const holdBefore = host.node.getChannel(third)!;
 		const unitsBefore = view(host, third)!;
