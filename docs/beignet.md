@@ -1188,23 +1188,31 @@ it valued before whose reservation still stands.
 
 An ordinary payment may come over an asset channel as well. An HTLC
 without asset records that ends at this node over an asset channel, for
-an invoice the engine made that was not made here and that settles at
-once (an ordinary invoice of the node's), is answered with the bitcoin it
-carries on the wire, whatever amount its onion declares, whether the
+an invoice the engine made that was not made here and that is not a hold
+invoice (an ordinary invoice of the node's), is answered with the bitcoin
+it carries on the wire, whatever amount its onion declares, whether the
 service is running or not, and the engine judges it against its onion and
 its invoice as on an ordinary channel: the amount, the payment secret, a
-payment in parts. Such an HTLC for a hold invoice of the node's, which
-would keep it on the asset channel while held, is refused with
-`ERR_BEIGNET_LN_PAYMENT`. While the row written before the engine is
-asked for an asset invoice is left over (see below) and no node is bound
-yet, such an HTLC is refused with `ERR_BEIGNET_LN_NOT_READY`, as is any
-HTLC whose payment hash has no record here: the engine's invoice of the
-hash cannot be read to tell it from that asset invoice. Such an HTLC that
-carries lnd's no-op record (type 65544), which would move no bitcoin when
-it settles, is refused with `ERR_BEIGNET_LN_PAYMENT`; other records the
-peer adds change nothing. An HTLC without asset records over an asset
-channel for a payment hash the engine has no invoice of, a keysend among
-them, is answered `undefined`, and the engine refuses it.
+payment in parts. A part of a payment in parts waits on the asset channel
+until its set is complete, or until the engine fails the set back once
+its first part came in longer ago than the engine's MPP timeout
+(`mppTimeoutMs`, 60 seconds by default), which it looks for every 30
+seconds. Such an HTLC for a hold invoice of the node's, which would keep
+it on the asset channel while held, is refused with
+`ERR_BEIGNET_LN_PAYMENT`, and that ends the payer's payment: the engine
+fails the HTLC back with `incorrect_or_unknown_payment_details`, which a
+payer's lnd takes as final, so lnd does not try the payment again over an
+ordinary channel beside the asset channel. While the row written before
+the engine is asked for an asset invoice is left over (see below) and no
+node is bound yet, such an HTLC is refused with
+`ERR_BEIGNET_LN_NOT_READY`, as is any HTLC whose payment hash has no
+record here: the engine's invoice of the hash cannot be read to tell it
+from that asset invoice. Such an HTLC that carries lnd's no-op record
+(type 65544), which would move no bitcoin when it settles, is refused
+with `ERR_BEIGNET_LN_PAYMENT`; other records the peer adds change
+nothing. An HTLC without asset records over an asset channel for a
+payment hash the engine has no invoice of, a keysend among them, is
+answered `undefined`, and the engine refuses it.
 
 The bitcoin of an HTLC so taken joins the wallet's side of the asset
 channel when it settles. The engine's `getBalance()` counts it in

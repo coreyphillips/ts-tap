@@ -1477,12 +1477,20 @@ export class AssetPayments {
 	 * that is neither answers `undefined`, but for one over an asset channel
 	 * that ends at this node and whose payment hash is that of an invoice
 	 * the engine made, such as an ordinary invoice of the node's. For an
-	 * invoice that settles at once, that one is taken at the bitcoin it
-	 * carries on the wire, whatever amount its onion declares, whether the
-	 * wallet's service is running or not, and the engine judges it against
-	 * its onion and its invoice as over an ordinary channel. For a hold
-	 * invoice it is refused, since the engine would keep it on the asset
-	 * channel while the invoice is held. While the row of an invoice being
+	 * invoice that is not a hold invoice, that one is taken at the bitcoin
+	 * it carries on the wire, whatever amount its onion declares, whether
+	 * the wallet's service is running or not, and the engine judges it
+	 * against its onion and its invoice as over an ordinary channel. A part
+	 * of a payment in parts waits on the asset channel until its set is
+	 * complete, or until the engine fails the set back once its first part
+	 * came in longer ago than the engine's MPP timeout (`mppTimeoutMs`, 60
+	 * seconds by default), which it looks for every 30 seconds. For a hold
+	 * invoice, one whose record's `hold` is truthy as the engine reads it,
+	 * it is refused, since the engine would keep it on the asset channel
+	 * while the invoice is held. The engine fails it back with
+	 * incorrect_or_unknown_payment_details, which ends the payer's payment:
+	 * a payer's lnd takes that failure as final and does not try again over
+	 * an ordinary channel beside it. While the row of an invoice being
 	 * made stands and no node is bound, it is refused: the engine's invoice
 	 * of its hash cannot be read to tell the two apart. Such an HTLC with
 	 * lnd's no-op record, which would move no bitcoin when it settles, is
@@ -1523,10 +1531,12 @@ export class AssetPayments {
 		}
 		if (!carries && !invoice) {
 			// Bitcoin over an asset channel for an invoice the engine made
-			// that was not made here and that settles at once, such as an
-			// ordinary invoice of the node's: taken at what it carries on the
-			// wire, whatever its onion declares, for the engine to judge
+			// that was not made here and that is not a hold invoice, such as
+			// an ordinary invoice of the node's: taken at what it carries on
+			// the wire, whatever its onion declares, for the engine to judge
 			// against the onion and its invoice as over an ordinary channel.
+			// A part of a payment in parts waits on the channel until its
+			// set is complete or the engine's MPP timeout fails it back.
 			// The engine refuses an HTLC of an asset channel left unanswered.
 			if (
 				context.state.auxiliaryState !== undefined &&
@@ -1541,10 +1551,14 @@ export class AssetPayments {
 						BeignetLightningErrorCode.Payment,
 						'an HTLC that would move no bitcoin when it settles is not taken over an asset channel'
 					);
-				// The engine keeps an HTLC of a hold invoice on its channel
-				// until the invoice is settled or cancelled, so only one for
-				// an invoice that settles at once is taken.
-				if (context.invoice.hold === true)
+				// The engine keeps an HTLC of a hold invoice, one whose
+				// record's `hold` is truthy, on its channel until the invoice
+				// is settled or cancelled, so only one for an invoice that is
+				// not a hold invoice is taken. The engine fails a refused one
+				// back with incorrect_or_unknown_payment_details, which ends
+				// the payer's payment: a payer's lnd does not try it again
+				// over an ordinary channel beside this one.
+				if (context.invoice.hold)
 					refuse(
 						BeignetLightningErrorCode.Payment,
 						'an HTLC for a hold invoice is not taken over an asset channel'

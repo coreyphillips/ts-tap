@@ -7,36 +7,43 @@ published yet; both packages are at 0.0.1 and marked private.
 
 - Asset Lightning, an ordinary payment over an asset channel: an HTLC
   without asset records that ends at the wallet over an asset channel,
-  for an invoice the engine made that was not made here and that settles
-  at once (an ordinary invoice of the node's), is answered with the
+  for an invoice the engine made that was not made here and that is not a
+  hold invoice (an ordinary invoice of the node's), is answered with the
   bitcoin it carries on the wire, whatever amount its onion declares,
   whether the service is running or not, and the engine judges it against
-  its onion and its invoice as on an ordinary channel. One for a hold
-  invoice of the node's, which would keep it on the channel while held,
-  is refused with `ERR_BEIGNET_LN_PAYMENT`. While the row written before
-  the engine is asked for an asset invoice is left over and no node is
-  bound yet, such an HTLC is refused with `ERR_BEIGNET_LN_NOT_READY`, as
-  is any HTLC whose payment hash has no record here. Its bitcoin joins
-  the wallet's side of the asset channel when it settles, and the
-  engine's `getBalance()` counts it in `auxiliaryBalanceMsat`, not in
-  `localBalanceMsat`; while it is in flight it takes one of the channel's
-  HTLC slots. The bitcoin leaves the channel as the carriers of the
-  wallet's own asset payments over it, or at a close, since the engine
-  offers only asset HTLCs there. It comes out of the peer's bitcoin on
-  that channel, which is what carries asset payments to the wallet:
-  `receivablePayments` falls with each such payment, and once the peer's
-  side is short of a carrier `createInvoice` refuses with
-  `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`. One that carries lnd's no-op
-  record (type 65544), which would move no bitcoin when it settles, is
-  refused with `ERR_BEIGNET_LN_PAYMENT`. The engine refuses an HTLC of an
-  asset channel that the wallet leaves unanswered, such as one without
-  asset records for a payment hash the engine has no invoice of, a
-  keysend among them. Bitcoin never settles an asset invoice, over any
-  channel. `@ts-tap/beignet` is built and tested on Beignet 0.45.1, which
-  settles, claims and sweeps an HTLC so taken as on an ordinary channel,
-  and accepts `beignet >=0.45.1 <0.46.0` as its peer. That range is all
-  that holds a host to 0.45.1 for this: `assetLightningSupport()` checks
-  the engine's surfaces, and no surface names it.
+  its onion and its invoice as on an ordinary channel. A part of a
+  payment in parts waits on the asset channel until its set is complete,
+  or until the engine fails the set back once its first part came in
+  longer ago than the MPP timeout (`mppTimeoutMs`, 60 seconds by
+  default), which it looks for every 30 seconds. One for a hold invoice
+  of the node's, which would keep it on the channel while held, is
+  refused with `ERR_BEIGNET_LN_PAYMENT`, and that ends the payer's
+  payment: the engine fails it back with
+  `incorrect_or_unknown_payment_details`, which a payer's lnd takes as
+  final, so lnd does not try again over an ordinary channel beside it.
+  While the row written before the engine is asked for an asset invoice
+  is left over and no node is bound yet, such an HTLC is refused with
+  `ERR_BEIGNET_LN_NOT_READY`, as is any HTLC whose payment hash has no
+  record here. Its bitcoin joins the wallet's side of the asset channel
+  when it settles, and the engine's `getBalance()` counts it in
+  `auxiliaryBalanceMsat`, not in `localBalanceMsat`; while it is in
+  flight it takes one of the channel's HTLC slots. The bitcoin leaves the
+  channel as the carriers of the wallet's own asset payments over it, or
+  at a close, since the engine offers only asset HTLCs there. It comes
+  out of the peer's bitcoin on that channel, which is what carries asset
+  payments to the wallet: `receivablePayments` falls with each such
+  payment, and once the peer's side is short of a carrier `createInvoice`
+  refuses with `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`. One that carries
+  lnd's no-op record (type 65544), which would move no bitcoin when it
+  settles, is refused with `ERR_BEIGNET_LN_PAYMENT`. The engine refuses
+  an HTLC of an asset channel that the wallet leaves unanswered, such as
+  one without asset records for a payment hash the engine has no invoice
+  of, a keysend among them. Bitcoin never settles an asset invoice, over
+  any channel. `@ts-tap/beignet` is built and tested on Beignet 0.45.1,
+  which settles, claims and sweeps an HTLC so taken as on an ordinary
+  channel, and accepts `beignet >=0.45.1 <0.46.0` as its peer. That range
+  is all that holds a host to 0.45.1 for this: `assetLightningSupport()`
+  checks the engine's surfaces, and no surface names it.
 - Asset Lightning, a BOLT 12 invoice of the node's: the engine keeps one
   with an empty bolt11, and the wallet no longer matches it against the
   row written before the engine is asked for an asset invoice, which threw
