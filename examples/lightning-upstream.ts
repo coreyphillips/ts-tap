@@ -4,9 +4,18 @@
  * by `docker/native-interop`.
  *
  * The node opens a channel with its own assets, pays an invoice of the
- * peer, is paid by it, both restart, the channel closes cooperatively, and
- * a second one is force closed. Every unit is accounted for in the two
+ * peer, is paid by it, both restart, the peer pays an ordinary invoice of
+ * the wallet over the channel, the channel closes cooperatively, and a
+ * second one is force closed. Every unit is accounted for in the two
  * wallets after each close.
+ *
+ * Three more channels each hold an ordinary payment of the peer to a hold
+ * invoice of the wallet when they close by force: the wallet closes and
+ * settles, the peer closes and the wallet settles, and the wallet closes
+ * and cancels, which leaves the HTLC to the peer at its expiry. The peer
+ * pays each with lnd's own router, pinned to the asset channel, and the
+ * example has no ordinary channel: the steps show the wallet taking a
+ * plain HTLC over an asset channel, not lnd choosing that channel.
  *
  * Which mode a channel is in is read from what the peer advertises. The
  * unmodified peer does not advertise fixed HTLC outputs: the wallet allows
@@ -25,7 +34,7 @@
  */
 import assert from 'assert/strict';
 import { execFile, spawn } from 'child_process';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -58,6 +67,24 @@ const COMPOSE = [
 ];
 const UNITS = 2000n;
 const CHANNEL_UNITS = 1000n;
+/**
+ * Each channel of steps 7 to 9 is opened with these units and the peer is
+ * paid some of them first, so that both sides of its commitment hold
+ * units. What the wallet holds after step 6 opens such a channel from one
+ * of its outputs, and each channel is closed before the next is opened.
+ */
+const CASE_UNITS = 300n;
+const CASE_PAID = 100n;
+/** The ordinary invoice of step 4, paid by the peer over the asset channel. */
+const PLAIN_MSAT = 2_000_000n;
+/**
+ * The ordinary hold invoices of steps 7 to 9, and the final CLTV delta
+ * they ask for. After a force close the wallet takes a settle on chain
+ * only while the HTLC's expiry is more than 18 blocks away, and cancels a
+ * held HTLC by itself at 18 blocks: the blocks of a close fit well inside.
+ */
+const HELD_MSAT = 20_000_000n;
+const HELD_FINAL_CLTV = 144;
 const repaired = process.env.NATIVE_INTEROP_REPAIR_UPSTREAM === '1';
 /** The client's methods that lnd answers; tapd answers the others. */
 const LND_METHODS = new Set([
@@ -66,10 +93,114 @@ const LND_METHODS = new Set([
 	'send-route',
 	'sign-message',
 	'close-channel',
+	'closed-channels',
 	'lookup-invoice',
 	'channels',
 	'channel-info'
 ]);
+
+/** A line of the engine's structured log. */
+interface EngineLog {
+	category: string;
+	action: string;
+	data: Record<string, unknown>;
+}
+/** An output a channel monitor of the engine follows. */
+interface MonitoredOutput {
+	txid: string;
+	outputIndex: number;
+	amount: bigint;
+	outputType: string;
+	status: string;
+	paymentHash?: Uint8Array | string;
+	isSecondLevelHtlc?: boolean;
+	resolutionTxid?: string;
+}
+/**
+ * What the steps of an ordinary payment ask of the engine beyond the
+ * example's Host type, which is written for an engine without asset
+ * channels.
+ */
+interface OrdinaryReads {
+	on(event: 'log', listener: (entry: EngineLog) => void): void;
+	createInvoice(request: {
+		amountMsat: bigint;
+		description: string;
+		expiry: number;
+		hold?: boolean;
+		paymentHash?: Buffer;
+		minFinalCltvExpiry?: number;
+	}): { bolt11: string; paymentHash: Buffer };
+	getPayment(
+		paymentHash: Buffer
+	): { status: string; amountMsat: bigint; receivedMsat?: bigint } | undefined;
+	getChannelMonitorState(channelId: Buffer):
+		| {
+				commitmentBroadcast: {
+					txid: string;
+					commitmentType: string;
+					trackedOutputs: MonitoredOutput[];
+				} | null;
+				trackedOutputs: MonitoredOutput[];
+		  }
+		| undefined;
+}
+/** lnd's lnrpc.Payment, as far as these steps read it. */
+interface PeerPayment {
+	status?: string;
+	failure_reason?: string;
+	payment_preimage?: string;
+	htlcs?: { route?: { hops?: { chan_id?: string }[] } }[];
+}
+/** lnd's lnrpc.Channel, as far as these steps read it. */
+interface PeerChannel {
+	chan_id?: string;
+	channel_point?: string;
+	pending_htlcs?: {
+		incoming?: boolean;
+		amount?: string;
+		hash_lock?: string;
+		expiration_height?: number;
+	}[];
+}
+/** lnd's lnrpc.ChannelCloseSummary, as far as these steps read it. */
+interface PeerClosed {
+	channel_point?: string;
+	closing_tx_hash?: string;
+	close_type?: string;
+	settled_balance?: string;
+	resolutions?: {
+		resolution_type?: string;
+		outcome?: string;
+		amount_sat?: string;
+		sweep_txid?: string;
+	}[];
+}
+/** A transaction as bitcoind decodes it, as far as these steps read it. */
+interface DecodedTx {
+	txid: string;
+	confirmations?: number;
+	vin: { txid?: string; vout?: number; txinwitness?: string[] }[];
+	vout: { n: number; value: number; scriptPubKey: { hex: string } }[];
+}
+const satoshis = (btc: number): bigint => BigInt(Math.round(btc * 1e8));
+/** A payment hash as a copy of the engine's state holds it. */
+const hashOf = (value: Uint8Array | string | undefined): string =>
+	value === undefined
+		? ''
+		: typeof value === 'string'
+			? value
+			: Buffer.from(value).toString('hex');
+const printable = (value: unknown): string =>
+	JSON.stringify(value, (_key, item: unknown) =>
+		typeof item === 'bigint'
+			? item.toString()
+			: item instanceof Uint8Array
+				? Buffer.from(item).toString('hex')
+				: (item as { type?: string } | null)?.type === 'Buffer'
+					? Buffer.from((item as { data: number[] }).data).toString('hex')
+					: item
+	);
 /** The macaroon a call to litd needs: lnd's or tapd's admin macaroon. */
 const macaroon = (method: string): string[] =>
 	litd
@@ -180,6 +311,14 @@ const main = async (): Promise<void> => {
 	};
 	const nodeKey = (): string =>
 		Buffer.from(host!.node.getNodeId(), 'hex').toString('base64');
+	const engineOf = (of: Host): OrdinaryReads =>
+		of.node as unknown as OrdinaryReads;
+	/** What the engine logged, across restarts: read by the ordinary payments. */
+	const logged: EngineLog[] = [];
+	const listen = (to: Host): void =>
+		engineOf(to).on('log', (entry) => {
+			logged.push(entry);
+		});
 	try {
 		host = await startHost(
 			'beignet',
@@ -207,6 +346,7 @@ const main = async (): Promise<void> => {
 			}
 		);
 		hosts.push(host);
+		listen(host);
 		await dial(host);
 		// Bits 6 and 7 say how the peer derives a channel's first commitment.
 		console.log(
@@ -296,13 +436,13 @@ const main = async (): Promise<void> => {
 				result.asset_balances?.[assetId.toString('hex')]?.balance ?? '0'
 			);
 		};
-		const open = async (): Promise<Buffer> => {
+		const open = async (units = CHANNEL_UNITS): Promise<Buffer> => {
 			await publishProvenance();
 			unwrap(await wallet.refreshWallet({}));
 			const opened = await host!.service.openChannel({
 				pendingChannelId: randomBytes(32),
 				peer: remote,
-				assets: [{ assetId, amount: CHANNEL_UNITS }],
+				assets: [{ assetId, amount: units }],
 				fundingSatoshis: 2_000_000n,
 				pushMsat: 500_000_000n,
 				feeRate: 1,
@@ -348,6 +488,20 @@ const main = async (): Promise<void> => {
 			);
 			return opened.channelId;
 		};
+		/** lnd's record of this channel while it is open, by its funding. */
+		const peerChannel = async (
+			channelId: Buffer
+		): Promise<PeerChannel | undefined> => {
+			const funding = view(host!, channelId)?.fundingTxid;
+			const listed = await integratedRpc<{ channels?: PeerChannel[] }>(
+				'channels',
+				{ peer: nodeKey() }
+			);
+			return listed.channels?.find(
+				(channel) =>
+					!!funding && channel.channel_point?.split(':')[0] === funding
+			);
+		};
 		/** Pays an invoice of the peer for this many units, to the end. */
 		const payPeer = async (
 			channelId: Buffer,
@@ -365,11 +519,8 @@ const main = async (): Promise<void> => {
 			// asked this wallet for a quote that it keeps. So the graph is
 			// waited for, and not the invoice retried.
 			await until("the channel is in the peer's graph", async () => {
-				const listed = await integratedRpc<{
-					channels?: { chan_id?: string }[];
-				}>('channels', { peer: nodeKey() });
 				// lnd's RPC names the short channel ID `chan_id`.
-				const scid = listed.channels?.[0]?.chan_id;
+				const scid = (await peerChannel(channelId))?.chan_id;
 				if (!scid) return false;
 				// And with this node's policy on it: tapd at the pinned commit
 				// prices the invoice from the policy toward it, and a missing
@@ -422,6 +573,343 @@ const main = async (): Promise<void> => {
 					now.remoteAssetBalance === before.remoteAssetBalance + units
 				);
 			});
+		};
+		/**
+		 * The peer pays an ordinary invoice of this wallet itself, with
+		 * lnd's router (routerrpc.SendPaymentRequest), pinned to the asset
+		 * channel by lnd's ID for it: the HTLC carries no asset records. The
+		 * client ends a call after 120 seconds with an error, the payment
+		 * then still in flight.
+		 */
+		const peerPays = (
+			bolt11: string,
+			peerChannelId: string
+		): Promise<PeerPayment> =>
+			integratedRpc<PeerPayment>('send-payment', {
+				payment_request: bolt11,
+				timeout_seconds: 60,
+				fee_limit_msat: '0',
+				max_parts: 1,
+				// A decimal string: an ID of lnd's can exceed 2^53.
+				outgoing_chan_ids: [peerChannelId],
+				no_inflight_updates: true
+			});
+		/** Where the peer's payment of this hash stands now, by lnd's router. */
+		const peerPayment = (paymentHash: Buffer): Promise<PeerPayment> =>
+			integratedRpc<PeerPayment>('track-payment', {
+				payment_hash: paymentHash.toString('base64')
+			});
+		/** lnd's summary of a channel it has closed, by its funding outpoint. */
+		const peerClosed = async (
+			channelPoint: string
+		): Promise<PeerClosed | undefined> =>
+			(
+				await integratedRpc<{ channels?: PeerClosed[] }>('closed-channels', {})
+			).channels?.find((closed) => closed.channel_point === channelPoint);
+		/**
+		 * The HTLC of this hash came in once, on this channel, for this
+		 * amount, and was not refused: the engine logs an HTLC the wallet's
+		 * provider refuses, and fails it back.
+		 */
+		const arrived = (
+			paymentHash: Buffer,
+			channelId: Buffer,
+			amountMsat: bigint
+		): void => {
+			const received = logged.filter(
+				(entry) =>
+					entry.category === 'htlc' &&
+					entry.action === 'received' &&
+					entry.data.paymentHash === paymentHash.toString('hex')
+			);
+			for (const entry of received) {
+				const refused = logged.find(
+					(other) =>
+						other.category === 'htlc' &&
+						other.action === 'refused_by_asset_provider' &&
+						other.data.channelId === entry.data.channelId &&
+						other.data.htlcId === entry.data.htlcId
+				);
+				assert.equal(
+					refused,
+					undefined,
+					`The wallet refused the peer's ordinary HTLC over the asset channel: ${String(refused?.data.reason)}`
+				);
+			}
+			assert.deepEqual(
+				received.map((entry) => [entry.data.channelId, entry.data.amountMsat]),
+				[[channelId.toString('hex'), amountMsat.toString()]],
+				'The ordinary HTLC did not come in once, on the asset channel'
+			);
+		};
+		interface Held {
+			channelId: Buffer;
+			/** lnd's funding outpoint of the channel, `txid:index`. */
+			channelPoint: string;
+			preimage: Buffer;
+			paymentHash: Buffer;
+			/** The HTLC's expiry, as the peer offered it. */
+			expiry: number;
+		}
+		/**
+		 * A channel of steps 7 to 9 with an ordinary payment of the peer held
+		 * in it. The channel is opened with CASE_UNITS and the peer paid
+		 * CASE_PAID of them; then the wallet makes an ordinary hold invoice,
+		 * which the peer pays over the channel, until the HTLC is committed
+		 * on both sides and the hold has accepted it. The peer's call
+		 * outlives the client's 120 seconds: it is left with its end caught,
+		 * and the payment's end is read from lnd's router later.
+		 */
+		const holdOver = async (memo: string): Promise<Held> => {
+			const channelId = await open(CASE_UNITS);
+			await payPeer(channelId, CASE_PAID, memo);
+			const preimage = randomBytes(32);
+			const paymentHash = createHash('sha256').update(preimage).digest();
+			const invoice = engineOf(host!).createInvoice({
+				amountMsat: HELD_MSAT,
+				description: memo,
+				expiry: 600,
+				hold: true,
+				paymentHash,
+				minFinalCltvExpiry: HELD_FINAL_CLTV
+			});
+			const pinned = (await peerChannel(channelId))!;
+			let call = 'in flight';
+			void peerPays(invoice.bolt11, pinned.chan_id!).then(
+				(payment) => {
+					call = `ended ${payment.status}: ${payment.failure_reason}`;
+				},
+				(error: unknown) => {
+					call = `ended: ${error instanceof Error ? error.message : String(error)}`;
+				}
+			);
+			let expiry = 0;
+			await until(
+				'the hold invoice has accepted the HTLC, committed on both sides',
+				async () => {
+					arrived(paymentHash, channelId, HELD_MSAT);
+					if (
+						!host!.node
+							.listHoldInvoices()
+							.some(
+								(listed) =>
+									listed.paymentHash === paymentHash.toString('hex') &&
+									listed.state === 'ACCEPTED'
+							)
+					)
+						return false;
+					const raw = host!.node.getRawChannel(channelId)!;
+					if (
+						raw.isAwaitingRemoteRevocation() ||
+						raw.getFullState().needsCommitment
+					)
+						return false;
+					const offered = (await peerChannel(channelId))?.pending_htlcs?.find(
+						(htlc) =>
+							!htlc.incoming &&
+							Buffer.from(htlc.hash_lock ?? '', 'base64').equals(paymentHash)
+					);
+					expiry = offered?.expiration_height ?? 0;
+					return !!offered;
+				},
+				120000,
+				() => `The peer's call ${call}.`
+			);
+			return {
+				channelId,
+				channelPoint: pinned.channel_point!,
+				preimage,
+				paymentHash,
+				expiry
+			};
+		};
+		/** The outputs the wallet's monitor of this channel follows. */
+		const monitored = (channelId: Buffer): MonitoredOutput[] => {
+			const state = engineOf(host!).getChannelMonitorState(channelId);
+			return [
+				...(state?.trackedOutputs ?? []),
+				...(state?.commitmentBroadcast?.trackedOutputs ?? [])
+			];
+		};
+		/** The monitor's output of the HTLC of this hash on the commitment. */
+		const htlcOutput = (
+			channelId: Buffer,
+			paymentHash: Buffer
+		): MonitoredOutput | undefined =>
+			monitored(channelId).find(
+				(output) =>
+					!output.isSecondLevelHtlc &&
+					hashOf(output.paymentHash) === paymentHash.toString('hex')
+			);
+		/** A transaction of the chain, when it has confirmed. */
+		const confirmedTx = async (
+			txid: string
+		): Promise<DecodedTx | undefined> => {
+			const decoded = await bitcoin<DecodedTx>('getrawtransaction', [
+				txid,
+				true
+			]);
+			return decoded.confirmations ? decoded : undefined;
+		};
+		/**
+		 * The transaction that brought the HTLC of this hash to the wallet's
+		 * own address, once it has confirmed: the wallet's spend of the
+		 * commitment's HTLC output and, from the wallet's own commitment, the
+		 * spend of the second-level output after the channel's delay.
+		 */
+		const claimHome = async (held: Held): Promise<DecodedTx | undefined> => {
+			const htlc = htlcOutput(held.channelId, held.paymentHash);
+			if (!htlc?.resolutionTxid) return undefined;
+			const claim = await confirmedTx(htlc.resolutionTxid);
+			if (!claim) return undefined;
+			const second = monitored(held.channelId).find(
+				(output) => output.isSecondLevelHtlc && output.txid === claim.txid
+			);
+			const home = second
+				? second.resolutionTxid && (await confirmedTx(second.resolutionTxid))
+				: claim;
+			return home &&
+				home.vout.some(
+					(output) =>
+						output.scriptPubKey.hex === host!.destination.toString('hex')
+				)
+				? home
+				: undefined;
+		};
+		/**
+		 * The wallet settles the HTLC it holds, after the close: the settle
+		 * is taken on chain, and the claim is made by what it wrote.
+		 */
+		const settleOnChain = (held: Held): void => {
+			assert.equal(
+				host!.node.settleHeldHtlc(held.paymentHash, held.preimage),
+				true,
+				'The wallet did not take the settle of the HTLC it held'
+			);
+			assert(
+				logged.some(
+					(entry) =>
+						entry.category === 'htlc' &&
+						entry.action === 'held_settle_taken_on_chain' &&
+						entry.data.paymentHash === held.paymentHash.toString('hex')
+				),
+				'The settle was not taken on chain'
+			);
+		};
+		/**
+		 * Mines until a channel closed by force has ended: the units of its
+		 * commitment home in both wallets, and `ended`. A side's share waits
+		 * out the channel's delay, 144 blocks on both sides with this peer,
+		 * and a look of the recovery may wait on a confirmation: blocks come
+		 * from a miner of their own meanwhile.
+		 */
+		const closedOut = async (
+			label: string,
+			channelId: Buffer,
+			[walletUnits, peerUnits]: [bigint, bigint],
+			ended: () => Promise<boolean> = (): Promise<boolean> =>
+				Promise.resolve(true)
+		): Promise<void> => {
+			let mining = true;
+			const miner = (async (): Promise<void> => {
+				while (mining) {
+					await mine(1);
+					await new Promise((resolve) => setTimeout(resolve, 400));
+				}
+			})();
+			const seen: Record<string, unknown> = {};
+			try {
+				await until(
+					label,
+					async () => {
+						await host!.service.resume();
+						await host!.service.recovery.resume(channelId);
+						seen.wallet = await assetBalance(host!, assetId);
+						seen.peer = await remoteBalance();
+						return (
+							seen.wallet === walletUnits &&
+							seen.peer === peerUnits &&
+							(await ended())
+						);
+					},
+					900000,
+					() =>
+						printable({
+							...seen,
+							expected: [walletUnits, peerUnits],
+							height: host!.node.getCurrentBlockHeight(),
+							monitor: monitored(channelId).map((output) => ({
+								at: `${output.txid}:${output.outputIndex}`,
+								type: output.outputType,
+								amount: output.amount,
+								status: output.status,
+								secondLevel: output.isSecondLevelHtlc,
+								hash: hashOf(output.paymentHash),
+								resolution: output.resolutionTxid
+							}))
+						})
+				);
+			} finally {
+				mining = false;
+				await miner;
+			}
+		};
+		/**
+		 * The HTLC of this hash claimed on chain by the wallet: its bitcoin
+		 * at the wallet's own address, the wallet's record of the payment
+		 * complete, and the peer's payment succeeded.
+		 */
+		const claimed = async (held: Held): Promise<boolean> =>
+			!!(await claimHome(held)) &&
+			engineOf(host!).getPayment(held.paymentHash)?.status === 'COMPLETED' &&
+			(await peerPayment(held.paymentHash)).status === 'SUCCEEDED';
+		/** What a claim of the HTLC of this hash shows, once it has ended. */
+		const claimShown = async (
+			held: Held,
+			commitmentType: string
+		): Promise<void> => {
+			assert.equal(
+				engineOf(host!).getChannelMonitorState(held.channelId)
+					?.commitmentBroadcast?.commitmentType,
+				commitmentType
+			);
+			const htlc = htlcOutput(held.channelId, held.paymentHash)!;
+			assert.equal(htlc.amount, HELD_MSAT / 1000n);
+			const spend = (await confirmedTx(htlc.resolutionTxid!))!;
+			assert(
+				spend.vin.some(
+					(input) =>
+						input.txid === htlc.txid &&
+						input.vout === htlc.outputIndex &&
+						input.txinwitness?.includes(held.preimage.toString('hex'))
+				),
+				`The wallet's spend ${spend.txid} of the HTLC output does not show the preimage`
+			);
+			const home = (await claimHome(held))!;
+			const output = home.vout.find(
+				(item) => item.scriptPubKey.hex === host!.destination.toString('hex')
+			)!;
+			assert(
+				(await bitcoin('gettxout', [home.txid, output.n])) !== null,
+				"The claim's output at the wallet's address is spent"
+			);
+			console.log(
+				`   The HTLC's ${htlc.amount} sat reached the wallet's address with ${satoshis(output.value)} sat by ${home.txid}.`
+			);
+			const record = engineOf(host!).getPayment(held.paymentHash)!;
+			assert.equal(record.receivedMsat ?? record.amountMsat, HELD_MSAT);
+			assert.equal(
+				host!.node
+					.listHoldInvoices()
+					.find(
+						(listed) => listed.paymentHash === held.paymentHash.toString('hex')
+					)?.state,
+				'SETTLED'
+			);
+			assert.equal(
+				(await peerPayment(held.paymentHash)).payment_preimage,
+				held.preimage.toString('hex')
+			);
 		};
 
 		// 1. Open, and pay the peer.
@@ -506,6 +994,7 @@ const main = async (): Promise<void> => {
 
 		// 3. Both restart.
 		host = hosts[0] = await restart(host);
+		listen(host);
 		await execute('docker', [...COMPOSE, 'restart', 'integrated']);
 		await until(
 			'the channel is back after both restarts',
@@ -519,7 +1008,58 @@ const main = async (): Promise<void> => {
 		assert.equal(view(host, first)!.localAssetBalance, 750n);
 		console.log('3. Both implementations restarted and took the channel up.');
 
-		// 4. Cooperative close.
+		// 4. The peer pays an ordinary invoice of this wallet, in bitcoin over
+		// the asset channel: the wallet's side of the channel takes the
+		// bitcoin, the units stay where they were, and an asset payment goes
+		// over the channel after it.
+		const plainBefore = host.node.getChannel(first)!;
+		const ordinary = engineOf(host).createInvoice({
+			amountMsat: PLAIN_MSAT,
+			description: 'Ordinary payment over the asset channel',
+			expiry: 600
+		});
+		const firstPeer = (await peerChannel(first))!;
+		const plain = await peerPays(ordinary.bolt11, firstPeer.chan_id!);
+		arrived(ordinary.paymentHash, first, PLAIN_MSAT);
+		assert.equal(
+			plain.status,
+			'SUCCEEDED',
+			`The peer's ordinary payment ended ${plain.status}: ${plain.failure_reason}`
+		);
+		assert.deepEqual(
+			plain.htlcs?.map((htlc) => htlc.route?.hops?.[0]?.chan_id),
+			[firstPeer.chan_id]
+		);
+		await until('the ordinary payment has left both commitments', async () => {
+			await host!.service.resume();
+			const raw = host!.node.getRawChannel(first)!;
+			return (
+				host!.node.getChannel(first)?.localBalanceMsat ===
+					plainBefore.localBalanceMsat + PLAIN_MSAT &&
+				!raw.isAwaitingRemoteRevocation() &&
+				!raw.getFullState().needsCommitment
+			);
+		});
+		assert.equal(
+			host.node.getChannel(first)!.remoteBalanceMsat,
+			plainBefore.remoteBalanceMsat - PLAIN_MSAT
+		);
+		assert.equal(
+			engineOf(host).getPayment(ordinary.paymentHash)?.status,
+			'COMPLETED'
+		);
+		assert.equal(view(host, first)!.localAssetBalance, 750n);
+		assert.equal(view(host, first)!.remoteAssetBalance, 250n);
+		await payPeer(first, 100n, 'An asset payment after an ordinary one');
+		console.log(
+			'4. The peer paid an ordinary invoice of this wallet over the asset channel, and an asset payment went after it.'
+		);
+
+		// 5. Cooperative close. The bitcoin of the channel, the ordinary
+		// payment's included, is split by the balances it closed at: the
+		// peer's output is its side, and the wallet's output, which carries
+		// its units, its side less the fee.
+		const closingAt = host.node.getChannel(first)!;
 		await host.service.closeChannel({ channelId: first });
 		await until(
 			'the cooperative close returns both balances',
@@ -528,47 +1068,184 @@ const main = async (): Promise<void> => {
 				await host!.service.resume();
 				await host!.service.recovery.resume(first);
 				return (
-					(await assetBalance(host!, assetId)) === 1750n &&
-					(await remoteBalance()) === 250n
+					(await assetBalance(host!, assetId)) === 1650n &&
+					(await remoteBalance()) === 350n
 				);
 			},
 			300000
 		);
-		console.log(`4. Cooperative close accounted for all ${UNITS} units.`);
+		let together: PeerClosed | undefined;
+		await until("the peer's record of the cooperative close", async () => {
+			together = await peerClosed(firstPeer.channel_point!);
+			return !!together?.closing_tx_hash;
+		});
+		assert.equal(
+			BigInt(together!.settled_balance ?? '0'),
+			closingAt.remoteBalanceMsat / 1000n,
+			"The peer's output of the close is not its side of the channel"
+		);
+		const closing = (await confirmedTx(together!.closing_tx_hash!))!;
+		const closingFee =
+			2_000_000n -
+			closing.vout.reduce((sum, output) => sum + satoshis(output.value), 0n);
+		const homeAt = (await host.adapter.freighter.listUtxos()).find((utxo) =>
+			utxo.outPoint.startsWith(`${closing.txid}:`)
+		);
+		assert(homeAt, 'The wallet holds no output of the cooperative close');
+		assert.equal(
+			satoshis(closing.vout[Number(homeAt.outPoint.split(':')[1])].value),
+			closingAt.localBalanceMsat / 1000n - closingFee,
+			"The wallet's output of the close is not its side of the channel less the fee"
+		);
+		console.log(`5. Cooperative close accounted for all ${UNITS} units.`);
 
-		// 5. A second channel, force closed from this side.
+		// 6. A second channel, force closed from this side.
 		const second = await open();
 		await payPeer(second, 400n, 'Force close interoperability');
 		await host.service.closeChannel({ channelId: second, force: true });
-		// This side's share waits out the channel's delay, 144 blocks on both
-		// sides with this peer, and a look of the recovery may wait on a
-		// confirmation: blocks come from a miner of their own meanwhile.
-		let mining = true;
-		const miner = (async (): Promise<void> => {
-			while (mining) {
-				await mine(1);
-				await new Promise((resolve) => setTimeout(resolve, 400));
-			}
-		})();
-		try {
-			await until(
-				'the force close returns both balances',
-				async () => {
-					await host!.service.resume();
-					await host!.service.recovery.resume(second);
-					return (
-						(await assetBalance(host!, assetId)) === 1350n &&
-						(await remoteBalance()) === 650n
-					);
-				},
-				900000
-			);
-		} finally {
-			mining = false;
-			await miner;
-		}
+		await closedOut('the force close returns both balances', second, [
+			1250n,
+			750n
+		]);
 		console.log(
-			`5. Force close accounted for all ${UNITS} units across both implementations.`
+			`6. Force close accounted for all ${UNITS} units across both implementations.`
+		);
+
+		// 7. An ordinary payment held in a channel this wallet closes by
+		// force. The settle comes right after the close and is taken on
+		// chain: the HTLC is claimed from the wallet's own commitment by the
+		// second-level transaction, whose output is swept after the delay.
+		let walletHad = await assetBalance(host, assetId);
+		let peerHad = await remoteBalance();
+		const seventh = await holdOver('Held over a channel this wallet closes');
+		await host.service.closeChannel({
+			channelId: seventh.channelId,
+			force: true
+		});
+		settleOnChain(seventh);
+		await closedOut(
+			"the HTLC claimed from this wallet's commitment, and both balances home",
+			seventh.channelId,
+			[walletHad - CASE_PAID, peerHad + CASE_PAID],
+			() => claimed(seventh)
+		);
+		await claimShown(seventh, 'OUR_COMMITMENT');
+		console.log(
+			"7. An ordinary payment held over a channel this wallet closed by force was settled and claimed from the wallet's commitment."
+		);
+
+		// 8. An ordinary payment held in a channel the peer closes by force.
+		// The wallet learns of the close from the chain alone, and settles
+		// once its monitor of the peer's commitment exists: the HTLC is
+		// claimed from the peer's commitment by the preimage.
+		walletHad = await assetBalance(host, assetId);
+		peerHad = await remoteBalance();
+		const eighth = await holdOver('Held over a channel the peer closes');
+		const [fundingTxid, fundingIndex] = eighth.channelPoint.split(':');
+		await integratedRpc('close-channel', {
+			channel_point: {
+				funding_txid_str: fundingTxid,
+				output_index: Number(fundingIndex)
+			},
+			force: true
+		});
+		await until(
+			"the peer's commitment is broadcast",
+			async () =>
+				(await bitcoin('gettxout', [
+					fundingTxid,
+					Number(fundingIndex),
+					true
+				])) === null
+		);
+		await mine(1);
+		await until(
+			"the wallet's monitor of the peer's commitment",
+			() =>
+				engineOf(host!).getChannelMonitorState(eighth.channelId)
+					?.commitmentBroadcast?.commitmentType === 'THEIR_CURRENT_COMMITMENT',
+			120000,
+			() =>
+				printable(
+					engineOf(host!).getChannelMonitorState(eighth.channelId)
+						?.commitmentBroadcast?.commitmentType
+				)
+		);
+		settleOnChain(eighth);
+		await closedOut(
+			"the HTLC claimed from the peer's commitment, and both balances home",
+			eighth.channelId,
+			[walletHad - CASE_PAID, peerHad + CASE_PAID],
+			() => claimed(eighth)
+		);
+		await claimShown(eighth, 'THEIR_CURRENT_COMMITMENT');
+		console.log(
+			"8. An ordinary payment held over a channel the peer closed by force was settled and claimed from the peer's commitment."
+		);
+
+		// 9. An ordinary payment held in a channel this wallet closes by
+		// force, then cancels. The wallet claims nothing, and the peer takes
+		// the HTLC back by its timeout once its expiry has passed.
+		walletHad = await assetBalance(host, assetId);
+		peerHad = await remoteBalance();
+		const ninth = await holdOver(
+			'Held over a channel this wallet closes and cancels'
+		);
+		await host.service.closeChannel({
+			channelId: ninth.channelId,
+			force: true
+		});
+		assert.deepEqual(host.node.cancelHoldInvoice(ninth.paymentHash), {
+			htlcsFailed: 1
+		});
+		let timedOut: PeerClosed | undefined;
+		await closedOut(
+			'the HTLC taken back by the peer at its expiry, and both balances home',
+			ninth.channelId,
+			[walletHad - CASE_PAID, peerHad + CASE_PAID],
+			async () => {
+				if ((await peerPayment(ninth.paymentHash)).status !== 'FAILED')
+					return false;
+				timedOut = await peerClosed(ninth.channelPoint);
+				return !!timedOut?.resolutions?.some(
+					(resolution) =>
+						resolution.resolution_type === 'OUTGOING_HTLC' &&
+						resolution.outcome === 'TIMEOUT'
+				);
+			}
+		);
+		const taken = timedOut!.resolutions!.find(
+			(resolution) => resolution.resolution_type === 'OUTGOING_HTLC'
+		)!;
+		assert.equal(taken.amount_sat, (HELD_MSAT / 1000n).toString());
+		const takenBy = (await confirmedTx(taken.sweep_txid!))!;
+		assert(
+			!takenBy.vin.some((input) =>
+				input.txinwitness?.includes(ninth.preimage.toString('hex'))
+			),
+			"The peer's timeout shows the preimage"
+		);
+		assert(
+			(await bitcoin<number>('getblockcount')) >= ninth.expiry,
+			'The peer took the HTLC back before its expiry'
+		);
+		assert.equal(
+			host.node
+				.listHoldInvoices()
+				.find(
+					(listed) => listed.paymentHash === ninth.paymentHash.toString('hex')
+				)?.state,
+			'CANCELLED'
+		);
+		assert.notEqual(
+			engineOf(host).getPayment(ninth.paymentHash)?.status,
+			'COMPLETED'
+		);
+		console.log(
+			`   The peer took the HTLC's ${taken.amount_sat} sat back by ${taken.sweep_txid}, its expiry ${ninth.expiry} passed.`
+		);
+		console.log(
+			'9. An ordinary payment held over a channel this wallet closed by force and cancelled went back to the peer at its expiry.'
 		);
 	} finally {
 		if (host) stopHost(host);
