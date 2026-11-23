@@ -871,6 +871,115 @@ describe('a channel the engine reports closed twice, or by a transaction the wal
 			);
 			expect(report.superseded).to.deep.equal([]);
 		});
+
+		describe('beside an HTLC of the channel that carries no units', () => {
+			const { CONFIRMED } = native.chain.OutputStatus;
+			const { TO_LOCAL } = native.chain.OutputType;
+			/** Output 2 of the commitment: an HTLC the wallet received that carries no units. */
+			const PLAIN = 2;
+			const PLAIN_HASH = bitcoin.crypto.sha256(Buffer.alloc(32, 8));
+			/** A transaction that spends output `index` of `parent`. */
+			const spending = (
+				parent: proof.MsgTx,
+				index: number,
+				lockTime: number
+			): proof.MsgTx => ({
+				...FORCED,
+				txIn: [
+					{
+						...FORCED.txIn[0],
+						prevOut: { hash: proof.txid(parent), index }
+					}
+				],
+				lockTime
+			});
+			/**
+			 * A look at the channel whose tracked outputs are the asset HTLC of
+			 * output 1, with the engine's own sweep of it on record, and `plain`.
+			 * The chain refuses the waits for the commitment and that sweep, so
+			 * the look ends.
+			 */
+			const looked = async (
+				plain: Record<string, unknown>
+			): Promise<{
+				made: ReturnType<typeof rig>;
+				report: Awaited<ReturnType<AssetRecoveryService['recover']>>;
+			}> => {
+				const { made, tracked } = closed(OFFERED_HTLC);
+				made.seen.tracked = [tracked, plain];
+				made.seen.refused = [idOf(FORCED), idOf(LOST)];
+				const report = await settle(made.service.recover(made.channelId));
+				expect(report).to.not.equal('still waiting');
+				if (report === 'still waiting') throw new Error('still waiting');
+				return { made, report };
+			};
+
+			it('skips the second-level output of such an HTLC, which the engine sweeps with no asset side, and handles the asset output beside it', async () => {
+				// The wallet's HTLC-success transaction of the plain HTLC, and the
+				// engine's sweep of its output.
+				const second = spending(FORCED, PLAIN, 2);
+				const sweep = spending(second, 0, 3);
+				const { made, report } = await looked({
+					txid: idOf(second),
+					outputIndex: 0,
+					outputType: TO_LOCAL,
+					isSecondLevelHtlc: true,
+					status: CONFIRMED,
+					sweepTxHex: proof.encodeTx(sweep).toString('hex')
+				});
+				// Nothing the look reads failed: what is said is only the waits
+				// the chain refuses here.
+				expect(
+					report.errors
+						.filter((e) => e.txid === undefined)
+						.map((e) => e.message)
+				).to.deep.equal([]);
+				const jobs = made.jobs().map((job) => [job.txid, job.kind]);
+				expect(jobs).to.deep.include([idOf(LOST), 'sweep']);
+				expect(jobs.map(([txid]) => txid)).to.not.include(idOf(sweep));
+			});
+
+			it("takes the peer's timeout of such an HTLC the wallet received as the peer's, with no error, and handles the asset output beside it", async () => {
+				// The peer took the HTLC back by its timeout: a spend by a script
+				// path whose stack holds no preimage.
+				const timeout = new bitcoin.Transaction();
+				timeout.version = 2;
+				timeout.addInput(Buffer.from(proof.txid(FORCED)), PLAIN);
+				timeout.addOutput(HTLC.output!, 330);
+				timeout.setWitness(0, [Buffer.alloc(64, 1), LEAF, CONTROL]);
+				// The HTLC-success transaction the engine signed for it, kept with
+				// no asset side, which lost.
+				const lost = spending(FORCED, PLAIN, 4);
+				const success = proof.encodeTx(lost).toString('hex');
+				const successId = idOf(lost);
+				for (const seen of ['with', 'without'] as const) {
+					const { made, report } = await looked({
+						txid: idOf(FORCED),
+						outputIndex: PLAIN,
+						outputType: RECEIVED_HTLC,
+						paymentHash: PLAIN_HASH,
+						status: SPEND_CONFIRMED,
+						resolutionTxid: timeout.getId(),
+						...(seen === 'with' ? { resolutionTxHex: timeout.toHex() } : {}),
+						sweepTxHex: success,
+						auxiliarySweepAttempts: { [successId]: { transaction: success } }
+					});
+					expect(
+						report.errors
+							.filter((e) => e.txid === undefined)
+							.map((e) => e.message),
+						`${seen} the spend on record`
+					).to.deep.equal([]);
+					const jobs = made.jobs().map((job) => [job.txid, job.kind]);
+					expect(jobs, `${seen} the spend on record`).to.deep.include([
+						idOf(LOST),
+						'sweep'
+					]);
+					for (const txid of [timeout.getId(), successId])
+						expect(jobs.map(([kept]) => kept)).to.not.include(txid);
+				}
+			});
+		});
 	});
 
 	describe("an output of the wallet's own commitment that the peer took with the penalty", () => {
