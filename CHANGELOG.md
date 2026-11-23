@@ -6,28 +6,34 @@ published yet; both packages are at 0.0.1 and marked private.
 ## Unreleased
 
 - Asset Lightning, a channel that is reconnecting: when the node starts,
-  or a peer connects again, a channel carries no payment until the peer's
-  init has arrived and the channel is reestablished, which takes a moment
-  and needs nothing of the wallet. `paymentLimits()` counts such a channel
-  (its peer connected and the channel awaiting its reestablish, to return
-  to the open state, or the channel open and its peer's init not arrived)
-  in `pendingSend` and `pendingReceive` of `AssetPaymentLimit`, what it
-  would add to `maxSend` and `maxReceive`, and in neither of those. Both
-  are always present, 0n when such channels would add nothing, and an
-  asset whose channels are all reconnecting has an entry that names no
-  channel and no peer. `quotePayment` waits up to 5 seconds while no
-  channel of the asset can send and one is reconnecting, and `payInvoice`
-  while a channel its quote sends over is reconnecting, reading the
-  engine's channels and peers every 100 ms, with nothing asked, written
-  or sent meanwhile. Each
-  goes on as soon as the channel is usable, and refuses with
-  `ERR_BEIGNET_LN_CHANNEL_SETTLING`, one of `ASSET_PAYMENT_REFUSALS`, when
-  it is still reconnecting at the end; the quote stays usable. A channel
-  whose peer is away is refused at once with `ERR_BEIGNET_LN_PEER_OFFLINE`.
-  `quoteInvoice` and `createInvoice` do not wait. A channel's HTLC slots
-  count the HTLCs this side offered that are pending or committed, as the
-  engine counts them: one settled or failed that waits for the peer's
-  final revoke takes no slot.
+  or a peer connects again, a channel carries no payment until the two
+  nodes have reestablished it, which takes a moment and needs nothing of
+  the wallet. `paymentLimits()` counts such a channel (its peer connected
+  and the channel awaiting its reestablish, marked by the engine to
+  return to the open state) in `pendingSend` and `pendingReceive` of
+  `AssetPaymentLimit`, what it would add to `maxSend` and `maxReceive`,
+  and in neither of those. Both are always present, 0n when such channels
+  would add nothing, and an asset whose channels are all reconnecting has
+  an entry that names no channel and no peer. `quotePayment` waits up to
+  5 seconds while no channel of the asset can send and one that holds
+  units to send is reconnecting, and `payInvoice` while a channel its
+  quote sends over is reconnecting, reading the engine's channels and
+  peers every 100 ms by a monotonic clock, with nothing asked, written or
+  sent meanwhile. Each goes on as soon as the channel is usable, and
+  refuses with `ERR_BEIGNET_LN_CHANNEL_SETTLING`, one of
+  `ASSET_PAYMENT_REFUSALS`, when it is still reconnecting at the end; the
+  quote stays usable. `quotePayment` refuses with
+  `ERR_BEIGNET_LN_ALREADY_PAID` an invoice paid during its wait, and
+  `payInvoice` checks before its wait what needs no channel: its
+  `maxAssetAmount`, against the quote's units too, the quote, the 20
+  seconds a quote in parts needs, and whether the invoice is paid. From
+  the dial until the peer's init the engine does not list the peer, so a
+  payment over its channel is refused at once with
+  `ERR_BEIGNET_LN_PEER_OFFLINE`, as one whose peer is away. `quoteInvoice`
+  and `createInvoice` do not wait. A channel's HTLC slots count the HTLCs
+  this side offered that are pending or committed, as the engine counts
+  them: one settled or failed that waits for the peer's final revoke takes
+  no slot.
 - Asset Lightning, a payment in parts through a peer that prices no more
   than one channel holds (#172): a tapd peer prices a request to pay only
   up to what the wallet's largest single asset channel with it holds at

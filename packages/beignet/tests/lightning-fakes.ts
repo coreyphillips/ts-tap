@@ -366,6 +366,11 @@ const fakeChannelParts = (
 			} as never),
 			channelId,
 			state,
+			// The engine marks a channel it holds awaiting its reestablish
+			// with the state the reestablish returns it to: an open one here.
+			...(state === 'AWAITING_REESTABLISH'
+				? { preReestablishState: 'NORMAL' }
+				: {}),
 			isInitiator: true,
 			fundingTxid: Buffer.alloc(32, 7),
 			remoteCommitmentSignature: Buffer.alloc(64, 1),

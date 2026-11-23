@@ -34,11 +34,18 @@ type Limit = entry.AssetPaymentLimit & {
 	pendingReceive?: bigint;
 };
 
-/** A peer the engine lists, its transport up, whose init has not arrived. */
+/** A peer listed without its init, which the engine lists only with it. */
 const connecting = (): FakePeer => ({ pubkey: PEER, remoteInit: null });
 
-/** The engine moves a channel to `state`, in its own record and in its asset view. */
+/**
+ * The engine moves a channel to `state`, in its own record and in its asset
+ * view. A channel it puts in AWAITING_REESTABLISH is marked with the state
+ * the reestablish returns it to, the one it was in; one it takes out of it
+ * is not marked.
+ */
 const turn = (channel: FakeChannel, state: string): void => {
+	channel.state.preReestablishState =
+		state === 'AWAITING_REESTABLISH' ? channel.state.state : null;
 	channel.info.state = state;
 	channel.state.state = state;
 };
@@ -103,8 +110,9 @@ const holding = (
 
 /**
  * A channel the engine will make usable without the wallet doing anything:
- * its peer is connected and the channel waits for its reestablish, or the
- * peer's init has not arrived yet. Its peer away, it is not one.
+ * its peer is connected and the channel waits for its reestablish, marked
+ * to return to the open state. Its peer away, or its peer's init not
+ * arrived, it is not one.
  */
 describe('an asset channel that becomes usable on its own', () => {
 	let restore: () => void;
@@ -114,23 +122,40 @@ describe('an asset channel that becomes usable on its own', () => {
 	afterEach(() => restore());
 
 	describe('what one payment can move', () => {
-		it("counts a channel whose peer's init has not arrived in pendingSend and pendingReceive, and in neither maxSend nor maxReceive, until the init arrives", () => {
+		it('takes a peer for connected once its init has arrived: before, listed or not, its channels are in no figure, and a quote and a payment over them are refused ERR_BEIGNET_LN_PEER_OFFLINE at once', async () => {
+			for (const [listed, peers] of [
+				['not listed', []],
+				['listed', [connecting()]]
+			] as const)
+				for (const state of ['AWAITING_REESTABLISH', 'NORMAL']) {
+					const which = `${listed}, ${state}`;
+					const made = holding(state, [...peers]);
+					expect(made.service.paymentLimits(), which).to.deep.equal([]);
+					const paying = payable(made, 25n);
+					const asked = quotingPeer(made);
+					const quoting = follow(() =>
+						made.service.quotePayment({ invoice: paying.invoice, asset })
+					);
+					const payment = follow(() =>
+						made.service.payInvoice({
+							quoteId: paying.quote(9),
+							maxAssetAmount: 25n
+						})
+					);
+					await Promise.all([quoting.ended, payment.ended]);
+					expect([quoting.status, payment.status], which).to.deep.equal([
+						PEER_OFFLINE,
+						PEER_OFFLINE
+					]);
+					expect(quoting.ms, which).to.be.below(2_000);
+					expect(payment.ms, which).to.be.below(2_000);
+					expect(asked, which).to.deep.equal([]);
+					expect(made.node.sends, which).to.deep.equal([]);
+				}
+			// The init arrives: the NORMAL channel is usable, and the one that
+			// awaits its reestablish is counted as reconnecting.
 			const made = startedService([connecting()]);
-			for (const state of ['AWAITING_REESTABLISH', 'NORMAL']) {
-				made.node.channels = [fakeChannel(1, PEER, state, 50n)];
-				const limit = limitOf(made);
-				expect(limit, state).to.deep.include({
-					maxSend: 0n,
-					maxReceive: 0n,
-					pendingSend: 50n,
-					pendingReceive: FUNDED_AMOUNT - 50n
-				});
-				// No channel and no peer a payment can use now is named.
-				expect(limit.sendChannelId, state).to.equal(undefined);
-				expect(limit.sendPeer, state).to.equal(undefined);
-				expect(limit.receiveChannelId, state).to.equal(undefined);
-			}
-			// The init arrives: the NORMAL channel is usable, and nothing is pending.
+			made.node.channels = [fakeChannel(1, PEER, 'NORMAL', 50n)];
 			made.node.peers[0].remoteInit = {};
 			expect(limitOf(made)).to.deep.include({
 				maxSend: 50n,
@@ -138,6 +163,18 @@ describe('an asset channel that becomes usable on its own', () => {
 				pendingSend: 0n,
 				pendingReceive: 0n
 			});
+			made.node.channels = [fakeChannel(1, PEER, 'AWAITING_REESTABLISH', 50n)];
+			const limit = limitOf(made);
+			expect(limit).to.deep.include({
+				maxSend: 0n,
+				maxReceive: 0n,
+				pendingSend: 50n,
+				pendingReceive: FUNDED_AMOUNT - 50n
+			});
+			// No channel and no peer a payment can use now is named.
+			expect(limit.sendChannelId).to.equal(undefined);
+			expect(limit.sendPeer).to.equal(undefined);
+			expect(limit.receiveChannelId).to.equal(undefined);
 		});
 
 		it('counts a channel awaiting its reestablish, its peer connected, in pendingSend and pendingReceive until it is NORMAL', () => {
@@ -179,7 +216,7 @@ describe('an asset channel that becomes usable on its own', () => {
 			);
 		});
 
-		it('leaves out, as before, a channel that closes and a channel whose peer is away', () => {
+		it('leaves out a channel that closes and a channel whose peer is away', () => {
 			const made = startedService();
 			const usable = fakeChannel(1, PEER, 'NORMAL', 5n);
 			const closing = fakeChannel(2, PEER, 'SHUTTING_DOWN', 30n);
@@ -220,6 +257,26 @@ describe('an asset channel that becomes usable on its own', () => {
 				pendingSend: 50n
 			});
 		});
+
+		it('leaves out a channel awaiting its reestablish that the engine did not mark with the state it returns to, and refuses a quote over it at once', async () => {
+			for (const marker of [null, undefined]) {
+				const which = String(marker);
+				const made = holding('AWAITING_REESTABLISH');
+				made.channel.state.preReestablishState = marker;
+				expect(made.service.paymentLimits(), which).to.deep.equal([]);
+				const { invoice } = payable(made, 25n);
+				const asked = quotingPeer(made);
+				const quoting = follow(() =>
+					made.service.quotePayment({ invoice, asset })
+				);
+				await quoting.ended;
+				expect(quoting.status, which).to.equal(
+					'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND'
+				);
+				expect(quoting.ms, which).to.be.below(2_000);
+				expect(asked, which).to.deep.equal([]);
+			}
+		});
 	});
 
 	describe('a payment whose channel is pending', function () {
@@ -256,8 +313,8 @@ describe('an asset channel that becomes usable on its own', () => {
 			expect(made.node.sends).to.have.length(1);
 		});
 
-		it("waits for a channel whose peer's init has not arrived, through the init and the reestablish, for the channel a quote names", async () => {
-			const made = holding('AWAITING_REESTABLISH', [connecting()]);
+		it('waits for the channel a quote names while it awaits its reestablish, its peer connected, and is quoted over it once it is NORMAL', async () => {
+			const made = holding('AWAITING_REESTABLISH');
 			const { invoice } = payable(made, 25n);
 			const asked = quotingPeer(made);
 			const quoting = follow(() =>
@@ -267,11 +324,6 @@ describe('an asset channel that becomes usable on its own', () => {
 					channelId: made.channel.info.channelId
 				})
 			);
-			await pause(250);
-			expect(quoting.status, 'the quote waits for the init').to.equal(
-				'waiting'
-			);
-			made.node.peers[0].remoteInit = {};
 			await pause(250);
 			expect(quoting.status, 'the quote waits for the reestablish').to.equal(
 				'waiting'
@@ -287,50 +339,33 @@ describe('an asset channel that becomes usable on its own', () => {
 			expect(quoting.value!.assetAmount).to.equal(25n);
 		});
 
-		it("refuses a quote with ERR_BEIGNET_LN_CHANNEL_SETTLING when the channel is still pending after the wait, its peer connected or its peer's init not arrived, with no quote asked and nothing kept", async () => {
-			const settling = [
-				holding('AWAITING_REESTABLISH'),
-				holding('AWAITING_REESTABLISH', [connecting()])
-			].map((made) => {
-				const { invoice } = payable(made, 25n);
-				const asked = quotingPeer(made);
-				const quoting = follow(() =>
-					made.service.quotePayment({ invoice, asset })
-				);
-				return { made, invoice, asked, quoting };
-			});
-			await Promise.all(settling.map(({ quoting }) => quoting.ended));
-			for (const [index, { made, asked, quoting }] of settling.entries()) {
-				const which = index ? "peer's init not arrived" : 'peer connected';
-				expect(quoting.status, which).to.equal(SETTLING);
-				expect(quoting.ms, which).to.be.within(
-					SETTLING_MS - 500,
-					SETTLING_MS + 3_000
-				);
-				expect(asked, which).to.deep.equal([]);
-				expect(rows(made, 'pay-quote/'), which).to.deep.equal([]);
-				expect(made.node.sends, which).to.deep.equal([]);
-			}
+		it('refuses a quote with ERR_BEIGNET_LN_CHANNEL_SETTLING when the channel still awaits its reestablish after the wait, its peer connected, with no quote asked and nothing kept', async () => {
+			const made = holding('AWAITING_REESTABLISH');
+			const { invoice } = payable(made, 25n);
+			const asked = quotingPeer(made);
+			const quoting = follow(() =>
+				made.service.quotePayment({ invoice, asset })
+			);
+			await quoting.ended;
+			expect(quoting.status).to.equal(SETTLING);
+			expect(quoting.ms).to.be.within(SETTLING_MS - 500, SETTLING_MS + 3_000);
+			expect(asked).to.deep.equal([]);
+			expect(rows(made, 'pay-quote/')).to.deep.equal([]);
+			expect(made.node.sends).to.deep.equal([]);
 			// The same request is priced once the channel is usable.
-			const [{ made, invoice }] = settling;
 			turn(made.channel, 'NORMAL');
 			expect(
 				(await made.service.quotePayment({ invoice, asset })).assetAmount
 			).to.equal(25n);
 		});
 
-		it("waits to pay a quote whose channel is pending, through the peer's init and the reestablish, and pays once the channel is NORMAL", async () => {
-			const made = holding('AWAITING_REESTABLISH', [connecting()]);
+		it('waits to pay a quote whose channel awaits its reestablish, its peer connected, and pays once the channel is NORMAL', async () => {
+			const made = holding('AWAITING_REESTABLISH');
 			const paying = payable(made, 25n);
 			const quoteId = paying.quote(9);
 			const payment = follow(() =>
 				made.service.payInvoice({ quoteId, maxAssetAmount: 25n })
 			);
-			await pause(250);
-			expect(payment.status, 'the payment waits for the init').to.equal(
-				'waiting'
-			);
-			made.node.peers[0].remoteInit = {};
 			await pause(250);
 			expect(payment.status, 'the payment waits for the reestablish').to.equal(
 				'waiting'
@@ -348,46 +383,149 @@ describe('an asset channel that becomes usable on its own', () => {
 			expect(made.node.sends).to.have.length(1);
 		});
 
-		it('refuses a payment with ERR_BEIGNET_LN_CHANNEL_SETTLING when its channel is still pending after the wait, with nothing recorded, sent or set aside, and the same quote pays once the channel is NORMAL', async () => {
-			const settling = [
-				holding('AWAITING_REESTABLISH'),
-				holding('AWAITING_REESTABLISH', [connecting()])
-			].map((made) => {
+		it('refuses a payment with ERR_BEIGNET_LN_CHANNEL_SETTLING when its channel still awaits its reestablish after the wait, with nothing recorded, sent or set aside, and the same quote pays once the channel is NORMAL', async () => {
+			const made = holding('AWAITING_REESTABLISH');
+			const paying = payable(made, 25n);
+			const quoteId = paying.quote(9);
+			const payment = follow(() =>
+				made.service.payInvoice({ quoteId, maxAssetAmount: 25n })
+			);
+			await payment.ended;
+			expect(payment.status).to.equal(SETTLING);
+			expect(payment.ms).to.be.within(SETTLING_MS - 500, SETTLING_MS + 3_000);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(made.service.payment(paying.paymentHash)).to.equal(undefined);
+			expect(rows(made, 'sent/')).to.deep.equal([]);
+			expect(made.service.channels()[0]).to.deep.include({ reserved: 0n });
+			turn(made.channel, 'NORMAL');
+			expect(
+				await made.service.payInvoice({ quoteId, maxAssetAmount: 25n })
+			).to.deep.include({ status: 'pending', assetAmount: 25n });
+			expect(made.node.sends).to.have.length(1);
+		});
+
+		it('refuses a payment wrong in itself at once, before any wait for its channel: a maxAssetAmount that is not a positive bigint, one below the units of the quote, a quote in parts with under 20 seconds left', async () => {
+			const cases = [
+				{
+					which: 'maxAssetAmount 0n',
+					code: 'ERR_BEIGNET_LN_INVALID',
+					maxAssetAmount: 0n
+				},
+				{
+					which: 'maxAssetAmount below the quote',
+					code: 'ERR_BEIGNET_LN_PRICE_BOUND',
+					maxAssetAmount: 24n
+				},
+				{
+					which: 'a quote in parts with 10 seconds left',
+					code: 'ERR_BEIGNET_LN_QUOTE_EXPIRED',
+					maxAssetAmount: 25n,
+					parts: true
+				}
+			].map((wrong) => {
+				const made = holding('AWAITING_REESTABLISH');
 				const paying = payable(made, 25n);
 				const quoteId = paying.quote(9);
+				if (wrong.parts) {
+					const key = ROWS + 'pay-quote/' + quoteId.toString('hex');
+					const row = JSON.parse(made.backend.rows.get(key)!) as Record<
+						string,
+						unknown
+					>;
+					const channelId = made.channel.info.channelId.toString('hex');
+					made.backend.set(
+						key,
+						JSON.stringify({
+							...row,
+							expiresAt: (made.clock.now + 10n).toString(),
+							parts: [
+								{ channelId, valueMsat: '12000' },
+								{ channelId, valueMsat: '13000' }
+							]
+						})
+					);
+				}
 				const payment = follow(() =>
-					made.service.payInvoice({ quoteId, maxAssetAmount: 25n })
+					made.service.payInvoice({
+						quoteId,
+						maxAssetAmount: wrong.maxAssetAmount
+					})
 				);
-				return { made, paying, quoteId, payment };
+				return { ...wrong, made, paying, payment };
 			});
-			await Promise.all(settling.map(({ payment }) => payment.ended));
-			for (const [index, { made, paying, payment }] of settling.entries()) {
-				const which = index ? "peer's init not arrived" : 'peer connected';
-				expect(payment.status, which).to.equal(SETTLING);
-				expect(payment.ms, which).to.be.within(
-					SETTLING_MS - 500,
-					SETTLING_MS + 3_000
-				);
+			await Promise.all(cases.map(({ payment }) => payment.ended));
+			for (const { which, code, made, paying, payment } of cases) {
+				expect(payment.status, which).to.equal(code);
+				expect(payment.ms, which).to.be.below(2_000);
 				expect(made.node.sends, which).to.deep.equal([]);
 				expect(made.service.payment(paying.paymentHash), which).to.equal(
 					undefined
 				);
-				expect(rows(made, 'sent/'), which).to.deep.equal([]);
-				expect(made.service.channels()[0], which).to.deep.include({
-					reserved: 0n
-				});
-			}
-			for (const { made, quoteId } of settling) {
-				made.node.peers[0].remoteInit = {};
-				turn(made.channel, 'NORMAL');
-				expect(
-					await made.service.payInvoice({ quoteId, maxAssetAmount: 25n })
-				).to.deep.include({ status: 'pending', assetAmount: 25n });
-				expect(made.node.sends).to.have.length(1);
 			}
 		});
 
-		it("refuses at once, as before, while the channel's peer is away", async () => {
+		it('refuses with ERR_BEIGNET_LN_ALREADY_PAID a quote whose invoice was paid while it waited, with no quote asked and nothing kept', async () => {
+			const made = holding('AWAITING_REESTABLISH');
+			const { invoice, paymentHash } = payable(made, 25n);
+			const asked = quotingPeer(made);
+			const quoting = follow(() =>
+				made.service.quotePayment({ invoice, asset })
+			);
+			await pause(250);
+			expect(quoting.status).to.equal('waiting');
+			// The node pays the invoice meanwhile.
+			made.node.payments.set(paymentHash.toString('hex'), {
+				paymentHash,
+				direction: native.node.PaymentDirection.OUTGOING,
+				status: native.node.PaymentStatus.PENDING
+			});
+			turn(made.channel, 'NORMAL');
+			await quoting.ended;
+			expect(quoting.status).to.equal('ERR_BEIGNET_LN_ALREADY_PAID');
+			expect(quoting.ms).to.be.below(SETTLING_MS - 1_000);
+			expect(asked).to.deep.equal([]);
+			expect(rows(made, 'pay-quote/')).to.deep.equal([]);
+		});
+
+		it('does not wait for a reconnecting channel that holds no units to send: pendingSend is 0n, and a quote is refused ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND at once', async () => {
+			const made = startedService();
+			// Every unit on the peer's side.
+			made.node.channels.push(fakeChannel(1, PEER, 'AWAITING_REESTABLISH', 0n));
+			expect(limitOf(made)).to.deep.include({ maxSend: 0n, pendingSend: 0n });
+			const { invoice } = payable(made, 25n);
+			const asked = quotingPeer(made);
+			const quoting = follow(() =>
+				made.service.quotePayment({ invoice, asset })
+			);
+			await quoting.ended;
+			expect(quoting.status).to.equal('ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND');
+			expect(quoting.ms).to.be.below(2_000);
+			expect(asked).to.deep.equal([]);
+		});
+
+		it('ends the wait 5 seconds after it began when the wall clock is set back during it', async () => {
+			const made = holding('AWAITING_REESTABLISH');
+			const { invoice } = payable(made, 25n);
+			quotingPeer(made);
+			const quoting = follow(() =>
+				made.service.quotePayment({ invoice, asset })
+			);
+			await pause(300);
+			const wallClock = Date.now;
+			// The wall clock is set back a minute.
+			Date.now = (): number => wallClock() - 60_000;
+			try {
+				await pause(SETTLING_MS + 2_000 - 300);
+				expect(quoting.status, '7 seconds after the call').to.equal(SETTLING);
+			} finally {
+				Date.now = wallClock;
+				// Ends a wait still running.
+				turn(made.channel, 'NORMAL');
+				await quoting.ended;
+			}
+		});
+
+		it("refuses a quote and a payment at once while the channel's peer is away", async () => {
 			const made = holding('AWAITING_REESTABLISH');
 			const paying = payable(made, 25n);
 			const asked = quotingPeer(made);
@@ -412,7 +550,7 @@ describe('an asset channel that becomes usable on its own', () => {
 			expect(made.node.sends).to.deep.equal([]);
 		});
 
-		it('refuses at once, as before, when no channel of the asset is pending: over a usable channel short of the units, and for an asset no channel carries while a channel of another asset is pending', async () => {
+		it('refuses at once when no channel of the asset is pending: over a usable channel short of the units, and for an asset no channel carries while a channel of another asset is pending', async () => {
 			const made = holding('NORMAL');
 			made.channel.info.localAssetBalance = 10n;
 			made.channel.info.remoteAssetBalance = FUNDED_AMOUNT - 10n;
@@ -503,7 +641,7 @@ describe('an asset channel that becomes usable on its own', () => {
 			});
 		});
 
-		it('counts offered HTLCs pending or committed, as before: with eight of them nothing is sendable', () => {
+		it('counts offered HTLCs pending or committed: with eight of them nothing is sendable', () => {
 			const made = holding('NORMAL');
 			offered(made.channel, times(8, COMMITTED));
 			expect(limitOf(made), 'eight committed').to.deep.include({

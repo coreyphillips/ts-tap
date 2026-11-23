@@ -601,11 +601,13 @@ export interface AssetPaymentLimit {
 	 * What `maxSend` would gain were the asset's reconnecting channels
 	 * usable, each counted with the other channels of its peer: those whose
 	 * peer is connected and that await their reestablish, having been open
-	 * before it, and open ones whose peer's init has not arrived. The engine
-	 * makes them usable without the wallet doing anything. 0n when there
-	 * are none, or when they would not raise `maxSend`. `quotePayment` waits
-	 * up to 5 seconds for such a channel while no other can send, and
-	 * `payInvoice` while its quote's channel is one.
+	 * before it. The engine makes them usable without the wallet doing
+	 * anything. 0n when there are none, or when they would not raise
+	 * `maxSend`. `quotePayment` waits up to 5 seconds for such a channel
+	 * that holds units to send while no other can send, and `payInvoice`
+	 * while its quote's channel is one. From the dial until the peer's init
+	 * the engine does not list the peer: its channels are in no figure, and
+	 * a payment over them is refused `ERR_BEIGNET_LN_PEER_OFFLINE` at once.
 	 */
 	pendingSend: bigint;
 	/**
@@ -1544,52 +1546,50 @@ export class AssetLightningService {
 	}
 
 	/**
-	 * The peers the engine lists, by public key: true once the peer's init
-	 * has arrived, false while it has not.
+	 * The public keys of the peers that are connected: those the engine
+	 * lists with their init. The engine lists a peer once the two nodes have
+	 * exchanged their init messages.
 	 */
-	private peerInits(): Map<string, boolean> {
-		const inits = new Map<string, boolean>();
-		for (const item of this.node.listPeers())
-			inits.set(
-				item.pubkey,
-				inits.get(item.pubkey) === true || !!item.remoteInit
-			);
-		return inits;
+	private connectedPeers(): Set<string> {
+		return new Set(
+			this.node
+				.listPeers()
+				.filter((item) => !!item.remoteInit)
+				.map((item) => item.pubkey)
+		);
 	}
 
 	/**
-	 * What a payment can make of a channel now. `usable`: open, its peer's
-	 * init in. `reconnecting`, a channel the engine makes usable without
-	 * the wallet doing anything: open with its peer's init not arrived, or
-	 * awaiting its reestablish with its peer listed, where the state the
-	 * engine returns it to is the open one or is not named. Undefined for
-	 * any other: its peer away, or a channel that closes or is not open.
+	 * What a payment can make of a channel now. `usable`: open, its peer
+	 * connected. `reconnecting`: its peer connected, the channel awaits its
+	 * reestablish, and the engine marked it to return to the open state,
+	 * which it does without the wallet doing anything. Undefined for any
+	 * other: its peer not connected, or a channel that closes, is not open,
+	 * or awaits a reestablish that does not return it to the open state.
 	 */
 	private readiness(
 		info: IAuxiliaryChannelInfo,
-		inits: ReadonlyMap<string, boolean>
+		connected: ReadonlySet<string>
 	): 'usable' | 'reconnecting' | undefined {
-		const init = inits.get(info.peerPubkey);
-		if (init === undefined) return undefined;
-		if (info.state === NORMAL) return init ? 'usable' : 'reconnecting';
+		if (!connected.has(info.peerPubkey)) return undefined;
+		if (info.state === NORMAL) return 'usable';
 		if (info.state !== AWAITING_REESTABLISH) return undefined;
 		const returnsTo = this.node
 			.getRawChannel(info.channelId)
 			?.getFullState().preReestablishState;
-		return returnsTo === undefined || returnsTo === null || returnsTo === NORMAL
-			? 'reconnecting'
-			: undefined;
+		return returnsTo === NORMAL ? 'reconnecting' : undefined;
 	}
 
 	/**
 	 * Whether a quote waits: no channel of the asset, or no channel
-	 * `channelId` names, can send now, and one of them is reconnecting.
+	 * `channelId` names, can send now, and one of them that is reconnecting
+	 * holds units it could send, as `pendingSend` counts them.
 	 */
 	private sendReconnecting(
 		asset: rfq.AssetSpecifier,
 		channelId?: Buffer
 	): boolean {
-		const inits = this.peerInits();
+		const connected = this.connectedPeers();
 		let reconnecting = false;
 		for (const info of this.payments.listChannels()) {
 			if (
@@ -1597,39 +1597,42 @@ export class AssetLightningService {
 				!this.payments.matches(info, asset)
 			)
 				continue;
-			const readiness = this.readiness(info, inits);
-			if (readiness === 'usable' && this.payments.sendableUnits(info) > 0n)
-				return false;
-			if (readiness === 'reconnecting') reconnecting = true;
+			const readiness = this.readiness(info, connected);
+			if (!readiness || this.payments.sendableUnits(info) === 0n) continue;
+			if (readiness === 'usable') return false;
+			reconnecting = true;
 		}
 		return reconnecting;
 	}
 
 	/** Whether a payment waits: a channel its quote sends over is reconnecting. */
 	private quoteReconnecting(row: PayQuoteRow): boolean {
-		const inits = this.peerInits();
+		const connected = this.connectedPeers();
 		return [row.channelId, ...(row.parts ?? []).map((part) => part.channelId)]
 			.map((id) => this.node.getAuxiliaryChannelInfo(unhex(id)))
-			.some((info) => !!info && this.readiness(info, inits) === 'reconnecting');
+			.some(
+				(info) => !!info && this.readiness(info, connected) === 'reconnecting'
+			);
 	}
 
 	/**
 	 * Waits while `waiting()` holds, reading it again every
-	 * `SETTLING_POLL_MS` for up to `SETTLING_MS`, and refuses with
-	 * `ERR_BEIGNET_LN_CHANNEL_SETTLING` when it holds at the end. Resolves
-	 * at once when it does not hold; refuses with `ERR_BEIGNET_LN_NOT_READY`
-	 * once the service is closed.
+	 * `SETTLING_POLL_MS` for up to `SETTLING_MS` by the monotonic clock of
+	 * `performance.now()`, which a change of the wall clock does not move,
+	 * and refuses with `ERR_BEIGNET_LN_CHANNEL_SETTLING` when it holds at
+	 * the end. Resolves at once when it does not hold; refuses with
+	 * `ERR_BEIGNET_LN_NOT_READY` once the service is closed.
 	 */
 	private async settle(waiting: () => boolean): Promise<void> {
 		if (!waiting()) return;
-		const until = Date.now() + SETTLING_MS;
+		const until = performance.now() + SETTLING_MS;
 		do {
 			await new Promise<void>((resolve) =>
 				setTimeout(resolve, SETTLING_POLL_MS)
 			);
 			this.active();
 			if (!waiting()) return;
-		} while (Date.now() < until);
+		} while (performance.now() < until);
 		refuse(
 			BeignetLightningErrorCode.ChannelSettling,
 			'the asset channel is reconnecting: try again in a moment'
@@ -3413,7 +3416,7 @@ export class AssetLightningService {
 	 */
 	paymentLimits(): AssetPaymentLimit[] {
 		this.active();
-		const inits = this.peerInits();
+		const connected = this.connectedPeers();
 		const limits = new Map<string, AssetPaymentLimit>();
 		/**
 		 * By asset, then by peer: what its usable channels hold to send, and
@@ -3429,7 +3432,7 @@ export class AssetLightningService {
 		/** By asset: the most one reconnecting channel would receive. */
 		const receiving = new Map<string, bigint>();
 		for (const info of this.payments.listChannels()) {
-			const readiness = this.readiness(info, inits);
+			const readiness = this.readiness(info, connected);
 			if (!readiness) continue;
 			const data = decodeAssetFunding(info.channelData).channel;
 			const first = data.fundedAssets[0];
@@ -4207,11 +4210,14 @@ export class AssetLightningService {
 	 * refused part does.
 	 *
 	 * While no channel of the asset, or no channel `channelId` names, can
-	 * send and one of them is reconnecting (its peer connected and the
-	 * channel awaiting its reestablish, or its peer's init not arrived), it
-	 * waits up to 5 seconds for that to end, asking the peer nothing
-	 * meanwhile, and goes on as soon as it has. Still so at the end, it
-	 * refuses with `ERR_BEIGNET_LN_CHANNEL_SETTLING`.
+	 * send and one of them that holds units to send is reconnecting (its
+	 * peer connected and the channel awaiting its reestablish), it waits up
+	 * to 5 seconds for that to end, asking the peer nothing meanwhile, and
+	 * goes on as soon as it has, refusing with `ERR_BEIGNET_LN_ALREADY_PAID`
+	 * an invoice paid meanwhile. Still so at the end, it refuses with
+	 * `ERR_BEIGNET_LN_CHANNEL_SETTLING`. A peer the engine dialed is not
+	 * listed until its init has arrived: meanwhile a quote over its channels
+	 * is refused with `ERR_BEIGNET_LN_PEER_OFFLINE` at once.
 	 */
 	async quotePayment(params: {
 		invoice: string;
@@ -4225,6 +4231,8 @@ export class AssetLightningService {
 		await this.settle(() =>
 			this.sendReconnecting(params.asset, params.channelId)
 		);
+		// An invoice paid during the wait is refused.
+		this.refusePaid(invoice.paymentHash);
 		const payee = hex(destination);
 		const candidates = this.open(params.asset)
 			.filter(
@@ -4336,38 +4344,66 @@ export class AssetLightningService {
 	 * `ERR_BEIGNET_LN_ALREADY_PAID`.
 	 *
 	 * While a channel the quote sends over is reconnecting (its peer
-	 * connected and the channel awaiting its reestablish, or its peer's
-	 * init not arrived), it waits up to 5 seconds for that to end, with
-	 * nothing written, and then reads the quote and goes on. Still so at the
-	 * end, it refuses with `ERR_BEIGNET_LN_CHANNEL_SETTLING`, and the quote
-	 * stays usable.
+	 * connected and the channel awaiting its reestablish), it waits up to 5
+	 * seconds for that to end, with nothing written, and then reads the
+	 * quote and goes on. Still so at the end, it refuses with
+	 * `ERR_BEIGNET_LN_CHANNEL_SETTLING`, and the quote stays usable. What
+	 * needs no channel is checked before the wait: a `maxAssetAmount` that
+	 * is not a positive bigint (`ERR_BEIGNET_LN_INVALID`) or is below the
+	 * units of the quote (`ERR_BEIGNET_LN_PRICE_BOUND`), a quote that is
+	 * gone, or a quote in parts with under 20 seconds left
+	 * (`ERR_BEIGNET_LN_QUOTE_EXPIRED`), and an invoice paid or being paid.
+	 * A peer the engine dialed is not listed until its init has arrived:
+	 * meanwhile a payment over its channel is refused with
+	 * `ERR_BEIGNET_LN_PEER_OFFLINE` at once.
 	 */
 	async payInvoice(params: {
 		quoteId: Buffer;
 		maxAssetAmount: bigint;
 	}): Promise<AssetPaymentView> {
 		this.active();
-		const key = 'pay-quote/' + hex(params.quoteId);
-		const quoted = this.row<PayQuoteRow>(key);
-		if (quoted && BigInt(quoted.expiresAt) > this.now()) {
-			this.refusePaid(unhex(quoted.paymentHash));
-			await this.settle(() => this.quoteReconnecting(quoted));
-		}
-		const row = this.row<PayQuoteRow>(key);
-		if (!row || BigInt(row.expiresAt) <= this.now())
-			return fail(
-				'the payment quote is used up or too old: ask for a new one',
-				BeignetLightningErrorCode.QuoteExpired
-			);
-		const parts = row.parts && row.parts.length > 1 ? row.parts : undefined;
 		if (
-			parts &&
-			BigInt(row.expiresAt) - this.now() < PARTS_QUOTE_MARGIN_SECONDS
+			typeof params.maxAssetAmount !== 'bigint' ||
+			params.maxAssetAmount <= 0n
 		)
-			return fail(
-				`the payment quote has under ${PARTS_QUOTE_MARGIN_SECONDS} seconds left, too little to send its parts under: ask for a new one`,
-				BeignetLightningErrorCode.QuoteExpired
+			fail(
+				'maxAssetAmount must be a positive bigint',
+				BeignetLightningErrorCode.Invalid
 			);
+		const key = 'pay-quote/' + hex(params.quoteId);
+		/**
+		 * The quote's row, refused when it is used up or too old, or, for a
+		 * payment in parts, has under `PARTS_QUOTE_MARGIN_SECONDS` left.
+		 */
+		const quoteRow = (): PayQuoteRow => {
+			const row = this.row<PayQuoteRow>(key);
+			if (!row || BigInt(row.expiresAt) <= this.now())
+				return fail(
+					'the payment quote is used up or too old: ask for a new one',
+					BeignetLightningErrorCode.QuoteExpired
+				);
+			if (
+				row.parts &&
+				row.parts.length > 1 &&
+				BigInt(row.expiresAt) - this.now() < PARTS_QUOTE_MARGIN_SECONDS
+			)
+				return fail(
+					`the payment quote has under ${PARTS_QUOTE_MARGIN_SECONDS} seconds left, too little to send its parts under: ask for a new one`,
+					BeignetLightningErrorCode.QuoteExpired
+				);
+			return row;
+		};
+		// What needs no channel is checked before the wait for one.
+		const quoted = quoteRow();
+		if (BigInt(quoted.assetAmount) > params.maxAssetAmount)
+			refuse(
+				BeignetLightningErrorCode.PriceBound,
+				`the payment takes ${quoted.assetAmount} asset units, above the limit of ${params.maxAssetAmount}`
+			);
+		this.refusePaid(unhex(quoted.paymentHash));
+		await this.settle(() => this.quoteReconnecting(quoted));
+		const row = quoteRow();
+		const parts = row.parts && row.parts.length > 1 ? row.parts : undefined;
 		const paymentHash = unhex(row.paymentHash);
 		this.refusePaid(paymentHash);
 		const channelId = unhex(row.channelId);

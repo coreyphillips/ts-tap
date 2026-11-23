@@ -17,12 +17,14 @@ export const BeignetLightningErrorCode = {
 	PeerOffline: 'ERR_BEIGNET_LN_PEER_OFFLINE',
 	/**
 	 * The asset channel is reconnecting: its peer is connected and the
-	 * channel awaits its reestablish, or the peer's init has not arrived,
-	 * and it was still so at the end of the 5 seconds `quotePayment` and
-	 * `payInvoice` wait for it. A quote waits for such a channel only while
-	 * no other channel of the asset can send, a payment while a channel of
-	 * its quote is one. No quote was asked for, nothing was recorded,
-	 * reserved or sent, and the same quote pays once the channel is usable.
+	 * channel awaits its reestablish, and it was still so at the end of the
+	 * 5 seconds `quotePayment` and `payInvoice` wait for it. A quote waits
+	 * for such a channel that holds units to send only while no other
+	 * channel of the asset can send, a payment while a channel of its quote
+	 * is one. No quote was asked for, nothing was recorded, reserved or
+	 * sent, and the same quote pays once the channel is usable. A peer whose
+	 * init has not arrived is not listed, and a payment over its channel is
+	 * refused with `ERR_BEIGNET_LN_PEER_OFFLINE` at once.
 	 */
 	ChannelSettling: 'ERR_BEIGNET_LN_CHANNEL_SETTLING',
 	/** The peer's features allow no asset channel with this wallet. */

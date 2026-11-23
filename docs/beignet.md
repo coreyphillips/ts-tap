@@ -704,16 +704,25 @@ Beignet subpath (`beignet/lightning`, from one module).
   it too when the peer went away after the quote was given: nothing is
   written or sent, and the quote stays usable for when the peer is back.
 - A channel that is reconnecting is waited for: its peer is connected and
-  the channel awaits its reestablish, to return to the open state, or the
-  channel is open and its peer's init has not arrived. The engine makes it
-  usable without the wallet doing anything. `quotePayment()` waits up to
-  5 seconds while no channel of the asset (or the one `channelId` names)
-  can send and one is reconnecting, and `payInvoice()` while a channel its
+  the channel awaits its reestablish, marked by the engine to return to
+  the open state. The engine makes it usable without the wallet doing
+  anything. `quotePayment()` waits up to 5 seconds while no channel of
+  the asset (or the one `channelId` names) can send and one that holds
+  units to send is reconnecting, and `payInvoice()` while a channel its
   quote sends over is reconnecting, reading the engine's channels and
   peers every 100 ms. Each goes on as soon as the channel is usable, and
   asks, writes and sends nothing meanwhile. Still reconnecting after 5
   seconds, they refuse with `ERR_BEIGNET_LN_CHANNEL_SETTLING`, and the
-  quote stays usable. `quoteInvoice()` and `createInvoice()` do not wait.
+  quote stays usable. `quotePayment()` refuses an invoice paid during its
+  wait with `ERR_BEIGNET_LN_ALREADY_PAID`, and `payInvoice()` refuses
+  before its wait what needs no channel: a `maxAssetAmount` that is not a
+  positive bigint or is below the quote's units, a quote that is gone or,
+  for a payment in parts, has under 20 seconds left, and an invoice paid
+  or being paid. The wait covers a connected peer's reestablish only: from
+  the dial until the peer's init the engine does not list the peer, so a
+  payment over its channel is refused at once with
+  `ERR_BEIGNET_LN_PEER_OFFLINE`. `quoteInvoice()` and `createInvoice()`
+  do not wait.
 - `fixedOutputFeeStatus(forFeeSatoshis?)` of the host object is the
   engine's read of its fee coin pool, which pays the fees of a channel's
   fixed outputs, handed through unchanged: `available: true` with `budget`,
@@ -1059,9 +1068,8 @@ payment is asked for, which can be well after the quote was given: nothing
 is recorded or sent, and the same quote pays once the peer is back.
 `ERR_BEIGNET_LN_CHANNEL_SETTLING` is a channel of the quote still
 reconnecting after `payInvoice` waited 5 seconds for it, its peer connected
-and the channel awaiting its reestablish or its peer's init not arrived:
-nothing is recorded or sent, and the same quote pays once the channel is
-usable.
+and the channel awaiting its reestablish: nothing is recorded or sent, and
+the same quote pays once the channel is usable.
 `ERR_BEIGNET_LN_CARRIER_UNFUNDED` is this side of the channel without the
 Bitcoin a payment carries, though it has the units: every asset payment
 moves a few hundred satoshis to the payee's side for good. Its `details`

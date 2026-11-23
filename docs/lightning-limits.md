@@ -364,19 +364,26 @@ resolves with the parts already out.
 ## A channel that is reconnecting
 
 When the node starts, or a peer connects again, a channel carries no
-payment until the peer's init has arrived and the two nodes have
-reestablished the channel. That takes a moment and needs nothing of the
-wallet. Meanwhile `paymentLimits()` counts the channel in `pendingSend`
-and `pendingReceive`, and in neither `maxSend` nor `maxReceive`.
-`quotePayment` and `payInvoice` wait up to 5 seconds for such a channel
-when the payment has no other that can send, and go on as soon as it is
-usable. Still reconnecting after that, they refuse with
-`ERR_BEIGNET_LN_CHANNEL_SETTLING` before anything is asked, recorded or
-sent. The refusal is one of `ASSET_PAYMENT_REFUSALS`, and the quote stays
-usable: the payment can be asked for again a moment later. A channel
-whose peer is away is not reconnecting: a payment over it is refused at
-once with `ERR_BEIGNET_LN_PEER_OFFLINE`. Nor is a channel that was
-closing, or not yet open, when the node stopped or its peer went away.
+payment until the two nodes have reestablished it. That takes a moment
+and needs nothing of the wallet. Meanwhile `paymentLimits()` counts the
+channel in `pendingSend` and `pendingReceive`, and in neither `maxSend`
+nor `maxReceive`. `quotePayment` and `payInvoice` wait up to 5 seconds
+for such a channel when the payment has no other that can send, and go
+on as soon as it is usable. Still reconnecting after that, they refuse
+with `ERR_BEIGNET_LN_CHANNEL_SETTLING` before anything is asked, recorded
+or sent. The refusal is one of `ASSET_PAYMENT_REFUSALS`, and the quote
+stays usable: the payment can be asked for again a moment later. A quote
+waits only for a channel that holds units to send, and a payment checks
+first what needs no channel, so a call wrong in itself is refused at
+once with its own code.
+
+The wait covers a connected peer's reestablish: the channel awaits it,
+and the engine marked the channel to return to the open state. From the
+dial until the peer's init the engine does not list the peer, so a
+payment over its channel is refused at once with
+`ERR_BEIGNET_LN_PEER_OFFLINE`, as one whose peer is away. A channel that
+was closing, or not yet open, when the node stopped or its peer went
+away is not reconnecting either.
 
 What is not covered: `quoteInvoice` and `createInvoice` do not wait for a
 reconnecting channel. A quote waits only while no channel of the asset can
