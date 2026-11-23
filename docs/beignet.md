@@ -1188,12 +1188,14 @@ it valued before whose reservation still stands.
 
 An ordinary payment may come over an asset channel as well. An HTLC
 without asset records that ends at this node over an asset channel, for
-an invoice the engine made that was not made here (an ordinary invoice or
-a hold invoice of the node's), is answered with the bitcoin it carries on
-the wire, whatever amount its onion declares, whether the service is
-running or not, and the engine judges it against its onion and its
-invoice as on an ordinary channel: the amount, the payment secret, a
-payment in parts, a hold. While the row written before the engine is
+an invoice the engine made that was not made here and that settles at
+once (an ordinary invoice of the node's), is answered with the bitcoin it
+carries on the wire, whatever amount its onion declares, whether the
+service is running or not, and the engine judges it against its onion and
+its invoice as on an ordinary channel: the amount, the payment secret, a
+payment in parts. Such an HTLC for a hold invoice of the node's, which
+would keep it on the asset channel while held, is refused with
+`ERR_BEIGNET_LN_PAYMENT`. While the row written before the engine is
 asked for an asset invoice is left over (see below) and no node is bound
 yet, such an HTLC is refused with `ERR_BEIGNET_LN_NOT_READY`, as is any
 HTLC whose payment hash has no record here: the engine's invoice of the
@@ -1219,8 +1221,8 @@ could take an invoice's units is short of a carrier, `createInvoice`
 refuses with `ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED`. `maxReceive` of
 `paymentLimits()` counts the peer's units only and does not fall with it.
 This needs Beignet 0.45.1, the first engine of the adapter's range, which
-holds, claims and sweeps an HTLC so taken as on an ordinary channel. Only
-the adapter's peer range holds a host to that engine for this:
+settles, claims and sweeps an HTLC so taken as on an ordinary channel.
+Only the adapter's peer range holds a host to that engine for this:
 `assetLightningSupport()` checks the engine's surfaces, and no surface
 names it.
 

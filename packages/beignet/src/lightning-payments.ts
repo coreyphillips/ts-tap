@@ -1476,11 +1476,13 @@ export class AssetPayments {
 	 * of an invoice made here, or when it carries an asset record. An HTLC
 	 * that is neither answers `undefined`, but for one over an asset channel
 	 * that ends at this node and whose payment hash is that of an invoice
-	 * the engine made, such as an ordinary invoice or a hold invoice of the
-	 * node's: that one is taken at the bitcoin it carries on the wire,
-	 * whatever amount its onion declares, whether the wallet's service is
-	 * running or not, and the engine judges it against its onion and its
-	 * invoice as over an ordinary channel. While the row of an invoice being
+	 * the engine made, such as an ordinary invoice of the node's. For an
+	 * invoice that settles at once, that one is taken at the bitcoin it
+	 * carries on the wire, whatever amount its onion declares, whether the
+	 * wallet's service is running or not, and the engine judges it against
+	 * its onion and its invoice as over an ordinary channel. For a hold
+	 * invoice it is refused, since the engine would keep it on the asset
+	 * channel while the invoice is held. While the row of an invoice being
 	 * made stands and no node is bound, it is refused: the engine's invoice
 	 * of its hash cannot be read to tell the two apart. Such an HTLC with
 	 * lnd's no-op record, which would move no bitcoin when it settles, is
@@ -1521,11 +1523,11 @@ export class AssetPayments {
 		}
 		if (!carries && !invoice) {
 			// Bitcoin over an asset channel for an invoice the engine made
-			// that was not made here, such as an ordinary invoice of the
-			// node's: taken at what it carries on the wire, whatever its onion
-			// declares, for the engine to judge against the onion and its
-			// invoice as over an ordinary channel. The engine refuses an HTLC
-			// of an asset channel left unanswered.
+			// that was not made here and that settles at once, such as an
+			// ordinary invoice of the node's: taken at what it carries on the
+			// wire, whatever its onion declares, for the engine to judge
+			// against the onion and its invoice as over an ordinary channel.
+			// The engine refuses an HTLC of an asset channel left unanswered.
 			if (
 				context.state.auxiliaryState !== undefined &&
 				context.isFinalHop &&
@@ -1538,6 +1540,14 @@ export class AssetPayments {
 					refuse(
 						BeignetLightningErrorCode.Payment,
 						'an HTLC that would move no bitcoin when it settles is not taken over an asset channel'
+					);
+				// The engine keeps an HTLC of a hold invoice on its channel
+				// until the invoice is settled or cancelled, so only one for
+				// an invoice that settles at once is taken.
+				if (context.invoice.hold === true)
+					refuse(
+						BeignetLightningErrorCode.Payment,
+						'an HTLC for a hold invoice is not taken over an asset channel'
 					);
 				return context.wireAmountMsat;
 			}

@@ -7,11 +7,13 @@ published yet; both packages are at 0.0.1 and marked private.
 
 - Asset Lightning, an ordinary payment over an asset channel: an HTLC
   without asset records that ends at the wallet over an asset channel,
-  for an invoice the engine made that was not made here (an ordinary
-  invoice or a hold invoice of the node's), is answered with the bitcoin
-  it carries on the wire, whatever amount its onion declares, whether the
-  service is running or not, and the engine judges it against its onion
-  and its invoice as on an ordinary channel. While the row written before
+  for an invoice the engine made that was not made here and that settles
+  at once (an ordinary invoice of the node's), is answered with the
+  bitcoin it carries on the wire, whatever amount its onion declares,
+  whether the service is running or not, and the engine judges it against
+  its onion and its invoice as on an ordinary channel. One for a hold
+  invoice of the node's, which would keep it on the channel while held,
+  is refused with `ERR_BEIGNET_LN_PAYMENT`. While the row written before
   the engine is asked for an asset invoice is left over and no node is
   bound yet, such an HTLC is refused with `ERR_BEIGNET_LN_NOT_READY`, as
   is any HTLC whose payment hash has no record here. Its bitcoin joins
@@ -31,10 +33,10 @@ published yet; both packages are at 0.0.1 and marked private.
   asset records for a payment hash the engine has no invoice of, a
   keysend among them. Bitcoin never settles an asset invoice, over any
   channel. `@ts-tap/beignet` is built and tested on Beignet 0.45.1, which
-  holds, claims and sweeps an HTLC so taken as on an ordinary channel, and
-  accepts `beignet >=0.45.1 <0.46.0` as its peer. That range is all that
-  holds a host to 0.45.1 for this: `assetLightningSupport()` checks the
-  engine's surfaces, and no surface names it.
+  settles, claims and sweeps an HTLC so taken as on an ordinary channel,
+  and accepts `beignet >=0.45.1 <0.46.0` as its peer. That range is all
+  that holds a host to 0.45.1 for this: `assetLightningSupport()` checks
+  the engine's surfaces, and no surface names it.
 - Asset Lightning, a BOLT 12 invoice of the node's: the engine keeps one
   with an empty bolt11, and the wallet no longer matches it against the
   row written before the engine is asked for an asset invoice, which threw
