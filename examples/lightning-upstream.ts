@@ -109,12 +109,10 @@ interface OrdinaryReads {
 		description: string;
 		expiry: number;
 		hold?: boolean;
-		paymentHash?: Buffer;
-		minFinalCltvExpiry?: number;
 	}): { bolt11: string; paymentHash: Buffer };
 	getPayment(
 		paymentHash: Buffer
-	): { status: string; amountMsat: bigint; receivedMsat?: bigint } | undefined;
+	): { status: string; amountMsat: bigint } | undefined;
 }
 /** lnd's lnrpc.Payment, as far as these steps read it. */
 interface PeerPayment {
@@ -137,7 +135,6 @@ interface PeerClosed {
 interface DecodedTx {
 	txid: string;
 	confirmations?: number;
-	vin: { txid?: string; vout?: number; txinwitness?: string[] }[];
 	vout: { n: number; value: number; scriptPubKey: { hex: string } }[];
 }
 const satoshis = (btc: number): bigint => BigInt(Math.round(btc * 1e8));
@@ -535,8 +532,9 @@ const main = async (): Promise<void> => {
 		 * The peer pays an ordinary invoice of this wallet itself, with
 		 * lnd's router (routerrpc.SendPaymentRequest), pinned to the asset
 		 * channel by lnd's ID for it: the HTLC carries no asset records. The
-		 * client ends a call after 120 seconds with an error, the payment
-		 * then still in flight.
+		 * client answers with the payment once it has succeeded or failed,
+		 * as one the wallet settles or refuses does within the call, and
+		 * ends a call after 120 seconds with an error.
 		 */
 		const peerPays = (
 			bolt11: string,
@@ -912,6 +910,11 @@ const main = async (): Promise<void> => {
 			'FAILED',
 			`The peer's payment of the hold invoice ended ${refusedPayment.status}`
 		);
+		assert.equal(
+			refusedPayment.failure_reason,
+			'FAILURE_REASON_INCORRECT_PAYMENT_DETAILS',
+			`The peer's payment of the hold invoice failed for ${refusedPayment.failure_reason}`
+		);
 		await until('the refused HTLC has left both commitments', async () => {
 			await host!.service.resume();
 			const raw = host!.node.getRawChannel(third)!;
@@ -931,12 +934,12 @@ const main = async (): Promise<void> => {
 			view(host, third)!.remoteAssetBalance,
 			unitsBefore.remoteAssetBalance
 		);
-		assert.notEqual(
+		assert.equal(
 			host.node
 				.listHoldInvoices()
 				.find((listed) => listed.paymentHash === holdHash)?.state,
-			'ACCEPTED',
-			'The wallet holds the HTLC it refused'
+			'OPEN',
+			'The hold invoice is not listed open, with no HTLC held, after the refusal'
 		);
 		assert.notEqual(
 			engineOf(host).getPayment(hold.paymentHash)?.status,
