@@ -377,10 +377,11 @@ describe('native funding wallet', () => {
 		const reordered = Object.fromEntries(
 			Object.entries(stored).reverse()
 		) as typeof stored;
-		reordered.assets = stored.assets.map((held) => ({
-			...Object.fromEntries(Object.entries(held).reverse()),
+		reordered.assets = stored.assets.map(({ assetId, amount }) => ({
+			amount,
+			assetId,
 			unknownRecords: []
-		})) as typeof stored.assets;
+		}));
 		expect(Object.keys(reordered)).to.not.deep.equal(Object.keys(stored));
 		expect(
 			(await restarted.prepare({ ...env.request, terms: reordered })).stage
