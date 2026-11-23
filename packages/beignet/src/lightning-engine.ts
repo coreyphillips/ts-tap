@@ -580,11 +580,14 @@ export interface IAuxiliaryChannelConfig {
 	allowLegacyHtlcSignatures?(peerPubkey: string): boolean;
 	provider: IChannelAuxiliaryProvider;
 	/**
-	 * Asked about every incoming HTLC, on any channel. A value in
-	 * millisatoshis accepts it at that value, a throw refuses it, and
-	 * `undefined` says it is not the provider's: the engine then treats one
-	 * over an ordinary channel exactly as it would with no provider, and
-	 * refuses one over an asset channel.
+	 * Asked about the HTLCs that end at this node, on any channel, but not
+	 * a second time about a held HTLC, and not about an HTLC without units
+	 * on an asset channel of a payment hash the node is paying, which the
+	 * engine refuses first. A value in millisatoshis accepts it at that
+	 * value, a throw refuses it, and `undefined` says it is not the
+	 * provider's: the engine then treats one over an ordinary channel
+	 * exactly as it would with no provider, and refuses one over an asset
+	 * channel.
 	 */
 	valueIncomingHtlc?(context: IAuxiliaryIncomingHtlc): bigint | undefined;
 	/** Delivered again after a crash until it returns. */
@@ -751,6 +754,8 @@ export interface IAssetNode {
 				settledAt?: number;
 				bolt11?: string;
 				description?: string;
+				/** A BOLT 12 invoice, made for an offer: its `bolt11` is empty. */
+				bolt12?: boolean;
 		  }
 		| undefined;
 	queryAuxiliaryRoute(

@@ -1438,13 +1438,15 @@ export class AssetPayments {
 	 * record itself was never written: the write failed, or the process
 	 * stopped between the two. Found by the row written before the engine
 	 * was asked. A throw refuses the HTLC: while an invoice is being made,
-	 * a hash is not called someone else's unless that can be read.
+	 * a hash is not called someone else's unless that can be read. A BOLT
+	 * 12 invoice of the engine is never one: the engine makes it for an
+	 * offer, with an empty bolt11 that names no hint.
 	 */
 	private adopt(paymentHash: Buffer): lightning.AssetInvoice | undefined {
 		const rows = this.makings();
 		if (!rows.length) return undefined;
 		const kept = this.requireNode().getInvoice(paymentHash.toString('hex'));
-		if (!kept) return undefined;
+		if (!kept || kept.bolt12 === true) return undefined;
 		const row = rows.find((made) => this.madeFor(made, kept.bolt11));
 		return row ? this.keep(row, paymentHash) : undefined;
 	}
@@ -1476,8 +1478,11 @@ export class AssetPayments {
 	 * that ends at this node and whose payment hash is that of an invoice
 	 * the engine made, such as an ordinary invoice or a hold invoice of the
 	 * node's: that one is taken at the bitcoin it carries on the wire,
-	 * whether the wallet's service is running or not, and the engine judges
-	 * it against its invoice as over an ordinary channel. Such an HTLC with
+	 * whatever amount its onion declares, whether the wallet's service is
+	 * running or not, and the engine judges it against its onion and its
+	 * invoice as over an ordinary channel. While the row of an invoice being
+	 * made stands and no node is bound, it is refused: the engine's invoice
+	 * of its hash cannot be read to tell the two apart. Such an HTLC with
 	 * lnd's no-op record, which would move no bitcoin when it settles, is
 	 * refused.
 	 *
@@ -1517,9 +1522,10 @@ export class AssetPayments {
 		if (!carries && !invoice) {
 			// Bitcoin over an asset channel for an invoice the engine made
 			// that was not made here, such as an ordinary invoice of the
-			// node's: taken at what it carries on the wire, for the engine to
-			// judge against its invoice as over an ordinary channel. The
-			// engine refuses an HTLC of an asset channel left unanswered.
+			// node's: taken at what it carries on the wire, whatever its onion
+			// declares, for the engine to judge against the onion and its
+			// invoice as over an ordinary channel. The engine refuses an HTLC
+			// of an asset channel left unanswered.
 			if (
 				context.state.auxiliaryState !== undefined &&
 				context.isFinalHop &&
