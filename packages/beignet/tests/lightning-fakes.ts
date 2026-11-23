@@ -392,8 +392,14 @@ export interface FakeInvoice {
 	cancelledAt?: number;
 	/** Set when the engine was asked to remove the invoice. */
 	removed?: boolean;
-	/** A hold invoice, which stays paid by one asset HTLC. */
+	/**
+	 * A hold invoice: each HTLC that pays it and that the engine takes stays
+	 * in its channel, as Beignet keeps one while the invoice is held, and
+	 * none is collected into a set.
+	 */
 	hold?: boolean;
+	/** A BOLT 12 invoice, made for an offer: the engine keeps it with an empty `bolt11`. */
+	bolt12?: boolean;
 }
 
 /**
@@ -418,7 +424,11 @@ export interface FakeIncoming {
 	totalMsat?: bigint;
 }
 
-/** A part of a set the engine is collecting, at the value the provider gave it. */
+/**
+ * A part of a set the engine is collecting, at what it counts for: a part
+ * with units the value the provider gave it, any other what its onion
+ * declares it delivers.
+ */
 interface FakePart {
 	channel: FakeChannel;
 	htlc: FakeIncoming & { htlcId: bigint };
@@ -427,12 +437,20 @@ interface FakePart {
 
 /** The parts of one payment hash the engine collects into a set. */
 interface FakeSet {
-	/** The peer of the first part: a set is all one peer's. */
+	/**
+	 * The peer of the first part: a set of parts with units is all one
+	 * peer's. A set of plain HTLCs takes parts from any peer.
+	 */
 	peer: string;
 	/** The total the first part declared, which every part declares. */
 	totalMsat: bigint;
+	/** A set of HTLCs without units, as the engine collects any ordinary payment in parts. */
+	plain?: true;
 	parts: FakePart[];
 }
+
+/** The most a value in millisatoshis can be: 64 bits. */
+const U64_MAX = 0xffffffffffffffffn;
 
 /** An HTLC as the fake engine keeps it in a channel's state. */
 export interface FakeHtlc {
@@ -521,19 +539,33 @@ export interface FakeNode {
 	abandonAuxiliaryOpen?: (id: Buffer, reason?: string) => void;
 	/**
 	 * An HTLC of the peer reaches this node over `channel`, as the engine
-	 * handles one that ends here: the provider is asked first, with the
-	 * engine's record of the invoice and the onion's figures, and a throw of
-	 * its fails the HTLC. When the provider says the HTLC is not its own the
+	 * handles one that ends here. First, in the engine's order: an HTLC
+	 * without units on an asset channel of a hash this node is paying (an
+	 * outgoing payment record of it, or an HTLC of it this node offered on
+	 * any channel) is failed before the provider is asked; then the provider
+	 * is asked, with the engine's record of the invoice and the onion's
+	 * figures, and the HTLC is failed for a throw, for `undefined` given to
+	 * one that carries units, for a value that is not a bigint above 0
+	 * within 64 bits, and for `undefined` on an asset channel. An engine
+	 * attached without the hook fails whatever carries units or comes over
+	 * an asset channel. When the provider says the HTLC is not its own the
 	 * engine goes by its own invoice, and the invoice's expiry is not looked
-	 * at. An HTLC that carries units is a part of a set when the total its
-	 * onion declares is above what the provider valued it at, or while
-	 * other parts of its hash are collected: for a host that sets
+	 * at. An HTLC with units counts for what the provider valued it at; any
+	 * other for what its onion declares it delivers, which what it carries
+	 * must cover. An HTLC that carries units is a part of a set when the
+	 * total its onion declares is above what the provider valued it at, or
+	 * while other parts of its hash are collected: for a host that sets
 	 * `receiveInParts` the engine collects such parts, from one peer and
-	 * under one declared total, and once their values reach the total it
-	 * settles every part and tells the provider of each. Any other HTLC
-	 * worth the invoice's face is put in the channel, for `settleReceived`.
-	 * Returns the HTLC's id and what the provider valued it at; throws when
-	 * the HTLC is failed.
+	 * under one declared total, never for a hold invoice, and once their
+	 * values reach the total it settles every part and tells the provider
+	 * of each. An HTLC without units whose onion declares a total above what
+	 * it delivers is a part the engine collects as it collects any ordinary
+	 * payment in parts, from any peer, but for a hold invoice, and it
+	 * settles every part once their values reach the total. A plain part and
+	 * a part with units never join one set. Any other HTLC is put in the
+	 * channel, for `settleReceived` or `failReceivedHtlc`. Returns the
+	 * HTLC's id and what the provider valued it at; throws when the HTLC is
+	 * failed.
 	 */
 	receiveHtlc: (
 		channel: FakeChannel,
@@ -556,19 +588,33 @@ export interface FakeNode {
 	 * The set of a payment hash collected again, as after a restart before
 	 * the set was committed: each part is valued afresh, in the order it
 	 * came in or the reverse, with those valued before it in
-	 * `acceptedHtlcs`, and the set is settled once the values reach its
-	 * total. A part the provider refuses is failed back, and the refusal
-	 * thrown. Returns what each part was valued at, in the order asked.
+	 * `acceptedHtlcs`, by the rules `receiveHtlc` asks the provider by, and
+	 * the set is settled once the values reach its total. A part the engine
+	 * or the provider refuses is failed back, and the refusal thrown.
+	 * Returns what each part was valued at, in the order asked.
 	 */
 	recollect: (paymentHash: Buffer, reverse?: boolean) => (bigint | undefined)[];
-	/** The engine settles an HTLC it took, and tells the provider. */
+	/**
+	 * The engine settles an HTLC it took. One that carries units moves them
+	 * to this node's side of the channel and the provider is told; one
+	 * without units moves what it carries, in bitcoin, to this node's side,
+	 * and the provider is not told.
+	 */
 	settleReceived: (channel: FakeChannel, htlcId: bigint) => void;
+	/**
+	 * The engine fails back an HTLC it took and holds, as for a cancelled
+	 * hold invoice: nothing moves, and the provider is told only of one that
+	 * carries units on an asset channel.
+	 */
+	failReceivedHtlc: (channel: FakeChannel, htlcId: bigint) => void;
 	/**
 	 * The payer takes back on the chain an HTLC this node received and whose
 	 * preimage it had revealed: the provider is told it failed, with
-	 * `preimageRevealed`. One that settled was told `fulfilled` before; one
-	 * still in its channel is one whose claim the node signed. The engine's
-	 * record of the payment turns FAILED once every part of it is lost.
+	 * `preimageRevealed`, when it carries units on an asset channel. One
+	 * that settled was told `fulfilled` before, and what it moved goes back
+	 * to the payer; one still in its channel is one whose claim the node
+	 * signed. The engine's record of the payment turns FAILED once every
+	 * part of it is lost.
 	 */
 	loseReceived: (channel: FakeChannel, htlcId: bigint) => void;
 	/**
@@ -878,6 +924,83 @@ export const fakeNode = (
 			htlcId: part.htlc.htlcId,
 			value: part.value
 		}));
+	/**
+	 * What the onion says an HTLC delivers: what the test gave, or what a
+	 * payer that pays with one HTLC declares, the face of the engine's
+	 * invoice of the hash or the wire amount for a hash it has no invoice of.
+	 */
+	const declaredOf = (htlc: FakeIncoming): bigint => {
+		const kept = node.invoices.get(htlc.paymentHash.toString('hex'));
+		return (
+			htlc.declaredMsat ??
+			(kept && !kept.removed ? kept.amountMsat : undefined) ??
+			htlc.wireAmountMsat
+		);
+	};
+	/**
+	 * Whether this node is paying a payment hash, as the engine reads it: it
+	 * holds an outgoing payment record of the hash, or an HTLC of the hash it
+	 * offered on any channel.
+	 */
+	const paying = (paymentHash: Buffer): boolean =>
+		(node.payments.get(paymentHash.toString('hex')) as FakePayment | undefined)
+			?.direction === OUTGOING ||
+		node.channels.some((channel) =>
+			[
+				...((
+					channel.state.htlcs as Map<string, FakeHtlc> | undefined
+				)?.values() ?? [])
+			].some(
+				(entry) =>
+					entry.direction === OFFERED && entry.paymentHash.equals(paymentHash)
+			)
+		);
+	/**
+	 * What the engine makes of an HTLC that ends here before it reads the
+	 * invoice, in its order. An HTLC without units on an asset channel of a
+	 * hash this node is paying is refused before the provider is asked.
+	 * Then the provider is asked: a throw refuses the HTLC, and so do
+	 * `undefined` for an HTLC that carries units, a value that is not a
+	 * bigint above 0 within 64 bits, and `undefined` for an HTLC on an asset
+	 * channel. An engine attached without the hook refuses whatever carries
+	 * units or comes over an asset channel, and one with no provider at all
+	 * asks nothing. Returns the provider's value, `undefined` for an HTLC it
+	 * said is not its own.
+	 */
+	const valued = (
+		channel: FakeChannel,
+		htlc: FakeIncoming & { htlcId: bigint },
+		accepted: readonly Accepted[]
+	): bigint | undefined => {
+		const hooks = node.hooks;
+		if (!hooks) return undefined;
+		const carries = unitsOf(htlc.customRecords ?? new Map()) !== undefined;
+		const onAssetChannel = channel.state.auxiliaryState !== undefined;
+		if (onAssetChannel && !carries && paying(htlc.paymentHash))
+			throw new Error(
+				'an HTLC without units on an asset channel is never taken for a payment hash this node is paying'
+			);
+		if (!hooks.valueIncomingHtlc) {
+			if (carries || onAssetChannel)
+				throw new Error('asset payment valuation is unavailable');
+			return undefined;
+		}
+		const answer: unknown = hooks.valueIncomingHtlc(
+			contextOf(channel, htlc, accepted) as never
+		);
+		if (answer === undefined) {
+			if (carries)
+				throw new Error('an HTLC that carries asset units was not valued');
+			if (onAssetChannel)
+				throw new Error(
+					'an HTLC of an asset channel is not one the host knows'
+				);
+			return undefined;
+		}
+		if (typeof answer !== 'bigint' || answer <= 0n || answer > U64_MAX)
+			throw new Error('invalid asset payment valuation');
+		return answer;
+	};
 	const contextOf = (
 		channel: FakeChannel,
 		htlc: FakeIncoming & { htlcId: bigint },
@@ -900,8 +1023,7 @@ export const fakeNode = (
 			// The onion's own figures: what this HTLC delivers, and the
 			// payment's total when the payer declared one.
 			hopPayload: {
-				amountToForwardMsat:
-					htlc.declaredMsat ?? invoice?.amountMsat ?? htlc.wireAmountMsat,
+				amountToForwardMsat: declaredOf(htlc),
 				...(htlc.totalMsat === undefined ? {} : { totalMsat: htlc.totalMsat })
 			},
 			isFinalHop: true,
@@ -950,25 +1072,44 @@ export const fakeNode = (
 			}
 		);
 	};
-	/** Fails back a received HTLC still in its channel, and tells the provider. */
-	const failReceived = (channel: FakeChannel, htlcId: bigint): void => {
-		const htlcs = channel.state.htlcs as Map<string, FakeHtlc>;
-		const entry = htlcs.get(`received-${htlcId}`);
-		if (!entry) return;
-		htlcs.delete(`received-${htlcId}`);
+	/**
+	 * Tells the provider a received HTLC ended, as the engine tells it: only
+	 * of one that carries units on an asset channel.
+	 */
+	const resolved = (
+		channel: FakeChannel,
+		entry: FakeHtlc,
+		outcome: 'fulfilled' | 'failed',
+		more: { preimageRevealed?: true } = {}
+	): void => {
+		if (entry.auxiliaryAmount === undefined || !channel.state.auxiliaryState)
+			return;
 		node.hooks?.onHtlcResolved?.({
-			htlcId,
+			htlcId: entry.id,
 			direction: RECEIVED,
 			paymentHash: entry.paymentHash,
-			auxiliaryAmount: entry.auxiliaryAmount ?? 0n,
+			auxiliaryAmount: entry.auxiliaryAmount,
 			customRecords: entry.customRecords,
-			outcome: 'failed',
+			outcome,
+			...more,
 			state: channel.state as never,
 			peerPubkey: channel.info.peerPubkey,
 			channelId: channel.info.channelId
 		});
 	};
-	/** Settles a received HTLC: the invoice, the payment and the balances, then the provider told. */
+	/** Fails back a received HTLC still in its channel, and tells the provider of one with units. */
+	const failReceived = (channel: FakeChannel, htlcId: bigint): void => {
+		const htlcs = channel.state.htlcs as Map<string, FakeHtlc>;
+		const entry = htlcs.get(`received-${htlcId}`);
+		if (!entry) return;
+		htlcs.delete(`received-${htlcId}`);
+		resolved(channel, entry, 'failed');
+	};
+	/**
+	 * Settles a received HTLC: the invoice, the payment and the balances,
+	 * then the provider told of one with units. One without units moves
+	 * what it carries, in bitcoin, to this node's side of the channel.
+	 */
 	const settle = (channel: FakeChannel, htlcId: bigint): void => {
 		const htlcs = channel.state.htlcs as Map<string, FakeHtlc>;
 		const entry = htlcs.get(`received-${htlcId}`);
@@ -982,20 +1123,14 @@ export const fakeNode = (
 			status: COMPLETED
 		});
 		endedAt.set(key, now());
+		if (entry.auxiliaryAmount === undefined) {
+			channel.info.localBalanceMsat += entry.amountMsat;
+			channel.info.remoteBalanceMsat -= entry.amountMsat;
+		}
 		channel.info.localAssetBalance += entry.auxiliaryAmount ?? 0n;
 		channel.info.remoteAssetBalance -= entry.auxiliaryAmount ?? 0n;
 		settledHere.set(circuitOf(channel, htlcId), { channel, entry });
-		node.hooks?.onHtlcResolved?.({
-			htlcId,
-			direction: RECEIVED,
-			paymentHash: entry.paymentHash,
-			auxiliaryAmount: entry.auxiliaryAmount ?? 0n,
-			customRecords: entry.customRecords,
-			outcome: 'fulfilled',
-			state: channel.state as never,
-			peerPubkey: channel.info.peerPubkey,
-			channelId: channel.info.channelId
-		});
+		resolved(channel, entry, 'fulfilled');
 	};
 	/**
 	 * Settles the set of `key` once the values of its parts reach the total
@@ -1028,25 +1163,59 @@ export const fakeNode = (
 			const htlc = { ...incoming, htlcId };
 			const key = htlc.paymentHash.toString('hex');
 			const set = collecting.get(key);
+			const plain = unitsOf(htlc.customRecords ?? new Map()) === undefined;
 			// A throw here fails the HTLC, as in the engine.
-			const value = node.hooks?.valueIncomingHtlc?.(
-				contextOf(channel, htlc, acceptedOf(set)) as never
-			);
+			const value = valued(channel, htlc, acceptedOf(set));
 			const invoice = node.invoices.get(key);
 			if (!invoice || invoice.settledAt || invoice.removed)
 				throw new Error('incorrect_or_unknown_payment_details');
-			const worth = value ?? htlc.wireAmountMsat;
+			// What the HTLC carries, at the provider's value where it gave one.
+			const amount = value ?? htlc.wireAmountMsat;
+			// An HTLC without units counts for what its onion declares it
+			// delivers, which what it carries must cover.
+			const declared = declaredOf(htlc);
+			if (plain && amount < declared)
+				throw new Error('final_incorrect_htlc_amount');
+			const worth = plain ? declared : amount;
 			const total = htlc.totalMsat;
 			// A total below its own part contradicts itself.
 			if (total !== undefined && total < worth)
 				throw new Error('final_incorrect_htlc_amount');
-			// The total claimed lies between the invoice and twice it.
+			// The total claimed lies between the invoice and twice it, and
+			// the HTLC carries no more than twice it.
 			const claimed = total ?? worth;
-			if (claimed < invoice.amountMsat || claimed > invoice.amountMsat * 2n)
+			if (
+				claimed < invoice.amountMsat ||
+				claimed > invoice.amountMsat * 2n ||
+				amount > invoice.amountMsat * 2n
+			)
 				throw new Error('incorrect_or_unknown_payment_details');
-			const part =
-				unitsOf(htlc.customRecords ?? new Map()) !== undefined &&
-				(set !== undefined || (total !== undefined && total > worth));
+			// A plain part never joins a set of parts with units, nor the reverse.
+			if (set && (set.plain === true) !== plain)
+				throw new Error('incorrect_or_unknown_payment_details');
+			if (plain) {
+				// Collected as the engine collects any ordinary payment in
+				// parts, from any peer, but for a hold invoice, whose HTLCs
+				// are each held until settled or failed back.
+				if (invoice.hold || total === undefined || total <= worth) {
+					keepReceived(channel, htlc);
+					return { htlcId, value };
+				}
+				if (set && set.totalMsat !== total)
+					throw new Error('incorrect_or_unknown_payment_details');
+				keepReceived(channel, htlc);
+				const collected: FakeSet = set ?? {
+					peer: channel.info.peerPubkey,
+					totalMsat: total,
+					plain: true,
+					parts: []
+				};
+				collected.parts.push({ channel, htlc, value: worth });
+				collecting.set(key, collected);
+				completeSet(key);
+				return { htlcId, value };
+			}
+			const part = set !== undefined || (total !== undefined && total > worth);
 			if (!part) {
 				keepReceived(channel, htlc);
 				return { htlcId, value };
@@ -1089,9 +1258,7 @@ export const fakeNode = (
 			for (const part of order) {
 				let value: bigint | undefined;
 				try {
-					value = node.hooks?.valueIncomingHtlc?.(
-						contextOf(part.channel, part.htlc, before) as never
-					);
+					value = valued(part.channel, part.htlc, before);
 				} catch (error) {
 					// Failed back: out of the set and out of its channel.
 					set.parts.splice(set.parts.indexOf(part), 1);
@@ -1099,7 +1266,11 @@ export const fakeNode = (
 					failReceived(part.channel, part.htlc.htlcId);
 					throw error;
 				}
-				part.value = value ?? part.htlc.wireAmountMsat;
+				// A plain part counts for what its onion declares, whatever it
+				// is valued at.
+				part.value = set.plain
+					? declaredOf(part.htlc)
+					: (value ?? part.htlc.wireAmountMsat);
 				before.push({
 					channel: part.channel,
 					htlcId: part.htlc.htlcId,
@@ -1111,6 +1282,12 @@ export const fakeNode = (
 			return values;
 		},
 		settleReceived: (channel, htlcId): void => settle(channel, htlcId),
+		failReceivedHtlc: (channel, htlcId): void => {
+			const htlcs = channel.state.htlcs as Map<string, FakeHtlc>;
+			if (!htlcs.has(`received-${htlcId}`))
+				throw new Error('the channel holds no such HTLC');
+			failReceived(channel, htlcId);
+		},
 		loseReceived: (channel, htlcId): void => {
 			const htlcs = channel.state.htlcs as Map<string, FakeHtlc>;
 			const circuit = circuitOf(channel, htlcId);
@@ -1126,7 +1303,12 @@ export const fakeNode = (
 				if (invoice && !invoice.settledAt) invoice.settledAt = Number(now());
 			} else {
 				settledHere.delete(circuit);
-				// The units it brought go back to the payer with it.
+				// What it brought goes back to the payer with it: its units, or
+				// for one without units, the bitcoin it carried.
+				if (entry.auxiliaryAmount === undefined) {
+					channel.info.localBalanceMsat -= entry.amountMsat;
+					channel.info.remoteBalanceMsat += entry.amountMsat;
+				}
 				channel.info.localAssetBalance -= entry.auxiliaryAmount ?? 0n;
 				channel.info.remoteAssetBalance += entry.auxiliaryAmount ?? 0n;
 			}
@@ -1144,18 +1326,7 @@ export const fakeNode = (
 				});
 				endedAt.set(key, now());
 			}
-			node.hooks?.onHtlcResolved?.({
-				htlcId,
-				direction: RECEIVED,
-				paymentHash: entry.paymentHash,
-				auxiliaryAmount: entry.auxiliaryAmount ?? 0n,
-				customRecords: entry.customRecords,
-				outcome: 'failed',
-				preimageRevealed: true,
-				state: channel.state as never,
-				peerPubkey: channel.info.peerPubkey,
-				channelId: channel.info.channelId
-			});
+			resolved(channel, entry, 'failed', { preimageRevealed: true });
 		},
 		endHtlc: (channel, htlcId, outcome, more = {}): void => {
 			const htlcs = channel.state.htlcs as Map<string, FakeHtlc>;

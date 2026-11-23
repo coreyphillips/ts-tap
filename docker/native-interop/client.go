@@ -203,6 +203,16 @@ func run() error {
 			return err
 		}
 		return output(result)
+	case "closed-channels":
+		var request lnrpc.ClosedChannelsRequest
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := lnrpc.NewLightningClient(conn).ClosedChannels(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
 	case "lookup-invoice":
 		var request lnrpc.PaymentHash
 		if err := protojson.Unmarshal(data, &request); err != nil {

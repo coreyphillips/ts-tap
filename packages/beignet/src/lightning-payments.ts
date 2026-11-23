@@ -831,6 +831,8 @@ const offeredParts = (context: IAuxiliaryIncomingHtlc): boolean => {
 		return false;
 	}
 };
+/** lnd's no-op record: lnd settles an HTLC that carries it without moving its bitcoin. */
+const LND_NO_OP_RECORD = 65544n;
 /** A row of units by HTLC (`<channel id>:<HTLC id>`), empty when absent. */
 const readUnitsRow = (raw: string | undefined): Record<string, string> =>
 	raw === undefined ? {} : (JSON.parse(raw) as Record<string, string>);
@@ -1436,13 +1438,15 @@ export class AssetPayments {
 	 * record itself was never written: the write failed, or the process
 	 * stopped between the two. Found by the row written before the engine
 	 * was asked. A throw refuses the HTLC: while an invoice is being made,
-	 * a hash is not called someone else's unless that can be read.
+	 * a hash is not called someone else's unless that can be read. A BOLT
+	 * 12 invoice of the engine is never one: the engine makes it for an
+	 * offer, with an empty bolt11 that names no hint.
 	 */
 	private adopt(paymentHash: Buffer): lightning.AssetInvoice | undefined {
 		const rows = this.makings();
 		if (!rows.length) return undefined;
 		const kept = this.requireNode().getInvoice(paymentHash.toString('hex'));
-		if (!kept) return undefined;
+		if (!kept || kept.bolt12 === true) return undefined;
 		const row = rows.find((made) => this.madeFor(made, kept.bolt11));
 		return row ? this.keep(row, paymentHash) : undefined;
 	}
@@ -1464,12 +1468,34 @@ export class AssetPayments {
 	 * What the engine is told about an HTLC that reached this node, on any
 	 * channel. There are three answers. A value in millisatoshis accepts the
 	 * HTLC at that value. A throw refuses it. `undefined` says it is none of
-	 * this wallet's asset business, and the engine treats it as it would
-	 * with no provider at all.
+	 * this wallet's asset business: the engine treats such an HTLC over an
+	 * ordinary channel as it would with no provider at all, and refuses one
+	 * over an asset channel.
 	 *
 	 * An HTLC is this wallet's asset business when its payment hash is that
-	 * of an invoice made here, or when it carries an asset record. Only an
-	 * HTLC that is neither answers `undefined`.
+	 * of an invoice made here, or when it carries an asset record. An HTLC
+	 * that is neither answers `undefined`, but for one over an asset channel
+	 * that ends at this node and whose payment hash is that of an invoice
+	 * the engine made, such as an ordinary invoice of the node's. For an
+	 * invoice that is not a hold invoice, that one is taken at the bitcoin
+	 * it carries on the wire, whatever amount its onion declares, whether
+	 * the wallet's service is running or not, and the engine judges it
+	 * against its onion and its invoice as over an ordinary channel. A part
+	 * of a payment in parts waits on the asset channel until its set is
+	 * complete, or, on a node that offers basic_mpp as Beignet does by
+	 * default, until the engine fails the set back once its first part came
+	 * in longer ago than the engine's MPP timeout (`mppTimeoutMs`, 60
+	 * seconds by default), which it looks for every 30 seconds. For a hold
+	 * invoice, one whose record's `hold` is truthy as the engine reads it,
+	 * it is refused, since the engine would keep it on the asset channel
+	 * while the invoice is held. The engine fails it back with
+	 * incorrect_or_unknown_payment_details, which ends the payer's payment:
+	 * a payer's lnd takes that failure as final and does not try again over
+	 * an ordinary channel beside it. While the row of an invoice being
+	 * made stands and no node is bound, it is refused: the engine's invoice
+	 * of its hash cannot be read to tell the two apart. Such an HTLC with
+	 * lnd's no-op record, which would move no bitcoin when it settles, is
+	 * refused.
 	 *
 	 * An HTLC for an invoice made here is refused unless it carries the
 	 * invoiced asset, under the quote the invoice names: Bitcoin never
@@ -1504,7 +1530,44 @@ export class AssetPayments {
 			// An invoice the engine made whose record was never written.
 			invoice = this.adopt(context.paymentHash);
 		}
-		if (!carries && !invoice) return undefined;
+		if (!carries && !invoice) {
+			// Bitcoin over an asset channel for an invoice the engine made
+			// that was not made here and that is not a hold invoice, such as
+			// an ordinary invoice of the node's: taken at what it carries on
+			// the wire, whatever its onion declares, for the engine to judge
+			// against the onion and its invoice as over an ordinary channel.
+			// A part of a payment in parts waits on the channel until its
+			// set is complete or the engine's MPP timeout fails it back.
+			// The engine refuses an HTLC of an asset channel left unanswered.
+			if (
+				context.state.auxiliaryState !== undefined &&
+				context.isFinalHop &&
+				context.invoice
+			) {
+				// lnd settles an HTLC with its no-op record without moving
+				// its bitcoin, where the engine would move it to this side.
+				// Other records the peer adds change nothing.
+				if (context.customRecords.has(LND_NO_OP_RECORD))
+					refuse(
+						BeignetLightningErrorCode.Payment,
+						'an HTLC that would move no bitcoin when it settles is not taken over an asset channel'
+					);
+				// The engine keeps an HTLC of a hold invoice, one whose
+				// record's `hold` is truthy, on its channel until the invoice
+				// is settled or cancelled, so only one for an invoice that is
+				// not a hold invoice is taken. The engine fails a refused one
+				// back with incorrect_or_unknown_payment_details, which ends
+				// the payer's payment: a payer's lnd does not try it again
+				// over an ordinary channel beside this one.
+				if (context.invoice.hold)
+					refuse(
+						BeignetLightningErrorCode.Payment,
+						'an HTLC for a hold invoice is not taken over an asset channel'
+					);
+				return context.wireAmountMsat;
+			}
+			return undefined;
+		}
 		// A part valued before is valued again whatever the service does:
 		// the engine collects a set anew after a restart as its channels
 		// come back, which can be before the service has started.

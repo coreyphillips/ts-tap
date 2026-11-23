@@ -1,3 +1,4 @@
+import * as native from 'beignet/lightning';
 import { expect } from 'chai';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -168,6 +169,32 @@ const carrying = (
 		balances: [{ assetId, amount: units }],
 		rfqId
 	});
+/** The private key of the generator point, which signs the engine's invoices here. */
+const SIGNER = Buffer.from('00'.repeat(31) + '01', 'hex');
+/**
+ * The engine's record of an invoice it made for `paymentHash`, as it passes
+ * one with an HTLC of that hash: here an ordinary invoice of the node.
+ */
+const engineInvoice = (
+	paymentHash = UNKNOWN,
+	hold = false
+): NonNullable<IAuxiliaryIncomingHtlc['invoice']> => ({
+	paymentHash: paymentHash.toString('hex'),
+	bolt11: native.invoice.encode({
+		network: native.invoice.Network.REGTEST,
+		amountMsat: FACE,
+		timestamp: 100,
+		paymentHash,
+		paymentSecret: Buffer.alloc(32, 7),
+		description: 'Bitcoin',
+		expiry: 3600,
+		minFinalCltvExpiry: 18,
+		privateKey: SIGNER
+	}),
+	hold
+});
+/** lnd's no-op record: an HTLC that carries it moves no bitcoin when it settles. */
+const NO_OP = 65544n;
 
 describe('what the engine is told about an incoming HTLC', () => {
 	it('prices the nominal face of 5,000 units at 5,000 satoshis', () => {
@@ -490,5 +517,245 @@ describe('what the engine is told about an incoming HTLC', () => {
 		} finally {
 			restore();
 		}
+	});
+
+	describe('a plain HTLC over an asset channel for an invoice the engine made', () => {
+		/** An HTLC without asset records for the engine's own invoice of an unknown hash. */
+		const plain = (
+			over: Partial<IAuxiliaryIncomingHtlc> = {}
+		): IAuxiliaryIncomingHtlc =>
+			htlc({ paymentHash: UNKNOWN, invoice: engineInvoice(), ...over });
+
+		it('is taken at its wire amount for an ordinary invoice', () => {
+			const { value } = setup();
+			expect(value(plain())).to.equal(354_000n);
+			expect(value(plain({ wireAmountMsat: FACE }))).to.equal(FACE);
+		});
+
+		it('is refused for a hold invoice, which would keep it on the asset channel while held, and left alone for one over an ordinary channel', () => {
+			const { value } = setup();
+			const hold = engineInvoice(UNKNOWN, true);
+			expect(codeOf(() => value(plain({ invoice: hold })))).to.equal(
+				'ERR_BEIGNET_LN_PAYMENT'
+			);
+			expect(value(plain({ invoice: hold, state: ordinaryChannel }))).to.equal(
+				undefined
+			);
+		});
+
+		it('is refused for a hold invoice whose record marks it with any truthy value, as the engine holds one so marked', () => {
+			const { value } = setup();
+			// The engine holds an invoice whose `hold` is truthy, which a host
+			// in JavaScript may set to other values than `true`.
+			for (const mark of [true, 1, 'yes'])
+				expect(
+					codeOf(() =>
+						value(
+							plain({
+								invoice: { ...engineInvoice(UNKNOWN), hold: mark as boolean }
+							})
+						)
+					),
+					`hold: ${JSON.stringify(mark)}`
+				).to.equal('ERR_BEIGNET_LN_PAYMENT');
+		});
+
+		it('is taken at its wire amount when its onion declares more, which the engine then holds against the onion', () => {
+			const { value } = setup();
+			expect(
+				value(
+					plain({
+						wireAmountMsat: 354_000n,
+						hopPayload: { amountToForwardMsat: FACE }
+					})
+				)
+			).to.equal(354_000n);
+		});
+
+		it('is taken at its wire amount while the wallet service is not running, which still refuses what it knows', () => {
+			const { value } = setup({ ready: () => false });
+			expect(value(plain())).to.equal(354_000n);
+			expect(codeOf(() => value(htlc({ customRecords: carrying() })))).to.equal(
+				'ERR_BEIGNET_LN_NOT_READY'
+			);
+		});
+
+		it('takes each part of a payment in parts at its wire amount, whatever total the payment declares', () => {
+			const { value } = setup();
+			const totalMsat = 1_000_000n;
+			expect(
+				value(
+					plain({
+						wireAmountMsat: 600_000n,
+						hopPayload: { amountToForwardMsat: 600_000n, totalMsat }
+					})
+				)
+			).to.equal(600_000n);
+			expect(
+				value(
+					plain({
+						htlcId: 1n,
+						wireAmountMsat: 400_000n,
+						hopPayload: { amountToForwardMsat: 400_000n, totalMsat },
+						acceptedHtlcs: [
+							{
+								channelId: Buffer.alloc(32, 1),
+								htlcId: 0n,
+								amountMsat: 600_000n
+							}
+						]
+					})
+				)
+			).to.equal(400_000n);
+		});
+
+		it('is taken at its wire amount with records of the peer that are none of the asset ones', () => {
+			const { value } = setup();
+			for (const type of [65542n, 65551n, 70_000n])
+				expect(
+					value(
+						plain({
+							customRecords: new Map([[type, Buffer.from('01', 'hex')]])
+						})
+					),
+					`record ${type}`
+				).to.equal(354_000n);
+		});
+
+		it("is refused with lnd's no-op record, which would move no bitcoin when it settles, and left alone with it over an ordinary channel", () => {
+			const { value } = setup();
+			for (const customRecords of [
+				new Map([[NO_OP, Buffer.alloc(0)]]),
+				new Map([
+					[NO_OP, Buffer.alloc(0)],
+					[65551n, Buffer.from('01', 'hex')]
+				])
+			]) {
+				expect(codeOf(() => value(plain({ customRecords })))).to.equal(
+					'ERR_BEIGNET_LN_PAYMENT'
+				);
+				expect(
+					value(plain({ state: ordinaryChannel, customRecords }))
+				).to.equal(undefined);
+			}
+		});
+
+		it('leaves the other HTLCs as it answered them before', () => {
+			const { value } = setup();
+			// Over an ordinary channel, whatever invoice the engine has.
+			for (const invoice of [engineInvoice(), engineInvoice(UNKNOWN, true)])
+				expect(value(plain({ state: ordinaryChannel, invoice }))).to.equal(
+					undefined
+				);
+			// Over an asset channel for a hash the engine has no invoice of, a
+			// keysend among them, whose preimage travels in the onion's records.
+			const keysend = {
+				customRecords: new Map([[5482373484, Buffer.alloc(32, 7)]])
+			} as IAuxiliaryIncomingHtlc['hopPayload'];
+			for (const hopPayload of [{}, keysend])
+				expect(value(htlc({ paymentHash: UNKNOWN, hopPayload }))).to.equal(
+					undefined
+				);
+			// One the engine would forward is no final hop's.
+			expect(value(plain({ isFinalHop: false }))).to.equal(undefined);
+			// One with asset records, by its records.
+			expect(
+				codeOf(() => value(plain({ customRecords: carrying() })))
+			).to.equal('ERR_LIGHTNING_INVALID_INVOICE');
+			expect(
+				value(htlc({ customRecords: carrying(), invoice: engineInvoice(HASH) }))
+			).to.equal(FACE);
+		});
+
+		it("still refuses Bitcoin for an asset invoice's hash, its record kept or gone, though the engine has the invoice", () => {
+			const { value } = setup();
+			for (const state of [assetChannel, ordinaryChannel])
+				for (const over of [
+					{},
+					{ invoice: engineInvoice(HASH, true) },
+					{
+						wireAmountMsat: FACE / 2n,
+						hopPayload: { amountToForwardMsat: FACE / 2n, totalMsat: FACE }
+					}
+				])
+					expect(
+						codeOf(() =>
+							value(htlc({ state, invoice: engineInvoice(HASH), ...over }))
+						)
+					).to.equal('ERR_BEIGNET_LN_PAYMENT');
+			let now = 100n;
+			const made = setup({ now: () => now, invoiceRetentionSeconds: 0 });
+			made.payments.bind(fakeNode() as never);
+			now = 200n;
+			made.payments.reconcileReservations();
+			expect(made.payments.invoices.get(HASH)).to.equal(undefined);
+			for (const state of [assetChannel, ordinaryChannel])
+				expect(
+					codeOf(() =>
+						made.value(htlc({ state, invoice: engineInvoice(HASH) }))
+					)
+				).to.equal('ERR_BEIGNET_LN_INVOICE_EXPIRED');
+			made.payments.close();
+		});
+
+		it('is refused while the rows cannot be read, for an asset invoice or not', () => {
+			const { value, backend } = setup();
+			for (const broken of ['transaction', 'get'] as const) {
+				backend.broken = broken;
+				for (const paymentHash of [HASH, UNKNOWN])
+					expect(
+						codeOf(() =>
+							value(htlc({ paymentHash, invoice: engineInvoice(paymentHash) }))
+						),
+						`${broken}, ${paymentHash === HASH ? 'an asset invoice' : 'not one'}`
+					).to.equal('ERR_LIGHTNING_STORAGE');
+			}
+			backend.broken = undefined;
+			expect(value(htlc({ paymentHash: UNKNOWN }))).to.equal(undefined);
+		});
+
+		it('is taken at its wire amount for a BOLT 12 invoice of the engine while the row of an asset invoice being made stands, which is never matched to that invoice', () => {
+			const { value, payments, backend } = setup();
+			const node = fakeNode();
+			// The engine keeps a BOLT 12 invoice, made for an offer, with an
+			// empty bolt11.
+			node.invoices.set(UNKNOWN.toString('hex'), {
+				bolt11: '',
+				description: 'offer',
+				amountMsat: FACE,
+				preimage: Buffer.alloc(32, 1),
+				bolt12: true
+			});
+			payments.bind(node as never);
+			const offered = plain({
+				invoice: {
+					paymentHash: UNKNOWN.toString('hex'),
+					bolt11: '',
+					bolt12: true
+				} as NonNullable<IAuxiliaryIncomingHtlc['invoice']>
+			});
+			expect(value(offered)).to.equal(354_000n);
+			// The row written before the engine was asked for an asset
+			// invoice, left over when the engine made nothing.
+			const quoteId = '09'.repeat(32);
+			const making = 'ln/tap/channel/v1/invoice-making/' + quoteId;
+			backend.rows.set(
+				making,
+				JSON.stringify({
+					peer: KEY.toString('hex'),
+					quoteId,
+					scid: '00'.repeat(8),
+					asset: { assetId: ASSET.toString('hex') },
+					amount: '250',
+					milliSatoshi: '250000',
+					expiresAt: '1000',
+					rate: { coefficient: '100000000', scale: 0 }
+				})
+			);
+			expect(value(offered)).to.equal(354_000n);
+			expect(value({ ...offered, state: ordinaryChannel })).to.equal(undefined);
+			expect(backend.rows.has(making)).to.equal(true);
+			payments.close();
+		});
 	});
 });

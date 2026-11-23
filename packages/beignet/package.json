@@ -40,7 +40,7 @@
   },
   "homepage": "https://github.com/coreyphillips/ts-tap/blob/main/docs/beignet.md",
   "peerDependencies": {
-    "beignet": ">=0.45.0 <0.46.0",
+    "beignet": ">=0.45.1 <0.46.0",
     "ts-tap": "0.0.1"
   },
   "dependencies": {
@@ -50,7 +50,7 @@
     "bitcoinjs-lib": "6.1.10"
   },
   "devDependencies": {
-    "beignet": "0.45.0",
+    "beignet": "0.45.1",
     "ts-tap": "file:../.."
   }
 }
