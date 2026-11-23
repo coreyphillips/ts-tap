@@ -924,53 +924,31 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				expect(statusOf(made, hash)).to.equal(undefined);
 			});
 
-			it('takes a plain HTLC for an ordinary hold invoice at its wire amount and holds it until it is settled, and another until it is failed back, with nothing moved', async () => {
+			it('refuses a plain HTLC for an ordinary hold invoice over the asset channel, where it would stay while held, and leaves one over the ordinary channel beside it to the engine', async () => {
 				const made = beside();
 				const told = outcomes(made);
 				const kept = ordinaryInvoice(made, 2_000_000n, true);
-				// The engine asks with its record of a hold invoice.
-				const context = made.node.incomingContext(made.channel, {
+				const before = sides(made.channel);
+				expect(() =>
+					made.node.receiveHtlc(made.channel, {
+						paymentHash: kept,
+						wireAmountMsat: 2_000_000n
+					})
+				).to.throw('hold invoice');
+				expect(sides(made.channel)).to.deep.equal(before);
+				expect(statusOf(made, kept)).to.equal(undefined);
+				// Over the ordinary channel it is none of the wallet's business:
+				// the engine holds it as it would with no provider.
+				const context = made.node.incomingContext(made.ordinary, {
 					paymentHash: kept,
 					wireAmountMsat: 2_000_000n,
 					htlcId: 0n
 				});
 				expect(context.invoice).to.include({ hold: true });
 				expect(made.node.hooks!.valueIncomingHtlc!(context as never)).to.equal(
-					2_000_000n
+					undefined
 				);
-				const before = sides(made.channel);
-				const first = made.node.receiveHtlc(made.channel, {
-					paymentHash: kept,
-					wireAmountMsat: 2_000_000n
-				});
-				expect(first.value).to.equal(2_000_000n);
-				// Held: nothing has moved, and nothing is paid yet.
-				expect(sides(made.channel)).to.deep.equal(before);
-				expect(statusOf(made, kept)).to.equal(undefined);
-				made.node.settleReceived(made.channel, first.htlcId);
-				const settled = sides(made.channel);
-				expect(settled).to.deep.equal({
-					...before,
-					localBalanceMsat: before.localBalanceMsat + 2_000_000n,
-					remoteBalanceMsat: before.remoteBalanceMsat - 2_000_000n
-				});
-				expect(statusOf(made, kept)).to.equal(COMPLETED);
-				// Another, held and then failed back, as for a cancelled hold.
-				const cancelled = ordinaryInvoice(made, 3_000_000n, true);
-				const second = made.node.receiveHtlc(made.channel, {
-					paymentHash: cancelled,
-					wireAmountMsat: 3_000_000n
-				});
-				expect(second.value).to.equal(3_000_000n);
-				made.node.failReceivedHtlc(made.channel, second.htlcId);
 				await settle();
-				expect(sides(made.channel)).to.deep.equal(settled);
-				expect(
-					(made.channel.state.htlcs as Map<string, unknown>).has(
-						`received-${second.htlcId}`
-					)
-				).to.equal(false);
-				expect(statusOf(made, cancelled)).to.equal(undefined);
 				expect(told).to.deep.equal([]);
 				expect(invoiceEvents(made)).to.deep.equal([]);
 			});

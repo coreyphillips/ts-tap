@@ -526,12 +526,20 @@ describe('what the engine is told about an incoming HTLC', () => {
 		): IAuxiliaryIncomingHtlc =>
 			htlc({ paymentHash: UNKNOWN, invoice: engineInvoice(), ...over });
 
-		it('is taken at its wire amount, for an ordinary invoice or a hold invoice', () => {
+		it('is taken at its wire amount for an ordinary invoice', () => {
 			const { value } = setup();
 			expect(value(plain())).to.equal(354_000n);
 			expect(value(plain({ wireAmountMsat: FACE }))).to.equal(FACE);
-			expect(value(plain({ invoice: engineInvoice(UNKNOWN, true) }))).to.equal(
-				354_000n
+		});
+
+		it('is refused for a hold invoice, which would keep it on the asset channel while held, and left alone for one over an ordinary channel', () => {
+			const { value } = setup();
+			const hold = engineInvoice(UNKNOWN, true);
+			expect(codeOf(() => value(plain({ invoice: hold })))).to.equal(
+				'ERR_BEIGNET_LN_PAYMENT'
+			);
+			expect(value(plain({ invoice: hold, state: ordinaryChannel }))).to.equal(
+				undefined
 			);
 		});
 
