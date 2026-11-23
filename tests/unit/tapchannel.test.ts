@@ -299,6 +299,216 @@ describe('native asset channel commitments', () => {
 				).to.throw('pays to another key');
 			}
 		});
+	it('recovers each issuance from a historical to_local output through its revocation leaf', async () => {
+		const env = newEnv({ activationHeight: 1 });
+		const mint = async (
+			name: string,
+			amount: bigint,
+			groupKey?: Buffer
+		): Promise<{
+			record: Awaited<ReturnType<Env['minter']['listAssets']>>[number];
+			file: File;
+		}> => {
+			await env.minter.queue({
+				name,
+				type: AssetType.Normal,
+				amount,
+				...(groupKey ? { groupKey } : { newGroup: true })
+			});
+			const batch = await env.minter.finalize({ feeRate: 1 });
+			await env.minter.waitForConfirmation(batch.batchId);
+			const record = (await env.minter.listAssets()).find(
+				(item) => item.name === name
+			)!;
+			const file = decodeFile(
+				await env.minter.exportProof(
+					Buffer.from(record.assetId, 'hex'),
+					Buffer.from(record.scriptKey, 'hex')
+				)
+			);
+			return { record, file };
+		};
+		const first = await mint('recovery issue one', 400n);
+		const group = Buffer.from(first.record.groupKey!, 'hex');
+		const second = await mint('recovery issue two', 600n, group);
+		const byId = new Map(
+			[first, second].map((item) => [item.record.assetId, item])
+		);
+		const context = {
+			activationHeight: 1,
+			chainLookup: env.chain,
+			headerVerifier: env.chain.verifyHeader.bind(env.chain),
+			groupVerifier: async (key: Buffer): Promise<void> => {
+				expect(key).to.deep.equal(group);
+				expect(await env.stores.assets.getGroup(key.toString('hex'))).to.exist;
+			}
+		};
+		const tree = createScriptTree(pub(2), [trueLeaf]);
+		const funding = distributeCoins(
+			[first, second].map((item) => fileLastProof(item.file)),
+			[
+				{
+					type: AllocationType.ToLocal,
+					amount: 1000n,
+					outputIndex: 0,
+					assetVersion: 1,
+					internalKey: tree.internalKey,
+					nonAssetLeaves: tree.leaves,
+					genScriptKey: (id): VOutputScriptKey => ({
+						pubKey: channelFundingScriptKey(id)
+					})
+				}
+			],
+			hrp,
+			true,
+			VPacketVersion.V1
+		);
+		for (const packet of funding) {
+			const owned = byId.get(packet.inputs[0].prevId.id.toString('hex'))!;
+			setInputAsset(packet, 0, fileLastProof(owned.file).asset, {
+				rawKey: toPsbtKeyDescriptor(
+					keyFromRecord(owned.record.scriptKeyDescriptor!)
+				),
+				tweak: Buffer.alloc(0)
+			});
+			prepareOutputAssets(packet);
+			await signVirtualTransaction(packet, env.keys);
+		}
+		const roots = createOutputCommitments(funding, {
+			noSTXOProofs: false,
+			spenderLeaves: true
+		});
+		const template = prepareAnchoringTemplate(funding);
+		template.tx.txOut[0].value = 50000n;
+		for (const packet of funding)
+			updateTaprootOutputKeys(template, packet, roots);
+		await env.wallet.broadcast(template.tx);
+		const block = await env.chain.waitForConfirmation(template.tx);
+		const proofs = funding.map((packet) => {
+			const suffix = createProofSuffix({
+				finalTx: template.tx,
+				template,
+				block,
+				vPkt: packet,
+				outputCommitments: roots,
+				outIndex: 0,
+				noSTXOProofs: false
+			});
+			appendProof(
+				byId.get(assetId(suffix.asset).toString('hex'))!.file,
+				suffix
+			);
+			return suffix;
+		});
+		// A past commitment in this in-memory chain, with its already available
+		// revocation key. The two original issuances share its to_local output.
+		const delayed = pub(3),
+			revocation = pub(8);
+		const revokeScript = Buffer.concat([
+			Buffer.from([32]),
+			delayed.subarray(1),
+			Buffer.from([0x75, 32]),
+			revocation.subarray(1),
+			Buffer.from([0xac])
+		]);
+		const revokeTree = createScriptTree(pub(4), [
+			trueLeaf,
+			{ leafVersion: 0xc0, script: revokeScript }
+		]);
+		const owned = {
+			...allocation(AllocationType.ToLocal, 1000n, 0, 4),
+			splitRoot: true,
+			nonAssetLeaves: revokeTree.leaves,
+			genScriptKey: (): VOutputScriptKey => ({
+				pubKey: Buffer.concat([
+					Buffer.from([2]),
+					revokeTree.taprootKey.subarray(1)
+				])
+			})
+		};
+		const historical = buildCommitment({
+			fundingProofs: proofs,
+			fundingOutpoint: proofOutPoint(proofs[0]),
+			allocations: [owned],
+			chainParamsHrp: hrp,
+			stxo: true,
+			spender: true
+		});
+		await env.wallet.broadcast(historical.template.tx);
+		const confirmed = finalizeCommitmentProofs(
+			historical,
+			historical.template.tx,
+			await env.chain.waitForConfirmation(historical.template.tx)
+		);
+		const sweep = prepareAssetSweep({
+			proofs: confirmed.localAssets.map((out) => out.proof),
+			chainParamsHrp: hrp,
+			internalKey: pub(10),
+			genScriptKey: (id) => ({
+				pubKey:
+					byId.get(id.toString('hex'))!.record.assetId === first.record.assetId
+						? pub(11)
+						: pub(12)
+			}),
+			outputIndex: 0,
+			bitcoinValue: 800n,
+			lockTime: 0n,
+			relativeLockTime: 0n,
+			stxo: true,
+			spender: true
+		});
+		for (const packet of sweep.packets) {
+			const request = virtualSigningRequest(
+				packet,
+				0,
+				revocation,
+				0,
+				revokeScript
+			);
+			const signature = Buffer.from(
+				ecc.signSchnorr(request.sigHash, Buffer.alloc(32, 8), Buffer.alloc(32))
+			);
+			setPacketWitnesses(packet, [
+				[
+					signatureWitness(request, signature),
+					revokeScript,
+					revokeTree.controlBlocks[1]
+				]
+			]);
+		}
+		const claim = commitAssetSweep(sweep);
+		const tx = fakeCommitTx(proofOutPoint(confirmed.localAssets[0].proof), [
+			claim.allocation
+		]);
+		await env.wallet.broadcast(tx);
+		const imported = finalizeAssetSweep(
+			claim,
+			tx,
+			await env.chain.waitForConfirmation(tx)
+		);
+		expect(imported).to.have.length(2);
+		const recovered = new Map<string, bigint>();
+		for (const suffix of imported) {
+			const id = assetId(suffix.asset).toString('hex'),
+				source = byId.get(id)!;
+			appendProof(
+				source.file,
+				confirmed.localAssets.find((out) => out.assetId.toString('hex') === id)!
+					.proof
+			);
+			appendProof(source.file, suffix);
+			const file = decodeFile(encodeFile(source.file));
+			await verifyFile(file, context);
+			recovered.set(id, fileLastProof(file).asset.amount);
+		}
+		expect(recovered).to.deep.equal(
+			new Map([
+				[first.record.assetId, 400n],
+				[second.record.assetId, 600n]
+			])
+		);
+	});
+
 	it('builds asset-specific OP_TRUE trees and index tweaks without private keys', () => {
 		const a = channelFundingScriptTree();
 		const b = channelFundingScriptTree(Buffer.alloc(32, 1));

@@ -40,7 +40,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { promisify } from 'util';
 import { generateMnemonic } from 'beignet';
-import { asset, lightning, proof, tapgarden } from 'ts-tap';
+import { asset, lightning, proof, tapchannelmsg, tapgarden } from 'ts-tap';
 import { unwrap } from '@ts-tap/beignet';
 import { bitcoin, bootstrapChain, makeWallet, mine } from './helpers';
 import {
@@ -323,10 +323,16 @@ const main = async (): Promise<void> => {
 		);
 
 		/** Mints this many units of an asset of this name, in one output. */
-		const mintAsset = async (name: string, amount: bigint): Promise<Buffer> => {
+		const mintAsset = async (
+			name: string,
+			amount: bigint,
+			group: { newGroup?: boolean; groupKey?: Buffer } = {}
+		): Promise<Buffer> => {
+			unwrap(await wallet.refreshWallet({}));
 			await host!.adapter.minter.queue({
 				name,
 				type: asset.AssetType.Normal,
+				...group,
 				amount
 			});
 			const batch = await host!.adapter.minter.finalize({ feeRate: 1 });
@@ -355,26 +361,44 @@ const main = async (): Promise<void> => {
 				for (const entry of proof.decodeFile(history).proofs) {
 					const transition = proof.decodeProof(entry.proofBytes);
 					const outpoint = proof.proofOutPoint(transition);
-					await integratedRpc('insert-proof', {
-						key: {
-							id: {
-								asset_id_str: asset.assetId(transition.asset).toString('hex'),
-								proof_type: asset.isGenesisAsset(transition.asset)
-									? 'PROOF_TYPE_ISSUANCE'
-									: 'PROOF_TYPE_TRANSFER'
-							},
-							leaf_key: {
-								op: {
-									hash_str: Buffer.from(outpoint.hash)
-										.reverse()
-										.toString('hex'),
-									index: outpoint.index
-								},
-								script_key_str: transition.asset.scriptKey.toString('hex')
-							}
+					const key = {
+						id: {
+							...(transition.asset.groupKey
+								? {
+										group_key_str: transition.asset.groupKey.groupPubKey
+											.subarray(1)
+											.toString('hex')
+									}
+								: {
+										asset_id_str: asset
+											.assetId(transition.asset)
+											.toString('hex')
+									}),
+							proof_type: asset.isGenesisAsset(transition.asset)
+								? 'PROOF_TYPE_ISSUANCE'
+								: 'PROOF_TYPE_TRANSFER'
 						},
+						leaf_key: {
+							op: {
+								hash_str: Buffer.from(outpoint.hash).reverse().toString('hex'),
+								index: outpoint.index
+							},
+							script_key_str: transition.asset.scriptKey.toString('hex')
+						}
+					};
+					await integratedRpc('insert-proof', {
+						key,
 						asset_leaf: { proof: entry.proofBytes.toString('base64') }
 					});
+					if (transition.asset.groupKey) {
+						const found = await integratedRpc<{
+							asset_leaf: { proof: string };
+						}>('query-proof', key);
+						assert.deepEqual(
+							Buffer.from(found.asset_leaf.proof, 'base64'),
+							entry.proofBytes
+						);
+					}
 				}
 			}
 		};
@@ -389,18 +413,23 @@ const main = async (): Promise<void> => {
 				result.asset_balances?.[id.toString('hex')]?.balance ?? '0'
 			);
 		};
-		const open = async (id = assetId): Promise<Buffer> => {
-			await publishProvenance(id);
+		const open = async (
+			id = assetId,
+			assets = [{ assetId: id, amount: CHANNEL_UNITS }],
+			groupKey?: Buffer
+		): Promise<Buffer> => {
+			for (const coin of assets) await publishProvenance(coin.assetId);
 			unwrap(await wallet.refreshWallet({}));
 			const opened = await host!.service.openChannel({
 				pendingChannelId: randomBytes(32),
 				peer: remote,
-				assets: [{ assetId: id, amount: CHANNEL_UNITS }],
+				assets,
+				...(groupKey ? { groupKey } : {}),
 				fundingSatoshis: 2_000_000n,
 				pushMsat: 500_000_000n,
 				feeRate: 1,
 				maxFee: 10_000n,
-				timeoutMs: 30000
+				timeoutMs: groupKey ? 120000 : 30000
 			});
 			await until('the funding is broadcast', async () => {
 				const txid = view(host!, opened.channelId)?.fundingTxid;
@@ -483,7 +512,8 @@ const main = async (): Promise<void> => {
 			channelId: Buffer,
 			units: bigint,
 			memo: string,
-			id = assetId
+			id = assetId,
+			groupKey?: Buffer
 		): Promise<void> => {
 			const before = view(host!, channelId)!;
 			// tchrpc.AddInvoiceRequest at the pinned commit: the asset by
@@ -499,14 +529,16 @@ const main = async (): Promise<void> => {
 			const invoice = await integratedRpc<{
 				invoice_result: { payment_request: string };
 			}>('invoice', {
-				asset_id: id.toString('base64'),
+				...(groupKey
+					? { group_key: groupKey.toString('base64') }
+					: { asset_id: id.toString('base64') }),
 				asset_amount: units.toString(),
 				peer_pubkey: nodeKey(),
 				invoice_request: { memo, expiry: '600', private: true }
 			});
 			const priced = await host!.service.quotePayment({
 				invoice: invoice.invoice_result.payment_request,
-				asset: { assetId: id },
+				asset: groupKey ? { groupKey } : { assetId: id },
 				channelId
 			});
 			assert.equal(priced.assetAmount, units);
@@ -996,6 +1028,153 @@ const main = async (): Promise<void> => {
 		);
 		console.log(
 			'7. The wallet refused an ordinary payment to its hold invoice over the asset channel, which then paid and closed together.'
+		);
+		const anchorId = await mintAsset('Interoperability group anchor', 100n, {
+			newGroup: true
+		});
+		const anchor = (await host.adapter.minter.listAssets()).find(
+			(item) => item.assetId === anchorId.toString('hex')
+		)!;
+		const groupKey = Buffer.from(anchor.groupKey!, 'hex');
+		await publishProvenance(anchorId);
+		const grouped: lightning.AssetBalance[] = [];
+		const change = 25n;
+		for (const [index, amount] of [200n, 300n, 500n].entries()) {
+			const id = await mintAsset(
+				`Interoperability issuance ${index}`,
+				amount + change,
+				{ groupKey }
+			);
+			grouped.push({ assetId: id, amount });
+		}
+		const channelId = await open(grouped[0].assetId, grouped, groupKey);
+		const point = (await peerChannel(channelId))?.channel_point;
+		assert(point);
+		await payPeer(
+			channelId,
+			650n,
+			'Several issuances of one group',
+			grouped[0].assetId,
+			groupKey
+		);
+		const settled = view(host, channelId)!;
+		assert.deepEqual(settled.groupKey, groupKey);
+		assert.equal(settled.localAssetBalance, 350n);
+		assert.equal(settled.remoteAssetBalance, 650n);
+		const proposals = new Map<string, tapchannelmsg.Commitment>();
+		const provider = host.host.attachment.auxiliaryChannels.provider;
+		const build = provider.buildClose.bind(provider);
+		provider.buildClose = (ctx): ReturnType<typeof build> => {
+			const built = build(ctx);
+			if (ctx.state.channelId?.equals(channelId)) {
+				const proposal = tapchannelmsg.decodeCommitment(built.customData);
+				const tx = [...proposal.localAssets, ...proposal.remoteAssets][0].proof
+					.anchorTx;
+				proposals.set(
+					Buffer.from(proof.txid(tx)).reverse().toString('hex'),
+					proposal
+				);
+			}
+			return built;
+		};
+		await host.service.closeChannel({ channelId });
+		let closedGroup: PeerClosed | undefined;
+		await until(
+			'the upstream peer confirms the agreed group close',
+			async () => {
+				await mine(1);
+				closedGroup = await peerClosed(point);
+				return !!closedGroup?.closing_tx_hash;
+			},
+			300000
+		);
+		const agreed = proposals.get(closedGroup!.closing_tx_hash!);
+		assert(
+			agreed,
+			'the confirmed upstream close differs from every wallet proposal'
+		);
+		const units = (outputs: tapchannelmsg.AssetOutput[], id: Buffer): bigint =>
+			outputs
+				.filter((out) => out.assetId.equals(id))
+				.reduce((total, out) => total + out.amount, 0n);
+		for (const { assetId: id, amount } of grouped) {
+			const own = units(agreed.localAssets, id),
+				peer = units(agreed.remoteAssets, id);
+			assert.equal(own + peer, amount);
+			await until(
+				'the grouped close returns each agreed issuance',
+				async () => {
+					await mine(1);
+					await host!.service.resume();
+					await host!.service.recovery.resume(channelId);
+					return (
+						(await assetBalance(host!, id)) === own + change &&
+						(await remoteBalance(id)) === peer
+					);
+				},
+				300000
+			);
+			for (const record of await host.adapter.freighter.listAssets()) {
+				if (
+					record.assetId !== id.toString('hex') ||
+					record.spent ||
+					record.watchOnly
+				)
+					continue;
+				const file: Buffer = await host.adapter.freighter.exportProof(
+					id,
+					Buffer.from(record.scriptKey, 'hex'),
+					record.anchorOutPoint
+				);
+				assert.equal(
+					(
+						await integratedRpc<{ valid: boolean }>('verify-proof', {
+							raw_proof_file: file.toString('base64')
+						})
+					).valid,
+					true
+				);
+			}
+			const list = await integratedRpc<{
+				assets?: {
+					asset_genesis: { asset_id: string };
+					script_key: string;
+					amount: string;
+					is_spent?: boolean;
+				}[];
+			}>('assets', {});
+			let peerProofUnits = 0n;
+			for (const coin of list.assets ?? []) {
+				if (
+					coin.is_spent ||
+					!Buffer.from(coin.asset_genesis.asset_id, 'base64').equals(id)
+				)
+					continue;
+				const { raw_proof_file } = await integratedRpc<{
+					raw_proof_file: string;
+				}>('export-proof', {
+					asset_id: coin.asset_genesis.asset_id,
+					script_key: coin.script_key
+				});
+				assert.equal(
+					(
+						await integratedRpc<{ valid: boolean }>('verify-proof', {
+							raw_proof_file
+						})
+					).valid,
+					true
+				);
+				const last = proof.fileLastProof(
+					proof.decodeFile(Buffer.from(raw_proof_file, 'base64'))
+				);
+				assert.deepEqual(asset.assetId(last.asset), id);
+				assert.equal(last.asset.amount, BigInt(coin.amount));
+				peerProofUnits += last.asset.amount;
+			}
+			assert.equal(peerProofUnits, peer);
+		}
+		console.log(
+			'8. The peer and wallet closed a three-issuance group channel and verified the per-ID receipts.'
 		);
 	} finally {
 		if (host) stopHost(host);

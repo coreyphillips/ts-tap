@@ -1,8 +1,16 @@
 import { expect } from 'chai';
+import distributionVectors from '../fixtures/distribute-coins-go.json';
+import { sortAllocations } from '../../src/tapchannel';
 import allocationProofVectors from '../fixtures/allocation-tapscript-go.json';
 import channelAllocationVectors from '../fixtures/channel-allocation-go.json';
 import { BranchNode } from '../../src/mssmt';
-import { AssetType, assetId, copyAsset } from '../../src/asset';
+import {
+	AssetType,
+	assetId,
+	copyAsset,
+	assetCommitmentKey,
+	tapCommitmentKey
+} from '../../src/asset';
 import { newAddress, TapHrp } from '../../src/address';
 import {
 	preimageFromLeaf,
@@ -33,6 +41,7 @@ import {
 	type FundingInput,
 	AllocationErrorCode,
 	AllocationType,
+	assetSortForInputs,
 	allocationAuxLeaf,
 	allocationFinalPkScript,
 	allocationMatchesOutput,
@@ -173,6 +182,171 @@ describe('allocation and input funding', () => {
 		};
 		return { env, file, p, input };
 	};
+
+	describe('reference distribution across issuances', () => {
+		const proofs = new Map<string, ReturnType<typeof fileLastProof>>();
+		let key: Buffer;
+		before(async () => {
+			const { env, p } = await minted(1);
+			key = (await env.keys.deriveNextKey(212)).pubKey;
+			const issuances = Array.from({ length: 5 }, (_, i) => ({
+				...p.asset,
+				genesis: { ...p.asset.genesis, tag: `distribution-${i}` },
+				groupKey: { groupPubKey: key }
+			})).sort((a, b) => Buffer.compare(assetId(a), assetId(b)));
+			for (const [i, issuance] of issuances.entries()) {
+				for (const n of i < 3 ? [1, 2, 3] : [1]) {
+					const amount = BigInt(i < 3 ? 100 * 10 ** i * n : 25000);
+					const scriptKey = (await env.keys.deriveNextKey(212)).pubKey;
+					const coin = { ...issuance, amount, scriptKey };
+					const tree = TapCommitment.fromAssets(undefined, [coin]);
+					const inclusion = tree.proof(
+						tapCommitmentKey(coin),
+						assetCommitmentKey(coin)
+					);
+					const anchorKey = taprootOutputKey(
+						p.inclusionProof.internalKey,
+						tree.tapscriptRoot()
+					);
+					proofs.set(`${i + 1}.${n}`, {
+						...p,
+						asset: coin,
+						anchorTx: {
+							...p.anchorTx,
+							txOut: [
+								{
+									value: 1000n,
+									pkScript: Buffer.concat([
+										Buffer.from([0x51, 32]),
+										anchorKey.subarray(1)
+									])
+								}
+							]
+						},
+						inclusionProof: {
+							...p.inclusionProof,
+							outputIndex: 0,
+							commitmentProof: {
+								proof: inclusion.proof,
+								stxoProofs: new Map(),
+								spenderProofs: new Map(),
+								unknownOddTypes: []
+							}
+						}
+					});
+				}
+			}
+		});
+
+		for (const vector of distributionVectors.cases) {
+			it(vector.name, () => {
+				const allocations = vector.allocations.map((item) => ({
+					type: AllocationType[item.type as keyof typeof AllocationType],
+					amount: BigInt(item.amount),
+					splitRoot: item.split,
+					outputIndex: item.index,
+					genScriptKey: staticScriptKeyGen({ pubKey: key })
+				}));
+				for (const order of [vector.inputs, [...vector.inputs].reverse()]) {
+					const packets = distributeCoins(
+						order.map((name) => proofs.get(name)!),
+						allocations,
+						TapHrp.regtest,
+						vector.interactive,
+						vector.version
+					);
+					expect(packets).to.have.length(vector.packets.length);
+					for (const [index, expected] of vector.packets.entries()) {
+						const packet = packets[index];
+						expect(packet.version).to.equal(vector.version);
+						expect(
+							packet.inputs.map((input) => [
+								input.prevId.id,
+								input.prevId.scriptKey
+							])
+						).to.deep.equal(
+							expected.inputs.map((name) => {
+								const coin = proofs.get(name)!.asset;
+								return [assetId(coin), coin.scriptKey];
+							})
+						);
+						expect(
+							packet.outputs.map((output) => ({
+								amount: Number(output.amount),
+								index: output.anchorOutputIndex,
+								type: output.type,
+								interactive: output.interactive,
+								key: output.scriptKey.pubKey
+							}))
+						).to.deep.equal(
+							expected.outputs.map((output) => ({
+								...output,
+								type:
+									output.type === 'split'
+										? VOutputType.SplitRoot
+										: VOutputType.Simple,
+								key
+							}))
+						);
+					}
+				}
+			});
+		}
+
+		it('orders equal amounts by compressed script key after descending amount', () => {
+			const first = proofs.get('1.1')!.asset;
+			const before = Buffer.from(
+				'029191ec924fb3c6bbd0d264d0b3cf97fcb2fc1eb5737184e7e17e35c6609ee853',
+				'hex'
+			);
+			const after = Buffer.from(
+				'03a15fd6e1fded33270ae01183dfc8f8edd1274644b7d014ac5ab576fbf8328b05',
+				'hex'
+			);
+			const small = { ...first, amount: 50n, scriptKey: before };
+			const same = { ...first, amount: 100n, scriptKey: after };
+			const earlier = { ...first, amount: 100n, scriptKey: before };
+			expect([small, same, earlier].sort(assetSortForInputs)).to.deep.equal([
+				earlier,
+				same,
+				small
+			]);
+			expect(distributeCoins.bind(undefined, [], [], TapHrp.regtest, true, 0))
+				.to.throw()
+				.with.property('code', AllocationErrorCode.MissingInputs);
+		});
+
+		it('orders Bitcoin amounts, original output keys, CLTVs and directional HTLC indices', () => {
+			// Lightning Labs taproot-assets tapsend/allocation_sort_test.go, TestInPlaceAllocationSort.
+			const rows: [number, string, number, number][] = [
+				[2000, 'b', 300, 0],
+				[3000, 'a', 100, 0],
+				[1000, 'a', 200, 0],
+				[1000, 'b', 100, 0],
+				[1000, 'b', 100, 1],
+				[1000, 'b', 100, 9],
+				[1000, 'b', 100, 3],
+				[1000, 'a', 100, 0]
+			];
+			const allocations = rows.map(([value, pubkey, cltv, htlc], index) => ({
+				type: AllocationType.ToLocal,
+				amount: BigInt(index + 1),
+				outputIndex: 99,
+				btcAmount: BigInt(value),
+				sortTaprootKeyBytes: Buffer.from(pubkey),
+				sortCltv: cltv,
+				htlcIndex: BigInt(htlc)
+			}));
+			const expected = [7, 2, 3, 4, 6, 5, 0, 1].map(
+				(index) => allocations[index]
+			);
+			sortAllocations(allocations);
+			expect(allocations).to.deep.equal(expected);
+			expect(allocations.map((item) => item.outputIndex)).to.deep.equal([
+				0, 1, 2, 3, 4, 5, 6, 7
+			]);
+		});
+	});
 
 	for (const version of [0, 1, 2]) {
 		it(`funds, signs and verifies a partial V${version} address send and its change`, async () => {
