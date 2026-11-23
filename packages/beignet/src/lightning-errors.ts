@@ -136,10 +136,10 @@ export const BeignetLightningErrorCode = {
 	 */
 	FundingInputs: 'ERR_BEIGNET_LN_FUNDING_INPUTS',
 	/**
-	 * The assets asked for cannot be one channel: units of more than one
-	 * asset ID, a collectible, or a group named that the asset is not of.
-	 * Said before anything is derived, reserved or funded; a peer's proposal
-	 * of such a channel is turned down before the wallet's policy is asked.
+	 * The channel requires one to three distinct fungible asset IDs. Multiple
+	 * issuances must share an authenticated group, and a group named in the
+	 * request must match every issuance. The wallet checks this before it
+	 * derives keys, reserves inputs or funds the channel.
 	 */
 	ChannelAssets: 'ERR_BEIGNET_LN_CHANNEL_ASSETS',
 	/**

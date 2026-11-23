@@ -33,9 +33,22 @@ import { join } from 'path';
 import { generateMnemonic, type Wallet } from 'beignet';
 import * as native from 'beignet/lightning';
 import { address, networks, Transaction } from 'bitcoinjs-lib';
-import { asset, lightning, proof, rfq, tapfreighter, tapgarden } from 'ts-tap';
+import {
+	asset,
+	lightning,
+	proof,
+	rfq,
+	tapchannel,
+	tapchannelmsg,
+	tappsbt,
+	tapfreighter,
+	tapgarden
+} from 'ts-tap';
+import { prepareUpstreamCommitmentImport } from '../packages/beignet/src/lightning-upstream-recovery';
 import { unwrap, type BeignetAdapter } from '@ts-tap/beignet';
 import {
+	assetLightningBackup,
+	restoreAssetLightningBackup,
 	assetLightningSupport,
 	createAssetLightningHost,
 	lightningStore,
@@ -62,6 +75,11 @@ interface RawChannel {
 	getFullState(): {
 		htlcs: Map<string, { auxiliaryAmount?: bigint; state: unknown }>;
 		needsCommitment?: boolean;
+		localCommitmentNumber: bigint;
+		auxiliaryState?: {
+			channelData: Buffer;
+			localCommitments: Map<bigint, { customData: Buffer }>;
+		};
 	};
 	isAwaitingRemoteRevocation(): boolean;
 	/** What the channel can send now, as the node's sender caps it. */
@@ -201,6 +219,7 @@ export interface Host {
 	/** The rows of the host, in the node's database: read by step 12. */
 	store: ReturnType<typeof lightningStore>;
 	service: Service;
+	startService(): Service;
 	destination: Buffer;
 	listeningPort?: number;
 }
@@ -307,6 +326,98 @@ const provenance = async (p: proof.Proof): Promise<proof.File> => {
 	throw new Error('The peer funding input provenance is unavailable');
 };
 
+interface FundingObservation {
+	pending: string;
+	receiver: string;
+	group: string;
+	inputs: Set<string>;
+	groupLookups: string[];
+	initiatorStarted?: number;
+	initiatorSigned?: number;
+	receiverStarted?: number;
+	receiverVerified?: number;
+	receiverWait?: number;
+	receiverWaitLimit?: number;
+	acceptedInputs?: string[];
+	admittedAt?: number;
+	receiverHookDuration?: number;
+	firstHistory?: number;
+	close?: {
+		channel: string;
+		proposals: Map<
+			string,
+			Map<string, { outputs: string[]; commitment: tapchannelmsg.Commitment }>
+		>;
+	};
+}
+let observed: FundingObservation | undefined;
+
+/** Observe normal hook calls before the node captures them in its configuration. */
+const observeFunding = (name: string, host: AssetLightningHost): void => {
+	const hooks = host.attachment.auxiliaryChannels;
+	const { beforeAccept, beforeFundingCreated, onAccepted, onFundingSigned } =
+		hooks;
+	hooks.beforeAccept = async (channel, peer): Promise<void> => {
+		const sample = observed;
+		if (
+			sample?.pending ===
+			channel.getFullState().temporaryChannelId.toString('hex')
+		)
+			sample.receiverStarted = performance.now();
+		await beforeAccept!(channel, peer);
+	};
+	hooks.beforeFundingCreated = async (channel, peer): Promise<void> => {
+		const sample = observed;
+		const start = performance.now();
+		await beforeFundingCreated!(channel, peer);
+		if (
+			sample?.pending ===
+			channel.getFullState().temporaryChannelId.toString('hex')
+		) {
+			sample.receiverVerified = performance.now();
+			sample.receiverHookDuration = sample.receiverVerified - start;
+		}
+	};
+	hooks.onAccepted = (channel, peer): void => {
+		const sample = observed;
+		if (
+			sample?.pending ===
+			channel.getFullState().temporaryChannelId.toString('hex')
+		)
+			sample.initiatorStarted = performance.now();
+		onAccepted?.(channel, peer);
+	};
+	hooks.onFundingSigned = (context): void => {
+		const sample = observed;
+		if (
+			sample?.pending === context.temporaryChannelId.toString('hex') &&
+			name !== sample.receiver
+		)
+			sample.initiatorSigned = performance.now();
+		onFundingSigned?.(context);
+	};
+	const build = hooks.provider.buildClose.bind(hooks.provider);
+	hooks.provider.buildClose = (context): ReturnType<typeof build> => {
+		const proposal = build(context);
+		const close = observed?.close;
+		if (close && close.channel === context.state.channelId?.toString('hex')) {
+			const commitment = tapchannelmsg.decodeCommitment(proposal.customData);
+			const tx = [...commitment.localAssets, ...commitment.remoteAssets][0]
+				.proof.anchorTx;
+			const txid = Buffer.from(proof.txid(tx)).reverse().toString('hex');
+			const byTx = close.proposals.get(name) ?? new Map();
+			byTx.set(txid, {
+				outputs: tx.txOut.map(
+					(out) => `${out.value}:${out.pkScript.toString('hex')}`
+				),
+				commitment
+			});
+			close.proposals.set(name, byTx);
+		}
+		return proposal;
+	};
+};
+
 /**
  * Builds the node of a wallet over its database, with the asset Lightning
  * host attached, and starts the service. Called again over the same
@@ -370,6 +481,7 @@ export const startHost = async (
 		fixedOutputFees: host.attachment.fixedOutputFees
 	});
 	providers.set(name, fundingProvider);
+	observeFunding(name, host);
 	const config: Record<string, unknown> = {
 		network: native.invoice.Network.REGTEST,
 		chainHashes: [native.channel.REGTEST_CHAIN_HASH],
@@ -398,20 +510,82 @@ export const startHost = async (
 		`${name} chain initialization`,
 		() => node.getCurrentBlockHeight() > 0
 	);
-	const service = host.start(adapter, {
-		fetchProvenance: provenance,
-		acceptIncoming: (proposal) =>
-			(extra.accepts?.(proposal.peer.toString('hex')) ??
-				hosts.some(
-					(other) => other.node.getNodeId() === proposal.peer.toString('hex')
-				)) &&
-			proposal.assets.every((balance) => balance.amount <= CHANNEL_UNITS),
-		...(extra.primary ? { forwarding: true, primary: extra.primary } : {}),
-		onEvent: (event) => extra.onEvent?.(event),
-		onError: noted(name)
-	});
+	const startService = (): Service => {
+		const service = host.start(adapter, {
+			fetchProvenance: async (p) => {
+				const sample = observed;
+				if (
+					sample &&
+					sample.receiver === name &&
+					p.asset.groupKey?.groupPubKey.toString('hex') === sample.group
+				) {
+					sample.firstHistory ??= performance.now();
+					const history = await provenance(p);
+					sample.inputs.add(asset.assetId(p.asset).toString('hex'));
+					return history;
+				}
+				return provenance(p);
+			},
+			...(extra.publish !== false
+				? {
+						groupProofResolver: async (key: string): Promise<Buffer> => {
+							if (observed?.receiver === name) observed.groupLookups.push(key);
+							return adapter.courier(COURIER_URI).receiveGroupProof(key);
+						}
+					}
+				: {}),
+			acceptIncoming: (proposal) => {
+				const sample = observed;
+				if (
+					sample &&
+					sample.receiver === name &&
+					sample.pending === proposal.pendingChannelId.toString('hex')
+				) {
+					sample.admittedAt = performance.now();
+					sample.acceptedInputs = [...sample.inputs].sort();
+				}
+				return (
+					(extra.accepts?.(proposal.peer.toString('hex')) ??
+						hosts.some(
+							(other) =>
+								other.node.getNodeId() === proposal.peer.toString('hex')
+						)) &&
+					proposal.assets.every((balance) => balance.amount <= CHANNEL_UNITS)
+				);
+			},
+			...(extra.primary ? { forwarding: true, primary: extra.primary } : {}),
+			onEvent: (event) => extra.onEvent?.(event),
+			onError: noted(name)
+		});
+		const funding = (
+			service as unknown as { funding: lightning.FundingController }
+		).funding;
+		const wait = funding.waitForPhase.bind(funding);
+		funding.waitForPhase = async (
+			id,
+			targets,
+			timeout
+		): Promise<lightning.FundingSnapshot> => {
+			const sample = observed;
+			const start = performance.now();
+			const snapshot = await wait(id, targets, timeout);
+			if (
+				sample &&
+				name === sample.receiver &&
+				id.toString('hex') === sample.pending &&
+				timeout === 115000
+			) {
+				sample.receiverWait = performance.now() - start;
+				sample.receiverWaitLimit = timeout;
+			}
+			return snapshot;
+		};
+		return service;
+	};
+	const service = startService();
 	await service.resume();
 	return {
+		startService,
 		name,
 		mnemonic,
 		wallet,
@@ -870,18 +1044,31 @@ const open = async (
 	assetId: Buffer,
 	// The Bitcoin of the channel and how much of it starts on the peer's
 	// side, and the units it is funded with.
-	terms: { fundingSatoshis?: bigint; pushMsat?: bigint; units?: bigint } = {}
-): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> => {
+	terms: {
+		fundingSatoshis?: bigint;
+		pushMsat?: bigint;
+		units?: bigint;
+		assets?: lightning.AssetBalance[];
+		groupKey?: Buffer;
+		pendingChannelId?: Buffer;
+	} = {}
+): Promise<{
+	pendingChannelId: Buffer;
+	channelId: Buffer;
+	request: Parameters<Service['openChannel']>[0];
+}> => {
 	unwrap(await left.wallet.refreshWallet({}));
-	const opened = await left.service.openChannel({
-		pendingChannelId: randomBytes(32),
+	const request = {
+		pendingChannelId: terms.pendingChannelId ?? randomBytes(32),
 		peer: nodeKey(right),
-		assets: [{ assetId, amount: terms.units ?? CHANNEL_UNITS }],
+		assets: terms.assets ?? [{ assetId, amount: terms.units ?? CHANNEL_UNITS }],
+		...(terms.groupKey ? { groupKey: terms.groupKey } : {}),
 		fundingSatoshis: terms.fundingSatoshis ?? 2_000_000n,
 		pushMsat: terms.pushMsat ?? 500_000_000n,
 		feeRate: 1,
 		maxFee: 10_000n
-	});
+	};
+	const opened = await left.service.openChannel(request);
 	// The node was shown the funding transaction without a witness and
 	// publishes nothing of it: this wallet does, once the peer has signed.
 	await until('asset funding broadcast', async () => {
@@ -906,7 +1093,7 @@ const open = async (
 		() =>
 			[left, right].map((host) => stateOf(host, opened.channelId)).join('\n')
 	);
-	return opened;
+	return { ...opened, request };
 };
 
 /** One asset payment from an invoice of `to`, settled. Returns its payment hash. */
@@ -2357,6 +2544,590 @@ export const check = (): boolean => {
 	return support.supported;
 };
 
+const unitsOf = (
+	outputs: readonly tapchannelmsg.AssetOutput[],
+	id: Buffer
+): bigint =>
+	outputs
+		.filter((item) => item.assetId.equals(id))
+		.reduce((sum, item) => sum + item.amount, 0n);
+
+const localCommitment = (
+	host: Host,
+	channelId: Buffer
+): tapchannelmsg.Commitment => {
+	const state = host.node.getRawChannel(channelId)!.getFullState();
+	const signed = state.auxiliaryState!.localCommitments.get(
+		state.localCommitmentNumber
+	);
+	assert(signed, `${host.name} has no current local asset commitment`);
+	return tapchannelmsg.decodeCommitment(signed.customData);
+};
+
+/** Check the import request and complete files for a confirmed grouped force close. */
+const groupedUpstreamImport = async (
+	host: Host,
+	state: Parameters<typeof prepareUpstreamCommitmentImport>[0]['state'],
+	fundingOutpoint: asset.OutPoint,
+	assets: readonly lightning.AssetBalance[],
+	signed: tapchannelmsg.Commitment
+): Promise<void> => {
+	let transaction: proof.MsgTx | undefined;
+	await until('the grouped commitment is confirmed', async () => {
+		await mine(1);
+		const spend = await host.adapter.chain.spender(fundingOutpoint);
+		if (spend && spend.height > 0) transaction = spend.transaction;
+		return !!transaction;
+	});
+	const confirmed = transaction!;
+	const point =
+		Buffer.from(fundingOutpoint.hash).reverse().toString('hex') +
+		':' +
+		fundingOutpoint.index;
+	const histories = new Map<string, proof.File>();
+	for (const { assetId } of assets) {
+		const bytes = await host.adapter.freighter.exportProof(
+			assetId,
+			tapchannel.channelFundingScriptKey(assetId),
+			point
+		);
+		histories.set(assetId.toString('hex'), proof.decodeFile(bytes));
+	}
+	const verifier = host.adapter.freighter.verifierContext();
+	const tx = Transaction.fromBuffer(proof.encodeTx(confirmed));
+	const imported = await prepareUpstreamCommitmentImport({
+		state,
+		transaction: tx,
+		fundingProofs: [...histories.values()],
+		block: await host.adapter.chain.waitForConfirmation(confirmed),
+		verifier,
+		chainParamsHrp: 'taprt'
+	});
+	assert.equal(imported.transactionId, tx.getId());
+	assert.equal(imported.request.skip_anchor_tx_broadcast, true);
+	const expected = [
+		...signed.localAssets,
+		...signed.remoteAssets,
+		...[...signed.outgoingHtlcAssets.values()].flat(),
+		...[...signed.incomingHtlcAssets.values()].flat()
+	];
+	const outputKey = (
+		id: Buffer,
+		index: number,
+		script: Buffer,
+		amount: bigint
+	): string =>
+		[id.toString('hex'), index, script.toString('hex'), amount].join('/');
+	const expectedOutputs = expected
+		.map((out) =>
+			outputKey(
+				out.assetId,
+				out.proof.inclusionProof.outputIndex,
+				out.proof.asset.scriptKey,
+				out.amount
+			)
+		)
+		.sort();
+	const packetIds: string[] = [],
+		packetOutputs: string[] = [];
+	for (const encoded of imported.request.virtual_psbts) {
+		const packet = tappsbt.decodePacket(Buffer.from(encoded, 'base64'));
+		assert.equal(packet.inputs.length, 1);
+		const prev = packet.inputs[0].prevId;
+		assert.deepEqual(prev.outPoint, fundingOutpoint);
+		assert.deepEqual(
+			prev.scriptKey,
+			tapchannel.channelFundingScriptKey(prev.id)
+		);
+		tapchannel.validatePacketWitnesses(packet);
+		packetIds.push(prev.id.toString('hex'));
+		for (const out of packet.outputs)
+			packetOutputs.push(
+				outputKey(
+					prev.id,
+					out.anchorOutputIndex,
+					out.scriptKey.pubKey,
+					out.amount
+				)
+			);
+	}
+	assert.deepEqual(packetIds.sort(), [...histories.keys()].sort());
+	assert.deepEqual(packetOutputs.sort(), expectedOutputs);
+	const provenOutputs: string[] = [];
+	for (const file of imported.proofFiles) {
+		const proven = await proof.verifyFile(file, verifier);
+		const id = asset.assetId(proven.asset);
+		assert.deepEqual(proven.outPoint.hash, proof.txid(confirmed));
+		const history = histories.get(id.toString('hex'))!;
+		assert.deepEqual(
+			file.proofs.slice(0, -1).map((entry) => entry.proofBytes),
+			history.proofs.map((entry) => entry.proofBytes)
+		);
+		provenOutputs.push(
+			outputKey(
+				id,
+				proven.outputIndex,
+				proven.asset.scriptKey,
+				proven.asset.amount
+			)
+		);
+	}
+	assert.deepEqual(provenOutputs.sort(), expectedOutputs);
+};
+
+/** Capture the matching on-chain wallet records and the extension backup before closing. */
+const snapshotGroupWallet = async (
+	host: Host,
+	group: string
+): Promise<{
+	backup: ReturnType<typeof assetLightningBackup>;
+	stores: tapfreighter.FreighterStores;
+}> => {
+	const backup = assetLightningBackup(host.store);
+	const stores = tapfreighter.memoryFreighterStores();
+	const authority = await host.adapter.stores.assets.getGroup(group);
+	if (authority) await stores.assets.putGroup(authority);
+	for (const record of await host.adapter.stores.assets.listAssets({
+		groupKey: group
+	})) {
+		await stores.assets.putAsset({ ...record });
+		const file = await host.adapter.stores.proofs.getProofFile(
+			record.assetId,
+			record.scriptKey,
+			record.anchorOutPoint
+		);
+		if (file)
+			await stores.proofs.putProofFile(
+				record.assetId,
+				record.scriptKey,
+				Buffer.from(file),
+				record.anchorOutPoint
+			);
+	}
+	return { backup, stores };
+};
+
+const restoreGroupWallet = async (
+	host: Host,
+	channelId: Buffer,
+	snapshot: Awaited<ReturnType<typeof snapshotGroupWallet>>,
+	assets: readonly lightning.AssetBalance[],
+	expected: readonly bigint[]
+): Promise<void> => {
+	const store = new lightning.MemoryLightningStore();
+	restoreAssetLightningBackup(store, snapshot.backup);
+	assert.deepEqual(assetLightningBackup(store), snapshot.backup);
+	const adapter = connectAdapter(
+		host.wallet,
+		snapshot.stores,
+		host.adapter.keyIndexes
+	);
+	const restoredHost = createAssetLightningHost({ store, hrp: 'taprt' });
+	// The matching engine retains the confirmed close and sweep transactions.
+	// Give the fresh service exclusive access to it for this recovery.
+	host.service.close();
+	try {
+		restoredHost.attachment.bind(host.node);
+		const service = restoredHost.start(adapter, {
+			fetchProvenance: provenance,
+			groupProofResolver: (key) =>
+				adapter.courier(COURIER_URI).receiveGroupProof(key)
+		});
+		const restored = { ...host, service, adapter };
+		const receipts = async (): Promise<string[]> =>
+			(await adapter.freighter.listAssets())
+				.filter(
+					(coin) =>
+						!coin.spent &&
+						!coin.watchOnly &&
+						assets.some((out) => out.assetId.toString('hex') === coin.assetId)
+				)
+				.map((coin) =>
+					[coin.assetId, coin.scriptKey, coin.anchorOutPoint, coin.amount].join(
+						'/'
+					)
+				)
+				.sort();
+		const before = await receipts();
+		await until(
+			'the restored service imports its grouped receipts',
+			async () => {
+				const reports = await service.recovery.resume(channelId);
+				for (const report of reports) assert.deepEqual(report.errors, []);
+				const actual = await Promise.all(
+					assets.map((out) => assetBalance(restored, out.assetId))
+				);
+				return actual.every((value, index) => value === expected[index]);
+			},
+			120000
+		);
+		const after = await receipts();
+		assert(
+			after.some((row) => !before.includes(row)),
+			'the fresh wallet imported no grouped receipt'
+		);
+		const again = await service.recovery.resume(channelId);
+		for (const report of again) assert.deepEqual(report.errors, []);
+		assert.deepEqual(await receipts(), after);
+		for (const [i, { assetId }] of assets.entries())
+			assert.equal(
+				(await verifiedByTapd(restored, assetId)) > 0,
+				expected[i] > 0n
+			);
+	} finally {
+		restoredHost.close();
+		host.service = host.startService();
+	}
+};
+
+const mixedStep = async (
+	left: Host,
+	right: Host,
+	count: number
+): Promise<void> => {
+	const name = `Channel group with ${count} reissues`;
+	const mint = async (): Promise<void> => {
+		const batch = await left.adapter.minter.finalize({ feeRate: 1 });
+		await mine();
+		const confirmed = await left.adapter.minter.waitForConfirmation(
+			batch.batchId
+		);
+		assert.equal(confirmed.state, tapgarden.BatchState.Finalized);
+	};
+	unwrap(await left.wallet.refreshWallet({}));
+	await left.adapter.minter.queue({
+		name,
+		type: asset.AssetType.Normal,
+		amount: 100n,
+		newGroup: true
+	});
+	await mint();
+	const anchor = (await left.adapter.minter.listAssets()).find(
+		(owned) => owned.name === name
+	)!;
+	const groupKey = Buffer.from(anchor.groupKey!, 'hex');
+	const amounts = count === 3 ? [200n, 300n, 500n] : [440n, 560n];
+	const change = 25n;
+	unwrap(await left.wallet.refreshWallet({}));
+	for (const [index, amount] of amounts.entries()) {
+		await left.adapter.minter.queue({
+			name: `${name} issuance ${index}`,
+			type: asset.AssetType.Normal,
+			amount: amount + change,
+			groupKey
+		});
+	}
+	await mint();
+	const coins = await left.adapter.minter.listAssets();
+	const assets = amounts.map((amount, index) => {
+		const coin = coins.find(
+			(owned) => owned.name === `${name} issuance ${index}`
+		)!;
+		assert.equal(coin.groupKey, anchor.groupKey);
+		return { assetId: Buffer.from(coin.assetId, 'hex'), amount };
+	});
+	assert.equal(
+		new Set(assets.map((out) => out.assetId.toString('hex'))).size,
+		count
+	);
+	const pendingChannelId = randomBytes(32);
+	const sample: FundingObservation = {
+		pending: pendingChannelId.toString('hex'),
+		receiver: right.name,
+		group: groupKey.toString('hex'),
+		inputs: new Set(),
+		groupLookups: []
+	};
+	observed = sample;
+	try {
+		const { channelId, request } = await open(left, right, assets[0].assetId, {
+			assets,
+			groupKey,
+			pendingChannelId
+		});
+		assert.deepEqual(
+			[...sample.inputs].sort(),
+			assets.map((out) => out.assetId.toString('hex')).sort()
+		);
+		assert(
+			sample.groupLookups.includes(sample.group),
+			'the fresh receiver did not resolve the group anchor'
+		);
+		for (const [phase, ms, limit] of [
+			[
+				'initiator signing',
+				sample.initiatorSigned! - sample.initiatorStarted!,
+				120000
+			],
+			['receiver funding hook', sample.receiverHookDuration!, 120000],
+			['receiver funding-data wait', sample.receiverWait!, 115000]
+		] as const) {
+			assert(
+				ms >= 0 && ms < limit,
+				`${count} issuances, ${phase}: ${ms} ms (limit ${limit} ms)`
+			);
+			console.log(`   ${count} issuances, ${phase}: ${ms.toFixed(1)} ms`);
+		}
+		assert.equal(sample.receiverWaitLimit, 115000);
+		assert.deepEqual(
+			sample.acceptedInputs,
+			assets.map((out) => out.assetId.toString('hex')).sort()
+		);
+		assert(
+			sample.firstHistory !== undefined &&
+				sample.admittedAt !== undefined &&
+				sample.firstHistory <= sample.admittedAt
+		);
+		console.log(
+			`   ${count} issuances, first input history to verified proposal: ${(sample.admittedAt - sample.firstHistory).toFixed(1)} ms`
+		);
+		assert(
+			sample.receiverStarted !== undefined &&
+				sample.receiverStarted <= sample.receiverVerified!
+		);
+		let fundingOutpoint: asset.OutPoint | undefined;
+		const agreed = viewsInOrder(assets);
+		for (const host of [left, right]) {
+			const channel = view(host, channelId)!;
+			assert.deepEqual(channel.groupKey, groupKey);
+			assert.deepEqual(viewsInOrder(channel.assets), agreed);
+			const state = host.node.getRawChannel(channelId)!.getFullState();
+			const funding = JSON.parse(
+				state.auxiliaryState!.channelData.toString('utf8')
+			);
+			const outputs = tapchannelmsg.decodeOpenChannel(
+				Buffer.from(funding.channel, 'hex')
+			).fundedAssets;
+			assert.deepEqual(viewsInOrder(outputs), agreed);
+			const outpoints = new Set(
+				outputs.map((out) => {
+					assert.deepEqual(
+						out.proof.asset.scriptKey,
+						tapchannel.channelFundingScriptKey(out.assetId)
+					);
+					const point = proof.proofOutPoint(out.proof);
+					if (fundingOutpoint) assert.deepEqual(point, fundingOutpoint);
+					else fundingOutpoint = point;
+					return `${point.hash.toString('hex')}:${point.index}`;
+				})
+			);
+			assert.equal(outpoints.size, 1);
+		}
+		// Retrying the signed open reuses its funding and destination terms.
+		const retry = await left.service.openChannel(request);
+		assert.deepEqual(retry.channelId, channelId);
+		await assert.rejects(
+			left.service.openChannel({
+				...request,
+				assets: request.assets.map((out, i) =>
+					i ? out : { ...out, amount: out.amount + 1n }
+				)
+			}),
+			/terms.*changed/
+		);
+
+		const paid = 50n,
+			held = 650n;
+		await pay(left, right, channelId, { groupKey }, paid);
+		const htlcSources = new Map<string, asset.OutPoint>();
+		const hash = await payHeld(left, right, channelId, { groupKey }, held);
+		for (const host of [left, right]) {
+			const signed = localCommitment(host, channelId);
+			const htlcs = [
+				...signed.incomingHtlcAssets.values(),
+				...signed.outgoingHtlcAssets.values()
+			];
+			assert.equal(htlcs.length, 1);
+			assert(
+				new Set(htlcs[0].map((out) => out.assetId.toString('hex'))).size >= 2
+			);
+			assert.equal(
+				htlcs[0].reduce((sum, out) => sum + out.amount, 0n),
+				held
+			);
+			if (host === left) {
+				for (const out of htlcs[0])
+					htlcSources.set(
+						out.assetId.toString('hex'),
+						proof.proofOutPoint(out.proof)
+					);
+			}
+			const listed = view(host, channelId)!;
+			for (const item of listed.assets) {
+				assert.equal(item.local, unitsOf(signed.localAssets, item.assetId));
+				assert.equal(item.remote, unitsOf(signed.remoteAssets, item.assetId));
+				assert.equal(
+					item.local! + item.remote! + unitsOf(htlcs[0], item.assetId),
+					item.amount
+				);
+			}
+		}
+		const backups = await Promise.all(
+			[left, right].map((host) => snapshotGroupWallet(host, sample.group))
+		);
+		const expectedReceipts: [bigint[], bigint[]] = [[], []];
+		let payout: tapchannelmsg.Commitment;
+		if (count === 3) {
+			right.node.cancelHoldInvoice(hash);
+			await until('the cancelled group HTLC leaves both commitments', () =>
+				[left, right].every((host) => {
+					const state = host.node.getRawChannel(channelId)!.getFullState();
+					const signed = localCommitment(host, channelId);
+					return (
+						!state.htlcs.size &&
+						!signed.incomingHtlcAssets.size &&
+						!signed.outgoingHtlcAssets.size
+					);
+				})
+			);
+			await pay(left, right, channelId, { groupKey }, held);
+			const leftSigned = localCommitment(left, channelId),
+				rightSigned = localCommitment(right, channelId);
+			const proposals = new Map<
+				string,
+				Map<string, { outputs: string[]; commitment: tapchannelmsg.Commitment }>
+			>();
+			sample.close = { channel: channelId.toString('hex'), proposals };
+			await left.service.closeChannel({ channelId });
+			let confirmed: string | undefined;
+			await until(
+				'the grouped funding outpoint has a confirmed spend',
+				async () => {
+					await mine(1);
+					const spend = await left.adapter.chain.spender(fundingOutpoint!);
+					if (spend && spend.height > 0)
+						confirmed = Buffer.from(proof.txid(spend.transaction))
+							.reverse()
+							.toString('hex');
+					return !!confirmed;
+				}
+			);
+			const proposal = proposals.get(left.name)?.get(confirmed!),
+				peer = proposals.get(right.name)?.get(confirmed!);
+			assert(
+				proposal && peer,
+				'the confirmed funding spend needs a proposal from both holders'
+			);
+			assert.deepEqual(peer.outputs, proposal.outputs);
+			for (const { assetId: id } of assets) {
+				const leftUnits = unitsOf(leftSigned.localAssets, id),
+					rightUnits = unitsOf(rightSigned.localAssets, id);
+				assert.equal(unitsOf(rightSigned.remoteAssets, id), leftUnits);
+				assert.equal(unitsOf(leftSigned.remoteAssets, id), rightUnits);
+				assert.equal(unitsOf(proposal.commitment.localAssets, id), leftUnits);
+				assert.equal(unitsOf(peer.commitment.remoteAssets, id), leftUnits);
+				assert.equal(unitsOf(proposal.commitment.remoteAssets, id), rightUnits);
+				assert.equal(unitsOf(peer.commitment.localAssets, id), rightUnits);
+			}
+			payout = proposal.commitment;
+		} else {
+			payout = localCommitment(left, channelId);
+			const raw = left.node.getRawChannel(channelId)!.getFullState();
+			const state = native.storage.deserializeChannelState(
+				native.storage.serializeChannelState(
+					raw as native.channel.IChannelState
+				)
+			);
+			await left.service.closeChannel({ channelId, force: true });
+			await groupedUpstreamImport(
+				left,
+				state as Parameters<typeof groupedUpstreamImport>[1],
+				fundingOutpoint!,
+				assets,
+				payout
+			);
+		}
+		for (const { assetId: id, amount } of assets) {
+			const alice =
+				unitsOf(payout.localAssets, id) +
+				[...payout.outgoingHtlcAssets.values()].reduce(
+					(sum, outputs) => sum + unitsOf(outputs, id),
+					0n
+				);
+			const bob = unitsOf(payout.remoteAssets, id);
+			assert.equal(alice + bob, amount);
+			expectedReceipts[0].push(alice + change);
+			expectedReceipts[1].push(bob);
+			await recovered('group close and asset receipts', channelId, id, [
+				[left, alice + change],
+				[right, bob]
+			]);
+			assert((await verifiedByTapd(left, id)) > 0);
+			assert.equal((await verifiedByTapd(right, id)) > 0, bob > 0n);
+			console.log(
+				`   Verified receipts for ${id.toString('hex')}: ${left.name} ${alice + change}, ${right.name} ${bob}.`
+			);
+			const source = htlcSources.get(id.toString('hex'));
+			if (count === 2 && source) {
+				// Find this issuance's timeout and delayed sweep in its own imported
+				// proof history, then check both Bitcoin spends in confirmed blocks.
+				const second = await left.adapter.chain.spender(source);
+				assert(second && second.height > 0);
+				let recoveredThroughSecondLevel = false;
+				for (const coin of await left.adapter.freighter.listAssets()) {
+					if (
+						coin.spent ||
+						coin.watchOnly ||
+						coin.assetId !== id.toString('hex')
+					)
+						continue;
+					const file = proof.decodeFile(
+						await left.adapter.freighter.exportProof(
+							id,
+							Buffer.from(coin.scriptKey, 'hex'),
+							coin.anchorOutPoint
+						)
+					);
+					const steps = file.proofs.map((item) =>
+						proof.decodeProof(item.proofBytes)
+					);
+					const at = steps.findIndex((item) =>
+						proof.txid(item.anchorTx).equals(proof.txid(second.transaction))
+					);
+					if (at < 0 || at + 1 >= steps.length) continue;
+					const final = await left.adapter.chain.spender(
+						proof.proofOutPoint(steps[at])
+					);
+					assert(final && final.height > 0);
+					assert.deepEqual(
+						proof.txid(final.transaction),
+						proof.txid(steps[at + 1].anchorTx)
+					);
+					recoveredThroughSecondLevel = true;
+				}
+				assert(
+					recoveredThroughSecondLevel,
+					'the grouped HTLC proof is missing its confirmed delayed sweep'
+				);
+			}
+		}
+		for (const [i, host] of [left, right].entries()) {
+			await restoreGroupWallet(
+				host,
+				channelId,
+				backups[i],
+				assets,
+				expectedReceipts[i]
+			);
+		}
+
+		console.log(
+			`14. Opened, paid and recovered ${count} issuances with verified per-ID receipts.`
+		);
+	} finally {
+		observed = undefined;
+	}
+};
+const viewsInOrder = (
+	assets: readonly lightning.AssetBalance[]
+): [string, bigint][] =>
+	assets
+		.map(({ assetId, amount }): [string, bigint] => [
+			assetId.toString('hex'),
+			amount
+		])
+		.sort(([a], [b]) => a.localeCompare(b));
+
 const main = async (): Promise<void> => {
 	if (!check())
 		throw new Error(
@@ -3140,6 +3911,11 @@ const main = async (): Promise<void> => {
 				asset.decodeAsset(Buffer.from(minted.asset, 'hex')).genesis,
 				directory
 			));
+		}
+
+		if (FROM <= 14) {
+			await mixedStep(alice, bob, 3);
+			await mixedStep(alice, bob, 2);
 		}
 
 		// Every unit is with alice, bob and the primary; carol and dave hold

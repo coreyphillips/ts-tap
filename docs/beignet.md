@@ -1776,44 +1776,38 @@ const service = host.start(adapter, {
   `loss: true` marks an incoming leg
   the payer took back on the chain after the node had paid the outgoing
   one.
-- Not yet: several asset IDs per channel.
 
 ### Grouped assets
 
-An asset issued with a group key, as stablecoins are, can be in a channel.
-What holds, for the side that funds and the side that accepts:
+A channel can hold one fungible asset ID, grouped or ungrouped, or two or
+three distinct fungible IDs issued into the same authenticated group.
 
-- **One asset ID a channel.** A channel is funded with units of one asset
-  ID. Units of several issuances (asset IDs) of one group cannot share a
-  channel yet: `openChannel` and `quoteFunding` refuse with
-  `ERR_BEIGNET_LN_CHANNEL_ASSETS` before anything is written, derived,
-  reserved or funded, and a peer's proposal of such a channel is turned
-  down before `acceptIncoming` is asked, with the same code to `onError`.
-  The code also refuses a collectible, and a `groupKey` the asset is not
-  of. A wallet that holds units of several issuances opens a channel for
-  each asset ID. A payment the wallet sends is never split across
-  channels, so it carries units of one asset ID. The parts of a payment it
-  receives for an invoice that names the group may come over channels of
-  different asset IDs of the group.
-- **A channel of a grouped asset is a channel of its group.**
-  `openChannel({ assets: [{ assetId, amount }] })` reads the asset's group
-  from the wallet's own record of it and declares it; `groupKey` may be
-  passed, and must then be the asset's. The side that accepts declares the
-  group of the funding output it verified, and its `acceptIncoming` is
-  shown the proposal with that `groupKey`. `channels()` gives the channel's
-  `groupKey`, and `paymentLimits()` names the group (`groupKey`, no
-  `assetId`).
-- **How a quote and an invoice name the asset.** `quoteInvoice` and
-  `quotePayment` take `asset: { assetId }` or `asset: { groupKey }`.
-  Either finds a channel funded with that asset ID or with an asset of
-  that group, and the name given is the name the peer is asked for a price
-  under. Upstream names a grouped asset by its group key, so name the
-  group for a grouped asset. An invoice that names the group is paid by an
-  HTLC whose units are written under the asset ID, or under the group key
-  without its first byte, which is how upstream writes the units of a
-  channel of a group. An invoice that names the asset ID is paid only by
-  units under that asset ID. What this wallet sends is written under the
-  asset ID.
+- For each issuance, pass an `{ assetId, amount }` entry in `assets` to
+  `quoteFunding` or `openChannel`. The wallet reads group membership from
+  its asset records. An optional `groupKey` must match every issuance.
+  A collectible, duplicate ID, ungrouped mixture or unsupported number of
+  IDs is refused before the open derives keys or reserves inputs. Assets
+  that share an anchor count as one Bitcoin input in the fee estimate.
+- The accepting wallet verifies the funding for every ID before calling
+  `acceptIncoming` with the assets and their group key. A mixed channel
+  has one Bitcoin funding outpoint and a separate funding script key for
+  each ID.
+- `channels()` lists the amount funded per ID and the aggregate local and
+  remote balances. When the current signed local commitment matches both
+  totals and the outstanding asset HTLCs, `assets[].local` and
+  `assets[].remote` give each side's units by ID, excluding units held
+  in HTLCs. A missing field means the split is unknown. A recorded zero
+  means the side holds no units of that ID. A closed or missing channel
+  can report the split from its last observation. Older mixed-channel
+  records can contain only the totals.
+- `paymentLimits()` names a grouped channel by its group key. Use
+  `asset: { groupKey }` to quote or invoice over a mixed channel. The
+  payment can draw on several issuances within one HTLC. A quote or
+  invoice naming a specific `assetId` requires a channel funded only
+  with that ID. A grouped single-ID channel supports either name. A
+  group invoice accepts a payment identified by its member IDs or by the
+  group key without its first byte. An exact-ID invoice accepts only units
+  identified by that asset ID.
 - **What the side that accepts needs.** It verifies every funding input
   before `acceptIncoming` is asked. It needs the input's complete history,
   which it asks `fetchProvenance(proof)` for, as for any asset. For a
@@ -1834,8 +1828,7 @@ What holds, for the side that funds and the side that accepts:
   `groupProofResolver: (groupKey) => courier.receiveGroupProof(groupKey)`
   with the wallet's universe proof courier, the same function
   `createBeignetAdapter` takes as `groupProofResolver` for a receive on
-  chain. The group key is 33 bytes as hex. At `openChannel`: the asset ID
-  and the amount. At `quoteInvoice` and `quotePayment`: `{ groupKey }`.
+  chain. The group key is 33 bytes as hex.
 - **Closing.** A cooperative close and a force close bring the units back
   as units of their asset ID, with their group key, under proofs like any
   other. `npm run regtest:lightning` force closes a channel of a grouped

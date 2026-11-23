@@ -8,7 +8,7 @@ it is named here so the two can be read together.
 
 ## What a wallet can do
 
-- Open a channel funded with units of one asset, and accept one from a peer.
+- Open or accept a channel with one fungible asset ID or up to three IDs of one group.
 - Make an invoice for an amount of the asset and be paid over the channel.
 - Pay an invoice with the asset over the channel.
 - Close the channel, with the peer or by force, and bring its units back
@@ -169,30 +169,24 @@ with the asset over a channel the two share. It does not sell the asset
 for Bitcoin, so it refuses a peer's request to pay an invoice through it.
 It runs no price oracle and takes no price from anywhere.
 
-## One asset ID per channel
+## Funding asset IDs
 
-A channel is funded with units of one asset ID. This is a limit of the
-library as it stands, not of the protocol.
+A single fungible asset ID can stand alone, grouped or ungrouped. A channel
+with two or three IDs requires distinct fungible issuances of the same
+authenticated group. `quoteFunding` and `openChannel` check membership in
+the wallet's asset records and check the caller's `groupKey` when supplied.
+A peer's funding is verified before the wallet's acceptance policy runs.
 
-- Units of two asset IDs cannot share a channel, even when both are
-  issuances of one group. `openChannel` and `quoteFunding` refuse with
-  `ERR_BEIGNET_LN_CHANNEL_ASSETS`, and a peer's proposal of such a channel
-  is turned down.
-- A wallet that holds units of several issuances opens one channel for
-  each asset ID.
-- An HTLC the wallet sends uses one channel, so it carries units of one
-  asset ID. A payment the wallet sends may go in parts over the asset
-  channels of one peer, each part over one of them. The parts of a
-  payment the wallet receives may come over several channels with the
-  quote's peer.
-- A collectible cannot be in a channel.
+For a mixed channel, quotes, invoices and payment limits use the group key.
+One HTLC can carry units from several issuances. A payment for a specific
+asset ID requires a channel funded only with that ID. A collectible cannot
+fund an asset channel.
 
 ## Grouped assets and the resolver
 
-An asset issued with a group key, as stablecoins are, can be in a channel,
-and the channel is then a channel of the group on both sides. A quote and
-an invoice may name the asset ID or the group key. For a grouped asset,
-name the group: that is the name an upstream peer prices under.
+A channel of a grouped asset declares the group on both sides. For a
+single-ID channel, a quote or invoice may name the asset ID or the group
+key. An upstream peer prices a grouped asset by its group key.
 
 The side that funds needs nothing more than the asset it funds with. The
 side that accepts verifies the funding before it agrees, and for a grouped

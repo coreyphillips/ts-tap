@@ -273,6 +273,26 @@ func run() error {
 			return err
 		}
 		return output(result)
+	case "verify-proof":
+		var request taprpc.ProofFile
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := taprpc.NewTaprootAssetsClient(conn).VerifyProof(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
+	case "query-proof":
+		var request universerpc.UniverseKey
+		if err := protojson.Unmarshal(data, &request); err != nil {
+			return err
+		}
+		result, err := universerpc.NewUniverseClient(conn).QueryProof(ctx, &request)
+		if err != nil {
+			return err
+		}
+		return output(result)
 	case "insert-proof":
 		var request universerpc.AssetProof
 		if err := protojson.Unmarshal(data, &request); err != nil {

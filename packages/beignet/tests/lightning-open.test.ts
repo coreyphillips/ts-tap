@@ -410,6 +410,105 @@ describe('an open of the Lightning entry, while it runs and after', () => {
 	});
 	afterEach(() => restore());
 
+	it('ends a fresh open and releases its selected coin when funding cannot renew the reservation', async () => {
+		const made = startedService([
+			{ pubkey: PEER, remoteInit: {}, records: lightning.nativeAssetFeatures() }
+		]);
+		made.service.close();
+		const { wallet } = made;
+		const fixture = proof.decodeFile(
+			Buffer.from(
+				readFileSync(
+					join(__dirname, '../../../tests/testdata/proof-file.hex'),
+					'utf8'
+				).trim(),
+				'hex'
+			)
+		);
+		const genesis = proof.decodeProof(fixture.proofs[0].proofBytes);
+		const id = asset.assetId(genesis.asset),
+			point = proof.proofOutPoint(genesis);
+		const anchor =
+			Buffer.from(point.hash).reverse().toString('hex') + ':' + point.index;
+		const record = {
+			assetId: id.toString('hex'),
+			scriptKey: genesis.asset.scriptKey.toString('hex'),
+			amount: genesis.asset.amount.toString(),
+			name: genesis.asset.genesis.tag,
+			type: genesis.asset.genesis.type,
+			asset: asset.encodeAsset(genesis.asset).toString('hex'),
+			anchorOutPoint: anchor,
+			anchorKeyDescriptor: {
+				pubKey: genesis.inclusionProof.internalKey.toString('hex'),
+				family: 212,
+				index: 0
+			},
+			scriptKeyDescriptor: {
+				pubKey: genesis.asset.scriptKey.toString('hex'),
+				family: 212,
+				index: 1
+			}
+		};
+		const coins = wallet.stores.assets;
+		await coins.putAsset(record);
+		await wallet.stores.proofs.putProofFile(
+			record.assetId,
+			record.scriptKey,
+			proof.encodeFile(proof.newFile(0, [genesis])),
+			anchor
+		);
+		wallet.freighter.verifierContext = (): proof.VerifierContext => ({
+			headerVerifier: async (header, height): Promise<void> => {
+				expect(height).to.equal(genesis.blockHeight);
+				expect(header).to.deep.equal(genesis.blockHeader);
+			},
+			groupVerifier: async (): Promise<void> => {
+				throw new Error('ungrouped fixture');
+			}
+		});
+		wallet.chain.isAnchorUnspent = async (outpoint): Promise<boolean> =>
+			outpoint.hash.equals(point.hash) && outpoint.index === point.index;
+		const reserve = coins.reserveAssets!.bind(coins);
+		const attempts: string[] = [];
+		coins.reserveAssets = async (owner, selected, at): Promise<boolean> => {
+			attempts.push(owner);
+			if (attempts.length === 1) return reserve(owner, selected, at);
+			expect((await coins.listAssets())[0].reservedBy).to.equal(owner);
+			return false;
+		};
+		const service = made.host.start(wallet, {
+			fetchProvenance: async (): Promise<never> => {
+				throw new Error('funding was never proposed');
+			}
+		});
+		const request = {
+			pendingChannelId: ID,
+			peer: KEY,
+			assets: [{ assetId: id, amount: genesis.asset.amount }],
+			fundingSatoshis: 100_000n,
+			feeRate: 1
+		};
+		expect(await rejection(service.openChannel(request))).to.equal(
+			lightning.FundingErrorCode.Conflict
+		);
+		expect(attempts).to.deep.equal([
+			'funding:' + PEER_ID,
+			'funding:' + PEER_ID
+		]);
+		expect((await coins.listAssets())[0].reservedBy).to.equal(undefined);
+		expect(service.channels()).to.be.empty;
+		const funding = innards(service)
+			.fundingWallet as unknown as lightning.FundingWallet;
+		expect(funding.get(ID).stage).to.equal('cancelled');
+		expect(
+			made.backend.rows.get('tap/ln/tap/channel/v1/because/' + PEER_ID)
+		).to.equal(JSON.stringify('FUNDING_FAILED'));
+		await service.resume();
+		expect(attempts).to.have.length(2);
+		expect(made.node.channels).to.be.empty;
+		service.close();
+	});
+
 	describe('a funding the controller holds confirmed and the wallet does not', () => {
 		it('is confirmed by the wallet again on resume, once, with nothing published again', async () => {
 			const made = await handedOver();

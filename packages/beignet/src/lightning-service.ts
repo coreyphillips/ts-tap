@@ -59,6 +59,12 @@ import {
 	type AssetRecoveryReport
 } from './lightning-recovery-service';
 import { confirmAssetFunding } from './lightning-funding-proof';
+import {
+	fundingBalances,
+	liveBalances,
+	storedBalances,
+	type StoredChannelAsset
+} from './lightning-channel-balances';
 
 /** The parts of the wallet's on-chain adapter the Lightning service runs on. */
 export interface AssetLightningWallet {
@@ -305,9 +311,9 @@ export interface AssetChannelView {
 	/** What the peer has to keep on its side, once the engine has the channel. */
 	reserveSatoshis?: bigint;
 	/**
-	 * The assets the channel was funded with. `local` and `remote` are set
-	 * for a channel of one asset; a channel of several reports its balances
-	 * in `localAssetBalance` and `remoteAssetBalance` only.
+	 * Funding amounts by asset ID. On a mixed channel, `local` and `remote`
+	 * are present when the per-ID split is known. They exclude units held
+	 * in HTLCs. The aggregate balances are always available.
 	 */
 	assets: {
 		assetId: Buffer;
@@ -640,7 +646,7 @@ interface LastSeen {
 	fundingSatoshis: string;
 	reserveSatoshis?: string;
 	fundingTxid?: string;
-	assets: { assetId: string; amount: string }[];
+	assets: StoredChannelAsset[];
 	groupKey?: string;
 	decimalDisplay: number;
 	local: string;
@@ -965,17 +971,6 @@ export class AssetLightningService {
 			acceptIncoming: async (
 				offered
 			): Promise<false | lightning.IncomingFundingAcceptance> => {
-				// One asset ID a channel: said before the wallet's policy is
-				// asked, and long before anything of the channel exists.
-				if (offered.assets.length !== 1) {
-					this.options.onError?.(
-						new TapError(
-							BeignetLightningErrorCode.ChannelAssets,
-							`a peer proposed a channel of ${offered.assets.length} asset IDs, and a channel holds units of one`
-						)
-					);
-					return false;
-				}
 				// A channel of a grouped asset is a channel of its group, on
 				// this side as on the side that funds it. The asset and its
 				// group were verified before this is asked.
@@ -1368,7 +1363,10 @@ export class AssetLightningService {
 		id: Buffer,
 		balances: readonly lightning.AssetBalance[]
 	): Promise<void> {
-		if (this.read('destination/' + hex(id)) !== undefined) {
+		const key = 'destination/' + hex(id);
+		await this.wallet.lock(key, async () => {
+			if (this.read(key) === undefined)
+				await this.deriveDestination(id, balances);
 			const value = this.destination(id);
 			if (
 				value.scripts
@@ -1381,8 +1379,13 @@ export class AssetLightningService {
 					.join(',')
 			)
 				fail('the assets of the pending channel changed');
-			return;
-		}
+		});
+	}
+
+	private async deriveDestination(
+		id: Buffer,
+		balances: readonly lightning.AssetBalance[]
+	): Promise<void> {
 		const derive = async (): Promise<tapgarden.KeyRecord> =>
 			keyRecord(
 				await this.wallet.keys.deriveNextKey(
@@ -1760,52 +1763,81 @@ export class AssetLightningService {
 		}
 	}
 
+	/** The group established by the wallet's records for a new channel. */
+	private channelAssets(
+		assets: readonly lightning.AssetBalance[],
+		named: Buffer | undefined,
+		records: readonly tapgarden.OwnedAssetRecord[],
+		operation: 'open' | 'quote'
+	): Buffer | undefined {
+		if (!Array.isArray(assets) || !assets.length || assets.length > 3)
+			refuse(
+				BeignetLightningErrorCode.ChannelAssets,
+				'a channel holds one to three distinct asset IDs'
+			);
+		if (named !== undefined && !(Buffer.isBuffer(named) && named.length === 33))
+			fail('groupKey must be a 33-byte key', BeignetLightningErrorCode.Invalid);
+		if (
+			assets.some(
+				(item) =>
+					!Buffer.isBuffer(item?.assetId) ||
+					item.assetId.length !== 32 ||
+					typeof item.amount !== 'bigint' ||
+					(item.amount === 0n &&
+						!(operation === 'quote' && assets.length === 1))
+			)
+		)
+			fail(
+				'each channel asset needs a 32-byte ID and a positive amount',
+				BeignetLightningErrorCode.Invalid
+			);
+		try {
+			lightning.sumAssetBalances(assets);
+		} catch (error) {
+			refuse(
+				BeignetLightningErrorCode.Invalid,
+				'channel asset amounts must fit in a uint64',
+				error
+			);
+		}
+		const ids = new Set(assets.map((item) => hex(item.assetId)));
+		if (ids.size !== assets.length)
+			refuse(
+				BeignetLightningErrorCode.ChannelAssets,
+				'a channel requires distinct asset IDs'
+			);
+		let group = named;
+		for (const id of ids) {
+			const record = records.find((item) => item.assetId === id);
+			if (!record && assets.length === 1) {
+				// Quoting counts available coins, including none for a zero-unit estimate.
+				if (operation === 'quote' || !named) return undefined;
+				throw new TapError(
+					lightning.FundingErrorCode.AssetMismatch,
+					'insufficient spendable assets for channel funding'
+				);
+			}
+			if (record && record.type !== taprootAsset.AssetType.Normal)
+				refuse(
+					BeignetLightningErrorCode.ChannelAssets,
+					'a channel holds only fungible assets'
+				);
+			const member = record?.groupKey ? unhex(record.groupKey) : undefined;
+			if ((group && !member?.equals(group)) || (assets.length > 1 && !member))
+				refuse(
+					BeignetLightningErrorCode.ChannelAssets,
+					'the channel assets must belong to one authenticated group'
+				);
+			group = member;
+		}
+		return group;
+	}
+
 	/**
 	 * What opening such a channel would cost in miner fee, from the asset
 	 * outputs the wallet holds now. Nothing is selected, reserved or written,
 	 * so the transaction an open builds can differ: `maxFee` bounds that one.
 	 */
-	/**
-	 * What one channel can be funded with, said before anything is derived,
-	 * reserved or funded: units of one asset ID, fungible, and of the group
-	 * the caller names when it names one. Returns the group of a grouped
-	 * asset, which its channel is then a channel of.
-	 */
-	private async channelAssets(
-		assets: readonly lightning.AssetBalance[],
-		named?: Buffer
-	): Promise<Buffer | undefined> {
-		if (assets?.length !== 1)
-			refuse(
-				BeignetLightningErrorCode.ChannelAssets,
-				`a channel holds units of one asset ID, and ${assets?.length ?? 0} were asked for`
-			);
-		if (named !== undefined && !(Buffer.isBuffer(named) && named.length === 33))
-			fail('groupKey must be a 33-byte key', BeignetLightningErrorCode.Invalid);
-		const id = hex(assets[0].assetId);
-		// Any record of the asset says what it is: its kind and its group
-		// are those of its issuance.
-		const record = (await this.wallet.stores.assets.listAssets()).find(
-			(item) => item.assetId === id
-		);
-		// The wallet has never held it: the funding says so itself.
-		if (!record) return named;
-		if (record.type !== taprootAsset.AssetType.Normal)
-			refuse(
-				BeignetLightningErrorCode.ChannelAssets,
-				'a channel holds a fungible asset, and this one is a collectible'
-			);
-		const group = record.groupKey ? unhex(record.groupKey) : undefined;
-		if (named && !group?.equals(named))
-			refuse(
-				BeignetLightningErrorCode.ChannelAssets,
-				group
-					? 'the asset is of another group than the one named'
-					: 'the asset is of no group, and a group was named'
-			);
-		return group;
-	}
-
 	async quoteFunding(request: {
 		assets: readonly lightning.AssetBalance[];
 		groupKey?: Buffer;
@@ -1822,8 +1854,9 @@ export class AssetLightningService {
 			!request.assets?.length
 		)
 			fail('invalid funding quote request', BeignetLightningErrorCode.Invalid);
-		await this.channelAssets(request.assets, request.groupKey);
 		const records = await this.wallet.stores.assets.listAssets();
+		// A single zero-unit quote estimates the Bitcoin funding overhead.
+		this.channelAssets(request.assets, request.groupKey, records, 'quote');
 		const anchors = new Set<string>();
 		for (const wanted of request.assets) {
 			let remaining = wanted.amount;
@@ -1882,7 +1915,6 @@ export class AssetLightningService {
 		request: OpenAssetChannel
 	): Promise<{ pendingChannelId: Buffer; channelId: Buffer }> {
 		this.active();
-		const node = this.node;
 		const id = request.pendingChannelId;
 		if (!Buffer.isBuffer(id) || id.length !== 32)
 			fail(
@@ -1898,55 +1930,11 @@ export class AssetLightningService {
 					'the channel open was cancelled'
 				);
 		};
-		live();
-		const existing = this.flow(id);
-		// An engine that refused its fee policy opens no asset channel: said
-		// before the peer is looked at and before anything is written.
-		if (!existing) this.requireFeePolicy();
-		// Before the peer is looked at, and before anything is written,
-		// derived, reserved or funded.
-		const group = existing
-			? existing.terms.groupKey
-			: await this.channelAssets(request.assets, request.groupKey);
-		live();
-		const features =
-			existing && this.findChannel(id)
-				? existing.terms
-				: this.requirePeer(request.peer);
-		const push = (request.pushMsat ?? 0n).toString();
-		this.store.transaction((tx) => {
-			const row = prefix + 'push/' + hex(id);
-			const previous = tx.get(row);
-			if (previous !== undefined && previous !== push)
-				fail('the push amount of the pending channel changed');
-			tx.put(row, push);
-		});
-		await this.prepareDestination(id, request.assets);
-		const terms: lightning.FundingTerms = existing?.terms ?? {
-			peer: request.peer,
-			pendingChannelId: id,
-			assets: request.assets,
-			expiresAt: this.now() + 1800n,
-			stxo: features.stxo,
-			spender: features.spender,
-			decimalDisplay: request.decimalDisplay,
-			groupKey: group
-		};
-		if (
-			!terms.peer.equals(request.peer) ||
-			!lightning
-				.encodeHtlc({ balances: [...terms.assets] })
-				.equals(lightning.encodeHtlc({ balances: [...request.assets] }))
-		)
-			fail('the terms of the pending channel changed');
+		await this.wallet.lock('channel-open:' + key, () =>
+			this.prepareOpen(request, live)
+		);
 		const timeout = request.timeoutMs ?? 120_000;
 		try {
-			await this.fundingWallet.prepare({
-				terms,
-				feeRate: request.feeRate,
-				fundingSatoshis: request.fundingSatoshis,
-				...(request.maxFee === undefined ? {} : { maxFee: request.maxFee })
-			});
 			live();
 			await this.funding.waitForPhase(
 				id,
@@ -1956,7 +1944,7 @@ export class AssetLightningService {
 			live();
 			this.announce(id);
 			if (!this.findChannel(id))
-				node.openAuxiliaryChannel(
+				this.node.openAuxiliaryChannel(
 					hex(request.peer),
 					request.fundingSatoshis,
 					this.fundingDescriptor(this.funding.get(id)),
@@ -1976,102 +1964,200 @@ export class AssetLightningService {
 			await this.funding.waitForPhase(id, committedPhases, timeout);
 			return { pendingChannelId: id, channelId };
 		} catch (error) {
-			// A refusal, a cancel, a fee above the bound, or a failure before
-			// the peer was asked ends the open. The peer has signed nothing,
-			// so the inputs go back. A timeout or a lost connection keeps the
-			// flow for the next resume.
-			const phase = this.flow(id)?.phase;
-			const feeBound = codeOf(error) === FEE_ABOVE_LIMIT;
-			// A funding the node cannot be shown without a witness: the open
-			// is over, and what it set aside goes back.
-			const form = codeOf(error) === BeignetLightningErrorCode.FundingInputs;
-			// The engine's own word of the same, from an engine without the
-			// read: it wrote and sent nothing, and the open is over.
-			const policy =
-				(error as { code?: unknown } | undefined)?.code ===
-				'FEE_POLICY_REFUSED';
-			const asked = this.cancelled.has(key);
-			const over =
-				asked ||
-				feeBound ||
-				form ||
-				policy ||
-				phase === undefined ||
-				phase === 'rejected' ||
-				phase === 'failed';
-			let released = false;
-			if (over) {
-				try {
-					released =
-						(await this.release(id, asked ? CANCELLED : message(error))) ===
-						'released';
-				} catch (failure) {
-					// The peer committed meanwhile, or the stores are away. What
-					// ended the open is still what the caller hears.
-					this.options.onError?.(failure);
-				}
-			}
-			const wallet = this.walletFlow(id);
-			// An open past its point of no return stays, whatever was asked of
-			// it meanwhile.
-			const stays = this.past(
-				this.flow(id),
-				wallet,
-				this.findChannel(id)?.getFullState()
-			);
-			if (stays) this.cancelled.delete(key);
-			const cancelled = asked && !stays;
-			// The ID of an open that ended is spent. Said here only when it
-			// ended here: a cancel says its own.
-			if (over && wallet?.stage === 'cancelled') this.cancelled.add(key);
-			// Ended here, and not by the controller, which keeps its own
-			// reason: this wallet's step of the open failed.
-			if (released && !cancelled && phase !== 'rejected' && phase !== 'failed')
-				this.write(
-					'because/' + key,
-					'FUNDING_FAILED' satisfies AssetOpenEndedReason
-				);
-			if (released)
-				this.announce(
-					id,
-					cancelled ? { phase: 'cancelled' } : { error: message(error) }
-				);
-			if (cancelled)
-				refuse(
-					BeignetLightningErrorCode.Cancelled,
-					'the channel open was cancelled',
-					error
-				);
-			if (feeBound)
-				refuse(
-					BeignetLightningErrorCode.FeeBound,
-					`the funding fee is above the bound: ${message(error)}`,
-					error
-				);
-			if (policy)
-				refuse(
-					BeignetLightningErrorCode.FeePolicyRefused,
-					`the engine refused its fee policy and opens no asset channel: ${message(
-						error
-					)}`,
-					error
-				);
-			if (codeOf(error) === lightning.FundingErrorCode.Rejected)
-				refuse(
-					BeignetLightningErrorCode.FundingRejected,
-					`the channel was turned down: ${message(error)}`,
-					error
-				);
-			if (codeOf(error) === lightning.FundingErrorCode.Expired)
-				refuse(
-					BeignetLightningErrorCode.Timeout,
-					'the peer did not answer in time',
-					error
-				);
-			throw error;
+			return await this.failedOpen(id, error);
 		} finally {
 			this.watch(id);
 		}
+	}
+
+	/** Serial preparation binds the ID before another caller can change or repeat its funding. */
+	private async prepareOpen(
+		request: OpenAssetChannel,
+		live: () => void
+	): Promise<void> {
+		const id = request.pendingChannelId;
+		this.active();
+		live();
+		const existing = this.flow(id);
+		// An engine that refused its fee policy opens no asset channel: said
+		// before the peer is looked at and before anything is written.
+		if (!existing) this.requireFeePolicy();
+		// Before the peer is looked at, and before anything is written,
+		// derived, reserved or funded.
+		let prior = existing?.terms;
+		if (!prior) {
+			try {
+				prior = this.fundingWallet.get(id).terms;
+			} catch (error) {
+				if (codeOf(error) !== lightning.FundingErrorCode.InvalidState)
+					throw error;
+			}
+		}
+		if (
+			prior &&
+			(!Buffer.isBuffer(request.peer) ||
+				!prior.peer.equals(request.peer) ||
+				(request.decimalDisplay !== undefined &&
+					request.decimalDisplay !== (prior.decimalDisplay ?? 0)) ||
+				(request.groupKey !== undefined &&
+					(!Buffer.isBuffer(request.groupKey) ||
+						!prior.groupKey?.equals(request.groupKey))) ||
+				!Array.isArray(request.assets) ||
+				!lightning
+					.encodeAssetBalances(prior.assets)
+					.equals(lightning.encodeAssetBalances(request.assets)))
+		)
+			fail('the terms of the pending channel changed');
+		const group = prior
+			? prior.groupKey
+			: this.channelAssets(
+					request.assets,
+					request.groupKey,
+					await this.wallet.stores.assets.listAssets(),
+					'open'
+				);
+		live();
+		const features =
+			existing && this.findChannel(id)
+				? existing.terms
+				: this.requirePeer(request.peer);
+		const push = (request.pushMsat ?? 0n).toString();
+		this.store.transaction((tx) => {
+			const row = prefix + 'push/' + hex(id);
+			const previous = tx.get(row);
+			if (previous !== undefined && previous !== push)
+				fail('the push amount of the pending channel changed');
+			tx.put(row, push);
+		});
+		await this.prepareDestination(id, request.assets);
+		live();
+		const terms: lightning.FundingTerms = prior ?? {
+			peer: request.peer,
+			pendingChannelId: id,
+			assets: request.assets,
+			expiresAt: this.now() + 1800n,
+			stxo: features.stxo,
+			spender: features.spender,
+			decimalDisplay: request.decimalDisplay,
+			groupKey: group
+		};
+		try {
+			await this.fundingWallet.prepare({
+				terms,
+				feeRate: request.feeRate,
+				fundingSatoshis: request.fundingSatoshis,
+				...(request.maxFee === undefined ? {} : { maxFee: request.maxFee })
+			});
+		} catch (error) {
+			// The existing wallet request still owns its inputs if this caller changed terms.
+			if (
+				codeOf(error) === lightning.FundingErrorCode.Conflict &&
+				(error as { details?: { reason?: unknown } }).details?.reason ===
+					'funding-terms-changed'
+			)
+				throw error;
+			try {
+				await this.failedOpen(id, error);
+			} finally {
+				this.watch(id);
+			}
+		}
+	}
+
+	private async failedOpen(id: Buffer, error: unknown): Promise<never> {
+		const key = hex(id);
+		// A refusal, a cancel, a fee above the bound, or a failure before
+		// the peer was asked ends the open. The peer has signed nothing,
+		// so the inputs go back. A timeout or a lost connection keeps the
+		// flow for the next resume.
+		const phase = this.flow(id)?.phase;
+		const feeBound = codeOf(error) === FEE_ABOVE_LIMIT;
+		// A funding the node cannot be shown without a witness: the open
+		// is over, and what it set aside goes back.
+		const form = codeOf(error) === BeignetLightningErrorCode.FundingInputs;
+		// The engine's own word of the same, from an engine without the
+		// read: it wrote and sent nothing, and the open is over.
+		const policy =
+			(error as { code?: unknown } | undefined)?.code === 'FEE_POLICY_REFUSED';
+		const asked = this.cancelled.has(key);
+		const over =
+			asked ||
+			feeBound ||
+			form ||
+			policy ||
+			phase === undefined ||
+			phase === 'rejected' ||
+			phase === 'failed';
+		let released = false;
+		if (over) {
+			try {
+				released =
+					(await this.release(id, asked ? CANCELLED : message(error))) ===
+					'released';
+			} catch (failure) {
+				// The peer committed meanwhile, or the stores are away. What
+				// ended the open is still what the caller hears.
+				this.options.onError?.(failure);
+			}
+		}
+		const wallet = this.walletFlow(id);
+		// An open past its point of no return stays, whatever was asked of
+		// it meanwhile.
+		const stays = this.past(
+			this.flow(id),
+			wallet,
+			this.findChannel(id)?.getFullState()
+		);
+		if (stays) this.cancelled.delete(key);
+		const cancelled = asked && !stays;
+		// The ID of an open that ended is spent. Said here only when it
+		// ended here: a cancel says its own.
+		if (over && wallet?.stage === 'cancelled') this.cancelled.add(key);
+		// Ended here, and not by the controller, which keeps its own
+		// reason: this wallet's step of the open failed.
+		if (released && !cancelled && phase !== 'rejected' && phase !== 'failed')
+			this.write(
+				'because/' + key,
+				'FUNDING_FAILED' satisfies AssetOpenEndedReason
+			);
+		if (released)
+			this.announce(
+				id,
+				cancelled ? { phase: 'cancelled' } : { error: message(error) }
+			);
+		if (cancelled)
+			refuse(
+				BeignetLightningErrorCode.Cancelled,
+				'the channel open was cancelled',
+				error
+			);
+		if (feeBound)
+			refuse(
+				BeignetLightningErrorCode.FeeBound,
+				`the funding fee is above the bound: ${message(error)}`,
+				error
+			);
+		if (policy)
+			refuse(
+				BeignetLightningErrorCode.FeePolicyRefused,
+				`the engine refused its fee policy and opens no asset channel: ${message(
+					error
+				)}`,
+				error
+			);
+		if (codeOf(error) === lightning.FundingErrorCode.Rejected)
+			refuse(
+				BeignetLightningErrorCode.FundingRejected,
+				`the channel was turned down: ${message(error)}`,
+				error
+			);
+		if (codeOf(error) === lightning.FundingErrorCode.Expired)
+			refuse(
+				BeignetLightningErrorCode.Timeout,
+				'the peer did not answer in time',
+				error
+			);
+		throw error;
 	}
 
 	/**
@@ -3521,9 +3607,14 @@ export class AssetLightningService {
 			...(state?.fundingTxid
 				? { fundingTxid: displayTxid(state.fundingTxid) }
 				: {}),
-			assets: data.fundedAssets.map((output) => ({
-				assetId: hex(output.assetId),
-				amount: output.amount.toString()
+			assets: liveBalances(data.fundedAssets, info, state).map((item) => ({
+				assetId: hex(item.assetId),
+				amount: item.amount.toString(),
+				...(data.fundedAssets.length > 1 &&
+				item.local !== undefined &&
+				item.remote !== undefined
+					? { local: item.local.toString(), remote: item.remote.toString() }
+					: {})
 			})),
 			...(data.groupKey ? { groupKey: hex(data.groupKey) } : {}),
 			decimalDisplay: data.decimalDisplay,
@@ -3622,12 +3713,6 @@ export class AssetLightningService {
 		const ended = marked('unfunded/');
 		const funded = marked('funded/');
 		const held = new Set<string>();
-		const balances = (
-			assets: { assetId: Buffer; amount: bigint }[],
-			local: bigint,
-			remote: bigint
-		): AssetChannelView['assets'] =>
-			assets.length === 1 ? [{ ...assets[0], local, remote }] : assets;
 		for (const info of this.payments.listChannels()) {
 			const pending = hex(info.temporaryChannelId);
 			const flow = flows.get(pending);
@@ -3663,14 +3748,7 @@ export class AssetLightningService {
 				...(state
 					? { reserveSatoshis: state.localConfig.channelReserveSatoshis }
 					: {}),
-				assets: balances(
-					data.fundedAssets.map((output) => ({
-						assetId: Buffer.from(output.assetId),
-						amount: output.amount
-					})),
-					info.localAssetBalance,
-					info.remoteAssetBalance
-				),
+				assets: liveBalances(data.fundedAssets, info, state),
 				...(data.groupKey ? { groupKey: Buffer.from(data.groupKey) } : {}),
 				decimalDisplay: data.decimalDisplay,
 				localAssetBalance: info.localAssetBalance,
@@ -3728,11 +3806,8 @@ export class AssetLightningService {
 				...(seen.reserveSatoshis === undefined
 					? {}
 					: { reserveSatoshis: BigInt(seen.reserveSatoshis) }),
-				assets: balances(
-					seen.assets.map((item) => ({
-						assetId: unhex(item.assetId),
-						amount: BigInt(item.amount)
-					})),
+				assets: storedBalances(
+					seen.assets,
 					BigInt(seen.local),
 					BigInt(seen.remote)
 				),
@@ -3793,13 +3868,13 @@ export class AssetLightningService {
 				...(state
 					? { reserveSatoshis: state.localConfig.channelReserveSatoshis }
 					: {}),
-				assets: balances(
-					flow.terms.assets.map((item) => ({
-						assetId: Buffer.from(item.assetId),
-						amount: item.amount
-					})),
+				assets: fundingBalances(
+					flow.terms.assets,
 					local,
-					total - local
+					total - local,
+					!signed && pendingPhases.includes(flow.phase)
+						? flow.initiator
+						: undefined
 				),
 				...(flow.terms.groupKey
 					? { groupKey: Buffer.from(flow.terms.groupKey) }
@@ -3843,14 +3918,7 @@ export class AssetLightningService {
 				confirmed: wallet.stage === 'confirmed',
 				fundingTxid: displayTxid(proof.txid(wallet.signedAnchor)),
 				fundingSatoshis: wallet.fundingSatoshis,
-				assets: balances(
-					wallet.terms.assets.map((item) => ({
-						assetId: Buffer.from(item.assetId),
-						amount: item.amount
-					})),
-					total,
-					0n
-				),
+				assets: fundingBalances(wallet.terms.assets, total, 0n),
 				...(wallet.terms.groupKey
 					? { groupKey: Buffer.from(wallet.terms.groupKey) }
 					: {}),
