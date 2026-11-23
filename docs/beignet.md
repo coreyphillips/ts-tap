@@ -1180,10 +1180,30 @@ with that asset. Bitcoin never settles an asset invoice, at any amount and
 on any channel, and an asset HTLC that is to be forwarded is refused. The
 engine's hook has three answers: a value in millisatoshis accepts, a throw
 refuses, and `undefined` says the HTLC is none of the wallet's asset
-business, which the engine then treats as it would with no provider. While
+business. The engine treats an HTLC so answered over an ordinary channel
+as it would with no provider, and refuses one over an asset channel. While
 its rows cannot be read the hook refuses every HTLC, and while the service
 is not running it refuses the ones that are its business, but for a part
 it valued before whose reservation still stands.
+
+An ordinary payment may come over an asset channel as well. An HTLC
+without asset records that ends at this node over an asset channel, for
+an invoice the engine made that was not made here (an ordinary invoice or
+a hold invoice of the node's), is answered with the bitcoin it carries on
+the wire, whether the service is running or not, and the engine judges it
+against its invoice as on an ordinary channel: the amount, the payment
+secret, a payment in parts, a hold. Such an HTLC that carries lnd's no-op
+record (type 65544), which would move no bitcoin when it settles, is
+refused with `ERR_BEIGNET_LN_PAYMENT`; other records the peer adds change
+nothing. An HTLC without asset records over an asset channel for a
+payment hash the engine has no invoice of, a keysend among them, is
+answered `undefined`, and the engine refuses it. The bitcoin of an HTLC
+so taken joins the wallet's side of the asset channel when it settles.
+While it is in flight it takes one of the channel's HTLC slots, as an
+asset HTLC does, and the bitcoin it brings leaves the channel only by a
+close, since the engine offers only asset HTLCs there. This needs Beignet
+0.45.1, the first engine of the adapter's range, which holds, claims and
+sweeps an HTLC so taken as on an ordinary channel.
 
 `createInvoice` asks the engine for an asset invoice (`assetInvoice`)
 whose one routing hint is its quote's: the peer, the quote's alias as the

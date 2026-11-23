@@ -831,6 +831,8 @@ const offeredParts = (context: IAuxiliaryIncomingHtlc): boolean => {
 		return false;
 	}
 };
+/** lnd's no-op record: lnd settles an HTLC that carries it without moving its bitcoin. */
+const LND_NO_OP_RECORD = 65544n;
 /** A row of units by HTLC (`<channel id>:<HTLC id>`), empty when absent. */
 const readUnitsRow = (raw: string | undefined): Record<string, string> =>
 	raw === undefined ? {} : (JSON.parse(raw) as Record<string, string>);
@@ -1464,12 +1466,20 @@ export class AssetPayments {
 	 * What the engine is told about an HTLC that reached this node, on any
 	 * channel. There are three answers. A value in millisatoshis accepts the
 	 * HTLC at that value. A throw refuses it. `undefined` says it is none of
-	 * this wallet's asset business, and the engine treats it as it would
-	 * with no provider at all.
+	 * this wallet's asset business: the engine treats such an HTLC over an
+	 * ordinary channel as it would with no provider at all, and refuses one
+	 * over an asset channel.
 	 *
 	 * An HTLC is this wallet's asset business when its payment hash is that
-	 * of an invoice made here, or when it carries an asset record. Only an
-	 * HTLC that is neither answers `undefined`.
+	 * of an invoice made here, or when it carries an asset record. An HTLC
+	 * that is neither answers `undefined`, but for one over an asset channel
+	 * that ends at this node and whose payment hash is that of an invoice
+	 * the engine made, such as an ordinary invoice or a hold invoice of the
+	 * node's: that one is taken at the bitcoin it carries on the wire,
+	 * whether the wallet's service is running or not, and the engine judges
+	 * it against its invoice as over an ordinary channel. Such an HTLC with
+	 * lnd's no-op record, which would move no bitcoin when it settles, is
+	 * refused.
 	 *
 	 * An HTLC for an invoice made here is refused unless it carries the
 	 * invoiced asset, under the quote the invoice names: Bitcoin never
@@ -1504,7 +1514,29 @@ export class AssetPayments {
 			// An invoice the engine made whose record was never written.
 			invoice = this.adopt(context.paymentHash);
 		}
-		if (!carries && !invoice) return undefined;
+		if (!carries && !invoice) {
+			// Bitcoin over an asset channel for an invoice the engine made
+			// that was not made here, such as an ordinary invoice of the
+			// node's: taken at what it carries on the wire, for the engine to
+			// judge against its invoice as over an ordinary channel. The
+			// engine refuses an HTLC of an asset channel left unanswered.
+			if (
+				context.state.auxiliaryState !== undefined &&
+				context.isFinalHop &&
+				context.invoice
+			) {
+				// lnd settles an HTLC with its no-op record without moving
+				// its bitcoin, where the engine would move it to this side.
+				// Other records the peer adds change nothing.
+				if (context.customRecords.has(LND_NO_OP_RECORD))
+					refuse(
+						BeignetLightningErrorCode.Payment,
+						'an HTLC that would move no bitcoin when it settles is not taken over an asset channel'
+					);
+				return context.wireAmountMsat;
+			}
+			return undefined;
+		}
 		// A part valued before is valued again whatever the service does:
 		// the engine collects a set anew after a restart as its channels
 		// come back, which can be before the service has started.

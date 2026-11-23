@@ -5,8 +5,24 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
-- `@ts-tap/beignet` is built and tested on Beignet 0.45.1 and accepts
-  `beignet >=0.45.1 <0.46.0` as its peer.
+- Asset Lightning, an ordinary payment over an asset channel: an HTLC
+  without asset records that ends at the wallet over an asset channel,
+  for an invoice the engine made that was not made here (an ordinary
+  invoice or a hold invoice of the node's), is answered with the bitcoin
+  it carries on the wire, whether the service is running or not, and the
+  engine judges it against its invoice as on an ordinary channel. Its
+  bitcoin joins the wallet's side of the asset channel when it settles;
+  while it is in flight it takes one of the channel's HTLC slots, and the
+  bitcoin leaves the channel only by a close, since the engine offers
+  only asset HTLCs there. One that carries lnd's no-op record
+  (type 65544), which would move no bitcoin when it settles, is refused
+  with `ERR_BEIGNET_LN_PAYMENT`. The engine refuses an HTLC of an asset
+  channel that the wallet leaves unanswered, such as one without asset
+  records for a payment hash the engine has no invoice of, a keysend
+  among them. Bitcoin never settles an asset invoice, over any channel.
+  `@ts-tap/beignet` is built and tested on Beignet 0.45.1, which holds,
+  claims and sweeps an HTLC so taken as on an ordinary channel, and
+  accepts `beignet >=0.45.1 <0.46.0` as its peer.
 - Asset Lightning, a channel that is reconnecting: when the node starts,
   or a peer connects again, a channel carries no payment until the two
   nodes have reestablished it, which takes a moment and needs nothing of

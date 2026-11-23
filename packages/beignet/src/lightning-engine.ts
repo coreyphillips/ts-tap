@@ -582,8 +582,9 @@ export interface IAuxiliaryChannelConfig {
 	/**
 	 * Asked about every incoming HTLC, on any channel. A value in
 	 * millisatoshis accepts it at that value, a throw refuses it, and
-	 * `undefined` says it is not the provider's: the engine then treats it
-	 * exactly as it would with no provider.
+	 * `undefined` says it is not the provider's: the engine then treats one
+	 * over an ordinary channel exactly as it would with no provider, and
+	 * refuses one over an asset channel.
 	 */
 	valueIncomingHtlc?(context: IAuxiliaryIncomingHtlc): bigint | undefined;
 	/** Delivered again after a crash until it returns. */
