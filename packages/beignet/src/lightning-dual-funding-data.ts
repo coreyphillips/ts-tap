@@ -314,8 +314,10 @@ export function fundingFiles(raw: Buffer): { id: string; files: proof.File[] } {
 		files: o.files.map((f) => proof.decodeFile(unbytes(f)))
 	};
 }
-export const descriptorHash = (o: lightning.DualFundingOutput): Buffer =>
-	encoding.taggedHash(
+export const descriptorHash = (o: lightning.DualFundingOutput): Buffer => {
+	if (o.role === 'withdrawal')
+		throw Error('An opening cannot contain a splice withdrawal');
+	return encoding.taggedHash(
 		'TaprootAssets/DualFunding/Output/v1',
 		o.role === 'funding'
 			? Buffer.concat([Buffer.of(0), o.internalKey])
@@ -327,6 +329,7 @@ export const descriptorHash = (o: lightning.DualFundingOutput): Buffer =>
 						o.bip86InternalKey ?? Buffer.alloc(0)
 					])
 	);
+};
 export const derivation = (
 	record: tapgarden.OwnedAssetRecord
 ): tappsbt.TweakedScriptKey => ({
