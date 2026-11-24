@@ -71,6 +71,10 @@ export interface AssetLightningWallet {
 	network: address.TapNetwork;
 	keys: keychain.KeyRing & tapgarden.AssetSigner;
 	anchor: tapfreighter.TransferWallet & {
+		signTransferInputs?(
+			psbt: string,
+			indices: readonly number[]
+		): Promise<Map<number, Buffer[]>>;
 		/** The internal key of a taproot address the Bitcoin wallet itself watches. */
 		taprootInternalKey(): Promise<Buffer>;
 		/**

@@ -239,16 +239,21 @@ export const until = async (
 	probe: () => boolean | Promise<boolean>,
 	milliseconds = 120000,
 	/** What to say of the state when the wait ran out. */
-	say?: () => string
+	say?: () => string,
+	signal?: AbortSignal
 ): Promise<void> => {
 	const deadline = Date.now() + milliseconds;
 	let last: unknown;
 	while (Date.now() < deadline) {
+		signal?.throwIfAborted();
+		let found = false;
 		try {
-			if (await probe()) return;
+			found = await probe();
 		} catch (error) {
 			last = error;
 		}
+		signal?.throwIfAborted();
+		if (found) return;
 		await delay(250);
 	}
 	throw new Error(
@@ -257,7 +262,7 @@ export const until = async (
 			.join('; ')}${say ? `\n${say()}` : ''}`
 	);
 };
-const freePort = (): Promise<number> =>
+export const freePort = (): Promise<number> =>
 	new Promise((resolve, reject) => {
 		const server = net.createServer();
 		server.once('error', reject);

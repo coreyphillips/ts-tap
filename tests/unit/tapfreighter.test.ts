@@ -4143,6 +4143,27 @@ describe('tapfreighter coin selection, consolidation and leases', function () {
 			).equal(true);
 		}));
 
+	it('retains an active dual-funded opening reservation through manual send lease recovery', async () => {
+		const e = await env();
+		const [record] = await queryAssets(e.cfg.stores.assets, {
+			unspentOnly: true
+		});
+		const id = 'dual-open/' + 'ab'.repeat(32);
+		expect(
+			await e.cfg.stores.assets.reserveAssets!(id, [record], Date.now())
+		).equal(true);
+		expect(
+			isTapError(
+				await rejection(e.freighter.releaseLease(record.anchorOutPoint)),
+				E.NotCancellable
+			)
+		).equal(true);
+		const held = await queryAssets(e.cfg.stores.assets, {
+			anchorOutPoint: record.anchorOutPoint
+		});
+		expect(held[0].reservedBy).equal(id);
+	});
+
 	it('releaseLease frees an anchor a stuck send holds', async () => {
 		const e = await env();
 		const stuck = await e.freighter.queueSend({

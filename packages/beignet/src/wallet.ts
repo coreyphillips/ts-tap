@@ -702,8 +702,31 @@ export class BeignetWallet implements AnchorWallet {
 		return this.signTransfer(psbt);
 	}
 	async signTransfer(base64: string): Promise<proof.MsgTx> {
+		const original = Psbt.fromBase64(base64, { network: this.network });
+		const signed = await this.signSelectedInputs(
+			base64,
+			Array.from({ length: original.inputCount }, (_, index) => index)
+		);
+		return proof.decodeTx(signed.extractTransaction().toBuffer());
+	}
+	private async signSelectedInputs(
+		base64: string,
+		inputIndices: readonly number[]
+	): Promise<Psbt> {
 		const psbt = Psbt.fromBase64(base64, { network: this.network });
 		this.checkFunding(psbt);
+		const selected = new Set(inputIndices);
+		if (
+			selected.size !== inputIndices.length ||
+			inputIndices.some(
+				(index) =>
+					!Number.isInteger(index) || index < 0 || index >= psbt.inputCount
+			)
+		)
+			throw new TapError(
+				BeignetErrorCode.Funding,
+				'Invalid interactive signing input indexes'
+			);
 		const root = unwrap(await this.wallet.getBip32Interface());
 		for (let i = 0; i < psbt.inputCount; i++) {
 			const txInput = psbt.txInputs[i];
@@ -725,6 +748,7 @@ export class BeignetWallet implements AnchorWallet {
 					BeignetErrorCode.Funding,
 					'PSBT previous output does not match chain'
 				);
+			if (!selected.has(i)) continue;
 			if (input.tapInternalKey) {
 				const derivation = input.tapBip32Derivation?.find((d) =>
 					root.derivePath(d.path).publicKey.subarray(1).equals(d.pubkey)
@@ -756,8 +780,51 @@ export class BeignetWallet implements AnchorWallet {
 			}
 		}
 		this.checkFunding(psbt);
-		psbt.finalizeAllInputs();
-		return proof.decodeTx(psbt.extractTransaction().toBuffer());
+		for (const index of inputIndices) psbt.finalizeInput(index);
+		return psbt;
+	}
+	async signTransferInputs(
+		base64: string,
+		inputIndices: readonly number[]
+	): Promise<Map<number, Buffer[]>> {
+		const psbt = await this.signSelectedInputs(base64, inputIndices);
+		const witnesses = new Map<number, Buffer[]>();
+		for (const index of inputIndices) {
+			if (psbt.data.inputs[index].finalScriptSig?.length)
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'Interactive funding requires witness-only Bitcoin inputs'
+				);
+			const raw = psbt.data.inputs[index].finalScriptWitness;
+			if (!raw || (raw[0] !== 1 && raw[0] !== 2))
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'Unexpected interactive Bitcoin witness'
+				);
+			const stack: Buffer[] = [];
+			let offset = 1;
+			for (let i = 0; i < raw[0]; i++) {
+				const length = raw[offset++];
+				if (
+					length === undefined ||
+					length >= 253 ||
+					offset + length > raw.length
+				)
+					throw new TapError(
+						BeignetErrorCode.Funding,
+						'Malformed interactive Bitcoin witness'
+					);
+				stack.push(Buffer.from(raw.subarray(offset, offset + length)));
+				offset += length;
+			}
+			if (offset !== raw.length)
+				throw new TapError(
+					BeignetErrorCode.Funding,
+					'Trailing interactive Bitcoin witness bytes'
+				);
+			witnesses.set(index, stack);
+		}
+		return witnesses;
 	}
 	async broadcast(tx: proof.MsgTx): Promise<void> {
 		const result = await this.wallet.broadcastTransaction(

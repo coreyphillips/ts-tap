@@ -1,0 +1,540 @@
+import { Psbt, Transaction } from 'bitcoinjs-lib';
+import { asset, lightning, proof, tapgarden } from 'ts-tap';
+import {
+	scripts,
+	type AssetOpenPair,
+	type IAssetOpenContext,
+	type IAssetOpenDescription,
+	type IAssetOpenPlan,
+	type IAssetOpenFunding,
+	type IAssetOpenExitContext,
+	type IAssetOpenExit,
+	type IOpeningCandidate,
+	type IAuxiliaryDualFunding,
+	type IAssetOpeningPayout
+} from './lightning-engine';
+import type {
+	AssetLightningWallet,
+	AssetLightningStartOptions
+} from './lightning-service';
+import {
+	hex,
+	unhex,
+	bytes,
+	unbytes,
+	pack,
+	unpack,
+	normalized,
+	point,
+	reservation,
+	stored,
+	save,
+	keep,
+	checkedPair,
+	publicRequest,
+	descriptorHash,
+	encodeFundingEvidence,
+	fundingFiles,
+	ownedScript,
+	type DualFundingPolicy,
+	type Proposal,
+	type LocalPlan
+} from './lightning-dual-funding-data';
+import { createProposal } from './lightning-dual-proposal';
+import { signViews, verifyViews } from './lightning-dual-exits';
+import { PayoutWallet } from './lightning-dual-payout';
+
+interface Final {
+	fundingIndex: number;
+	minimumDepth: number;
+	transaction: string;
+	root: string;
+	proofs: string;
+	proofDigest: string;
+}
+const acks = (p: AssetOpenPair<Buffer>): lightning.DualFundingConsent => ({
+	initiator: p[0],
+	acceptor: p[1]
+});
+const sortBySerial = (
+	a: { serialId: bigint },
+	b: { serialId: bigint }
+): number => (a.serialId < b.serialId ? -1 : a.serialId > b.serialId ? 1 : 0);
+export class DualFundingWallet implements IAuxiliaryDualFunding {
+	readonly version = 1;
+	private readonly payouts: PayoutWallet;
+	constructor(
+		private readonly wallet: AssetLightningWallet,
+		private readonly store: lightning.LightningStore,
+		private readonly policy: DualFundingPolicy,
+		private readonly options: AssetLightningStartOptions
+	) {
+		this.payouts = new PayoutWallet(wallet, store, options);
+	}
+	contribution(
+		peer: string,
+		initiator: boolean,
+		sats: bigint
+	): bigint | undefined {
+		return this.policy.contribution(peer, initiator, sats);
+	}
+	propose(ctx: IAssetOpenContext): Promise<Buffer> {
+		return createProposal(this.wallet, this.store, this.policy, ctx);
+	}
+	private local(id: string): LocalPlan {
+		const local = stored<LocalPlan>(this.store, 'local/' + id);
+		if (!local) throw Error('Missing local dual opening proposal');
+		return local;
+	}
+	private async reuse(
+		id: string,
+		action: () => Promise<Buffer>
+	): Promise<Buffer> {
+		const previous = stored<string>(this.store, id);
+		if (previous !== undefined) return unbytes(previous);
+		const result = await action();
+		keep(this.store, id, result);
+		return result;
+	}
+	private input(
+		ctx: IAssetOpenContext,
+		raws: AssetOpenPair<Buffer>,
+		digest: Buffer
+	): {
+		id: string;
+		local: LocalPlan;
+		pair: AssetOpenPair<Proposal>;
+		req: lightning.DualFundingRequest;
+	} {
+		const id = hex(ctx.attempt),
+			local = this.local(id),
+			pair = checkedPair(ctx, raws, local);
+		const key = normalized(
+			scripts().createTaprootFundingScript(
+				ctx.open.fundingPubkey,
+				ctx.accept.fundingPubkey,
+				undefined,
+				Buffer.alloc(32)
+			).internalKey
+		);
+		const req = publicRequest(ctx, pair, key, digest);
+		const amount = (ctx.isInitiator ? ctx.open : ctx.accept).fundingSatoshis;
+		const ownIn = req.inputs
+			.filter((i) => i.owner === local.owner)
+			.reduce((n, i) => n + i.prevTx.txOut[i.outputIndex].value, 0n);
+		const ownChange = req.outputs
+			.filter((o) => o.role !== 'funding' && o.owner === local.owner)
+			.reduce((n, o) => n + o.value, 0n);
+		const fee = ownIn - amount - ownChange;
+		if (fee < 0n || fee > BigInt(local.maxFee))
+			throw Error('Local opening funding fee differs from the approved budget');
+		return { id, local, pair, req };
+	}
+	async describe(
+		ctx: IAssetOpenContext,
+		raws: AssetOpenPair<Buffer>
+	): Promise<IAssetOpenDescription> {
+		const { req } = this.input(ctx, raws, Buffer.alloc(32));
+		return {
+			inputs: req.inputs
+				.map((i) => ({
+					serialId: i.serialId,
+					txid: proof.txid(i.prevTx),
+					vout: i.outputIndex,
+					sequence: i.sequence,
+					prevTx: proof.encodeTx(i.prevTx)
+				}))
+				.sort(sortBySerial),
+			outputs: req.outputs
+				.map((o) => ({
+					serialId: o.serialId,
+					kind:
+						o.role === 'funding' ? ('funding' as const) : ('change' as const),
+					valueSats: o.value,
+					descriptorHash: descriptorHash(o)
+				}))
+				.sort(sortBySerial)
+		};
+	}
+	async prepare(
+		ctx: IAssetOpenContext,
+		raws: AssetOpenPair<Buffer>,
+		digest: Buffer
+	): Promise<IAssetOpenPlan> {
+		const { id, local, pair, req } = this.input(ctx, raws, digest);
+		const wallet = this.wallet;
+		const p = await lightning.prepareDualFunding(req, {
+			context: wallet.freighter.verifierContext(),
+			fetchProvenance: this.options.fetchProvenance,
+			resolveGroupProof: this.options.groupProofResolver
+				? async (k): Promise<proof.File> =>
+						proof.decodeFile(await this.options.groupProofResolver!(hex(k)))
+				: undefined,
+			isAnchorUnspent: wallet.chain.isAnchorUnspent.bind(wallet.chain)
+		});
+		keep(this.store, 'paired/' + id, pack(pair));
+		keep(this.store, 'layout/' + id, p.layoutDigest);
+		const sign = (input: lightning.DualFundingSpend): Promise<Buffer> => {
+			const r = local.selected.find(
+				(coin) =>
+					coin.assetId === hex(input.assetId) &&
+					coin.scriptKey === hex(input.scriptKey) &&
+					coin.anchorOutPoint === point(input.outpoint)
+			);
+			if (!r?.scriptKeyDescriptor)
+				throw Error('No owned signing key at the requested asset outpoint');
+			return wallet.keys.signVirtualTx({
+				key: tapgarden.keyFromRecord(r.scriptKeyDescriptor),
+				sigHash: input.sigHash,
+				tapscriptRoot: r.scriptKeyTweak ? unhex(r.scriptKeyTweak) : undefined
+			});
+		};
+		return {
+			digest: p.layoutDigest,
+			consent: () =>
+				this.reuse('consent/' + id, () =>
+					wallet.keys.signVirtualTx({
+						key: tapgarden.keyFromRecord(local.joint),
+						sigHash: p.layoutDigest
+					})
+				),
+			authorize: async (consents): Promise<Buffer> => {
+				const inputs = lightning
+					.authorizeDualFunding(p, acks(consents))
+					.filter((i) => i.owner === local.owner);
+				return this.reuse('auth/' + id, async () =>
+					pack(await Promise.all(inputs.map(async (i) => hex(await sign(i)))))
+				);
+			},
+			finalize: async (
+				consents,
+				authorizations
+			): Promise<IAssetOpenFunding> => {
+				const inputs = lightning.authorizeDualFunding(p, acks(consents)),
+					arrays = authorizations.map((a) => unpack<string[]>(a)),
+					cursor = [0, 0];
+				const witnesses = inputs.map((i) => {
+					const side = i.owner === 'initiator' ? 0 : 1;
+					return { ...i, signature: unhex(arrays[side][cursor[side]++], 64) };
+				});
+				if (
+					arrays.some(
+						(list, i) => !Array.isArray(list) || list.length !== cursor[i]
+					)
+				)
+					throw Error('Unexpected opening input signatures');
+				const result = lightning.completeDualFunding(
+						p,
+						acks(consents),
+						witnesses
+					),
+					fundingProofs = encodeFundingEvidence(
+						id,
+						result.prove().map((r) => r.provenance)
+					);
+				const tx = proof.encodeTx(result.transaction),
+					out = {
+						transaction: bytes(tx),
+						fundingIndex: [...req.outputs]
+							.sort(sortBySerial)
+							.findIndex((output) => output.role === 'funding'),
+						minimumDepth: ctx.accept.minimumDepth,
+						root: hex(result.fundingRoot),
+						proofs: bytes(fundingProofs),
+						proofDigest: hex(result.finalDigest)
+					} satisfies Final;
+				keep(this.store, 'final/' + id, pack(out));
+				return {
+					transaction: tx,
+					fundingRoot: result.fundingRoot,
+					proofDigest: result.finalDigest,
+					fundingProofs
+				};
+			}
+		};
+	}
+	private final(id: string): Final {
+		const raw = stored<string>(this.store, 'final/' + id);
+		if (!raw) throw Error('Missing complete dual funding proofs');
+		return unpack<Final>(unbytes(raw));
+	}
+	private checkedCandidate(id: string, c: IOpeningCandidate): Final {
+		const local = this.local(id),
+			f = this.final(id);
+		if (
+			local.channelId !== c.channelId ||
+			c.isInitiator !== (local.owner === 'initiator') ||
+			f.fundingIndex !== c.fundingOutputIndex ||
+			f.minimumDepth !== c.minimumDepth ||
+			f.transaction !== bytes(unhex(c.fundingTxHex))
+		)
+			throw Error('Unexpected dual funding candidate');
+		return f;
+	}
+
+	private exitInfo(ctx: IAssetOpenExitContext): {
+		id: string;
+		pair: AssetOpenPair<Proposal>;
+		local: LocalPlan;
+	} {
+		const id = hex(ctx.opening.attempt),
+			raw = stored<string>(this.store, 'paired/' + id),
+			f = this.checkedCandidate(id, ctx.candidate);
+		if (
+			!raw ||
+			f.proofs !== bytes(ctx.funding.fundingProofs) ||
+			f.transaction !== bytes(ctx.funding.transaction) ||
+			f.root !== hex(ctx.funding.fundingRoot) ||
+			f.proofDigest !== hex(ctx.funding.proofDigest) ||
+			ctx.candidate.fundingTxHex !== hex(ctx.funding.transaction)
+		)
+			throw Error('Exit does not spend the agreed funding transaction');
+		return {
+			id,
+			pair: unpack<AssetOpenPair<Proposal>>(unbytes(raw)),
+			local: this.local(id)
+		};
+	}
+	async signExits(ctx: IAssetOpenExitContext): Promise<Buffer> {
+		const { id, pair, local } = this.exitInfo(ctx);
+		return this.reuse('exitshares/' + id, () =>
+			signViews(ctx, pair, (sigHash) =>
+				this.wallet.keys.signVirtualTx({
+					key: tapgarden.keyFromRecord(local.joint),
+					sigHash
+				})
+			)
+		);
+	}
+	async verifyExits(
+		ctx: IAssetOpenExitContext,
+		sigs: AssetOpenPair<Buffer>
+	): Promise<{ local: IAssetOpenExit; remote: IAssetOpenExit }> {
+		const { id, pair } = this.exitInfo(ctx);
+		const result = verifyViews(ctx, pair, sigs);
+		keep(this.store, 'exits/' + id, pack(result));
+		keep(this.store, 'channel/' + ctx.candidate.channelId, unhex(id, 32));
+		return result;
+	}
+	async signFunding(
+		c: IOpeningCandidate,
+		raw: Buffer,
+		tx: Transaction,
+		indices: readonly number[],
+		prevouts: { scripts: Buffer[]; values: bigint[] }
+	): Promise<Buffer[][]> {
+		const { id } = fundingFiles(raw),
+			local = this.local(id),
+			f = this.checkedCandidate(id, c);
+		if (
+			!stored(this.store, 'exits/' + id) ||
+			local.channelId !== c.channelId ||
+			f.proofs !== bytes(raw) ||
+			c.fundingTxHex !== tx.toHex() ||
+			bytes(tx.toBuffer()) !== f.transaction
+		)
+			throw Error(
+				'Missing verified state-zero commitments for these funding inputs'
+			);
+		const source = Psbt.fromBase64(local.psbt),
+			psbt = new Psbt();
+		psbt.setVersion(tx.version);
+		psbt.setLocktime(tx.locktime);
+		for (const k of source.data.globalMap.unknownKeyVals ?? [])
+			psbt.addUnknownKeyValToGlobal(k);
+		const own: number[] = [];
+		if (
+			c.inputs.length !== tx.ins.length ||
+			prevouts.scripts.length !== tx.ins.length ||
+			prevouts.values.length !== tx.ins.length
+		)
+			throw Error('Missing exact prevouts for funding');
+		tx.ins.forEach((input, index) => {
+			const prev = Transaction.fromHex(c.inputs[index].prevTxHex),
+				out = prev.outs[input.index];
+			if (
+				!out ||
+				!prev.getHash().equals(input.hash) ||
+				!prevouts.scripts[index].equals(out.script) ||
+				prevouts.values[index] !== BigInt(out.value)
+			)
+				throw Error('Incorrect Bitcoin funding prevout');
+			const i = source.txInputs.findIndex(
+				(s) => s.hash.equals(input.hash) && s.index === input.index
+			);
+			const isOwned = i >= 0;
+			if (c.inputs[index].isLocal !== isOwned)
+				throw Error('Bitcoin funding ownership changed');
+			if (i >= 0) own.push(index);
+			psbt.addInput({
+				hash: input.hash,
+				index: input.index,
+				sequence: input.sequence,
+				...(i >= 0 ? source.data.inputs[i] : { witnessUtxo: out })
+			});
+		});
+		if (
+			own.length !== source.inputCount ||
+			indices.length !== own.length ||
+			own.some((i, j) => indices[j] !== i)
+		)
+			throw Error('Requested funding indices do not match local inputs');
+		tx.outs.forEach((o) => psbt.addOutput(o));
+		return this.wallet.lock('wallet', async () => {
+			if (stored(this.store, 'abandoned/' + id))
+				throw Error('Dual opening was abandoned');
+			const rawWitnesses = await this.reuse(
+				'funding-witnesses/' + id,
+				async () => {
+					if (
+						!(await this.wallet.stores.assets.reserveAssets!(
+							reservation(id),
+							local.selected,
+							Date.now()
+						))
+					)
+						throw Error('Local funding assets are no longer available');
+					const signed = await this.wallet.anchor.signTransferInputs!(
+						psbt.toBase64(),
+						own
+					);
+					return pack(
+						own.map((i) => {
+							const witness = signed.get(i);
+							if (!witness?.length)
+								throw Error('Wallet omitted local funding witness');
+							return witness.map(hex);
+						})
+					);
+				}
+			);
+			return unpack<string[][]>(rawWitnesses).map((stack) =>
+				stack.map((w) => unhex(w))
+			);
+		});
+	}
+	async abandon(ctx: IAssetOpenContext): Promise<void> {
+		const id = hex(ctx.attempt);
+		await this.wallet.lock('wallet', async () => {
+			const local = stored<LocalPlan>(this.store, 'local/' + id);
+			if (
+				local &&
+				(local.peer !== ctx.peer ||
+					local.channelId !== hex(ctx.channelId) ||
+					local.owner !== (ctx.isInitiator ? 'initiator' : 'acceptor'))
+			)
+				throw Error('Cannot retire another opening attempt');
+			if (stored(this.store, 'funding-witnesses/' + id))
+				throw Error('Funding witnesses are already committed');
+			save(this.store, 'abandoned/' + id, true);
+			await this.wallet.anchor.releaseFunding?.(reservation(id));
+			await this.wallet.stores.assets.releaseAssets?.(reservation(id));
+		});
+	}
+	async confirmFunding(c: IOpeningCandidate, raw: Buffer): Promise<void> {
+		const { id, files } = fundingFiles(raw),
+			local = this.local(id),
+			f = this.checkedCandidate(id, c);
+		if (
+			f.proofs !== bytes(raw) ||
+			local.channelId !== c.channelId ||
+			f.transaction !== bytes(unhex(c.fundingTxHex)) ||
+			c.minimumDepth < 1
+		)
+			throw Error('Unrecognized funding confirmation');
+		await tapgarden.buriedBlock(
+			this.wallet.chain,
+			proof.decodeTx(unhex(c.fundingTxHex)),
+			c.minimumDepth
+		);
+		await tapgarden.refreshChainInclusion(
+			this.wallet.chain,
+			{ files },
+			c.minimumDepth
+		);
+		const outputs: { record: tapgarden.OwnedAssetRecord; file: Buffer }[] = [];
+		for (const file of files) {
+			await proof.verifyFile(file, this.wallet.freighter.verifierContext());
+			const p = proof.fileLastProof(file),
+				a = p.asset;
+			const owned = a.scriptKey.equals(ownedScript(local.changeScript)),
+				funding = p.inclusionProof.outputIndex === c.fundingOutputIndex;
+			if (!owned && !funding) continue;
+			if (
+				owned &&
+				!p.inclusionProof.internalKey
+					.subarray(1)
+					.equals(
+						tapgarden.keyFromRecord(local.changeAnchor).pubKey.subarray(1)
+					)
+			)
+				throw Error('Asset change anchor is not locally owned');
+			const outpoint = proof.proofOutPoint(p);
+			const loc = point(outpoint);
+			const unspent = await this.wallet.chain.isAnchorUnspent(
+				outpoint,
+				p.anchorTx.txOut[outpoint.index].pkScript
+			);
+			outputs.push({
+				file: proof.encodeFile(file),
+				record: {
+					assetId: hex(asset.assetId(a)),
+					scriptKey: hex(a.scriptKey),
+					anchorOutPoint: loc,
+					name: a.genesis.tag,
+					type: a.genesis.type,
+					amount: a.amount.toString(),
+					asset: hex(asset.encodeAsset(a)),
+					...(a.groupKey ? { groupKey: hex(a.groupKey.groupPubKey) } : {}),
+					watchOnly: !owned,
+					spentExternally: !unspent,
+					...(owned
+						? {
+								scriptKeyDescriptor: local.changeScript,
+								anchorKeyDescriptor: local.changeAnchor
+							}
+						: {})
+				}
+			});
+			if (owned) await this.wallet.anchor.protectAnchor?.(loc);
+		}
+		if (
+			!(await this.wallet.stores.commitAssetTransition!({
+				inputs: local.selected,
+				reservationId: reservation(id),
+				outputs
+			}))
+		)
+			throw Error('Funding transition conflicts with wallet records');
+		await this.wallet.anchor.releaseFunding?.(reservation(id));
+	}
+	async retractFunding(c: IOpeningCandidate): Promise<void> {
+		const attempt = stored<string>(this.store, 'channel/' + c.channelId);
+		if (!attempt) throw Error('No admitted dual funding for this channel');
+		this.checkedCandidate(hex(unbytes(attempt)), c);
+		const hash = Transaction.fromHex(c.fundingTxHex).getId();
+		for (const r of await this.wallet.stores.assets.listAssets())
+			if (r.anchorOutPoint.startsWith(hash + ':') && !r.spentExternally)
+				await this.wallet.stores.assets.putAsset({
+					...r,
+					spentExternally: true
+				});
+	}
+	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null> {
+		const { id } = fundingFiles(ctx.fundingProofs);
+		const f = this.final(id),
+			exits = stored<string>(this.store, 'exits/' + id);
+		if (
+			!exits ||
+			f.proofs !== bytes(ctx.fundingProofs) ||
+			unpack<{ local: IAssetOpenExit; remote: IAssetOpenExit }>(unbytes(exits))[
+				ctx.holder
+			].proofs !== hex(ctx.exitProofs)
+		)
+			throw Error('Unexpected payout commitment');
+		return this.payouts.recover(ctx, this.local(id));
+	}
+	close(): void {
+		this.payouts.close();
+	}
+}

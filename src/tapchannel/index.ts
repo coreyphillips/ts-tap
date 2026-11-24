@@ -1,5 +1,6 @@
 export * from './errors';
 export * from './scripts';
+export * from './joint-funding';
 export * from './view';
 export * from './commitment';
 export * from './signing';

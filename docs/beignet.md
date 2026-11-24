@@ -1347,6 +1347,38 @@ with auxiliary channels is still to do.
 channels do and do not do, in sentences for an application's own
 documentation.
 
+### Opening with two contributors on regtest
+
+Both wallets enable `finalTaprootWallet` and `dualFundedAssets` on a fresh
+regtest node. Each extension supplies its own `dualFunding` policy to
+`createAssetLightningHost`. The engine must advertise `dualFunding:v1`.
+The policy runs after the host's wallet service starts.
+
+`contribution(peerPubkey, isInitiator, openerSats)` returns the satoshis that
+this wallet will put into a channel with that peer. Returning `undefined`
+declines the opening. The opener's policy returns the amount requested in
+`lightningNode.openChannelV2(peer, { fundingSatoshis, dualFundedAssets: true })`.
+The responder's policy sets its share independently.
+
+`selectContribution({ role, peerPubkey, attemptId, bitcoinContributionSats })`
+returns `{ assets, maximumFeeSats, groupKey? }`. Each entry in `assets` has
+a 32-byte `assetId` and a positive `amount` in asset units. Both sides
+contribute assets to the joint output. An opening can include up to three
+fungible issuances of the same authenticated group. The wallet selects its
+own confirmed inputs and derives its change and payout keys. Its fee budget
+is in satoshis and covers its own share of the Bitcoin transaction fee.
+
+The wallets exchange complete input histories and agree on the layout before
+signing the virtual transfers. Each then verifies both state-zero exits and
+keeps its proofs before releasing Bitcoin input witnesses. After confirmation
+the wallet records its change with its spend keys. A unilateral close pays
+each owner through its own confirmed asset sweep. The durable extension store
+and the original signing wallet are required for this flow.
+
+The two-wallet example runs each holder's unilateral close and spends the
+resulting wallet assets. Set `LIGHTNING_REGTEST_DUAL_FUNDING=1` when running
+the private Lightning regtest suite with the matching engine tarball.
+
 ### An invoice paid in parts
 
 A payer may split a payment whenever the invoice lets it. A payment that

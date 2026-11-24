@@ -1,4 +1,11 @@
-import { assetId, copyAsset, type Asset, type OutPoint } from '../asset';
+import {
+	assetId,
+	AssetType,
+	copyAsset,
+	tapCommitmentKey,
+	type Asset,
+	type OutPoint
+} from '../asset';
 import { TapError, type TapErrorCode } from '../errors';
 import {
 	decodeProof,
@@ -28,9 +35,11 @@ import {
 	hasSplitCommitment,
 	inputAsset,
 	nonAssetExclusionProofs,
+	prepareAnchoringTemplate,
 	prepareOutputAssets,
 	splitRootOutput,
 	validateAllocation,
+	validateAnchorInputs,
 	type Allocation,
 	type AnchorTemplate,
 	type OutputCommitments
@@ -38,6 +47,8 @@ import {
 import { newInputSet } from '../tapscript/tx';
 import { validateWitnesses } from '../vm/vm';
 import { channelFundingScriptKey, channelFundingSpendWitness } from './scripts';
+import { jointFundingScript, jointFundingWitness } from './joint-funding';
+import { virtualSigningRequest } from './signing';
 import { TapchannelErrorCode } from './errors';
 
 export interface StxoFeatures {
@@ -57,6 +68,19 @@ export interface BuiltCommitment extends StxoFeatures {
 	template: AnchorTemplate;
 	/** Proofs reference this provisional transaction until close confirmation. */
 	commitment: Commitment;
+}
+
+/** Initial allocation signed by both contributors, expressed from this commitment's view. */
+export interface JointCommitmentRequest extends BuildCommitmentRequest {
+	firstKey: Buffer;
+	secondKey: Buffer;
+	balances: readonly { assetId: Buffer; local: bigint; remote: bigint }[];
+}
+
+export interface JointCommitmentSignature {
+	assetId: Buffer;
+	firstSignature: Buffer;
+	secondSignature: Buffer;
 }
 
 const fail = (code: TapErrorCode, message: string): never => {
@@ -400,17 +424,14 @@ export const toCommitment = (
 	return result;
 };
 
-/** Synchronous asset commitment construction from the host's Bitcoin allocations. */
-export const buildCommitment = (
-	request: BuildCommitmentRequest
-): BuiltCommitment => {
+const commitmentFundingProofs = (request: BuildCommitmentRequest): Proof[] => {
 	if (!request.fundingProofs.length || (request.spender && !request.stxo))
 		fail(
 			TapchannelErrorCode.InvalidFunding,
 			'invalid funding proofs or feature flags'
 		);
 	const ids = new Set<string>();
-	const proofs = request.fundingProofs.map((proof) => {
+	return request.fundingProofs.map((proof) => {
 		if (!sameOutpoint(proofOutPoint(proof), request.fundingOutpoint))
 			fail(
 				TapchannelErrorCode.InvalidFunding,
@@ -425,6 +446,13 @@ export const buildCommitment = (
 		ids.add(id);
 		return proofCopy(proof);
 	});
+};
+
+/** Synchronous asset commitment construction from the host's Bitcoin allocations. */
+export const buildCommitment = (
+	request: BuildCommitmentRequest
+): BuiltCommitment => {
+	const proofs = commitmentFundingProofs(request);
 	const allocations = request.allocations.map((allocation) => ({
 		...allocation,
 		outputCommitment: undefined
@@ -437,6 +465,14 @@ export const buildCommitment = (
 		VPacketVersion.V1
 	);
 	signCommitVirtualPackets(packets);
+	return assembleCommitment(request, allocations, packets);
+};
+
+function assembleCommitment(
+	request: BuildCommitmentRequest,
+	allocations: Allocation[],
+	packets: VPacket[]
+): BuiltCommitment {
 	const outputCommitments = createOutputCommitments(packets, {
 		noSTXOProofs: !request.stxo,
 		spenderLeaves: request.spender
@@ -467,7 +503,175 @@ export const buildCommitment = (
 	};
 	createProofs(bundle, tx, provisionalBlock());
 	return { ...bundle, commitment: toCommitment(allocations, packets, request) };
-};
+}
+
+function prepareJointPackets(request: JointCommitmentRequest): VPacket[] {
+	const { scriptKey } = jointFundingScript(request.firstKey, request.secondKey);
+	if (
+		request.fundingProofs.length > 3 ||
+		request.balances.length !== request.fundingProofs.length
+	)
+		fail(
+			TapchannelErrorCode.InvalidFunding,
+			'expected one balance per funded issuance'
+		);
+	const proofs = commitmentFundingProofs(request);
+	const byId = new Map(
+		request.balances.map((balance) => [
+			balance.assetId.toString('hex'),
+			balance
+		])
+	);
+	const totals = new Map<number, bigint>([
+		[AllocationType.ToLocal, 0n],
+		[AllocationType.ToRemote, 0n]
+	]);
+	for (const { local, remote } of request.balances) {
+		if (
+			typeof local !== 'bigint' ||
+			typeof remote !== 'bigint' ||
+			local < 0n ||
+			remote < 0n
+		)
+			fail(TapchannelErrorCode.InvalidAmount, 'invalid funding balance');
+		totals.set(
+			AllocationType.ToLocal,
+			totals.get(AllocationType.ToLocal)! + local
+		);
+		totals.set(
+			AllocationType.ToRemote,
+			totals.get(AllocationType.ToRemote)! + remote
+		);
+	}
+	const ordered = [...request.allocations].sort(
+		(a, b) => a.outputIndex - b.outputIndex
+	);
+	for (const [index, allocation] of ordered.entries()) {
+		validateAllocation(allocation);
+		if (allocation.outputIndex !== index || allocation.btcAmount === undefined)
+			fail(
+				TapchannelErrorCode.InvalidOutput,
+				'expected contiguous Bitcoin outputs with values'
+			);
+		if (allocation.type === AllocationType.NoAssets) continue;
+		if (
+			allocation.amount === 0n ||
+			allocation.amount !== totals.get(allocation.type)
+		)
+			fail(
+				TapchannelErrorCode.InvalidOutput,
+				'opening output differs from the agreed balances'
+			);
+		totals.delete(allocation.type);
+	}
+	if ([...totals.values()].some((amount) => amount > 0n))
+		fail(TapchannelErrorCode.InvalidOutput, 'missing opening balance output');
+	const firstGroup = tapCommitmentKey(proofs[0].asset);
+	const sorted = proofs.sort((a, b) =>
+		Buffer.compare(assetId(a.asset), assetId(b.asset))
+	);
+	const packets = sorted.map((proof) => {
+		const id = assetId(proof.asset);
+		const balance = byId.get(id.toString('hex'));
+		if (
+			!balance ||
+			balance.local + balance.remote !== proof.asset.amount ||
+			proof.asset.amount <= 0n
+		)
+			return fail(
+				TapchannelErrorCode.InvalidAmount,
+				'opening allocation differs from the funded issuance'
+			);
+		if (
+			proof.asset.genesis.type !== AssetType.Normal ||
+			!proof.asset.scriptKey.equals(scriptKey) ||
+			!tapCommitmentKey(proof.asset).equals(firstGroup)
+		)
+			return fail(
+				TapchannelErrorCode.InvalidFunding,
+				'issuance differs from the jointly funded asset'
+			);
+		const pieces = ordered
+			.filter((allocation) => allocation.type !== AllocationType.NoAssets)
+			.map((allocation) => ({
+				...allocation,
+				amount:
+					allocation.type === AllocationType.ToLocal
+						? balance.local
+						: balance.remote
+			}));
+		const [packet] = distributeCoins(
+			[proof],
+			pieces,
+			request.chainParamsHrp,
+			true,
+			VPacketVersion.V1
+		);
+		prepareOutputAssets(packet);
+		return packet;
+	});
+	validateAnchorInputs(prepareAnchoringTemplate(packets), packets);
+	return packets;
+}
+
+/** Each side signs one asset VM digest for each issuance in each commitment view. */
+export function jointCommitmentDigests(
+	request: JointCommitmentRequest
+): { assetId: Buffer; sigHash: Buffer }[] {
+	const { leafScript } = jointFundingScript(
+		request.firstKey,
+		request.secondKey
+	);
+	const compressedKey = Buffer.concat([Buffer.from([2]), request.firstKey]);
+	return prepareJointPackets(request).map((packet) => {
+		const signing = virtualSigningRequest(
+			packet,
+			0,
+			compressedKey,
+			0,
+			leafScript
+		);
+		return { assetId: signing.assetId, sigHash: signing.sigHash };
+	});
+}
+
+/** Rebuild the exact allocations and validate both signatures in the VM before generating proofs. */
+export function completeJointCommitment(
+	request: JointCommitmentRequest,
+	signatures: readonly JointCommitmentSignature[]
+): BuiltCommitment {
+	const packets = prepareJointPackets(request);
+	if (signatures.length !== packets.length)
+		fail(
+			TapchannelErrorCode.InvalidSignature,
+			'expected one signature pair per funded issuance'
+		);
+	for (const packet of packets) {
+		const id = packet.inputs[0].prevId.id;
+		const sig = signatures.find((item) => item.assetId.equals(id));
+		if (!sig)
+			return fail(
+				TapchannelErrorCode.InvalidSignature,
+				'missing signatures for a funded issuance'
+			);
+		setPacketWitnesses(packet, [
+			jointFundingWitness(
+				request.firstKey,
+				sig.firstSignature,
+				request.secondKey,
+				sig.secondSignature
+			)
+		]);
+	}
+	return assembleCommitment(
+		request,
+		request.allocations.map((allocation) => ({
+			...allocation,
+			outputCommitment: undefined
+		})),
+		packets
+	);
+}
 
 /** Re-anchor a precomputed commitment to the real confirmed transaction. */
 export const finalizeCommitmentProofs = (

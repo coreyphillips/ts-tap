@@ -684,6 +684,10 @@ export class Freighter {
 		const ids = [...holders].sort();
 		const parcels = new Map<string, SendParcel | undefined>();
 		for (const id of ids) {
+			// The opening may already have released a funding witness. Its controller
+			// alone knows when this asset can safely return to coin selection.
+			if (id.startsWith('dual-open/'))
+				fail(E.NotCancellable, 'asset reserved by a dual-funded opening');
 			const x = await this.stores.parcels.getParcel(id);
 			if (
 				x &&

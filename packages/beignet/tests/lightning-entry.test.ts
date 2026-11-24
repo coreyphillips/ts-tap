@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 import { lightning } from 'ts-tap';
+import * as native from 'beignet/lightning';
 import * as entry from '../src/lightning';
 import { REQUIRED_SURFACES } from '../src/lightning-engine';
 import {
@@ -144,6 +145,43 @@ describe('the asset Lightning host', () => {
 			supported: true,
 			missing: []
 		});
+	});
+
+	it('only attaches dual funding when the wallet requests it on a capable engine and has a running service', async function () {
+		const options = {
+			store: entry.lightningStore(fakeBackend()),
+			hrp: 'taprt',
+			dualFunding: {
+				contribution: () => 50_000n,
+				selectContribution: async () => ({ assets: [], maximumFeeSats: 700n })
+			}
+		};
+		const surface = 'dualFunding:v1';
+		expect(make().host.attachment.auxiliaryChannels).not.to.have.property(
+			'dualFunding'
+		);
+		const stated = (
+			native.channel as {
+				AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
+			}
+		).AUXILIARY_CHANNELS_API;
+		if (engineStatesItsOwnContract() && !stated?.surfaces.includes(surface)) {
+			expect(() => entry.createAssetLightningHost(options)).to.throw();
+			return;
+		}
+		const named = ENGINE_API.surfaces.includes(surface);
+		if (!named) ENGINE_API.surfaces.push(surface);
+		try {
+			const host = entry.createAssetLightningHost(options);
+			const hook = host.attachment.auxiliaryChannels.dualFunding;
+			expect(hook?.version).to.equal(1);
+			expect(hook!.contribution(PEER, true, 50_000n)).to.equal(undefined);
+			host.attachment.bind(fakeNode());
+			expect(hook!.contribution(PEER, true, 50_000n)).to.equal(undefined);
+		} finally {
+			if (!named)
+				ENGINE_API.surfaces.splice(ENGINE_API.surfaces.indexOf(surface), 1);
+		}
 	});
 
 	it('goes by what the engine states of itself: version 1 of the contract, with every surface the adapter uses', function (this: Mocha.Context): void {

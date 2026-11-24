@@ -35,6 +35,9 @@ import {
 	addTweakWithIndex,
 	assetSignature,
 	buildCommitment,
+	jointFundingScript,
+	jointCommitmentDigests,
+	completeJointCommitment,
 	buildCooperativeClose,
 	buildCooperativeCloseLayout,
 	prepareAssetSweep,
@@ -299,7 +302,7 @@ describe('native asset channel commitments', () => {
 				).to.throw('pays to another key');
 			}
 		});
-	it('recovers each issuance from a historical to_local output through its revocation leaf', async () => {
+	async function fundGroup(fundingScriptKey: (id: Buffer) => Buffer) {
 		const env = newEnv({ activationHeight: 1 });
 		const mint = async (
 			name: string,
@@ -355,7 +358,7 @@ describe('native asset channel commitments', () => {
 					internalKey: tree.internalKey,
 					nonAssetLeaves: tree.leaves,
 					genScriptKey: (id): VOutputScriptKey => ({
-						pubKey: channelFundingScriptKey(id)
+						pubKey: fundingScriptKey(id)
 					})
 				}
 			],
@@ -400,6 +403,149 @@ describe('native asset channel commitments', () => {
 			);
 			return suffix;
 		});
+		return { env, first, second, byId, context, proofs };
+	}
+
+	for (const holder of ['initiator', 'acceptor'] as const)
+		it(`requires both virtual signatures for every issuance of the ${holder}'s state-zero exit`, async () => {
+			const firstKey = pub(1).subarray(1);
+			const secondKey = pub(2).subarray(1);
+			const script = jointFundingScript(firstKey, secondKey);
+			const { env, first, second, proofs, byId, context } = await fundGroup(
+				() => script.scriptKey
+			);
+			const balances = [
+				{
+					assetId: Buffer.from(first.record.assetId, 'hex'),
+					local: 76n,
+					remote: 324n
+				},
+				{
+					assetId: Buffer.from(second.record.assetId, 'hex'),
+					local: 355n,
+					remote: 245n
+				}
+			];
+			const keyIndex = holder === 'initiator' ? 5 : 10;
+			const allocations = [
+				{
+					...allocation(AllocationType.ToLocal, 431n, 0, keyIndex),
+					splitRoot: true
+				},
+				allocation(AllocationType.ToRemote, 569n, 1, keyIndex + 1)
+			];
+			const request = {
+				fundingProofs: proofs,
+				fundingOutpoint: proofOutPoint(proofs[0]),
+				allocations,
+				chainParamsHrp: hrp,
+				stxo: true,
+				spender: true,
+				firstKey,
+				secondKey,
+				balances
+			};
+			const digests = jointCommitmentDigests(request);
+			expect(
+				digests.map(({ assetId: id }) => id.toString('hex'))
+			).to.have.members([first.record.assetId, second.record.assetId]);
+			const signatures = digests.map(({ assetId: id, sigHash }) => ({
+				assetId: id,
+				firstSignature: Buffer.from(
+					ecc.signSchnorr(sigHash, Buffer.alloc(32, 1), Buffer.alloc(32))
+				),
+				secondSignature: Buffer.from(
+					ecc.signSchnorr(sigHash, Buffer.alloc(32, 2), Buffer.alloc(32))
+				)
+			}));
+			const [a, b] = signatures;
+			expect(() => completeJointCommitment(request, [a])).to.throw();
+			expect(() => completeJointCommitment(request, [a, a])).to.throw();
+			expect(() =>
+				completeJointCommitment(request, [
+					a,
+					{ ...b, firstSignature: a.firstSignature }
+				])
+			).to.throw();
+			expect(() =>
+				completeJointCommitment(request, [
+					{ ...a, secondSignature: Buffer.alloc(64) },
+					b
+				])
+			).to.throw();
+			expect(() =>
+				jointCommitmentDigests({ ...request, secondKey: pub(3).subarray(1) })
+			).to.throw();
+			expect(() =>
+				jointCommitmentDigests({
+					...request,
+					fundingOutpoint: { ...request.fundingOutpoint, index: 1 }
+				})
+			).to.throw();
+			const [one, two] = balances;
+			expect(() =>
+				jointCommitmentDigests({
+					...request,
+					balances: [
+						{ ...one, local: 75n },
+						{ ...two, local: 356n }
+					]
+				})
+			).to.throw();
+			expect(() =>
+				completeJointCommitment(
+					{
+						...request,
+						balances: [
+							{ ...one, local: 75n, remote: 325n },
+							{ ...two, local: 356n, remote: 244n }
+						]
+					},
+					signatures
+				)
+			).to.throw();
+			expect(() =>
+				completeJointCommitment(
+					{
+						...request,
+						allocations: [
+							allocations[0],
+							allocation(AllocationType.ToRemote, 569n, 1, 19)
+						]
+					},
+					signatures
+				)
+			).to.throw();
+			const signed = completeJointCommitment(request, signatures);
+			for (const packet of signed.packets) validatePacketWitnesses(packet);
+			await env.wallet.broadcast(signed.template.tx);
+			const confirmed = finalizeCommitmentProofs(
+				signed,
+				signed.template.tx,
+				await env.chain.waitForConfirmation(signed.template.tx)
+			);
+			for (const [side, outputs] of [
+				['local', confirmed.localAssets],
+				['remote', confirmed.remoteAssets]
+			] as const) {
+				expect(outputs).to.have.length(2);
+				for (const { assetId: id, proof } of outputs) {
+					const file = decodeFile(
+						encodeFile(byId.get(id.toString('hex'))!.file)
+					);
+					appendProof(file, proof);
+					await verifyFile(file, context);
+					expect(proof.asset.amount).equal(
+						balances.find((row) => row.assetId.equals(id))![side]
+					);
+				}
+			}
+		});
+
+	it('recovers each issuance from a historical to_local output through its revocation leaf', async () => {
+		const { env, first, second, byId, context, proofs } = await fundGroup(
+			channelFundingScriptKey
+		);
 		// A past commitment in this in-memory chain, with its already available
 		// revocation key. The two original issuances share its to_local output.
 		const delayed = pub(3),
