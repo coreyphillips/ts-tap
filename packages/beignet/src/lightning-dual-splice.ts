@@ -1,4 +1,12 @@
-import { encoding, lightning, proof, tapchannel, tapgarden } from 'ts-tap';
+import {
+	asset,
+	encoding,
+	lightning,
+	proof,
+	tapchannel,
+	tapchannelmsg,
+	tapgarden
+} from 'ts-tap';
 import {
 	scripts,
 	type AssetOpenPair,
@@ -43,6 +51,7 @@ export {
 } from './lightning-dual-splice-proposal';
 
 export interface WalletSpliceBitcoin {
+	maxAcceptedHtlcs?: AssetOpenPair<number>;
 	fundingKeys: AssetOpenPair<Buffer>;
 	lockTime: number;
 	minimumDepth: number;
@@ -307,6 +316,12 @@ export async function describeWalletSplice(
 	raws: AssetOpenPair<Buffer>,
 	bitcoin: WalletSpliceBitcoin
 ) {
+	const maximums = [...(bitcoin.maxAcceptedHtlcs ?? [483, 483])];
+	if (
+		maximums.length !== 2 ||
+		maximums.some((n) => !Number.isSafeInteger(n) || n < 0 || n > 483)
+	)
+		throw Error('Invalid negotiated maximum HTLC counts');
 	const { req, pair } = await spliceRequest(
 		wallet,
 		store,
@@ -315,6 +330,65 @@ export async function describeWalletSplice(
 		bitcoin,
 		Buffer.alloc(32)
 	);
+	const issuances = req
+		.splice!.balances.filter(
+			(b) => b.initiator + b.acceptor + b.encumbered > 0n
+		)
+		.map((b) => ({
+			assetId: hex(b.assetId),
+			funding: b.initiator + b.acceptor + b.encumbered,
+			initiator: b.initiator,
+			acceptor: b.acceptor
+		}));
+	const movements = req.splice!.balances.flatMap((b) =>
+		(['initiator', 'acceptor'] as const).map((owner) => {
+			const inputs = req.inputs
+				.filter((i) => i.owner === owner)
+				.flatMap((i) => i.assets ?? [])
+				.reduce(
+					(total, a) =>
+						total +
+						(asset.assetId(a.ownership.asset).equals(b.assetId)
+							? a.ownership.asset.amount
+							: 0n),
+					0n
+				);
+			const withdrawals = req.outputs
+				.filter((o) => o.role === 'withdrawal' && o.owner === owner)
+				.reduce(
+					(total, o) =>
+						total +
+						(o.role === 'withdrawal'
+							? o.amounts
+									.filter((a) => a.assetId.equals(b.assetId))
+									.reduce((sum, a) => sum + a.amount, 0n)
+							: 0n),
+					0n
+				);
+			const delta = owner === 'initiator' ? b.initiatorDelta : b.acceptorDelta;
+			return {
+				assetId: hex(b.assetId),
+				owner,
+				inputs,
+				change: inputs - withdrawals - delta,
+				withdrawals,
+				delta
+			};
+		})
+	);
+	const width = Math.max(issuances.length, req.balances.length);
+	const maximumRecord = tapchannelmsg.encodeHtlcPartialSigs(
+		Array.from({ length: maximums[0] + maximums[1] }, () =>
+			Array.from({ length: width }, () => ({
+				assetId: Buffer.alloc(32),
+				signature: Buffer.alloc(64),
+				sigHashType: 0x83
+			}))
+		)
+	).length;
+	const record = () => [
+		{ type: tapchannelmsg.ChannelRecordType.HtlcSigs, maxBytes: maximumRecord }
+	];
 	return {
 		inputs: req.inputs.map((i) => ({
 			serialId: i.serialId,
@@ -350,11 +424,9 @@ export async function describeWalletSplice(
 				)
 			};
 		}),
-		movements: req.splice!.balances.map((b) => ({
-			assetId: hex(b.assetId),
-			initiatorDelta: b.initiatorDelta,
-			acceptorDelta: b.acceptorDelta
-		})),
+		parentBalances: { issuances, htlcs: [] },
+		movements,
+		commitmentRecordLimits: [record(), record()] as const,
 		feeBudgets: pair.map((p) => BigInt(p.maximumFeeSats)),
 		relativeSatoshis: pair.map((p) => BigInt(p.relativeSatoshis))
 	};

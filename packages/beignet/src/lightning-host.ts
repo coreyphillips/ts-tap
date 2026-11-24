@@ -212,6 +212,15 @@ export const createAssetLightningHost = <F = unknown>(
 				version: 1,
 				...(dualPolicy.selectSplice
 					? {
+							signSpliceExits: (
+								...args: Parameters<DualFundingWallet['signSpliceExits']>
+							) => running().signSpliceExits(...args),
+							verifySpliceExits: (
+								...args: Parameters<DualFundingWallet['verifySpliceExits']>
+							) => running().verifySpliceExits(...args),
+							retainSpliceExits: (
+								...args: Parameters<DualFundingWallet['retainSpliceExits']>
+							) => running().retainSpliceExits(...args),
 							abandonSplice: (
 								...args: Parameters<DualFundingWallet['abandonSplice']>
 							) => running().abandonSplice(...args),

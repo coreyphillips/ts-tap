@@ -53,6 +53,18 @@ import {
 	type WalletSplicePlan
 } from './lightning-dual-splice';
 
+import {
+	loadWalletSpliceDepth,
+	loadWalletSpliceExits,
+	signWalletSpliceExits,
+	verifyWalletSpliceExits,
+	retainWalletSpliceExits,
+	type WalletSpliceExitViews,
+	type WalletSpliceAuxiliaryExits,
+	type WalletSpliceExactCommitments,
+	type WalletSpliceExitReceipt
+} from './lightning-dual-splice-exits';
+
 export interface FinalOpeningFunding {
 	fundingIndex: number;
 	minimumDepth: number;
@@ -89,6 +101,26 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	}
 	propose(ctx: IAssetOpenContext): Promise<Buffer> {
 		return createProposal(this.wallet, this.store, this.policy, ctx);
+	}
+	signSpliceExits(
+		ctx: WalletSpliceContext,
+		views: WalletSpliceExitViews
+	): Promise<Buffer> {
+		return signWalletSpliceExits(this.wallet, this.store, ctx, views);
+	}
+	verifySpliceExits(
+		ctx: WalletSpliceContext,
+		views: WalletSpliceExitViews,
+		shares: AssetOpenPair<Buffer>
+	): Promise<WalletSpliceAuxiliaryExits> {
+		return verifyWalletSpliceExits(this.wallet, this.store, ctx, views, shares);
+	}
+	retainSpliceExits(
+		ctx: WalletSpliceContext,
+		views: WalletSpliceExitViews,
+		exact: WalletSpliceExactCommitments
+	): Promise<WalletSpliceExitReceipt> {
+		return retainWalletSpliceExits(this.wallet, this.store, ctx, views, exact);
 	}
 	abandonSplice(ctx: WalletSpliceContext): Promise<void> {
 		return abandonWalletSplice(this.wallet, this.store, ctx);
@@ -569,6 +601,57 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 				});
 	}
 	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null> {
+		if (ctx.splice) {
+			const {
+				generation,
+				finalDigest,
+				stateNumber,
+				fundingTxid,
+				fundingOutputIndex
+			} = ctx.splice;
+			if (
+				(generation !== 'parent' && generation !== 'candidate') ||
+				(ctx.holder !== 'local' && ctx.holder !== 'remote')
+			)
+				throw Error('Invalid retained splice payout selection');
+			const channelId = ctx.candidate.channelId;
+			const pointer = stored<string>(this.store, 'channel/' + channelId);
+			if (!pointer) throw Error('Missing original splice payout owner');
+			const openingId = hex(unbytes(pointer));
+			this.checkedCandidate(openingId, ctx.candidate);
+			const owner = this.local(openingId);
+			if (owner.walletGeneration !== 4)
+				throw Error('Splice payout requires its enrolled wallet');
+			const receipt = loadWalletSpliceExits(this.store, channelId, finalDigest);
+			const b = receipt[generation];
+			const local = ctx.holder === 'local';
+			if (
+				receipt.stateNumber !== stateNumber ||
+				b.fundingTxid !== fundingTxid ||
+				b.outputIndex !== fundingOutputIndex ||
+				(local ? b.localRecovery : b.remoteRecovery).ownedOutputIndex !==
+					ctx.outputIndex ||
+				(local ? b.localProofs : b.remoteProofs) !== hex(ctx.exitProofs) ||
+				Transaction.fromHex(
+					local ? b.localCommitment : b.remoteCommitment
+				).getId() !== ctx.parent.getId() ||
+				b.fundingProofs !== hex(ctx.fundingProofs)
+			)
+				throw Error(
+					'Observed splice payout differs from its retained funding and holder proofs'
+				);
+			return this.payouts.recover(ctx, owner, {
+				fundingTxid,
+				fundingOutputIndex,
+				minimumDepth: loadWalletSpliceDepth(
+					this.store,
+					channelId,
+					finalDigest,
+					generation
+				),
+				proofAttempt: fundingFiles(ctx.fundingProofs).id
+			});
+		}
 		const { id } = fundingFiles(ctx.fundingProofs);
 		const f = this.final(id),
 			exits = stored<string>(this.store, 'exits/' + id);

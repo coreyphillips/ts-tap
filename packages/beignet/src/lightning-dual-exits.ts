@@ -19,13 +19,31 @@ import {
 	type Side
 } from './lightning-dual-funding-data';
 
+export interface WalletExitInputs {
+	opening: {
+		isInitiator: boolean;
+		open: { paymentBasepoint: Buffer; fundingFeeratePerkw: number };
+		accept: { paymentBasepoint: Buffer };
+	};
+	funding: Pick<
+		IAssetOpenExitContext['funding'],
+		'transaction' | 'fundingProofs'
+	>;
+	candidate: Pick<IAssetOpenExitContext['candidate'], 'fundingOutputIndex'>;
+	local: IOpeningView;
+	remote: IOpeningView;
+}
+export type ExitParticipant = Pick<
+	Proposal,
+	'assets' | 'payoutKey' | 'jointKey'
+>;
 interface Shares {
 	initiator: string[];
 	acceptor: string[];
 }
 function request(
-	ctx: IAssetOpenExitContext,
-	pair: AssetOpenPair<Proposal>,
+	ctx: WalletExitInputs,
+	pair: AssetOpenPair<ExitParticipant>,
 	holder: Side
 ): tapchannel.JointCommitmentRequest {
 	const local = (holder === 'initiator') === ctx.opening.isInitiator;
@@ -135,8 +153,8 @@ function request(
 	};
 }
 export async function signViews(
-	ctx: IAssetOpenExitContext,
-	pair: AssetOpenPair<Proposal>,
+	ctx: WalletExitInputs,
+	pair: AssetOpenPair<ExitParticipant>,
 	sign: (digest: Buffer) => Promise<Buffer>
 ): Promise<Buffer> {
 	const result: Shares = { initiator: [], acceptor: [] };
@@ -149,8 +167,8 @@ export async function signViews(
 	return pack(result);
 }
 export function verifyViews(
-	ctx: IAssetOpenExitContext,
-	pair: AssetOpenPair<Proposal>,
+	ctx: WalletExitInputs,
+	pair: AssetOpenPair<ExitParticipant>,
 	proofs: AssetOpenPair<Buffer>
 ): { local: IAssetOpenExit; remote: IAssetOpenExit } {
 	const sig = proofs.map((p) => unpack<Shares>(p));

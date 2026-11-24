@@ -25,7 +25,10 @@ import {
 } from '../src/lightning-dual-funding-data';
 import type { AssetLightningWallet } from '../src/lightning-service';
 
-export async function openingFixture() {
+export async function openingFixture(exitProfile?:{
+	fundingInternalKey:Buffer;
+	trees(holder:number,index:number):Pick<tapsend.Allocation,'internalKey'|'nonAssetLeaves'>;
+}) {
 	const {
 		request: initial,
 		owners,
@@ -55,7 +58,7 @@ export async function openingFixture() {
 			serialId: BigInt(1000 + i)
 		})),
 		outputs: initial.outputs.map((o) => {
-			if (o.role === 'funding') return { ...o, serialId: 0n };
+			if (o.role === 'funding') return { ...o, serialId: 0n, ...(exitProfile ? {internalKey:exitProfile.fundingInternalKey,value:1200n}: {}) };
 			assert(o.role === 'asset-change');
 			const index = o.owner === 'initiator' ? 0 : 1;
 			return {
@@ -162,8 +165,9 @@ export async function openingFixture() {
 					amount: owner === 0 ? 410n : 250n,
 					assetVersion: 1,
 					outputIndex: index,
-					btcAmount: 400n,
+					btcAmount: exitProfile ? 550n : 400n,
 					internalKey: pub(50 + index),
+					...(exitProfile?.trees(holder,index)),
 					sortTaprootKeyBytes: pub(50 + index).subarray(1),
 					genScriptKey: () => ({
 						pubKey: ownedScript(descriptors[owner].payout)
