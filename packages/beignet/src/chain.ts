@@ -89,13 +89,25 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		this.tip = height;
 		return height;
 	}
+	/** The Electrum helper can time out a read while concurrent proofs verify. */
+	private async readHeader(height: number): Promise<string> {
+		for (let attempt = 1; ; attempt++) {
+			const result = await this.wallet.electrum.getBlockHex({ height });
+			if (
+				!result.isErr() ||
+				result.error.message !== 'Timed Out.' ||
+				attempt === 3
+			)
+				return unwrap(result);
+		}
+	}
 	private async header(height: number, fresh = false): Promise<string> {
 		const cached = fresh ? undefined : this.headers.get(height);
 		if (cached) return cached;
 		// Read before fetching: a header fetched while shallow can be orphaned
 		// and still age past the depth, so only one buried when fetched is kept.
 		const tip = this.tip;
-		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
+		const actual = await this.readHeader(height);
 		if (tip - height + 1 >= this.headerCacheDepth)
 			this.headers.set(height, actual);
 		return actual;
@@ -140,7 +152,7 @@ export class BeignetChain implements tapfreighter.TransferChain {
 	async verifyHeader(header: proof.BlockHeader, height: number): Promise<void> {
 		// Never cached: repairProof() and repairBatch() rely on this to see a
 		// reorg at any depth.
-		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
+		const actual = await this.readHeader(height);
 		if (!proof.encodeBlockHeader(header).equals(Buffer.from(actual, 'hex'))) {
 			throw new TapError(
 				BeignetErrorCode.Chain,
@@ -240,10 +252,7 @@ export class BeignetChain implements tapfreighter.TransferChain {
 				'merkle branch height mismatch'
 			);
 		const header = proof.decodeBlockHeader(
-			Buffer.from(
-				unwrap(await this.wallet.electrum.getBlockHex({ height })),
-				'hex'
-			)
+			Buffer.from(await this.readHeader(height), 'hex')
 		);
 		const merkleProof = {
 			nodes: branch.merkle.map((h) => Buffer.from(h, 'hex').reverse()),

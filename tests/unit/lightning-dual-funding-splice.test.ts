@@ -312,6 +312,59 @@ describe('splicing a joint anchor with two independently issued group assets', f
 		});
 	}
 
+	it('retires an entire unencumbered issuance while the other issuance keeps its joint funding history', async function () {
+		const { env, context, request, idA, idB, splice, verification } =
+			await groupedSplice('asset out');
+		const source = {
+			...request,
+			splice: {
+				...splice,
+				balances: splice.balances.map((b) =>
+					b.assetId.equals(idB)
+						? { ...b, encumbered: 0n, acceptor: 250n, acceptorDelta: -250n }
+						: b
+				)
+			},
+			balances: request.balances.filter((b) => b.assetId.equals(idA)),
+			outputs: request.outputs.map((o) =>
+				o.role === 'withdrawal'
+					? { ...o, amounts: [{ assetId: idB, amount: 250n }] }
+					: o
+			)
+		};
+		const plan = await lightning.prepareDualFunding(source, verification);
+		const consent = spliceConsent(plan.layoutDigest);
+		const shares = lightning
+			.authorizeDualFunding(plan, consent)
+			.map((s) => ({
+				...s,
+				signature: sign(s.sigHash, s.owner === 'initiator' ? 1 : 2)
+			}));
+		const result = lightning.completeDualFunding(plan, consent, shares);
+		await env.wallet.broadcast(result.transaction);
+		const receipts = result.prove(
+			await env.chain.waitForConfirmation(result.transaction)
+		);
+		assert.equal(receipts.length, 2);
+		for (const r of receipts) {
+			const snapshot = await proof.verifyFile(r.provenance, context);
+			const remains = r.assetId.equals(idA);
+			assert.deepEqual(snapshot.outPoint, {
+				hash: proof.txid(result.transaction),
+				index: remains ? 0 : 1
+			});
+			assert.equal(snapshot.asset.amount, remains ? 410n : 250n);
+			assert.deepEqual(
+				snapshot.asset.scriptKey,
+				remains
+					? tapchannel.jointFundingScript(
+							source.initiatorKey,
+							source.acceptorKey
+						).scriptKey
+					: Buffer.concat([Buffer.of(2), pub(17).subarray(1)])
+			);
+		}
+	});
 	it('withdraws the last free units of one issuance while all locked units continue', async function () {
 		const { env, context, request, splice, idB, verification } =
 			await groupedSplice('asset out');

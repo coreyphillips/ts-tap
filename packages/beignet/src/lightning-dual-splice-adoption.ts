@@ -301,7 +301,9 @@ export async function verifyWalletSpliceFunding(
 	store: lightning.LightningStore,
 	source: WalletSpliceObservation
 ): Promise<void> {
-	await verified(wallet, store, context(source));
+	const { records } = await verified(wallet, store, context(source));
+	if (records.some((o) => o.record.watchOnly && o.record.spentExternally))
+		throw Error('Candidate funding has already been spent');
 }
 function active(
 	store: lightning.LightningStore,
@@ -344,7 +346,16 @@ export async function confirmWalletSpliceFunding(
 			: undefined;
 		if (prior?.reconciling || recorded?.reconciling)
 			throw Error('Splice needs reconciliation before adoption');
-		if (recorded && prior?.finalDigest !== c.finalDigest) return;
+		if (recorded && !prior) throw Error('Missing adopted channel head');
+		if (recorded && prior?.finalDigest !== c.finalDigest) {
+			await wallet.anchor?.releaseFunding?.(prefix);
+			return;
+		}
+		if (
+			!recorded &&
+			records.some((o) => o.record.watchOnly && o.record.spentExternally)
+		)
+			throw Error('Cannot adopt an already spent candidate');
 		if (
 			prior &&
 			prior.finalDigest !== c.finalDigest &&
@@ -408,6 +419,8 @@ export async function confirmWalletSpliceFunding(
 				c.blockHash
 			])
 		);
+		if (!spliceEvidence(store, prefix + 'staged-adoption'))
+			retainSplice(store, prefix + 'staged-adoption', pack(entry));
 		if (
 			!(await wallet.stores.commitAssetTransition({
 				reservationId: prefix,
@@ -433,6 +446,7 @@ export async function confirmWalletSpliceFunding(
 				JSON.stringify(bytes(pack(head)))
 			);
 		});
+		await wallet.anchor?.releaseFunding?.(prefix);
 	});
 }
 export async function retractWalletSpliceFunding(
@@ -443,27 +457,40 @@ export async function retractWalletSpliceFunding(
 	const c = context(source);
 	await wallet.lock('wallet', async () => {
 		lock(c, 'retract');
-		const head = active(store, c.channelId);
+		const current = active(store, c.channelId);
+		const key = 'adoption/' + c.finalDigest;
+		const recorded = spliceEvidence(store, key);
+		const pending = !recorded;
+		const attempt = attemptFor(store, c);
 		const known = readSpliceRecord<Adoption>(
 			store,
-			'adoption/' + c.finalDigest
+			pending ? spliceKey(unhex(attempt, 32)) + 'staged-adoption' : key
 		);
 		if (
-			!head ||
+			known.finalDigest !== c.finalDigest ||
 			known.blockHash !== c.blockHash ||
 			known.blockHeight !== c.blockHeight ||
 			known.outpoint !== c.fundingTxid + ':' + c.fundingOutputIndex
 		)
 			throw Error('Retraction does not name this adopted funding block');
+		if (
+			pending &&
+			current &&
+			current.finalDigest !== known.finalDigest &&
+			current.finalDigest !== known.previousDigest
+		)
+			throw Error('Interrupted candidate is not the current channel successor');
+		const head = pending ? known : current;
+		if (!head) throw Error('Missing adopted channel head');
 		const affected: Adoption[] = [];
 		let next: string | undefined = head.finalDigest;
 		const seen = new Set<string>();
 		while (next && !seen.has(next)) {
 			seen.add(next);
-			const row: Adoption = readSpliceRecord<Adoption>(
-				store,
-				'adoption/' + next
-			);
+			const row: Adoption =
+				next === known.finalDigest
+					? known
+					: readSpliceRecord<Adoption>(store, 'adoption/' + next);
 			affected.push(row);
 			if (next === c.finalDigest) break;
 			next = row.previousDigest;
@@ -472,18 +499,56 @@ export async function retractWalletSpliceFunding(
 			throw Error(
 				'Retracted generation is not an ancestor of the current wallet'
 			);
-		put(store, 'active/' + c.channelId, { ...head, reconciling: true });
+		const {
+			finalDigest,
+			attempt: headAttempt,
+			outpoint,
+			stateNumber,
+			blockHash,
+			blockHeight
+		} = head;
+		put(store, 'active/' + c.channelId, {
+			finalDigest,
+			attempt: headAttempt,
+			outpoint,
+			stateNumber,
+			blockHash,
+			blockHeight,
+			reconciling: true
+		});
+		let expected = affected.flatMap((a) => a.owned);
+		if (pending) {
+			const held = await wallet.stores.assets.listAssets();
+			const present = expected.filter((e) =>
+				held.some(
+					(r) =>
+						r.anchorOutPoint === e.anchorOutPoint &&
+						r.scriptKey === e.scriptKey &&
+						r.assetId === e.assetId
+				)
+			);
+			if (present.length && present.length !== expected.length)
+				throw Error('Incomplete interrupted wallet transition');
+			expected = present;
+		}
 		if (
-			!(await wallet.stores.suspendAssetOutputs?.(
-				affected.flatMap((a) => a.owned)
-			))
+			expected.length &&
+			!(await wallet.stores.suspendAssetOutputs?.(expected))
 		)
 			throw Error('Could not quarantine reorged splice outputs');
 		store.transaction((tx) => {
 			for (const row of affected)
 				tx.put(
 					spliceNamespace + 'adoption/' + row.finalDigest,
-					JSON.stringify(bytes(pack({ ...row, reconciling: true })))
+					JSON.stringify(
+						bytes(
+							pack({
+								...row,
+								owned: pending ? expected : row.owned,
+								reconciling: true
+							})
+						)
+					)
 				);
 		});
 	});

@@ -76,6 +76,10 @@ import {
 	retractWalletSpliceFunding,
 	type WalletSpliceObservation
 } from './lightning-dual-splice-adoption';
+import {
+	signWalletSpliceFunding,
+	type SplicePrevouts
+} from './lightning-dual-splice-signing';
 export interface FinalOpeningFunding {
 	fundingIndex: number;
 	minimumDepth: number;
@@ -132,6 +136,23 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		exact: WalletSpliceExactCommitments
 	): Promise<WalletSpliceExitReceipt> {
 		return retainWalletSpliceExits(this.wallet, this.store, ctx, views, exact);
+	}
+	signSpliceFunding(
+		ctx: WalletSpliceContext,
+		finalDigest: Buffer,
+		tx: Transaction,
+		indices: readonly number[],
+		prevouts: SplicePrevouts
+	): Promise<Buffer[][]> {
+		return signWalletSpliceFunding(
+			this.wallet,
+			this.store,
+			ctx,
+			finalDigest,
+			tx,
+			indices,
+			prevouts
+		);
 	}
 	verifySpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
 		return verifyWalletSpliceFunding(this.wallet, this.store, ctx);

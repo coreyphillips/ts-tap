@@ -374,6 +374,26 @@ describe('two original wallets preparing asset splice proofs', function () {
 		assert.deepEqual(asset.assetId(paid.asset), opened.idB);
 	});
 
+	it('replays its retained offer after a disconnect without querying the parent chain', async () => {
+		const f = await fixture(opened, 'Bitcoin only');
+		const offers = await f.propose();
+		const again = f.providers();
+		for (const i of [0, 1]) {
+			const chain = f.devices[i].wallet.chain;
+			const original = chain.isAnchorUnspent;
+			chain.isAnchorUnspent = async () => {
+				throw Error('Wallet chain offline during offer replay');
+			};
+			try {
+				assert.deepEqual(await again[i].proposeSplice(f.ctx[i]), offers[i]);
+				f.condition[i].active = false;
+				await assert.rejects(again[i].proposeSplice(f.ctx[i]));
+			} finally {
+				chain.isAnchorUnspent = original;
+			}
+		}
+	});
+
 	it('abandons before old-input authorization and releases the same coins for a fresh attempt', async () => {
 		const f = await fixture(opened, 'units in');
 		const first = await f.propose();

@@ -339,17 +339,20 @@ export async function signWalletSpliceExits(
 	views: WalletSpliceExitViews
 ): Promise<Buffer> {
 	const c = await exitContext(wallet, store, ctx, views);
-	const existing = spliceEvidence(store, c.prefix + 'exit-shares');
-	if (existing) return unbytes(existing);
-	const signed = await signViews(c.candidate, c.pair, (sigHash) =>
-		wallet.keys.signVirtualTx({
-			key: tapgarden.keyFromRecord(c.local.joint),
-			sigHash
-		})
-	);
-	checkCurrent(store, c.ctx);
-	retainSplice(store, c.prefix + 'exit-shares', signed);
-	return signed;
+	return wallet.lock('wallet', async () => {
+		checkCurrent(store, c.ctx);
+		const existing = spliceEvidence(store, c.prefix + 'exit-shares');
+		if (existing) return unbytes(existing);
+		const signed = await signViews(c.candidate, c.pair, (sigHash) =>
+			wallet.keys.signVirtualTx({
+				key: tapgarden.keyFromRecord(c.local.joint),
+				sigHash
+			})
+		);
+		checkCurrent(store, c.ctx);
+		retainSplice(store, c.prefix + 'exit-shares', signed);
+		return signed;
+	});
 }
 
 export type WalletSpliceAuxiliaryExits = Branches<Holders<IAssetOpenExit>>;
@@ -581,6 +584,90 @@ export function loadWalletSpliceExits(
 	return result;
 }
 
+/** Rebuild the four retained Bitcoin commitments from the original verified virtual shares before funding release. */
+export function checkWalletSpliceExitBinding(
+	store: lightning.LightningStore,
+	attempt: Buffer,
+	receipt: WalletSpliceExitReceipt
+): void {
+	type SavedView = [
+		string,
+		IOpeningView['outputMap'],
+		string,
+		string,
+		number,
+		string,
+		string,
+		string
+	];
+	type SavedBranch = [FundingReference, SavedView, SavedView];
+	const prefix = spliceKey(attempt);
+	const binding = read<
+		[string, string, string[], number, SavedBranch, SavedBranch]
+	>(store, prefix + 'exit-binding');
+	const final = read<FinalOpeningFunding & { layoutDigest: string }>(
+		store,
+		prefix + 'final'
+	);
+	if (
+		binding[0] !== receipt.finalDigest ||
+		binding[1] !== final.layoutDigest ||
+		receipt.candidate.fundingProofs !== hex(unbytes(final.proofs)) ||
+		receipt.candidate.fundingRoot !== final.root ||
+		receipt.candidate.minimumDepth !== final.minimumDepth
+	)
+		throw Error('Splice funding binding changed');
+	for (const [b, name] of branches.entries()) {
+		const [ref, ...views] = binding[b === 0 ? 4 : 5];
+		const branch = receipt[name],
+			tx = Transaction.fromHex(ref.fundingTxHex);
+		if (
+			!pack(ref).equals(pack(branch.funding)) ||
+			tx.getId() !== branch.fundingTxid ||
+			ref.fundingOutputIndex !== branch.outputIndex
+		)
+			throw Error('Splice commitment reference changed');
+		for (const [i, holder] of holders.entries()) {
+			const [raw, outputMap, rev, delayed, toSelfDelay, point, local, remote] =
+				views[i];
+			const view = copyView({
+				tx: Transaction.fromHex(raw),
+				outputMap,
+				keys: {
+					revocationPubkey: unhex(rev, 33),
+					localDelayedPubkey: unhex(delayed, 33)
+				},
+				toSelfDelay,
+				point: unhex(point, 33),
+				localBalanceMsat: BigInt(local),
+				remoteBalanceMsat: BigInt(remote),
+				htlcs: []
+			});
+			const exit = read<IAssetOpenExit>(
+					store,
+					prefix + 'verified/' + name + '/' + holder
+				),
+				isLocal = holder === 'local';
+			const recovered = checkedCommitment(
+				holder,
+				Transaction.fromHex(
+					isLocal ? branch.localCommitment : branch.remoteCommitment
+				),
+				view,
+				exit,
+				tx,
+				ref.fundingOutputIndex
+			);
+			if (
+				(isLocal ? branch.localProofs : branch.remoteProofs) !== exit.proofs ||
+				!pack(isLocal ? branch.localRecovery : branch.remoteRecovery).equals(
+					pack(recovered)
+				)
+			)
+				throw Error('Splice commitment recovery evidence changed');
+		}
+	}
+}
 export function loadWalletSpliceDepth(
 	store: lightning.LightningStore,
 	channelId: string,

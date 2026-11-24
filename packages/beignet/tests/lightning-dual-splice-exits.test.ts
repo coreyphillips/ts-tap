@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import * as native from 'beignet/lightning';
-import { Transaction } from 'bitcoinjs-lib';
+import {
+	Transaction,
+	Psbt,
+	payments as bitcoinPayments,
+	script
+} from 'bitcoinjs-lib';
 import { encoding, proof, tapchannelmsg } from '../../../src';
 import { pub, secret } from '../../../tests/unit/dual_funding_fixtures';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
@@ -145,11 +150,17 @@ describe('splice commitment proof retention', function () {
 		] as const)
 			assert.equal(typeof DualFundingWallet.prototype[method], 'function');
 	});
-	for (const mode of ['bitcoin', 'deposit', 'withdrawal'] as const)
+	for (const scenario of [
+		'bitcoin',
+		'deposit',
+		'withdrawal',
+		'interrupted reorg'
+	] as const)
 		it(
 			'retains, adopts and retracts all four verified commitments on both devices for ' +
-				mode,
+				scenario,
 			async function () {
+				const mode = scenario === 'interrupted reorg' ? 'withdrawal' : scenario;
 				if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
 				const opened = await openingFixture({
 					fundingInternalKey: fundingInternal(oldKeys),
@@ -185,7 +196,7 @@ describe('splice commitment proof retention', function () {
 					txOut: [
 						{
 							value: 3000n,
-							pkScript: Buffer.concat([Buffer.of(0, 20), Buffer.alloc(20, 177)])
+							pkScript: bitcoinPayments.p2wpkh({ pubkey: pub(77) }).output!
 						}
 					]
 				};
@@ -202,7 +213,58 @@ describe('splice commitment proof retention', function () {
 								)
 							: before(op, script);
 					device.wallet.anchor = {
-						protectAnchor: async () => undefined
+						protectAnchor: async () => undefined,
+						reserveSpliceBitcoin: async (
+							_id: string,
+							inputs: {
+								hash: Buffer;
+								index: number;
+								script: Buffer;
+								value: bigint;
+							}[]
+						) => {
+							const p = new Psbt();
+							for (const input of inputs)
+								p.addInput({
+									hash: input.hash,
+									index: input.index,
+									witnessUtxo: {
+										script: input.script,
+										value: Number(input.value)
+									}
+								});
+							return p.toBase64();
+						},
+						checkReservedSpliceBitcoin: () => undefined,
+						signTransferInputs: async (
+							psbt: string,
+							indices: readonly number[]
+						) => {
+							const p = Psbt.fromBase64(psbt),
+								tx = Transaction.fromBuffer(
+									p.data.globalMap.unsignedTx.toBuffer()
+								);
+							return new Map(
+								indices.map((n) => {
+									const hash = tx.hashForWitnessV0(
+										n,
+										bitcoinPayments.p2pkh({ pubkey: pub(77) }).output!,
+										3000,
+										1
+									);
+									return [
+										n,
+										[
+											script.signature.encode(
+												Buffer.from(ecc.sign(hash, secret(77))),
+												1
+											),
+											pub(77)
+										]
+									];
+								})
+							);
+						}
 					} as unknown as typeof device.wallet.anchor;
 				}
 				const ctx = devices.map((d) => ({
@@ -386,11 +448,102 @@ describe('splice commitment proof retention', function () {
 							candidate: { ...txs.candidate, local: badWitness }
 						})
 					);
+					const prev = candidate.ins.map((input) =>
+						input.hash.equals(old.getHash())
+							? old.outs[input.index]
+							: Transaction.fromBuffer(proof.encodeTx(extra)).outs[input.index]
+					);
+					const prevouts = {
+						scripts: prev.map((p) => p.script),
+						values: prev.map((p) => BigInt(p.value))
+					};
+					const indices = candidate.ins.flatMap((input, n) =>
+						i === 0 && !(input.hash.equals(old.getHash()) && input.index === 0)
+							? [n]
+							: []
+					);
+					await assert.rejects(
+						wallet[i].signSpliceFunding(
+							ctx[i],
+							finalDigest,
+							candidate,
+							indices,
+							prevouts
+						)
+					);
 					const receipt = await wallet[i].retainSpliceExits(
 						ctx[i],
 						views[i],
 						txs
 					);
+					await assert.rejects(
+						wallet[i].signSpliceFunding(
+							ctx[i],
+							finalDigest,
+							candidate,
+							[0, ...indices],
+							prevouts
+						)
+					);
+					await assert.rejects(
+						wallet[i].signSpliceFunding(
+							ctx[i],
+							finalDigest,
+							candidate,
+							indices,
+							{
+								...prevouts,
+								values: prevouts.values.map((v, k) => (k === 0 ? v + 1n : v))
+							}
+						)
+					);
+					const fundingSigs = await wallet[i].signSpliceFunding(
+						ctx[i],
+						finalDigest,
+						candidate,
+						indices,
+						prevouts
+					);
+					assert.deepEqual(
+						await wallet[i].signSpliceFunding(
+							ctx[i],
+							finalDigest,
+							candidate,
+							indices,
+							prevouts
+						),
+						fundingSigs
+					);
+					assert.equal(fundingSigs.length, indices.length);
+					for (const [k, stack] of fundingSigs.entries()) {
+						const n = indices[k];
+						if (stack.length === 1)
+							assert(
+								ecc.verifySchnorr(
+									candidate.hashForWitnessV1(
+										n,
+										prevouts.scripts,
+										prev.map((o) => o.value),
+										0
+									),
+									prev[n].script.subarray(2),
+									stack[0]
+								)
+							);
+						else
+							assert(
+								ecc.verify(
+									candidate.hashForWitnessV0(
+										n,
+										bitcoinPayments.p2pkh({ pubkey: pub(77) }).output!,
+										3000,
+										1
+									),
+									pub(77),
+									script.signature.decode(stack[0]).signature
+								)
+							);
+					}
 					assert.deepEqual(
 						loadWalletSpliceExits(
 							devices[i].store,
@@ -490,6 +643,19 @@ describe('splice commitment proof retention', function () {
 						/Interrupted after atomic receipt/
 					);
 					device.wallet.stores.commitAssetTransition = commit;
+					if (scenario === 'interrupted reorg') {
+						state.needsReconciliation = true;
+						await provider.retractSpliceFunding(observation);
+						await provider.retractSpliceFunding(observation);
+						const imported = (await device.stores.assets.listAssets()).filter(
+							(r) => r.anchorOutPoint.startsWith(candidate.getId() + ':')
+						);
+						assert(
+							imported.length >= 2 && imported.every((r) => r.spentExternally)
+						);
+						continue;
+					}
+
 					await provider.confirmSpliceFunding(observation);
 					await provider.confirmSpliceFunding(observation);
 					const candidatePoint = { hash: candidate.getHash(), index: 0 };
@@ -532,6 +698,7 @@ describe('splice commitment proof retention', function () {
 					observations.push(observation);
 					states.push(state);
 				}
+				if (scenario === 'interrupted reorg') return;
 				const nextRaw = tuple(
 					await Promise.all(
 						wallet.map((p, i) => p.proposeSplice(nextContexts[i]))

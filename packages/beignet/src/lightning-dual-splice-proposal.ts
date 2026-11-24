@@ -93,7 +93,7 @@ export interface SpliceProposal {
 	)[];
 }
 export interface LocalSplice {
-	bitcoinPsbt?:string;
+	bitcoinPsbt?: string;
 	proposal: SpliceProposal;
 	peer: string;
 	selected: tapgarden.OwnedAssetRecord[];
@@ -133,7 +133,7 @@ export function spliceContext(
 export function checkCurrent(
 	store: lightning.LightningStore,
 	ctx: WalletSpliceContext
-): void {
+): Side {
 	if (spliceEvidence(store, spliceKey(ctx.attempt) + 'abandoned') !== undefined)
 		throw Error('This splice attempt was abandoned');
 	const head = spliceEvidence(store, 'active/' + ctx.channelId)
@@ -169,6 +169,7 @@ export function checkCurrent(
 		throw Error(
 			'Splice requires an admitted generation 4 opening on this device'
 		);
+	return local.owner;
 }
 export function localSplice(
 	store: lightning.LightningStore,
@@ -247,16 +248,14 @@ export async function proposeWalletSplice(
 		throw Error('No private regtest splice policy');
 	checkCurrent(store, ctx);
 	return wallet.lock('wallet', async () => {
-		checkCurrent(store, ctx);
+		const owner = spliceOwner(ctx, checkCurrent(store, ctx));
 		const previous = localSplice(store, ctx);
-		const origin = await loadWalletSpliceParent(wallet, store, ctx);
-		const owner = spliceOwner(ctx, origin.localOwner);
 		if (previous) {
 			if (previous.proposal.owner !== owner)
 				throw Error('Splice initiator changed');
-			checkCurrent(store, ctx);
 			return pack(previous.proposal);
 		}
+		const origin = await loadWalletSpliceParent(wallet, store, ctx);
 		const policyCtx = spliceContext(ctx);
 		const terms = await select({
 			channelId: ctx.channelId,
@@ -435,14 +434,34 @@ export async function proposeWalletSplice(
 			throw Error('Owned splice asset reservation changed');
 		try {
 			checkCurrent(store, ctx);
-			const plain=inputs.filter(i=>!i.assets.length).map(i=>{
-				const tx=proof.decodeTx(unbytes(i.prevTx)), output=tx.txOut[i.vout];
-				if(!output)throw Error('Unknown local Bitcoin prevout');
-				return {hash:proof.txid(tx),index:i.vout,script:output.pkScript,value:output.value};
-			});
-			const bitcoinPsbt=plain.length?await wallet.anchor?.reserveSpliceBitcoin?.(reservation,plain):undefined;
-			const local=pack({proposal,peer:ctx.peer,selected,joint,changeScript,changeAnchor,withdrawalScript,withdrawalAnchor,bitcoinPsbt} satisfies LocalSplice);
-			checkCurrent(store,ctx);
+			const plain = inputs
+				.filter((i) => !i.assets.length)
+				.map((i) => {
+					const tx = proof.decodeTx(unbytes(i.prevTx)),
+						output = tx.txOut[i.vout];
+					if (!output) throw Error('Unknown local Bitcoin prevout');
+					return {
+						hash: proof.txid(tx),
+						index: i.vout,
+						script: output.pkScript,
+						value: output.value
+					};
+				});
+			const bitcoinPsbt = plain.length
+				? await wallet.anchor?.reserveSpliceBitcoin?.(reservation, plain)
+				: undefined;
+			const local = pack({
+				proposal,
+				peer: ctx.peer,
+				selected,
+				joint,
+				changeScript,
+				changeAnchor,
+				withdrawalScript,
+				withdrawalAnchor,
+				bitcoinPsbt
+			} satisfies LocalSplice);
+			checkCurrent(store, ctx);
 			retainSplice(store, reservation + 'local', local);
 		} catch (error) {
 			await wallet.anchor?.releaseFunding?.(reservation);
