@@ -108,6 +108,7 @@ export async function loadOpeningSpliceParent(
 	parent: lightning.DualFundingSplice;
 	localOwner: Side;
 	localJointKey: tapgarden.KeyRecord;
+	minimumDepth: number;
 	groupKey?: Buffer;
 }> {
 	if (wallet.network !== 'regtest' || query.stateNumber !== 0n)
@@ -286,6 +287,7 @@ export async function loadOpeningSpliceParent(
 		},
 		localOwner: local.owner,
 		localJointKey: local.joint,
+		minimumDepth: final.minimumDepth,
 		groupKey: group ? unhex(group, 33) : undefined
 	};
 }

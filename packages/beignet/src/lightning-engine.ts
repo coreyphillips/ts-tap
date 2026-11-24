@@ -565,6 +565,8 @@ export interface IDualOpeningMessage {
 	fundingSatoshis: bigint;
 }
 export interface IAssetOpenContext {
+	/** Original local wallet generation, read by the engine at enrollment. */
+	walletGeneration?: 4;
 	peer: string;
 	isInitiator: boolean;
 	channelId: Buffer;
@@ -650,6 +652,10 @@ export interface IAssetOpeningPayout {
 }
 export interface IAuxiliaryDualFunding {
 	version: 1;
+	abandonSplice?: import('./lightning-dual-funding').DualFundingWallet['abandonSplice'];
+	proposeSplice?: import('./lightning-dual-funding').DualFundingWallet['proposeSplice'];
+	describeSplice?: import('./lightning-dual-funding').DualFundingWallet['describeSplice'];
+	prepareSplice?: import('./lightning-dual-funding').DualFundingWallet['prepareSplice'];
 	contribution(
 		peer: string,
 		isInitiator: boolean,

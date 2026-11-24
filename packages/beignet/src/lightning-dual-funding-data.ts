@@ -31,6 +31,7 @@ export function payoutValue(inputSats: number, feeRate: number): number | null {
 }
 export type Side = 'initiator' | 'acceptor';
 export interface DualFundingPolicy {
+	selectSplice?: import('./lightning-dual-splice').SelectWalletSplice;
 	contribution(
 		peer: string,
 		isInitiator: boolean,
@@ -71,6 +72,7 @@ export interface Proposal {
 	}[];
 }
 export interface LocalPlan {
+	walletGeneration?: 4;
 	peer: string;
 	owner: Side;
 	channelId: string;
@@ -85,6 +87,7 @@ export interface LocalPlan {
 }
 export interface FundingEvidence {
 	version: 1;
+	purpose?: 'splice';
 	attempt: string;
 	files: string[];
 }
@@ -132,9 +135,10 @@ export const point = (op: { hash: Buffer; index: number }): string =>
 export const reservation = (attempt: string): string => 'dual-open/' + attempt;
 export function stored<T>(
 	store: lightning.LightningStore,
-	key: string
+	key: string,
+	namespace = 'dual-opening/v1/'
 ): T | undefined {
-	const s = store.transaction((tx) => tx.get('dual-opening/v1/' + key));
+	const s = store.transaction((tx) => tx.get(namespace + key));
 	return s === undefined ? undefined : (JSON.parse(s) as T);
 }
 export function save(
@@ -149,10 +153,11 @@ export function save(
 export function keep(
 	store: lightning.LightningStore,
 	key: string,
-	value: Buffer
+	value: Buffer,
+	namespace = 'dual-opening/v1/'
 ): void {
 	store.transaction((tx) => {
-		const k = 'dual-opening/v1/' + key;
+		const k = namespace + key;
 		const s = tx.get(k);
 		const encoded = JSON.stringify(bytes(value));
 		if (s !== undefined && s !== encoded)
@@ -295,9 +300,14 @@ export function publicRequest(
 		balances: [...balances.values()]
 	};
 }
-export function encodeFundingEvidence(id: string, files: proof.File[]): Buffer {
+export function encodeFundingEvidence(
+	id: string,
+	files: proof.File[],
+	purpose?: 'splice'
+): Buffer {
 	return pack({
 		version: 1,
+		...(purpose ? { purpose } : {}),
 		attempt: id,
 		files: files.map((f) => bytes(proof.encodeFile(f)))
 	} satisfies FundingEvidence);
@@ -309,7 +319,8 @@ export function fundingFiles(raw: Buffer): { id: string; files: proof.File[] } {
 		o.version !== 1 ||
 		!Array.isArray(o.files) ||
 		!o.files.length ||
-		o.files.length > 9
+		(o.purpose !== undefined && o.purpose !== 'splice') ||
+		o.files.length > (o.purpose === 'splice' ? 15 : 9)
 	)
 		throw Error('Invalid funding proof bundle');
 	return {

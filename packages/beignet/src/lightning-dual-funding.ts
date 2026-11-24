@@ -43,6 +43,15 @@ import {
 import { createProposal } from './lightning-dual-proposal';
 import { signViews, verifyViews } from './lightning-dual-exits';
 import { PayoutWallet } from './lightning-dual-payout';
+import {
+	abandonWalletSplice,
+	describeWalletSplice,
+	prepareWalletSplice,
+	proposeWalletSplice,
+	type WalletSpliceBitcoin,
+	type WalletSpliceContext,
+	type WalletSplicePlan
+} from './lightning-dual-splice';
 
 export interface FinalOpeningFunding {
 	fundingIndex: number;
@@ -80,6 +89,42 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	}
 	propose(ctx: IAssetOpenContext): Promise<Buffer> {
 		return createProposal(this.wallet, this.store, this.policy, ctx);
+	}
+	abandonSplice(ctx: WalletSpliceContext): Promise<void> {
+		return abandonWalletSplice(this.wallet, this.store, ctx);
+	}
+	proposeSplice(ctx: WalletSpliceContext): Promise<Buffer> {
+		return proposeWalletSplice(
+			this.wallet,
+			this.store,
+			this.policy.selectSplice,
+			ctx
+		);
+	}
+	describeSplice(
+		ctx: WalletSpliceContext,
+		pair: AssetOpenPair<Buffer>,
+		bitcoin: WalletSpliceBitcoin
+	) {
+		return describeWalletSplice(this.wallet, this.store, ctx, pair, bitcoin);
+	}
+	prepareSplice(
+		ctx: WalletSpliceContext,
+		pair: AssetOpenPair<Buffer>,
+		bitcoin: WalletSpliceBitcoin,
+		digest: Buffer
+	): Promise<WalletSplicePlan> {
+		if (!this.policy.selectSplice)
+			throw Error('No private regtest splice policy');
+		return prepareWalletSplice(
+			this.wallet,
+			this.store,
+			this.options,
+			ctx,
+			pair,
+			bitcoin,
+			digest
+		);
 	}
 	private local(id: string): LocalPlan {
 		const local = stored<LocalPlan>(this.store, 'local/' + id);

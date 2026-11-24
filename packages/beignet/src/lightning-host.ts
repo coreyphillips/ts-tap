@@ -210,6 +210,22 @@ export const createAssetLightningHost = <F = unknown>(
 	const dualHook: IAuxiliaryDualFunding | undefined = dualPolicy
 		? {
 				version: 1,
+				...(dualPolicy.selectSplice
+					? {
+							abandonSplice: (
+								...args: Parameters<DualFundingWallet['abandonSplice']>
+							) => running().abandonSplice(...args),
+							proposeSplice: (
+								...args: Parameters<DualFundingWallet['proposeSplice']>
+							) => running().proposeSplice(...args),
+							describeSplice: (
+								...args: Parameters<DualFundingWallet['describeSplice']>
+							) => running().describeSplice(...args),
+							prepareSplice: (
+								...args: Parameters<DualFundingWallet['prepareSplice']>
+							) => running().prepareSplice(...args)
+						}
+					: {}),
 				contribution: (...args) => dual?.contribution(...args),
 				propose: (...args) => running().propose(...args),
 				abandon: (...args) => running().abandon(...args),
