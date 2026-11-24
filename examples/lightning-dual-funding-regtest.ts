@@ -10,8 +10,8 @@ import {
 	type IExtensionAttachment
 } from 'beignet/node';
 import * as native from 'beignet/lightning';
-import { asset, proof, tapfreighter, tapgarden } from 'ts-tap';
-import { unwrap } from '@ts-tap/beignet';
+import { asset, isTapError, proof, tapfreighter, tapgarden } from 'ts-tap';
+import { BeignetErrorCode, unwrap } from '@ts-tap/beignet';
 import {
 	createAssetLightningHost,
 	lightningStore
@@ -34,6 +34,12 @@ const sats = { initiator: 400_000n, acceptor: 200_000n };
 const units = { initiator: 410n, acceptor: 250n };
 const before = { initiator: 600n, acceptor: 400n };
 const roles = ['initiator', 'acceptor'] as const;
+
+const openingSteps = [
+	'negotiating dual funding',
+	'waiting for signed funding in Core',
+	'waiting for confirmed channel_ready'
+];
 
 function capable(): boolean {
 	const api = (
@@ -79,6 +85,26 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 		const message = role + ' ' + stage + ': ' + describeError(error);
 		console.error(message);
 		abort.abort(Error(message));
+	};
+	const providerFailure = (method: string, error: unknown): void => {
+		const stage = 'provider ' + method;
+		// Return transient chain reads to the live watcher's normal retry path.
+		if (
+			!openingSteps.includes(pending) &&
+			['recoverOutput', 'confirmFunding', 'retractFunding'].includes(method) &&
+			isTapError(error, BeignetErrorCode.Wallet) &&
+			[
+				'Timed Out.',
+				'close connect',
+				'Connection to server lost, please retry'
+			].some(
+				(reason) => error.message === BeignetErrorCode.Wallet + ': ' + reason
+			)
+		) {
+			console.error(role + ' ' + stage + ' retry: ' + describeError(error));
+			return;
+		}
+		rejected(stage, error);
 	};
 	const durable = openDurable(join(dir, role + '-assets.sqlite'));
 	const extension: IBeignetExtension = {
@@ -153,12 +179,12 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 							const result: unknown = Reflect.apply(member, target, args);
 							if (result instanceof Promise)
 								return result.catch((error: unknown) => {
-									rejected('provider ' + property, error);
+									providerFailure(property, error);
 									throw error;
 								});
 							return result;
 						} catch (error) {
-							rejected('provider ' + property, error);
+							providerFailure(property, error);
 							throw error;
 						}
 					};
@@ -228,14 +254,7 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 			};
 			node = await BeignetNode.create(options);
 			node.lightningNode.getChannelManager().on('error', (_channel, reason) => {
-				if (
-					[
-						'negotiating dual funding',
-						'waiting for signed funding in Core',
-						'waiting for confirmed channel_ready'
-					].includes(pending)
-				)
-					rejected('opening', reason);
+				if (openingSteps.includes(pending)) rejected('opening', reason);
 				else report(reason);
 			});
 			node.lightningNode.on('node:error', (event) => report(event.message));
@@ -456,6 +475,10 @@ async function scenario(closer: Role) {
 					)
 			)
 		);
+		for (const o of owners) {
+			o.step('watching the confirmed channel');
+			assert.equal(o.node.getBalance().assetChannelSats, Number(sats[o.role]));
+		}
 		const [view] = a.node.listChannels();
 		const [other] = b.node.listChannels();
 		assert.equal(view.channelId, other.channelId);
@@ -517,13 +540,30 @@ async function scenario(closer: Role) {
 				!!spent && spent.height > 0 && txid(spent.transaction) === closeTxid
 			);
 		});
+		await waitFor(
+			'the delayed payout is reported in the closing balance',
+			() =>
+				publisher.node.getBalance().assetChannelClosingSats ===
+				Number(sats[closer])
+		);
 		assert(publisher.payoutDelay && publisher.payoutDelay > 1);
 		assert.equal(
 			await balance(publisher, id),
 			before[closer] - units[closer],
 			'Delayed units were credited before maturity'
 		);
-		await mine(publisher.payoutDelay - 1);
+		// Each batch waits until Electrum serves its new tip before mining more.
+		for (let remaining = publisher.payoutDelay - 1; remaining > 0;) {
+			abort.signal.throwIfAborted();
+			const count = Math.min(12, remaining);
+			await mine(count);
+			remaining -= count;
+			assert.equal(
+				await balance(publisher, id),
+				before[closer] - units[closer],
+				'Delayed units were credited before maturity'
+			);
+		}
 		for (const owner of owners)
 			owner.step('waiting for confirmed asset payout');
 		await waitFor(
@@ -535,6 +575,11 @@ async function scenario(closer: Role) {
 				return true;
 			},
 			600000
+		);
+		await waitFor('confirmed payouts clear both daemon closing balances', () =>
+			owners.every(
+				(o) => o.node.getBalance().assetChannelClosingSats === undefined
+			)
 		);
 		for (const o of owners) {
 			o.step('verifying recovered asset history with tapd');
