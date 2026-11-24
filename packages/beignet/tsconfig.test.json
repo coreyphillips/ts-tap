@@ -3,7 +3,7 @@
   "compilerOptions": {
     "noEmit": true,
     "moduleResolution": "bundler",
-    "rootDir": ".",
+    "rootDir": "../..",
     "types": ["node", "mocha"]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts"],

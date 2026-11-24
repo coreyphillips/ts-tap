@@ -8,3 +8,4 @@ export * from './rfq-server';
 export * from './features';
 export * from './funding';
 export * from './funding-wallet';
+export * from './dual-funding';

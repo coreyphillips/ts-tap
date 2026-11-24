@@ -1,6 +1,10 @@
+import { DualFundingWallet } from './lightning-dual-funding';
+import type { DualFundingPolicy } from './lightning-dual-funding-data';
+import type { IAuxiliaryDualFunding } from './lightning-engine';
 import type { lightning } from 'ts-tap';
 import {
 	engineApi,
+	openingScripts,
 	requireAssetLightningSupport,
 	requireAssetNode,
 	type AssetLightningAttachment,
@@ -34,6 +38,8 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 * Handed to the engine untouched, as `attachment.fixedOutputFees`.
 	 */
 	fixedOutputFees?: F;
+	/** Explicit private regtest policy for jointly funded asset channels. */
+	dualFunding?: DualFundingPolicy;
 	/** Seconds a paid or expired invoice is kept. A day by default. */
 	invoiceRetentionSeconds?: number;
 	/**
@@ -179,6 +185,44 @@ export const createAssetLightningHost = <F = unknown>(
 				'this Beignet forwards no payment with an asset leg: its AUXILIARY_CHANNELS_API names no prepareForward'
 			);
 	}
+	const dualPolicy = options.dualFunding;
+	if (
+		dualPolicy &&
+		(!engineApi()?.surfaces.includes('dualFunding:v1') ||
+			options.hrp !== 'taprt')
+	)
+		refuse(
+			BeignetLightningErrorCode.Unsupported,
+			'Dual funding requires the dualFunding:v1 engine surface on regtest'
+		);
+	if (dualPolicy) openingScripts();
+	if (
+		dualPolicy &&
+		(typeof dualPolicy.contribution !== 'function' ||
+			typeof dualPolicy.selectContribution !== 'function')
+	)
+		refuse(
+			BeignetLightningErrorCode.Invalid,
+			'Dual funding requires an explicit contribution policy'
+		);
+	let dual: DualFundingWallet | undefined;
+	const running = (): DualFundingWallet => dual ?? waiting();
+	const dualHook: IAuxiliaryDualFunding | undefined = dualPolicy
+		? {
+				version: 1,
+				contribution: (...args) => dual?.contribution(...args),
+				propose: (...args) => running().propose(...args),
+				abandon: (...args) => running().abandon(...args),
+				describe: (...args) => running().describe(...args),
+				prepare: (...args) => running().prepare(...args),
+				signExits: (...args) => running().signExits(...args),
+				verifyExits: (...args) => running().verifyExits(...args),
+				signFunding: (...args) => running().signFunding(...args),
+				confirmFunding: (...args) => running().confirmFunding(...args),
+				retractFunding: (...args) => running().retractFunding(...args),
+				recoverOutput: (...args) => running().recoverOutput(...args)
+			}
+		: undefined;
 	let node: IAssetNode | undefined;
 	let service: AssetLightningService | undefined;
 	/** A primary is started, and takes new forwards. */
@@ -236,6 +280,7 @@ export const createAssetLightningHost = <F = unknown>(
 	const attachment: AssetLightningAttachment<F | undefined> = {
 		auxiliaryChannels: {
 			...payments.hooks,
+			...(dualHook ? { dualFunding: dualHook } : {}),
 			...(allowLegacy
 				? {
 						allowLegacyHtlcSignatures: (peer: string): boolean => {
@@ -343,6 +388,8 @@ export const createAssetLightningHost = <F = unknown>(
 				() => {
 					if (service === started) {
 						service = undefined;
+						dual?.close();
+						dual = undefined;
 						price = undefined;
 						primary = false;
 						primaryPolicy = undefined;
@@ -350,6 +397,13 @@ export const createAssetLightningHost = <F = unknown>(
 				}
 			);
 			service = started;
+			if (dualPolicy)
+				dual = new DualFundingWallet(
+					adapter,
+					options.store,
+					dualPolicy,
+					startOptions
+				);
 			price = pricing;
 			primary = startOptions.forwarding === true;
 			primaryPolicy = policy;

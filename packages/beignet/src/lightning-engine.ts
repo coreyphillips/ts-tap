@@ -558,7 +558,136 @@ export interface IAssetChannel {
  * Asset channel support, as the engine takes it in its node config under
  * `auxiliaryChannels`.
  */
+
+export interface IDualOpeningMessage {
+	fundingPubkey: Buffer;
+	paymentBasepoint: Buffer;
+	fundingSatoshis: bigint;
+}
+export interface IAssetOpenContext {
+	peer: string;
+	isInitiator: boolean;
+	channelId: Buffer;
+	attempt: Buffer;
+	open: IDualOpeningMessage & { fundingFeeratePerkw: number; locktime: number };
+	accept: IDualOpeningMessage & { minimumDepth: number };
+}
+export type AssetOpenPair<T> = readonly [initiator: T, acceptor: T];
+export interface IAssetOpenDescription {
+	inputs: {
+		serialId: bigint;
+		txid: Buffer;
+		vout: number;
+		sequence: number;
+		prevTx: Buffer;
+	}[];
+	outputs: readonly {
+		serialId: bigint;
+		kind: 'funding' | 'change';
+		valueSats: bigint;
+		descriptorHash: Buffer;
+	}[];
+}
+export interface IAssetOpenPlan {
+	digest: Buffer;
+	consent(): Promise<Buffer>;
+	authorize(consents: AssetOpenPair<Buffer>): Promise<Buffer>;
+	finalize(
+		consents: AssetOpenPair<Buffer>,
+		authorizations: AssetOpenPair<Buffer>
+	): Promise<IAssetOpenFunding>;
+}
+export interface IAssetOpenFunding {
+	transaction: Buffer;
+	fundingRoot: Buffer;
+	proofDigest: Buffer;
+	fundingProofs: Buffer;
+}
+export interface IOpeningCandidate {
+	channelId: string;
+	fundingTxHex: string;
+	fundingOutputIndex: number;
+	isInitiator: boolean;
+	minimumDepth: number;
+	inputs: { prevTxHex: string; isLocal: boolean; serialId: string }[];
+}
+export interface IOpeningView {
+	tx: bitcoin.Transaction;
+	outputMap: {
+		toLocal?: number;
+		toRemote?: number;
+		anchorLocal?: number;
+		anchorRemote?: number;
+	};
+	keys: { revocationPubkey: Buffer; localDelayedPubkey: Buffer };
+	toSelfDelay: number;
+}
+export interface IAssetOpenExitContext {
+	opening: IAssetOpenContext;
+	funding: IAssetOpenFunding;
+	candidate: IOpeningCandidate;
+	local: IOpeningView;
+	remote: IOpeningView;
+}
+export interface IAssetOpenExit {
+	toLocal?: { script: string; leafVersion?: number };
+	toRemote?: { script: string; leafVersion?: number };
+	proofs: string;
+}
+export interface IAssetOpeningPayout {
+	candidate: IOpeningCandidate;
+	fundingProofs: Buffer;
+	exitProofs: Buffer;
+	holder: 'local' | 'remote';
+	parent: bitcoin.Transaction;
+	outputIndex: number;
+	delay: number;
+	feeRate: number;
+	signSweep(
+		unsigned: bitcoin.Transaction,
+		prevTxs: readonly bitcoin.Transaction[]
+	): Buffer[];
+}
+export interface IAuxiliaryDualFunding {
+	version: 1;
+	contribution(
+		peer: string,
+		isInitiator: boolean,
+		openerSats: bigint
+	): bigint | undefined;
+	abandon(ctx: IAssetOpenContext): Promise<void>;
+	propose(ctx: IAssetOpenContext): Promise<Buffer>;
+	describe(
+		ctx: IAssetOpenContext,
+		proposals: AssetOpenPair<Buffer>
+	): Promise<IAssetOpenDescription>;
+	prepare(
+		ctx: IAssetOpenContext,
+		proposals: AssetOpenPair<Buffer>,
+		layoutDigest: Buffer
+	): Promise<IAssetOpenPlan>;
+	signExits(ctx: IAssetOpenExitContext): Promise<Buffer>;
+	verifyExits(
+		ctx: IAssetOpenExitContext,
+		signatures: AssetOpenPair<Buffer>
+	): Promise<{ local: IAssetOpenExit; remote: IAssetOpenExit }>;
+	signFunding(
+		candidate: IOpeningCandidate,
+		fundingProofs: Buffer,
+		tx: bitcoin.Transaction,
+		indices: readonly number[],
+		prevouts: { scripts: Buffer[]; values: bigint[] }
+	): Promise<Buffer[][]>;
+	confirmFunding(
+		candidate: IOpeningCandidate,
+		fundingProofs: Buffer
+	): Promise<void>;
+	retractFunding(candidate: IOpeningCandidate): Promise<void>;
+	recoverOutput(ctx: IAssetOpeningPayout): Promise<bitcoin.Transaction | null>;
+}
+
 export interface IAuxiliaryChannelConfig {
+	dualFunding?: IAuxiliaryDualFunding;
 	/**
 	 * The engine collects the HTLCs that pay an asset invoice in parts, all
 	 * from one peer, into one set, each at the value `valueIncomingHtlc`
@@ -811,6 +940,42 @@ export interface IAssetScripts {
 	): { internalKey: Buffer; p2trOutput: Buffer };
 }
 
+interface OpeningTree {
+	output: Buffer;
+}
+interface OpeningScripts {
+	buildTaprootToLocalOutput(
+		rev: Buffer,
+		delayed: Buffer,
+		delay: number,
+		network: undefined,
+		format: 'final'
+	): OpeningTree & { delay: ITaprootLeafSpend; revoke: ITaprootLeafSpend };
+	buildTaprootToRemoteOutput(
+		key: Buffer,
+		network: undefined,
+		format: 'final'
+	): OpeningTree & { spend: ITaprootLeafSpend };
+	buildTaprootAnchorOutput(
+		key: Buffer
+	): OpeningTree & { anyone: ITaprootLeafSpend };
+}
+
+export function openingScripts(): OpeningScripts {
+	const port = scriptModule();
+	const required = [
+		'buildTaprootToLocalOutput',
+		'buildTaprootToRemoteOutput',
+		'buildTaprootAnchorOutput'
+	];
+	const missing = required.filter((name) => typeof port?.[name] !== 'function');
+	if (missing.length)
+		throw new TapError(
+			BeignetLightningErrorCode.Unsupported,
+			'Asset opening requires script.' + missing.join(', script.')
+		);
+	return port as unknown as OpeningScripts;
+}
 const SCRIPT_FUNCTIONS = [
 	'buildTaprootSecondLevelOutput',
 	'buildTaprootOfferedHtlcOutput',

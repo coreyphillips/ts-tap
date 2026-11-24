@@ -197,6 +197,16 @@ export const withAssetEngine = (): (() => void) => {
 		add(native.script, name, () => {
 			throw new Error('not in this engine');
 		});
+	if (!engineStatesItsOwnContract())
+		for (const name of [
+			'buildTaprootToLocalOutput',
+			'buildTaprootToRemoteOutput',
+			'buildTaprootAnchorOutput'
+		])
+			add(native.script, name, () => {
+				throw new Error('not in this engine');
+			});
+
 	add(native.features.Feature, 'OPTION_TAPROOT_OVERLAY', 180);
 	// What the engine says of itself, at the version the adapter needs.
 	add(native.channel, 'AUXILIARY_CHANNELS_API', ENGINE_API);

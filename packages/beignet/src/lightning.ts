@@ -17,6 +17,7 @@ export type {
 } from './lightning-engine';
 export { lightningStore } from './lightning-store';
 export type { LightningStoreBackend } from './lightning-store';
+export type { DualFundingPolicy } from './lightning-dual-funding-data';
 export { createAssetLightningHost } from './lightning-host';
 export type {
 	AssetLightningHost,

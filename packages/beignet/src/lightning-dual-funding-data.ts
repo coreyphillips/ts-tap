@@ -1,0 +1,337 @@
+import { Transaction } from 'bitcoinjs-lib';
+import * as ecc from '@bitcoinerlab/secp256k1';
+import {
+	encoding,
+	keychain,
+	lightning,
+	proof,
+	tapgarden,
+	type tappsbt
+} from 'ts-tap';
+import type { AssetOpenPair, IAssetOpenContext } from './lightning-engine';
+// Both holders use one input and a single new P2TR wallet output. The longer
+// delayed leaf plus its revoke and asset siblings bounds either witness.
+const payoutVbytes = ((): number => {
+	const tx = new Transaction();
+	tx.version = 2;
+	tx.addInput(Buffer.alloc(32), 0, 1);
+	tx.addOutput(Buffer.alloc(34), 0);
+	tx.setWitness(0, [Buffer.alloc(64), Buffer.alloc(42), Buffer.alloc(97)]);
+	return tx.virtualSize();
+})();
+export function payoutValue(inputSats: number, feeRate: number): number | null {
+	if (
+		!Number.isSafeInteger(inputSats) ||
+		!Number.isFinite(feeRate) ||
+		feeRate <= 0
+	)
+		throw Error('Invalid payout value or fee rate');
+	const value = inputSats - Math.ceil(feeRate * payoutVbytes);
+	return Number.isSafeInteger(value) && value >= 330 ? value : null;
+}
+export type Side = 'initiator' | 'acceptor';
+export interface DualFundingPolicy {
+	contribution(
+		peer: string,
+		isInitiator: boolean,
+		openerSats: bigint
+	): bigint | undefined;
+	selectContribution(terms: {
+		role: Side;
+		peerPubkey: string;
+		attemptId: Buffer;
+		bitcoinContributionSats: bigint;
+	}): Promise<{
+		assets: readonly { assetId: Buffer; amount: bigint }[];
+		maximumFeeSats: bigint;
+		groupKey?: Buffer;
+	}>;
+}
+export interface Proposal {
+	version: 1;
+	attempt: string;
+	owner: Side;
+	jointKey: string;
+	payoutKey: string;
+	group?: string;
+	assets: { id: string; units: string }[];
+	inputs: {
+		prevTx: string;
+		vout: number;
+		serial: string;
+		bip86?: string;
+		assets: { proof: string; history: string }[];
+	}[];
+	outputs: {
+		serial: string;
+		sats: string;
+		role: 'asset-change' | 'bitcoin';
+		key?: string;
+		script: string;
+	}[];
+}
+export interface LocalPlan {
+	peer: string;
+	owner: Side;
+	channelId: string;
+	proposal: Proposal;
+	psbt: string;
+	maxFee: string;
+	selected: tapgarden.OwnedAssetRecord[];
+	joint: tapgarden.KeyRecord;
+	payout: tapgarden.KeyRecord;
+	changeScript: tapgarden.KeyRecord;
+	changeAnchor: tapgarden.KeyRecord;
+}
+export interface FundingEvidence {
+	version: 1;
+	attempt: string;
+	files: string[];
+}
+export const hex = (value: Buffer): string => value.toString('hex');
+export function unhex(value: string, len?: number): Buffer {
+	if (
+		typeof value !== 'string' ||
+		value.length % 2 ||
+		!/^[0-9a-f]*$/.test(value) ||
+		(len !== undefined && value.length !== len * 2)
+	)
+		throw Error('Invalid opening hex field');
+	return Buffer.from(value, 'hex');
+}
+export const bytes = (b: Buffer): string => b.toString('base64');
+export function unbytes(b: string): Buffer {
+	if (typeof b !== 'string') throw Error('Invalid opening bytes');
+	const raw = Buffer.from(b, 'base64');
+	if (bytes(raw) !== b) throw Error('Noncanonical opening bytes');
+	return raw;
+}
+export function pack(value: unknown): Buffer {
+	const raw = Buffer.from(JSON.stringify(value));
+	if (raw.length > 4 * 1024 * 1024)
+		throw Error('Asset opening object exceeds limit');
+	return raw;
+}
+export function unpack<T>(raw: Buffer): T {
+	if (raw.length > 4 * 1024 * 1024)
+		throw Error('Asset opening object exceeds limit');
+	const item = JSON.parse(raw.toString('utf8')) as T;
+	if (!pack(item).equals(raw)) throw Error('Noncanonical asset opening object');
+	return item;
+}
+export const role = (ctx: IAssetOpenContext): Side =>
+	ctx.isInitiator ? 'initiator' : 'acceptor';
+export const normalized = (key: Buffer): Buffer =>
+	Buffer.concat([Buffer.of(2), key.subarray(-32)]);
+export const ownedScript = (k: tapgarden.KeyRecord): Buffer =>
+	normalized(
+		proof.taprootOutputKey(tapgarden.keyFromRecord(k).pubKey, Buffer.alloc(0))
+	);
+export const point = (op: { hash: Buffer; index: number }): string =>
+	Buffer.from(op.hash).reverse().toString('hex') + ':' + op.index;
+export const reservation = (attempt: string): string => 'dual-open/' + attempt;
+export function stored<T>(
+	store: lightning.LightningStore,
+	key: string
+): T | undefined {
+	const s = store.transaction((tx) => tx.get('dual-opening/v1/' + key));
+	return s === undefined ? undefined : (JSON.parse(s) as T);
+}
+export function save(
+	store: lightning.LightningStore,
+	key: string,
+	value: unknown
+): void {
+	store.transaction((tx) =>
+		tx.put('dual-opening/v1/' + key, JSON.stringify(value))
+	);
+}
+export function keep(
+	store: lightning.LightningStore,
+	key: string,
+	value: Buffer
+): void {
+	store.transaction((tx) => {
+		const k = 'dual-opening/v1/' + key;
+		const s = tx.get(k);
+		const encoded = JSON.stringify(bytes(value));
+		if (s !== undefined && s !== encoded)
+			throw Error('Previously approved opening transcript changed');
+		tx.put(k, encoded);
+	});
+}
+export function checkedPair(
+	ctx: IAssetOpenContext,
+	raws: AssetOpenPair<Buffer>,
+	local: LocalPlan
+): AssetOpenPair<Proposal> {
+	const pair = raws.map((raw, i) => {
+		const p = unpack<Proposal>(raw);
+		if (
+			p.version !== 1 ||
+			p.attempt !== hex(ctx.attempt) ||
+			p.owner !== (i === 0 ? 'initiator' : 'acceptor') ||
+			!Array.isArray(p.assets) ||
+			!p.assets.length ||
+			p.assets.length > 3 ||
+			!Array.isArray(p.inputs) ||
+			!Array.isArray(p.outputs) ||
+			p.inputs.length > 252 ||
+			p.outputs.length > 2
+		)
+			throw Error('Unexpected peer opening proposal');
+		const jointKey = unhex(p.jointKey, 32),
+			payoutKey = unhex(p.payoutKey, 33);
+		if (
+			!ecc.isXOnlyPoint(jointKey) ||
+			payoutKey[0] !== 2 ||
+			!ecc.isPoint(payoutKey)
+		)
+			throw Error('Invalid participant funding or payout key');
+		if (p.group) unhex(p.group, 33);
+		if (
+			p.assets.some(
+				(a) =>
+					unhex(a.id, 32).length !== 32 || !/^([1-9][0-9]{0,19})$/.test(a.units)
+			) ||
+			new Set(p.assets.map((a) => a.id)).size !== p.assets.length
+		)
+			throw Error('Invalid proposed allocation');
+		return p;
+	});
+	if (
+		!pack(local.proposal).equals(raws[ctx.isInitiator ? 0 : 1]) ||
+		local.peer !== ctx.peer ||
+		local.channelId !== hex(ctx.channelId) ||
+		pair[0].group !== pair[1].group ||
+		pair[0].jointKey === pair[1].jointKey ||
+		pair[0].payoutKey === pair[1].payoutKey
+	)
+		throw Error('Opening proposals disagree with local terms');
+	return [pair[0], pair[1]];
+}
+export function publicRequest(
+	ctx: IAssetOpenContext,
+	pair: AssetOpenPair<Proposal>,
+	fundingKey: Buffer,
+	termsDigest: Buffer
+): lightning.DualFundingRequest {
+	const balances = new Map<
+		string,
+		{ assetId: Buffer; initiator: bigint; acceptor: bigint }
+	>();
+	const inputs: lightning.DualFundingInput[] = [];
+	const outputs: lightning.DualFundingOutput[] = [
+		{
+			role: 'funding',
+			serialId: 0n,
+			value: ctx.open.fundingSatoshis + ctx.accept.fundingSatoshis,
+			internalKey: fundingKey
+		}
+	];
+	for (const p of pair) {
+		for (const a of p.assets) {
+			const row = balances.get(a.id) ?? {
+				assetId: unhex(a.id, 32),
+				initiator: 0n,
+				acceptor: 0n
+			};
+			row[p.owner] = BigInt(a.units);
+			balances.set(a.id, row);
+		}
+		for (const i of p.inputs) {
+			inputs.push({
+				owner: p.owner,
+				serialId: BigInt(i.serial),
+				prevTx: proof.decodeTx(unbytes(i.prevTx)),
+				outputIndex: i.vout,
+				sequence: 0xfffffffd,
+				bip86InternalKey: i.bip86 ? unhex(i.bip86, 33) : undefined,
+				assets: i.assets.map((a) => ({
+					ownership: proof.decodeProof(unbytes(a.proof)),
+					provenance: proof.decodeFile(unbytes(a.history))
+				}))
+			});
+		}
+		for (const o of p.outputs) {
+			const common = {
+				owner: p.owner,
+				value: BigInt(o.sats),
+				serialId: BigInt(o.serial)
+			};
+			if (o.role === 'asset-change')
+				outputs.push({
+					...common,
+					role: 'asset-change',
+					internalKey: unhex(o.key!, 33),
+					scriptKey: unhex(o.script, 33)
+				});
+			else if (o.role === 'bitcoin')
+				outputs.push({
+					...common,
+					role: 'bitcoin',
+					script: unhex(o.script),
+					bip86InternalKey: o.key ? unhex(o.key, 33) : undefined
+				});
+			else throw Error('Unsupported proposed output');
+		}
+	}
+	return {
+		chainParamsHrp: 'taprt',
+		version: 2,
+		lockTime: ctx.open.locktime,
+		attemptId: ctx.attempt,
+		termsDigest,
+		stxo: true,
+		spender: true,
+		groupKey: pair[0].group ? unhex(pair[0].group, 33) : undefined,
+		initiatorKey: unhex(pair[0].jointKey, 32),
+		acceptorKey: unhex(pair[1].jointKey, 32),
+		inputs,
+		outputs,
+		balances: [...balances.values()]
+	};
+}
+export function encodeFundingEvidence(id: string, files: proof.File[]): Buffer {
+	return pack({
+		version: 1,
+		attempt: id,
+		files: files.map((f) => bytes(proof.encodeFile(f)))
+	} satisfies FundingEvidence);
+}
+export function fundingFiles(raw: Buffer): { id: string; files: proof.File[] } {
+	const o = unpack<FundingEvidence>(raw);
+	unhex(o.attempt, 32);
+	if (
+		o.version !== 1 ||
+		!Array.isArray(o.files) ||
+		!o.files.length ||
+		o.files.length > 9
+	)
+		throw Error('Invalid funding proof bundle');
+	return {
+		id: o.attempt,
+		files: o.files.map((f) => proof.decodeFile(unbytes(f)))
+	};
+}
+export const descriptorHash = (o: lightning.DualFundingOutput): Buffer =>
+	encoding.taggedHash(
+		'TaprootAssets/DualFunding/Output/v1',
+		o.role === 'funding'
+			? Buffer.concat([Buffer.of(0), o.internalKey])
+			: o.role === 'asset-change'
+				? Buffer.concat([Buffer.of(1), o.internalKey, o.scriptKey])
+				: Buffer.concat([
+						Buffer.of(2),
+						o.script,
+						o.bip86InternalKey ?? Buffer.alloc(0)
+					])
+	);
+export const derivation = (
+	record: tapgarden.OwnedAssetRecord
+): tappsbt.TweakedScriptKey => ({
+	rawKey: keychain.toPsbtKeyDescriptor(
+		tapgarden.keyFromRecord(record.scriptKeyDescriptor!)
+	),
+	tweak: unhex(record.scriptKeyTweak ?? '')
+});

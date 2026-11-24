@@ -43,7 +43,11 @@ scratch=$(mktemp -d)
 npm run build:all
 # Before any container is started: an engine without asset channels ends
 # the run here, with what it lacks.
-"${run[@]}" examples/lightning-regtest.ts --check
+example=examples/lightning-regtest.ts
+if [ "${LIGHTNING_REGTEST_DUAL_FUNDING:-0}" = 1 ]; then
+	example=examples/lightning-dual-funding-regtest.ts
+fi
+"${run[@]}" "$example" --check
 
 up=1
 "${compose[@]}" up -d --wait bitcoind electrs lnd
@@ -59,6 +63,6 @@ fi
 "${compose[@]}" up -d "$tapd_build" --wait tapd
 "${compose[@]}" cp tapd:/root/.tapd/tls.cert "$scratch/tapd.cert"
 export NODE_EXTRA_CA_CERTS="$scratch/tapd.cert"
-"${run[@]}" examples/lightning-regtest.ts
+"${run[@]}" "$example"
 "${compose[@]}" down -v
 up=
