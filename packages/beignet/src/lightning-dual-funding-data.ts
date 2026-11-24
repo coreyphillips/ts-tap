@@ -161,7 +161,10 @@ export function keep(
 	});
 }
 export function checkedPair(
-	ctx: IAssetOpenContext,
+	ctx: Pick<
+		IAssetOpenContext,
+		'attempt' | 'channelId' | 'peer' | 'isInitiator'
+	>,
 	raws: AssetOpenPair<Buffer>,
 	local: LocalPlan
 ): AssetOpenPair<Proposal> {

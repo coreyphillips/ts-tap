@@ -44,7 +44,7 @@ import { createProposal } from './lightning-dual-proposal';
 import { signViews, verifyViews } from './lightning-dual-exits';
 import { PayoutWallet } from './lightning-dual-payout';
 
-interface Final {
+export interface FinalOpeningFunding {
 	fundingIndex: number;
 	minimumDepth: number;
 	transaction: string;
@@ -242,7 +242,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 						root: hex(result.fundingRoot),
 						proofs: bytes(fundingProofs),
 						proofDigest: hex(result.finalDigest)
-					} satisfies Final;
+					} satisfies FinalOpeningFunding;
 				keep(this.store, 'final/' + id, pack(out));
 				return {
 					transaction: tx,
@@ -253,12 +253,15 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			}
 		};
 	}
-	private final(id: string): Final {
+	private final(id: string): FinalOpeningFunding {
 		const raw = stored<string>(this.store, 'final/' + id);
 		if (!raw) throw Error('Missing complete dual funding proofs');
-		return unpack<Final>(unbytes(raw));
+		return unpack<FinalOpeningFunding>(unbytes(raw));
 	}
-	private checkedCandidate(id: string, c: IOpeningCandidate): Final {
+	private checkedCandidate(
+		id: string,
+		c: IOpeningCandidate
+	): FinalOpeningFunding {
 		const local = this.local(id),
 			f = this.final(id);
 		if (
