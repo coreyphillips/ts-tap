@@ -44,6 +44,11 @@ import { createProposal } from './lightning-dual-proposal';
 import { signViews, verifyViews } from './lightning-dual-exits';
 import { PayoutWallet } from './lightning-dual-payout';
 import {
+	checkCurrent,
+	localSplice,
+	spliceContext
+} from './lightning-dual-splice-proposal';
+import {
 	abandonWalletSplice,
 	describeWalletSplice,
 	prepareWalletSplice,
@@ -65,6 +70,12 @@ import {
 	type WalletSpliceExitReceipt
 } from './lightning-dual-splice-exits';
 
+import {
+	verifyWalletSpliceFunding,
+	confirmWalletSpliceFunding,
+	retractWalletSpliceFunding,
+	type WalletSpliceObservation
+} from './lightning-dual-splice-adoption';
 export interface FinalOpeningFunding {
 	fundingIndex: number;
 	minimumDepth: number;
@@ -121,6 +132,22 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		exact: WalletSpliceExactCommitments
 	): Promise<WalletSpliceExitReceipt> {
 		return retainWalletSpliceExits(this.wallet, this.store, ctx, views, exact);
+	}
+	verifySpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+		return verifyWalletSpliceFunding(this.wallet, this.store, ctx);
+	}
+	confirmSpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+		return confirmWalletSpliceFunding(this.wallet, this.store, ctx);
+	}
+	retractSpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+		return retractWalletSpliceFunding(this.wallet, this.store, ctx);
+	}
+	spliceContribution(source: WalletSpliceContext): bigint {
+		const ctx = spliceContext(source);
+		checkCurrent(this.store, ctx);
+		const local = localSplice(this.store, ctx);
+		if (!local) throw Error('Missing approved local splice contribution');
+		return BigInt(local.proposal.relativeSatoshis);
 	}
 	abandonSplice(ctx: WalletSpliceContext): Promise<void> {
 		return abandonWalletSplice(this.wallet, this.store, ctx);

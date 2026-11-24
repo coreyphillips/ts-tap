@@ -1,6 +1,10 @@
 import { IndexedRecords } from './indexed';
 import { assetMatches } from './query';
-import { prepareAssetTransition, transitionAssetKey } from './transition';
+import {
+	prepareAssetTransition,
+	suspendedAssetWrites,
+	transitionAssetKey
+} from './transition';
 import type {
 	AssetFilter,
 	AssetGroupRecord,
@@ -112,6 +116,15 @@ export class MemoryAssetStore implements AssetStore {
 	 * See {@link MintStores.commitAssetTransition}. Nothing is awaited between
 	 * the checks and the last write, so no reader sees part of a transition.
 	 */
+	async suspendAssetOutputs(
+		records: readonly OwnedAssetRecord[]
+	): Promise<boolean> {
+		const writes = suspendedAssetWrites(records, this.assets.list());
+		if (!writes) return false;
+		for (const { after } of writes)
+			this.assets.set(transitionAssetKey(after), after);
+		return true;
+	}
 	async commitTransition(
 		transition: AssetTransition,
 		proofs: MemoryProofStore
@@ -160,6 +173,7 @@ export const memoryMintStores = (): MintStores => {
 		batches: new MemoryMintBatchStore(),
 		assets,
 		proofs,
+		suspendAssetOutputs: (records) => assets.suspendAssetOutputs(records),
 		commitAssetTransition: (transition) =>
 			assets.commitTransition(transition, proofs)
 	};

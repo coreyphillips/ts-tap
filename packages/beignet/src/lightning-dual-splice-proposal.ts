@@ -1,10 +1,22 @@
 import { asset, lightning, proof, tapgarden } from 'ts-tap';
+import {
+	spliceEvidence,
+	retainSplice,
+	spliceNamespace,
+	spliceKey,
+	readSpliceRecord,
+	type ActiveSplice
+} from './lightning-dual-splice-store';
+export {
+	spliceEvidence,
+	retainSplice,
+	spliceKey
+} from './lightning-dual-splice-store';
 import { selectAssets } from './lightning-dual-proposal';
 import {
 	bytes,
 	derivation,
 	hex,
-	keep,
 	ownedScript,
 	pack,
 	point,
@@ -17,7 +29,7 @@ import {
 	type Side
 } from './lightning-dual-funding-data';
 import type { AssetLightningWallet } from './lightning-service';
-import { loadOpeningSpliceParent } from './lightning-dual-splice-parent';
+import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
 
 export interface WalletSpliceParentView {
 	oldOutpoint: asset.OutPoint;
@@ -81,6 +93,7 @@ export interface SpliceProposal {
 	)[];
 }
 export interface LocalSplice {
+	bitcoinPsbt?:string;
 	proposal: SpliceProposal;
 	peer: string;
 	selected: tapgarden.OwnedAssetRecord[];
@@ -90,18 +103,6 @@ export interface LocalSplice {
 	withdrawalScript: tapgarden.KeyRecord;
 	withdrawalAnchor: tapgarden.KeyRecord;
 }
-const spliceNamespace = 'dual-splice/v1/';
-export const spliceEvidence = (
-	store: lightning.LightningStore,
-	key: string
-): string | undefined => stored<string>(store, key, spliceNamespace);
-export const retainSplice = (
-	store: lightning.LightningStore,
-	key: string,
-	raw: Buffer
-): void => keep(store, key, raw, spliceNamespace);
-export const spliceKey = (attempt: Buffer): string =>
-	'splice/' + hex(attempt) + '/';
 export function spliceContext(
 	source: WalletSpliceContext
 ): WalletSpliceContext {
@@ -135,6 +136,18 @@ export function checkCurrent(
 ): void {
 	if (spliceEvidence(store, spliceKey(ctx.attempt) + 'abandoned') !== undefined)
 		throw Error('This splice attempt was abandoned');
+	const head = spliceEvidence(store, 'active/' + ctx.channelId)
+		? readSpliceRecord<ActiveSplice>(store, 'active/' + ctx.channelId)
+		: undefined;
+	if (
+		head &&
+		(head.reconciling ||
+			head.outpoint !== point(ctx.oldOutpoint) ||
+			head.stateNumber !== String(ctx.stateNumber))
+	)
+		throw Error(
+			'Locally adopted funding differs from the current splice parent'
+		);
 	const live = ctx.currentParent();
 	if (
 		ctx.walletGeneration !== 4 ||
@@ -218,6 +231,7 @@ export async function abandonWalletSplice(
 			if (tx.get(parent) === JSON.stringify(bytes(ctx.attempt)))
 				tx.remove(parent);
 		});
+		await wallet.anchor?.releaseFunding?.(prefix);
 		if (local.selected.length)
 			await wallet.stores.assets.releaseAssets?.(prefix);
 	});
@@ -235,7 +249,7 @@ export async function proposeWalletSplice(
 	return wallet.lock('wallet', async () => {
 		checkCurrent(store, ctx);
 		const previous = localSplice(store, ctx);
-		const origin = await loadOpeningSpliceParent(wallet, store, ctx);
+		const origin = await loadWalletSpliceParent(wallet, store, ctx);
 		const owner = spliceOwner(ctx, origin.localOwner);
 		if (previous) {
 			if (previous.proposal.owner !== owner)
@@ -409,16 +423,6 @@ export async function proposeWalletSplice(
 			inputs,
 			outputs
 		};
-		const local = pack({
-			proposal,
-			peer: ctx.peer,
-			selected,
-			joint,
-			changeScript,
-			changeAnchor,
-			withdrawalScript,
-			withdrawalAnchor
-		} satisfies LocalSplice);
 		checkCurrent(store, ctx);
 		if (
 			selected.length &&
@@ -431,8 +435,17 @@ export async function proposeWalletSplice(
 			throw Error('Owned splice asset reservation changed');
 		try {
 			checkCurrent(store, ctx);
+			const plain=inputs.filter(i=>!i.assets.length).map(i=>{
+				const tx=proof.decodeTx(unbytes(i.prevTx)), output=tx.txOut[i.vout];
+				if(!output)throw Error('Unknown local Bitcoin prevout');
+				return {hash:proof.txid(tx),index:i.vout,script:output.pkScript,value:output.value};
+			});
+			const bitcoinPsbt=plain.length?await wallet.anchor?.reserveSpliceBitcoin?.(reservation,plain):undefined;
+			const local=pack({proposal,peer:ctx.peer,selected,joint,changeScript,changeAnchor,withdrawalScript,withdrawalAnchor,bitcoinPsbt} satisfies LocalSplice);
+			checkCurrent(store,ctx);
 			retainSplice(store, reservation + 'local', local);
 		} catch (error) {
+			await wallet.anchor?.releaseFunding?.(reservation);
 			if (selected.length)
 				await wallet.stores.assets.releaseAssets?.(reservation);
 			throw error;

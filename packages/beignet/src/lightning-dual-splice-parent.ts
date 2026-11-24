@@ -34,9 +34,9 @@ function retained(store: lightning.LightningStore, key: string): Buffer {
 	return unbytes(value);
 }
 
-async function verifyExitShares(
+export async function verifyExitShares(
 	exit: IAssetOpenExit,
-	participants: readonly Proposal[],
+	participants: readonly Pick<Proposal, 'assets' | 'payoutKey'>[],
 	snapshots: ReadonlyMap<string, proof.AssetSnapshot>,
 	context: proof.VerifierContext
 ): Promise<proof.MsgTx> {
@@ -51,7 +51,8 @@ async function verifyExitShares(
 	)
 		throw Error('Expected secured opening commitments without HTLCs');
 	const outputs = [commitment.localAssets, commitment.remoteAssets];
-	const commitmentTx = commitment.localAssets[0]?.proof.anchorTx;
+	const commitmentTx = (commitment.localAssets[0] ?? commitment.remoteAssets[0])
+		?.proof.anchorTx;
 	if (!commitmentTx || commitmentTx.txIn.length !== 1)
 		throw Error('Incomplete original commitment transaction');
 	const txid = proof.txid(commitmentTx);
@@ -63,10 +64,12 @@ async function verifyExitShares(
 				: commitment.auxLeaves.remoteAuxLeaf;
 		const saved = i === 0 ? exit.toLocal : exit.toRemote;
 		if (
-			!leaf ||
-			!saved ||
-			hex(leaf.script) !== saved.script ||
-			leaf.leafVersion !== saved.leafVersion
+			Boolean(leaf) !== Boolean(saved) ||
+			(agreed.size > 0 && !leaf) ||
+			(leaf &&
+				saved &&
+				(hex(leaf.script) !== saved.script ||
+					leaf.leafVersion !== saved.leafVersion))
 		)
 			throw Error('Stored payout differs from the signed opening exit');
 		for (const output of outputs[i]) {

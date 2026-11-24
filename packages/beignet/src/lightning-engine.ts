@@ -662,6 +662,10 @@ export interface IAuxiliaryDualFunding {
 	signSpliceExits?: import('./lightning-dual-funding').DualFundingWallet['signSpliceExits'];
 	verifySpliceExits?: import('./lightning-dual-funding').DualFundingWallet['verifySpliceExits'];
 	retainSpliceExits?: import('./lightning-dual-funding').DualFundingWallet['retainSpliceExits'];
+	verifySpliceFunding?: import('./lightning-dual-funding').DualFundingWallet['verifySpliceFunding'];
+	confirmSpliceFunding?: import('./lightning-dual-funding').DualFundingWallet['confirmSpliceFunding'];
+	retractSpliceFunding?: import('./lightning-dual-funding').DualFundingWallet['retractSpliceFunding'];
+	spliceContribution?: import('./lightning-dual-funding').DualFundingWallet['spliceContribution'];
 	abandonSplice?: import('./lightning-dual-funding').DualFundingWallet['abandonSplice'];
 	proposeSplice?: import('./lightning-dual-funding').DualFundingWallet['proposeSplice'];
 	describeSplice?: import('./lightning-dual-funding').DualFundingWallet['describeSplice'];

@@ -30,7 +30,7 @@ import {
 	unpack,
 	type Side
 } from './lightning-dual-funding-data';
-import { loadOpeningSpliceParent } from './lightning-dual-splice-parent';
+import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
 import {
 	retainSplice,
 	spliceEvidence,
@@ -159,7 +159,7 @@ async function spliceRequest(
 		).internalKey
 	);
 	const { minimumDepth, lockTime } = bitcoin;
-	const origin = await loadOpeningSpliceParent(wallet, store, ctx);
+	const origin = await loadWalletSpliceParent(wallet, store, ctx);
 	const old = origin.parent;
 	const owner = spliceOwner(ctx, origin.localOwner);
 	if (
@@ -460,6 +460,19 @@ export async function prepareWalletSplice(
 	const prefix = spliceKey(ctx.attempt),
 		id = hex(ctx.attempt);
 	const parent = origin.parent;
+	retainSplice(
+		store,
+		prefix + 'inventory',
+		pack({
+			groupKey: req.groupKey && hex(req.groupKey),
+			keys: [hex(req.initiatorKey), hex(req.acceptorKey)],
+			balances: req.balances.map((b) => ({
+				assetId: hex(b.assetId),
+				initiator: String(b.initiator),
+				acceptor: String(b.acceptor)
+			}))
+		})
+	);
 	const oldScript = tapchannel.jointFundingScript(
 		parent.initiatorKey,
 		parent.acceptorKey

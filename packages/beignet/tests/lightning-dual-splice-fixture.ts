@@ -25,9 +25,12 @@ import {
 } from '../src/lightning-dual-funding-data';
 import type { AssetLightningWallet } from '../src/lightning-service';
 
-export async function openingFixture(exitProfile?:{
-	fundingInternalKey:Buffer;
-	trees(holder:number,index:number):Pick<tapsend.Allocation,'internalKey'|'nonAssetLeaves'>;
+export async function openingFixture(exitProfile?: {
+	fundingInternalKey: Buffer;
+	trees(
+		holder: number,
+		index: number
+	): Pick<tapsend.Allocation, 'internalKey' | 'nonAssetLeaves'>;
 }) {
 	const {
 		request: initial,
@@ -58,7 +61,14 @@ export async function openingFixture(exitProfile?:{
 			serialId: BigInt(1000 + i)
 		})),
 		outputs: initial.outputs.map((o) => {
-			if (o.role === 'funding') return { ...o, serialId: 0n, ...(exitProfile ? {internalKey:exitProfile.fundingInternalKey,value:1200n}: {}) };
+			if (o.role === 'funding')
+				return {
+					...o,
+					serialId: 0n,
+					...(exitProfile
+						? { internalKey: exitProfile.fundingInternalKey, value: 1200n }
+						: {})
+				};
 			assert(o.role === 'asset-change');
 			const index = o.owner === 'initiator' ? 0 : 1;
 			return {
@@ -167,7 +177,7 @@ export async function openingFixture(exitProfile?:{
 					outputIndex: index,
 					btcAmount: exitProfile ? 550n : 400n,
 					internalKey: pub(50 + index),
-					...(exitProfile?.trees(holder,index)),
+					...exitProfile?.trees(holder, index),
 					sortTaprootKeyBytes: pub(50 + index).subarray(1),
 					genScriptKey: () => ({
 						pubKey: ownedScript(descriptors[owner].payout)

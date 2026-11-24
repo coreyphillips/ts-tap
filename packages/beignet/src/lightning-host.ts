@@ -221,6 +221,18 @@ export const createAssetLightningHost = <F = unknown>(
 							retainSpliceExits: (
 								...args: Parameters<DualFundingWallet['retainSpliceExits']>
 							) => running().retainSpliceExits(...args),
+							verifySpliceFunding: (
+								...args: Parameters<DualFundingWallet['verifySpliceFunding']>
+							) => running().verifySpliceFunding(...args),
+							confirmSpliceFunding: (
+								...args: Parameters<DualFundingWallet['confirmSpliceFunding']>
+							) => running().confirmSpliceFunding(...args),
+							retractSpliceFunding: (
+								...args: Parameters<DualFundingWallet['retractSpliceFunding']>
+							) => running().retractSpliceFunding(...args),
+							spliceContribution: (
+								...args: Parameters<DualFundingWallet['spliceContribution']>
+							) => running().spliceContribution(...args),
 							abandonSplice: (
 								...args: Parameters<DualFundingWallet['abandonSplice']>
 							) => running().abandonSplice(...args),

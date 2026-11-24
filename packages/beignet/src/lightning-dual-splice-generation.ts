@@ -1,0 +1,245 @@
+import * as ecc from '@bitcoinerlab/secp256k1';
+import {
+	asset,
+	lightning,
+	proof,
+	tapchannel,
+	tapgarden,
+	tappsbt,
+	tapsend
+} from 'ts-tap';
+import {
+	hex,
+	ownedScript,
+	point,
+	stored,
+	unbytes,
+	unhex,
+	unpack,
+	type LocalPlan,
+	type Proposal
+} from './lightning-dual-funding-data';
+import type { FinalOpeningFunding } from './lightning-dual-funding';
+import type { AssetLightningWallet } from './lightning-service';
+import type { AssetOpenPair, IAssetOpenExit } from './lightning-engine';
+import type {
+	LocalSplice,
+	WalletSpliceContext
+} from './lightning-dual-splice-proposal';
+import {
+	loadOpeningSpliceParent,
+	verifyExitShares
+} from './lightning-dual-splice-parent';
+import {
+	readSpliceRecord,
+	spliceEvidence,
+	spliceKey,
+	type ActiveSplice,
+	type SpliceInventory
+} from './lightning-dual-splice-store';
+type Exit = { local: IAssetOpenExit; remote: IAssetOpenExit };
+export async function loadWalletSpliceParent(
+	wallet: AssetLightningWallet,
+	store: lightning.LightningStore,
+	ctx: WalletSpliceContext
+) {
+	const id = hex(unbytes(stored<string>(store, 'channel/' + ctx.channelId)!));
+	const opened = <T>(name: string): T =>
+		unpack<T>(unbytes(stored<string>(store, name + '/' + id)!));
+	const original = opened<AssetOpenPair<Proposal>>('paired');
+	if (!spliceEvidence(store, 'active/' + ctx.channelId)) {
+		const origin = await loadOpeningSpliceParent(wallet, store, ctx);
+		return {
+			...origin,
+			participants: original,
+			parentFunding: opened<FinalOpeningFunding>('final'),
+			parentExits: opened<Exit>('exits')
+		};
+	}
+	const head = readSpliceRecord<ActiveSplice>(store, 'active/' + ctx.channelId);
+	if (
+		head.reconciling ||
+		head.outpoint !== point(ctx.oldOutpoint) ||
+		head.stateNumber !== String(ctx.stateNumber)
+	)
+		throw Error(
+			'Splice parent is no longer the original device active funding'
+		);
+	const prefix = spliceKey(unhex(head.attempt, 32)),
+		inv = readSpliceRecord<SpliceInventory>(store, prefix + 'inventory'),
+		local = readSpliceRecord<LocalSplice>(store, prefix + 'local'),
+		final = readSpliceRecord<FinalOpeningFunding>(store, prefix + 'final');
+	const role = local.proposal.owner,
+		me = role === 'initiator' ? 0 : 1;
+	const admitted = stored<LocalPlan>(store, 'local/' + id);
+	if (
+		!admitted ||
+		admitted.walletGeneration !== 4 ||
+		admitted.channelId !== ctx.channelId ||
+		admitted.peer !== ctx.peer ||
+		local.peer !== ctx.peer ||
+		local.proposal.channelId !== ctx.channelId ||
+		local.proposal.attempt !== head.attempt ||
+		inv.keys[me] !== hex(ownedScript(local.joint).subarray(1)) ||
+		!(await wallet.keys.isLocalKey(tapgarden.keyFromRecord(local.joint)))
+	)
+		throw Error('Adopted funding does not belong to this original wallet');
+	const consent = spliceEvidence(store, prefix + 'consent');
+	const binding = readSpliceRecord<{ walletLayout: string }>(
+		store,
+		prefix + 'binding'
+	);
+	if (
+		!consent ||
+		!ecc.verifySchnorr(
+			unhex(binding.walletLayout, 32),
+			unhex(inv.keys[me], 32),
+			unbytes(consent)
+		)
+	)
+		throw Error('Missing candidate layout consent');
+	const keys = inv.keys.map((k) => unhex(k, 32)),
+		joint = tapchannel.jointFundingScript(keys[0], keys[1]).scriptKey;
+	const records = (await wallet.stores.assets.listAssets()).filter(
+		(r) => r.anchorOutPoint === head.outpoint
+	);
+	if (records.length !== inv.balances.length)
+		throw Error('Incomplete adopted funding inventory');
+	const histories: proof.File[] = [],
+		snapshots = new Map<string, proof.AssetSnapshot>();
+	const verifier = wallet.freighter.verifierContext(),
+		tx = proof.decodeTx(unbytes(final.transaction)),
+		root = unhex(final.root, 32);
+	if (
+		!proof.txid(tx).equals(ctx.oldOutpoint.hash) ||
+		ctx.oldOutpoint.index !== final.fundingIndex
+	)
+		throw Error('Adopted parent transaction differs');
+	for (const b of inv.balances) {
+		const record = records.find(
+			(r) => r.assetId === b.assetId && r.scriptKey === hex(joint)
+		);
+		const raw = await wallet.stores.proofs.getProofFile(
+			b.assetId,
+			hex(joint),
+			head.outpoint
+		);
+		if (
+			!record ||
+			!record.watchOnly ||
+			record.spent ||
+			record.spentExternally ||
+			!raw ||
+			snapshots.has(b.assetId)
+		)
+			throw Error('Missing live adopted joint receipt');
+		const file = proof.decodeFile(raw),
+			snap = await proof.verifyFile(file, verifier),
+			a = snap.asset;
+		if (
+			point(snap.outPoint) !== head.outpoint ||
+			hex(asset.assetId(a)) !== b.assetId ||
+			!a.scriptKey.equals(joint) ||
+			a.amount !== BigInt(b.initiator) + BigInt(b.acceptor) ||
+			record.amount !== String(a.amount) ||
+			record.asset !== hex(asset.encodeAsset(a)) ||
+			(a.groupKey && hex(a.groupKey.groupPubKey)) !== inv.groupKey ||
+			snap.tapscriptSibling ||
+			!snap.scriptRoot.tapscriptRoot().equals(root) ||
+			hex(Buffer.from(snap.anchorBlockHash).reverse()) !== head.blockHash ||
+			snap.anchorBlockHeight !== head.blockHeight
+		)
+			throw Error(
+				'Adopted joint receipt disagrees with the authorized candidate inventory'
+			);
+		histories.push(file);
+		snapshots.set(b.assetId, snap);
+	}
+	const reversed = admitted.owner !== role;
+	const participants = (['initiator', 'acceptor'] as const).map((side, i) => ({
+		...original[reversed ? 1 - i : i],
+		jointKey: inv.keys[i],
+		assets: inv.balances
+			.filter((b) => BigInt(b[side]) > 0n)
+			.map((b) => ({ id: b.assetId, units: b[side] }))
+	}));
+	const parentExits = {
+		local: readSpliceRecord<IAssetOpenExit>(
+			store,
+			prefix + 'verified/candidate/local'
+		),
+		remote: readSpliceRecord<IAssetOpenExit>(
+			store,
+			prefix + 'verified/candidate/remote'
+		)
+	};
+	const localOrder = [participants[me], participants[1 - me]];
+	const localTx = await verifyExitShares(
+		parentExits.local,
+		localOrder,
+		snapshots,
+		verifier
+	);
+	await verifyExitShares(
+		parentExits.remote,
+		[...localOrder].reverse(),
+		snapshots,
+		verifier
+	);
+	const packet = tappsbt.fromProofs(
+		histories.map(proof.fileLastProof),
+		'taprt',
+		tappsbt.VPacketVersion.V1
+	);
+	tapsend.validateAnchorInputs(
+		{
+			tx: localTx,
+			inputs: [{ prevOut: ctx.oldOutpoint, anchor: packet.inputs[0].anchor }],
+			outputs: []
+		},
+		[packet]
+	);
+	if (
+		(await wallet.chain.currentHeight()) - head.blockHeight + 1 <
+			final.minimumDepth ||
+		!(await wallet.chain.isAnchorUnspent(
+			ctx.oldOutpoint,
+			tx.txOut[final.fundingIndex].pkScript
+		))
+	)
+		throw Error('Adopted funding is not buried and unspent');
+	const current = readSpliceRecord<ActiveSplice>(
+		store,
+		'active/' + ctx.channelId
+	);
+	if (
+		current.reconciling ||
+		current.finalDigest !== head.finalDigest ||
+		current.blockHash !== head.blockHash
+	)
+		throw Error('Splice parent changed during verification');
+	return {
+		localOwner: role,
+		localJointKey: local.joint,
+		groupKey: inv.groupKey ? unhex(inv.groupKey, 33) : undefined,
+		minimumDepth: final.minimumDepth,
+		parent: {
+			oldOutpoint: ctx.oldOutpoint,
+			oldFundingRoot: root,
+			initiatorKey: keys[0],
+			acceptorKey: keys[1],
+			histories,
+			balances: inv.balances.map((b) => ({
+				assetId: unhex(b.assetId, 32),
+				initiator: BigInt(b.initiator),
+				acceptor: BigInt(b.acceptor),
+				encumbered: 0n,
+				initiatorDelta: 0n,
+				acceptorDelta: 0n
+			}))
+		} as lightning.DualFundingSplice,
+		parentExits,
+		parentFunding: final,
+		participants: [participants[0], participants[1]] as AssetOpenPair<Proposal>
+	};
+}

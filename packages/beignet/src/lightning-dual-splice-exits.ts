@@ -16,8 +16,7 @@ import {
 	stored,
 	unbytes,
 	unhex,
-	unpack,
-	type Proposal
+	unpack
 } from './lightning-dual-funding-data';
 import {
 	signViews,
@@ -25,7 +24,7 @@ import {
 	type ExitParticipant,
 	type WalletExitInputs
 } from './lightning-dual-exits';
-import { loadOpeningSpliceParent } from './lightning-dual-splice-parent';
+import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
 import {
 	checkCurrent,
 	localSplice,
@@ -73,6 +72,7 @@ interface Recovery {
 	htlcs: never[];
 }
 interface RetainedBranch {
+	minimumDepth: number;
 	fundingTxid: string;
 	outputIndex: number;
 	fundingRoot: string;
@@ -86,6 +86,7 @@ interface RetainedBranch {
 	remoteRecovery: Recovery;
 }
 export interface WalletSpliceExitReceipt extends Branches<RetainedBranch> {
+	minimumDepth: number;
 	channelId: string;
 	finalDigest: string;
 	stateNumber: string;
@@ -252,21 +253,16 @@ async function exitContext(
 	const prefix = spliceKey(ctx.attempt),
 		local = localSplice(store, ctx);
 	if (!local) throw Error('Missing approved splice proposal');
-	const origin = await loadOpeningSpliceParent(wallet, store, ctx);
-	const id = hex(unbytes(stored<string>(store, 'channel/' + ctx.channelId)!));
-	const opening = read<AssetOpenPair<Proposal>>(store, 'paired/' + id, true);
+	const origin = await loadWalletSpliceParent(wallet, store, ctx);
+	const opening = origin.participants;
 	const funding = {
-		parent: read<FinalOpeningFunding>(store, 'final/' + id, true),
+		parent: origin.parentFunding,
 		candidate: read<FinalOpeningFunding & { layoutDigest: string }>(
 			store,
 			prefix + 'final'
 		)
 	};
-	const originalExits = read<Holders<IAssetOpenExit>>(
-		store,
-		'exits/' + id,
-		true
-	);
+	const originalExits = origin.parentExits;
 	const binding = read<{
 		engineLayout: string;
 		pair: AssetOpenPair<SpliceProposal>;
@@ -503,6 +499,7 @@ export async function retainWalletSpliceExits(
 		const local = proofs('local'),
 			remote = proofs('remote');
 		return {
+			minimumDepth: f.minimumDepth,
 			fundingTxid: funding.getId(),
 			outputIndex: f.fundingIndex,
 			fundingRoot: f.root,
@@ -532,6 +529,7 @@ export async function retainWalletSpliceExits(
 	};
 	const receipt = {
 		channelId: c.ctx.channelId,
+		minimumDepth: c.funding.candidate.minimumDepth,
 		finalDigest: hex(c.v.finalDigest),
 		stateNumber: String(c.ctx.stateNumber),
 		parent: branch('parent'),
@@ -571,7 +569,14 @@ export function loadWalletSpliceExits(
 	const result = JSON.parse(
 		unbytes(source).toString('utf8')
 	) as WalletSpliceExitReceipt;
-	if (result.channelId !== channelId || result.finalDigest !== finalDigest)
+	if (
+		result.channelId !== channelId ||
+		result.finalDigest !== finalDigest ||
+		!Number.isSafeInteger(result.minimumDepth) ||
+		result.minimumDepth < 1 ||
+		result.minimumDepth > 6 ||
+		result.minimumDepth !== result.candidate.minimumDepth
+	)
 		throw Error('Retained splice exit identity differs');
 	return result;
 }
