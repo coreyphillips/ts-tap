@@ -1,4 +1,4 @@
-import type { Wallet } from 'beignet';
+import type { Wallet, Result } from 'beignet';
 import { TapError, asset, encoding, proof, tapfreighter } from 'ts-tap';
 import { BeignetErrorCode, unwrap } from './keys';
 
@@ -14,6 +14,18 @@ export interface ChainOptions {
 	 * and reorgSafeDepth. Shallower headers are always fetched.
 	 */
 	headerCacheDepth?: number;
+}
+
+async function electrumRead<T>(read: () => Promise<Result<T>>): Promise<T> {
+	for (let attempt = 1; ; attempt++) {
+		const result = await read();
+		if (
+			!result.isErr() ||
+			!['Timed Out.', '"Timed Out."'].includes(result.error.message) ||
+			attempt === 3
+		)
+			return unwrap(result);
+	}
 }
 
 /** Electrum remains the host's chain trust boundary. Headers and merkle paths are checked. */
@@ -89,17 +101,8 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		this.tip = height;
 		return height;
 	}
-	/** The Electrum helper can time out a read while concurrent proofs verify. */
-	private async readHeader(height: number): Promise<string> {
-		for (let attempt = 1; ; attempt++) {
-			const result = await this.wallet.electrum.getBlockHex({ height });
-			if (
-				!result.isErr() ||
-				result.error.message !== 'Timed Out.' ||
-				attempt === 3
-			)
-				return unwrap(result);
-		}
+	private readHeader(height: number): Promise<string> {
+		return electrumRead(() => this.wallet.electrum.getBlockHex({ height }));
 	}
 	private async header(height: number, fresh = false): Promise<string> {
 		const cached = fresh ? undefined : this.headers.get(height);
@@ -122,8 +125,8 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			.toString('hex');
 		// Beignet 0.36.1 queries by wallet address rows only, so the script hash
 		// travels in a row whose other fields are placeholders.
-		const result = unwrap(
-			await this.wallet.electrum.listUnspentAddressScriptHashes({
+		const result = await electrumRead(() =>
+			this.wallet.electrum.listUnspentAddressScriptHashes({
 				addresses: {
 					[scriptHash]: {
 						scriptHash,
@@ -140,7 +143,9 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			!result.utxos.some((u) => u.tx_hash === id && u.tx_pos === outPoint.index)
 		)
 			return false;
-		const details = unwrap(await this.wallet.fetchTransactionDetails(id));
+		const details = await electrumRead(() =>
+			this.wallet.fetchTransactionDetails(id)
+		);
 		const tx = proof.decodeTx(Buffer.from(details.hex, 'hex'));
 		if (!proof.txid(tx).equals(outPoint.hash))
 			throw new TapError(

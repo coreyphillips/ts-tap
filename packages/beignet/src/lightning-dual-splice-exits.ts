@@ -48,6 +48,10 @@ interface FundingReference {
 	localFundingKeyIndex: number;
 }
 export interface SpliceHolderView extends IOpeningView {
+	outputMap: IOpeningView['outputMap'] & {
+		htlcs?: readonly number[];
+		htlcOriginalIndices?: readonly number[];
+	};
 	point: Buffer;
 	localBalanceMsat: bigint;
 	remoteBalanceMsat: bigint;
@@ -130,7 +134,26 @@ function copyView(v: SpliceHolderView): SpliceHolderView {
 		tx.version !== 2
 	)
 		throw Error('Expected the unsigned commitment from the local engine');
-	const indices = Object.values(v.outputMap).filter((x) => x !== undefined);
+	const {
+		toLocal,
+		toRemote,
+		anchorLocal,
+		anchorRemote,
+		htlcs,
+		htlcOriginalIndices,
+		...unknown
+	} = v.outputMap;
+	if (
+		Object.keys(unknown).length ||
+		[htlcs, htlcOriginalIndices].some(
+			(a) => a !== undefined && (!Array.isArray(a) || a.length !== 0)
+		)
+	)
+		throw Error('Unexpected commitment output map or live HTLCs');
+	const outputMap = { toLocal, toRemote, anchorLocal, anchorRemote };
+	const indices = Object.values(outputMap).filter(
+		(x): x is number => x !== undefined
+	);
 	if (
 		indices.some(
 			(i) => !Number.isSafeInteger(i) || i < 0 || i >= tx.outs.length
@@ -141,7 +164,7 @@ function copyView(v: SpliceHolderView): SpliceHolderView {
 		throw Error('Unknown or duplicate commitment output');
 	return {
 		tx,
-		outputMap: { ...v.outputMap },
+		outputMap,
 		keys: {
 			revocationPubkey: Buffer.from(v.keys.revocationPubkey),
 			localDelayedPubkey: Buffer.from(v.keys.localDelayedPubkey)

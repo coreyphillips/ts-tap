@@ -1855,11 +1855,12 @@ describe('Beignet adapter with an actual Wallet', function () {
 			expect(request.rejectFailedEntries).to.equal(true);
 			expect(Object.keys(request.addresses)).to.have.length(1);
 			requested.push(Object.keys(request.addresses)[0]);
+			if (requested.length === 1) return err('"Timed Out."');
 			return ok({ utxos: entries, balance: 100000 });
 		};
 		const chain = new BeignetChain(wallet);
 		expect(await chain.isAnchorUnspent(outPoint, pkScript)).to.equal(true);
-		expect(requested[0]).to.equal(scriptHash);
+		expect(requested).to.deep.equal([scriptHash, scriptHash]);
 		entries = [];
 		expect(await chain.isAnchorUnspent(outPoint, pkScript)).to.equal(false);
 		entries = [{ ...wallet.data.utxos[0], tx_pos: 1 }];

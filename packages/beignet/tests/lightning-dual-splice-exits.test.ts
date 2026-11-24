@@ -110,7 +110,7 @@ function holderView(
 		localBalanceMsat: BigInt(balance) * 1000n,
 		remoteBalanceMsat: BigInt(balance) * 1000n,
 		htlcs: [],
-		outputMap: { toLocal: 0, toRemote: 1 },
+		outputMap: { toLocal: 0, toRemote: 1, htlcs: [], htlcOriginalIndices: [] },
 		keys: { revocationPubkey: t.revocation, localDelayedPubkey: t.delayed },
 		toSelfDelay: 12
 	};
