@@ -96,7 +96,8 @@ export function updateFunding(
 	const attempt = hex(unbytes(pointer)),
 		local = stored<LocalPlan>(store, 'local/' + attempt);
 	if (
-		local?.walletGeneration !== 4 ||
+		!local ||
+		local.walletGeneration !== (r.walletGeneration ?? 4) ||
 		local.channelId !== r.channelId ||
 		(local.owner === 'initiator') !== r.localIsInitiator
 	)

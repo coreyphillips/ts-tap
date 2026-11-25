@@ -1,4 +1,5 @@
 import { asset, proof, tapchannel, tapchannelmsg, tapsend } from 'ts-tap';
+import { delayedAssetPayout } from './lightning-dual-revocation';
 import {
 	openingScripts,
 	type ITaprootLeafSpend,
@@ -21,6 +22,8 @@ import {
 
 export interface WalletExitInputs {
 	opening: {
+		walletGeneration?: 4 | 5;
+		channelId?: Buffer;
 		isInitiator: boolean;
 		open: { paymentBasepoint: Buffer; fundingFeeratePerkw: number };
 		accept: { paymentBasepoint: Buffer };
@@ -87,7 +90,8 @@ function request(
 			amount > 0n &&
 			payoutValue(
 				output.value,
-				Math.ceil(ctx.opening.open.fundingFeeratePerkw / 250)
+				Math.ceil(ctx.opening.open.fundingFeeratePerkw / 250),
+				ctx.opening.walletGeneration === 5 && side === mine
 			) === null
 		)
 			throw Error(
@@ -111,9 +115,28 @@ function request(
 			sortTaprootKeyBytes: output.script.subarray(2),
 			...(amount > 0n
 				? {
-						genScriptKey: (): asset.ScriptKey => ({
-							pubKey: unhex(pair[side!].payoutKey, 33)
-						})
+						genScriptKey: (id: Buffer): asset.ScriptKey => {
+							const owner = unhex(pair[side!].payoutKey, 33);
+							if (ctx.opening.walletGeneration !== 5 || side !== mine)
+								return { pubKey: owner };
+							if (!ctx.opening.channelId)
+								throw Error('Missing revocable asset channel ID');
+							return {
+								pubKey: delayedAssetPayout(
+									{
+										channelId: hex(ctx.opening.channelId),
+										fundingTxid: hex(
+											Buffer.from(fundingOutpoint.hash).reverse()
+										),
+										fundingOutputIndex: fundingOutpoint.index,
+										stateNumber: '0',
+										revocationPubkey: view.keys.revocationPubkey
+									},
+									id,
+									owner
+								).scriptKey
+							};
+						}
 					}
 				: {})
 		});
@@ -195,6 +218,14 @@ export function verifyViews(
 		): IAssetOpenExit['toLocal'] =>
 			x && { script: hex(x.script), leafVersion: x.leafVersion };
 		return {
+			...(ctx.opening.walletGeneration === 5 && {
+				payoutRevocationKey: hex(
+					(holder === (ctx.opening.isInitiator ? 'initiator' : 'acceptor')
+						? ctx.local
+						: ctx.remote
+					).keys.revocationPubkey
+				)
+			}),
 			toLocal: leaf(fields.localAuxLeaf),
 			toRemote: leaf(fields.remoteAuxLeaf),
 			proofs: hex(tapchannelmsg.encodeCommitment(b.commitment))
@@ -203,5 +234,20 @@ export function verifyViews(
 	return {
 		local: resolve(ctx.opening.isInitiator ? 'initiator' : 'acceptor'),
 		remote: resolve(ctx.opening.isInitiator ? 'acceptor' : 'initiator')
+	};
+}
+
+export function openingExitEvidence(exits: {
+	local: IAssetOpenExit;
+	remote: IAssetOpenExit;
+}): { local: IAssetOpenExit; remote: IAssetOpenExit } {
+	const publicEvidence = ({
+		toLocal,
+		toRemote,
+		proofs
+	}: IAssetOpenExit): IAssetOpenExit => ({ toLocal, toRemote, proofs });
+	return {
+		local: publicEvidence(exits.local),
+		remote: publicEvidence(exits.remote)
 	};
 }

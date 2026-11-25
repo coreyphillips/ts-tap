@@ -32,6 +32,7 @@ import {
 	PeerTransaction
 } from './lightning-dual-update-fixture';
 import { openingFixture } from './lightning-dual-splice-fixture';
+import { recoverCurrentHtlc } from './lightning-dual-htlc-recovery-fixture';
 import {
 	readSpliceRecord,
 	spliceKey,
@@ -108,8 +109,12 @@ describe('joint wallet asset commitment updates', function () {
 	});
 	async function exerciseUpdate(
 		this: Mocha.Context,
-		bitcoinOnly: boolean
+		bitcoinOnly: boolean,
+		recoveryIndex?: 0 | 1
 	): Promise<void> {
+		const recovery = recoveryIndex !== undefined;
+		if (recovery && !('assetPayoutRevocationKey' in native.channel))
+			return this.skip();
 		const debitSats = bitcoinOnly ? 250n : 1250n;
 		if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
 		const opened = await openingFixture({
@@ -123,7 +128,11 @@ describe('joint wallet asset commitment updates', function () {
 				};
 			}
 		});
-		const ds = await Promise.all([opened.device(0, 4), opened.device(1, 4)]);
+		const generation = recovery ? 5 : 4;
+		const ds = await Promise.all([
+			opened.device(0, generation),
+			opened.device(1, generation)
+		]);
 		await Promise.all(ds.map((d) => d.importConfirmed(true)));
 		const providers = () =>
 			ds.map(
@@ -160,7 +169,7 @@ describe('joint wallet asset commitment updates', function () {
 			tx = Transaction.fromBuffer(proof.encodeTx(opened.result.transaction)),
 			outpoint = tx.getId() + ':0';
 		try {
-			for (const state of [1, 2, 3]) {
+			for (const state of recovery ? [1] : [1, 2, 3]) {
 				const digest = Buffer.alloc(32, 90 + state);
 				const rounds = ds.map((d, i): UpdateRound => {
 					const A = makeHtlc(0, i, 0n, [
@@ -197,6 +206,7 @@ describe('joint wallet asset commitment updates', function () {
 					);
 					return {
 						channelId: opened.attempt,
+						...(recovery && { walletGeneration: 5 as const }),
 						localIsInitiator: !i,
 						stateNumber: BigInt(state),
 						digest,
@@ -335,6 +345,14 @@ describe('joint wallet asset commitment updates', function () {
 					);
 					assert.equal(row.localCommitment, saved.local.toHex());
 					assert.equal(row.ledger.htlcs.length, m.local.htlcs.length);
+					if (recoveryIndex !== undefined && i === 0)
+						await recoverCurrentHtlc(
+							opened,
+							ds[i],
+							rounds[i],
+							saved,
+							recoveryIndex
+						);
 					if (state === 3)
 						assert.equal(
 							row.ledger.balances.find((x) => x.id === hex(opened.idA))![
@@ -525,9 +543,9 @@ describe('joint wallet asset commitment updates', function () {
 						)
 					);
 					for (const i of [0, 1]) {
-						const recovery = exits[i];
+						const retainedExits = exits[i];
 						const signed = (side: 'local' | 'remote') => {
-							const e = recovery.candidate[side],
+							const e = retainedExits.candidate[side],
 								commitmentTx = views[i].candidate[side].tx.clone(),
 								c = tapchannelmsg.decodeCommitment(
 									Buffer.from(e.proofs, 'hex')
@@ -584,7 +602,7 @@ describe('joint wallet asset commitment updates', function () {
 						assert.equal(saved.parent.remoteProofs, pred[i].remoteProofs);
 						for (const side of ['local', 'remote'] as const) {
 							assert.equal(
-								recovery.parent[side].htlcSignatures,
+								retainedExits.parent[side].htlcSignatures,
 								side === 'local'
 									? pred[i].localHtlcSignatures
 									: pred[i].remoteHtlcSignatures
@@ -592,7 +610,10 @@ describe('joint wallet asset commitment updates', function () {
 							assert.deepEqual(
 								tapchannelmsg
 									.decodeHtlcPartialSigs(
-										Buffer.from(recovery.candidate[side].htlcSignatures!, 'hex')
+										Buffer.from(
+											retainedExits.candidate[side].htlcSignatures!,
+											'hex'
+										)
 									)
 									.map((p) => p.length),
 								[0, 2]
@@ -730,6 +751,15 @@ describe('joint wallet asset commitment updates', function () {
 	it('signs mixed HTLCs for both holders, retains their Bitcoin commitments, then fails and fulfills against the durable prior round', async function () {
 		await exerciseUpdate.call(this, false);
 	});
+	for (const index of [0, 1] as const)
+		it(
+			'recovers a confirmed HTLC through a presigned child at paired index ' +
+				index +
+				' on original and restored wallets',
+			async function () {
+				await exerciseUpdate.call(this, false, index);
+			}
+		);
 	it('requires both original devices to authorize the shared-only Bitcoin splice before settling its pending HTLCs on both funding outputs', async function () {
 		await exerciseUpdate.call(this, true);
 	});

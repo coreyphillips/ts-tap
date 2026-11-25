@@ -1379,6 +1379,30 @@ The two-wallet example runs each holder's unilateral close and spends the
 resulting wallet assets. Set `LIGHTNING_REGTEST_DUAL_FUNDING=1` when running
 the private Lightning regtest suite with the matching engine tarball.
 
+### Recovering an unlocked splice on regtest
+
+Use the matching engine's `--asset-splice-recovery` enrollment on each fresh
+wallet and enable `dualFunding.assetSpliceRecovery` alongside the splice policy
+in `createAssetLightningHost`. Each side commits its delayed asset balance to
+both its ordinary key and a per-issuance revocation key. The wallet retains the
+funding and exit proofs for each live funding outpoint.
+
+Keep the engine's authenticated database backup and the output of
+`assetLightningBackup` after the channel opens. Restore the database with
+`beignet restore asset-channel <channelId> <backupFile>` on the enrolled device.
+Pass the extension backup to `restoreAssetLightningBackup` in the recovered
+host store. The public payout locator and the original signing wallet let the
+host recover the confirmed balance and HTLC outputs while its peer is offline.
+The engine retains the host's proof receipt with the authorized Bitcoin sweep.
+The host verifies the receipt against the accepted chain, the issuance and its
+own keys before importing a payout.
+
+Run `LIGHTNING_REGTEST_ASSET_RECOVERY=1 npm run regtest:lightning` with the
+matching engine tarball to exercise each closer against either funding output
+and restore both backup frames. Add `LIGHTNING_REGTEST_ASSET_RECOVERY_HTLCS=1`
+to exercise a carried HTLC's timeout and preimage success through the
+fee-sponsored child, the CSV payout and a later wallet spend.
+
 ### An invoice paid in parts
 
 A payer may split a payment whenever the invoice lets it. A payment that

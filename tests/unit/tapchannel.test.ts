@@ -1791,84 +1791,115 @@ describe('native asset channel guards', () => {
 		);
 	});
 
-	it('finalizes a second-level spend beside a Bitcoin-only output, and refuses a transaction that changes either', async () => {
-		const { env, proof, file, context } = await fund();
-		const htlc = allocation(AllocationType.HtlcIncoming, 1000n, 0, 5, 7n);
-		const htlcTree = tweakHtlcTree(createScriptTree(pub(5), [trueLeaf]), 7n);
-		const bundle = buildCommitment({
-			fundingProofs: [proof],
-			fundingOutpoint: proofOutPoint(proof),
-			allocations: [htlc],
-			chainParamsHrp: hrp,
-			stxo: false,
-			spender: false
-		});
-		await env.wallet.broadcast(bundle.template.tx);
-		const commitBlock = await env.chain.waitForConfirmation(bundle.template.tx);
-		const confirmed = finalizeCommitmentProofs(
-			bundle,
-			bundle.template.tx,
-			commitBlock
-		);
-		const assets = confirmed.incomingHtlcAssets.get(7n)!;
-		const second = prepareSecondLevelHtlc({
-			assets,
-			commitTx: bundle.template.tx,
-			htlcIndex: 7n,
-			tree: createScriptTree(pub(6), [trueLeaf]),
-			bitcoinValue: 800n,
-			sequence: 1,
-			lockTime: 100,
-			chainParamsHrp: hrp,
-			stxo: false,
-			spender: false
-		});
-		const packet = second.packets[0];
-		expect(packet.outputs[0].lockTime).to.equal(100n);
-		expect(packet.outputs[0].relativeLockTime).to.equal(1n);
-		setPacketWitnesses(packet, [[trueLeaf.script, htlcTree.controlBlocks[0]]]);
-		const extra = bip86(12, 1, 500n);
-		const tx = fakeCommitTx(packet.inputs[0].prevId.outPoint, [
-			second.allocation
-		]);
-		tx.txIn[0].sequence = 1;
-		tx.lockTime = 100;
-		tx.txOut.push({ value: 500n, pkScript: p2tr(extra) });
-		await env.wallet.broadcast(tx);
-		const block = await env.chain.waitForConfirmation(tx);
-		const [secondProof] = finalizeSecondLevelHtlc(second, tx, block, [extra]);
-		expect(secondProof.exclusionProofs.map((e) => e.outputIndex)).to.deep.equal(
-			[1]
-		);
-		appendProof(file, assets[0].proof);
-		appendProof(file, secondProof);
-		await verifyFile(file, context);
+	for (const pairedIndex of [0, 1])
+		it(
+			'finalizes a second-level spend beside a Bitcoin-only output at paired index ' +
+				pairedIndex,
+			async () => {
+				const { env, proof, file, context } = await fund();
+				const htlc = allocation(AllocationType.HtlcIncoming, 1000n, 0, 5, 7n);
+				const htlcTree = tweakHtlcTree(
+					createScriptTree(pub(5), [trueLeaf]),
+					7n
+				);
+				const bundle = buildCommitment({
+					fundingProofs: [proof],
+					fundingOutpoint: proofOutPoint(proof),
+					allocations: [htlc],
+					chainParamsHrp: hrp,
+					stxo: false,
+					spender: false
+				});
+				await env.wallet.broadcast(bundle.template.tx);
+				const commitBlock = await env.chain.waitForConfirmation(
+					bundle.template.tx
+				);
+				const confirmed = finalizeCommitmentProofs(
+					bundle,
+					bundle.template.tx,
+					commitBlock
+				);
+				const assets = confirmed.incomingHtlcAssets.get(7n)!;
+				const second = prepareSecondLevelHtlc({
+					assets,
+					commitTx: bundle.template.tx,
+					htlcIndex: 7n,
+					tree: createScriptTree(pub(6), [trueLeaf]),
+					bitcoinValue: 800n,
+					sequence: 1,
+					lockTime: 100,
+					chainParamsHrp: hrp,
+					stxo: false,
+					spender: false
+				});
+				const packet = second.packets[0];
+				expect(packet.outputs[0].lockTime).to.equal(100n);
+				expect(packet.outputs[0].relativeLockTime).to.equal(1n);
+				setPacketWitnesses(packet, [
+					[trueLeaf.script, htlcTree.controlBlocks[0]]
+				]);
+				const extra = bip86(12, 1 - pairedIndex, 500n);
+				const tx = fakeCommitTx(packet.inputs[0].prevId.outPoint, [
+					second.allocation
+				]);
+				tx.txIn[0].sequence = 1;
+				tx.lockTime = 100;
+				tx.txOut.splice(extra.outputIndex, 0, {
+					value: 500n,
+					pkScript: p2tr(extra)
+				});
+				tx.txIn.splice(extra.outputIndex, 0, {
+					...tx.txIn[0],
+					prevOut: { hash: Buffer.alloc(32, 31), index: 2 }
+				});
+				await env.wallet.broadcast(tx);
+				const block = await env.chain.waitForConfirmation(tx);
+				const [secondProof] = finalizeSecondLevelHtlc(second, tx, block, [
+					extra
+				]);
+				expect(
+					secondProof.exclusionProofs.map((e) => e.outputIndex)
+				).to.deep.equal([extra.outputIndex]);
+				expect(secondProof.inclusionProof.outputIndex).to.equal(pairedIndex);
+				appendProof(file, assets[0].proof);
+				appendProof(file, secondProof);
+				await verifyFile(file, context);
 
-		for (const bad of [
-			{
-				...tx,
-				txIn: [{ ...tx.txIn[0], prevOut: { ...tx.txIn[0].prevOut, index: 9 } }]
-			},
-			{ ...tx, txOut: [{ ...tx.txOut[0], value: 801n }, tx.txOut[1]] },
-			{ ...tx, txOut: [tx.txOut[1], tx.txOut[0]] },
-			{ ...tx, txOut: [] }
-		])
-			throwsCode(
-				() => finalizeSecondLevelHtlc(second, bad, block, [extra]),
-				TapchannelErrorCode.InvalidOutput
-			);
-		for (const badExtra of [
-			{ ...extra, type: AllocationType.ToLocal },
-			{ ...extra, outputIndex: 0 },
-			{ ...extra, outputIndex: 2 },
-			{ ...extra, btcAmount: 501n },
-			bip86(13, 1, 500n)
-		])
-			throwsCode(
-				() => finalizeSecondLevelHtlc(second, tx, block, [badExtra]),
-				TapchannelErrorCode.InvalidOutput
-			);
-	});
+				for (const bad of [
+					{
+						...tx,
+						txIn: tx.txIn.map((v, n) =>
+							n === pairedIndex
+								? { ...v, prevOut: { ...v.prevOut, index: 9 } }
+								: v
+						)
+					},
+					{
+						...tx,
+						txOut: tx.txOut.map((v, n) =>
+							n === pairedIndex ? { ...v, value: 801n } : v
+						)
+					},
+					{ ...tx, txOut: [tx.txOut[1], tx.txOut[0]] },
+					{ ...tx, txOut: [] }
+				])
+					throwsCode(
+						() => finalizeSecondLevelHtlc(second, bad, block, [extra]),
+						TapchannelErrorCode.InvalidOutput
+					);
+				for (const badExtra of [
+					{ ...extra, type: AllocationType.ToLocal },
+					{ ...extra, outputIndex: pairedIndex },
+					{ ...extra, outputIndex: 2 },
+					{ ...extra, btcAmount: 501n },
+					bip86(13, extra.outputIndex, 500n)
+				])
+					throwsCode(
+						() => finalizeSecondLevelHtlc(second, tx, block, [badExtra]),
+						TapchannelErrorCode.InvalidOutput
+					);
+			}
+		);
 
 	it('sweeps both commitment outputs into one asset output, and refuses a sweep that drops an input, its proof file or the asset output', async () => {
 		const { env, file, proof, context } = await fund(true);

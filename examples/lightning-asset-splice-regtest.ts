@@ -1,3 +1,4 @@
+import type { NativeRecoveryHtlc } from './lightning-splice-htlc-recovery';
 import assert from 'assert/strict';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -6,6 +7,7 @@ import { bitcoin, mine, tapd, waitForElectrum } from './helpers';
 import { NativeMixedUpdate } from './lightning-asset-splice-updates';
 import type { NativeOwner, Role } from './lightning-dual-funding-regtest';
 
+export type PendingExit = 'parent' | 'candidate';
 type Move = 'deposit' | 'withdrawal' | 'bitcoin';
 interface NativeSpliceCase {
 	move: Move;
@@ -287,16 +289,20 @@ export async function exerciseAssetSplices(
 		label: string,
 		probe: () => boolean | Promise<boolean>,
 		timeout?: number
-	) => Promise<void>
+	) => Promise<void>,
+	pendingExit?: PendingExit,
+	held?: NativeRecoveryHtlc
 ) {
 	const sats = { ...initialSats },
 		units = { ...initialUnits };
 	const generations = [opening.txid],
 		settledUnits = { initiator: 0n, acceptor: 0n };
 	let parent = opening;
-	const cases = nativeSpliceCases(
-		process.env.LIGHTNING_REGTEST_ASSET_SPLICE_UPDATES === '1'
-	);
+	const cases: NativeSpliceCase[] = pendingExit
+		? [{ move: 'deposit' }, { move: 'bitcoin' }]
+		: nativeSpliceCases(
+				process.env.LIGHTNING_REGTEST_ASSET_SPLICE_UPDATES === '1'
+			);
 	for (const { move, exercise } of cases) {
 		const starter = move === 'withdrawal' ? owners[1] : owners[0];
 		const mixed =
@@ -321,6 +327,8 @@ export async function exerciseAssetSplices(
 			: undefined;
 		if (withdrawal)
 			assert.equal(withdrawal.subarray(0, 2).toString('hex'), '0014');
+		if (held && move === 'bitcoin')
+			await held.offer(owners, id, channelId, waitFor);
 		if (mixed) await mixed.offer(await bitcoin<number>('getblockcount'));
 		for (const [i, owner] of owners.entries()) {
 			owner.step('negotiating ' + move + ' splice');
@@ -386,6 +394,37 @@ export async function exerciseAssetSplices(
 		console.log(
 			JSON.stringify({ move, stage: 'Core accepted', parent, candidate })
 		);
+		if (pendingExit && move === 'bitcoin') {
+			held?.select(owners, channelId, pendingExit);
+			if (pendingExit === 'candidate') await mine();
+			const observed = await bitcoin<CoreTx>('getrawtransaction', [
+				candidate.txid,
+				true
+			]);
+			const confirmations = observed.confirmations ?? 0;
+			assert.equal(confirmations, pendingExit === 'parent' ? 0 : 1);
+			for (const owner of owners)
+				assert(!owner.spliceAdoptions.has(candidate.txid));
+			const parentOnChain = await bitcoin('gettxout', [
+				parent.txid,
+				parent.index,
+				false
+			]);
+			assert.equal(!!parentOnChain, pendingExit === 'parent');
+			console.log(
+				JSON.stringify({ pendingExit, parent, candidate, confirmations })
+			);
+			if (pendingExit === 'parent') {
+				for (const role of roles) sats[role] -= capacityChanges[move][role];
+			} else generations.push(candidate.txid);
+			return {
+				parent: pendingExit === 'parent' ? parent : candidate,
+				generations,
+				sats,
+				units,
+				settledUnits
+			};
+		}
 		await mine();
 		const snapshot = await bitcoin<CoreTx>('getrawtransaction', [
 			next.txid,

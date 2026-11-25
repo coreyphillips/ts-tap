@@ -64,6 +64,7 @@ interface UpdateBasepoints {
 	delayedPaymentBasepoint: string;
 }
 export interface UpdateRound {
+	walletGeneration?: 4 | 5;
 	channelId: string;
 	localIsInitiator: boolean;
 	stateNumber: bigint;

@@ -266,6 +266,7 @@ function context(
 			current
 		};
 	const round: UpdateRound = {
+		...(ctx.walletGeneration === 5 && { walletGeneration: 5 }),
 		channelId: ctx.channelId,
 		stateNumber: ctx.stateNumber,
 		digest: Buffer.from(v.finalDigest),

@@ -1,3 +1,8 @@
+import {
+	dualRecoveryLocators,
+	dualRecoveryPrefix,
+	readDualRecoveryLocator
+} from './lightning-dual-backup';
 import type { lightning } from 'ts-tap';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 
@@ -24,7 +29,8 @@ const CARRIED: readonly string[] = [
 	'tap/channel/v1/funding-change/',
 	'tap/recovery/v1/channel/',
 	'tap/recovery/v1/proof/',
-	'tap/recovery/v1/job/'
+	'tap/recovery/v1/job/',
+	dualRecoveryPrefix
 ];
 const RESTORED = 'tap/channel/v1/restored';
 const MAX_ROWS = 100_000;
@@ -35,9 +41,17 @@ export const assetLightningBackup = (
 ): AssetLightningBackup =>
 	store.transaction((tx) => ({
 		version: 1,
-		rows: CARRIED.flatMap((scope) =>
-			tx.keys(scope).map((key) => ({ key, value: tx.get(key)! }))
-		)
+		rows: [
+			...CARRIED.flatMap((scope) =>
+				tx.keys(scope).map((key) => ({ key, value: tx.get(key)! }))
+			),
+			...dualRecoveryLocators(tx).filter((row) => {
+				const prior = tx.get(row.key);
+				if (prior !== undefined && prior !== row.value)
+					throw Error('Conflicting dual funding recovery locators');
+				return prior === undefined;
+			})
+		]
 	}));
 
 /**
@@ -75,6 +89,16 @@ export const restoreAssetLightningBackup = (
 			)
 		)
 			invalid('the backup holds a row that a backup may not carry');
+		if (row.key.startsWith(dualRecoveryPrefix)) {
+			try {
+				readDualRecoveryLocator(
+					row.key.slice(dualRecoveryPrefix.length),
+					row.value
+				);
+			} catch {
+				invalid('the backup holds an invalid dual funding payout locator');
+			}
+		}
 		if (seen.has(row.key)) invalid('the backup holds a row twice');
 		seen.add(row.key);
 	}

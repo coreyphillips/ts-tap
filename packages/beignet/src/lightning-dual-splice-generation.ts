@@ -78,7 +78,7 @@ async function loadConfirmedSpliceFunding(
 	const admitted = stored<LocalPlan>(store, 'local/' + id);
 	if (
 		!admitted ||
-		admitted.walletGeneration !== 4 ||
+		admitted.walletGeneration !== ctx.walletGeneration ||
 		admitted.channelId !== ctx.channelId ||
 		admitted.peer !== ctx.peer ||
 		local.peer !== ctx.peer ||
@@ -195,13 +195,15 @@ async function loadConfirmedSpliceFunding(
 			parentExits.local,
 			localOrder,
 			snapshots,
-			verifier
+			verifier,
+			ctx.walletGeneration === 5 ? ctx.channelId : undefined
 		);
 		await verifyExitShares(
 			parentExits.remote,
 			[...localOrder].reverse(),
 			snapshots,
-			verifier
+			verifier,
+			ctx.walletGeneration === 5 ? ctx.channelId : undefined
 		);
 
 		return checked;

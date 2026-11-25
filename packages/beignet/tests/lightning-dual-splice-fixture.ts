@@ -28,6 +28,13 @@ import type { AssetLightningWallet } from '../src/lightning-service';
 export async function openingFixture(exitProfile?: {
 	fundingInternalKey: Buffer;
 	fundingValue?: bigint;
+	delayedPayoutKey?(
+		holder: number,
+		payoutKey: Buffer,
+		assetId: Buffer,
+		channelId: string,
+		fundingTxid: string
+	): Buffer;
 	trees(
 		holder: number,
 		index: number
@@ -183,9 +190,21 @@ export async function openingFixture(exitProfile?: {
 					internalKey: pub(50 + index),
 					...exitProfile?.trees(holder, index),
 					sortTaprootKeyBytes: pub(50 + index).subarray(1),
-					genScriptKey: () => ({
-						pubKey: ownedScript(descriptors[owner].payout)
-					})
+					genScriptKey: (assetId) => {
+						const payoutKey = ownedScript(descriptors[owner].payout);
+						return {
+							pubKey:
+								index === 0 && exitProfile?.delayedPayoutKey
+									? exitProfile.delayedPayoutKey(
+											holder,
+											payoutKey,
+											assetId,
+											channelId,
+											Buffer.from(oldOutpoint.hash).reverse().toString('hex')
+										)
+									: payoutKey
+						};
+					}
 				}))
 			};
 			const signatures = await Promise.all(
@@ -224,7 +243,7 @@ export async function openingFixture(exitProfile?: {
 		fundingIndex: 0,
 		minimumDepth: 3
 	};
-	async function device(i: number, walletGeneration?: 4) {
+	async function device(i: number, walletGeneration?: 4 | 5) {
 		const store = new lightning.MemoryLightningStore();
 		const stores = tapgarden.memoryMintStores();
 		const peer = hex(pub(21 + 1 - i));
@@ -311,6 +330,7 @@ export async function openingFixture(exitProfile?: {
 		};
 	}
 	return {
+		exits,
 		device,
 		oldOutpoint,
 		receipts,

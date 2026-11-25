@@ -1,0 +1,209 @@
+import { Transaction } from 'bitcoinjs-lib';
+import type { WalletFundingHop } from './lightning-engine';
+import { asset, keys, proof, tapchannelmsg, tapgarden } from 'ts-tap';
+import type { AssetLightningWallet } from './lightning-service';
+import { point } from './lightning-dual-funding-data';
+
+export function descendsFrom(file: proof.File, opening: string): boolean {
+	const remaining = [file];
+	while (remaining.length) {
+		const history = remaining.pop()!;
+		for (let i = 0; i < history.proofs.length; i++) {
+			const p = proof.fileProofAt(history, i);
+			if (point(proof.proofOutPoint(p)) === opening) return true;
+			for (const input of p.additionalInputs) remaining.push(input);
+		}
+	}
+	return false;
+}
+
+export function canonicalFundingPath(
+	path: readonly WalletFundingHop[]
+): WalletFundingHop[] {
+	if (!Array.isArray(path)) throw Error('Invalid recovery funding path');
+	let totalBytes = 0;
+	return path.map(
+		({
+			parentTxid,
+			parentOutputIndex,
+			fundingTxid,
+			fundingOutputIndex,
+			fundingTxHex
+		}) => {
+			if (
+				![parentTxid, fundingTxid].every(
+					(id) => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+				) ||
+				![parentOutputIndex, fundingOutputIndex].every(
+					(n) => Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff
+				) ||
+				typeof fundingTxHex !== 'string' ||
+				fundingTxHex.length > 800000 ||
+				fundingTxHex.length % 2 !== 0 ||
+				!/^([0-9a-f]+)$/.test(fundingTxHex)
+			)
+				throw Error('Invalid authenticated recovery funding descriptor');
+			totalBytes +=
+				fundingTxHex.length + parentTxid.length + fundingTxid.length;
+			if (totalBytes > 32 * 1024 * 1024)
+				throw Error('Recovery funding path exceeds the journal limit');
+			return {
+				parentTxid,
+				parentOutputIndex,
+				fundingTxid,
+				fundingOutputIndex,
+				fundingTxHex
+			};
+		}
+	);
+}
+
+/** Verify only the exact splice path authorized by the original engine's receipt journal. */
+export async function fundingDescendsFrom(
+	wallet: AssetLightningWallet,
+	funding: asset.OutPoint,
+	opening: string,
+	authenticated: readonly WalletFundingHop[]
+): Promise<boolean> {
+	const lineage = canonicalFundingPath(authenticated);
+	if (!lineage.length) return point(funding) === opening;
+	if (!wallet.chain.getTransaction) return false;
+	const last = lineage[lineage.length - 1];
+	if (point(funding) !== last.fundingTxid + ':' + last.fundingOutputIndex)
+		return false;
+	let previous = opening;
+	const txs = new Map<string, Transaction>();
+	const load = async (id: string): Promise<Transaction | undefined> => {
+		if (txs.has(id)) return txs.get(id);
+		const tx = Transaction.fromBuffer(
+			proof.encodeTx(await wallet.chain.getTransaction!(id))
+		);
+		if (tx.getId() !== id) return undefined;
+		txs.set(id, tx);
+		return tx;
+	};
+	const seen = new Set([opening.slice(0, 64)]);
+	for (const hop of lineage) {
+		if (
+			previous !== hop.parentTxid + ':' + hop.parentOutputIndex ||
+			seen.has(hop.fundingTxid)
+		)
+			return false;
+		seen.add(hop.fundingTxid);
+		const recorded = Transaction.fromHex(hop.fundingTxHex);
+		if (recorded.getId() !== hop.fundingTxid || recorded.version !== 2)
+			return false;
+		const actual = await load(hop.fundingTxid),
+			output = actual?.outs[hop.fundingOutputIndex];
+		if (
+			!actual ||
+			!output ||
+			output.script.length !== 34 ||
+			!output.script.subarray(0, 2).equals(Buffer.of(0x51, 32)) ||
+			(recorded.hasWitnesses() &&
+				!recorded.toBuffer().equals(actual.toBuffer()))
+		)
+			return false;
+		const shared = actual.ins.flatMap((i, n) =>
+			point(i) === previous ? [n] : []
+		);
+		if (shared.length !== 1) return false;
+		const index = shared[0],
+			witness = actual.ins[index].witness;
+		if (witness.length !== 1 || witness[0].length !== 64) return false;
+		const coins: Transaction['outs'] = [];
+		for (const input of actual.ins) {
+			const prev = await load(
+				Buffer.from(input.hash).reverse().toString('hex')
+			);
+			const coin = prev?.outs[input.index];
+			if (!coin) return false;
+			coins.push(coin);
+		}
+		const key = coins[index].script;
+		if (
+			key.length !== 34 ||
+			!key.subarray(0, 2).equals(Buffer.of(0x51, 32)) ||
+			!keys.ecc.verifySchnorr(
+				actual.hashForWitnessV1(
+					index,
+					coins.map((o) => o.script),
+					coins.map((o) => o.value),
+					0
+				),
+				key.subarray(2),
+				witness[0]
+			)
+		)
+			return false;
+		const mined = proof.decodeTx(actual.toBuffer());
+		const status = await wallet.chain.transactionStatus?.(
+			proof.txid(mined),
+			output.script
+		);
+		if (status && status !== 'confirmed') return false;
+		const block = await tapgarden.buriedBlock(wallet.chain, mined, 1);
+		if (
+			!proof.verifyTxMerkleProof(
+				tapgarden.anchorMerkleProof(block),
+				mined,
+				block.header.merkleRoot
+			)
+		)
+			return false;
+		previous = hop.fundingTxid + ':' + hop.fundingOutputIndex;
+	}
+	return true;
+}
+
+/** Authenticate the winning carrier against its chain inclusion and all selected issuance histories. */
+export async function confirmedPayoutHistories(
+	wallet: AssetLightningWallet,
+	files: proof.File[],
+	funding: asset.OutPoint,
+	outputs: tapchannelmsg.AssetOutput[],
+	depth: number,
+	requireComplete: boolean,
+	opening?: string,
+	lineage: readonly WalletFundingHop[] = []
+): Promise<Map<string, proof.File>> {
+	await tapgarden.refreshChainInclusion(wallet.chain, { files }, depth);
+	const units = outputs.reduce((n, out) => n + out.proof.asset.amount, 0n);
+	const histories = new Map<string, proof.File>();
+	for (const out of outputs) {
+		const id = out.assetId.toString('hex');
+		const history = files.find((f) => {
+			const p = proof.fileLastProof(f),
+				op = proof.proofOutPoint(p);
+			return (
+				op.hash.equals(funding.hash) &&
+				op.index === funding.index &&
+				asset.assetId(p.asset).equals(out.assetId)
+			);
+		});
+		if (
+			!history ||
+			histories.has(id) ||
+			!asset.assetId(out.proof.asset).equals(out.assetId) ||
+			out.amount !== out.proof.asset.amount
+		)
+			throw Error('Missing or ambiguous funding history for payout');
+		proof.appendProof(history, out.proof);
+		const verified = await proof.verifyFile(
+			history,
+			wallet.freighter.verifierContext()
+		);
+		if (requireComplete && verified.scriptRoot.rootNode().nodeSum() !== units)
+			throw Error('Incomplete payout or funding history for this opening');
+		histories.set(id, history);
+	}
+	if (
+		opening &&
+		![...histories.values()].some((history) =>
+			descendsFrom(history, opening)
+		) &&
+		!(await fundingDescendsFrom(wallet, funding, opening, lineage))
+	)
+		throw Error('Incomplete payout or funding history for this opening');
+	return histories;
+}

@@ -85,12 +85,18 @@ export async function createProposal(
 		owner = reservation(id),
 		side = role(ctx);
 	const walletGeneration = ctx.walletGeneration;
+	if (
+		walletGeneration === 5 &&
+		(!policy.assetSpliceRecovery || !policy.selectSplice)
+	)
+		throw Error('Revocable asset opening requires an enrolled wallet policy');
 	return wallet.lock('wallet', async () => {
 		if (stored(store, 'abandoned/' + id))
 			throw Error('Dual opening was abandoned');
 		const previous = stored<LocalPlan>(store, 'local/' + id);
 		if (previous) {
 			if (
+				previous.walletGeneration !== walletGeneration ||
 				previous.owner !== side ||
 				previous.peer !== ctx.peer ||
 				previous.channelId !== hex(ctx.channelId)
@@ -291,7 +297,7 @@ export async function createProposal(
 				});
 			}
 			const local: LocalPlan = {
-				...(walletGeneration === 4 ? { walletGeneration } : {}),
+				...(walletGeneration && { walletGeneration }),
 				peer: ctx.peer,
 				owner: side,
 				channelId: hex(ctx.channelId),

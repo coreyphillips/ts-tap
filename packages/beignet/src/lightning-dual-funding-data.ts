@@ -11,26 +11,39 @@ import {
 import type { AssetOpenPair, IAssetOpenContext } from './lightning-engine';
 // Both holders use one input and a single new P2TR wallet output. The longer
 // delayed leaf plus its revoke and asset siblings bounds either witness.
-const payoutVbytes = ((): number => {
+function payoutVbytes(leafSize: number): number {
 	const tx = new Transaction();
 	tx.version = 2;
 	tx.addInput(Buffer.alloc(32), 0, 1);
 	tx.addOutput(Buffer.alloc(34), 0);
-	tx.setWitness(0, [Buffer.alloc(64), Buffer.alloc(42), Buffer.alloc(97)]);
+	tx.setWitness(0, [
+		Buffer.alloc(64),
+		Buffer.alloc(leafSize),
+		Buffer.alloc(97)
+	]);
 	return tx.virtualSize();
-})();
-export function payoutValue(inputSats: number, feeRate: number): number | null {
+}
+const delayedPayoutVbytes = payoutVbytes(42);
+const revokedPayoutVbytes = payoutVbytes(68);
+export function payoutValue(
+	inputSats: number,
+	feeRate: number,
+	revoked = false
+): number | null {
 	if (
 		!Number.isSafeInteger(inputSats) ||
 		!Number.isFinite(feeRate) ||
 		feeRate <= 0
 	)
 		throw Error('Invalid payout value or fee rate');
-	const value = inputSats - Math.ceil(feeRate * payoutVbytes);
+	const value =
+		inputSats -
+		Math.ceil(feeRate * (revoked ? revokedPayoutVbytes : delayedPayoutVbytes));
 	return Number.isSafeInteger(value) && value >= 330 ? value : null;
 }
 export type Side = 'initiator' | 'acceptor';
 export interface DualFundingPolicy {
+	assetSpliceRecovery?: boolean;
 	selectSplice?: import('./lightning-dual-splice').SelectWalletSplice;
 	contribution(
 		peer: string,
@@ -72,7 +85,7 @@ export interface Proposal {
 	}[];
 }
 export interface LocalPlan {
-	walletGeneration?: 4;
+	walletGeneration?: 4 | 5;
 	peer: string;
 	owner: Side;
 	channelId: string;

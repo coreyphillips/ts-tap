@@ -19,6 +19,7 @@ import {
 	unpack
 } from './lightning-dual-funding-data';
 import {
+	openingExitEvidence,
 	signViews,
 	verifyViews,
 	type ExitParticipant,
@@ -369,6 +370,8 @@ async function exitContext(
 	];
 	const candidate: WalletExitInputs = {
 		opening: {
+			walletGeneration: ctx.walletGeneration,
+			channelId: unhex(ctx.channelId, 32),
 			isInitiator: local.proposal.owner === 'initiator',
 			open: {
 				paymentBasepoint: v.paymentBasepoints[0],
@@ -443,7 +446,10 @@ export async function verifyWalletSpliceExits(
 				c.prefix + 'verified/' + b + '/' + side,
 				pack(result[b][side])
 			);
-	return result;
+	return {
+		parent: openingExitEvidence(result.parent),
+		candidate: openingExitEvidence(result.candidate)
+	};
 }
 function checkedCommitment(
 	side: Holder,
