@@ -33,6 +33,11 @@ import {
 } from './lightning-dual-update-fixture';
 import { openingFixture } from './lightning-dual-splice-fixture';
 import {
+	readSpliceRecord,
+	spliceKey,
+	spliceEvidence
+} from '../src/lightning-dual-splice-store';
+import {
 	loadWalletSpliceExits,
 	type WalletSpliceExitViews
 } from '../src/lightning-dual-splice-exits';
@@ -101,7 +106,11 @@ describe('joint wallet asset commitment updates', function () {
 			})
 		);
 	});
-	it('signs mixed HTLCs for both holders, retains their Bitcoin commitments, then fails and fulfills against the durable prior round', async function () {
+	async function exerciseUpdate(
+		this: Mocha.Context,
+		bitcoinOnly: boolean
+	): Promise<void> {
+		const debitSats = bitcoinOnly ? 250n : 1250n;
 		if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
 		const opened = await openingFixture({
 			fundingInternalKey: fundingInternal(ids),
@@ -130,8 +139,10 @@ describe('joint wallet asset commitment updates', function () {
 							selectSplice: async (c) =>
 								c.role === 'initiator'
 									? {
-											assets: [{ assetId: opened.idA, delta: -10n }],
-											relativeSatoshis: -1250n,
+											assets: bitcoinOnly
+												? []
+												: [{ assetId: opened.idA, delta: -10n }],
+											relativeSatoshis: -debitSats,
 											maximumFeeSats: 250n
 										}
 									: { assets: [], relativeSatoshis: 0n, maximumFeeSats: 0n }
@@ -333,7 +344,7 @@ describe('joint wallet asset commitment updates', function () {
 						);
 				}
 				if (state === 3) {
-					// The original acceptor initiates a withdrawal while both a mixed-issuance HTLC and a Bitcoin-only HTLC remain live.
+					// The original acceptor starts the splice while both HTLCs remain live.
 					const ctx = ds.map((d, i) => {
 						const parent = {
 							walletGeneration: 4 as const,
@@ -391,12 +402,12 @@ describe('joint wallet asset commitment updates', function () {
 							['initiator', 1n, 2]
 						]
 					);
-					const movement = descriptors[0].movements.find(
+					const movements = descriptors[0].movements.filter(
 						(m) => m.delta !== 0n
-					)!;
+					);
 					assert.deepEqual(
-						[movement.owner, movement.assetId, movement.withdrawals],
-						['initiator', hex(opened.idA), 10n]
+						movements.map((m) => [m.owner, m.assetId, m.withdrawals]),
+						bitcoinOnly ? [] : [['initiator', hex(opened.idA), 10n]]
 					);
 					const plans = await both((i) =>
 						wallets[i].prepareSplice(ctx[i], raw, bitcoin, layout)
@@ -408,6 +419,14 @@ describe('joint wallet asset commitment updates', function () {
 					const funded = await both((i) => plans[i].finalize(consent, auth));
 					assert.deepEqual(funded[0], funded[1]);
 					const next = Transaction.fromBuffer(funded[0].transaction);
+					assert.equal(next.ins.length, 1);
+					assert.deepEqual(next.ins[0].hash, tx.getHash());
+					assert.equal(next.ins[0].index, 0);
+					if (bitcoinOnly) assert.equal(next.outs.length, 1);
+					const prevouts = {
+						scripts: [tx.outs[0].script],
+						values: [BigInt(tx.outs[0].value)]
+					};
 					const views = rounds.map((r, i): WalletSpliceExitViews => {
 						const m = r.members[0],
 							cand = (side: number) => {
@@ -417,12 +436,13 @@ describe('joint wallet asset commitment updates', function () {
 									state,
 									next,
 									[...m.local.htlcs],
-									14375
+									15000 - Number(debitSats) / 2
 								);
 								result.localBalanceMsat =
-									m.local.localBalanceMsat - (i === 1 ? 1250000n : 0n);
+									m.local.localBalanceMsat - (i === 1 ? debitSats * 1000n : 0n);
 								result.remoteBalanceMsat =
-									m.local.remoteBalanceMsat - (i === 0 ? 1250000n : 0n);
+									m.local.remoteBalanceMsat -
+									(i === 0 ? debitSats * 1000n : 0n);
 								return result;
 							};
 						return {
@@ -541,10 +561,6 @@ describe('joint wallet asset commitment updates', function () {
 							local: signed('local'),
 							remote: signed('remote')
 						};
-						const prevouts = {
-							scripts: [tx.outs[0].script],
-							values: [BigInt(tx.outs[0].value)]
-						};
 						await assert.rejects(
 							wallets[i].signSpliceFunding(
 								ctx[i],
@@ -588,16 +604,6 @@ describe('joint wallet asset commitment updates', function () {
 								1
 							);
 						}
-						assert.deepEqual(
-							await wallets[i].signSpliceFunding(
-								ctx[i],
-								finalDigest,
-								next,
-								[],
-								prevouts
-							),
-							[]
-						);
 					}
 					const finishing = rounds.map((r, i): UpdateRound => {
 						const m = r.members[0],
@@ -638,6 +644,66 @@ describe('joint wallet asset commitment updates', function () {
 							members: [parent, candidate]
 						};
 					});
+					for (const [i, round] of finishing.entries()) {
+						const prefix = spliceKey(ctx[i].attempt);
+						const store = ds[i].store;
+						assert.equal(
+							spliceEvidence(store, prefix + 'bitcoin-witnesses'),
+							undefined
+						);
+						await assert.rejects(
+							wallets[i].signAssetUpdateViews(round),
+							/Update must cover every enforceable funding output/
+						);
+						const different = next.clone();
+						different.locktime++;
+						await assert.rejects(
+							wallets[i].signSpliceFunding(
+								ctx[i],
+								finalDigest,
+								different,
+								[],
+								prevouts
+							)
+						);
+						assert.equal(
+							spliceEvidence(store, prefix + 'bitcoin-witnesses'),
+							undefined
+						);
+						assert.deepEqual(
+							await wallets[i].signSpliceFunding(
+								ctx[i],
+								finalDigest,
+								next,
+								[],
+								prevouts
+							),
+							[]
+						);
+						assert.deepEqual(
+							readSpliceRecord(store, prefix + 'bitcoin-witnesses'),
+							[]
+						);
+						assert.deepEqual(
+							readSpliceRecord(store, prefix + 'bitcoin-signing'),
+							[
+								hex(finalDigest),
+								next.toHex(),
+								[],
+								prevouts.scripts.map(hex),
+								prevouts.values.map(String)
+							]
+						);
+						for (const member of round.members) {
+							await assert.rejects(
+								wallets[i].signAssetUpdateViews({
+									...round,
+									members: [member]
+								}),
+								/Update must cover every enforceable funding output/
+							);
+						}
+					}
 					const all = await both((i) =>
 						wallets[i].signAssetUpdateViews(finishing[i])
 					);
@@ -660,5 +726,11 @@ describe('joint wallet asset commitment updates', function () {
 		} finally {
 			for (const w of wallets) w.close();
 		}
+	}
+	it('signs mixed HTLCs for both holders, retains their Bitcoin commitments, then fails and fulfills against the durable prior round', async function () {
+		await exerciseUpdate.call(this, false);
+	});
+	it('requires both original devices to authorize the shared-only Bitcoin splice before settling its pending HTLCs on both funding outputs', async function () {
+		await exerciseUpdate.call(this, true);
 	});
 });
