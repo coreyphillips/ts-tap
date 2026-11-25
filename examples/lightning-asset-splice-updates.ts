@@ -76,6 +76,7 @@ interface ObservedFunding {
 }
 export async function startNativeMixedResolution(
 	wait: Wait,
+	watchesReady: () => boolean,
 	observe: () => { stamp: string; ready: boolean },
 	start: () => Promise<void>
 ): Promise<void> {
@@ -85,6 +86,7 @@ export async function startNativeMixedResolution(
 		'both original wallets verified the one-confirmation candidate',
 		async () => {
 			try {
+				if (!watchesReady()) return false;
 				const now = observe();
 				assert.equal(
 					now.stamp,
@@ -357,8 +359,26 @@ export class NativeMixedUpdate {
 				reason: Buffer.of(0x20, 0x02)
 			}
 		];
+		const inclusion = (o: NativeOwner): boolean => {
+			const electrum = o.node.getWallet().electrum;
+			const tip = electrum.getBlockHeader();
+			assert(tip.height <= block.height, 'Mixed resolution height changed');
+			if (tip.height !== block.height) return false;
+			assert.equal(
+				electrum.getBlockHashFromHex({ blockHex: tip.hex }),
+				block.hash
+			);
+			const manager =
+				o.node.lightningNode.getChannelManager() as unknown as ObservedFunding;
+			return manager.assetSpliceConfirmation.hasCurrentInclusion(
+				this.channel,
+				candidate.funding.txid,
+				block.height
+			);
+		};
 		await startNativeMixedResolution(
 			this.wait,
+			() => this.owners.every(inclusion),
 			() => {
 				const states = this.owners.map((o) => {
 					const storage = reader(o);
@@ -386,14 +406,6 @@ export class NativeMixedUpdate {
 					const journal = storage.readAssetSpliceJournal(this.channel);
 					const manager =
 						o.node.lightningNode.getChannelManager() as unknown as ObservedFunding;
-					const electrum = o.node.getWallet().electrum;
-					const tip = electrum.getBlockHeader();
-					assert(tip.height <= block.height, 'Mixed resolution height changed');
-					if (tip.height === block.height)
-						assert.equal(
-							electrum.getBlockHashFromHex({ blockHex: tip.hex }),
-							block.hash
-						);
 					return {
 						stamp: [
 							journal.sequence,
@@ -403,12 +415,7 @@ export class NativeMixedUpdate {
 							pending.candidate.fundingRoot
 						],
 						ready:
-							tip.height === block.height &&
-							manager.assetSpliceConfirmation.hasCurrentInclusion(
-								this.channel,
-								candidate.funding.txid,
-								block.height
-							) &&
+							inclusion(o) &&
 							manager.assetUpdateHeight(this.channel) === block.height
 					};
 				});

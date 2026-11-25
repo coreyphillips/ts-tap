@@ -105,7 +105,8 @@ describe('native mixed splice receipts', () => {
 		}
 	});
 	it('waits for both original chain observations and retries only an unchanged, unwritten mixed resolution', async () => {
-		let reads = 0,
+		let polls = 0,
+			reads = 0,
 			calls = 0,
 			stamp = 'both released candidates';
 		const wait = async (
@@ -118,17 +119,35 @@ describe('native mixed splice receipts', () => {
 		const absent = Error('Asset update is waiting for verified live funding');
 		await startNativeMixedResolution(
 			wait,
-			() => ({ stamp, ready: ++reads >= 3 }),
+			() => {
+				if (++polls < 3)
+					assert.equal(
+						reads,
+						1,
+						'An unready peer should require only the initial authenticated replay'
+					);
+				return polls >= 3;
+			},
+			() => {
+				reads++;
+				return { stamp, ready: true };
+			},
 			async () => {
 				if (++calls === 1) throw absent;
 			}
 		);
 		assert.equal(calls, 2);
+		assert.equal(
+			reads,
+			4,
+			'Baseline, two eligible requests, and the exact preflight refusal'
+		);
 		for (const fault of ['journal', 'pending', 'permanent']) {
 			calls = 0;
 			await assert.rejects(
 				startNativeMixedResolution(
 					wait,
+					() => true,
 					() => ({ stamp, ready: true }),
 					async () => {
 						calls++;
