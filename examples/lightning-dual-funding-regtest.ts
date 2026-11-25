@@ -26,6 +26,7 @@ import {
 } from './helpers';
 import { freePort, until } from './lightning-regtest';
 import { openDurable } from './restart';
+import { stageNativePeerEngine } from './lightning-native-peer';
 import {
 	exerciseAssetSplices,
 	NativeSplicePolicy,
@@ -75,7 +76,13 @@ function describeError(error: unknown): string {
 	return first.replace(/[a-zA-Z0-9+/=_-]{40,}/g, '[data]').slice(0, 240);
 }
 
-function wallet(dir: string, role: Role, port: number, abort: AbortController) {
+function wallet(
+	dir: string,
+	role: Role,
+	port: number,
+	abort: AbortController,
+	engine = BeignetNode
+) {
 	let node: BeignetNode;
 	let adapter: Adapter;
 	let walletGeneration = 0;
@@ -315,7 +322,7 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 				autoGossipSync: false,
 				extensions: [extension]
 			};
-			node = await BeignetNode.create(options);
+			node = await engine.create(options);
 			if (splicing)
 				assert(
 					node.lightningNode.getLocalFeatures().hasBit(459),
@@ -488,7 +495,13 @@ async function scenario(closer: Role) {
 		timeout?: number
 	): Promise<void> => until(label, probe, timeout, undefined, abort.signal);
 	const a = wallet(dir, 'initiator', await freePort(), abort);
-	const b = wallet(dir, 'acceptor', await freePort(), abort);
+	const b = wallet(
+		dir,
+		'acceptor',
+		await freePort(),
+		abort,
+		splicing ? stageNativePeerEngine(dir).node : BeignetNode
+	);
 	const owners = [a, b];
 	const expectedWalletUnits = { ...before };
 	try {

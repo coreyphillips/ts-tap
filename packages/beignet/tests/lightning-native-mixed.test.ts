@@ -1,16 +1,37 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { message } from 'beignet/lightning';
 import { tapchannelmsg } from 'ts-tap';
 import {
 	nativeSpliceCases,
 	startNativeSpliceWhenReady
 } from '../../../examples/lightning-asset-splice-regtest';
+import { stageNativePeerEngine } from '../../../examples/lightning-native-peer';
 import {
 	checkMixedRecords,
 	expectedMixedBalances
 } from '../../../examples/lightning-asset-splice-updates';
 
 describe('native mixed splice receipts', () => {
+	it('installs the peer engine with a separate real Electrum connection and subscription registry', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'peer-engine-'));
+		try {
+			const peer = stageNativePeerEngine(dir);
+			assert.notEqual(peer.node, require('beignet/node').BeignetNode);
+			const first = createRequire(require.resolve('beignet/node'));
+			assert.notEqual(peer.client, first('rn-electrum-client/helpers'));
+			assert.equal(
+				!!peer.client.getConnectedPeer('bitcoinRegtest')?.host,
+				false
+			);
+			assert.equal(typeof peer.node.create, 'function');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 	it('waits only for an unwritten funding admission after both wallets see the selected parent', async () => {
 		const unavailable = Error(
 			'Asset splice requires an active, confirmed original wallet funding output'

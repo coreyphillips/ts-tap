@@ -251,7 +251,6 @@ export async function exerciseAssetSplices(
 						units: { ...units }
 					})
 				: undefined;
-		if (mixed) await mixed.offer(await bitcoin<number>('getblockcount'));
 		const walletAddress =
 			move === 'bitcoin' ? await owners[0].node.getNewAddress() : undefined;
 		const withdrawal = walletAddress
@@ -266,6 +265,7 @@ export async function exerciseAssetSplices(
 			: undefined;
 		if (withdrawal)
 			assert.equal(withdrawal.subarray(0, 2).toString('hex'), '0014');
+		if (mixed) await mixed.offer(await bitcoin<number>('getblockcount'));
 		for (const [i, owner] of owners.entries()) {
 			owner.step('negotiating ' + move + ' splice');
 			owner.splicePolicy.authorize({
