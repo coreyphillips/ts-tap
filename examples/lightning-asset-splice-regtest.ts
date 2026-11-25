@@ -1,7 +1,7 @@
 import assert from 'assert/strict';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { asset, proof } from 'ts-tap';
+import { asset, isTapError, lightning, proof } from 'ts-tap';
 import { bitcoin, mine, tapd, waitForElectrum } from './helpers';
 import { NativeMixedUpdate } from './lightning-asset-splice-updates';
 import type { NativeOwner, Role } from './lightning-dual-funding-regtest';
@@ -113,10 +113,10 @@ export class NativeSplicePolicy {
 		)
 			return false;
 		if (
-			!(error instanceof Error) ||
-			!/issuance|group|withdraw|balance|allocation|negative|underflow/i.test(
-				error.message
-			)
+			!isTapError(error, lightning.FundingErrorCode.InvalidProof) ||
+			error.message !==
+				lightning.FundingErrorCode.InvalidProof +
+					': unaccounted splice issuance'
 		)
 			return false;
 		this.refused = true;
@@ -124,6 +124,7 @@ export class NativeSplicePolicy {
 	}
 	constructor(private readonly owner: Role) {}
 	authorize(move: AuthorizedMove): void {
+		this.refused = false;
 		this.move = move;
 	}
 	select = async (ctx: SelectContext) => {
@@ -172,6 +173,61 @@ export function spliceNode(owner: NativeOwner): SpliceNode {
 		'Engine does not expose startAssetSplice'
 	);
 	return n as SpliceNode;
+}
+type SpliceJournalRecord = {
+	kind: string;
+	index?: number;
+	field?: string;
+};
+function spliceRecords(
+	owner: NativeOwner,
+	id: string
+): readonly SpliceJournalRecord[] {
+	const store = owner.node.getStorage() as unknown as {
+		readAssetSpliceJournal(id: string): { records: SpliceJournalRecord[] };
+	};
+	return store.readAssetSpliceJournal(id).records;
+}
+function startOnConfirmedParent(
+	owners: [NativeOwner, NativeOwner],
+	starter: NativeOwner,
+	channelId: string,
+	parent: Parent,
+	opening: boolean,
+	wait: WaitFor
+): Promise<void> {
+	return startNativeSpliceWhenReady(
+		wait,
+		() =>
+			owners.every((owner) => {
+				const info = owner.node
+					.listChannels()
+					.find((c) => c.channelId === channelId);
+				return (
+					info?.fundingTxid === parent.txid &&
+					info.fundingOutputIndex === parent.index &&
+					['CHANNEL_READY', 'NORMAL'].includes(String(info.state)) &&
+					(opening ||
+						spliceNode(owner)
+							.getChannelManager()
+							.isAssetSpliceFundingAvailable(channelId, parent.txid))
+				);
+			}),
+		() =>
+			owners.reduce(
+				(sum, owner) =>
+					sum +
+					spliceRecords(owner, channelId).filter(
+						(r) => r.kind === 'peer-splice'
+					).length,
+				0
+			),
+		() =>
+			spliceNode(starter).startAssetSplice(Buffer.from(channelId, 'hex'), {
+				fundingFeeratePerkw: 1000,
+				minimumDepth: 3
+			})
+	);
 }
 type CoreTx = {
 	txid: string;
@@ -278,37 +334,13 @@ export async function exerciseAssetSplices(
 				bitcoinWithdrawalScript: i === 0 ? withdrawal : undefined
 			});
 		}
-		await startNativeSpliceWhenReady(
-			waitFor,
-			() =>
-				owners.every((o) =>
-					o.node
-						.listChannels()
-						.some(
-							(c) =>
-								c.channelId === channelId &&
-								c.fundingTxid === parent.txid &&
-								c.fundingOutputIndex === parent.index &&
-								['CHANNEL_READY', 'NORMAL'].includes(String(c.state))
-						)
-				),
-			() =>
-				owners.reduce((count, o) => {
-					const store = o.node.getStorage() as unknown as {
-						readAssetSpliceJournal(id: string): { records: { kind: string }[] };
-					};
-					return (
-						count +
-						store
-							.readAssetSpliceJournal(channelId)
-							.records.filter((r) => r.kind === 'peer-splice').length
-					);
-				}, 0),
-			() =>
-				spliceNode(starter).startAssetSplice(Buffer.from(channelId, 'hex'), {
-					fundingFeeratePerkw: 1000,
-					minimumDepth: 3
-				})
+		await startOnConfirmedParent(
+			owners,
+			starter,
+			channelId,
+			parent,
+			parent.txid === opening.txid,
+			waitFor
 		);
 		let next: CoreTx | undefined;
 		await waitFor(
@@ -524,10 +556,9 @@ export async function refuseUnrelatedWithdrawal(
 	channelId: string,
 	unrelatedId: string,
 	parent: Parent,
-	waitFor: (
-		label: string,
-		probe: () => boolean | Promise<boolean>
-	) => Promise<void>
+	waitFor: WaitFor,
+	unrelated: Parent,
+	rpc = bitcoin
 ): Promise<void> {
 	for (const [i, owner] of owners.entries()) {
 		owner.step('refusing an unrelated withdrawal');
@@ -541,17 +572,70 @@ export async function refuseUnrelatedWithdrawal(
 			wrongIssuance: true
 		});
 	}
-	await spliceNode(owners[0]).startAssetSplice(Buffer.from(channelId, 'hex'), {
-		fundingFeeratePerkw: 1000,
-		minimumDepth: 3
-	});
-	await waitFor('the private wallet rejected the foreign issuance', () =>
-		owners.some((o) => o.splicePolicy.refused)
+	const before = owners.map((o) => spliceRecords(o, channelId).length);
+	await startOnConfirmedParent(
+		owners,
+		owners[0],
+		channelId,
+		parent,
+		false,
+		waitFor
 	);
-	const [spend] = await bitcoin<{ spendingtxid?: string }[]>(
-		'gettxspendingprevout',
-		[[{ txid: parent.txid, vout: parent.index }]]
+	await waitFor(
+		'the exact foreign issuance was refused and both attempts retired',
+		() =>
+			owners.some((o) => o.splicePolicy.refused) &&
+			owners.every((o, i) => {
+				const records = spliceRecords(o, channelId).slice(before[i]);
+				const begin = records.find((r) => r.kind === 'peer-splice');
+				return (
+					begin?.index !== undefined &&
+					records.some(
+						(r) =>
+							r.kind === 'peer-splice-stage' &&
+							r.field === 'retired' &&
+							r.index === begin.index
+					)
+				);
+			})
 	);
-	assert.equal(spend.spendingtxid, undefined);
-	assert(await bitcoin('gettxout', [parent.txid, parent.index]));
+	for (const [i, owner] of owners.entries()) {
+		const records = spliceRecords(owner, channelId).slice(before[i]);
+		assert.equal(
+			records.filter((r) => r.kind === 'peer-splice').length,
+			1,
+			'Each device must record a single splice attempt'
+		);
+		assert(
+			!records.some(
+				(r) =>
+					[
+						'splice-authorization-start',
+						'wallet-inputs',
+						'funding-reserved',
+						'funding-released'
+					].includes(r.kind) ||
+					(r.kind === 'exchange' && r.field === 'authorization') ||
+					(r.kind === 'peer-splice-stage' && r.field === 'assembled')
+			),
+			'The refused splice authorized a transfer or reserved inputs'
+		);
+	}
+	const points = [parent, unrelated].map((p) => ({
+		txid: p.txid,
+		vout: p.index
+	}));
+	const spends = await rpc<
+		{ txid: string; vout: number; spendingtxid?: string }[]
+	>('gettxspendingprevout', [points]);
+	assert.deepEqual(
+		spends,
+		points,
+		'The channel funding and unrelated asset must both remain unspent'
+	);
+	for (const { txid, vout } of points)
+		assert(
+			await rpc('gettxout', [txid, vout]),
+			'Expected an unspent output at ' + txid + ':' + vout
+		);
 }

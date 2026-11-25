@@ -685,13 +685,16 @@ async function scenario(closer: Role) {
 			for (const role of roles)
 				expectedWalletUnits[role] += result.settledUnits[role];
 			generations = result.generations;
+			const [unrelatedTxid, unrelatedIndex] =
+				untouched.anchorOutPoint.split(':');
 			if (closer === 'initiator')
 				await refuseUnrelatedWithdrawal(
 					[a, b],
 					view.channelId,
 					untouched.assetId,
 					result.parent,
-					waitFor
+					waitFor,
+					{ txid: unrelatedTxid, index: Number(unrelatedIndex) }
 				);
 			const [unrelated] = await owned(a, untouched.assetId);
 			assert.equal(unrelated.anchorOutPoint, untouched.anchorOutPoint);

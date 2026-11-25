@@ -9,6 +9,8 @@ import { BeignetErrorCode } from '@ts-tap/beignet';
 import { TapError, tapchannelmsg } from 'ts-tap';
 import {
 	nativeSpliceCases,
+	NativeSplicePolicy,
+	refuseUnrelatedWithdrawal,
 	startNativeSpliceWhenReady
 } from '../../../examples/lightning-asset-splice-regtest';
 import { stageNativePeerEngine } from '../../../examples/lightning-native-peer';
@@ -223,6 +225,152 @@ describe('native mixed splice receipts', () => {
 						: /active, confirmed/
 			);
 			assert.equal(calls, fault === 'permanent' ? 4 : 1);
+		}
+	});
+	it('checks both live parent observations before requesting one unrelated issuance refusal', async () => {
+		const channel = '12'.repeat(32),
+			foreignId = '11'.repeat(32),
+			parent = { txid: '17'.repeat(32), index: 0 },
+			unrelated = { txid: '21'.repeat(32), index: 2 };
+		for (const fault of [
+			'none',
+			'duplicate',
+			'authorization',
+			'stale-retirement',
+			'spent'
+		]) {
+			let polls = 0,
+				starts = 0;
+			const roles = ['initiator', 'acceptor'] as const;
+			const records: { kind: string; field?: string; index?: number }[][] = [
+				[],
+				[]
+			];
+			const queries: unknown[][] = [];
+			const publicView = {
+				channelId: channel,
+				fundingTxid: parent.txid,
+				fundingOutputIndex: parent.index,
+				state: 'NORMAL'
+			};
+			const sides = roles.map((role, i) => {
+				const splicePolicy = new NativeSplicePolicy(role);
+				const storage = {
+					readAssetSpliceJournal: (): {
+						records: (typeof records)[number];
+					} => ({ records: records[i] })
+				};
+				const manager = {
+					isAssetSpliceFundingAvailable: (id: string, txid: string): boolean =>
+						id === channel && txid === parent.txid && (i === 0 || polls >= 2)
+				};
+				return {
+					role,
+					step: (): void => {},
+					splicePolicy,
+					node: {
+						getInfo: (): { nodeId: string } => ({ nodeId: role }),
+						listChannels: (): (typeof publicView)[] => [publicView],
+						getStorage: (): typeof storage => storage,
+						lightningNode: {
+							getChannelManager: (): typeof manager => manager,
+							startAssetSplice: async (): Promise<void> => {
+								assert(
+									polls >= 2,
+									'receiver has not reverified the adopted parent yet'
+								);
+								starts++;
+								for (const rows of records)
+									rows.push(
+										{ kind: 'peer-splice', index: 4 },
+										{ kind: 'peer-splice-stage', field: 'retired', index: 4 }
+									);
+								if (fault === 'duplicate')
+									records[1].push({ kind: 'peer-splice', index: 5 });
+								if (fault === 'authorization')
+									records[1].push({ kind: 'splice-authorization-start' });
+								if (fault === 'stale-retirement') records[1][1].index = 3;
+								const src = splicePolicy;
+								assert(
+									!src.recordRefusal(
+										'prepareSplice',
+										Error('unrelated balance backend failure')
+									)
+								);
+								assert(
+									!src.recordChannelRefusal(
+										Buffer.from(channel, 'hex'),
+										'Asset splice requires an active, confirmed original wallet funding output'
+									)
+								);
+								assert(
+									src.recordChannelRefusal(
+										Buffer.from(channel, 'hex'),
+										'Invalid owner or per-issuance splice movement'
+									)
+								);
+							}
+						}
+					}
+				};
+			});
+			const wait = async (
+				_name: string,
+				poll: () => boolean | Promise<boolean>
+			): Promise<void> => {
+				for (let n = 0; n < 4; n++) {
+					++polls;
+					if (await poll()) return;
+				}
+				throw Error('Requested condition timed out');
+			};
+			const rpc = async <T>(
+				method: string,
+				args: unknown[] = []
+			): Promise<T> => {
+				queries.push([method, ...args]);
+				return (
+					method === 'gettxspendingprevout'
+						? [parent, unrelated].map((p) => ({ txid: p.txid, vout: p.index }))
+						: fault === 'spent' && args[0] === unrelated.txid
+							? null
+							: { confirmations: 3 }
+				) as T;
+			};
+			const run = refuseUnrelatedWithdrawal(
+				sides as unknown as Parameters<typeof refuseUnrelatedWithdrawal>[0],
+				channel,
+				foreignId,
+				parent,
+				wait,
+				unrelated,
+				rpc
+			);
+			if (fault === 'none') {
+				await run;
+				assert.deepEqual(queries, [
+					[
+						'gettxspendingprevout',
+						[
+							{ txid: parent.txid, vout: parent.index },
+							{ txid: unrelated.txid, vout: unrelated.index }
+						]
+					],
+					['gettxout', parent.txid, parent.index],
+					['gettxout', unrelated.txid, unrelated.index]
+				]);
+			} else
+				await assert.rejects(
+					run,
+					fault === 'duplicate'
+						? /single splice attempt/
+						: fault === 'authorization'
+							? /authorized/
+							: fault === 'stale-retirement'
+								? /timed out/
+								: /unspent/
+				);
+			assert.equal(starts, 1);
 		}
 	});
 	it('exercises the reorg and peer restart at state zero and updates a healthy confirmed deposit in the mixed run', () => {
