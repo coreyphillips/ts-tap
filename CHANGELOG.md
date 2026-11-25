@@ -5,6 +5,13 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- `@ts-tap/beignet` accepts `>=0.45.1 <0.47.0` as its peer. It is still
+  built and tested on 0.45.1, the floor, and its tests also pass on
+  Beignet 0.46.0. On 0.46.0 a wallet enrolled in the
+  engine's regtest asset splice recovery profile keeps the peer's new
+  commitment before signing it (`retainAssetUpdatePeerViews`), so it can
+  claim its balance and HTLC outputs if the peer publishes that commitment
+  before returning its own signatures. Nothing changes for a host on 0.45.1.
 - Asset Lightning, an ordinary payment over an asset channel: an HTLC
   without asset records that ends at the wallet over an asset channel,
   for an invoice the engine made that was not made here and that is not a
