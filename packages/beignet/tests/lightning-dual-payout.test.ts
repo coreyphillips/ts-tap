@@ -13,6 +13,10 @@ import {
 	sign
 } from '../../../tests/unit/dual_funding_fixtures';
 import {
+	bytes,
+	keep,
+	pack,
+	save,
 	encodeFundingEvidence,
 	ownedScript
 } from '../src/lightning-dual-funding-data';
@@ -20,6 +24,8 @@ import {
 import assert from 'node:assert/strict';
 import { Transaction } from 'bitcoinjs-lib';
 import { lightning } from '../../../src';
+import { DualFundingWallet } from '../src/lightning-dual-funding';
+import { retainSplice, spliceKey } from '../src/lightning-dual-splice-proposal';
 import { PayoutWallet } from '../src/lightning-dual-payout';
 import type { IAssetOpeningPayout } from '../src/lightning-engine';
 import type { AssetLightningWallet } from '../src/lightning-service';
@@ -233,6 +239,107 @@ describe('recovering the agreed issuance from commitment zero', () => {
 		};
 		let service = new PayoutWallet(wallet, store, options);
 		try {
+			// A splice retains the opening's payout key while the funded outpoint and wallet proof attempt change.
+			const candidateFunding = Transaction.fromHex(ctx.candidate.fundingTxHex);
+			const original = candidateFunding.clone();
+			original.locktime++;
+			const spliced = {
+				...ctx,
+				candidate: {
+					...ctx.candidate,
+					fundingTxHex: original.toHex(),
+					fundingOutputIndex: 0
+				},
+				splice: {
+					finalDigest: 'ee'.repeat(32),
+					stateNumber: '0',
+					generation: 'candidate' as const,
+					fundingTxid: candidateFunding.getId(),
+					fundingOutputIndex: channelInput
+				}
+			};
+			const candidateStore = new lightning.MemoryLightningStore();
+			const oldAttempt = 'aa'.repeat(32);
+			keep(candidateStore, 'channel/' + id, Buffer.from(oldAttempt, 'hex'));
+			save(candidateStore, 'local/' + oldAttempt, {
+				...local,
+				walletGeneration: 4,
+				owner: 'initiator',
+				proposal: { ...local.proposal, attempt: oldAttempt }
+			});
+			keep(
+				candidateStore,
+				'final/' + oldAttempt,
+				pack({
+					fundingIndex: 0,
+					minimumDepth: 1,
+					transaction: bytes(original.toBuffer())
+				})
+			);
+			const selected = {
+				minimumDepth: 1,
+				fundingTxid: candidateFunding.getId(),
+				outputIndex: channelInput,
+				localRecovery: { ownedOutputIndex: ctx.outputIndex },
+				remoteRecovery: { ownedOutputIndex: 1 },
+				localCommitment: parent.toHex(),
+				remoteCommitment: original.toHex(),
+				localProofs: ctx.exitProofs.toString('hex'),
+				remoteProofs: '00',
+				fundingProofs: ctx.fundingProofs.toString('hex')
+			};
+			const serial = Buffer.from(id, 'hex'),
+				prefix = spliceKey(serial);
+			retainSplice(
+				candidateStore,
+				'exits/' + id + '/' + spliced.splice.finalDigest,
+				serial
+			);
+			retainSplice(
+				candidateStore,
+				prefix + 'exits',
+				pack({
+					channelId: id,
+					finalDigest: spliced.splice.finalDigest,
+					stateNumber: '0',
+					minimumDepth: 1,
+					candidate: selected
+				})
+			);
+			retainSplice(
+				candidateStore,
+				prefix + 'exit-depths',
+				pack({ parent: 1, candidate: 1 })
+			);
+			const candidatePayouts = new DualFundingWallet(
+				wallet,
+				candidateStore,
+				{
+					contribution: () => undefined,
+					selectContribution: async () => {
+						throw Error('Unexpected selection');
+					}
+				},
+				options
+			);
+			try {
+				const recovered = await candidatePayouts.recoverOutput(spliced);
+				assert(recovered && recovered.ins[0].hash.equals(parent.getHash()));
+				for (const changed of [
+					{ splice: { ...spliced.splice, stateNumber: '1' } },
+					{ holder: 'remote' as const },
+					{ outputIndex: ctx.outputIndex + 1 },
+					{ exitProofs: Buffer.of(0) },
+					{ fundingProofs: Buffer.of(0) }
+				])
+					await assert.rejects(
+						async () =>
+							candidatePayouts.recoverOutput({ ...spliced, ...changed }),
+						/retained|payout|funding/
+					);
+			} finally {
+				candidatePayouts.close();
+			}
 			const sweep = await service.recover(ctx, local);
 			assert(sweep);
 			assert.equal(sweep.ins[0].index, ctx.outputIndex);

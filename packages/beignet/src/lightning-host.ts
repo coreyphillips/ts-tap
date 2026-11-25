@@ -195,6 +195,14 @@ export const createAssetLightningHost = <F = unknown>(
 			BeignetLightningErrorCode.Unsupported,
 			'Dual funding requires the dualFunding:v1 engine surface on regtest'
 		);
+	if (
+		dualPolicy?.selectSplice &&
+		!engineApi()?.surfaces.includes('assetSplice:v1')
+	)
+		refuse(
+			BeignetLightningErrorCode.Unsupported,
+			'Asset splicing requires the assetSplice:v1 engine surface'
+		);
 	if (dualPolicy) openingScripts();
 	if (
 		dualPolicy &&
@@ -210,6 +218,61 @@ export const createAssetLightningHost = <F = unknown>(
 	const dualHook: IAuxiliaryDualFunding | undefined = dualPolicy
 		? {
 				version: 1,
+				...(dualPolicy.selectSplice
+					? {
+							signAssetUpdateViews: (
+								...args: Parameters<DualFundingWallet['signAssetUpdateViews']>
+							) => running().signAssetUpdateViews(...args),
+							signAssetUpdateHtlcs: (
+								...args: Parameters<DualFundingWallet['signAssetUpdateHtlcs']>
+							) => running().signAssetUpdateHtlcs(...args),
+							verifyAssetUpdateViews: (
+								...args: Parameters<DualFundingWallet['verifyAssetUpdateViews']>
+							) => running().verifyAssetUpdateViews(...args),
+							retainAssetUpdateViews: (
+								...args: Parameters<DualFundingWallet['retainAssetUpdateViews']>
+							) => running().retainAssetUpdateViews(...args),
+							signSpliceExitHtlcs: (
+								...args: Parameters<DualFundingWallet['signSpliceExitHtlcs']>
+							) => running().signSpliceExitHtlcs(...args),
+							signSpliceExits: (
+								...args: Parameters<DualFundingWallet['signSpliceExits']>
+							) => running().signSpliceExits(...args),
+							verifySpliceExits: (
+								...args: Parameters<DualFundingWallet['verifySpliceExits']>
+							) => running().verifySpliceExits(...args),
+							retainSpliceExits: (
+								...args: Parameters<DualFundingWallet['retainSpliceExits']>
+							) => running().retainSpliceExits(...args),
+							signSpliceFunding: (
+								...args: Parameters<DualFundingWallet['signSpliceFunding']>
+							) => running().signSpliceFunding(...args),
+							verifySpliceFunding: (
+								...args: Parameters<DualFundingWallet['verifySpliceFunding']>
+							) => running().verifySpliceFunding(...args),
+							confirmSpliceFunding: (
+								...args: Parameters<DualFundingWallet['confirmSpliceFunding']>
+							) => running().confirmSpliceFunding(...args),
+							retractSpliceFunding: (
+								...args: Parameters<DualFundingWallet['retractSpliceFunding']>
+							) => running().retractSpliceFunding(...args),
+							spliceContribution: (
+								...args: Parameters<DualFundingWallet['spliceContribution']>
+							) => running().spliceContribution(...args),
+							abandonSplice: (
+								...args: Parameters<DualFundingWallet['abandonSplice']>
+							) => running().abandonSplice(...args),
+							proposeSplice: (
+								...args: Parameters<DualFundingWallet['proposeSplice']>
+							) => running().proposeSplice(...args),
+							describeSplice: (
+								...args: Parameters<DualFundingWallet['describeSplice']>
+							) => running().describeSplice(...args),
+							prepareSplice: (
+								...args: Parameters<DualFundingWallet['prepareSplice']>
+							) => running().prepareSplice(...args)
+						}
+					: {}),
 				contribution: (...args) => dual?.contribution(...args),
 				propose: (...args) => running().propose(...args),
 				abandon: (...args) => running().abandon(...args),

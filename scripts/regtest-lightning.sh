@@ -44,7 +44,7 @@ npm run build:all
 # Before any container is started: an engine without asset channels ends
 # the run here, with what it lacks.
 example=examples/lightning-regtest.ts
-if [ "${LIGHTNING_REGTEST_DUAL_FUNDING:-0}" = 1 ]; then
+if [ "${LIGHTNING_REGTEST_DUAL_FUNDING:-0}" = 1 ] || [ "${LIGHTNING_REGTEST_ASSET_SPLICE:-0}" = 1 ]; then
 	example=examples/lightning-dual-funding-regtest.ts
 fi
 "${run[@]}" "$example" --check

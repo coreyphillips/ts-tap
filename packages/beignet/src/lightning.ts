@@ -15,6 +15,7 @@ export type {
 	AssetLightningSupport,
 	IAuxiliaryChannelConfig
 } from './lightning-engine';
+export { isSpliceParentObservationPending } from './lightning-dual-splice-proposal';
 export { lightningStore } from './lightning-store';
 export type { LightningStoreBackend } from './lightning-store';
 export type { DualFundingPolicy } from './lightning-dual-funding-data';

@@ -119,6 +119,40 @@ describe('Beignet adapter with an actual Wallet', function () {
 	afterEach(async () => {
 		await wallet.stop();
 	});
+	it('reserves only wallet-owned Bitcoin prevouts for signing a splice', async () => {
+		const coin = wallet.listUtxos()[0],
+			tx = previous.get(coin.tx_hash)!;
+		const input = {
+			hash: tx.getHash(),
+			index: coin.tx_pos,
+			script: tx.outs[coin.tx_pos].script,
+			value: BigInt(coin.value)
+		};
+		await expectRejected(
+			anchor.reserveSpliceBitcoin('splice-test', [
+				{ ...input, value: input.value + 1n }
+			])
+		);
+		const staged = await anchor.reserveSpliceBitcoin('splice-test', [input]);
+		const psbt = Psbt.fromBase64(staged);
+		psbt.addOutput({ script: input.script, value: coin.value - 150 });
+		const signed = await anchor.signTransferInputs(psbt.toBase64(), [0]);
+		expect(signed.get(0)).have.length(2);
+		expect(wallet.listFrozenUtxos()[0].freezeTag).equal(
+			'ts-tap-fee:splice-test'
+		);
+		await anchor.releaseFunding('splice-test');
+		expect(wallet.listFrozenUtxos()).have.length(0);
+		async function expectRejected(p: Promise<unknown>): Promise<void> {
+			let failed = false;
+			try {
+				await p;
+			} catch {
+				failed = true;
+			}
+			expect(failed).equal(true);
+		}
+	});
 	it('uses a separate hardened namespace and advances persistent counters across adapters', async () => {
 		const indexes = new MemoryKeyIndexStore();
 		const first = new BeignetKeys(wallet, indexes);
@@ -1563,6 +1597,41 @@ describe('Beignet adapter with an actual Wallet', function () {
 	} as unknown as Awaited<
 		ReturnType<Wallet['electrum']['getTransactionMerkle']>
 	>;
+	it('retries a transient header read and verifies the fresh bytes for the requested height', async () => {
+		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
+		const header = serveBlock(tx);
+		const chain = new BeignetChain(wallet);
+		let calls = 0;
+		const real = wallet.electrum.getBlockHex;
+		wallet.electrum.getBlockHex = async (request) =>
+			++calls === 1 ? err('Timed Out.') : real(request);
+		await chain.verifyHeader(header, 1);
+		expect(calls).to.equal(2);
+		try {
+			await chain.verifyHeader({ ...header, nonce: header.nonce + 1 }, 1);
+			throw Error('accepted');
+		} catch (e) {
+			expect(isTapError(e, BeignetErrorCode.Chain)).to.equal(true);
+		}
+		expect(calls).to.equal(3);
+		for (const [message, expectedCalls] of [
+			['Timed Out.', 3],
+			['unavailable', 1]
+		] as const) {
+			calls = 0;
+			wallet.electrum.getBlockHex = async () => {
+				calls++;
+				return err(message);
+			};
+			try {
+				await chain.verifyHeader(header, 1);
+				throw Error('accepted');
+			} catch (e) {
+				expect(isTapError(e, BeignetErrorCode.Wallet)).to.equal(true);
+			}
+			expect(calls).to.equal(expectedCalls);
+		}
+	});
 	it('checks Electrum merkle paths and header heights', async () => {
 		const tx = proof.decodeTx([...previous.values()][0].toBuffer());
 		const header = serveBlock(tx);
@@ -1786,11 +1855,12 @@ describe('Beignet adapter with an actual Wallet', function () {
 			expect(request.rejectFailedEntries).to.equal(true);
 			expect(Object.keys(request.addresses)).to.have.length(1);
 			requested.push(Object.keys(request.addresses)[0]);
+			if (requested.length === 1) return err('"Timed Out."');
 			return ok({ utxos: entries, balance: 100000 });
 		};
 		const chain = new BeignetChain(wallet);
 		expect(await chain.isAnchorUnspent(outPoint, pkScript)).to.equal(true);
-		expect(requested[0]).to.equal(scriptHash);
+		expect(requested).to.deep.equal([scriptHash, scriptHash]);
 		entries = [];
 		expect(await chain.isAnchorUnspent(outPoint, pkScript)).to.equal(false);
 		entries = [{ ...wallet.data.utxos[0], tx_pos: 1 }];

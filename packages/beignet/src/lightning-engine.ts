@@ -565,6 +565,8 @@ export interface IDualOpeningMessage {
 	fundingSatoshis: bigint;
 }
 export interface IAssetOpenContext {
+	/** Original local wallet generation, read by the engine at enrollment. */
+	walletGeneration?: 4;
 	peer: string;
 	isInitiator: boolean;
 	channelId: Buffer;
@@ -635,6 +637,19 @@ export interface IAssetOpenExit {
 	proofs: string;
 }
 export interface IAssetOpeningPayout {
+	update?: {
+		roundDigest: string;
+		stateNumber: string;
+		fundingTxid: string;
+		fundingOutputIndex: number;
+	};
+	splice?: {
+		finalDigest: string;
+		stateNumber: string;
+		generation: 'parent' | 'candidate';
+		fundingTxid: string;
+		fundingOutputIndex: number;
+	};
 	candidate: IOpeningCandidate;
 	fundingProofs: Buffer;
 	exitProofs: Buffer;
@@ -650,6 +665,23 @@ export interface IAssetOpeningPayout {
 }
 export interface IAuxiliaryDualFunding {
 	version: 1;
+	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
+	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
+	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];
+	retainAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['retainAssetUpdateViews'];
+	signSpliceExitHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signSpliceExitHtlcs'];
+	signSpliceExits?: import('./lightning-dual-funding').DualFundingWallet['signSpliceExits'];
+	verifySpliceExits?: import('./lightning-dual-funding').DualFundingWallet['verifySpliceExits'];
+	retainSpliceExits?: import('./lightning-dual-funding').DualFundingWallet['retainSpliceExits'];
+	signSpliceFunding?: import('./lightning-dual-funding').DualFundingWallet['signSpliceFunding'];
+	verifySpliceFunding?: import('./lightning-dual-funding').DualFundingWallet['verifySpliceFunding'];
+	confirmSpliceFunding?: import('./lightning-dual-funding').DualFundingWallet['confirmSpliceFunding'];
+	retractSpliceFunding?: import('./lightning-dual-funding').DualFundingWallet['retractSpliceFunding'];
+	spliceContribution?: import('./lightning-dual-funding').DualFundingWallet['spliceContribution'];
+	abandonSplice?: import('./lightning-dual-funding').DualFundingWallet['abandonSplice'];
+	proposeSplice?: import('./lightning-dual-funding').DualFundingWallet['proposeSplice'];
+	describeSplice?: import('./lightning-dual-funding').DualFundingWallet['describeSplice'];
+	prepareSplice?: import('./lightning-dual-funding').DualFundingWallet['prepareSplice'];
 	contribution(
 		peer: string,
 		isInitiator: boolean,

@@ -103,6 +103,7 @@ the module that throws it. Branch on the code, not the message.
 
 | Code | Key | Meaning |
 | --- | --- | --- |
+| `ERR_BEIGNET_LN_SPLICE_PARENT_OBSERVATION` | `SpliceParentObservation` | The same admitted splice is waiting for its current funding observation. |
 | `ERR_BEIGNET_LN_UNSUPPORTED` | `Unsupported` | The engine beside the adapter cannot carry asset channels. |
 | `ERR_BEIGNET_LN_NOT_READY` | `NotReady` | The node is not bound yet, or the service has not started or was closed. |
 | `ERR_BEIGNET_LN_INVALID` | `Invalid` | An argument is malformed. |

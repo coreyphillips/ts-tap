@@ -1,4 +1,4 @@
-import type { Wallet } from 'beignet';
+import type { Wallet, Result } from 'beignet';
 import { TapError, asset, encoding, proof, tapfreighter } from 'ts-tap';
 import { BeignetErrorCode, unwrap } from './keys';
 
@@ -14,6 +14,18 @@ export interface ChainOptions {
 	 * and reorgSafeDepth. Shallower headers are always fetched.
 	 */
 	headerCacheDepth?: number;
+}
+
+async function electrumRead<T>(read: () => Promise<Result<T>>): Promise<T> {
+	for (let attempt = 1; ; attempt++) {
+		const result = await read();
+		if (
+			!result.isErr() ||
+			!['Timed Out.', '"Timed Out."'].includes(result.error.message) ||
+			attempt === 3
+		)
+			return unwrap(result);
+	}
 }
 
 /** Electrum remains the host's chain trust boundary. Headers and merkle paths are checked. */
@@ -89,13 +101,16 @@ export class BeignetChain implements tapfreighter.TransferChain {
 		this.tip = height;
 		return height;
 	}
+	private readHeader(height: number): Promise<string> {
+		return electrumRead(() => this.wallet.electrum.getBlockHex({ height }));
+	}
 	private async header(height: number, fresh = false): Promise<string> {
 		const cached = fresh ? undefined : this.headers.get(height);
 		if (cached) return cached;
 		// Read before fetching: a header fetched while shallow can be orphaned
 		// and still age past the depth, so only one buried when fetched is kept.
 		const tip = this.tip;
-		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
+		const actual = await this.readHeader(height);
 		if (tip - height + 1 >= this.headerCacheDepth)
 			this.headers.set(height, actual);
 		return actual;
@@ -110,8 +125,8 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			.toString('hex');
 		// Beignet 0.36.1 queries by wallet address rows only, so the script hash
 		// travels in a row whose other fields are placeholders.
-		const result = unwrap(
-			await this.wallet.electrum.listUnspentAddressScriptHashes({
+		const result = await electrumRead(() =>
+			this.wallet.electrum.listUnspentAddressScriptHashes({
 				addresses: {
 					[scriptHash]: {
 						scriptHash,
@@ -128,7 +143,18 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			!result.utxos.some((u) => u.tx_hash === id && u.tx_pos === outPoint.index)
 		)
 			return false;
-		const details = unwrap(await this.wallet.fetchTransactionDetails(id));
+		const details = await electrumRead(async () => {
+			const transaction = await this.wallet.fetchTransactionDetails(id);
+			if (
+				transaction.isErr() &&
+				transaction.error.code === 'ELECTRUM_TRANSACTION_RESPONSE_MISSING'
+			)
+				throw new TapError(BeignetErrorCode.Wallet, transaction.error.message, {
+					cause: transaction.error,
+					details: { txid: id, outputIndex: outPoint.index }
+				});
+			return transaction;
+		});
 		const tx = proof.decodeTx(Buffer.from(details.hex, 'hex'));
 		if (!proof.txid(tx).equals(outPoint.hash))
 			throw new TapError(
@@ -140,7 +166,7 @@ export class BeignetChain implements tapfreighter.TransferChain {
 	async verifyHeader(header: proof.BlockHeader, height: number): Promise<void> {
 		// Never cached: repairProof() and repairBatch() rely on this to see a
 		// reorg at any depth.
-		const actual = unwrap(await this.wallet.electrum.getBlockHex({ height }));
+		const actual = await this.readHeader(height);
 		if (!proof.encodeBlockHeader(header).equals(Buffer.from(actual, 'hex'))) {
 			throw new TapError(
 				BeignetErrorCode.Chain,
@@ -240,10 +266,7 @@ export class BeignetChain implements tapfreighter.TransferChain {
 				'merkle branch height mismatch'
 			);
 		const header = proof.decodeBlockHeader(
-			Buffer.from(
-				unwrap(await this.wallet.electrum.getBlockHex({ height })),
-				'hex'
-			)
+			Buffer.from(await this.readHeader(height), 'hex')
 		);
 		const merkleProof = {
 			nodes: branch.merkle.map((h) => Buffer.from(h, 'hex').reverse()),

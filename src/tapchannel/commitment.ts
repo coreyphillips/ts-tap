@@ -74,7 +74,12 @@ export interface BuiltCommitment extends StxoFeatures {
 export interface JointCommitmentRequest extends BuildCommitmentRequest {
 	firstKey: Buffer;
 	secondKey: Buffer;
-	balances: readonly { assetId: Buffer; local: bigint; remote: bigint }[];
+	balances: readonly {
+		assetId: Buffer;
+		local: bigint;
+		remote: bigint;
+		htlcs?: readonly { outputIndex: number; amount: bigint }[];
+	}[];
 }
 
 export interface JointCommitmentSignature {
@@ -516,36 +521,12 @@ function prepareJointPackets(request: JointCommitmentRequest): VPacket[] {
 			'expected one balance per funded issuance'
 		);
 	const proofs = commitmentFundingProofs(request);
-	const byId = new Map(
-		request.balances.map((balance) => [
-			balance.assetId.toString('hex'),
-			balance
-		])
-	);
-	const totals = new Map<number, bigint>([
-		[AllocationType.ToLocal, 0n],
-		[AllocationType.ToRemote, 0n]
-	]);
-	for (const { local, remote } of request.balances) {
-		if (
-			typeof local !== 'bigint' ||
-			typeof remote !== 'bigint' ||
-			local < 0n ||
-			remote < 0n
-		)
-			fail(TapchannelErrorCode.InvalidAmount, 'invalid funding balance');
-		totals.set(
-			AllocationType.ToLocal,
-			totals.get(AllocationType.ToLocal)! + local
-		);
-		totals.set(
-			AllocationType.ToRemote,
-			totals.get(AllocationType.ToRemote)! + remote
-		);
-	}
 	const ordered = [...request.allocations].sort(
 		(a, b) => a.outputIndex - b.outputIndex
 	);
+	const ownIndex = new Map<number, number>();
+	const seenHtlcs = new Set<string>();
+	const expected = new Map<number, bigint>();
 	for (const [index, allocation] of ordered.entries()) {
 		validateAllocation(allocation);
 		if (allocation.outputIndex !== index || allocation.btcAmount === undefined)
@@ -555,27 +536,82 @@ function prepareJointPackets(request: JointCommitmentRequest): VPacket[] {
 			);
 		if (allocation.type === AllocationType.NoAssets) continue;
 		if (
-			allocation.amount === 0n ||
-			allocation.amount !== totals.get(allocation.type)
-		)
+			allocation.type === AllocationType.ToLocal ||
+			allocation.type === AllocationType.ToRemote
+		) {
+			if (ownIndex.has(allocation.type))
+				fail(TapchannelErrorCode.InvalidOutput, 'duplicate holder allocation');
+			ownIndex.set(allocation.type, index);
+		} else if (
+			allocation.type === AllocationType.HtlcIncoming ||
+			allocation.type === AllocationType.HtlcOutgoing
+		) {
+			const key = allocation.type + '/' + allocation.htlcIndex;
+			if (allocation.htlcIndex === undefined || seenHtlcs.has(key))
+				fail(
+					TapchannelErrorCode.InvalidHtlc,
+					'missing or duplicate directional HTLC'
+				);
+			seenHtlcs.add(key);
+		} else
 			fail(
 				TapchannelErrorCode.InvalidOutput,
-				'opening output differs from the agreed balances'
+				'unexpected joint commitment allocation'
 			);
-		totals.delete(allocation.type);
+		expected.set(index, 0n);
 	}
-	if ([...totals.values()].some((amount) => amount > 0n))
-		fail(TapchannelErrorCode.InvalidOutput, 'missing opening balance output');
+	const amounts = new Map<string, Map<number, bigint>>();
+	for (const row of request.balances) {
+		const id = row.assetId.toString('hex');
+		if (amounts.has(id))
+			fail(TapchannelErrorCode.InvalidFunding, 'duplicate joint issuance');
+		const share = new Map<number, bigint>();
+		const add = (index: number | undefined, value: bigint) => {
+			if (typeof value !== 'bigint' || value < 0n)
+				fail(TapchannelErrorCode.InvalidAmount, 'invalid funding balance');
+			if (value === 0n) return;
+			if (index === undefined || !expected.has(index) || share.has(index))
+				return fail(
+					TapchannelErrorCode.InvalidOutput,
+					'missing or duplicate joint commitment output'
+				);
+			share.set(index, value);
+			expected.set(index, expected.get(index)! + value);
+		};
+		add(ownIndex.get(AllocationType.ToLocal), row.local);
+		add(ownIndex.get(AllocationType.ToRemote), row.remote);
+		for (const h of row.htlcs ?? []) {
+			const t = ordered[h.outputIndex]?.type;
+			if (
+				(t !== AllocationType.HtlcIncoming &&
+					t !== AllocationType.HtlcOutgoing) ||
+				h.amount === 0n
+			)
+				fail(
+					TapchannelErrorCode.InvalidHtlc,
+					'expected a funded directional HTLC output'
+				);
+			add(h.outputIndex, h.amount);
+		}
+		amounts.set(id, share);
+	}
+	for (const [index, amount] of expected)
+		if (!amount || amount !== ordered[index].amount)
+			fail(
+				TapchannelErrorCode.InvalidOutput,
+				'commitment output differs from the agreed balances'
+			);
 	const firstGroup = tapCommitmentKey(proofs[0].asset);
 	const sorted = proofs.sort((a, b) =>
 		Buffer.compare(assetId(a.asset), assetId(b.asset))
 	);
 	const packets = sorted.map((proof) => {
 		const id = assetId(proof.asset);
-		const balance = byId.get(id.toString('hex'));
+		const balance = amounts.get(id.toString('hex'));
 		if (
 			!balance ||
-			balance.local + balance.remote !== proof.asset.amount ||
+			[...balance.values()].reduce((sum, n) => sum + n, 0n) !==
+				proof.asset.amount ||
 			proof.asset.amount <= 0n
 		)
 			return fail(
@@ -595,10 +631,7 @@ function prepareJointPackets(request: JointCommitmentRequest): VPacket[] {
 			.filter((allocation) => allocation.type !== AllocationType.NoAssets)
 			.map((allocation) => ({
 				...allocation,
-				amount:
-					allocation.type === AllocationType.ToLocal
-						? balance.local
-						: balance.remote
+				amount: balance.get(allocation.outputIndex) ?? 0n
 			}));
 		const [packet] = distributeCoins(
 			[proof],

@@ -71,6 +71,16 @@ export interface AssetLightningWallet {
 	network: address.TapNetwork;
 	keys: keychain.KeyRing & tapgarden.AssetSigner;
 	anchor: tapfreighter.TransferWallet & {
+		checkReservedSpliceBitcoin?(base64: string): void;
+		reserveSpliceBitcoin?(
+			reservationId: string,
+			inputs: readonly {
+				hash: Buffer;
+				index: number;
+				script: Buffer;
+				value: bigint;
+			}[]
+		): Promise<string>;
 		signTransferInputs?(
 			psbt: string,
 			indices: readonly number[]

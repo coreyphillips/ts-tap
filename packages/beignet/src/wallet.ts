@@ -783,6 +783,109 @@ export class BeignetWallet implements AnchorWallet {
 		for (const index of inputIndices) psbt.finalizeInput(index);
 		return psbt;
 	}
+	/** Reserve exact local Bitcoin inputs and retain their wallet derivations for a splice PSBT. */
+	checkReservedSpliceBitcoin(base64: string): void {
+		this.checkFunding(Psbt.fromBase64(base64, { network: this.network }));
+	}
+	async reserveSpliceBitcoin(
+		reservationId: string,
+		inputs: readonly {
+			hash: Buffer;
+			index: number;
+			script: Buffer;
+			value: bigint;
+		}[]
+	): Promise<string> {
+		if (!inputs.length || inputs.length > 251)
+			throw Error('Invalid local splice Bitcoin input count');
+		const wanted = inputs.map((i) => ({
+			hash: Buffer.from(i.hash),
+			index: i.index,
+			script: Buffer.from(i.script),
+			value: i.value
+		}));
+		const coins = wanted.map(inputPoint);
+		if (new Set(coins).size !== coins.length)
+			throw Error('Duplicate local splice Bitcoin input');
+		return this.fundingAttempt(reservationId, () =>
+			this.wallet.withSendLock(async () => {
+				const tag = fundingTag(reservationId);
+				const root = unwrap(await this.wallet.getBip32Interface());
+				const psbt = new Psbt({ network: this.network });
+				for (const [n, input] of wanted.entries()) {
+					const txid = Buffer.from(input.hash).reverse().toString('hex');
+					const own = this.wallet
+						.listUtxos()
+						.find((u) => u.tx_hash === txid && u.tx_pos === input.index);
+					if (
+						!own ||
+						BigInt(own.value) !== input.value ||
+						!address
+							.toOutputScript(own.address, this.network)
+							.equals(input.script)
+					)
+						throw Error(
+							'Splice Bitcoin input differs from the local wallet UTXO'
+						);
+					const pub = root.derivePath(own.path).publicKey;
+					if (pub.toString('hex') !== own.publicKey)
+						throw Error('Splice Bitcoin input has no matching local key');
+					const bip86 = payments
+						.p2tr({ internalPubkey: pub.subarray(1), network: this.network })
+						.output!.equals(input.script);
+					if (
+						!bip86 &&
+						!payments
+							.p2wpkh({ pubkey: pub, network: this.network })
+							.output!.equals(input.script)
+					)
+						throw Error('Splice requires an owned native witness input');
+					psbt.addInput({
+						hash: input.hash,
+						index: input.index,
+						sequence: 0xfffffffd,
+						witnessUtxo: { script: input.script, value: sat(input.value) },
+						...(bip86
+							? {
+									tapInternalKey: pub.subarray(1),
+									tapBip32Derivation: [
+										{
+											path: own.path,
+											masterFingerprint: root.fingerprint,
+											pubkey: pub.subarray(1),
+											leafHashes: []
+										}
+									]
+								}
+							: {
+									bip32Derivation: [
+										{
+											path: own.path,
+											masterFingerprint: root.fingerprint,
+											pubkey: pub
+										}
+									]
+								})
+					});
+					const claim = unwrap(
+						await this.wallet.freezeUtxoIfUnfrozen({
+							txid,
+							vout: input.index,
+							tag
+						})
+					);
+					if (!claim.created && !this.ownsFeeCoin(coins[n], tag))
+						throw Error('Splice Bitcoin input was reserved elsewhere');
+				}
+				psbt.addUnknownKeyValToGlobal({
+					key: FUNDING_KEY,
+					value: Buffer.from(JSON.stringify({ id: reservationId, coins }))
+				});
+				this.checkFunding(psbt);
+				return psbt.toBase64();
+			})
+		);
+	}
 	async signTransferInputs(
 		base64: string,
 		inputIndices: readonly number[]

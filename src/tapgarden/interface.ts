@@ -361,6 +361,8 @@ export interface ProofStore {
  * it or none of it.
  */
 export interface AssetTransition {
+	/** Verified joint channel records consumed alongside the reserved, locally owned inputs. */
+	jointInputs?: readonly OwnedAssetRecord[];
 	/** The reservation that holds every unspent input, as reserveAssets set it. */
 	reservationId: string;
 	/** The records the transaction spent. */
@@ -386,4 +388,6 @@ export interface MintStores {
 	 * {@link prepareAssetTransition} does the checks for a store that adds it.
 	 */
 	commitAssetTransition?(transition: AssetTransition): Promise<boolean>;
+	/** Quarantine exactly these previously imported outputs in a single store write after a reorg. */
+	suspendAssetOutputs?(records: readonly OwnedAssetRecord[]): Promise<boolean>;
 }

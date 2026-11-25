@@ -26,7 +26,7 @@ import {
 	type Proposal
 } from './lightning-dual-funding-data';
 
-function selectAssets(
+export function selectAssets(
 	records: tapgarden.OwnedAssetRecord[],
 	wanted: readonly { assetId: Buffer; amount: bigint }[],
 	group: Buffer | undefined,
@@ -84,6 +84,7 @@ export async function createProposal(
 	const id = hex(ctx.attempt),
 		owner = reservation(id),
 		side = role(ctx);
+	const walletGeneration = ctx.walletGeneration;
 	return wallet.lock('wallet', async () => {
 		if (stored(store, 'abandoned/' + id))
 			throw Error('Dual opening was abandoned');
@@ -290,6 +291,7 @@ export async function createProposal(
 				});
 			}
 			const local: LocalPlan = {
+				...(walletGeneration === 4 ? { walletGeneration } : {}),
 				peer: ctx.peer,
 				owner: side,
 				channelId: hex(ctx.channelId),

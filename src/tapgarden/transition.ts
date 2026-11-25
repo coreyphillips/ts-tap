@@ -58,14 +58,16 @@ export const prepareAssetTransition = (
 	transition: AssetTransition,
 	current: readonly OwnedAssetRecord[]
 ): AssetTransitionWrite[] | undefined => {
-	const inputKeys = new Set(transition.inputs.map(transitionAssetKey));
+	const joint = transition.jointInputs ?? [];
+	const allInputs = [...transition.inputs, ...joint];
+	const inputKeys = new Set(allInputs.map(transitionAssetKey));
 	const outputKeys = new Set(
 		transition.outputs.map((output) => transitionAssetKey(output.record))
 	);
 	if (
 		!transition.reservationId ||
-		!transition.inputs.length ||
-		inputKeys.size !== transition.inputs.length ||
+		!allInputs.length ||
+		inputKeys.size !== allInputs.length ||
 		outputKeys.size !== transition.outputs.length ||
 		transition.outputs.some(
 			(output) =>
@@ -98,9 +100,7 @@ export const prepareAssetTransition = (
 		!!record.spent && record.reservedBy === undefined;
 	// Every asset in a spent anchor output moves or is dropped. A spendable
 	// record the caller left out would be stranded in a spent output.
-	const anchors = new Set(
-		transition.inputs.map((record) => record.anchorOutPoint)
-	);
+	const anchors = new Set(allInputs.map((record) => record.anchorOutPoint));
 	const omitted = current.filter(
 		(record) =>
 			!record.spent &&
@@ -109,6 +109,21 @@ export const prepareAssetTransition = (
 			!outputKeys.has(transitionAssetKey(record))
 	);
 	if (omitted.some((record) => !neverSpendable(record))) return undefined;
+	const oldJoint = joint.map((expected) =>
+		existing.get(transitionAssetKey(expected))
+	);
+	if (
+		joint.some(
+			(e, i) =>
+				!e.watchOnly ||
+				!oldJoint[i]?.watchOnly ||
+				oldJoint[i]?.spent ||
+				oldJoint[i]?.asset !== e.asset ||
+				oldJoint[i]?.amount !== e.amount ||
+				oldJoint[i]?.reservedBy
+		)
+	)
+		return undefined;
 	for (const { record } of transition.outputs) {
 		const prior = existing.get(transitionAssetKey(record));
 		if (prior && prior.asset !== record.asset) return undefined;
@@ -125,6 +140,12 @@ export const prepareAssetTransition = (
 	const writes: AssetTransitionWrite[] = [...previous, ...omitted].map(
 		(record) => ({ before: record, after: released(record) })
 	);
+	for (const record of oldJoint)
+		if (record)
+			writes.push({
+				before: record,
+				after: { ...record, spentExternally: true }
+			});
 	for (const { record } of transition.outputs) {
 		const prior = existing.get(transitionAssetKey(record));
 		const after: OwnedAssetRecord = {
@@ -155,3 +176,30 @@ export const prepareAssetTransition = (
 	}
 	return writes;
 };
+
+export function suspendedAssetWrites(
+	expected: readonly OwnedAssetRecord[],
+	current: readonly OwnedAssetRecord[]
+): AssetTransitionWrite[] | undefined {
+	const known = new Map(current.map((r) => [transitionAssetKey(r), r]));
+	const writes: AssetTransitionWrite[] = [];
+	const seen = new Set<string>();
+	for (const e of expected) {
+		const key = transitionAssetKey(e),
+			record = known.get(key);
+		if (
+			!record ||
+			record.asset !== e.asset ||
+			record.amount !== e.amount ||
+			record.watchOnly !== e.watchOnly ||
+			seen.has(key)
+		)
+			return undefined;
+		seen.add(key);
+		writes.push({
+			before: record,
+			after: { ...record, spentExternally: true }
+		});
+	}
+	return writes.length ? writes : undefined;
+}

@@ -1,0 +1,553 @@
+import * as ecc from '@bitcoinerlab/secp256k1';
+import { Transaction } from 'bitcoinjs-lib';
+import {
+	encoding,
+	lightning,
+	tapchannel,
+	tapchannelmsg,
+	tapgarden
+} from 'ts-tap';
+import type { AssetLightningWallet } from './lightning-service';
+import {
+	bytes,
+	hex,
+	unhex,
+	unbytes,
+	pack,
+	unpack
+} from './lightning-dual-funding-data';
+import {
+	retainSplice,
+	spliceEvidence,
+	readSpliceRecord
+} from './lightning-dual-splice-store';
+import {
+	advanceLedger,
+	updateFunding,
+	updateKey,
+	type FundingInventory,
+	type UpdateLedger
+} from './lightning-dual-update-state';
+import { updateRequest, updateOutputs } from './lightning-dual-update-holder';
+import type {
+	UpdateRound,
+	UpdateHtlcSigner,
+	MemberEvidence,
+	SignedMember
+} from './lightning-dual-update-types';
+import type { AssetOpenPair } from './lightning-engine';
+
+type Side = 'local' | 'remote';
+const holders: Side[] = ['local', 'remote'];
+type JointShare = { id: string; sig: string }[];
+interface Shares<T> {
+	kind: 'joint' | 'htlc';
+	digest: string;
+	members: { outpoint: string; holders: [T, T] }[];
+}
+export interface UpdateReceipt {
+	localTemplateTxid: string;
+	remoteTemplateTxid: string;
+	funding: UpdateRound['members'][number]['funding'];
+	localPoint: string;
+	remotePoint: string;
+	localBalanceMsat: string;
+	remoteBalanceMsat: string;
+	minimumDepth: number;
+	outpoint: string;
+	fundingRoot: string;
+	fundingProofs: string;
+	localCommitment: string;
+	remoteCommitment: string;
+	localProofs: string;
+	remoteProofs: string;
+	localHtlcSignatures: string;
+	remoteHtlcSignatures: string;
+	ledger: UpdateLedger;
+}
+interface Retained {
+	channelId: string;
+	digest: string;
+	stateNumber: string;
+	members: UpdateReceipt[];
+}
+
+export function copyUpdateData<T>(input: T): T {
+	if (Buffer.isBuffer(input)) return Buffer.from(input) as T;
+	if (Array.isArray(input)) return input.map(copyUpdateData) as T;
+	if (input && typeof input === 'object') {
+		// A separately installed engine can supply a different bitcoinjs constructor.
+		const value = input as Partial<Transaction>;
+		if (Array.isArray(value.ins) && Array.isArray(value.outs)) {
+			const serialized = value.toBuffer?.();
+			if (!Buffer.isBuffer(serialized))
+				throw Error('Missing serialized Bitcoin transaction');
+			const raw = Buffer.from(serialized);
+			const tx = Transaction.fromBuffer(raw);
+			if (!tx.toBuffer().equals(raw))
+				throw Error('Noncanonical serialized Bitcoin transaction');
+			return tx as T;
+		}
+		return Object.fromEntries(
+			Object.keys(input)
+				.sort()
+				.map((k) => [k, copyUpdateData((input as Record<string, unknown>)[k])])
+		) as T;
+	}
+	return input;
+}
+export const updateFingerprint = (value: unknown) =>
+	encoding.sha256(
+		Buffer.from(
+			JSON.stringify(value, (_k, v) =>
+				typeof v === 'bigint' ? { uint: String(v) } : v
+			)
+		)
+	);
+export interface SpliceUpdateScope {
+	prefix: string;
+	funding: FundingInventory;
+	ledger: UpdateLedger;
+	current(): void;
+}
+const scopeKey = (r: UpdateRound, scope?: SpliceUpdateScope) =>
+	scope?.prefix ?? updateKey(r);
+const agreementKey = (r: UpdateRound, scope?: SpliceUpdateScope) =>
+	scope
+		? scope.prefix + 'agreement'
+		: 'update/' + r.channelId + '/' + r.stateNumber + '/agreement';
+function contexts(
+	store: lightning.LightningStore,
+	r: UpdateRound,
+	scope?: SpliceUpdateScope
+) {
+	if (scope) {
+		scope.current();
+		const f = scope.funding,
+			m = r.members[0],
+			ledger = scope.ledger;
+		if (r.members.length !== 1 || m.outpoint !== f.outpoint)
+			throw Error('Splice exit must bind its approved new funding');
+		return [
+			{
+				f,
+				m,
+				ledger,
+				views: {
+					local: updateRequest(r, m, 'local', f, ledger),
+					remote: updateRequest(r, m, 'remote', f, ledger)
+				}
+			}
+		];
+	}
+	const all = updateFunding(store, r);
+	if (
+		r.stateNumber === 1n
+			? r.priorDigest !== undefined
+			: !Buffer.isBuffer(r.priorDigest) || r.priorDigest.length !== 32
+	)
+		throw Error('Missing or unexpected predecessor state digest');
+	return all.map((f, i) => {
+		const m = r.members[i];
+		const secured = r.priorDigest
+			? loadWalletUpdateReceipt(
+					store,
+					r.channelId,
+					hex(r.priorDigest),
+					String(r.stateNumber - 1n),
+					m.outpoint
+				)
+			: undefined;
+		if (
+			secured &&
+			(secured.fundingRoot !== f.final.root ||
+				secured.fundingProofs !== f.final.proofs)
+		)
+			throw Error('Secured predecessor belongs to another funding generation');
+		const prior = secured?.ledger;
+		const ledger = advanceLedger(r, f, prior);
+		const views = {
+			local: updateRequest(r, m, 'local', f, ledger),
+			remote: updateRequest(r, m, 'remote', f, ledger)
+		};
+		return { f, m, ledger, views };
+	});
+}
+function slot(
+	store: lightning.LightningStore,
+	r: UpdateRound,
+	scope?: SpliceUpdateScope
+) {
+	retainSplice(store, agreementKey(r, scope), r.digest);
+	retainSplice(store, scopeKey(r, scope) + 'transcript', updateFingerprint(r));
+}
+function checkBinding(
+	store: lightning.LightningStore,
+	r: UpdateRound,
+	scope?: SpliceUpdateScope
+) {
+	if (
+		spliceEvidence(store, agreementKey(r, scope)) !== bytes(r.digest) ||
+		spliceEvidence(store, scopeKey(r, scope) + 'transcript') !==
+			bytes(updateFingerprint(r))
+	)
+		throw Error('Update template differs from original device approval');
+}
+export async function signWalletUpdate(
+	wallet: AssetLightningWallet,
+	store: lightning.LightningStore,
+	source: UpdateRound,
+	scope?: SpliceUpdateScope
+): Promise<Buffer> {
+	const r = copyUpdateData(source);
+	return wallet.lock('wallet', async () => {
+		if (wallet.network !== 'regtest')
+			throw Error('Joint asset updates require an enrolled regtest wallet');
+		const group = contexts(store, r, scope);
+		slot(store, r, scope);
+		const prior = spliceEvidence(store, scopeKey(r, scope) + 'local');
+		if (prior) return unbytes(prior);
+		const result: Shares<JointShare> = {
+			kind: 'joint',
+			digest: hex(r.digest),
+			members: []
+		};
+		for (const { f, m, views } of group) {
+			if (!(await wallet.keys.isLocalKey(tapgarden.keyFromRecord(f.localKey))))
+				throw Error('Missing original local joint funding key');
+			const parts: JointShare[] = [];
+			for (const side of r.localIsInitiator
+				? holders
+				: [...holders].reverse()) {
+				const c = views[side],
+					joint: JointShare = [];
+				for (const { assetId, sigHash } of tapchannel.jointCommitmentDigests(
+					c.req
+				)) {
+					const sig = await wallet.keys.signVirtualTx({
+						key: tapgarden.keyFromRecord(f.localKey),
+						sigHash
+					});
+					if (!ecc.verifySchnorr(sigHash, unhex(f.keys[0], 32), sig))
+						throw Error('Local joint authorization does not verify');
+					joint.push({ id: hex(assetId), sig: hex(sig) });
+				}
+				parts.push(joint);
+			}
+			result.members.push({
+				outpoint: m.outpoint,
+				holders: [parts[0], parts[1]]
+			});
+		}
+		if (scope) scope.current();
+		else updateFunding(store, r);
+		const out = pack(result);
+		retainSplice(store, scopeKey(r, scope) + 'local', out);
+		return out;
+	});
+}
+function jointResults(
+	store: lightning.LightningStore,
+	r: UpdateRound,
+	pieces: AssetOpenPair<Buffer>,
+	scope?: SpliceUpdateScope
+) {
+	checkBinding(store, r, scope);
+	const group = contexts(store, r, scope),
+		mine = r.localIsInitiator ? 0 : 1;
+	if (
+		spliceEvidence(store, scopeKey(r, scope) + 'local') !== bytes(pieces[mine])
+	)
+		throw Error('Missing or substituted local update shares');
+	const pair = pieces.map((s) => unpack<Shares<JointShare>>(s));
+	if (
+		pair.some(
+			(s) =>
+				s.kind !== 'joint' ||
+				s.digest !== hex(r.digest) ||
+				s.members.length !== group.length
+		)
+	)
+		throw Error('Update shares refer to different members or state');
+	return group.map(({ f, m, ledger, views }) => {
+		const checked = (side: Side) => {
+			const c = views[side],
+				n = (side === 'local') === r.localIsInitiator ? 0 : 1;
+			const shares = pair.map((s) => {
+				const subset = s.members.filter((x) => x.outpoint === m.outpoint);
+				if (subset.length !== 1 || subset[0].holders.length !== 2)
+					throw Error('Unknown, duplicate or missing update funding member');
+				return subset[0].holders[n];
+			});
+			const ds = tapchannel.jointCommitmentDigests(c.req);
+			if (shares.some((s) => s.length !== ds.length))
+				throw Error('Unexpected joint funding authorization count');
+			const joint = ds.map(({ assetId }, i) => {
+				if (shares.some((s) => s[i].id !== hex(assetId)))
+					throw Error('Mismatched joint funding issuance');
+				return {
+					assetId,
+					firstSignature: unhex(shares[mine][i].sig, 64),
+					secondSignature: unhex(shares[1 - mine][i].sig, 64)
+				};
+			});
+			return updateOutputs(c, tapchannel.completeJointCommitment(c.req, joint));
+		};
+		return { f, m, ledger, local: checked('local'), remote: checked('remote') };
+	});
+}
+export async function signWalletUpdateHtlcs(
+	wallet: AssetLightningWallet,
+	store: lightning.LightningStore,
+	source: UpdateRound,
+	pieces: AssetOpenPair<Buffer>,
+	signer: UpdateHtlcSigner,
+	scope?: SpliceUpdateScope
+): Promise<Buffer> {
+	const r = copyUpdateData(source),
+		pair = copyUpdateData(pieces);
+	return wallet.lock('wallet', async () => {
+		const group = jointResults(store, r, pair, scope);
+		retainSplice(store, scopeKey(r, scope) + 'joints', pack(pair.map(bytes)));
+		const past = spliceEvidence(store, scopeKey(r, scope) + 'local-htlcs');
+		if (past) return unbytes(past);
+		const result: Shares<string> = {
+			kind: 'htlc',
+			digest: hex(r.digest),
+			members: []
+		};
+		for (const g of group) {
+			const partial = (side: Side) => {
+				const rows = g[side].requests.map((row) =>
+					row.map(({ local, entry }) =>
+						tapchannel.assetSignature(
+							local,
+							signer.signHtlc(
+								Buffer.from(local.sigHash),
+								Buffer.from(g.m[side].point),
+								unhex(r.terms.localBasepoints.htlcBasepoint, 33),
+								g.m.outpoint,
+								entry.offeredBy,
+								entry.id,
+								hex(local.assetId)
+							)
+						)
+					)
+				);
+				return bytes(tapchannelmsg.encodeHtlcPartialSigs(rows));
+			};
+			result.members.push({
+				outpoint: g.m.outpoint,
+				holders: r.localIsInitiator
+					? [partial('local'), partial('remote')]
+					: [partial('remote'), partial('local')]
+			});
+		}
+		if (scope) scope.current();
+		else updateFunding(store, r);
+		const out = pack(result);
+		retainSplice(store, scopeKey(r, scope) + 'local-htlcs', out);
+		return out;
+	});
+}
+function verify(
+	store: lightning.LightningStore,
+	r: UpdateRound,
+	joints: AssetOpenPair<Buffer>,
+	htlcs: AssetOpenPair<Buffer>,
+	scope?: SpliceUpdateScope
+) {
+	const group = jointResults(store, r, joints, scope),
+		mine = r.localIsInitiator ? 0 : 1;
+	if (
+		spliceEvidence(store, scopeKey(r, scope) + 'joints') !==
+			bytes(pack(joints.map(bytes))) ||
+		spliceEvidence(store, scopeKey(r, scope) + 'local-htlcs') !==
+			bytes(htlcs[mine])
+	)
+		throw Error('Missing local authorization of the exact HTLC parents');
+	const pair = htlcs.map((s) => unpack<Shares<string>>(s));
+	if (
+		pair.some(
+			(s) =>
+				s.kind !== 'htlc' ||
+				s.digest !== hex(r.digest) ||
+				s.members.length !== group.length
+		)
+	)
+		throw Error('Unexpected HTLC share phase or round');
+	return group.map((g) => {
+		const checked = (side: Side) => {
+			const n = (side === 'local') === r.localIsInitiator ? 0 : 1;
+			const raws = pair.map((s) => {
+				const m = s.members.filter((x) => x.outpoint === g.m.outpoint);
+				if (m.length !== 1 || m[0].holders.length !== 2)
+					throw Error('Missing or duplicate HTLC funding generation');
+				return unbytes(m[0].holders[n]);
+			});
+			const signatures = raws.map(tapchannelmsg.decodeHtlcPartialSigs),
+				final = g[side];
+			if (signatures.some((rows) => rows.length !== final.requests.length))
+				throw Error('Missing signed HTLC output');
+			final.requests.forEach((reqs, i) => {
+				if (signatures.some((rows) => rows[i].length !== reqs.length))
+					throw Error('Missing signed HTLC issuance');
+				reqs.forEach((req, j) => {
+					tapchannel.verifyAssetSignature(req.local, signatures[mine][i][j]);
+					tapchannel.verifyAssetSignature(req.peer, signatures[1 - mine][i][j]);
+				});
+			});
+			const sender = side === 'local' ? 1 - mine : mine;
+			return {
+				tx: final.tx,
+				evidence: { ...final.evidence, htlcSignatures: raws[sender] }
+			};
+		};
+		return { ...g, local: checked('local'), remote: checked('remote') };
+	});
+}
+export async function verifyWalletUpdate(
+	store: lightning.LightningStore,
+	source: UpdateRound,
+	input: AssetOpenPair<Buffer>,
+	htlcs: AssetOpenPair<Buffer>,
+	scope?: SpliceUpdateScope
+): Promise<MemberEvidence[]> {
+	const r = copyUpdateData(source),
+		s = copyUpdateData(input);
+	const partials = copyUpdateData(htlcs);
+	const full = verify(store, r, s, partials, scope);
+	retainSplice(
+		store,
+		scopeKey(r, scope) + 'partials',
+		pack(partials.map(bytes))
+	);
+	return full.map((m) => ({
+		outpoint: m.m.outpoint,
+		local: m.local.evidence,
+		remote: m.remote.evidence
+	}));
+}
+export async function retainWalletUpdate(
+	store: lightning.LightningStore,
+	source: UpdateRound,
+	input: readonly SignedMember[],
+	scope?: SpliceUpdateScope
+): Promise<void> {
+	const r = copyUpdateData(source),
+		signed = copyUpdateData(input),
+		saved = readSpliceRecord<[string, string]>(
+			store,
+			scopeKey(r, scope) + 'joints'
+		),
+		partials = readSpliceRecord<[string, string]>(
+			store,
+			scopeKey(r, scope) + 'partials'
+		);
+	const group = verify(
+		store,
+		r,
+		[unbytes(saved[0]), unbytes(saved[1])],
+		[unbytes(partials[0]), unbytes(partials[1])],
+		scope
+	);
+	if (signed.length !== group.length)
+		throw Error('Missing cross-signed funding member');
+	const members = group.map((g) => {
+		const selected = signed.filter((s) => s.outpoint === g.m.outpoint);
+		if (selected.length !== 1) throw Error('Unexpected cross-signed member');
+		const member = selected[0],
+			funding = Transaction.fromHex(g.m.funding.fundingTxHex),
+			prev = funding.outs[g.m.funding.fundingOutputIndex];
+		for (const side of holders) {
+			const tx = Transaction.fromHex(member[side].toHex()),
+				witness = tx.ins[0]?.witness;
+			if (!witness) throw Error('Missing cross-signed commitment');
+			tx.setWitness(0, []);
+			const supplied =
+				side === 'local' ? member.localEvidence : member.remoteEvidence;
+			if (
+				tx.toHex() !== g[side].tx.toHex() ||
+				!updateFingerprint(copyUpdateData(supplied)).equals(
+					updateFingerprint(copyUpdateData(g[side].evidence))
+				)
+			)
+				throw Error(
+					'Updated transaction or auxiliary proofs do not match the negotiated holder'
+				);
+			if (side === 'local' || witness.length) {
+				if (
+					witness.length !== 1 ||
+					witness[0].length !== 64 ||
+					!ecc.verifySchnorr(
+						tx.hashForWitnessV1(0, [prev.script], [prev.value], 0),
+						prev.script.subarray(2),
+						witness[0]
+					)
+				)
+					throw Error('Invalid updated Bitcoin commitment witness');
+			}
+		}
+		return {
+			outpoint: g.m.outpoint,
+			funding: g.m.funding,
+			localTemplateTxid: g.m.local.tx.getId(),
+			remoteTemplateTxid: g.m.remote.tx.getId(),
+			minimumDepth: g.f.final.minimumDepth,
+			fundingRoot: g.f.final.root,
+			fundingProofs: g.f.final.proofs,
+			localPoint: hex(g.m.local.point),
+			remotePoint: hex(g.m.remote.point),
+			localBalanceMsat: String(g.m.local.localBalanceMsat),
+			remoteBalanceMsat: String(g.m.local.remoteBalanceMsat),
+			localCommitment: member.local.toHex(),
+			remoteCommitment: member.remote.toHex(),
+			localProofs: hex(g.local.evidence.proofs),
+			remoteProofs: hex(g.remote.evidence.proofs),
+			localHtlcSignatures: hex(g.local.evidence.htlcSignatures),
+			remoteHtlcSignatures: hex(g.remote.evidence.htlcSignatures),
+			ledger: g.ledger
+		};
+	});
+	retainSplice(
+		store,
+		scopeKey(r, scope) + 'retained',
+		pack({
+			channelId: r.channelId,
+			digest: hex(r.digest),
+			stateNumber: String(r.stateNumber),
+			members
+		} satisfies Retained)
+	);
+}
+export function loadWalletUpdateReceipt(
+	store: lightning.LightningStore,
+	channelId: string,
+	digest: string,
+	stateNumber: string,
+	outpoint: string
+): UpdateReceipt {
+	unhex(channelId, 32);
+	const key = updateKey({
+		channelId,
+		stateNumber: BigInt(stateNumber),
+		digest: unhex(digest, 32)
+	});
+	const replacement = spliceEvidence(store, key + 'splice/' + outpoint);
+	if (replacement) {
+		const m = unpack<UpdateReceipt>(unbytes(replacement));
+		if (m.outpoint !== outpoint)
+			throw Error('Wrong replacement update funding');
+		return m;
+	}
+	const r = readSpliceRecord<Retained>(store, key + 'retained');
+	const m = r.members.find((member) => member.outpoint === outpoint);
+	if (
+		!m ||
+		r.channelId !== channelId ||
+		r.digest !== digest ||
+		r.stateNumber !== stateNumber
+	)
+		throw Error('Missing updated holder recovery evidence');
+	return m;
+}

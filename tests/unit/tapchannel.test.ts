@@ -406,6 +406,96 @@ describe('native asset channel commitments', () => {
 		return { env, first, second, byId, context, proofs };
 	}
 
+	it('binds each issuance to its exact directional HTLC in the jointly signed commitment', async () => {
+		const firstKey = pub(1).subarray(1),
+			secondKey = pub(2).subarray(1);
+		const { first, second, proofs } = await fundGroup(
+			() => jointFundingScript(firstKey, secondKey).scriptKey
+		);
+		const req = {
+			fundingProofs: proofs,
+			fundingOutpoint: proofOutPoint(proofs[0]),
+			firstKey,
+			secondKey,
+			chainParamsHrp: hrp,
+			stxo: true,
+			spender: true,
+			allocations: [
+				allocation(AllocationType.ToLocal, 200n, 0, 5),
+				allocation(AllocationType.ToRemote, 300n, 1, 6),
+				{
+					...allocation(AllocationType.HtlcOutgoing, 200n, 2, 7),
+					htlcIndex: 0n
+				},
+				{
+					...allocation(AllocationType.HtlcIncoming, 300n, 3, 8),
+					htlcIndex: 0n
+				}
+			].map((a) => ({ ...a, assetVersion: 1 })),
+			balances: [
+				{
+					assetId: Buffer.from(first.record.assetId, 'hex'),
+					local: 50n,
+					remote: 50n,
+					htlcs: [
+						{ outputIndex: 2, amount: 100n },
+						{ outputIndex: 3, amount: 200n }
+					]
+				},
+				{
+					assetId: Buffer.from(second.record.assetId, 'hex'),
+					local: 150n,
+					remote: 250n,
+					htlcs: [
+						{ outputIndex: 2, amount: 100n },
+						{ outputIndex: 3, amount: 100n }
+					]
+				}
+			]
+		};
+		const digest = jointCommitmentDigests(req);
+		const shares = digest.map(({ assetId: issuanceId, sigHash }) => ({
+			assetId: issuanceId,
+			firstSignature: Buffer.from(
+				ecc.signSchnorr(sigHash, Buffer.alloc(32, 1))
+			),
+			secondSignature: Buffer.from(
+				ecc.signSchnorr(sigHash, Buffer.alloc(32, 2))
+			)
+		}));
+		const signed = completeJointCommitment(req, shares);
+		for (const [amounts, outputs] of [
+			[[100n, 100n], signed.commitment.outgoingHtlcAssets],
+			[[200n, 100n], signed.commitment.incomingHtlcAssets]
+		] as const) {
+			for (const [i, b] of req.balances.entries())
+				expect(
+					outputs.get(0n)!.find((o) => o.assetId.equals(b.assetId))?.amount
+				).to.equal(amounts[i]);
+		}
+		const wrong = {
+			...req,
+			balances: req.balances.map((b, i) => ({
+				...b,
+				htlcs: b.htlcs.map((h, j) => ({
+					...h,
+					amount: h.amount + BigInt(i === j ? 1 : -1)
+				}))
+			}))
+		};
+		expect(() => completeJointCommitment(wrong, shares)).to.throw();
+		for (const outputIndex of [0, 4])
+			expect(() =>
+				jointCommitmentDigests({
+					...req,
+					balances: req.balances.map((b) => ({
+						...b,
+						htlcs: [{ outputIndex, amount: 300n }]
+					}))
+				})
+			).to.throw();
+	});
+
 	for (const holder of ['initiator', 'acceptor'] as const)
 		it(`requires both virtual signatures for every issuance of the ${holder}'s state-zero exit`, async () => {
 			const firstKey = pub(1).subarray(1);

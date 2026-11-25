@@ -10,7 +10,10 @@ import {
 } from '../encoding';
 import { TapError } from '../errors';
 import * as proof from '../proof';
-import { jointFundingScript } from '../tapchannel/joint-funding';
+import {
+	jointFundingScript,
+	jointFundingWitness
+} from '../tapchannel/joint-funding';
 import { setPacketWitnesses } from '../tapchannel/commitment';
 import { virtualSigningRequest } from '../tapchannel/signing';
 import * as psbt from '../tappsbt';
@@ -18,6 +21,15 @@ import * as send from '../tapsend';
 import { inputSetKey } from '../tapscript/tx';
 import { fundingInputKey, verifyFundingInput } from './funding-verify';
 import { FundingErrorCode, type FundingVerification } from './funding-types';
+import {
+	checkSpliceBalances,
+	sameAnchor,
+	snapshotSplice,
+	verifySpliceParent,
+	writeSplice,
+	type DualFundingSplice
+} from './dual-funding-splice';
+export type { DualFundingSplice, SpliceBalance } from './dual-funding-splice';
 
 type Owner = 'initiator' | 'acceptor';
 export interface DualFundingInput {
@@ -38,6 +50,13 @@ export type DualFundingOutput = { serialId: bigint; value: bigint } & (
 			scriptKey: Buffer;
 	  }
 	| { role: 'bitcoin'; owner: Owner; script: Buffer; bip86InternalKey?: Buffer }
+	| {
+			role: 'withdrawal';
+			owner: Owner;
+			internalKey: Buffer;
+			scriptKey: Buffer;
+			amounts: readonly { assetId: Buffer; amount: bigint }[];
+	  }
 );
 export interface DualFundingRequest {
 	chainParamsHrp: 'taprt';
@@ -54,6 +73,7 @@ export interface DualFundingRequest {
 	balances: readonly { assetId: Buffer; initiator: bigint; acceptor: bigint }[];
 	inputs: readonly DualFundingInput[];
 	outputs: readonly DualFundingOutput[];
+	splice?: DualFundingSplice;
 }
 export interface DualFundingVerification extends FundingVerification {
 	isAnchorUnspent(outpoint: OutPoint, script: Buffer): Promise<boolean>;
@@ -85,7 +105,7 @@ export interface CompletedDualFunding {
 	prove(block?: proof.AnchorBlock): DualFundingReceipt[];
 }
 interface Coin {
-	owner: Owner;
+	owner: Owner | 'joint';
 	proof: proof.Proof;
 	history: proof.File;
 }
@@ -172,6 +192,10 @@ function snapshot(source: DualFundingRequest): DualFundingRequest {
 			acceptor: b.acceptor
 		}))
 		.sort((a, b) => Buffer.compare(a.assetId, b.assetId));
+	const splice =
+		source.splice === undefined
+			? undefined
+			: snapshotSplice(source.splice, bounded);
 	const inputs = source.inputs
 		.map((i) => {
 			if ((i.assets?.length ?? 0) > 3)
@@ -214,6 +238,39 @@ function snapshot(source: DualFundingRequest): DualFundingRequest {
 						internalKey: parseCompressedPubKey(o.internalKey),
 						scriptKey: evenKey(o.scriptKey)
 					};
+				case 'withdrawal': {
+					if (!splice || !o.amounts.length || o.amounts.length > 3)
+						return fail('invalid splice withdrawal');
+					const amounts = o.amounts
+						.map((a) => {
+							if (
+								typeof a.amount !== 'bigint' ||
+								a.amount <= 0n ||
+								a.amount > U64_MAX ||
+								!splice.balances.some((b) => b.assetId.equals(a.assetId))
+							)
+								fail('invalid withdrawal allocation');
+							return {
+								assetId: Buffer.from(
+									expectLength(a.assetId, 32, 'withdrawn issuance')
+								),
+								amount: a.amount
+							};
+						})
+						.sort((a, b) => Buffer.compare(a.assetId, b.assetId));
+					if (
+						amounts.some(
+							(a, i) => i > 0 && a.assetId.equals(amounts[i - 1].assetId)
+						)
+					)
+						fail('duplicate withdrawal allocation');
+					return {
+						...o,
+						internalKey: parseCompressedPubKey(o.internalKey),
+						scriptKey: evenKey(o.scriptKey),
+						amounts
+					};
+				}
 				case 'funding':
 					return { ...o, internalKey: parseCompressedPubKey(o.internalKey) };
 				default:
@@ -226,6 +283,7 @@ function snapshot(source: DualFundingRequest): DualFundingRequest {
 		balances,
 		inputs,
 		outputs,
+		splice,
 		attemptId: Buffer.from(expectLength(source.attemptId, 32, 'attempt')),
 		termsDigest: Buffer.from(expectLength(source.termsDigest, 32, 'terms')),
 		initiatorKey: Buffer.from(source.initiatorKey),
@@ -251,6 +309,7 @@ function checkLayout(r: DualFundingRequest): void {
 	let inputSats = 0n,
 		outputSats = 0n;
 	const owners = new Set<Owner>();
+	let jointInput = false;
 	for (const i of r.inputs) {
 		checkSerial(i.serialId, i.owner);
 		const prev = i.prevTx.txOut[i.outputIndex];
@@ -265,7 +324,11 @@ function checkLayout(r: DualFundingRequest): void {
 			i.sequence > 0xfffffffd
 		)
 			fail('invalid or duplicate funding input');
-		if (i.assets?.length) {
+		if (r.splice && sameAnchor(outpointOf(i), r.splice.oldOutpoint)) {
+			if (i.owner !== 'initiator' || i.assets?.length || i.bip86InternalKey)
+				fail('invalid shared splice input');
+			jointInput = true;
+		} else if (i.assets?.length) {
 			if (
 				i.bip86InternalKey ||
 				prev.pkScript.length !== 34 ||
@@ -278,7 +341,11 @@ function checkLayout(r: DualFundingRequest): void {
 		owners.add(i.owner);
 		inputSats += prev.value;
 	}
-	if (owners.size !== 2) fail('the opening needs inputs from both peers');
+	if (r.splice) {
+		if (!jointInput) fail('missing shared splice input');
+		checkSpliceBalances(r, r.splice);
+	} else if (owners.size !== 2)
+		fail('the opening needs inputs from both peers');
 	const roles = new Set<string>();
 	for (const o of r.outputs) {
 		checkSerial(o.serialId, o.role === 'funding' ? 'initiator' : o.owner);
@@ -289,6 +356,7 @@ function checkLayout(r: DualFundingRequest): void {
 			checkPlainScript(o.script, o.bip86InternalKey);
 			continue;
 		}
+		if (o.role === 'withdrawal') continue;
 		const key = o.role === 'funding' ? 'funding' : o.owner;
 		if (roles.has(key)) fail('duplicate funding or asset change output');
 		roles.add(key);
@@ -302,7 +370,7 @@ function checkLayout(r: DualFundingRequest): void {
 			typeof b.acceptor !== 'bigint' ||
 			b.initiator < 0n ||
 			b.acceptor < 0n ||
-			b.initiator + b.acceptor <= 0n ||
+			(!r.splice && b.initiator + b.acceptor <= 0n) ||
 			b.initiator + b.acceptor > U64_MAX ||
 			ids.has(hex(b.assetId))
 		)
@@ -328,6 +396,18 @@ async function verifyCoins(
 			))
 		)
 			fail('funding input is spent or missing');
+		if (r.splice && sameAnchor(prev, r.splice.oldOutpoint)) {
+			await verifySpliceParent(r, r.splice, verification);
+			for (const history of r.splice.histories) {
+				const tip = proof.fileLastProof(history);
+				coins.set(fundingInputKey(tip), {
+					owner: 'joint',
+					proof: tip,
+					history
+				});
+			}
+			continue;
+		}
 		for (const entry of i.assets ?? []) {
 			const op = proof.proofOutPoint(entry.ownership);
 			// A branch hash does not reveal what its two subtrees commit to.
@@ -342,7 +422,9 @@ async function verifyCoins(
 				!op.hash.equals(prev.hash) ||
 				coins.has(id) ||
 				a.genesis.type !== AssetType.Normal ||
-				!r.balances.some((b) => b.assetId.equals(assetId(a))) ||
+				!(r.splice?.balances ?? r.balances).some((b) =>
+					b.assetId.equals(assetId(a))
+				) ||
 				(r.groupKey
 					? !a.groupKey?.groupPubKey.equals(r.groupKey)
 					: !!a.groupKey)
@@ -371,19 +453,54 @@ function buildPackets(
 ): psbt.VPacket[] {
 	const joint = jointFundingScript(r.initiatorKey, r.acceptorKey);
 	const used = new Set<number>();
-	const packets = r.balances.map((b) => {
+	const packets = (r.splice?.balances ?? r.balances).map((b) => {
 		const inputs = [...coins.values()].filter((c) =>
 			assetId(c.proof.asset).equals(b.assetId)
 		);
-		const change = { initiator: -b.initiator, acceptor: -b.acceptor };
-		for (const c of inputs) change[c.owner] += c.proof.asset.amount;
+		const external = { initiator: 0n, acceptor: 0n };
+		for (const c of inputs) {
+			if (c.owner !== 'joint') external[c.owner] += c.proof.asset.amount;
+		}
+		const change = {
+			initiator: external.initiator - b.initiator,
+			acceptor: external.acceptor - b.acceptor
+		};
+		let funded = b.initiator + b.acceptor;
+		const withdrawals = r.outputs.map((o) =>
+			o.role === 'withdrawal'
+				? (o.amounts.find((a) => a.assetId.equals(b.assetId))?.amount ?? 0n)
+				: 0n
+		);
+		const old = r.splice?.balances.find((row) => row.assetId.equals(b.assetId));
+		if (old) {
+			funded += old.encumbered + old.initiatorDelta + old.acceptorDelta;
+			for (const owner of ['initiator', 'acceptor'] as const) {
+				const withdrawn = r.outputs.reduce(
+					(sum, o, i) =>
+						sum +
+						(o.role === 'withdrawal' && o.owner === owner
+							? withdrawals[i]
+							: 0n),
+					0n
+				);
+				const approved =
+					owner === 'initiator' ? old.initiatorDelta : old.acceptorDelta;
+				change[owner] = external[owner] - withdrawn - approved;
+				if (withdrawn > old[owner] || change[owner] > external[owner])
+					fail('splice withdrawal or change exceeds the owner balance');
+			}
+		}
 		if (change.initiator < 0n || change.acceptor < 0n)
 			fail('contribution exceeds owner inputs for this issuance');
 		const allocations: send.Allocation[] = [];
 		for (const [n, o] of r.outputs.entries()) {
 			if (o.role === 'bitcoin') continue;
 			const amount =
-				o.role === 'funding' ? b.initiator + b.acceptor : change[o.owner];
+				o.role === 'funding'
+					? funded
+					: o.role === 'withdrawal'
+						? withdrawals[n]
+						: change[o.owner];
 			if (!amount) continue;
 			allocations.push({
 				type: send.AllocationType.ToLocal,
@@ -398,6 +515,11 @@ function buildPackets(
 			});
 			used.add(n);
 		}
+		if (
+			allocations.reduce((sum, a) => sum + a.amount, 0n) !==
+			inputs.reduce((sum, c) => sum + c.proof.asset.amount, 0n)
+		)
+			fail('funding outputs omit an asset change or withdrawal');
 		const [p] = send.distributeCoins(
 			inputs.map((c) => c.proof),
 			allocations,
@@ -455,11 +577,22 @@ function digestLayout(r: DualFundingRequest, packets: Buffer[]): Buffer {
 					.writeVarBytes(o.script)
 					.writeVarBytes(o.bip86InternalKey ?? Buffer.alloc(0));
 				break;
+			case 'withdrawal':
+				w.writeU8(3)
+					.writeU8(roleByte(o.owner))
+					.writeBytes(o.internalKey)
+					.writeBytes(o.scriptKey)
+					.writeU8(o.amounts.length);
+				for (const a of o.amounts) w.writeBytes(a.assetId).writeU64(a.amount);
+				break;
 		}
 	}
+	if (r.splice) writeSplice(w, r.splice);
 	for (const p of packets) w.writeBytes(sha256(p));
 	return taggedHash(
-		'TaprootAssets/DualFunding/Regtest/Layout/v1',
+		r.splice
+			? 'TaprootAssets/Splice/Regtest/Layout/v1'
+			: 'TaprootAssets/DualFunding/Regtest/Layout/v1',
 		w.toBuffer()
 	);
 }
@@ -498,19 +631,35 @@ function consent(plan: DualFundingPlan, acks: DualFundingConsent): Prepared {
 	}
 	return record;
 }
-function spendsFor(record: Prepared, packet: psbt.VPacket): DualFundingSpend[] {
+function spendsFor(
+	record: Prepared,
+	packet: psbt.VPacket
+): DualFundingSpend[][] {
 	return packet.inputs.map((input, i) => {
 		const coin =
 			record.coins.get(inputSetKey(input.prevId)) ??
 			fail('unverified asset input');
-		const signing = virtualSigningRequest(packet, i, input.prevId.scriptKey);
-		return {
-			owner: coin.owner,
+		const splice = record.request.splice;
+		const leafScript =
+			coin.owner === 'joint' && splice
+				? jointFundingScript(splice.initiatorKey, splice.acceptorKey).leafScript
+				: undefined;
+		const signing = virtualSigningRequest(
+			packet,
+			i,
+			input.prevId.scriptKey,
+			0,
+			leafScript
+		);
+		const owners: Owner[] =
+			coin.owner === 'joint' ? ['initiator', 'acceptor'] : [coin.owner];
+		return owners.map((owner) => ({
+			owner,
 			assetId: signing.assetId,
 			outpoint: input.prevId.outPoint,
 			scriptKey: input.prevId.scriptKey,
 			sigHash: signing.sigHash
-		};
+		}));
 	});
 }
 
@@ -519,7 +668,9 @@ export function authorizeDualFunding(
 	acks: DualFundingConsent
 ): DualFundingSpend[] {
 	const record = consent(plan, acks);
-	return record.packets.flatMap((p) => spendsFor(record, psbt.decodePacket(p)));
+	return record.packets.flatMap((p) =>
+		spendsFor(record, psbt.decodePacket(p)).flat()
+	);
 }
 
 export function completeDualFunding(
@@ -530,9 +681,14 @@ export function completeDualFunding(
 	const record = consent(plan, acks),
 		r = record.request;
 	const packets = record.packets.map((p) => psbt.decodePacket(p));
-	if (witnesses.length !== record.coins.size)
+	if (
+		witnesses.length !==
+		record.coins.size + (r.splice?.histories.length ?? 0)
+	)
 		fail('incorrect number of asset input witnesses');
 	const keyOf = (s: DualFundingSpend): string =>
+		s.owner +
+		'/' +
 		inputSetKey({
 			id: s.assetId,
 			outPoint: s.outpoint,
@@ -540,16 +696,26 @@ export function completeDualFunding(
 		});
 	const byInput = new Map(witnesses.map((s) => [keyOf(s), s]));
 	for (const packet of packets) {
-		const stacks = spendsFor(record, packet).map((s) => {
-			const w = byInput.get(keyOf(s));
-			if (
-				!w ||
-				w.owner !== s.owner ||
-				!w.sigHash.equals(s.sigHash) ||
-				w.signature.length !== 64
-			)
-				return fail('invalid asset input witness');
-			return [Buffer.from(w.signature)];
+		const stacks = spendsFor(record, packet).map((shares) => {
+			const signatures = shares.map((s) => {
+				const w = byInput.get(keyOf(s));
+				if (
+					!w ||
+					w.owner !== s.owner ||
+					!w.sigHash.equals(s.sigHash) ||
+					w.signature.length !== 64
+				)
+					return fail('invalid asset input witness');
+				return Buffer.from(w.signature);
+			});
+			if (r.splice && shares.length === 2)
+				return jointFundingWitness(
+					r.splice.initiatorKey,
+					signatures[0],
+					r.splice.acceptorKey,
+					signatures[1]
+				);
+			return signatures;
 		});
 		setPacketWitnesses(packet, stacks);
 	}
@@ -618,7 +784,9 @@ export function completeDualFunding(
 		});
 	}
 	const finalDigest = taggedHash(
-		'TaprootAssets/DualFunding/Regtest/Final/v1',
+		r.splice
+			? 'TaprootAssets/Splice/Regtest/Final/v1'
+			: 'TaprootAssets/DualFunding/Regtest/Final/v1',
 		record.layoutDigest,
 		proof.txid(tx),
 		fundingRoot,

@@ -9,7 +9,10 @@ import type {
 	ProofStore
 } from '../tapgarden/interface';
 import { assetMatches } from '../tapgarden/query';
-import { prepareAssetTransition } from '../tapgarden/transition';
+import {
+	prepareAssetTransition,
+	suspendedAssetWrites
+} from '../tapgarden/transition';
 import type {
 	FreighterStores,
 	ParcelFilter,
@@ -376,11 +379,14 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 			const keys = new Set(
 				[
 					...transition.inputs,
+					...(transition.jointInputs ?? []),
 					...transition.outputs.map((output) => output.record)
 				].map((record) => assetKey(assetIdentity(record)))
 			);
 			for (const anchor of new Set(
-				transition.inputs.map((record) => record.anchorOutPoint)
+				[...transition.inputs, ...(transition.jointInputs ?? [])].map(
+					(record) => record.anchorOutPoint
+				)
 			))
 				for (const key of await backend.keys(
 					`${K.assetByAnchor}${enc(anchor)}/`
@@ -409,6 +415,28 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 			return true;
 		});
 
+	const suspendAssetOutputs = (
+		expected: readonly OwnedAssetRecord[]
+	): Promise<boolean> =>
+		locked(async () => {
+			const keys = expected.map((r) => assetKey(assetIdentity(r)));
+			const writes = suspendedAssetWrites(
+				expected,
+				await readAll<OwnedAssetRecord>(keys)
+			);
+			if (!writes) return false;
+			await backend.write(
+				writes.flatMap(({ before, after }) =>
+					recordWrites(
+						assetKey(assetIdentity(after)),
+						after,
+						assetIndexes(before),
+						assetIndexes(after)
+					)
+				)
+			);
+			return true;
+		});
 	const parcels: SendParcelStore = {
 		putParcel: (p) =>
 			locked(async () => {
@@ -477,6 +505,7 @@ export const keyValueStores = (backend: KeyValueBackend): KeyValueStores => {
 			proofs,
 			parcels,
 			receives,
+			suspendAssetOutputs,
 			commitAssetTransition
 		},
 		keyIndexes

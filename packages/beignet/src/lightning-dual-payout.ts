@@ -20,6 +20,12 @@ import type {
 	AssetLightningWallet
 } from './lightning-service';
 
+export interface WalletPayoutFunding {
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	minimumDepth: number;
+	proofAttempt: string;
+}
 interface PendingPayout {
 	transaction: string;
 	files: string[];
@@ -165,18 +171,42 @@ export class PayoutWallet {
 
 	async recover(
 		ctx: IAssetOpeningPayout,
-		local: LocalPlan
+		local: LocalPlan,
+		selected?: WalletPayoutFunding
 	): Promise<Transaction | null> {
+		ctx = {
+			...ctx,
+			candidate: { ...ctx.candidate },
+			parent: ctx.parent.clone(),
+			fundingProofs: Buffer.from(ctx.fundingProofs ?? []),
+			exitProofs: Buffer.from(ctx.exitProofs ?? [])
+		};
 		const { parent, candidate } = ctx;
-		const funding = Transaction.fromHex(candidate.fundingTxHex);
+		if (!!(ctx.splice || ctx.update) !== !!selected)
+			throw Error('Missing authenticated splice funding selection');
+		const source = selected
+			? { ...selected }
+			: {
+					fundingTxid: Transaction.fromHex(candidate.fundingTxHex).getId(),
+					fundingOutputIndex: candidate.fundingOutputIndex,
+					minimumDepth: candidate.minimumDepth,
+					proofAttempt: local.proposal?.attempt
+				};
 		if (
 			parent.ins.length !== 1 ||
-			!parent.ins[0].hash.equals(funding.getHash()) ||
-			parent.ins[0].index !== candidate.fundingOutputIndex
+			!parent.ins[0].hash.equals(
+				Buffer.from(source.fundingTxid, 'hex').reverse()
+			) ||
+			parent.ins[0].index !== source.fundingOutputIndex ||
+			(ctx.splice &&
+				(ctx.splice.fundingTxid !== source.fundingTxid ||
+					ctx.splice.fundingOutputIndex !== source.fundingOutputIndex))
 		)
 			throw Error('Payout parent must spend the recorded funding outpoint');
 		if (
 			this.closed ||
+			!Number.isSafeInteger(source.minimumDepth) ||
+			source.minimumDepth < 1 ||
 			!Number.isInteger(ctx.delay) ||
 			ctx.delay < 1 ||
 			ctx.delay > delayLimit ||
@@ -200,7 +230,7 @@ export class PayoutWallet {
 		}
 		const active = this.signing.get(key);
 		if (active) return active;
-		const task = this.build(ctx, local, key);
+		const task = this.build(ctx, local, key, source);
 		this.signing.set(key, task);
 		try {
 			return await task;
@@ -212,14 +242,12 @@ export class PayoutWallet {
 	private async build(
 		ctx: IAssetOpeningPayout,
 		local: LocalPlan,
-		key: string
+		key: string,
+		source: WalletPayoutFunding
 	): Promise<Transaction | null> {
 		const { candidate, parent, outputIndex, feeRate, delay } = ctx;
 		const { id, files } = fundingFiles(ctx.fundingProofs);
-		if (
-			id !== local.proposal.attempt ||
-			candidate.channelId !== local.channelId
-		)
+		if (id !== source.proofAttempt || candidate.channelId !== local.channelId)
 			throw Error('Payout does not belong to the local opening');
 		const parentTx = proof.decodeTx(parent.toBuffer());
 		const block = await tapgarden.buriedBlock(this.wallet.chain, parentTx, 1);
@@ -242,26 +270,26 @@ export class PayoutWallet {
 		await tapgarden.refreshChainInclusion(
 			this.wallet.chain,
 			{ files },
-			candidate.minimumDepth
+			source.minimumDepth
 		);
 		const histories = new Map<string, proof.File>();
 		const payoutKey = ownedScript(local.payout);
 		for (const out of selected) {
 			if (!out.proof.asset.scriptKey.equals(payoutKey))
 				throw Error('Payout asset key belongs to a different wallet');
-			const source = files.find((f) => {
+			const history = files.find((f) => {
 				const p = proof.fileLastProof(f),
 					op = proof.proofOutPoint(p);
 				return (
 					op.hash.equals(parent.ins[0].hash) &&
-					op.index === candidate.fundingOutputIndex &&
+					op.index === source.fundingOutputIndex &&
 					asset.assetId(p.asset).equals(out.assetId)
 				);
 			});
-			if (!source) throw Error('Missing funding history for payout');
-			proof.appendProof(source, out.proof);
-			await proof.verifyFile(source, this.wallet.freighter.verifierContext());
-			histories.set(out.assetId.toString('hex'), source);
+			if (!history) throw Error('Missing funding history for payout');
+			proof.appendProof(history, out.proof);
+			await proof.verifyFile(history, this.wallet.freighter.verifierContext());
+			histories.set(out.assetId.toString('hex'), history);
 		}
 		const tx = new Transaction();
 		tx.version = 2;

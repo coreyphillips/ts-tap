@@ -102,7 +102,18 @@ const electrumHeight = (): Promise<number> =>
 export const waitForElectrum = async (timeoutMs = 60000): Promise<void> => {
 	const tip = await bitcoin<number>('getblockcount', [], '');
 	const deadline = Date.now() + timeoutMs;
-	while ((await electrumHeight()) < tip) {
+	while (true) {
+		try {
+			if ((await electrumHeight()) >= tip) return;
+		} catch (error) {
+			const cause = error as NodeJS.ErrnoException;
+			if (
+				cause.message !== 'Electrum did not answer' &&
+				cause.code !== 'ECONNRESET' &&
+				cause.code !== 'ECONNREFUSED'
+			)
+				throw error;
+		}
 		if (Date.now() > deadline)
 			throw new Error(`Electrum did not reach height ${tip}`);
 		await new Promise<void>((resolve) => setTimeout(resolve, 100));
