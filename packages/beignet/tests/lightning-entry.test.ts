@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { lightning } from 'ts-tap';
+import { lightning, TapError } from 'ts-tap';
 import * as native from 'beignet/lightning';
 import * as entry from '../src/lightning';
 import { REQUIRED_SURFACES } from '../src/lightning-engine';
@@ -44,12 +44,19 @@ describe('@ts-tap/beignet/lightning on an engine without asset channels', () => 
 			'assetLightningSupport',
 			'createAssetLightningHost',
 			'isNominalAssetRate',
+			'isSpliceParentObservationPending',
 			'lightningStore',
 			'primaryNodePrice',
 			'requireAssetLightningSupport',
 			'restoreAssetLightningBackup',
 			'userNodeAcceptIncoming'
 		]);
+		expect(
+			entry.isSpliceParentObservationPending(
+				new TapError(entry.BeignetLightningErrorCode.SpliceParentObservation),
+				{}
+			)
+		).to.equal(false);
 	});
 
 	it('counts an engine that states no contract as one without asset channels', function (this: Mocha.Context): void {
