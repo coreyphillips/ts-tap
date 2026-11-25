@@ -24,6 +24,45 @@ import {
 import type { Role } from './lightning-dual-funding-regtest';
 
 type SnapshotStage = 'before-splices' | 'after-signed-splice';
+/** Advance the regtest watcher while both owners are waiting and no later spend can consume payout output zero. */
+export async function advanceEmptyPayoutBlock(
+	rpc: typeof import('./helpers').bitcoin,
+	closeTxid: string,
+	payoutTxid?: string
+): Promise<{ hash: string; height: number } | undefined> {
+	const tip = await rpc<{
+		chain: string;
+		blocks: number;
+		bestblockhash: string;
+	}>('getblockchaininfo');
+	assert.equal(tip.chain, 'regtest');
+	const close = await rpc<{ txid: string; confirmations: number }>(
+		'getrawtransaction',
+		[closeTxid, true]
+	);
+	assert.equal(close.txid, closeTxid);
+	assert(close.confirmations > 0, 'The selected close must be confirmed');
+	if (payoutTxid && (await rpc('gettxout', [payoutTxid, 0, true]))) return;
+	const address = await rpc<string>('getnewaddress');
+	const { hash } = await rpc<{ hash: string }>('generateblock', [address, []]);
+	const block = await rpc<{
+		hash: string;
+		previousblockhash: string;
+		height: number;
+		tx: { vin: { coinbase?: string }[] }[];
+	}>('getblock', [hash, 2]);
+	assert.equal(block.hash, hash);
+	assert.equal(block.previousblockhash, tip.bestblockhash);
+	assert.equal(block.height, tip.blocks + 1);
+	assert.equal(block.tx.length, 1);
+	assert.equal(block.tx[0].vin.length, 1);
+	assert(
+		block.tx[0].vin[0].coinbase,
+		'The empty block must contain only the coinbase'
+	);
+	return { hash, height: block.height };
+}
+
 interface FrameHeader {
 	sequence: number;
 	previousHash: string;

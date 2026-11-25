@@ -36,6 +36,7 @@ import {
 import { freePort, until } from './lightning-regtest';
 import { openDurable } from './restart';
 import {
+	advanceEmptyPayoutBlock,
 	captureNativeFrame,
 	restoreNativeFrame,
 	restoreNativeHost
@@ -1044,14 +1045,41 @@ async function scenario(
 		if (recovery && !held) {
 			publisher.step('restoring again after payout broadcast');
 			let payoutTxid: string | undefined;
+			let nextHeader = Date.now() + 8000;
+			let remainingHeaders = 6;
 			await waitFor(
 				'Core accepted the delayed asset payout before restore',
 				async () => {
 					payoutTxid = publisher.signedPayouts.get(closeTxid);
-					return (
-						!!payoutTxid &&
+					if (
+						payoutTxid &&
 						(await bitcoin<string[]>('getrawmempool')).includes(payoutTxid)
-					);
+					)
+						return true;
+					// A claim built during a tip change is retried on another header. Leave the payout for the offline owner's block.
+					if (remainingHeaders > 0 && Date.now() >= nextHeader) {
+						remainingHeaders--;
+						nextHeader = Date.now() + 8000;
+						try {
+							const empty = await advanceEmptyPayoutBlock(
+								bitcoin,
+								closeTxid,
+								payoutTxid
+							);
+							if (empty)
+								console.log(
+									JSON.stringify({
+										owner: closer,
+										commitment: closeTxid,
+										emptyPayoutBlock: empty
+									})
+								);
+						} catch (error) {
+							abort.abort(error);
+							throw error;
+						}
+					}
+					return false;
 				}
 			);
 			assert(payoutTxid);
