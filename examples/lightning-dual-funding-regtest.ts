@@ -10,9 +10,17 @@ import {
 	type IExtensionAttachment
 } from 'beignet/node';
 import * as native from 'beignet/lightning';
-import { asset, isTapError, proof, tapfreighter, tapgarden } from 'ts-tap';
+import {
+	asset,
+	lightning,
+	isTapError,
+	proof,
+	tapfreighter,
+	tapgarden
+} from 'ts-tap';
 import { BeignetErrorCode, unwrap } from '@ts-tap/beignet';
 import {
+	BeignetLightningErrorCode,
 	createAssetLightningHost,
 	isSpliceParentObservationPending,
 	lightningStore
@@ -27,17 +35,27 @@ import {
 } from './helpers';
 import { freePort, until } from './lightning-regtest';
 import { openDurable } from './restart';
+import {
+	advanceEmptyPayoutBlock,
+	captureNativeFrame,
+	restoreNativeFrame,
+	restoreNativeHost
+} from './lightning-splice-backup';
 import { stageNativePeerEngine } from './lightning-native-peer';
 import { NativeSpliceObservations } from './lightning-splice-observations';
 import {
 	exerciseAssetSplices,
 	NativeSplicePolicy,
+	type PendingExit,
 	refuseUnrelatedWithdrawal,
 	spliceNode
 } from './lightning-asset-splice-regtest';
 
+import { NativeRecoveryHtlc } from './lightning-splice-htlc-recovery';
+
 export type Role = 'initiator' | 'acceptor';
-const splicing = process.env.LIGHTNING_REGTEST_ASSET_SPLICE === '1';
+const recovery = process.env.LIGHTNING_REGTEST_ASSET_RECOVERY === '1';
+const splicing = recovery || process.env.LIGHTNING_REGTEST_ASSET_SPLICE === '1';
 type Adapter = ReturnType<typeof connectAdapter>;
 type Genesis = ReturnType<typeof asset.decodeAsset>['genesis'];
 const sats = { initiator: 400_000n, acceptor: 200_000n };
@@ -88,6 +106,14 @@ function wallet(
 	let node: BeignetNode;
 	let adapter: Adapter;
 	let walletGeneration = 0;
+	let hostStore: lightning.LightningStore;
+	let recoveredHost: Awaited<ReturnType<typeof restoreNativeFrame>> | undefined;
+	let recoveryInstalled = false;
+	let restoreNumber = 0;
+	const signedPayouts = new Map<string, string>();
+	const importedPayouts = new Set<string>();
+	let frame: Awaited<ReturnType<typeof captureNativeFrame>> | undefined;
+	const recoveredParents = new Set<string>();
 	let allowedPeer: string | undefined;
 	let wanted: Buffer | undefined;
 	let payoutDelay: number | undefined;
@@ -112,6 +138,23 @@ function wallet(
 		input: unknown
 	): void => {
 		const stage = 'provider ' + method;
+		if (
+			recoveredHost &&
+			[
+				'confirmFunding',
+				'retractFunding',
+				'verifySpliceFunding',
+				'confirmSpliceFunding',
+				'retractSpliceFunding'
+			].includes(method) &&
+			isTapError(error, BeignetLightningErrorCode.Recovery) &&
+			error.message ===
+				BeignetLightningErrorCode.Recovery +
+					': A restored payout locator cannot confirm or adopt channel funding'
+		) {
+			console.log(role + ' retained its recovery-only funding refusal');
+			return;
+		}
 		if (isSpliceParentObservationPending(error, input)) {
 			console.log(
 				role +
@@ -190,8 +233,16 @@ function wallet(
 				adapter.chain.isAnchorUnspent = (...args): Promise<boolean> =>
 					spliceObservations.anchorRead(() => read(...args));
 			}
+			hostStore = lightningStore(
+				context.storage,
+				recoveredHost ? 'recovery-' + restoreNumber + '-ln/' : 'ln/'
+			);
+			if (recoveredHost && !recoveryInstalled) {
+				restoreNativeHost(hostStore, recoveredHost);
+				recoveryInstalled = true;
+			}
 			const host = createAssetLightningHost({
-				store: lightningStore(context.storage),
+				store: hostStore,
 				hrp: 'taprt',
 				fixedOutputFees: {
 					maxFeeSatoshis: 10000n,
@@ -199,6 +250,7 @@ function wallet(
 					maxPreparationFeeSatoshis: 2000n
 				},
 				dualFunding: {
+					...(recovery && { assetSpliceRecovery: true }),
 					...(splicing && { selectSplice: splicePolicy.select }),
 					contribution(peer: string, isInitiator: boolean, opener: bigint) {
 						if (
@@ -241,6 +293,23 @@ function wallet(
 							console.log(role + ' provider ' + property);
 						}
 						try {
+							if (
+								recoveredHost &&
+								![
+									'verifySpliceFunding',
+									'confirmSpliceFunding',
+									'retractSpliceFunding',
+									'confirmFunding',
+									'retractFunding',
+									'recoverOutput',
+									'recoverHtlc',
+									'outputRecoveryReceipt',
+									'restoreOutputReceipt'
+								].includes(property)
+							)
+								throw Error(
+									'Recovery wallet received a live channel callback ' + property
+								);
 							if (property === 'propose') {
 								const ctx = args[0] as {
 									isInitiator: boolean;
@@ -254,6 +323,48 @@ function wallet(
 							if (result instanceof Promise)
 								return result
 									.then((value: unknown) => {
+										if (property === 'recoverHtlc' && value) {
+											const ctx = args[0] as {
+												kind: string;
+												holder: string;
+												outputIndex: number;
+												parent: { getId(): string };
+											};
+											console.log(
+												JSON.stringify({
+													owner: role,
+													kind: ctx.kind,
+													holder: ctx.holder,
+													parent: ctx.parent.getId(),
+													vout: ctx.outputIndex,
+													signedHtlc: (value as { getId(): string }).getId()
+												})
+											);
+										}
+										if (
+											recoveredHost &&
+											generation === walletGeneration &&
+											property === 'recoverOutput' &&
+											value
+										) {
+											const parent = (
+												args[0] as { parent: { getId(): string } }
+											).parent.getId();
+											recoveredParents.add(parent);
+											signedPayouts.set(
+												parent,
+												(value as { getId(): string }).getId()
+											);
+										}
+										if (
+											recoveredHost &&
+											generation === walletGeneration &&
+											property === 'restoreOutputReceipt'
+										) {
+											importedPayouts.add(
+												(args[3] as { getId(): string }).getId()
+											);
+										}
 										if (
 											generation === walletGeneration &&
 											property === 'confirmSpliceFunding'
@@ -319,6 +430,34 @@ function wallet(
 		splicePolicy,
 		spliceAdoptions,
 		spliceObservations,
+		recoveredParents,
+		signedPayouts,
+		importedPayouts,
+		async captureFrame(
+			stage: Parameters<typeof captureNativeFrame>[2],
+			channelId: string
+		) {
+			frame = await captureNativeFrame(
+				dir,
+				role,
+				stage,
+				channelId,
+				node,
+				hostStore,
+				frame
+			);
+		},
+		async stopForRecovery() {
+			assert(frame);
+			const words = node.getMnemonic();
+			++walletGeneration;
+			await node.gracefulShutdown();
+			recoveredHost = await restoreNativeFrame(dir, role, frame, words);
+			recoveryInstalled = false;
+			restoreNumber++;
+			importedPayouts.clear();
+			return () => this.start(words);
+		},
 		get payoutDelay() {
 			return payoutDelay;
 		},
@@ -336,7 +475,11 @@ function wallet(
 			const options = {
 				network: 'regtest' as const,
 				finalTaprootWallet: true,
-				...(splicing ? { assetSplice: true } : { dualFundedAssets: true }),
+				...(recovery
+					? { assetSpliceRecovery: true }
+					: splicing
+						? { assetSplice: true }
+						: { dualFundedAssets: true }),
 				dataDir: join(dir, role),
 				...(mnemonic && { mnemonic }),
 				listenPort: port,
@@ -349,6 +492,11 @@ function wallet(
 				extensions: [extension]
 			};
 			node = await engine.create(options);
+			if (recovery)
+				assert(
+					node.lightningNode.getLocalFeatures().hasBit(461),
+					'Missing asset recovery negotiation'
+				);
 			if (splicing)
 				assert(
 					node.lightningNode.getLocalFeatures().hasBit(459),
@@ -440,7 +588,8 @@ async function verifyPayout(
 	closeTxid: string,
 	delay: number,
 	expectedUnits: bigint,
-	generationTxids: string[]
+	generationTxids: string[],
+	held?: NativeRecoveryHtlc
 ) {
 	let reclaimed = 0n;
 	const recovered: { txid: string; vout: number }[] = [];
@@ -478,11 +627,46 @@ async function verifyPayout(
 					i.prevOut.hash.equals(proof.txid(payout.anchorTx)) &&
 					i.prevOut.index === payout.inclusionProof.outputIndex
 			);
-			assert.equal(input?.sequence, delay);
+			assert(input);
+			const htlc =
+				held && payout.inclusionProof.outputIndex === held.outputIndex
+					? held
+					: undefined;
+			const firstDelay = htlc ? 1 : delay;
+			assert.equal(input.sequence, firstDelay);
 			assert(
-				swept.blockHeight >= payout.blockHeight + delay,
+				swept.blockHeight >= payout.blockHeight + firstDelay,
 				'Sweep confirmed before its negotiated delay'
 			);
+			if (htlc) {
+				assert.equal(owner.role, htlc.receiver);
+				assert.equal(record.amount, String(htlc.units));
+				htlc.verifyChild(input, swept.anchorTx.lockTime);
+				const final = history[closed + 2];
+				assert(final, 'Expected the delayed HTLC child payout');
+				const inputIndex = swept.anchorTx.txIn.indexOf(input);
+				const childSpend = final.anchorTx.txIn.find(
+					(v) =>
+						v.prevOut.hash.equals(proof.txid(swept.anchorTx)) &&
+						v.prevOut.index === inputIndex
+				);
+				assert(childSpend && childSpend.sequence === delay);
+				assert(final.blockHeight >= swept.blockHeight + delay);
+				console.log(
+					JSON.stringify({
+						owner: owner.role,
+						htlc: htlc.succeeds ? 'success' : 'timeout',
+						commitment: closeTxid,
+						funding: fundingTxid,
+						htlcVout: htlc.outputIndex,
+						child: txid(swept.anchorTx),
+						childVout: inputIndex,
+						payout: txid(final.anchorTx),
+						delay,
+						units: String(htlc.units)
+					})
+				);
+			}
 			reclaimed += BigInt(record.amount);
 			recovered.push({ txid: hash, vout: Number(n) });
 			if (splicing)
@@ -512,7 +696,11 @@ async function verifyPayout(
 	return recovered;
 }
 
-async function scenario(closer: Role) {
+async function scenario(
+	closer: Role,
+	pendingExit?: PendingExit,
+	held?: NativeRecoveryHtlc
+) {
 	const dir = mkdtempSync(join(tmpdir(), 'dual-funded-assets-'));
 	const abort = new AbortController();
 	const waitFor = (
@@ -574,7 +762,7 @@ async function scenario(closer: Role) {
 			fundingSatoshis: sats.initiator,
 			dualFundedAssets: true,
 			fundingFeeratePerkw: 1000,
-			commitmentFeeratePerkw: 1000
+			commitmentFeeratePerkw: pendingExit ? 8000 : 1000
 		};
 		a.node.lightningNode.openChannelV2(b.node.getInfo().nodeId, options);
 		for (const owner of owners)
@@ -671,6 +859,9 @@ async function scenario(closer: Role) {
 				(r) => r.assetId !== id && !r.spent && !r.watchOnly
 			);
 			assert(untouched && BigInt(untouched.amount) === 37n);
+			if (recovery)
+				for (const owner of owners)
+					await owner.captureFrame('before-splices', view.channelId);
 			const result = await exerciseAssetSplices(
 				[a, b],
 				id,
@@ -679,8 +870,11 @@ async function scenario(closer: Role) {
 				sats,
 				units,
 				before,
-				waitFor
+				waitFor,
+				pendingExit,
+				held
 			);
+			if (recovery) await b.captureFrame('after-signed-splice', view.channelId);
 			fundingTxid = result.parent.txid;
 			source = {
 				hash: Buffer.from(fundingTxid, 'hex').reverse(),
@@ -691,9 +885,24 @@ async function scenario(closer: Role) {
 			for (const role of roles)
 				expectedWalletUnits[role] += result.settledUnits[role];
 			generations = result.generations;
+			if (held) {
+				currentSats = {
+					...currentSats,
+					initiator: currentSats.initiator - held.amountSats
+				};
+				if (held.succeeds) {
+					currentUnits = {
+						...currentUnits,
+						initiator: currentUnits.initiator - held.units,
+						acceptor: currentUnits.acceptor + held.units
+					};
+					expectedWalletUnits.initiator -= held.units;
+					expectedWalletUnits.acceptor += held.units;
+				}
+			}
 			const [unrelatedTxid, unrelatedIndex] =
 				untouched.anchorOutPoint.split(':');
-			if (closer === 'initiator')
+			if (closer === 'initiator' && !pendingExit)
 				await refuseUnrelatedWithdrawal(
 					[a, b],
 					view.channelId,
@@ -720,7 +929,7 @@ async function scenario(closer: Role) {
 				).valid,
 				true
 			);
-			if (closer === 'initiator')
+			if (closer === 'initiator' && !pendingExit)
 				console.log(
 					JSON.stringify({
 						refusedIssuance: unrelated.assetId,
@@ -741,13 +950,24 @@ async function scenario(closer: Role) {
 			'the publisher is disconnected',
 			() => publisher.node.getInfo().peerCount === 0
 		);
-		if (splicing)
+		if (splicing && !pendingExit)
 			await waitFor('the offline publisher verified its active funding', () =>
 				spliceNode(publisher)
 					.getChannelManager()
 					.isAssetSpliceFundingAvailable(view.channelId, fundingTxid)
 			);
-		const result = publisher.node.forceCloseChannel(view.channelId);
+		let result = publisher.node.forceCloseChannel(view.channelId);
+		if (pendingExit && !result.ok) {
+			await waitFor('offline publisher reconciled its pending funding', () => {
+				if (
+					result.error !==
+					'Asset splice close needs one confirmed unspent funding outpoint'
+				)
+					throw Error(result.error);
+				result = publisher.node.forceCloseChannel(view.channelId);
+				return result.ok;
+			});
+		}
 		assert(result.ok, result.error);
 		assert(
 			result.commitmentTxid,
@@ -766,13 +986,25 @@ async function scenario(closer: Role) {
 				(input) => input.txid === fundingTxid && input.vout === source.index
 			)
 		);
+		const resume = [];
+		if (recovery) {
+			for (const owner of owners) {
+				owner.step('restoring original device and private recovery frame');
+				resume.push(await owner.stopForRecovery());
+			}
+		}
 		await mine();
+		for (const restart of resume) await restart();
+		if (recovery)
+			for (const owner of owners)
+				assert.equal(owner.node.getInfo().peerCount, 0);
 		await waitFor('Core confirmed the unilateral commitment', async () => {
 			const spent = await publisher.adapter.chain.spender(source);
 			return (
 				!!spent && spent.height > 0 && txid(spent.transaction) === closeTxid
 			);
 		});
+		await held?.waitForSuccess(closeTxid, waitFor);
 		let closingObservation: string | undefined;
 		await waitFor(
 			'the delayed payout is reported in the closing balance',
@@ -810,12 +1042,78 @@ async function scenario(closer: Role) {
 				'Delayed units were credited before maturity'
 			);
 		}
+		if (recovery && !held) {
+			publisher.step('restoring again after payout broadcast');
+			let payoutTxid: string | undefined;
+			let nextHeader = Date.now() + 8000;
+			let remainingHeaders = 6;
+			await waitFor(
+				'Core accepted the delayed asset payout before restore',
+				async () => {
+					payoutTxid = publisher.signedPayouts.get(closeTxid);
+					if (
+						payoutTxid &&
+						(await bitcoin<string[]>('getrawmempool')).includes(payoutTxid)
+					)
+						return true;
+					// A claim built during a tip change is retried on another header. Leave the payout for the offline owner's block.
+					if (remainingHeaders > 0 && Date.now() >= nextHeader) {
+						remainingHeaders--;
+						nextHeader = Date.now() + 8000;
+						try {
+							const empty = await advanceEmptyPayoutBlock(
+								bitcoin,
+								closeTxid,
+								payoutTxid
+							);
+							if (empty)
+								console.log(
+									JSON.stringify({
+										owner: closer,
+										commitment: closeTxid,
+										emptyPayoutBlock: empty
+									})
+								);
+						} catch (error) {
+							abort.abort(error);
+							throw error;
+						}
+					}
+					return false;
+				}
+			);
+			assert(payoutTxid);
+			const payout = payoutTxid;
+			const restart = await publisher.stopForRecovery();
+			await mine();
+			const mined = await bitcoin<{ confirmations: number }>(
+				'getrawtransaction',
+				[payout, true]
+			);
+			assert(mined.confirmations >= 1);
+			await restart();
+			assert.equal(publisher.node.getInfo().peerCount, 0);
+			await waitFor(
+				'restored wallet imported the actual on-chain payout without new signing',
+				async () =>
+					publisher.importedPayouts.has(payout) &&
+					(await balance(publisher, id)) === expectedWalletUnits[closer],
+				600000
+			);
+			console.log(
+				JSON.stringify({
+					owner: closer,
+					importedAfterPayout: payout,
+					commitment: closeTxid
+				})
+			);
+		}
 		for (const owner of owners)
 			owner.step('waiting for confirmed asset payout');
 		await waitFor(
 			'both confirmed payouts reached their original owners',
 			async () => {
-				await mine();
+				await mine(held ? 6 : 1);
 				for (const o of owners)
 					if ((await balance(o, id)) !== expectedWalletUnits[o.role])
 						return false;
@@ -830,6 +1128,13 @@ async function scenario(closer: Role) {
 		);
 		const recovered = new Map<Role, { txid: string; vout: number }[]>();
 		for (const o of owners) {
+			if (recovery) {
+				assert.equal(o.node.getInfo().peerCount, 0);
+				assert(
+					o.recoveredParents.has(closeTxid),
+					'Expected the private recovery host to return this confirmed payout'
+				);
+			}
 			o.step('verifying recovered asset history with tapd');
 			recovered.set(
 				o.role,
@@ -840,7 +1145,8 @@ async function scenario(closer: Role) {
 					closeTxid,
 					o === publisher ? publisher.payoutDelay : 1,
 					currentUnits[o.role],
-					generations
+					generations,
+					held
 				)
 			);
 		}
@@ -904,7 +1210,24 @@ async function main() {
 		throw Error('Engine does not expose the asset splice SDK entry');
 	if (process.argv.includes('--check')) return;
 	await configureTapd();
-	for (const closer of roles) await scenario(closer);
+	const htlcCase = process.env.LIGHTNING_REGTEST_ASSET_RECOVERY_HTLCS;
+	if (recovery && htlcCase && htlcCase !== '0') {
+		assert(
+			['1', 'success', 'timeout'].includes(htlcCase),
+			'Unknown HTLC recovery case'
+		);
+		if (htlcCase !== 'timeout')
+			await scenario('acceptor', 'parent', new NativeRecoveryHtlc('acceptor'));
+		if (htlcCase !== 'success')
+			await scenario(
+				'initiator',
+				'candidate',
+				new NativeRecoveryHtlc('initiator')
+			);
+	} else if (recovery) {
+		for (const branch of ['parent', 'candidate'] as const)
+			for (const closer of roles) await scenario(closer, branch);
+	} else for (const closer of roles) await scenario(closer);
 }
 if (require.main === module)
 	main().catch((error) => {

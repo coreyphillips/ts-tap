@@ -11,7 +11,8 @@ import {
 	type IAssetOpenExit,
 	type IOpeningCandidate,
 	type IAuxiliaryDualFunding,
-	type IAssetOpeningPayout
+	type IAssetOpeningPayout,
+	type IAssetOpeningHtlcPayout
 } from './lightning-engine';
 import type {
 	AssetLightningWallet,
@@ -40,9 +41,20 @@ import {
 	type Proposal,
 	type LocalPlan
 } from './lightning-dual-funding-data';
+import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import { createProposal } from './lightning-dual-proposal';
-import { signViews, verifyViews } from './lightning-dual-exits';
+import {
+	openingExitEvidence,
+	signViews,
+	verifyViews
+} from './lightning-dual-exits';
 import { PayoutWallet } from './lightning-dual-payout';
+import {
+	dualRecoveryPrefix,
+	originalDualRecoveryLocator,
+	type DualRecoveryLocator,
+	readDualRecoveryLocator
+} from './lightning-dual-backup';
 import {
 	checkCurrent,
 	localSplice,
@@ -155,14 +167,29 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	): Promise<void> {
 		return retainWalletUpdate(this.store, round, members);
 	}
+	private recoveryOnly(): boolean {
+		return this.store.transaction(
+			(tx) =>
+				tx.get('tap/channel/v1/restored') !== undefined &&
+				tx.keys(dualRecoveryPrefix).length !== 0
+		);
+	}
+
 	contribution(
 		peer: string,
 		initiator: boolean,
 		sats: bigint
 	): bigint | undefined {
-		return this.policy.contribution(peer, initiator, sats);
+		return this.recoveryOnly()
+			? undefined
+			: this.policy.contribution(peer, initiator, sats);
 	}
-	propose(ctx: IAssetOpenContext): Promise<Buffer> {
+	async propose(ctx: IAssetOpenContext): Promise<Buffer> {
+		if (this.recoveryOnly())
+			refuse(
+				BeignetLightningErrorCode.Recovery,
+				'A restored payout wallet cannot open a channel'
+			);
 		return createProposal(this.wallet, this.store, this.policy, ctx);
 	}
 	signSpliceExits(
@@ -224,13 +251,28 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			prevouts
 		);
 	}
-	verifySpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+	private requireFundingLifecycle(channelId: string): void {
+		const restored = this.store.transaction(
+			(tx) =>
+				tx.get('tap/channel/v1/restored') !== undefined &&
+				tx.get(dualRecoveryPrefix + channelId) !== undefined
+		);
+		if (restored)
+			refuse(
+				BeignetLightningErrorCode.Recovery,
+				'A restored payout locator cannot confirm or adopt channel funding'
+			);
+	}
+	async verifySpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+		this.requireFundingLifecycle(ctx.channelId);
 		return verifyWalletSpliceFunding(this.wallet, this.store, ctx);
 	}
-	confirmSpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+	async confirmSpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+		this.requireFundingLifecycle(ctx.channelId);
 		return confirmWalletSpliceFunding(this.wallet, this.store, ctx);
 	}
-	retractSpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+	async retractSpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
+		this.requireFundingLifecycle(ctx.channelId);
 		return retractWalletSpliceFunding(this.wallet, this.store, ctx);
 	}
 	spliceContribution(source: WalletSpliceContext): bigint {
@@ -304,6 +346,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		const id = hex(ctx.attempt),
 			local = this.local(id),
 			pair = checkedPair(ctx, raws, local);
+		if (local.walletGeneration !== ctx.walletGeneration)
+			throw Error('Opening profile differs from its original admission');
 		const key = normalized(
 			scripts().createTaprootFundingScript(
 				ctx.open.fundingPubkey,
@@ -477,9 +521,11 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	} {
 		const id = hex(ctx.opening.attempt),
 			raw = stored<string>(this.store, 'paired/' + id),
+			local = this.local(id),
 			f = this.checkedCandidate(id, ctx.candidate);
 		if (
 			!raw ||
+			local.walletGeneration !== ctx.opening.walletGeneration ||
 			f.proofs !== bytes(ctx.funding.fundingProofs) ||
 			f.transaction !== bytes(ctx.funding.transaction) ||
 			f.root !== hex(ctx.funding.fundingRoot) ||
@@ -490,7 +536,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		return {
 			id,
 			pair: unpack<AssetOpenPair<Proposal>>(unbytes(raw)),
-			local: this.local(id)
+			local
 		};
 	}
 	async signExits(ctx: IAssetOpenExitContext): Promise<Buffer> {
@@ -512,7 +558,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		const result = verifyViews(ctx, pair, sigs);
 		keep(this.store, 'exits/' + id, pack(result));
 		keep(this.store, 'channel/' + ctx.candidate.channelId, unhex(id, 32));
-		return result;
+		return openingExitEvidence(result);
 	}
 	async signFunding(
 		c: IOpeningCandidate,
@@ -630,6 +676,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		});
 	}
 	async confirmFunding(c: IOpeningCandidate, raw: Buffer): Promise<void> {
+		this.requireFundingLifecycle(c.channelId);
 		const { id, files } = fundingFiles(raw),
 			local = this.local(id),
 			f = this.checkedCandidate(id, c);
@@ -707,6 +754,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		await this.wallet.anchor.releaseFunding?.(reservation(id));
 	}
 	async retractFunding(c: IOpeningCandidate): Promise<void> {
+		this.requireFundingLifecycle(c.channelId);
 		const attempt = stored<string>(this.store, 'channel/' + c.channelId);
 		if (!attempt) throw Error('No admitted dual funding for this channel');
 		this.checkedCandidate(hex(unbytes(attempt)), c);
@@ -718,7 +766,77 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 					spentExternally: true
 				});
 	}
+	private recoveryOwner(channelId: string): DualRecoveryLocator {
+		const owner = this.store.transaction((tx) => {
+			const restored =
+				tx.get('tap/channel/v1/restored') !== undefined &&
+				tx.get(dualRecoveryPrefix + channelId);
+			return restored
+				? readDualRecoveryLocator(channelId, restored)
+				: originalDualRecoveryLocator(tx, channelId);
+		});
+		if (!owner || owner.walletGeneration !== 5)
+			throw Error('Missing an enrolled terminal payout locator');
+		return owner;
+	}
+	outputRecoveryReceipt(
+		channelId: string,
+		parentTxid: string,
+		outputIndex: number,
+		payout: Transaction
+	): Buffer | undefined {
+		this.recoveryOwner(channelId);
+		return this.payouts.outputRecoveryReceipt(
+			channelId,
+			parentTxid,
+			outputIndex,
+			payout
+		);
+	}
+	async restoreOutputReceipt(
+		channelId: string,
+		parentTxid: string,
+		outputIndex: number,
+		payout: Transaction,
+		receipt: Buffer
+	): Promise<void> {
+		return this.payouts.restoreOutputReceipt(
+			this.recoveryOwner(channelId),
+			parentTxid,
+			outputIndex,
+			payout,
+			receipt
+		);
+	}
+	async recoverHtlc(ctx: IAssetOpeningHtlcPayout): Promise<Transaction | null> {
+		const owner = this.recoveryOwner(ctx.candidate.channelId);
+		return this.payouts.recoverHtlc(ctx, owner);
+	}
+
 	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null> {
+		const restored = this.store.transaction((tx) =>
+			tx.get('tap/channel/v1/restored') === undefined
+				? undefined
+				: tx.get(dualRecoveryPrefix + ctx.candidate.channelId)
+		);
+		if (restored !== undefined)
+			return this.payouts.recoverConfirmed(
+				ctx,
+				readDualRecoveryLocator(ctx.candidate.channelId, restored)
+			);
+		const payoutOwner = (id: string) => {
+			const owner = this.local(id);
+			if ((owner.walletGeneration === 5) !== (ctx.walletGeneration === 5))
+				throw Error('Payout profile differs from the admitted channel');
+			if (owner.walletGeneration !== 5) return owner;
+			const pair = unpack<AssetOpenPair<Proposal>>(
+				unbytes(stored<string>(this.store, 'paired/' + id)!)
+			);
+			return {
+				...owner,
+				peerPayoutKey: pair[owner.owner === 'initiator' ? 1 : 0].payoutKey
+			};
+		};
 		if (ctx.update) {
 			if (ctx.splice || (ctx.holder !== 'local' && ctx.holder !== 'remote'))
 				throw Error('Ambiguous updated payout holder');
@@ -728,9 +846,9 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 				ptr = stored<string>(this.store, 'channel/' + channelId);
 			if (!ptr) throw Error('Missing original update payout device');
 			const id = hex(unbytes(ptr)),
-				owner = this.local(id);
+				owner = payoutOwner(id);
 			this.checkedCandidate(id, ctx.candidate);
-			if (owner.walletGeneration !== 4)
+			if (owner.walletGeneration !== 4 && owner.walletGeneration !== 5)
 				throw Error('Updated payout requires the enrolled original wallet');
 			const m = loadWalletUpdateReceipt(
 				this.store,
@@ -750,13 +868,14 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			)
 				throw Error('Observed updated payout differs from the retained holder');
 			const c = tapchannelmsg.decodeCommitment(ctx.exitProofs),
-				payouts = mine ? c.localAssets : c.remoteAssets;
+				payouts = mine || ctx.revocation ? c.localAssets : c.remoteAssets;
 			if (
 				!payouts.length ||
 				payouts.some(
 					(p) =>
 						p.proof.inclusionProof.outputIndex !== ctx.outputIndex ||
-						!p.proof.asset.scriptKey.equals(ownedScript(owner.payout))
+						(owner.walletGeneration !== 5 &&
+							!p.proof.asset.scriptKey.equals(ownedScript(owner.payout)))
 				)
 			)
 				throw Error('Updated output has no matching local payout');
@@ -785,8 +904,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			if (!pointer) throw Error('Missing original splice payout owner');
 			const openingId = hex(unbytes(pointer));
 			this.checkedCandidate(openingId, ctx.candidate);
-			const owner = this.local(openingId);
-			if (owner.walletGeneration !== 4)
+			const owner = payoutOwner(openingId);
+			if (owner.walletGeneration !== 4 && owner.walletGeneration !== 5)
 				throw Error('Splice payout requires its enrolled wallet');
 			const receipt = loadWalletSpliceExits(this.store, channelId, finalDigest);
 			const b = receipt[generation];
@@ -795,8 +914,9 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 				receipt.stateNumber !== stateNumber ||
 				b.fundingTxid !== fundingTxid ||
 				b.outputIndex !== fundingOutputIndex ||
-				(local ? b.localRecovery : b.remoteRecovery).ownedOutputIndex !==
-					ctx.outputIndex ||
+				(!ctx.revocation &&
+					(local ? b.localRecovery : b.remoteRecovery).ownedOutputIndex !==
+						ctx.outputIndex) ||
 				(local ? b.localProofs : b.remoteProofs) !== hex(ctx.exitProofs) ||
 				Transaction.fromHex(
 					local ? b.localCommitment : b.remoteCommitment
@@ -829,7 +949,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			].proofs !== hex(ctx.exitProofs)
 		)
 			throw Error('Unexpected payout commitment');
-		return this.payouts.recover(ctx, this.local(id));
+		return this.payouts.recover(ctx, payoutOwner(id));
 	}
 	close(): void {
 		this.payouts.close();

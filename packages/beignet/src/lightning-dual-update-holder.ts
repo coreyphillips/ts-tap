@@ -1,4 +1,5 @@
 import { Transaction } from 'bitcoinjs-lib';
+import { delayedAssetPayout } from './lightning-dual-revocation';
 import { proof, tapchannel, tapchannelmsg, tapsend, tapscript } from 'ts-tap';
 import {
 	native,
@@ -32,7 +33,7 @@ type HtlcTree = Tree & {
 	timeout: ITaprootLeafSpend;
 };
 type Format = 'final' | { finalLeaf: { script: Buffer; leafVersion?: number } };
-interface UpdateScripts {
+export interface UpdateScripts {
 	buildTaprootOfferedHtlcOutput(
 		r: Buffer,
 		l: Buffer,
@@ -158,7 +159,8 @@ export function updateRequest(
 			amount &&
 			payoutValue(
 				out.value,
-				Math.ceil(r.terms.commitmentFeeratePerKw / 250)
+				Math.ceil(r.terms.commitmentFeeratePerKw / 250),
+				r.walletGeneration === 5 && type === tapsend.AllocationType.ToLocal
 			) === null
 		)
 			throw Error('Asset output cannot pay the agreed recovery fee and dust');
@@ -176,7 +178,24 @@ export function updateRequest(
 			sortTaprootKeyBytes: Buffer.from(out.script.subarray(2)),
 			htlcIndex: id,
 			sortCltv: cltv,
-			...(scriptKey && { genScriptKey: () => ({ pubKey: scriptKey }) })
+			...(scriptKey && {
+				genScriptKey: (assetId: Buffer) => ({
+					pubKey:
+						r.walletGeneration === 5 && type === tapsend.AllocationType.ToLocal
+							? delayedAssetPayout(
+									{
+										channelId: r.channelId,
+										fundingTxid: funding.getId(),
+										fundingOutputIndex: m.funding.fundingOutputIndex,
+										stateNumber: String(r.stateNumber),
+										revocationPubkey: k.revocationPubkey
+									},
+									assetId,
+									scriptKey
+								).scriptKey
+							: scriptKey
+				})
+			})
 		});
 	};
 	const remotePayment = unhex(

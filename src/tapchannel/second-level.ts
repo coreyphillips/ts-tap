@@ -135,41 +135,54 @@ export const finalizeSecondLevelHtlc = (
 	block: AnchorBlock,
 	noAssetAllocations: readonly Allocation[] = []
 ): Proof[] => {
-	const { packets, allocation, outputCommitments } = prepared;
-	const point = packets[0]?.inputs[0]?.prevId.outPoint;
+	const point = prepared.packets[0]?.inputs[0]?.prevId.outPoint;
+	const matches = tx.txIn.flatMap((input, i) =>
+		point &&
+		input.prevOut.hash.equals(point.hash) &&
+		input.prevOut.index === point.index
+			? [i]
+			: []
+	);
+	const index = matches[0],
+		pairedOutput = tx.txOut[index];
 	if (
 		!point ||
-		!tx.txIn.some(
-			(input) =>
-				input.prevOut.hash.equals(point.hash) &&
-				input.prevOut.index === point.index
-		) ||
-		!tx.txOut[0] ||
-		tx.txOut[0].value !== allocation.btcAmount ||
-		!tx.txOut[0].pkScript.equals(allocationFinalPkScript(allocation))
+		matches.length !== 1 ||
+		!pairedOutput ||
+		pairedOutput.value !== prepared.allocation.btcAmount ||
+		!pairedOutput.pkScript.equals(allocationFinalPkScript(prepared.allocation))
 	)
 		throw new TapError(
 			TapchannelErrorCode.InvalidOutput,
 			'second-level transaction differs from its negotiated outputs'
 		);
+	// A SIGHASH_SINGLE pair may move together when a sponsor adds inputs and outputs.
+	const allocation = { ...prepared.allocation, outputIndex: index };
+	const packets = prepared.packets.map((packet) => ({
+		...packet,
+		outputs: packet.outputs.map((o) => ({ ...o, anchorOutputIndex: index }))
+	}));
+	const outputCommitments = new Map([
+		[index, prepared.outputCommitments.get(prepared.allocation.outputIndex)!]
+	]);
 	for (const packet of packets) validatePacketWitnesses(packet);
 	const template: AnchorTemplate = {
 		tx,
 		inputs: [{ prevOut: point, anchor: packets[0].inputs[0].anchor }],
-		outputs: [
-			{
-				internalKey: allocation.internalKey,
-				bip32Derivation: [],
-				trBip32Derivation: [],
-				tapscriptSibling: allocationTapscriptSibling(allocation)
-			}
-		]
+		outputs: []
+	};
+	template.outputs[index] = {
+		internalKey: allocation.internalKey,
+		bip32Derivation: [],
+		trBip32Derivation: [],
+		tapscriptSibling: allocationTapscriptSibling(allocation)
 	};
 	for (const extra of noAssetAllocations) {
 		const output = tx.txOut[extra.outputIndex];
 		if (
 			extra.type !== AllocationType.NoAssets ||
-			extra.outputIndex === 0 ||
+			extra.outputIndex === index ||
+			template.outputs[extra.outputIndex] !== undefined ||
 			!output ||
 			output.value !== extra.btcAmount ||
 			!output.pkScript.equals(allocationFinalPkScript(extra))

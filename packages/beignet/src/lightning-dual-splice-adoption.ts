@@ -105,7 +105,10 @@ async function verified(
 	const opened = stored<string>(store, 'channel/' + c.channelId);
 	const admission =
 		opened && stored<LocalPlan>(store, 'local/' + hex(unbytes(opened)));
-	if (!admission || admission.walletGeneration !== 4)
+	if (
+		!admission ||
+		(admission.walletGeneration !== 4 && admission.walletGeneration !== 5)
+	)
 		throw Error('Missing original generation four wallet admission');
 	const receipt = loadWalletSpliceExits(store, c.channelId, c.finalDigest);
 	const branch = receipt.candidate,

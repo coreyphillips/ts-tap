@@ -12,9 +12,25 @@ import {
 	ownedScript,
 	payoutValue,
 	point,
+	unhex,
 	type LocalPlan
 } from './lightning-dual-funding-data';
-import type { IAssetOpeningPayout } from './lightning-engine';
+import {
+	payoutReceiptBytes,
+	payoutReceiptKey,
+	readPayoutReceipt,
+	verifyPayoutReceipt
+} from './lightning-dual-payout-receipt';
+import { confirmedPayoutHistories } from './lightning-dual-payout-history';
+import { delayedAssetPayout } from './lightning-dual-revocation';
+import type { DualRecoveryLocator } from './lightning-dual-backup';
+import { recoverHtlcPayout } from './lightning-dual-htlc-payout';
+import { copyUpdateData } from './lightning-dual-update';
+import type {
+	IAssetOpeningPayout,
+	IAssetOpeningHtlcPayout,
+	WalletFundingHop
+} from './lightning-engine';
 import type {
 	AssetLightningStartOptions,
 	AssetLightningWallet
@@ -26,7 +42,16 @@ export interface WalletPayoutFunding {
 	minimumDepth: number;
 	proofAttempt: string;
 }
-interface PendingPayout {
+type PayoutOwner = Pick<
+	LocalPlan,
+	'channelId' | 'payout' | 'walletGeneration'
+> & {
+	proposal?: Pick<LocalPlan['proposal'], 'attempt'>;
+	peerPayoutKey?: string;
+};
+
+export interface PendingPayout {
+	fundingLineage?: readonly WalletFundingHop[];
 	transaction: string;
 	files: string[];
 	script: tapgarden.KeyRecord;
@@ -34,15 +59,20 @@ interface PendingPayout {
 	confirmed?: { height: number; header: string };
 }
 const prefix = 'dual-opening/payout/';
-const keyFor = (ctx: IAssetOpeningPayout) =>
-	prefix + ctx.candidate.channelId + '/' + ctx.parent.getId();
-const decode = (raw: string) => JSON.parse(raw) as PendingPayout;
+const keyFor = (ctx: IAssetOpeningPayout): string =>
+	prefix +
+	ctx.candidate.channelId +
+	'/' +
+	ctx.parent.getId() +
+	(ctx.walletGeneration === 5 ? '/' + ctx.outputIndex : '');
+const decode = (raw: string): PendingPayout => JSON.parse(raw) as PendingPayout;
 const delayLimit = 65535;
 
 export class PayoutWallet {
 	private timer?: ReturnType<typeof setInterval>;
 	private running = false;
 	private closed = false;
+	private readonly confirmations = new Map<string, Promise<void>>();
 	private readonly signing = new Map<string, Promise<Transaction | null>>();
 	constructor(
 		private readonly wallet: AssetLightningWallet,
@@ -58,6 +88,120 @@ export class PayoutWallet {
 	close(): void {
 		this.closed = true;
 		clearInterval(this.timer);
+	}
+
+	async recoverHtlc(
+		source: IAssetOpeningHtlcPayout,
+		owner: DualRecoveryLocator
+	): Promise<Transaction | null> {
+		if (this.closed) throw Error('Asset payout wallet stopped');
+		const ctx = copyUpdateData(source);
+		const key =
+			'htlc/' +
+			owner.channelId +
+			'/' +
+			ctx.parent.getId() +
+			'/' +
+			ctx.outputIndex;
+		const run = (): Promise<Transaction> =>
+			recoverHtlcPayout(
+				this.wallet,
+				this.store,
+				ctx,
+				owner,
+				() => !this.closed
+			);
+		// The on-chain outpoint can earn one durable payout. Each caller still validates
+		// its own evidence and retries after an earlier failed attempt.
+		const active = this.signing.get(key);
+		const task = active ? active.then(run, run) : run();
+		this.signing.set(key, task);
+		try {
+			return await task;
+		} finally {
+			if (this.signing.get(key) === task) this.signing.delete(key);
+		}
+	}
+
+	outputRecoveryReceipt(
+		channelId: string,
+		parentTxid: string,
+		outputIndex: number,
+		payout: Transaction
+	): Buffer | undefined {
+		const key = payoutReceiptKey(channelId, parentTxid, outputIndex, payout);
+		const raw = this.store.transaction((tx) => tx.get(key));
+		if (!raw) return undefined;
+		const held = decode(raw);
+		if (held.transaction !== payout.toHex())
+			throw Error('Recovery receipt differs from the staged payout');
+		return payoutReceiptBytes(channelId, parentTxid, outputIndex, held);
+	}
+
+	async restoreOutputReceipt(
+		owner: DualRecoveryLocator,
+		parentTxid: string,
+		outputIndex: number,
+		transaction: Transaction,
+		raw: Buffer
+	): Promise<void> {
+		const payout = Transaction.fromBuffer(transaction.toBuffer());
+		const key = payoutReceiptKey(
+			owner.channelId,
+			parentTxid,
+			outputIndex,
+			payout
+		);
+		const receipt = Buffer.from(raw);
+		const held = readPayoutReceipt(
+			owner,
+			parentTxid,
+			outputIndex,
+			payout,
+			receipt
+		);
+		const prior = this.store.transaction((tx) => tx.get(key));
+		if (prior) {
+			const saved = decode(prior);
+			if (
+				!payoutReceiptBytes(
+					owner.channelId,
+					parentTxid,
+					outputIndex,
+					saved
+				).equals(receipt)
+			)
+				throw Error('Conflicting terminal payout recovery receipt');
+			if (saved.confirmed) {
+				await this.confirm(key);
+				if (
+					!this.closed &&
+					this.store.transaction((tx) => decode(tx.get(key)!).confirmed)
+				)
+					return;
+			}
+		}
+		await verifyPayoutReceipt(this.wallet, owner, payout, held);
+		if (this.closed) throw Error('Asset payout wallet stopped');
+		this.store.transaction((tx) => {
+			const old = tx.get(key);
+			if (
+				old &&
+				!payoutReceiptBytes(
+					owner.channelId,
+					parentTxid,
+					outputIndex,
+					decode(old)
+				).equals(receipt)
+			)
+				throw Error('Conflicting terminal payout recovery receipt');
+			if (!old) tx.put(key, JSON.stringify(held));
+		});
+		await this.confirm(key);
+		if (!this.store.transaction((tx) => decode(tx.get(key)!).confirmed))
+			throw Error(
+				'Terminal payout did not finish importing on the accepted chain'
+			);
 	}
 
 	private async check(): Promise<void> {
@@ -98,6 +242,17 @@ export class PayoutWallet {
 		});
 	}
 	private async confirm(key: string): Promise<void> {
+		const active = this.confirmations.get(key);
+		if (active) return active;
+		const task = this.confirmStored(key);
+		this.confirmations.set(key, task);
+		try {
+			await task;
+		} finally {
+			this.confirmations.delete(key);
+		}
+	}
+	private async confirmStored(key: string): Promise<void> {
 		const raw = this.store.transaction((tx) => tx.get(key));
 		if (!raw) return;
 		const held = decode(raw);
@@ -169,20 +324,65 @@ export class PayoutWallet {
 			);
 	}
 
+	/** A restored locator needs the original engine's scoped sweep signer and a mined exit. */
+	async recoverConfirmed(
+		ctx: IAssetOpeningPayout,
+		owner: DualRecoveryLocator
+	): Promise<Transaction | null> {
+		const opening = Transaction.fromHex(ctx.candidate.fundingTxHex);
+		const member = ctx.update ?? ctx.splice;
+		if (
+			this.wallet.network !== 'regtest' ||
+			(ctx.update && ctx.splice) ||
+			(ctx.holder !== 'local' && ctx.holder !== 'remote') ||
+			!opening.outs[ctx.candidate.fundingOutputIndex] ||
+			opening.getId() + ':' + ctx.candidate.fundingOutputIndex !==
+				owner.openingOutpoint ||
+			!(await this.wallet.keys.isLocalKey(
+				tapgarden.keyFromRecord(owner.payout)
+			))
+		)
+			throw Error('Unrecognized recovery opening or payout locator');
+		return this.recover(
+			ctx,
+			owner,
+			{
+				fundingTxid: member?.fundingTxid ?? opening.getId(),
+				fundingOutputIndex:
+					member?.fundingOutputIndex ?? ctx.candidate.fundingOutputIndex,
+				minimumDepth: 1,
+				proofAttempt: fundingFiles(ctx.fundingProofs).id
+			},
+			owner.openingOutpoint
+		);
+	}
+
 	async recover(
 		ctx: IAssetOpeningPayout,
-		local: LocalPlan,
-		selected?: WalletPayoutFunding
+		local: PayoutOwner,
+		selected?: WalletPayoutFunding,
+		restoredOpening?: string
 	): Promise<Transaction | null> {
 		ctx = {
 			...ctx,
 			candidate: { ...ctx.candidate },
-			parent: ctx.parent.clone(),
+			...(ctx.fundingLineage && {
+				fundingLineage: copyUpdateData(ctx.fundingLineage)
+			}),
+			parent: Transaction.fromBuffer(ctx.parent.toBuffer()),
+			...(ctx.virtualPayout && {
+				virtualPayout: {
+					...ctx.virtualPayout,
+					revocationPubkey: Buffer.from(ctx.virtualPayout.revocationPubkey)
+				}
+			}),
+			...(ctx.splice && { splice: { ...ctx.splice } }),
+			...(ctx.update && { update: { ...ctx.update } }),
 			fundingProofs: Buffer.from(ctx.fundingProofs ?? []),
 			exitProofs: Buffer.from(ctx.exitProofs ?? [])
 		};
 		const { parent, candidate } = ctx;
-		if (!!(ctx.splice || ctx.update) !== !!selected)
+		if (!restoredOpening && !!(ctx.splice || ctx.update) !== !!selected)
 			throw Error('Missing authenticated splice funding selection');
 		const source = selected
 			? { ...selected }
@@ -190,8 +390,30 @@ export class PayoutWallet {
 					fundingTxid: Transaction.fromHex(candidate.fundingTxHex).getId(),
 					fundingOutputIndex: candidate.fundingOutputIndex,
 					minimumDepth: candidate.minimumDepth,
-					proofAttempt: local.proposal?.attempt
+					proofAttempt: local.proposal?.attempt ?? ''
 				};
+		const scope = ctx.virtualPayout;
+		const gen5 = local.walletGeneration === 5;
+		const member = ctx.update ?? ctx.splice;
+		if (
+			(ctx.update && ctx.splice) ||
+			candidate.channelId !== local.channelId ||
+			(ctx.holder !== 'local' && ctx.holder !== 'remote') ||
+			gen5 !== (ctx.walletGeneration === 5) ||
+			gen5 !== !!scope ||
+			(ctx.revocation &&
+				(!gen5 ||
+					ctx.holder !== 'remote' ||
+					ctx.delay !== 0 ||
+					typeof ctx.revocation.signVirtual !== 'function' ||
+					!local.peerPayoutKey)) ||
+			(scope &&
+				(scope.channelId !== local.channelId ||
+					scope.fundingTxid !== source.fundingTxid ||
+					scope.fundingOutputIndex !== source.fundingOutputIndex ||
+					scope.stateNumber !== (member?.stateNumber ?? '0')))
+		)
+			throw Error('Invalid virtual payout authorization or funding scope');
 		if (
 			parent.ins.length !== 1 ||
 			!parent.ins[0].hash.equals(
@@ -208,7 +430,7 @@ export class PayoutWallet {
 			!Number.isSafeInteger(source.minimumDepth) ||
 			source.minimumDepth < 1 ||
 			!Number.isInteger(ctx.delay) ||
-			ctx.delay < 1 ||
+			ctx.delay < (ctx.revocation ? 0 : 1) ||
 			ctx.delay > delayLimit ||
 			!Number.isFinite(ctx.feeRate) ||
 			ctx.feeRate <= 0 ||
@@ -216,6 +438,10 @@ export class PayoutWallet {
 		)
 			throw Error('Invalid payout output, delay or fee rate');
 		const key = keyFor(ctx);
+		const verified =
+			restoredOpening || gen5
+				? await this.verifyPayout(ctx, local, source, restoredOpening)
+				: undefined;
 		const held = this.store.transaction((tx) => tx.get(key));
 		if (held) {
 			const tx = Transaction.fromHex(decode(held).transaction);
@@ -230,7 +456,7 @@ export class PayoutWallet {
 		}
 		const active = this.signing.get(key);
 		if (active) return active;
-		const task = this.build(ctx, local, key, source);
+		const task = this.build(ctx, local, key, source, verified);
 		this.signing.set(key, task);
 		try {
 			return await task;
@@ -239,15 +465,18 @@ export class PayoutWallet {
 		}
 	}
 
-	private async build(
+	private async verifyPayout(
 		ctx: IAssetOpeningPayout,
-		local: LocalPlan,
-		key: string,
-		source: WalletPayoutFunding
-	): Promise<Transaction | null> {
-		const { candidate, parent, outputIndex, feeRate, delay } = ctx;
-		const { id, files } = fundingFiles(ctx.fundingProofs);
-		if (id !== source.proofAttempt || candidate.channelId !== local.channelId)
+		local: PayoutOwner,
+		source: WalletPayoutFunding,
+		restoredOpening?: string
+	) {
+		const { candidate, parent, outputIndex } = ctx;
+		const { id: attempt, files } = fundingFiles(ctx.fundingProofs);
+		if (
+			attempt !== source.proofAttempt ||
+			candidate.channelId !== local.channelId
+		)
 			throw Error('Payout does not belong to the local opening');
 		const parentTx = proof.decodeTx(parent.toBuffer());
 		const block = await tapgarden.buriedBlock(this.wallet.chain, parentTx, 1);
@@ -257,7 +486,9 @@ export class PayoutWallet {
 			block
 		);
 		const selected = (
-			ctx.holder === 'local' ? verified.localAssets : verified.remoteAssets
+			ctx.holder === 'local' || ctx.revocation
+				? verified.localAssets
+				: verified.remoteAssets
 		).filter((o) => o.proof.inclusionProof.outputIndex === outputIndex);
 		if (
 			!selected.length ||
@@ -267,35 +498,61 @@ export class PayoutWallet {
 				selected.length
 		)
 			throw Error('Expected one signed payout per local issuance');
-		await tapgarden.refreshChainInclusion(
-			this.wallet.chain,
-			{ files },
-			source.minimumDepth
-		);
-		const histories = new Map<string, proof.File>();
-		const payoutKey = ownedScript(local.payout);
+		const payoutKey = ctx.revocation
+			? unhex(local.peerPayoutKey!, 33)
+			: ownedScript(local.payout);
+		const delayed = new Map<string, ReturnType<typeof delayedAssetPayout>>();
 		for (const out of selected) {
-			if (!out.proof.asset.scriptKey.equals(payoutKey))
+			const id = out.assetId.toString('hex');
+			const branch =
+				ctx.virtualPayout && (ctx.revocation || ctx.holder === 'local')
+					? delayedAssetPayout(ctx.virtualPayout, out.assetId, payoutKey)
+					: undefined;
+			if (branch) delayed.set(id, branch);
+			if (
+				!asset.assetId(out.proof.asset).equals(out.assetId) ||
+				!out.proof.asset.scriptKey.equals(branch?.scriptKey ?? payoutKey)
+			)
 				throw Error('Payout asset key belongs to a different wallet');
-			const history = files.find((f) => {
-				const p = proof.fileLastProof(f),
-					op = proof.proofOutPoint(p);
-				return (
-					op.hash.equals(parent.ins[0].hash) &&
-					op.index === source.fundingOutputIndex &&
-					asset.assetId(p.asset).equals(out.assetId)
-				);
-			});
-			if (!history) throw Error('Missing funding history for payout');
-			proof.appendProof(history, out.proof);
-			await proof.verifyFile(history, this.wallet.freighter.verifierContext());
-			histories.set(out.assetId.toString('hex'), history);
 		}
+		const histories = await confirmedPayoutHistories(
+			this.wallet,
+			files,
+			parent.ins[0],
+			selected,
+			// A confirmed close already spends the funding. An adoption threshold
+			// must not postpone an immediate on-chain remedy.
+			ctx.walletGeneration === 5 ? 1 : source.minimumDepth,
+			!!(restoredOpening || ctx.virtualPayout),
+			restoredOpening,
+			ctx.fundingLineage
+		);
+		return { selected, histories, payoutKey, delayed };
+	}
+
+	private async build(
+		ctx: IAssetOpeningPayout,
+		local: PayoutOwner,
+		key: string,
+		source: WalletPayoutFunding,
+		verified?: Awaited<ReturnType<PayoutWallet['verifyPayout']>>
+	): Promise<Transaction | null> {
+		const { parent, outputIndex, feeRate, delay } = ctx;
+		const { selected, histories, payoutKey, delayed } =
+			verified ?? (await this.verifyPayout(ctx, local, source));
+		if (
+			verified &&
+			!(await this.wallet.chain.isAnchorUnspent(
+				{ hash: parent.getHash(), index: outputIndex },
+				parent.outs[outputIndex].script
+			))
+		)
+			throw Error('Restored payout output is already spent');
 		const tx = new Transaction();
 		tx.version = 2;
 		tx.addInput(parent.getHash(), outputIndex, delay);
 		const original = parent.outs[outputIndex].value;
-		const value = payoutValue(original, feeRate);
+		const value = payoutValue(original, feeRate, !!ctx.revocation);
 		if (value === null) return null;
 		const destinationScript = tapgarden.keyRecord(
 			await this.wallet.keys.deriveNextKey(212)
@@ -317,14 +574,28 @@ export class PayoutWallet {
 		});
 		for (const packet of prepared.packets) {
 			if (packet.inputs.length !== 1) throw Error('Ambiguous payout input');
-			const request = tapchannel.virtualSigningRequest(packet, 0, payoutKey);
-			const signature = await this.wallet.keys.signVirtualTx({
-				key: tapgarden.keyFromRecord(local.payout),
-				sigHash: request.sigHash
-			});
-			tapchannel.setPacketWitnesses(packet, [
-				[tapchannel.signatureWitness(request, signature)]
-			]);
+			const assetId = packet.inputs[0].prevId.id.toString('hex');
+			const branch = delayed.get(assetId);
+			const index = ctx.revocation ? 1 : 0;
+			const leaf = branch?.tree.leaves[index];
+			const signingKey = ctx.revocation ? branch!.remedy : payoutKey;
+			const request = tapchannel.virtualSigningRequest(
+				packet,
+				0,
+				signingKey,
+				0,
+				leaf?.script
+			);
+			const signature = ctx.revocation
+				? ctx.revocation.signVirtual(assetId, request.sigHash)
+				: await this.wallet.keys.signVirtualTx({
+						key: tapgarden.keyFromRecord(local.payout),
+						sigHash: request.sigHash
+					});
+			const stack = [tapchannel.signatureWitness(request, signature)];
+			if (branch && leaf)
+				stack.push(leaf.script, branch.tree.controlBlocks[index]);
+			tapchannel.setPacketWitnesses(packet, [stack]);
 		}
 		const committed = tapchannel.commitAssetSweep(prepared);
 		tx.addOutput(committed.pkScript, value);
@@ -342,6 +613,7 @@ export class PayoutWallet {
 			proof.placeholderBlock(signed)
 		);
 		const pending: PendingPayout = {
+			...(ctx.fundingLineage?.length && { fundingLineage: ctx.fundingLineage }),
 			transaction: tx.toHex(),
 			script: destinationScript,
 			anchor: destinationAnchor,

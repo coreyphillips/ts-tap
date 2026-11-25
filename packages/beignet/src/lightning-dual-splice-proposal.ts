@@ -37,7 +37,7 @@ export interface WalletSpliceParentView {
 	priorDigest?: Buffer;
 	oldOutpoint: asset.OutPoint;
 	stateNumber: bigint;
-	walletGeneration: 4;
+	walletGeneration: 4 | 5;
 }
 export interface WalletSpliceContext extends WalletSpliceParentView {
 	channelId: string;
@@ -124,7 +124,8 @@ function sameSpliceParent(
 	expected: WalletSpliceParentView
 ): boolean {
 	return (
-		view?.walletGeneration === 4 &&
+		view !== undefined &&
+		view.walletGeneration === expected.walletGeneration &&
 		view.stateNumber === expected.stateNumber &&
 		view.oldOutpoint.index === expected.oldOutpoint.index &&
 		view.oldOutpoint.hash.equals(expected.oldOutpoint.hash) &&
@@ -219,15 +220,15 @@ export function checkCurrent(
 		pointer && stored<LocalPlan>(store, 'local/' + hex(unbytes(pointer)));
 	if (
 		!local ||
-		local.walletGeneration !== 4 ||
+		(local.walletGeneration !== 4 && local.walletGeneration !== 5) ||
 		local.peer !== ctx.peer ||
 		local.channelId !== ctx.channelId
 	)
 		throw Error(
-			'Splice requires an admitted generation 4 opening on this device'
+			'Splice requires an admitted generation 4 or 5 opening on this device'
 		);
 	if (
-		ctx.walletGeneration !== 4 ||
+		ctx.walletGeneration !== local.walletGeneration ||
 		typeof ctx.stateNumber !== 'bigint' ||
 		ctx.stateNumber < 0n ||
 		ctx.stateNumber >= 1n << 48n ||
@@ -366,7 +367,7 @@ export async function proposeWalletSplice(
 			oldOutpoint: policyCtx.oldOutpoint,
 			stateNumber: ctx.stateNumber,
 			...(ctx.priorDigest && { priorDigest: Buffer.from(ctx.priorDigest) }),
-			walletGeneration: 4,
+			walletGeneration: ctx.walletGeneration,
 			isInitiator: ctx.isInitiator,
 			role: owner
 		});

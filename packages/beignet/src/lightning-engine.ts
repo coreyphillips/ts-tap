@@ -566,7 +566,7 @@ export interface IDualOpeningMessage {
 }
 export interface IAssetOpenContext {
 	/** Original local wallet generation, read by the engine at enrollment. */
-	walletGeneration?: 4;
+	walletGeneration?: 4 | 5;
 	peer: string;
 	isInitiator: boolean;
 	channelId: Buffer;
@@ -632,11 +632,23 @@ export interface IAssetOpenExitContext {
 	remote: IOpeningView;
 }
 export interface IAssetOpenExit {
+	payoutRevocationKey?: string;
 	toLocal?: { script: string; leafVersion?: number };
 	toRemote?: { script: string; leafVersion?: number };
 	proofs: string;
 }
+export interface WalletFundingHop {
+	parentTxid: string;
+	parentOutputIndex: number;
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	fundingTxHex: string;
+}
 export interface IAssetOpeningPayout {
+	fundingLineage?: readonly WalletFundingHop[];
+	walletGeneration?: 4 | 5;
+	virtualPayout?: AssetPayoutScope;
+	revocation?: { signVirtual(assetIdHex: string, digest: Buffer): Buffer };
 	update?: {
 		roundDigest: string;
 		stateNumber: string;
@@ -663,8 +675,67 @@ export interface IAssetOpeningPayout {
 		prevTxs: readonly bitcoin.Transaction[]
 	): Buffer[];
 }
+export interface AssetPayoutScope {
+	channelId: string;
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	stateNumber: string;
+	revocationPubkey: Buffer;
+}
+export function assetPayoutRevocationKey(
+	scope: AssetPayoutScope,
+	assetId: string
+): Buffer {
+	const api = native.channel as typeof native.channel & {
+		assetPayoutRevocationKey?(scope: AssetPayoutScope, assetId: string): Buffer;
+	};
+	if (!api.assetPayoutRevocationKey)
+		throw Error('Engine lacks the asset payout revocation derivation');
+	return api.assetPayoutRevocationKey(scope, assetId);
+}
+export interface IAssetOpeningHtlcPayout {
+	fundingLineage?: readonly WalletFundingHop[];
+	walletGeneration: 5;
+	candidate: IOpeningCandidate;
+	virtualPayout: AssetPayoutScope;
+	fundingProofs: Buffer;
+	exitProofs: Buffer;
+	commitment: bitcoin.Transaction;
+	parent: bitcoin.Transaction;
+	holder: 'local' | 'remote';
+	commitmentOutputIndex: number;
+	outputIndex: number;
+	kind: Exclude<
+		IAuxiliarySweepInput['kind'],
+		'to_local_delayed' | 'to_local_revocation' | 'to_remote'
+	>;
+	htlc: import('./lightning-dual-update-types').UpdateHtlc;
+	keys: ICommitmentKeys;
+	toSelfDelay: number;
+	preimage?: Buffer;
+	peerHtlcSignatures?: Buffer;
+	childSignatureIndex: number;
+	secondLevelTemplate: bitcoin.Transaction;
+	transaction: bitcoin.Transaction;
+	signSweep(tx: bitcoin.Transaction): Buffer[];
+	signVirtual(spend: {
+		assetId: string;
+		stage: 'commitment' | 'second-level';
+		inputRoot: Buffer;
+		outputRoot: Buffer;
+		lockTime: number;
+		sequence: number;
+	}): Buffer;
+}
+
 export interface IAuxiliaryDualFunding {
 	version: 1;
+	assetSpliceRecoveryVersion?: 1;
+	outputRecoveryReceipt?: import('./lightning-dual-funding').DualFundingWallet['outputRecoveryReceipt'];
+	restoreOutputReceipt?: import('./lightning-dual-funding').DualFundingWallet['restoreOutputReceipt'];
+	recoverHtlc?(
+		ctx: IAssetOpeningHtlcPayout
+	): Promise<bitcoin.Transaction | null>;
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

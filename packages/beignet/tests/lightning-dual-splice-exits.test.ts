@@ -31,6 +31,8 @@ import { base, view } from './lightning-dual-update-fixture';
 import type { UpdateRound } from '../src/lightning-dual-update-types';
 import { loadWalletUpdateReceipt } from '../src/lightning-dual-update';
 import { openingFixture } from './lightning-dual-splice-fixture';
+import { assetLightningBackup } from '../src/lightning-backup';
+import { recoverFromSpliceBackups } from './lightning-dual-backup-fixture';
 
 const tuple = <T>(v: T[]): AssetOpenPair<T> => [v[0], v[1]];
 const payments: AssetOpenPair<Buffer> = [pub(35), pub(36)];
@@ -118,13 +120,21 @@ describe('splice commitment proof retention', function () {
 		'bitcoin',
 		'deposit',
 		'withdrawal',
-		'interrupted reorg'
+		'interrupted reorg',
+		'deposit with restored wallets',
+		'withdrawal with restored wallets'
 	] as const)
 		it(
 			'retains, adopts and retracts all four verified commitments on both devices for ' +
 				scenario,
 			async function () {
-				const mode = scenario === 'interrupted reorg' ? 'withdrawal' : scenario;
+				const mode =
+					scenario === 'deposit with restored wallets'
+						? 'deposit'
+						: scenario === 'interrupted reorg' ||
+							  scenario === 'withdrawal with restored wallets'
+							? 'withdrawal'
+							: scenario;
 				if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
 				const opened = await openingFixture({
 					fundingInternalKey: fundingInternal(oldKeys),
@@ -146,6 +156,7 @@ describe('splice commitment proof retention', function () {
 					opened.device(1, 4)
 				]);
 				await Promise.all(devices.map((d) => d.importConfirmed(true)));
+				const beforeSplice = devices.map((d) => assetLightningBackup(d.store));
 				const extra: proof.MsgTx = {
 					version: 2,
 					lockTime: 0,
@@ -870,6 +881,25 @@ describe('splice commitment proof retention', function () {
 					states.push(state);
 				}
 				if (scenario === 'interrupted reorg') return;
+				if (
+					scenario === 'deposit with restored wallets' ||
+					scenario === 'withdrawal with restored wallets'
+				) {
+					const afterSplice = devices.map((d) => assetLightningBackup(d.store));
+					const receipts = devices.map((d) =>
+						loadWalletSpliceExits(d.store, d.local.channelId, hex(finalDigest))
+					);
+					await recoverFromSpliceBackups(
+						opened,
+						devices,
+						mode === 'deposit'
+							? [beforeSplice[0], afterSplice[1]]
+							: [afterSplice[0], beforeSplice[1]],
+						receipts,
+						[mode === 'deposit' ? 480n : 360n, 250n]
+					);
+					return;
+				}
 				const nextRaw = tuple(
 					await Promise.all(
 						wallet.map((p, i) => p.proposeSplice(nextContexts[i]))

@@ -203,6 +203,15 @@ export const createAssetLightningHost = <F = unknown>(
 			BeignetLightningErrorCode.Unsupported,
 			'Asset splicing requires the assetSplice:v1 engine surface'
 		);
+	if (
+		dualPolicy?.assetSpliceRecovery &&
+		(!dualPolicy.selectSplice ||
+			!engineApi()?.surfaces.includes('assetSpliceRecovery:v1'))
+	)
+		refuse(
+			BeignetLightningErrorCode.Unsupported,
+			'Revocable asset payouts require an enrolled splice policy and the assetSpliceRecovery:v1 engine surface'
+		);
 	if (dualPolicy) openingScripts();
 	if (
 		dualPolicy &&
@@ -218,6 +227,17 @@ export const createAssetLightningHost = <F = unknown>(
 	const dualHook: IAuxiliaryDualFunding | undefined = dualPolicy
 		? {
 				version: 1,
+				...(dualPolicy.assetSpliceRecovery && {
+					assetSpliceRecoveryVersion: 1,
+					outputRecoveryReceipt: (
+						...args: Parameters<DualFundingWallet['outputRecoveryReceipt']>
+					) => running().outputRecoveryReceipt(...args),
+					restoreOutputReceipt: (
+						...args: Parameters<DualFundingWallet['restoreOutputReceipt']>
+					) => running().restoreOutputReceipt(...args),
+					recoverHtlc: (ctx: Parameters<DualFundingWallet['recoverHtlc']>[0]) =>
+						running().recoverHtlc(ctx)
+				}),
 				...(dualPolicy.selectSplice
 					? {
 							signAssetUpdateViews: (

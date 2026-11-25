@@ -1,4 +1,5 @@
 import * as ecc from '@bitcoinerlab/secp256k1';
+import { delayedAssetPayout } from './lightning-dual-revocation';
 import {
 	asset,
 	lightning,
@@ -38,7 +39,8 @@ export async function verifyExitShares(
 	exit: IAssetOpenExit,
 	participants: readonly Pick<Proposal, 'assets' | 'payoutKey'>[],
 	snapshots: ReadonlyMap<string, proof.AssetSnapshot>,
-	context: proof.VerifierContext
+	context: proof.VerifierContext,
+	channelId?: string
 ): Promise<proof.MsgTx> {
 	const commitment = tapchannelmsg.decodeCommitment(unhex(exit.proofs));
 	if (
@@ -75,13 +77,29 @@ export async function verifyExitShares(
 		for (const output of outputs[i]) {
 			const id = hex(output.assetId);
 			const previous = snapshots.get(id);
+			const originalKey = unhex(p.payoutKey, 33);
+			const prevout = commitmentTx.txIn[0].prevOut;
+			const expectedKey =
+				channelId && i === 0
+					? delayedAssetPayout(
+							{
+								channelId,
+								stateNumber: '0',
+								fundingTxid: hex(Buffer.from(prevout.hash).reverse()),
+								fundingOutputIndex: prevout.index,
+								revocationPubkey: unhex(exit.payoutRevocationKey!, 33)
+							},
+							output.assetId,
+							originalKey
+						).scriptKey
+					: originalKey;
 			if (
 				!previous ||
 				!proof.txid(output.proof.anchorTx).equals(txid) ||
 				agreed.get(id) !== output.amount ||
 				output.proof.asset.amount !== output.amount ||
 				!asset.assetId(output.proof.asset).equals(output.assetId) ||
-				hex(output.proof.asset.scriptKey) !== p.payoutKey
+				!output.proof.asset.scriptKey.equals(expectedKey)
 			)
 				throw Error(
 					'Signed opening exit differs from the agreed owner and issuance'
@@ -254,7 +272,8 @@ export async function loadOpeningSpliceParent(
 		exits.local,
 		localOrder,
 		snapshots,
-		context
+		context,
+		local.walletGeneration === 5 ? query.channelId : undefined
 	);
 	tapsend.validateAnchorInputs(
 		{
@@ -268,7 +287,8 @@ export async function loadOpeningSpliceParent(
 		exits.remote,
 		[...localOrder].reverse(),
 		snapshots,
-		context
+		context,
+		local.walletGeneration === 5 ? query.channelId : undefined
 	);
 	const confirmed = proof.fileLastProof(histories[0]);
 	await wallet.chain.verifyHeader(confirmed.blockHeader, confirmed.blockHeight);

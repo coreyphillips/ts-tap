@@ -1,3 +1,4 @@
+import { advanceEmptyPayoutBlock } from '../../../examples/lightning-splice-backup';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -509,5 +510,113 @@ describe('native mixed splice receipts', () => {
 			id,
 			false
 		);
+	});
+});
+
+describe('native payout block advancement', () => {
+	const close = '15'.repeat(32),
+		payout = '16'.repeat(32);
+	const tip = '17'.repeat(32),
+		block = '18'.repeat(32);
+	const address = 'bcrt1qfixture';
+	const coinbase = { txid: '19'.repeat(32), vin: [{ coinbase: '0101' }] };
+	function fixture(
+		options: {
+			chain?: string;
+			payoutDepth?: number;
+			extraTx?: boolean;
+			parent?: string;
+			height?: number;
+			closeDepth?: number;
+		} = {}
+	) {
+		const generated: unknown[][] = [],
+			checked: unknown[][] = [];
+		async function rpc<T>(method: string, params: unknown[] = []): Promise<T> {
+			let result: unknown;
+			switch (method) {
+				case 'getblockchaininfo':
+					result = {
+						chain: options.chain ?? 'regtest',
+						blocks: 120,
+						bestblockhash: tip
+					};
+					break;
+				case 'getrawtransaction':
+					assert.deepEqual(params, [close, true]);
+					result = { txid: close, confirmations: options.closeDepth ?? 3 };
+					break;
+				case 'gettxout':
+					checked.push(params);
+					assert.deepEqual(params, [payout, 0, true]);
+					result =
+						options.payoutDepth === undefined
+							? null
+							: { confirmations: options.payoutDepth };
+					break;
+				case 'getnewaddress':
+					assert.deepEqual(params, []);
+					result = address;
+					break;
+				case 'generateblock':
+					generated.push(params);
+					assert.deepEqual(params, [address, []]);
+					result = { hash: block };
+					break;
+				case 'getblock':
+					assert.deepEqual(params, [block, 2]);
+					result = {
+						hash: block,
+						previousblockhash: options.parent ?? tip,
+						height: options.height ?? 121,
+						tx: options.extraTx
+							? [coinbase, { vin: [{ txid: close, vout: 2 }] }]
+							: [coinbase]
+					};
+					break;
+				default:
+					throw Error('Unexpected Bitcoin RPC ' + method);
+			}
+			return result as T;
+		}
+		return { rpc, generated, checked };
+	}
+	it('generates a coinbase-only successor to the confirmed close on regtest', async () => {
+		for (const signed of [undefined, payout]) {
+			const { rpc, generated, checked } = fixture();
+			const result = await advanceEmptyPayoutBlock(rpc, close, signed);
+			assert.deepEqual(result, { hash: block, height: 121 });
+			assert.deepEqual(generated, [[address, []]]);
+			assert.equal(checked.length, signed ? 1 : 0);
+		}
+	});
+	it('preserves a payout present in the mempool or confirmed on chain', async () => {
+		for (const payoutDepth of [0, 5]) {
+			const { rpc, generated, checked } = fixture({ payoutDepth });
+			assert.equal(
+				await advanceEmptyPayoutBlock(rpc, close, payout),
+				undefined
+			);
+			assert.deepEqual(checked, [[payout, 0, true]]);
+			assert.deepEqual(generated, []);
+		}
+	});
+	it('refuses a different network and a close without confirmations before generating a block', async () => {
+		for (const options of [{ chain: 'main' }, { closeDepth: 0 }]) {
+			const { rpc, generated } = fixture(options);
+			await assert.rejects(advanceEmptyPayoutBlock(rpc, close, payout));
+			assert.deepEqual(generated, []);
+		}
+	});
+	it('rejects a nonempty block, a competing parent and an unexpected height', async () => {
+		for (const options of [
+			{ extraTx: true },
+			{ parent: '21'.repeat(32) },
+			{ height: 122 }
+		]) {
+			const { rpc, generated } = fixture(options);
+			await assert.rejects(advanceEmptyPayoutBlock(rpc, close));
+			assert.deepEqual(generated, [[address, []]]);
+		}
 	});
 });
