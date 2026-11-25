@@ -181,7 +181,7 @@ function wallet(
 			);
 			if (splicing) {
 				const read = adapter.chain.isAnchorUnspent.bind(adapter.chain);
-				adapter.chain.isAnchorUnspent = (...args) =>
+				adapter.chain.isAnchorUnspent = (...args): Promise<boolean> =>
 					spliceObservations.anchorRead(() => read(...args));
 			}
 			const host = createAssetLightningHost({
