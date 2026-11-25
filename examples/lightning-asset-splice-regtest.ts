@@ -11,6 +11,50 @@ interface NativeSpliceCase {
 	move: Move;
 	exercise?: 'reorg' | 'restart' | 'mixed';
 }
+type WaitFor = (
+	label: string,
+	poll: () => boolean | Promise<boolean>,
+	timeout?: number
+) => Promise<void>;
+
+export async function startNativeSpliceWhenReady(
+	wait: WaitFor,
+	ready: () => boolean,
+	begins: () => number,
+	start: () => Promise<void>
+): Promise<void> {
+	let failure: { error: unknown } | undefined;
+	const before = begins();
+	await wait(
+		'both wallets admitted the splice on the confirmed funding',
+		async () => {
+			if (!ready()) return false;
+			if (begins() !== before) {
+				failure = {
+					error: Error('A splice attempt started while awaiting funding')
+				};
+				return true;
+			}
+			try {
+				await start();
+			} catch (error) {
+				// A new block can invalidate the snapshot between the two public calls.
+				// The engine journals peer-splice before sending its first stfu.
+				if (
+					error instanceof Error &&
+					error.message ===
+						'Asset splice requires an active, confirmed original wallet funding output' &&
+					begins() === before
+				)
+					return false;
+				failure = { error };
+			}
+			return true;
+		},
+		60000
+	);
+	if (failure) throw failure.error;
+}
 export function nativeSpliceCases(updates: boolean): NativeSpliceCase[] {
 	if (updates)
 		return [{ move: 'deposit' }, { move: 'bitcoin', exercise: 'mixed' }];
@@ -234,10 +278,38 @@ export async function exerciseAssetSplices(
 				bitcoinWithdrawalScript: i === 0 ? withdrawal : undefined
 			});
 		}
-		await spliceNode(starter).startAssetSplice(Buffer.from(channelId, 'hex'), {
-			fundingFeeratePerkw: 1000,
-			minimumDepth: 3
-		});
+		await startNativeSpliceWhenReady(
+			waitFor,
+			() =>
+				owners.every((o) =>
+					o.node
+						.listChannels()
+						.some(
+							(c) =>
+								c.channelId === channelId &&
+								c.fundingTxid === parent.txid &&
+								c.fundingOutputIndex === parent.index &&
+								['CHANNEL_READY', 'NORMAL'].includes(String(c.state))
+						)
+				),
+			() =>
+				owners.reduce((count, o) => {
+					const store = o.node.getStorage() as unknown as {
+						readAssetSpliceJournal(id: string): { records: { kind: string }[] };
+					};
+					return (
+						count +
+						store
+							.readAssetSpliceJournal(channelId)
+							.records.filter((r) => r.kind === 'peer-splice').length
+					);
+				}, 0),
+			() =>
+				spliceNode(starter).startAssetSplice(Buffer.from(channelId, 'hex'), {
+					fundingFeeratePerkw: 1000,
+					minimumDepth: 3
+				})
+		);
 		let next: CoreTx | undefined;
 		await waitFor(
 			'Core accepted ' + move + ' spending the previous funding output',

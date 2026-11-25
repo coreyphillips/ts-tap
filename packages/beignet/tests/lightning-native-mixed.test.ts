@@ -1,13 +1,64 @@
 import assert from 'node:assert/strict';
 import { message } from 'beignet/lightning';
 import { tapchannelmsg } from 'ts-tap';
-import { nativeSpliceCases } from '../../../examples/lightning-asset-splice-regtest';
+import {
+	nativeSpliceCases,
+	startNativeSpliceWhenReady
+} from '../../../examples/lightning-asset-splice-regtest';
 import {
 	checkMixedRecords,
 	expectedMixedBalances
 } from '../../../examples/lightning-asset-splice-updates';
 
 describe('native mixed splice receipts', () => {
+	it('waits only for an unwritten funding admission after both wallets see the selected parent', async () => {
+		const unavailable = Error(
+			'Asset splice requires an active, confirmed original wallet funding output'
+		);
+		const bounded = async (
+			_label: string,
+			poll: () => boolean | Promise<boolean>
+		) => {
+			for (let i = 0; i < 4; i++) if (await poll()) return;
+			throw Error('funding did not become ready');
+		};
+		let reads = 0,
+			calls = 0,
+			begins = 0;
+		await startNativeSpliceWhenReady(
+			bounded,
+			() => ++reads > 1,
+			() => begins,
+			async () => {
+				if (++calls === 1) throw unavailable;
+				begins++;
+			}
+		);
+		assert.equal(calls, 2);
+		assert.equal(begins, 1);
+		for (const fault of ['journal', 'peer', 'permanent']) {
+			calls = 0;
+			await assert.rejects(
+				startNativeSpliceWhenReady(
+					bounded,
+					() => true,
+					() => begins,
+					async () => {
+						calls++;
+						if (fault === 'journal') begins++;
+						if (fault === 'peer') throw Error('peer refused');
+						throw unavailable;
+					}
+				),
+				fault === 'permanent'
+					? /did not become ready/
+					: fault === 'peer'
+						? /peer refused/
+						: /active, confirmed/
+			);
+			assert.equal(calls, fault === 'permanent' ? 4 : 1);
+		}
+	});
 	it('exercises the reorg and peer restart at state zero and updates a healthy confirmed deposit in the mixed run', () => {
 		assert.deepEqual(nativeSpliceCases(false), [
 			{ move: 'deposit', exercise: 'reorg' },
