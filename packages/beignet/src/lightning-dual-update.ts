@@ -74,15 +74,26 @@ interface Retained {
 
 export function copyUpdateData<T>(input: T): T {
 	if (Buffer.isBuffer(input)) return Buffer.from(input) as T;
-	if (input instanceof Transaction)
-		return Transaction.fromHex(input.toHex()) as T;
 	if (Array.isArray(input)) return input.map(copyUpdateData) as T;
-	if (input && typeof input === 'object')
+	if (input && typeof input === 'object') {
+		// A separately installed engine can supply a different bitcoinjs constructor.
+		const value = input as Partial<Transaction>;
+		if (Array.isArray(value.ins) && Array.isArray(value.outs)) {
+			const serialized = value.toBuffer?.();
+			if (!Buffer.isBuffer(serialized))
+				throw Error('Missing serialized Bitcoin transaction');
+			const raw = Buffer.from(serialized);
+			const tx = Transaction.fromBuffer(raw);
+			if (!tx.toBuffer().equals(raw))
+				throw Error('Noncanonical serialized Bitcoin transaction');
+			return tx as T;
+		}
 		return Object.fromEntries(
 			Object.keys(input)
 				.sort()
 				.map((k) => [k, copyUpdateData((input as Record<string, unknown>)[k])])
 		) as T;
+	}
 	return input;
 }
 export const updateFingerprint = (value: unknown) =>

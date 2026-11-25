@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import * as native from 'beignet/lightning';
 import { Transaction } from 'bitcoinjs-lib';
 import { tapscript } from '../../../src';
@@ -8,6 +10,21 @@ import type {
 	UpdateHolder,
 	UpdateHtlc
 } from '../src/lightning-dual-update-types';
+// An independently loaded engine package can have its own bitcoinjs constructor.
+export const PeerTransaction = ((): typeof Transaction => {
+	const load = createRequire(__filename);
+	const path = load.resolve('bitcoinjs-lib/src/transaction');
+	const original = load.cache[path];
+	assert(original);
+	delete load.cache[path];
+	try {
+		const peer = (load(path) as typeof import('bitcoinjs-lib')).Transaction;
+		assert.notEqual(peer, Transaction);
+		return peer;
+	} finally {
+		load.cache[path] = original;
+	}
+})();
 export const bp = (i: number) => ({
 	htlcBasepoint: pub(65 + i),
 	paymentBasepoint: pub(43 + i),
@@ -45,7 +62,7 @@ export function view(
 			p,
 			me === holder
 		),
-		bare = new Transaction(),
+		bare = new PeerTransaction(),
 		port = native.script as unknown as HtlcPort;
 	bare.version = 2;
 	bare.locktime = 0x20000000 + state;
@@ -90,7 +107,7 @@ export function view(
 		};
 	});
 	const htlcOutputs = items.map((o) => {
-		const secondLevelTx = new Transaction();
+		const secondLevelTx = new PeerTransaction();
 		secondLevelTx.version = 2;
 		secondLevelTx.locktime = o.offered ? o.htlc.cltvExpiry : 0;
 		secondLevelTx.addInput(bare.getHash(), o.outputIndex, 1);

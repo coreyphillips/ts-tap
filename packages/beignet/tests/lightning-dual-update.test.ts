@@ -14,14 +14,23 @@ import {
 	pack
 } from '../src/lightning-dual-funding-data';
 import { openingScripts, type AssetOpenPair } from '../src/lightning-engine';
-import { loadWalletUpdateReceipt } from '../src/lightning-dual-update';
+import {
+	copyUpdateData,
+	loadWalletUpdateReceipt
+} from '../src/lightning-dual-update';
 import type {
 	UpdateRound,
 	UpdateHtlc,
 	UpdateChange,
 	MemberEvidence
 } from '../src/lightning-dual-update-types';
-import { bp, base, point, view } from './lightning-dual-update-fixture';
+import {
+	bp,
+	base,
+	point,
+	view,
+	PeerTransaction
+} from './lightning-dual-update-fixture';
 import { openingFixture } from './lightning-dual-splice-fixture';
 import {
 	loadWalletSpliceExits,
@@ -70,6 +79,28 @@ const makeHtlc = (
 });
 describe('joint wallet asset commitment updates', function () {
 	this.timeout(60000);
+	it('copies canonical transactions from an independent engine without sharing bytes', () => {
+		const peer = new PeerTransaction();
+		peer.addInput(Buffer.alloc(32, 8), 1);
+		peer.addOutput(Buffer.of(0x51), 900);
+		peer.setWitness(0, [Buffer.alloc(64, 9)]);
+		assert.notEqual(Object.getPrototypeOf(peer), Transaction.prototype);
+		const raw = peer.toBuffer();
+		const saved = copyUpdateData({ child: peer });
+		assert(saved.child instanceof Transaction);
+		assert.equal(saved.child.toHex(), raw.toString('hex'));
+		peer.outs[0].script.fill(0);
+		peer.ins[0].witness[0].fill(0);
+		assert.equal(saved.child.toHex(), raw.toString('hex'));
+		assert.throws(() => copyUpdateData({ ins: peer.ins, outs: peer.outs }));
+		assert.throws(() =>
+			copyUpdateData({
+				ins: peer.ins,
+				outs: peer.outs,
+				toBuffer: () => Buffer.concat([raw, Buffer.of(0)])
+			})
+		);
+	});
 	it('signs mixed HTLCs for both holders, retains their Bitcoin commitments, then fails and fulfills against the durable prior round', async function () {
 		if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
 		const opened = await openingFixture({
@@ -241,7 +272,7 @@ describe('joint wallet asset commitment updates', function () {
 						side: 'local' | 'remote',
 						proofs: MemberEvidence['local']
 					) {
-						const v = Transaction.fromHex(m[side].tx.toHex()),
+						const v = PeerTransaction.fromHex(m[side].tx.toHex()),
 							c = tapchannelmsg.decodeCommitment(proofs.proofs);
 						const parent = c.localAssets[0].proof.anchorTx;
 						assert.deepEqual(parent.txIn[0].sequence, v.ins[0].sequence);
@@ -503,8 +534,8 @@ describe('joint wallet asset commitment updates', function () {
 							return commitmentTx;
 						};
 						const parent = {
-							local: Transaction.fromHex(pred[i].localCommitment),
-							remote: Transaction.fromHex(pred[i].remoteCommitment)
+							local: PeerTransaction.fromHex(pred[i].localCommitment),
+							remote: PeerTransaction.fromHex(pred[i].remoteCommitment)
 						};
 						const candidate = {
 							local: signed('local'),
