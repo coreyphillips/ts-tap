@@ -1387,9 +1387,12 @@ in `createAssetLightningHost`. Each side commits its delayed asset balance to
 both its ordinary key and a per-issuance revocation key. The wallet retains the
 funding and exit proofs for each live funding outpoint.
 
-Keep the engine's authenticated database backup and the output of
-`assetLightningBackup` after the channel opens. Restore the database with
-`beignet restore asset-channel <channelId> <backupFile>` on the enrolled device.
+After the channel opens, save the output of `assetLightningBackup` and an
+engine backup. Use `node.backupAssetChannelFrame(channelId, filePath)` to
+export an encrypted channel recovery frame, or `node.backup(filePath)` to
+save the full SQLite database with its authentication file. Keep the original
+enrolled wallet and signer. With the daemon stopped, repair its channel records
+using `beignet restore asset-channel <channelId> <backupFile>` and either format.
 Pass the extension backup to `restoreAssetLightningBackup` in the recovered
 host store. The public payout locator and the original signing wallet let the
 host recover the confirmed balance and HTLC outputs while its peer is offline.
@@ -1398,8 +1401,9 @@ The host verifies the receipt against the accepted chain, the issuance and its
 own keys before importing a payout.
 
 Run `LIGHTNING_REGTEST_ASSET_RECOVERY=1 npm run regtest:lightning` with the
-matching engine tarball to exercise each closer against either funding output
-and restore both backup frames. Add `LIGHTNING_REGTEST_ASSET_RECOVERY_HTLCS=1`
+matching engine tarball to exercise each closer against either funding output.
+The wallets restore both engine formats with host backups taken before and
+after the signed splice. Add `LIGHTNING_REGTEST_ASSET_RECOVERY_HTLCS=1`
 to exercise a carried HTLC's timeout and preimage success through the
 fee-sponsored child, the CSV payout and a later wallet spend.
 

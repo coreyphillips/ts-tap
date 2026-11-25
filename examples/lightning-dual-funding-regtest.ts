@@ -442,7 +442,8 @@ function wallet(
 				stage,
 				channelId,
 				node,
-				hostStore
+				hostStore,
+				frame
 			);
 		},
 		async stopForRecovery() {
@@ -857,7 +858,9 @@ async function scenario(
 				(r) => r.assetId !== id && !r.spent && !r.watchOnly
 			);
 			assert(untouched && BigInt(untouched.amount) === 37n);
-			if (recovery) await a.captureFrame('before-splices', view.channelId);
+			if (recovery)
+				for (const owner of owners)
+					await owner.captureFrame('before-splices', view.channelId);
 			const result = await exerciseAssetSplices(
 				[a, b],
 				id,
