@@ -15,6 +15,7 @@ import {
 	tapscript
 } from 'ts-tap';
 import { bitcoin } from './helpers';
+import { observeProtectivePayout } from './lightning-protective-observer';
 
 const display = (hash: Buffer): string =>
 	Buffer.from(hash).reverse().toString('hex');
@@ -129,8 +130,7 @@ interface Source {
 	file: proof.File;
 	signBitcoin(tx: Transaction): Buffer[];
 	virtualKey: Buffer;
-	signVirtual(hash: Buffer): Buffer[];
-	virtualLeaf?: Buffer;
+	signVirtual(hash: Buffer): Buffer;
 }
 /** Transfer the entire issuance and retain independently verifiable proof material. */
 async function advance(
@@ -168,12 +168,11 @@ async function advance(
 			packet,
 			0,
 			source.virtualKey,
-			0,
-			source.virtualLeaf
+			0
 		);
-		const [signature, ...stack] = source.signVirtual(request.sigHash);
+		const signature = source.signVirtual(request.sigHash);
 		tapchannel.setPacketWitnesses(packet, [
-			[tapchannel.signatureWitness(request, signature), ...stack]
+			[tapchannel.signatureWitness(request, signature)]
 		]);
 	}
 	const sweep = tapchannel.commitAssetSweep(prepare);
@@ -209,7 +208,7 @@ function owned(
 		tx,
 		file,
 		virtualKey: pub(virtual),
-		signVirtual: (digest) => [sign(digest, virtual)],
+		signVirtual: (digest) => sign(digest, virtual),
 		signBitcoin: (spend) => [
 			sign(
 				spend.hashForWitnessV1(0, [tx.outs[0].script], [tx.outs[0].value], 0),
@@ -353,68 +352,36 @@ async function exercise(
 		finalLeaf: protectedOutput.root.tapLeaf()
 	});
 	assert.deepEqual(tree.output, protectedOutput.tx.outs[0].script);
-	const virtualLeaf = virtualTree.leaves[1].script;
-	const recoverySource: Source = {
-		tx: protectedOutput.tx,
-		file: protectedOutput.file,
-		virtualKey: pub(virtualRemedy),
-		virtualLeaf,
-		signVirtual: (hash) => [
-			sign(hash, virtualRemedy),
-			virtualLeaf,
-			virtualTree.controlBlocks[1]
-		],
-		signBitcoin: (tx) => [
-			sign(
-				tx.hashForWitnessV1(
-					0,
-					[tree.output],
-					[protectedOutput.tx.outs[0].value],
-					0,
-					tapscript.tapLeafHash(tree.revoke.leafVersion, tree.revoke.script)
-				),
-				remedy
-			),
-			tree.revoke.script,
-			tree.revoke.controlBlock
-		]
-	};
-	const ownerAnchor = randomBytes(32),
-		ownerVirtual = randomBytes(32);
-	const recovered = await advance(
-		recoverySource,
-		pub(ownerAnchor),
-		pub(ownerVirtual)
-	);
-	const later = await advance(
-		owned(
-			recovered.tx,
-			recovered.file,
-			ownerAnchor,
-			recovered.root,
-			ownerVirtual
-		),
-		pub(anchor),
-		pub(virtual)
-	);
-	for (const [parent, spend] of [
-		[funding.tx, protectedOutput.tx],
-		[protectedOutput.tx, recovered.tx],
-		[recovered.tx, later.tx]
-	]) {
-		const raw = Transaction.fromHex(
-			await bitcoin<string>('getrawtransaction', [spend.getId(), false], '')
-		);
-		assert.deepEqual(raw.ins[0].hash, parent.getHash());
-		assert.equal(raw.ins[0].index, 0);
-		assert.equal(await bitcoin('gettxout', [parent.getId(), 0], ''), null);
-	}
-	const live = await bitcoin<{ confirmations: number }>(
-		'gettxout',
-		[later.tx.getId(), 0],
-		''
-	);
-	assert(live.confirmations >= 1);
+	const joined = await observeProtectivePayout({
+		branch,
+		opening: mint,
+		funding: funding.tx,
+		fundingProof: funding.file,
+		protectedTx: protectedOutput.tx,
+		protectedProof: protectedOutput.file,
+		protectedHeight: protectedOutput.height,
+		ownerKey: pub(owner),
+		scope,
+		signAsset(digest) {
+			const signature = sign(digest, virtualRemedy);
+			assert(
+				ecc.verifySchnorr(digest, pub(virtualRemedy).subarray(1), signature)
+			);
+			return signature;
+		},
+		signBitcoin(tx) {
+			const digest = tx.hashForWitnessV1(
+				0,
+				[tree.output],
+				[protectedOutput.tx.outs[0].value],
+				0,
+				tapscript.tapLeafHash(tree.revoke.leafVersion, tree.revoke.script)
+			);
+			const signature = sign(digest, remedy);
+			assert(ecc.verifySchnorr(digest, pub(remedy).subarray(1), signature));
+			return [signature, tree.revoke.script, tree.revoke.controlBlock];
+		}
+	});
 	return {
 		branch,
 		issuanceId: assetId.toString('hex'),
@@ -423,15 +390,7 @@ async function exercise(
 		selectedFunding: point(funding.tx),
 		protectedOutput: point(protectedOutput.tx),
 		protectedHeight: protectedOutput.height,
-		beneficiaryPayout: point(recovered.tx),
-		payoutSats: recovered.tx.outs[0].value,
-		payoutHeight: recovered.height,
-		laterSpend: point(later.tx),
-		laterHeight: later.height,
-		verifiedProofEntries: later.file.proofs.length,
-		proofFileSha256: encoding
-			.sha256(proof.encodeFile(later.file))
-			.toString('hex')
+		...joined
 	};
 }
 async function main(): Promise<void> {
@@ -450,7 +409,12 @@ async function main(): Promise<void> {
 		results.push(await exercise(branch));
 	console.log(
 		JSON.stringify(
-			{ fixture: 'authorized synthetic protective outputs', results },
+			{
+				fixture: 'authorized synthetic protective outputs',
+				authorization:
+					'One confirmed fixture-owned output per funding choice. The chain watcher and payout wallet use fixture-scoped remedy signers.',
+				results
+			},
 			null,
 			2
 		)
