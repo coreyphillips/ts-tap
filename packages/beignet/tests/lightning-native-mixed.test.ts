@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { message } from 'beignet/lightning';
+import { BeignetNode } from 'beignet/node';
 import { tapchannelmsg } from 'ts-tap';
 import {
 	nativeSpliceCases,
@@ -20,7 +21,7 @@ describe('native mixed splice receipts', () => {
 		const dir = mkdtempSync(join(tmpdir(), 'peer-engine-'));
 		try {
 			const peer = stageNativePeerEngine(dir);
-			assert.notEqual(peer.node, require('beignet/node').BeignetNode);
+			assert.notEqual(peer.node, BeignetNode);
 			const first = createRequire(require.resolve('beignet/node'));
 			assert.notEqual(peer.client, first('rn-electrum-client/helpers'));
 			assert.equal(
@@ -39,7 +40,7 @@ describe('native mixed splice receipts', () => {
 		const bounded = async (
 			_label: string,
 			poll: () => boolean | Promise<boolean>
-		) => {
+		): Promise<void> => {
 			for (let i = 0; i < 4; i++) if (await poll()) return;
 			throw Error('funding did not become ready');
 		};
@@ -115,7 +116,7 @@ describe('native mixed splice receipts', () => {
 			txid: string,
 			bitcoinCount: number,
 			partials: tapchannelmsg.AssetSig[][]
-		) =>
+		): Buffer =>
 			message.encodeCommitmentSignedMessage({
 				channelId: Buffer.alloc(32, 33),
 				signature: Buffer.alloc(64),
