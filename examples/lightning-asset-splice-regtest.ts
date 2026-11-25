@@ -1,0 +1,453 @@
+import assert from 'assert/strict';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { asset, proof } from 'ts-tap';
+import { bitcoin, mine, tapd, waitForElectrum } from './helpers';
+import { NativeMixedUpdate } from './lightning-asset-splice-updates';
+import type { NativeOwner, Role } from './lightning-dual-funding-regtest';
+
+type Move = 'deposit' | 'withdrawal' | 'bitcoin';
+const roles = ['initiator', 'acceptor'] as const;
+const amounts = {
+	deposit: { initiator: 47n, acceptor: 25n },
+	withdrawal: { initiator: -23n, acceptor: -17n },
+	bitcoin: { initiator: 0n, acceptor: 0n }
+};
+const capacityChanges = {
+	deposit: { initiator: -1200n, acceptor: -1200n },
+	withdrawal: { initiator: -2200n, acceptor: -2200n },
+	bitcoin: { initiator: -4600n, acceptor: 0n }
+};
+type Parent = { txid: string; index: number };
+type SelectContext = {
+	channelId: string;
+	peer: string;
+	oldOutpoint: asset.OutPoint;
+	isInitiator?: boolean;
+};
+interface AuthorizedMove {
+	id: string;
+	channelId: string;
+	peer: string;
+	parent: Parent;
+	move: Move;
+	started: boolean;
+	bitcoinWithdrawalScript?: Buffer;
+	wrongIssuance?: boolean;
+}
+export class NativeSplicePolicy {
+	private move?: AuthorizedMove;
+	refused = false;
+	recordChannelRefusal(channelId: Buffer, reason: string | Error): boolean {
+		const text = reason instanceof Error ? reason.message : reason;
+		if (
+			!this.move?.wrongIssuance ||
+			this.move.channelId !== channelId.toString('hex') ||
+			text !== 'Invalid owner or per-issuance splice movement'
+		)
+			return false;
+		this.refused = true;
+		return true;
+	}
+	recordRefusal(method: string, error: unknown): boolean {
+		if (
+			!this.move?.wrongIssuance ||
+			!['describeSplice', 'prepareSplice', 'proposeSplice'].includes(method)
+		)
+			return false;
+		if (
+			!(error instanceof Error) ||
+			!/issuance|group|withdraw|balance|allocation|negative|underflow/i.test(
+				error.message
+			)
+		)
+			return false;
+		this.refused = true;
+		return true;
+	}
+	constructor(private readonly owner: Role) {}
+	authorize(move: AuthorizedMove): void {
+		this.move = move;
+	}
+	select = async (ctx: SelectContext) => {
+		const m = this.move;
+		assert(m, 'Wallet has no approved splice');
+		assert.equal(ctx.channelId, m.channelId);
+		assert.equal(ctx.peer, m.peer);
+		assert.equal(ctx.isInitiator, m.started);
+		assert.equal(
+			Buffer.from(ctx.oldOutpoint.hash).reverse().toString('hex'),
+			m.parent.txid
+		);
+		assert.equal(ctx.oldOutpoint.index, m.parent.index);
+		const delta = m.wrongIssuance
+			? this.owner === 'initiator'
+				? -1n
+				: 0n
+			: amounts[m.move][this.owner];
+		return {
+			assets: delta ? [{ assetId: Buffer.from(m.id, 'hex'), delta }] : [],
+			relativeSatoshis: capacityChanges[m.move][this.owner],
+			maximumFeeSats: 5000n,
+			bitcoinOutputs: m.bitcoinWithdrawalScript
+				? [{ script: m.bitcoinWithdrawalScript, value: 3000n }]
+				: []
+		};
+	};
+}
+interface SpliceNode {
+	getChannelManager(): {
+		isAssetSpliceFundingAvailable(
+			channelId: string,
+			fundingTxid: string
+		): boolean;
+	};
+	startAssetSplice(
+		id: Buffer,
+		options: { fundingFeeratePerkw: number; minimumDepth: number }
+	): Promise<void>;
+}
+export function spliceNode(owner: NativeOwner): SpliceNode {
+	const n = owner.node.lightningNode as typeof owner.node.lightningNode &
+		Partial<SpliceNode>;
+	assert(
+		typeof n.startAssetSplice === 'function',
+		'Engine does not expose startAssetSplice'
+	);
+	return n as SpliceNode;
+}
+type CoreTx = {
+	txid: string;
+	hex: string;
+	vin: { txid: string; vout: number }[];
+	vout: { n: number; value: number; scriptPubKey: { hex: string } }[];
+	blockhash?: string;
+	confirmations?: number;
+};
+async function outputProof(
+	owner: NativeOwner,
+	id: string,
+	op: Parent,
+	expected: bigint
+) {
+	const point = op.txid + ':' + op.index;
+	const rows = (await owner.adapter.freighter.listAssets()).filter(
+		(r) =>
+			r.assetId === id && r.anchorOutPoint === point && r.watchOnly && !r.spent
+	);
+	assert.equal(
+		rows.length,
+		1,
+		'Each wallet must import the joint output exactly once'
+	);
+	const row = rows[0];
+	assert.equal(BigInt(row.amount), expected);
+	const bytes = await owner.adapter.freighter.exportProof(
+		Buffer.from(id, 'hex'),
+		Buffer.from(row.scriptKey, 'hex'),
+		point
+	);
+	const accepted = await tapd<{ valid: boolean }>(
+		'/v1/taproot-assets/proofs/verify',
+		{ raw_proof_file: bytes.toString('hex') }
+	);
+	assert.equal(accepted.valid, true);
+	const end = proof.fileLastProof(proof.decodeFile(bytes));
+	assert.equal(
+		Buffer.from(proof.txid(end.anchorTx)).reverse().toString('hex'),
+		op.txid
+	);
+	assert.equal(end.inclusionProof.outputIndex, op.index);
+	await owner.adapter.chain.verifyHeader(end.blockHeader, end.blockHeight);
+	return end.blockHeight;
+}
+
+export async function exerciseAssetSplices(
+	owners: [NativeOwner, NativeOwner],
+	id: string,
+	channelId: string,
+	opening: Parent,
+	initialSats: Record<Role, bigint>,
+	initialUnits: Record<Role, bigint>,
+	before: Record<Role, bigint>,
+	waitFor: (
+		label: string,
+		probe: () => boolean | Promise<boolean>,
+		timeout?: number
+	) => Promise<void>
+) {
+	const sats = { ...initialSats },
+		units = { ...initialUnits };
+	const generations = [opening.txid],
+		settledUnits = { initiator: 0n, acceptor: 0n };
+	let parent = opening;
+	for (const move of ['deposit', 'withdrawal', 'bitcoin'] as const) {
+		const starter = move === 'withdrawal' ? owners[1] : owners[0];
+		const mixed =
+			move === 'bitcoin' &&
+			process.env.LIGHTNING_REGTEST_ASSET_SPLICE_UPDATES === '1'
+				? new NativeMixedUpdate(owners, id, channelId, waitFor, {
+						funding: parent,
+						sats: { ...sats },
+						units: { ...units }
+					})
+				: undefined;
+		if (mixed) await mixed.offer(await bitcoin<number>('getblockcount'));
+		const walletAddress =
+			move === 'bitcoin' ? await owners[0].node.getNewAddress() : undefined;
+		const withdrawal = walletAddress
+			? Buffer.from(
+					(
+						await bitcoin<{ scriptPubKey: string }>('validateaddress', [
+							walletAddress
+						])
+					).scriptPubKey,
+					'hex'
+				)
+			: undefined;
+		if (withdrawal)
+			assert.equal(withdrawal.subarray(0, 2).toString('hex'), '0014');
+		for (const [i, owner] of owners.entries()) {
+			owner.step('negotiating ' + move + ' splice');
+			owner.splicePolicy.authorize({
+				move,
+				id,
+				channelId,
+				parent,
+				peer: owners[1 - i].node.getInfo().nodeId,
+				started: owner === starter,
+				bitcoinWithdrawalScript: i === 0 ? withdrawal : undefined
+			});
+		}
+		await spliceNode(starter).startAssetSplice(Buffer.from(channelId, 'hex'), {
+			fundingFeeratePerkw: 1000,
+			minimumDepth: 3
+		});
+		let next: CoreTx | undefined;
+		await waitFor(
+			'Core accepted ' + move + ' spending the previous funding output',
+			async () => {
+				const [spend] = await bitcoin<{ spendingtxid?: string }[]>(
+					'gettxspendingprevout',
+					[[{ txid: parent.txid, vout: parent.index }]]
+				);
+				if (!spend.spendingtxid) return false;
+				next = await bitcoin<CoreTx>('getrawtransaction', [
+					spend.spendingtxid,
+					true
+				]);
+				return true;
+			},
+			600000
+		);
+		assert(next);
+		assert(
+			next.vin.some((v) => v.txid === parent.txid && v.vout === parent.index)
+		);
+		assert(!generations.includes(next.txid));
+		for (const role of roles) {
+			sats[role] += capacityChanges[move][role];
+			units[role] += amounts[move][role];
+		}
+		const op = next.vout.filter(
+			(v) =>
+				BigInt(Math.round(v.value * 1e8)) === sats.initiator + sats.acceptor
+		);
+		assert.equal(op.length, 1);
+		assert.equal(op[0].scriptPubKey.hex.slice(0, 4), '5120');
+		if (withdrawal)
+			assert(
+				next.vout.some(
+					(v) =>
+						Math.round(v.value * 1e8) === 3000 &&
+						v.scriptPubKey.hex === withdrawal.toString('hex')
+				)
+			);
+		const candidate = { txid: next.txid, index: op[0].n };
+		console.log(
+			JSON.stringify({ move, stage: 'Core accepted', parent, candidate })
+		);
+		await mine();
+		const snapshot = await bitcoin<CoreTx>('getrawtransaction', [
+			next.txid,
+			true
+		]);
+		assert.equal(snapshot.confirmations, 1);
+		console.log(
+			JSON.stringify({
+				move,
+				stage: 'one confirmation',
+				candidate,
+				block: snapshot.blockhash
+			})
+		);
+		for (const owner of owners) assert(!owner.spliceAdoptions.has(next.txid));
+		if (move === 'deposit') {
+			assert(snapshot.blockhash);
+			await bitcoin('invalidateblock', [snapshot.blockhash]);
+			await waitFor('orphaned splice returned to the mempool', async () =>
+				(await bitcoin<string[]>('getrawmempool')).includes(candidate.txid)
+			);
+			const isolated = process.env.COMPOSE_PROJECT_NAME;
+			assert(
+				isolated && isolated !== 'docker' && isolated !== 'ts-tap-regtest',
+				'The shallow reorg needs its own Compose project'
+			);
+			await bitcoin('generatetoaddress', [
+				1,
+				await bitcoin<string>('getnewaddress')
+			]);
+			// Reconnect the two original wallet subscriptions to an index rebuilt across a replaced tip.
+			await promisify(execFile)(
+				'docker',
+				[
+					'compose',
+					'-p',
+					isolated,
+					'-f',
+					'docker/compose.yml',
+					'restart',
+					'electrs'
+				],
+				{ timeout: 30000 }
+			);
+			await waitForElectrum();
+			const replaced = await bitcoin<CoreTx>('getrawtransaction', [
+				next.txid,
+				true
+			]);
+			assert(replaced.blockhash && replaced.blockhash !== snapshot.blockhash);
+			assert.equal(replaced.confirmations, 1);
+			for (const owner of owners) assert(!owner.spliceAdoptions.has(next.txid));
+			console.log(
+				JSON.stringify({
+					reorg: candidate.txid,
+					orphan: snapshot.blockhash,
+					replacement: replaced.blockhash
+				})
+			);
+		}
+		if (move === 'withdrawal') {
+			owners[0].node.disconnectPeer(owners[1].node.getInfo().nodeId);
+			await owners[1].restart();
+			await waitFor('both nodes observed the dropped connection', () =>
+				owners.every((o) => !o.node.getInfo().peerCount)
+			);
+			await owners[0].node.connectPeer(
+				owners[1].node.getInfo().nodeId,
+				'127.0.0.1',
+				owners[1].port
+			);
+		}
+		if (mixed) {
+			const change = await mixed.resolve({
+				funding: candidate,
+				sats: { ...sats },
+				units: { ...units }
+			});
+			for (const role of roles) {
+				settledUnits[role] += change.units[role];
+				sats[role] += change.sats[role];
+				units[role] += change.units[role];
+			}
+			assert.equal(
+				(await bitcoin<CoreTx>('getrawtransaction', [candidate.txid, true]))
+					.confirmations,
+				1
+			);
+		}
+		await mine(2);
+		await waitFor(
+			'both wallets imported ' + move + ' after matching locks',
+			() =>
+				owners.every((o) => {
+					const info = o.node
+						.listChannels()
+						.find((channel) => channel.channelId === channelId);
+					return (
+						o.spliceAdoptions.has(candidate.txid) &&
+						info?.fundingTxid === candidate.txid &&
+						info.fundingOutputIndex === candidate.index &&
+						info.localBalanceSats === Number(sats[o.role]) &&
+						info.remoteBalanceSats ===
+							Number(sats[o.role === 'initiator' ? 'acceptor' : 'initiator'])
+					);
+				}),
+			180000
+		);
+		mixed?.adopted(candidate);
+		for (const owner of owners) {
+			const sums = await owner.adapter.freighter.listBalances();
+			assert.equal(
+				sums.find((b) => b.assetId === id)?.balance ?? 0n,
+				before[owner.role] + settledUnits[owner.role] - units[owner.role]
+			);
+			await outputProof(owner, id, candidate, units.initiator + units.acceptor);
+		}
+		const get = await bitcoin<{ value: number; confirmations: number }>(
+			'gettxout',
+			[candidate.txid, candidate.index]
+		);
+		assert(get.confirmations >= 3);
+		assert.equal(
+			BigInt(Math.round(get.value * 1e8)),
+			sats.initiator + sats.acceptor
+		);
+		console.log(
+			JSON.stringify({
+				move,
+				parent,
+				candidate,
+				confirmations: get.confirmations,
+				units: roles.map((r) => String(units[r])),
+				satoshis: roles.map((r) => String(sats[r]))
+			})
+		);
+		generations.push(candidate.txid);
+		parent = candidate;
+	}
+	return {
+		parent,
+		generations,
+		sats,
+		units,
+		settledUnits
+	};
+}
+
+export async function refuseUnrelatedWithdrawal(
+	owners: [NativeOwner, NativeOwner],
+	channelId: string,
+	unrelatedId: string,
+	parent: Parent,
+	waitFor: (
+		label: string,
+		probe: () => boolean | Promise<boolean>
+	) => Promise<void>
+): Promise<void> {
+	for (const [i, owner] of owners.entries()) {
+		owner.step('refusing an unrelated withdrawal');
+		owner.splicePolicy.authorize({
+			move: 'withdrawal',
+			id: unrelatedId,
+			channelId,
+			parent,
+			peer: owners[1 - i].node.getInfo().nodeId,
+			started: i === 0,
+			wrongIssuance: true
+		});
+	}
+	await spliceNode(owners[0]).startAssetSplice(Buffer.from(channelId, 'hex'), {
+		fundingFeeratePerkw: 1000,
+		minimumDepth: 3
+	});
+	await waitFor('the private wallet rejected the foreign issuance', () =>
+		owners.some((o) => o.splicePolicy.refused)
+	);
+	const [spend] = await bitcoin<{ spendingtxid?: string }[]>(
+		'gettxspendingprevout',
+		[[{ txid: parent.txid, vout: parent.index }]]
+	);
+	assert.equal(spend.spendingtxid, undefined);
+	assert(await bitcoin('gettxout', [parent.txid, parent.index]));
+}

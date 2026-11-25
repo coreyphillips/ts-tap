@@ -637,6 +637,12 @@ export interface IAssetOpenExit {
 	proofs: string;
 }
 export interface IAssetOpeningPayout {
+	update?: {
+		roundDigest: string;
+		stateNumber: string;
+		fundingTxid: string;
+		fundingOutputIndex: number;
+	};
 	splice?: {
 		finalDigest: string;
 		stateNumber: string;
@@ -659,6 +665,11 @@ export interface IAssetOpeningPayout {
 }
 export interface IAuxiliaryDualFunding {
 	version: 1;
+	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
+	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
+	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];
+	retainAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['retainAssetUpdateViews'];
+	signSpliceExitHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signSpliceExitHtlcs'];
 	signSpliceExits?: import('./lightning-dual-funding').DualFundingWallet['signSpliceExits'];
 	verifySpliceExits?: import('./lightning-dual-funding').DualFundingWallet['verifySpliceExits'];
 	retainSpliceExits?: import('./lightning-dual-funding').DualFundingWallet['retainSpliceExits'];

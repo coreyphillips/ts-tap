@@ -96,6 +96,8 @@ function checkedPair(
 			p.channelId !== ctx.channelId ||
 			p.oldOutpoint !== point(ctx.oldOutpoint) ||
 			p.attempt !== hex(ctx.attempt) ||
+			p.priorDigest !== (ctx.priorDigest && hex(ctx.priorDigest)) ||
+			p.stateNumber !== (ctx.priorDigest && String(ctx.stateNumber)) ||
 			!Array.isArray(p.deltas) ||
 			p.deltas.length > 6 ||
 			!Array.isArray(p.inputs) ||
@@ -283,12 +285,20 @@ async function spliceRequest(
 	}
 	old.balances = [...rows.values()];
 	const balances = old.balances
+		.filter(
+			(b) =>
+				b.initiator +
+					b.initiatorDelta +
+					b.acceptor +
+					b.acceptorDelta +
+					b.encumbered >
+				0n
+		)
 		.map((b) => ({
 			assetId: b.assetId,
 			initiator: b.initiator + b.initiatorDelta,
 			acceptor: b.acceptor + b.acceptorDelta
-		}))
-		.filter((b) => b.initiator + b.acceptor > 0n);
+		}));
 	const req: lightning.DualFundingRequest = {
 		chainParamsHrp: 'taprt',
 		attemptId: ctx.attempt,
@@ -322,7 +332,7 @@ export async function describeWalletSplice(
 		maximums.some((n) => !Number.isSafeInteger(n) || n < 0 || n > 483)
 	)
 		throw Error('Invalid negotiated maximum HTLC counts');
-	const { req, pair } = await spliceRequest(
+	const { req, pair, origin, local } = await spliceRequest(
 		wallet,
 		store,
 		ctx,
@@ -424,7 +434,25 @@ export async function describeWalletSplice(
 				)
 			};
 		}),
-		parentBalances: { issuances, htlcs: [] },
+		parentBalances: {
+			issuances,
+			htlcs:
+				origin.secured?.ledger.htlcs.map((h) => ({
+					...h,
+					id: BigInt(h.id),
+					amountMsat: BigInt(h.amountMsat),
+					offeredBy:
+						h.offeredBy === 'local'
+							? local.proposal.owner
+							: local.proposal.owner === 'initiator'
+								? ('acceptor' as const)
+								: ('initiator' as const),
+					allocations: h.allocations.map((a) => ({
+						assetId: a.assetId,
+						units: BigInt(a.units)
+					}))
+				})) ?? []
+		},
 		movements,
 		commitmentRecordLimits: [record(), record()] as const,
 		feeBudgets: pair.map((p) => BigInt(p.maximumFeeSats)),
@@ -460,6 +488,8 @@ export async function prepareWalletSplice(
 	const prefix = spliceKey(ctx.attempt),
 		id = hex(ctx.attempt);
 	const parent = origin.parent;
+	const oldLocked = (id: Buffer) =>
+		parent.balances.find((b) => b.assetId.equals(id))?.encumbered ?? 0n;
 	retainSplice(
 		store,
 		prefix + 'inventory',
@@ -469,7 +499,8 @@ export async function prepareWalletSplice(
 			balances: req.balances.map((b) => ({
 				assetId: hex(b.assetId),
 				initiator: String(b.initiator),
-				acceptor: String(b.acceptor)
+				acceptor: String(b.acceptor),
+				...(ctx.priorDigest && { encumbered: String(oldLocked(b.assetId)) })
 			}))
 		})
 	);

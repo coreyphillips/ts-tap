@@ -36,6 +36,11 @@ import {
 	type WalletSpliceContext
 } from './lightning-dual-splice-proposal';
 
+import type {
+	UpdateHolder,
+	UpdateRound,
+	Device
+} from './lightning-dual-update-types';
 type Holder = 'local' | 'remote';
 type Branch = 'parent' | 'candidate';
 type Holders<T> = { local: T; remote: T };
@@ -48,6 +53,7 @@ interface FundingReference {
 	localFundingKeyIndex: number;
 }
 export interface SpliceHolderView extends IOpeningView {
+	htlcOutputs?: UpdateHolder['htlcOutputs'];
 	outputMap: IOpeningView['outputMap'] & {
 		htlcs?: readonly number[];
 		htlcOriginalIndices?: readonly number[];
@@ -59,21 +65,47 @@ export interface SpliceHolderView extends IOpeningView {
 	htlcs: readonly unknown[];
 }
 export interface WalletSpliceExitViews {
+	terms?: UpdateRound['terms'];
+	originalInitiator?: boolean;
 	finalDigest: Buffer;
 	layoutDigest: Buffer;
 	paymentBasepoints: AssetOpenPair<Buffer>;
 	fundingFeeratePerkw: number;
-	parent: Holders<SpliceHolderView> & { funding: FundingReference };
-	candidate: Holders<SpliceHolderView> & { funding: FundingReference };
+	parent: Holders<SpliceHolderView> & {
+		funding: FundingReference;
+		fundingRoot?: Buffer;
+	};
+	candidate: Holders<SpliceHolderView> & {
+		funding: FundingReference;
+		fundingRoot?: Buffer;
+	};
 }
-interface Recovery {
+export interface SerializedExit extends IAssetOpenExit {
+	htlcs?: {
+		id: string;
+		offeredBy: Device;
+		output: NonNullable<IAssetOpenExit['toLocal']>;
+		secondLevel: NonNullable<IAssetOpenExit['toLocal']>;
+	}[];
+	htlcSignatures?: string;
+}
+export interface Recovery {
 	point: string;
 	localBalanceMsat: string;
 	remoteBalanceMsat: string;
 	toLocal: NonNullable<IAssetOpenExit['toLocal']> | null;
 	toRemote: NonNullable<IAssetOpenExit['toRemote']> | null;
 	ownedOutputIndex: number | null;
-	htlcs: never[];
+	htlcs: {
+		id: string;
+		offeredBy: Device;
+		amountMsat: string;
+		paymentHash: string;
+		cltvExpiry: number;
+		outputIndex: number | null;
+		outputLeaf: NonNullable<IAssetOpenExit['toLocal']> | null;
+		secondLevelLeaf: NonNullable<IAssetOpenExit['toLocal']> | null;
+	}[];
 }
 interface RetainedBranch {
 	minimumDepth: number;
@@ -90,6 +122,7 @@ interface RetainedBranch {
 	remoteRecovery: Recovery;
 }
 export interface WalletSpliceExitReceipt extends Branches<RetainedBranch> {
+	priorDigest?: string;
 	minimumDepth: number;
 	channelId: string;
 	finalDigest: string;
@@ -378,7 +411,7 @@ export async function signWalletSpliceExits(
 	});
 }
 
-export type WalletSpliceAuxiliaryExits = Branches<Holders<IAssetOpenExit>>;
+export type WalletSpliceAuxiliaryExits = Branches<Holders<SerializedExit>>;
 export type WalletSpliceExactCommitments = Branches<Holders<Transaction>>;
 export async function verifyWalletSpliceExits(
 	wallet: AssetLightningWallet,

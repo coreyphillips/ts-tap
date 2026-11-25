@@ -29,9 +29,11 @@ import {
 	type Side
 } from './lightning-dual-funding-data';
 import type { AssetLightningWallet } from './lightning-service';
+import { loadWalletUpdateReceipt } from './lightning-dual-update';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
 
 export interface WalletSpliceParentView {
+	priorDigest?: Buffer;
 	oldOutpoint: asset.OutPoint;
 	stateNumber: bigint;
 	walletGeneration: 4;
@@ -71,6 +73,8 @@ type AssetOutput = {
 	amounts?: { id: string; amount: string }[];
 };
 export interface SpliceProposal {
+	priorDigest?: string;
+	stateNumber?: string;
 	version: 1;
 	channelId: string;
 	attempt: string;
@@ -109,6 +113,9 @@ export function spliceContext(
 	unhex(source.channelId, 32);
 	unhex(source.peer, 33);
 	if (
+		(source.priorDigest !== undefined &&
+			(!Buffer.isBuffer(source.priorDigest) ||
+				source.priorDigest.length !== 32)) ||
 		!Buffer.isBuffer(source.attempt) ||
 		source.attempt.length !== 32 ||
 		!Buffer.isBuffer(source.oldOutpoint.hash) ||
@@ -123,6 +130,7 @@ export function spliceContext(
 	return {
 		...source,
 		currentParent: source.currentParent.bind(source),
+		...(source.priorDigest && { priorDigest: Buffer.from(source.priorDigest) }),
 		attempt: Buffer.from(source.attempt),
 		oldOutpoint: {
 			hash: Buffer.from(source.oldOutpoint.hash),
@@ -143,7 +151,7 @@ export function checkCurrent(
 		head &&
 		(head.reconciling ||
 			head.outpoint !== point(ctx.oldOutpoint) ||
-			head.stateNumber !== String(ctx.stateNumber))
+			BigInt(head.stateNumber) > ctx.stateNumber)
 	)
 		throw Error(
 			'Locally adopted funding differs from the current splice parent'
@@ -151,7 +159,12 @@ export function checkCurrent(
 	const live = ctx.currentParent();
 	if (
 		ctx.walletGeneration !== 4 ||
-		ctx.stateNumber !== 0n ||
+		typeof ctx.stateNumber !== 'bigint' ||
+		ctx.stateNumber < 0n ||
+		ctx.stateNumber >= 1n << 48n ||
+		(ctx.stateNumber === 0n
+			? ctx.priorDigest !== undefined || live?.priorDigest !== undefined
+			: !ctx.priorDigest || !live?.priorDigest?.equals(ctx.priorDigest)) ||
 		live?.walletGeneration !== 4 ||
 		live.stateNumber !== ctx.stateNumber ||
 		point(live.oldOutpoint) !== point(ctx.oldOutpoint)
@@ -169,7 +182,27 @@ export function checkCurrent(
 		throw Error(
 			'Splice requires an admitted generation 4 opening on this device'
 		);
+	if (ctx.priorDigest) loadSecuredSpliceInventory(store, ctx);
 	return local.owner;
+}
+export function loadSecuredSpliceInventory(
+	store: lightning.LightningStore,
+	ctx: WalletSpliceContext
+) {
+	if (!ctx.priorDigest || ctx.stateNumber < 1n)
+		throw Error('Missing irrevocable asset update');
+	const pointer = spliceEvidence(
+		store,
+		'update/' + ctx.channelId + '/' + ctx.stateNumber + '/agreement'
+	);
+	if (pointer !== bytes(ctx.priorDigest)) throw Error('Unknown secured update');
+	return loadWalletUpdateReceipt(
+		store,
+		ctx.channelId,
+		hex(ctx.priorDigest),
+		String(ctx.stateNumber),
+		point(ctx.oldOutpoint)
+	);
 }
 export function localSplice(
 	store: lightning.LightningStore,
@@ -183,6 +216,8 @@ export function localSplice(
 		p.channelId !== ctx.channelId ||
 		local.peer !== ctx.peer ||
 		p.attempt !== hex(ctx.attempt) ||
+		p.priorDigest !== (ctx.priorDigest && hex(ctx.priorDigest)) ||
+		p.stateNumber !== (ctx.priorDigest && String(ctx.stateNumber)) ||
 		p.oldOutpoint !== point(ctx.oldOutpoint) ||
 		(ctx.isInitiator !== undefined &&
 			(p.owner === 'initiator') !== ctx.isInitiator)
@@ -263,6 +298,7 @@ export async function proposeWalletSplice(
 			attempt: policyCtx.attempt,
 			oldOutpoint: policyCtx.oldOutpoint,
 			stateNumber: ctx.stateNumber,
+			...(ctx.priorDigest && { priorDigest: Buffer.from(ctx.priorDigest) }),
 			walletGeneration: 4,
 			isInitiator: ctx.isInitiator,
 			role: owner
@@ -413,6 +449,10 @@ export async function proposeWalletSplice(
 			version: 1,
 			channelId: ctx.channelId,
 			attempt: hex(ctx.attempt),
+			...(ctx.priorDigest && {
+				priorDigest: hex(ctx.priorDigest),
+				stateNumber: String(ctx.stateNumber)
+			}),
 			oldOutpoint: point(ctx.oldOutpoint),
 			owner,
 			jointKey: hex(ownedScript(joint).subarray(1)),

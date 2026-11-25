@@ -182,7 +182,7 @@ export class PayoutWallet {
 			exitProofs: Buffer.from(ctx.exitProofs ?? [])
 		};
 		const { parent, candidate } = ctx;
-		if (!!ctx.splice !== !!selected)
+		if (!!(ctx.splice || ctx.update) !== !!selected)
 			throw Error('Missing authenticated splice funding selection');
 		const source = selected
 			? { ...selected }

@@ -26,8 +26,15 @@ import {
 } from './helpers';
 import { freePort, until } from './lightning-regtest';
 import { openDurable } from './restart';
+import {
+	exerciseAssetSplices,
+	NativeSplicePolicy,
+	refuseUnrelatedWithdrawal,
+	spliceNode
+} from './lightning-asset-splice-regtest';
 
-type Role = 'initiator' | 'acceptor';
+export type Role = 'initiator' | 'acceptor';
+const splicing = process.env.LIGHTNING_REGTEST_ASSET_SPLICE === '1';
 type Adapter = ReturnType<typeof connectAdapter>;
 type Genesis = ReturnType<typeof asset.decodeAsset>['genesis'];
 const sats = { initiator: 400_000n, acceptor: 200_000n };
@@ -71,9 +78,12 @@ function describeError(error: unknown): string {
 function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 	let node: BeignetNode;
 	let adapter: Adapter;
+	let walletGeneration = 0;
 	let allowedPeer: string | undefined;
 	let wanted: Buffer | undefined;
 	let payoutDelay: number | undefined;
+	const splicePolicy = new NativeSplicePolicy(role);
+	const spliceAdoptions = new Set<string>();
 	let pending = 'initialization';
 	const step = (label: string): void => {
 		pending = label;
@@ -86,12 +96,48 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 		console.error(message);
 		abort.abort(Error(message));
 	};
-	const providerFailure = (method: string, error: unknown): void => {
+	const providerFailure = (
+		method: string,
+		error: unknown,
+		input: unknown
+	): void => {
 		const stage = 'provider ' + method;
+		if (
+			(method === 'verifySpliceFunding' || method === 'confirmSpliceFunding') &&
+			error instanceof Error &&
+			error.message ===
+				'Original device lock disagrees with the candidate or chain' &&
+			input &&
+			typeof input === 'object' &&
+			'currentLock' in input &&
+			typeof input.currentLock === 'function' &&
+			input.currentLock() === undefined
+		) {
+			console.log(role + ' discarded an expired ' + method + ' observation');
+			return;
+		}
+		if (splicing && error instanceof Error) {
+			const locations = (error.stack ?? '')
+				.split('\n')
+				.filter((row) => /^\s+at .*(?:\.ts|\.js):\d+:\d+\)?$/.test(row))
+				.slice(0, 9);
+			console.error(locations.join('\n'));
+		}
+		if (splicePolicy.recordRefusal(method, error)) {
+			console.log(role + ' rejected the foreign splice issuance');
+			return;
+		}
 		// Return transient chain reads to the live watcher's normal retry path.
 		if (
 			!openingSteps.includes(pending) &&
-			['recoverOutput', 'confirmFunding', 'retractFunding'].includes(method) &&
+			[
+				'recoverOutput',
+				'confirmFunding',
+				'retractFunding',
+				'verifySpliceFunding',
+				'confirmSpliceFunding',
+				'retractSpliceFunding'
+			].includes(method) &&
 			isTapError(error, BeignetErrorCode.Wallet) &&
 			[
 				'Timed Out.',
@@ -112,6 +158,7 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 		api: 1,
 		version: '1.0.0',
 		attach(context) {
+			const generation = ++walletGeneration;
 			adapter = connectAdapter(
 				context.wallet,
 				durable.stores,
@@ -126,6 +173,7 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 					maxPreparationFeeSatoshis: 2000n
 				},
 				dualFunding: {
+					...(splicing && { selectSplice: splicePolicy.select }),
 					contribution(peer: string, isInitiator: boolean, opener: bigint) {
 						if (
 							wanted &&
@@ -178,13 +226,26 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 							}
 							const result: unknown = Reflect.apply(member, target, args);
 							if (result instanceof Promise)
-								return result.catch((error: unknown) => {
-									providerFailure(property, error);
-									throw error;
-								});
+								return result
+									.then((value: unknown) => {
+										if (
+											generation === walletGeneration &&
+											property === 'confirmSpliceFunding'
+										)
+											spliceAdoptions.add(
+												(args[0] as { fundingTxid: string }).fundingTxid
+											);
+										return value;
+									})
+									.catch((error: unknown) => {
+										if (generation === walletGeneration)
+											providerFailure(property, error, args[0]);
+										throw error;
+									});
 							return result;
 						} catch (error) {
-							providerFailure(property, error);
+							if (generation === walletGeneration)
+								providerFailure(property, error, args[0]);
 							throw error;
 						}
 					};
@@ -223,6 +284,8 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 		role,
 		port,
 		step,
+		splicePolicy,
+		spliceAdoptions,
 		get payoutDelay() {
 			return payoutDelay;
 		},
@@ -240,7 +303,7 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 			const options = {
 				network: 'regtest' as const,
 				finalTaprootWallet: true,
-				dualFundedAssets: true,
+				...(splicing ? { assetSplice: true } : { dualFundedAssets: true }),
 				dataDir: join(dir, role),
 				...(mnemonic && { mnemonic }),
 				listenPort: port,
@@ -253,7 +316,20 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 				extensions: [extension]
 			};
 			node = await BeignetNode.create(options);
-			node.lightningNode.getChannelManager().on('error', (_channel, reason) => {
+			if (splicing)
+				assert(
+					node.lightningNode.getLocalFeatures().hasBit(459),
+					'Splice enrollment must advertise bit 459'
+				);
+			node.lightningNode.getChannelManager().on('error', (channel, reason) => {
+				if (
+					splicing &&
+					channel &&
+					splicePolicy.recordChannelRefusal(channel, reason)
+				) {
+					console.log(role + ' rejected the foreign splice issuance');
+					return;
+				}
 				if (openingSteps.includes(pending)) rejected('opening', reason);
 				else report(reason);
 			});
@@ -265,10 +341,12 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 		},
 		async restart() {
 			const words = node.getMnemonic();
+			++walletGeneration;
 			await node.gracefulShutdown();
 			await this.start(words);
 		},
 		async close() {
+			++walletGeneration;
 			try {
 				await node?.gracefulShutdown();
 			} finally {
@@ -277,7 +355,8 @@ function wallet(dir: string, role: Role, port: number, abort: AbortController) {
 		}
 	};
 }
-type Owner = ReturnType<typeof wallet>;
+export type NativeOwner = ReturnType<typeof wallet>;
+type Owner = NativeOwner;
 
 async function refresh(owner: Owner) {
 	unwrap(await owner.node.getWallet().refreshWallet({}));
@@ -311,6 +390,11 @@ async function spend(from: Owner, to: Owner, genesis: Genesis, amount: bigint) {
 		tapfreighter.SendState.Complete
 	);
 	await to.adapter.freighter.receive(receive);
+	if (splicing) {
+		assert(parcel.signedTx);
+		return txid(proof.decodeTx(Buffer.from(parcel.signedTx, 'hex')));
+	}
+	return undefined;
 }
 
 function txid(tx: proof.MsgTx) {
@@ -321,9 +405,12 @@ async function verifyPayout(
 	id: string,
 	fundingTxid: string,
 	closeTxid: string,
-	delay: number
+	delay: number,
+	expectedUnits: bigint,
+	generationTxids: string[]
 ) {
 	let reclaimed = 0n;
+	const recovered: { txid: string; vout: number }[] = [];
 	for (const record of await owned(owner, id)) {
 		const [hash, n] = record.anchorOutPoint.split(':');
 		assert(
@@ -346,12 +433,9 @@ async function verifyPayout(
 		const chain = history.map((p) => txid(p.anchorTx));
 		assert.equal(chain[chain.length - 1], hash);
 		const funded = chain.indexOf(fundingTxid);
-		assert(
-			funded >= 0,
-			'Wallet output does not descend from the funding transaction'
-		);
 		const closed = chain.indexOf(closeTxid);
 		if (closed >= 0) {
+			assert(funded >= 0, 'Exit proof must descend from the selected funding');
 			assert(closed > funded, 'Exit history precedes channel funding');
 			const payout = history[closed],
 				swept = history[closed + 1];
@@ -367,18 +451,32 @@ async function verifyPayout(
 				'Sweep confirmed before its negotiated delay'
 			);
 			reclaimed += BigInt(record.amount);
+			recovered.push({ txid: hash, vout: Number(n) });
+			if (splicing)
+				console.log(
+					JSON.stringify({
+						owner: owner.role,
+						funding: fundingTxid,
+						commitment: closeTxid,
+						commitmentVout: payout.inclusionProof.outputIndex,
+						creditedAnchor: record.anchorOutPoint,
+						amount: record.amount,
+						delay,
+						sweepHeight: swept.blockHeight
+					})
+				);
 		} else
-			assert.equal(
-				hash,
-				fundingTxid,
-				'Expected change on the original funding transaction'
+			assert(
+				generationTxids.includes(hash),
+				'Change or withdrawals must be on an authenticated funding transaction'
 			);
 	}
 	assert.equal(
 		reclaimed,
-		units[owner.role],
+		expectedUnits,
 		'The recovered units must come from the confirmed exit'
 	);
+	return recovered;
 }
 
 async function scenario(closer: Role) {
@@ -392,6 +490,7 @@ async function scenario(closer: Role) {
 	const a = wallet(dir, 'initiator', await freePort(), abort);
 	const b = wallet(dir, 'acceptor', await freePort(), abort);
 	const owners = [a, b];
+	const expectedWalletUnits = { ...before };
 	try {
 		for (const o of owners) {
 			o.step('starting original wallet');
@@ -489,7 +588,7 @@ async function scenario(closer: Role) {
 		assert.equal(view.remoteBalanceSats, other.localBalanceSats);
 		assert.equal(view.fundingTxid, fundingTxid);
 		assert(view.fundingOutputIndex !== undefined);
-		const source = {
+		let source = {
 			hash: Buffer.from(fundingTxid, 'hex').reverse(),
 			index: view.fundingOutputIndex
 		};
@@ -503,6 +602,92 @@ async function scenario(closer: Role) {
 		);
 		for (const o of owners)
 			assert.equal(await balance(o, id), before[o.role] - units[o.role]);
+		let currentSats = sats,
+			currentUnits = units;
+		let generations = [fundingTxid];
+		if (splicing) {
+			spliceNode(a);
+			spliceNode(b);
+			a.step('minting an unrelated issuance');
+			for (const owner of owners) {
+				await bitcoin('sendtoaddress', [
+					await owner.node.getNewAddress(),
+					0.02
+				]);
+			}
+			await mine(2);
+			for (const owner of owners) await refresh(owner);
+			await a.adapter.minter.queue({
+				name: 'Unrelated native splice ' + closer,
+				type: asset.AssetType.Normal,
+				amount: 37n
+			});
+			const separate = await a.adapter.minter.finalize({ feeRate: 1 });
+			await mine();
+			assert.equal(
+				(await a.adapter.minter.waitForConfirmation(separate.batchId)).state,
+				tapgarden.BatchState.Finalized
+			);
+			const untouched = (await a.adapter.minter.listAssets()).find(
+				(r) => r.assetId !== id && !r.spent && !r.watchOnly
+			);
+			assert(untouched && BigInt(untouched.amount) === 37n);
+			const result = await exerciseAssetSplices(
+				[a, b],
+				id,
+				view.channelId,
+				{ txid: fundingTxid, index: source.index },
+				sats,
+				units,
+				before,
+				waitFor
+			);
+			fundingTxid = result.parent.txid;
+			source = {
+				hash: Buffer.from(fundingTxid, 'hex').reverse(),
+				index: result.parent.index
+			};
+			currentSats = result.sats;
+			currentUnits = result.units;
+			for (const role of roles)
+				expectedWalletUnits[role] += result.settledUnits[role];
+			generations = result.generations;
+			if (closer === 'initiator')
+				await refuseUnrelatedWithdrawal(
+					[a, b],
+					view.channelId,
+					untouched.assetId,
+					result.parent,
+					waitFor
+				);
+			const [unrelated] = await owned(a, untouched.assetId);
+			assert.equal(unrelated.anchorOutPoint, untouched.anchorOutPoint);
+			assert.equal(unrelated.amount, untouched.amount);
+			const [hash, n] = unrelated.anchorOutPoint.split(':');
+			assert(await bitcoin('gettxout', [hash, Number(n)]));
+			const file = await a.adapter.freighter.exportProof(
+				Buffer.from(unrelated.assetId, 'hex'),
+				Buffer.from(unrelated.scriptKey, 'hex'),
+				unrelated.anchorOutPoint
+			);
+			assert.equal(
+				(
+					await tapd<{ valid: boolean }>('/v1/taproot-assets/proofs/verify', {
+						raw_proof_file: file.toString('hex')
+					})
+				).valid,
+				true
+			);
+			if (closer === 'initiator')
+				console.log(
+					JSON.stringify({
+						refusedIssuance: unrelated.assetId,
+						unrelatedOutpoint: unrelated.anchorOutPoint,
+						units: unrelated.amount,
+						parent: result.parent
+					})
+				);
+		}
 		a.node.disconnectPeer(b.node.getInfo().nodeId);
 		const publisher = closer === 'initiator' ? a : b;
 		if (closer === 'acceptor') {
@@ -514,6 +699,12 @@ async function scenario(closer: Role) {
 			'the publisher is disconnected',
 			() => publisher.node.getInfo().peerCount === 0
 		);
+		if (splicing)
+			await waitFor('the offline publisher verified its active funding', () =>
+				spliceNode(publisher)
+					.getChannelManager()
+					.isAssetSpliceFundingAvailable(view.channelId, fundingTxid)
+			);
 		const result = publisher.node.forceCloseChannel(view.channelId);
 		assert(result.ok, result.error);
 		assert(
@@ -540,16 +731,29 @@ async function scenario(closer: Role) {
 				!!spent && spent.height > 0 && txid(spent.transaction) === closeTxid
 			);
 		});
+		let closingObservation: string | undefined;
 		await waitFor(
 			'the delayed payout is reported in the closing balance',
-			() =>
-				publisher.node.getBalance().assetChannelClosingSats ===
-				Number(sats[closer])
+			() => {
+				const amount = publisher.node.getBalance().assetChannelClosingSats;
+				if (splicing && String(amount) !== closingObservation) {
+					closingObservation = String(amount);
+					console.log(
+						JSON.stringify({
+							closer,
+							commitment: closeTxid,
+							closingSats: amount ?? null,
+							expectedClosingSats: String(currentSats[closer])
+						})
+					);
+				}
+				return amount === Number(currentSats[closer]);
+			}
 		);
 		assert(publisher.payoutDelay && publisher.payoutDelay > 1);
 		assert.equal(
 			await balance(publisher, id),
-			before[closer] - units[closer],
+			expectedWalletUnits[closer] - currentUnits[closer],
 			'Delayed units were credited before maturity'
 		);
 		// Each batch waits until Electrum serves its new tip before mining more.
@@ -560,7 +764,7 @@ async function scenario(closer: Role) {
 			remaining -= count;
 			assert.equal(
 				await balance(publisher, id),
-				before[closer] - units[closer],
+				expectedWalletUnits[closer] - currentUnits[closer],
 				'Delayed units were credited before maturity'
 			);
 		}
@@ -571,7 +775,8 @@ async function scenario(closer: Role) {
 			async () => {
 				await mine();
 				for (const o of owners)
-					if ((await balance(o, id)) !== before[o.role]) return false;
+					if ((await balance(o, id)) !== expectedWalletUnits[o.role])
+						return false;
 				return true;
 			},
 			600000
@@ -581,21 +786,53 @@ async function scenario(closer: Role) {
 				(o) => o.node.getBalance().assetChannelClosingSats === undefined
 			)
 		);
+		const recovered = new Map<Role, { txid: string; vout: number }[]>();
 		for (const o of owners) {
 			o.step('verifying recovered asset history with tapd');
-			await verifyPayout(
-				o,
-				id,
-				fundingTxid,
-				closeTxid,
-				o === publisher ? publisher.payoutDelay : 1
+			recovered.set(
+				o.role,
+				await verifyPayout(
+					o,
+					id,
+					fundingTxid,
+					closeTxid,
+					o === publisher ? publisher.payoutDelay : 1,
+					currentUnits[o.role],
+					generations
+				)
 			);
 		}
 		// Each transfer exceeds that owner's original asset change. Both require a recovered output.
 		a.step('spending recovered units');
-		await spend(a, b, genesis, 600n);
+		const spendA = await spend(a, b, genesis, expectedWalletUnits.initiator);
 		b.step('spending recovered units');
-		await spend(b, a, genesis, 1000n);
+		const spendB = await spend(b, a, genesis, 1000n);
+		if (splicing) {
+			for (const [i, o] of owners.entries()) {
+				const spendingTxid = [spendA, spendB][i];
+				assert(spendingTxid);
+				const confirmed = await bitcoin<{
+					confirmations: number;
+					vin: { txid: string; vout: number }[];
+				}>('getrawtransaction', [spendingTxid, true]);
+				assert(confirmed.confirmations >= 1);
+				for (const prev of recovered.get(o.role)!) {
+					assert(
+						confirmed.vin.some(
+							(v) => v.txid === prev.txid && v.vout === prev.vout
+						)
+					);
+					assert.equal(await bitcoin('gettxout', [prev.txid, prev.vout]), null);
+					console.log(
+						JSON.stringify({
+							owner: o.role,
+							spentRecovered: prev,
+							spendingTxid
+						})
+					);
+				}
+			}
+		}
 		assert.equal(await balance(a, id), 1000n);
 		assert.equal(await balance(b, id), 0n);
 		console.log(
@@ -614,6 +851,15 @@ async function scenario(closer: Role) {
 async function main() {
 	if (!capable())
 		throw Error('Beignet must advertise the dualFunding:v1 extension');
+	if (
+		splicing &&
+		typeof (
+			native.node as unknown as {
+				LightningNode?: { prototype?: { startAssetSplice?: unknown } };
+			}
+		).LightningNode?.prototype?.startAssetSplice !== 'function'
+	)
+		throw Error('Engine does not expose the asset splice SDK entry');
 	if (process.argv.includes('--check')) return;
 	await configureTapd();
 	for (const closer of roles) await scenario(closer);

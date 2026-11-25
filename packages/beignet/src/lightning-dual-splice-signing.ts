@@ -14,6 +14,7 @@ import {
 	loadWalletSpliceExits,
 	checkWalletSpliceExitBinding
 } from './lightning-dual-splice-exits';
+import { checkLiveSpliceExits } from './lightning-dual-splice-live-exits';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
 import {
 	checkCurrent,
@@ -99,6 +100,7 @@ export async function signWalletSpliceFunding(
 		tx.toHex() !== receipt.candidate.funding.fundingTxHex ||
 		tx.hasWitnesses() ||
 		receipt.stateNumber !== String(ctx.stateNumber) ||
+		receipt.priorDigest !== (ctx.priorDigest && hex(ctx.priorDigest)) ||
 		receipt.parent.fundingTxid + ':' + receipt.parent.outputIndex !==
 			point(ctx.oldOutpoint) ||
 		spliceEvidence(store, 'exits/' + ctx.channelId + '/' + digest) !==
@@ -183,7 +185,9 @@ export async function signWalletSpliceFunding(
 				: base!.data.inputs[sourceIndex])
 		});
 	}
-	checkWalletSpliceExitBinding(store, ctx.attempt, receipt);
+	if (ctx.stateNumber === 0n)
+		checkWalletSpliceExitBinding(store, ctx.attempt, receipt);
+	else checkLiveSpliceExits(store, ctx.attempt, receipt);
 	if (
 		plain.length !== walletInputs.size ||
 		indicesOwned.length !== wanted.length ||

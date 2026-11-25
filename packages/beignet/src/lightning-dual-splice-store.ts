@@ -30,7 +30,12 @@ export function readSpliceRecord<T>(
 export interface SpliceInventory {
 	groupKey?: string;
 	keys: readonly [string, string];
-	balances: { assetId: string; initiator: string; acceptor: string }[];
+	balances: {
+		assetId: string;
+		initiator: string;
+		acceptor: string;
+		encumbered?: string;
+	}[];
 }
 export interface ActiveSplice {
 	finalDigest: string;

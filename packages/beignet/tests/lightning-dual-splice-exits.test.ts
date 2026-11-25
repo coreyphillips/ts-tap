@@ -7,13 +7,12 @@ import {
 	payments as bitcoinPayments,
 	script
 } from 'bitcoinjs-lib';
-import { encoding, proof, tapchannelmsg } from '../../../src';
+import { proof, tapchannelmsg } from '../../../src';
 import { pub, secret } from '../../../tests/unit/dual_funding_fixtures';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
 import { hex, normalized, unhex } from '../src/lightning-dual-funding-data';
 import {
 	openingScripts,
-	scripts,
 	type AssetOpenPair,
 	type IAssetOpenExit
 } from '../src/lightning-engine';
@@ -23,6 +22,13 @@ import {
 	type SpliceHolderView,
 	type WalletSpliceExitViews
 } from '../src/lightning-dual-splice-exits';
+import {
+	fundingInternal,
+	fundingPrivateKey
+} from './lightning-dual-splice-test-keys';
+import { base, view } from './lightning-dual-update-fixture';
+import type { UpdateRound } from '../src/lightning-dual-update-types';
+import { loadWalletUpdateReceipt } from '../src/lightning-dual-update';
 import { openingFixture } from './lightning-dual-splice-fixture';
 
 const tuple = <T>(v: T[]): AssetOpenPair<T> => [v[0], v[1]];
@@ -46,49 +52,6 @@ function trees(holder: number) {
 		'final'
 	);
 	return { local, remote, delayed, revocation };
-}
-function fundingInternal(ids: number[]): Buffer {
-	return normalized(
-		scripts().createTaprootFundingScript(
-			pub(ids[0]),
-			pub(ids[1]),
-			undefined,
-			Buffer.alloc(32)
-		).internalKey
-	);
-}
-// The fixture controls both private keys. Derive the BIP327 test aggregate and apply the BIP341 asset root tweak.
-function fundingPrivateKey(ids: number[], root: Buffer): Buffer {
-	const order =
-		0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
-	const scalar = (b: Buffer) => BigInt('0x' + hex(b));
-	const raw = (n: bigint) =>
-		Buffer.from(n.toString(16).padStart(64, '0'), 'hex');
-	const sorted = [...ids].sort((a, b) => Buffer.compare(pub(a), pub(b)));
-	const list = encoding.taggedHash(
-		'KeyAgg list',
-		Buffer.concat(sorted.map(pub))
-	);
-	const coefficient = scalar(
-		encoding.taggedHash(
-			'KeyAgg coefficient',
-			Buffer.concat([list, pub(sorted[0])])
-		)
-	);
-	let base =
-		(coefficient * scalar(secret(sorted[0])) + scalar(secret(sorted[1]))) %
-		order;
-	if (ecc.pointFromScalar(raw(base), true)![0] === 3) base = order - base;
-	const key = fundingInternal(ids).subarray(1);
-	assert.equal(
-		hex(Buffer.from(ecc.pointFromScalar(raw(base), true)!).subarray(1)),
-		hex(key)
-	);
-	return raw(
-		(base +
-			scalar(encoding.taggedHash('TapTweak', Buffer.concat([key, root])))) %
-			order
-	);
 }
 function holderView(
 	holder: number,
@@ -581,6 +544,123 @@ describe('splice commitment proof retention', function () {
 						);
 					}
 				}
+				if (scenario === 'bitcoin') {
+					const updateDigest = Buffer.alloc(32, 96);
+					const rounds = devices.map((d, i): UpdateRound => {
+						const receipt = loadWalletSpliceExits(
+							d.store,
+							ctx[i].channelId,
+							hex(finalDigest)
+						);
+						return {
+							channelId: ctx[i].channelId,
+							stateNumber: 1n,
+							digest: updateDigest,
+							localIsInitiator: i === 0,
+							changes: [{ kind: 'fee', feeratePerKw: 250 }],
+							terms: {
+								localBasepoints: base(i),
+								remoteBasepoints: base(1 - i),
+								commitmentFeeratePerKw: 250,
+								localToSelfDelay: 12,
+								remoteToSelfDelay: 12,
+								localDustLimitSatoshis: 354,
+								remoteDustLimitSatoshis: 354
+							},
+							members: [receipt.parent, receipt.candidate].map((b, n) => {
+								const tx = Transaction.fromHex(b.funding.fundingTxHex),
+									amount = n ? 525 : 550;
+								return {
+									outpoint: b.fundingTxid + ':' + b.outputIndex,
+									funding: b.funding,
+									fundingRoot: unhex(b.fundingRoot),
+									fundingProofs: unhex(b.fundingProofs),
+									local: view(i, i, 1, tx, [], amount),
+									remote: view(i, 1 - i, 1, tx, [], amount)
+								};
+							})
+						};
+					});
+					await assert.rejects(
+						wallet[0].signAssetUpdateViews({
+							...rounds[0],
+							members: rounds[0].members.slice(0, 1)
+						})
+					);
+					const joint = tuple(
+						await Promise.all(
+							wallet.map((w, i) => w.signAssetUpdateViews(rounds[i]))
+						)
+					);
+					const partials = tuple(
+						await Promise.all(
+							wallet.map((w, i) =>
+								w.signAssetUpdateHtlcs(rounds[i], joint, {
+									signHtlc: () => {
+										throw Error('Unexpected HTLC');
+									}
+								})
+							)
+						)
+					);
+					for (const i of [0, 1]) {
+						const e = await wallet[i].verifyAssetUpdateViews(
+							rounds[i],
+							joint,
+							partials
+						);
+						const signed = e.map((x, n) => {
+							const m = rounds[i].members[n],
+								f = Transaction.fromHex(m.funding.fundingTxHex),
+								priv = fundingPrivateKey(n ? newKeys : oldKeys, m.fundingRoot);
+							const full = (side: 'local' | 'remote') => {
+								const tx = m[side].tx.clone(),
+									c = tapchannelmsg.decodeCommitment(x[side].proofs);
+								tx.outs = c.localAssets[0].proof.anchorTx.txOut.map((o) => ({
+									value: Number(o.value),
+									script: o.pkScript
+								}));
+								if (side === 'local')
+									tx.setWitness(0, [
+										Buffer.from(
+											ecc.signSchnorr(
+												tx.hashForWitnessV1(
+													0,
+													[f.outs[0].script],
+													[f.outs[0].value],
+													0
+												),
+												priv
+											)
+										)
+									]);
+								return tx;
+							};
+							return {
+								outpoint: x.outpoint,
+								local: full('local'),
+								remote: full('remote'),
+								localEvidence: x.local,
+								remoteEvidence: x.remote
+							};
+						});
+						await assert.rejects(
+							wallet[i].retainAssetUpdateViews(rounds[i], signed.slice(1))
+						);
+						await wallet[i].retainAssetUpdateViews(rounds[i], signed);
+						for (const a of signed)
+							assert.equal(
+								loadWalletUpdateReceipt(
+									devices[i].store,
+									ctx[i].channelId,
+									hex(updateDigest),
+									'1',
+									a.outpoint
+								).localCommitment,
+								a.local.toHex()
+							);
+					}
+				}
 				await opened.env.wallet.broadcast(proof.decodeTx(candidate.toBuffer()));
 				const block = await opened.env.chain.waitForConfirmation(
 					proof.decodeTx(candidate.toBuffer()),
@@ -613,12 +693,14 @@ describe('splice commitment proof retention', function () {
 						needsReconciliation: false
 					};
 					const observation = { ...anchor, currentLock: () => state };
+					let fundingSpent = true;
 					const before = device.wallet.chain.isAnchorUnspent.bind(
 						device.wallet.chain
 					);
 					device.wallet.chain.isAnchorUnspent = async (op, pk) =>
 						op.hash.equals(candidate.getHash())
-							? !!candidate.outs[op.index]?.script.equals(pk)
+							? !(fundingSpent && op.index === 0) &&
+								!!candidate.outs[op.index]?.script.equals(pk)
 							: before(op, pk);
 					await assert.rejects(
 						provider.verifySpliceFunding({
@@ -626,6 +708,11 @@ describe('splice commitment proof retention', function () {
 							blockHash: '00'.repeat(32)
 						})
 					);
+					await assert.rejects(
+						provider.verifySpliceFunding(observation),
+						/already been spent/
+					);
+					fundingSpent = false;
 					await provider.verifySpliceFunding(observation);
 					await assert.rejects(provider.confirmSpliceFunding(observation));
 					state.localBlockHash = blockHash;
@@ -658,6 +745,15 @@ describe('splice commitment proof retention', function () {
 
 					await provider.confirmSpliceFunding(observation);
 					await provider.confirmSpliceFunding(observation);
+					fundingSpent = true;
+					await provider.verifySpliceFunding(observation);
+					await assert.rejects(
+						provider.verifySpliceFunding({
+							...observation,
+							blockHash: '11'.repeat(32)
+						})
+					);
+					fundingSpent = false;
 					const candidatePoint = { hash: candidate.getHash(), index: 0 };
 					const after = (await device.stores.assets.listAssets()).filter(
 						(r) => r.anchorOutPoint === candidate.getId() + ':0'

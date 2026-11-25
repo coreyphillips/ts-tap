@@ -183,7 +183,10 @@ async function verified(
 			if (i !== branch.outputIndex) throw Error('Funding output order changed');
 			for (const b of inventory.balances)
 				expected.set(i + '/' + b.assetId, {
-					amount: BigInt(b.initiator) + BigInt(b.acceptor),
+					amount:
+						BigInt(b.initiator) +
+						BigInt(b.acceptor) +
+						BigInt(b.encumbered ?? 0),
 					script: hex(joint),
 					mine: false,
 					kind: 'funding'
@@ -296,14 +299,49 @@ async function verified(
 	lock(c, 'verify');
 	return { local, records, receipt, attempt, prefix, checkBlock };
 }
+function admittedGeneration(
+	c: WalletSpliceObservation,
+	checked: Awaited<ReturnType<typeof verified>>,
+	prior: Adoption
+): void {
+	lock(c, 'adopt');
+	if (
+		prior.reconciling ||
+		prior.finalDigest !== c.finalDigest ||
+		prior.attempt !== checked.attempt ||
+		prior.blockHash !== c.blockHash ||
+		prior.blockHeight !== c.blockHeight ||
+		prior.outpoint !== c.fundingTxid + ':' + c.fundingOutputIndex ||
+		prior.stateNumber !== checked.receipt.stateNumber ||
+		prior.owned.length !== checked.records.length ||
+		!checked.records.every(({ record }) =>
+			prior.owned.some(
+				(old) =>
+					old.assetId === record.assetId &&
+					old.asset === record.asset &&
+					old.scriptKey === record.scriptKey &&
+					old.anchorOutPoint === record.anchorOutPoint &&
+					old.watchOnly === record.watchOnly
+			)
+		)
+	)
+		throw Error('Historical funding does not match the admitted generation');
+}
 export async function verifyWalletSpliceFunding(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
 	source: WalletSpliceObservation
 ): Promise<void> {
-	const { records } = await verified(wallet, store, context(source));
-	if (records.some((o) => o.record.watchOnly && o.record.spentExternally))
-		throw Error('Candidate funding has already been spent');
+	const c = context(source),
+		checked = await verified(wallet, store, c);
+	if (
+		checked.records.some((o) => o.record.watchOnly && o.record.spentExternally)
+	) {
+		const key = 'adoption/' + c.finalDigest;
+		if (!spliceEvidence(store, key))
+			throw Error('Candidate funding has already been spent');
+		admittedGeneration(c, checked, readSpliceRecord<Adoption>(store, key));
+	}
 }
 function active(
 	store: lightning.LightningStore,
@@ -347,6 +385,7 @@ export async function confirmWalletSpliceFunding(
 		if (prior?.reconciling || recorded?.reconciling)
 			throw Error('Splice needs reconciliation before adoption');
 		if (recorded && !prior) throw Error('Missing adopted channel head');
+		if (recorded) admittedGeneration(c, verifiedFunding, recorded);
 		if (recorded && prior?.finalDigest !== c.finalDigest) {
 			await wallet.anchor?.releaseFunding?.(prefix);
 			return;

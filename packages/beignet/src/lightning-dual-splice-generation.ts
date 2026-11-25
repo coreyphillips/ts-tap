@@ -22,6 +22,7 @@ import {
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import type { AssetLightningWallet } from './lightning-service';
 import type { AssetOpenPair, IAssetOpenExit } from './lightning-engine';
+import { loadSecuredSpliceInventory } from './lightning-dual-splice-proposal';
 import type {
 	LocalSplice,
 	WalletSpliceContext
@@ -38,7 +39,7 @@ import {
 	type SpliceInventory
 } from './lightning-dual-splice-store';
 type Exit = { local: IAssetOpenExit; remote: IAssetOpenExit };
-export async function loadWalletSpliceParent(
+async function loadConfirmedSpliceFunding(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
 	ctx: WalletSpliceContext
@@ -48,7 +49,10 @@ export async function loadWalletSpliceParent(
 		unpack<T>(unbytes(stored<string>(store, name + '/' + id)!));
 	const original = opened<AssetOpenPair<Proposal>>('paired');
 	if (!spliceEvidence(store, 'active/' + ctx.channelId)) {
-		const origin = await loadOpeningSpliceParent(wallet, store, ctx);
+		const origin = await loadOpeningSpliceParent(wallet, store, {
+			...ctx,
+			stateNumber: 0n
+		});
 		return {
 			...origin,
 			participants: original,
@@ -60,7 +64,7 @@ export async function loadWalletSpliceParent(
 	if (
 		head.reconciling ||
 		head.outpoint !== point(ctx.oldOutpoint) ||
-		head.stateNumber !== String(ctx.stateNumber)
+		BigInt(head.stateNumber) > ctx.stateNumber
 	)
 		throw Error(
 			'Splice parent is no longer the original device active funding'
@@ -140,7 +144,8 @@ export async function loadWalletSpliceParent(
 			point(snap.outPoint) !== head.outpoint ||
 			hex(asset.assetId(a)) !== b.assetId ||
 			!a.scriptKey.equals(joint) ||
-			a.amount !== BigInt(b.initiator) + BigInt(b.acceptor) ||
+			a.amount !==
+				BigInt(b.initiator) + BigInt(b.acceptor) + BigInt(b.encumbered ?? 0) ||
 			record.amount !== String(a.amount) ||
 			record.asset !== hex(asset.encodeAsset(a)) ||
 			(a.groupKey && hex(a.groupKey.groupPubKey)) !== inv.groupKey ||
@@ -174,18 +179,33 @@ export async function loadWalletSpliceParent(
 		)
 	};
 	const localOrder = [participants[me], participants[1 - me]];
-	const localTx = await verifyExitShares(
-		parentExits.local,
-		localOrder,
-		snapshots,
-		verifier
-	);
-	await verifyExitShares(
-		parentExits.remote,
-		[...localOrder].reverse(),
-		snapshots,
-		verifier
-	);
+	const localTx =
+		BigInt(head.stateNumber) === 0n
+			? await verifyInitialExits()
+			: proof.decodeTx(
+					unhex(
+						readSpliceRecord<{ candidate: { localCommitment: string } }>(
+							store,
+							prefix + 'exits'
+						).candidate.localCommitment
+					)
+				);
+	async function verifyInitialExits() {
+		const checked = await verifyExitShares(
+			parentExits.local,
+			localOrder,
+			snapshots,
+			verifier
+		);
+		await verifyExitShares(
+			parentExits.remote,
+			[...localOrder].reverse(),
+			snapshots,
+			verifier
+		);
+
+		return checked;
+	}
 	const packet = tappsbt.fromProofs(
 		histories.map(proof.fileLastProof),
 		'taprt',
@@ -233,7 +253,7 @@ export async function loadWalletSpliceParent(
 				assetId: unhex(b.assetId, 32),
 				initiator: BigInt(b.initiator),
 				acceptor: BigInt(b.acceptor),
-				encumbered: 0n,
+				encumbered: BigInt(b.encumbered ?? 0),
 				initiatorDelta: 0n,
 				acceptorDelta: 0n
 			}))
@@ -241,5 +261,62 @@ export async function loadWalletSpliceParent(
 		parentExits,
 		parentFunding: final,
 		participants: [participants[0], participants[1]] as AssetOpenPair<Proposal>
+	};
+}
+
+export async function loadWalletSpliceParent(
+	wallet: AssetLightningWallet,
+	store: lightning.LightningStore,
+	ctx: WalletSpliceContext
+) {
+	const origin = await loadConfirmedSpliceFunding(wallet, store, ctx);
+	const secured = ctx.priorDigest
+		? loadSecuredSpliceInventory(store, ctx)
+		: undefined;
+	if (!secured) return { ...origin, secured };
+	if (
+		secured.fundingRoot !== hex(origin.parent.oldFundingRoot) ||
+		secured.fundingProofs !== origin.parentFunding.proofs
+	)
+		throw Error('Secured state covers a different funding history');
+	const mine = origin.localOwner === 'initiator';
+	const amounts = secured.ledger.balances.map((b) => {
+		const previous = origin.parent.balances.find(
+			(x) => hex(x.assetId) === b.id
+		);
+		const encumbered = secured.ledger.htlcs.reduce(
+			(n, h) =>
+				n + BigInt(h.allocations.find((a) => a.assetId === b.id)?.units ?? 0),
+			0n
+		);
+		if (
+			!previous ||
+			BigInt(b.local) + BigInt(b.peer) + encumbered !==
+				previous.initiator + previous.acceptor + previous.encumbered
+		)
+			throw Error('Secured commitment does not conserve the funded issuance');
+		return {
+			...previous,
+			initiator: BigInt(mine ? b.local : b.peer),
+			acceptor: BigInt(mine ? b.peer : b.local),
+			encumbered
+		};
+	});
+	if (amounts.length !== origin.parent.balances.length)
+		throw Error('Missing secured funding issuance');
+	const participants = origin.participants.map((p, i) => ({
+		...p,
+		assets: amounts
+			.filter((b) => (i ? b.acceptor : b.initiator) > 0n)
+			.map((b) => ({
+				id: hex(b.assetId),
+				units: String(i ? b.acceptor : b.initiator)
+			}))
+	}));
+	return {
+		...origin,
+		parent: { ...origin.parent, balances: amounts },
+		participants: [participants[0], participants[1]] as AssetOpenPair<Proposal>,
+		secured
 	};
 }

@@ -1,0 +1,349 @@
+import { Transaction } from 'bitcoinjs-lib';
+import { encoding, lightning, tapgarden } from 'ts-tap';
+import {
+	bytes,
+	hex,
+	unhex,
+	unbytes,
+	unpack,
+	stored,
+	ownedScript,
+	type LocalPlan,
+	type Proposal
+} from './lightning-dual-funding-data';
+import type { FinalOpeningFunding } from './lightning-dual-funding';
+import type { WalletSpliceExitReceipt } from './lightning-dual-splice-exits';
+import {
+	readSpliceRecord,
+	spliceKey,
+	spliceNamespace,
+	spliceEvidence,
+	type ActiveSplice,
+	type SpliceInventory
+} from './lightning-dual-splice-store';
+import type {
+	LocalSplice,
+	SpliceProposal
+} from './lightning-dual-splice-proposal';
+import type {
+	UpdateRound,
+	UpdateHtlc,
+	Device
+} from './lightning-dual-update-types';
+export interface FundingInventory {
+	outpoint: string;
+	parent?: {
+		outpoint: string;
+		changes: { id: string; owner: Device; delta: string }[];
+	};
+	final: FinalOpeningFunding;
+	keys: [string, string];
+	localKey: tapgarden.KeyRecord;
+	payouts: [string, string];
+	balances: Balance[];
+}
+export interface Balance {
+	id: string;
+	local: string;
+	peer: string;
+}
+export interface StoredHtlc {
+	id: string;
+	offeredBy: Device;
+	amountMsat: string;
+	paymentHash: string;
+	cltvExpiry: number;
+	allocations: { assetId: string; units: string }[];
+}
+export interface UpdateLedger {
+	balances: Balance[];
+	htlcs: StoredHtlc[];
+	next: { local: string; peer: string };
+}
+export const updateKey = (
+	r: Pick<UpdateRound, 'channelId' | 'stateNumber' | 'digest'>
+) =>
+	'update/' +
+	r.channelId +
+	'/' +
+	String(r.stateNumber) +
+	'/' +
+	hex(r.digest) +
+	'/';
+const fundingPoint = (f: FinalOpeningFunding) =>
+	Transaction.fromBuffer(unbytes(f.transaction)).getId() + ':' + f.fundingIndex;
+function opening<T>(s: lightning.LightningStore, field: string): T {
+	const x = stored<string>(s, field);
+	if (!x) throw Error('Missing original asset channel record');
+	return unpack<T>(unbytes(x));
+}
+/** Select the authenticated funding inventory and the next still enforceable candidate on this device. */
+export function updateFunding(
+	store: lightning.LightningStore,
+	r: UpdateRound
+): FundingInventory[] {
+	unhex(r.channelId, 32);
+	if (
+		!Buffer.isBuffer(r.digest) ||
+		r.digest.length !== 32 ||
+		typeof r.stateNumber !== 'bigint' ||
+		r.stateNumber < 1n ||
+		r.stateNumber >= 1n << 48n
+	)
+		throw Error('Invalid state update identity');
+	const pointer = stored<string>(store, 'channel/' + r.channelId);
+	if (!pointer) throw Error('Missing original opening');
+	const attempt = hex(unbytes(pointer)),
+		local = stored<LocalPlan>(store, 'local/' + attempt);
+	if (
+		local?.walletGeneration !== 4 ||
+		local.channelId !== r.channelId ||
+		(local.owner === 'initiator') !== r.localIsInitiator
+	)
+		throw Error(
+			'Update requires the original enrolled device and channel role'
+		);
+	const pair = opening<[Proposal, Proposal]>(store, 'paired/' + attempt),
+		mine = r.localIsInitiator ? 0 : 1;
+	const totals = (ps: Proposal[]) => {
+		const ids = new Set(ps.flatMap((p) => p.assets.map((a) => a.id)));
+		return [...ids].sort().map((id) => ({
+			id,
+			local: ps[0].assets.find((a) => a.id === id)?.units ?? '0',
+			peer: ps[1].assets.find((a) => a.id === id)?.units ?? '0'
+		}));
+	};
+	const original = opening<FinalOpeningFunding>(store, 'final/' + attempt);
+	const payouts: [string, string] = [
+		pair[mine].payoutKey,
+		pair[1 - mine].payoutKey
+	];
+	const base: FundingInventory = {
+		outpoint: fundingPoint(original),
+		final: original,
+		keys: [pair[mine].jointKey, pair[1 - mine].jointKey],
+		localKey: local.joint,
+		payouts,
+		balances: totals([pair[mine], pair[1 - mine]])
+	};
+	const head =
+		spliceEvidence(store, 'active/' + r.channelId) &&
+		readSpliceRecord<ActiveSplice>(store, 'active/' + r.channelId);
+	if (head && head.reconciling)
+		throw Error('Funding reorganization is awaiting reconciliation');
+	const root = head ? head.outpoint : base.outpoint;
+	const candidates = new Map<string, FundingInventory>();
+	candidates.set(base.outpoint, base);
+	const pointers = store.transaction((tx) =>
+		tx
+			.keys(spliceNamespace + 'exits/' + r.channelId + '/')
+			.map((k) => JSON.parse(tx.get(k)!) as string)
+	);
+	const pending: string[] = [];
+	for (const p of pointers) {
+		const prefix = spliceKey(unbytes(p)),
+			receipt = readSpliceRecord<WalletSpliceExitReceipt>(
+				store,
+				prefix + 'exits'
+			);
+		const loc = readSpliceRecord<LocalSplice>(store, prefix + 'local');
+		if (
+			receipt.channelId !== r.channelId ||
+			loc.proposal.channelId !== r.channelId
+		)
+			throw Error('Splice update funding belongs to another channel');
+		const op =
+			receipt.candidate.fundingTxid + ':' + receipt.candidate.outputIndex;
+		const isPending =
+			receipt.parent.fundingTxid + ':' + receipt.parent.outputIndex === root &&
+			op !== root &&
+			!!spliceEvidence(store, prefix + 'bitcoin-witnesses');
+		if (!isPending && op !== root) continue;
+		const inv = readSpliceRecord<SpliceInventory>(store, prefix + 'inventory');
+		const final = readSpliceRecord<FinalOpeningFunding>(
+			store,
+			prefix + 'final'
+		);
+		const side = loc.proposal.owner,
+			other = side === 'initiator' ? 'acceptor' : 'initiator',
+			mi = side === 'initiator' ? 0 : 1;
+		if (
+			fundingPoint(final) !== op ||
+			final.root !== receipt.candidate.fundingRoot
+		)
+			throw Error('Retained splice funding receipt changed');
+		const binding = readSpliceRecord<{
+			pair: [SpliceProposal, SpliceProposal];
+		}>(store, prefix + 'binding');
+		const changes = binding.pair.flatMap((p) =>
+			p.deltas.map((d) => ({
+				id: d.id,
+				owner: (p.owner === side ? 'local' : 'peer') as Device,
+				delta: d.delta
+			}))
+		);
+		candidates.set(op, {
+			outpoint: op,
+			parent: {
+				outpoint: receipt.parent.fundingTxid + ':' + receipt.parent.outputIndex,
+				changes
+			},
+			final,
+			keys: [inv.keys[mi], inv.keys[1 - mi]],
+			localKey: loc.joint,
+			payouts,
+			balances: inv.balances.map((b) => ({
+				id: b.assetId,
+				local: b[side],
+				peer: b[other]
+			}))
+		});
+		if (isPending) pending.push(op);
+	}
+	const live = new Set([root, ...pending]);
+	if (
+		live.size !== r.members.length ||
+		new Set(r.members.map((x) => x.outpoint)).size !== live.size
+	)
+		throw Error('Update must cover every enforceable funding output');
+	return r.members.map((m) => {
+		const f = candidates.get(m.outpoint);
+		if (
+			!f ||
+			!live.has(m.outpoint) ||
+			f.keys[0] !== hex(ownedScript(f.localKey).subarray(1)) ||
+			hex(m.fundingRoot) !== f.final.root ||
+			bytes(m.fundingProofs) !== f.final.proofs ||
+			m.funding.fundingTxHex !==
+				Transaction.fromBuffer(unbytes(f.final.transaction)).toHex() ||
+			m.funding.fundingOutputIndex !== f.final.fundingIndex
+		)
+			throw Error('Update funding differs from the approved wallet generation');
+		return f;
+	});
+}
+const other = (s: Device): Device => (s === 'local' ? 'peer' : 'local');
+export function htlcRow(h: UpdateHtlc): StoredHtlc {
+	if (
+		(h.offeredBy !== 'local' && h.offeredBy !== 'peer') ||
+		typeof h.id !== 'bigint' ||
+		h.id < 0n ||
+		h.id > 0xffffffffffffffffn ||
+		typeof h.amountMsat !== 'bigint' ||
+		h.amountMsat <= 0n ||
+		!Buffer.isBuffer(h.paymentHash) ||
+		h.paymentHash.length !== 32 ||
+		!Number.isSafeInteger(h.cltvExpiry) ||
+		h.cltvExpiry < 0 ||
+		h.cltvExpiry > 0xffffffff
+	)
+		throw Error('Invalid asset update HTLC');
+	const allocations = h.allocations
+		.map((a) => {
+			unhex(a.assetId, 32);
+			if (
+				typeof a.units !== 'bigint' ||
+				a.units < 1n ||
+				a.units > 0xffffffffffffffffn
+			)
+				throw Error('Invalid issuance-specific HTLC amount');
+			return { assetId: a.assetId, units: String(a.units) };
+		})
+		.sort((a, b) => a.assetId.localeCompare(b.assetId));
+	if (new Set(allocations.map((a) => a.assetId)).size !== allocations.length)
+		throw Error('Duplicate HTLC issuance');
+	return {
+		id: String(h.id),
+		offeredBy: h.offeredBy,
+		amountMsat: String(h.amountMsat),
+		paymentHash: hex(h.paymentHash),
+		cltvExpiry: h.cltvExpiry,
+		allocations
+	};
+}
+export function advanceLedger(
+	r: UpdateRound,
+	initial: FundingInventory,
+	prior?: UpdateLedger
+): UpdateLedger {
+	const l: UpdateLedger = prior
+		? JSON.parse(JSON.stringify(prior))
+		: {
+				balances: initial.balances.map((b) => ({ ...b })),
+				htlcs: [],
+				next: { local: '0', peer: '0' }
+			};
+	for (const c of r.changes) {
+		if (c.kind === 'fee') {
+			if (!Number.isSafeInteger(c.feeratePerKw) || c.feeratePerKw < 1)
+				throw Error('Invalid update fee');
+			continue;
+		}
+		if (c.kind === 'add') {
+			const h = htlcRow(c.htlc);
+			if (l.next[h.offeredBy] !== h.id)
+				throw Error('Unexpected HTLC id for offerer');
+			for (const a of h.allocations) {
+				const b = l.balances.find((b) => b.id === a.assetId);
+				if (!b || BigInt(b[h.offeredBy]) < BigInt(a.units))
+					throw Error('Insufficient free units for this offerer and issuance');
+				b[h.offeredBy] = String(BigInt(b[h.offeredBy]) - BigInt(a.units));
+			}
+			l.htlcs.push(h);
+			l.next[h.offeredBy] = String(c.htlc.id + 1n);
+		} else {
+			if (c.kind !== 'fulfill' && c.kind !== 'fail')
+				throw Error('Unknown asset update');
+			const i = l.htlcs.findIndex(
+				(h) => h.offeredBy === c.offeredBy && h.id === String(c.id)
+			);
+			if (i < 0) throw Error('Missing prior directional HTLC');
+			const h = l.htlcs[i];
+			if (
+				c.kind === 'fulfill' &&
+				(!Buffer.isBuffer(c.preimage) ||
+					c.preimage.length !== 32 ||
+					hex(encoding.sha256(c.preimage)) !== h.paymentHash)
+			)
+				throw Error('Fulfillment does not open the payment hash');
+			const who = c.kind === 'fulfill' ? other(h.offeredBy) : h.offeredBy;
+			for (const a of h.allocations) {
+				const b = l.balances.find((b) => b.id === a.assetId)!;
+				b[who] = String(BigInt(b[who]) + BigInt(a.units));
+			}
+			l.htlcs.splice(i, 1);
+		}
+	}
+	return l;
+}
+
+/** Carry earlier irrevocable ownership and bound HTLCs onto a replacement funding inventory. */
+export function rebasedLedger(
+	parent: UpdateLedger,
+	f: FundingInventory
+): UpdateLedger {
+	if (!f.parent) throw Error('Missing authenticated predecessor funding');
+	const joined: UpdateLedger = JSON.parse(JSON.stringify(parent));
+	const byId = new Map(joined.balances.map((b) => [b.id, b]));
+	for (const change of f.parent.changes) {
+		const row = byId.get(change.id) ?? { id: change.id, local: '0', peer: '0' };
+		const post = BigInt(row[change.owner]) + BigInt(change.delta);
+		if (post < 0n || post > 0xffffffffffffffffn)
+			throw Error('Splice delta exceeds prior free units');
+		row[change.owner] = String(post);
+		byId.set(row.id, row);
+	}
+	const expected = new Set(f.balances.map((b) => b.id));
+	for (const b of byId.values())
+		if (
+			!expected.has(b.id) &&
+			(BigInt(b.local) ||
+				BigInt(b.peer) ||
+				joined.htlcs.some((h) => h.allocations.some((a) => a.assetId === b.id)))
+		)
+			throw Error('Splice omitted an outstanding issuance');
+	joined.balances = [...byId.values()]
+		.filter((b) => expected.has(b.id))
+		.sort((a, b) => a.id.localeCompare(b.id));
+	return joined;
+}

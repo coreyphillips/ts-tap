@@ -147,6 +147,55 @@ describe('the asset Lightning host', () => {
 		});
 	});
 
+	it('checks the named splice surface when attaching a wallet splice policy', function () {
+		const options = {
+			store: entry.lightningStore(fakeBackend()),
+			hrp: 'taprt',
+			dualFunding: {
+				contribution: () => 50_000n,
+				selectContribution: async () => ({ assets: [], maximumFeeSats: 700n }),
+				selectSplice: async (): Promise<never> => {
+					throw Error('No fixture spend');
+				}
+			}
+		};
+		const stated = (
+			native.channel as {
+				AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
+			}
+		).AUXILIARY_CHANNELS_API;
+		if (engineStatesItsOwnContract()) {
+			if (!stated?.surfaces.includes('assetSplice:v1'))
+				expect(() => entry.createAssetLightningHost(options)).to.throw();
+			else
+				expect(
+					entry.createAssetLightningHost(options).attachment.auxiliaryChannels
+						.dualFunding
+				).to.have.property('signAssetUpdateViews');
+			return;
+		}
+		const required = ['dualFunding:v1', 'assetSplice:v1'];
+		const original = [...ENGINE_API.surfaces];
+		try {
+			ENGINE_API.surfaces.splice(
+				0,
+				ENGINE_API.surfaces.length,
+				...original.filter((s) => !required.includes(s)),
+				'dualFunding:v1'
+			);
+			expect(() => entry.createAssetLightningHost(options)).to.throw(
+				'assetSplice:v1'
+			);
+			ENGINE_API.surfaces.push('assetSplice:v1');
+			expect(
+				entry.createAssetLightningHost(options).attachment.auxiliaryChannels
+					.dualFunding
+			).to.have.property('signSpliceExitHtlcs');
+		} finally {
+			ENGINE_API.surfaces.splice(0, ENGINE_API.surfaces.length, ...original);
+		}
+	});
+
 	it('only attaches dual funding when the wallet requests it on a capable engine and has a running service', async function () {
 		const options = {
 			store: entry.lightningStore(fakeBackend()),

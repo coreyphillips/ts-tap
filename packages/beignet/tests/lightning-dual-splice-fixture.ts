@@ -27,6 +27,7 @@ import type { AssetLightningWallet } from '../src/lightning-service';
 
 export async function openingFixture(exitProfile?: {
 	fundingInternalKey: Buffer;
+	fundingValue?: bigint;
 	trees(
 		holder: number,
 		index: number
@@ -41,7 +42,7 @@ export async function openingFixture(exitProfile?: {
 		idA,
 		idB,
 		group
-	} = await groupedFundingFixture();
+	} = await groupedFundingFixture(exitProfile?.fundingValue);
 	const descriptors = await Promise.all(
 		owners.map(async (keyring) => ({
 			joint: tapgarden.keyRecord(await keyring.deriveNextKey(212)),
@@ -66,7 +67,10 @@ export async function openingFixture(exitProfile?: {
 					...o,
 					serialId: 0n,
 					...(exitProfile
-						? { internalKey: exitProfile.fundingInternalKey, value: 1200n }
+						? {
+								internalKey: exitProfile.fundingInternalKey,
+								value: exitProfile.fundingValue ?? 1200n
+							}
 						: {})
 				};
 			assert(o.role === 'asset-change');

@@ -195,6 +195,14 @@ export const createAssetLightningHost = <F = unknown>(
 			BeignetLightningErrorCode.Unsupported,
 			'Dual funding requires the dualFunding:v1 engine surface on regtest'
 		);
+	if (
+		dualPolicy?.selectSplice &&
+		!engineApi()?.surfaces.includes('assetSplice:v1')
+	)
+		refuse(
+			BeignetLightningErrorCode.Unsupported,
+			'Asset splicing requires the assetSplice:v1 engine surface'
+		);
 	if (dualPolicy) openingScripts();
 	if (
 		dualPolicy &&
@@ -212,6 +220,21 @@ export const createAssetLightningHost = <F = unknown>(
 				version: 1,
 				...(dualPolicy.selectSplice
 					? {
+							signAssetUpdateViews: (
+								...args: Parameters<DualFundingWallet['signAssetUpdateViews']>
+							) => running().signAssetUpdateViews(...args),
+							signAssetUpdateHtlcs: (
+								...args: Parameters<DualFundingWallet['signAssetUpdateHtlcs']>
+							) => running().signAssetUpdateHtlcs(...args),
+							verifyAssetUpdateViews: (
+								...args: Parameters<DualFundingWallet['verifyAssetUpdateViews']>
+							) => running().verifyAssetUpdateViews(...args),
+							retainAssetUpdateViews: (
+								...args: Parameters<DualFundingWallet['retainAssetUpdateViews']>
+							) => running().retainAssetUpdateViews(...args),
+							signSpliceExitHtlcs: (
+								...args: Parameters<DualFundingWallet['signSpliceExitHtlcs']>
+							) => running().signSpliceExitHtlcs(...args),
 							signSpliceExits: (
 								...args: Parameters<DualFundingWallet['signSpliceExits']>
 							) => running().signSpliceExits(...args),

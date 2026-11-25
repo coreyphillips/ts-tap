@@ -23,7 +23,9 @@ interface GroupedFundingFixture {
 	group: Buffer;
 }
 
-export async function groupedFundingFixture(): Promise<GroupedFundingFixture> {
+export async function groupedFundingFixture(
+	transferAnchorValue = 1000n
+): Promise<GroupedFundingFixture> {
 	const env = newEnv({ activationHeight: 1 });
 	const bob = new TestKeys(Buffer.alloc(32, 63));
 	async function mint(
@@ -97,7 +99,7 @@ export async function groupedFundingFixture(): Promise<GroupedFundingFixture> {
 		spenderLeaves: true
 	});
 	const template = tapsend.prepareAnchoringTemplate([transfer]);
-	template.tx.txOut[0].value = 1000n;
+	template.tx.txOut[0].value = transferAnchorValue;
 	tapsend.updateTaprootOutputKeys(template, transfer, roots);
 	await env.wallet.broadcast(template.tx);
 	proof.appendProof(

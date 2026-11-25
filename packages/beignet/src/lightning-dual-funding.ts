@@ -1,5 +1,5 @@
 import { Psbt, Transaction } from 'bitcoinjs-lib';
-import { asset, lightning, proof, tapgarden } from 'ts-tap';
+import { asset, lightning, proof, tapgarden, tapchannelmsg } from 'ts-tap';
 import {
 	scripts,
 	type AssetOpenPair,
@@ -71,6 +71,12 @@ import {
 } from './lightning-dual-splice-exits';
 
 import {
+	signLiveSpliceExits,
+	signLiveSpliceHtlcs,
+	verifyLiveSpliceExits,
+	retainLiveSpliceExits
+} from './lightning-dual-splice-live-exits';
+import {
 	verifyWalletSpliceFunding,
 	confirmWalletSpliceFunding,
 	retractWalletSpliceFunding,
@@ -80,6 +86,18 @@ import {
 	signWalletSpliceFunding,
 	type SplicePrevouts
 } from './lightning-dual-splice-signing';
+import {
+	signWalletUpdate,
+	signWalletUpdateHtlcs,
+	loadWalletUpdateReceipt,
+	verifyWalletUpdate,
+	retainWalletUpdate
+} from './lightning-dual-update';
+import type {
+	UpdateRound,
+	UpdateHtlcSigner,
+	SignedMember
+} from './lightning-dual-update-types';
 export interface FinalOpeningFunding {
 	fundingIndex: number;
 	minimumDepth: number;
@@ -107,6 +125,32 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	) {
 		this.payouts = new PayoutWallet(wallet, store, options);
 	}
+	signAssetUpdateViews(round: UpdateRound) {
+		return signWalletUpdate(this.wallet, this.store, round);
+	}
+	signAssetUpdateHtlcs(
+		round: UpdateRound,
+		joints: AssetOpenPair<Buffer>,
+		signer: UpdateHtlcSigner
+	) {
+		return signWalletUpdateHtlcs(
+			this.wallet,
+			this.store,
+			round,
+			joints,
+			signer
+		);
+	}
+	verifyAssetUpdateViews(
+		round: UpdateRound,
+		joints: AssetOpenPair<Buffer>,
+		htlcs: AssetOpenPair<Buffer>
+	) {
+		return verifyWalletUpdate(this.store, round, joints, htlcs);
+	}
+	retainAssetUpdateViews(round: UpdateRound, members: readonly SignedMember[]) {
+		return retainWalletUpdate(this.store, round, members);
+	}
 	contribution(
 		peer: string,
 		initiator: boolean,
@@ -121,21 +165,43 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		ctx: WalletSpliceContext,
 		views: WalletSpliceExitViews
 	): Promise<Buffer> {
-		return signWalletSpliceExits(this.wallet, this.store, ctx, views);
+		return ctx.stateNumber === 0n
+			? signWalletSpliceExits(this.wallet, this.store, ctx, views)
+			: signLiveSpliceExits(this.wallet, this.store, ctx, views);
+	}
+	signSpliceExitHtlcs(
+		ctx: WalletSpliceContext,
+		views: WalletSpliceExitViews,
+		joints: AssetOpenPair<Buffer>,
+		signer: UpdateHtlcSigner
+	): Promise<Buffer> {
+		return signLiveSpliceHtlcs(
+			this.wallet,
+			this.store,
+			ctx,
+			views,
+			joints,
+			signer
+		);
 	}
 	verifySpliceExits(
 		ctx: WalletSpliceContext,
 		views: WalletSpliceExitViews,
-		shares: AssetOpenPair<Buffer>
+		shares: AssetOpenPair<Buffer>,
+		children?: AssetOpenPair<Buffer>
 	): Promise<WalletSpliceAuxiliaryExits> {
-		return verifyWalletSpliceExits(this.wallet, this.store, ctx, views, shares);
+		return ctx.stateNumber === 0n
+			? verifyWalletSpliceExits(this.wallet, this.store, ctx, views, shares)
+			: verifyLiveSpliceExits(this.store, ctx, views, shares, children);
 	}
 	retainSpliceExits(
 		ctx: WalletSpliceContext,
 		views: WalletSpliceExitViews,
 		exact: WalletSpliceExactCommitments
 	): Promise<WalletSpliceExitReceipt> {
-		return retainWalletSpliceExits(this.wallet, this.store, ctx, views, exact);
+		return ctx.stateNumber === 0n
+			? retainWalletSpliceExits(this.wallet, this.store, ctx, views, exact)
+			: retainLiveSpliceExits(this.store, ctx, views, exact);
 	}
 	signSpliceFunding(
 		ctx: WalletSpliceContext,
@@ -649,6 +715,54 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 				});
 	}
 	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null> {
+		if (ctx.update) {
+			if (ctx.splice || (ctx.holder !== 'local' && ctx.holder !== 'remote'))
+				throw Error('Ambiguous updated payout holder');
+			const { roundDigest, stateNumber, fundingTxid, fundingOutputIndex } =
+				ctx.update;
+			const channelId = ctx.candidate.channelId,
+				ptr = stored<string>(this.store, 'channel/' + channelId);
+			if (!ptr) throw Error('Missing original update payout device');
+			const id = hex(unbytes(ptr)),
+				owner = this.local(id);
+			this.checkedCandidate(id, ctx.candidate);
+			if (owner.walletGeneration !== 4)
+				throw Error('Updated payout requires the enrolled original wallet');
+			const m = loadWalletUpdateReceipt(
+				this.store,
+				channelId,
+				roundDigest,
+				stateNumber,
+				fundingTxid + ':' + fundingOutputIndex
+			);
+			const mine = ctx.holder === 'local';
+			if (
+				!ctx.exitProofs.equals(unhex(mine ? m.localProofs : m.remoteProofs)) ||
+				!ctx.fundingProofs.equals(unbytes(m.fundingProofs)) ||
+				ctx.parent.getId() !==
+					Transaction.fromHex(
+						mine ? m.localCommitment : m.remoteCommitment
+					).getId()
+			)
+				throw Error('Observed updated payout differs from the retained holder');
+			const c = tapchannelmsg.decodeCommitment(ctx.exitProofs),
+				payouts = mine ? c.localAssets : c.remoteAssets;
+			if (
+				!payouts.length ||
+				payouts.some(
+					(p) =>
+						p.proof.inclusionProof.outputIndex !== ctx.outputIndex ||
+						!p.proof.asset.scriptKey.equals(ownedScript(owner.payout))
+				)
+			)
+				throw Error('Updated output has no matching local payout');
+			return this.payouts.recover(ctx, owner, {
+				fundingTxid,
+				fundingOutputIndex,
+				minimumDepth: m.minimumDepth,
+				proofAttempt: fundingFiles(ctx.fundingProofs).id
+			});
+		}
 		if (ctx.splice) {
 			const {
 				generation,
