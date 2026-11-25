@@ -18,6 +18,7 @@ import {
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import {
 	AssetPayments,
+	livePrimaryPolicy,
 	primaryNodePrice,
 	userNodePrice,
 	type PrimaryPricePolicy
@@ -450,10 +451,13 @@ export const createAssetLightningHost = <F = unknown>(
 			const now = startOptions.now ?? options.now;
 			// Before the service starts: a policy that cannot be priced by
 			// refuses the start.
-			const policy: PrimaryPricePolicy | undefined = startOptions.primary && {
-				...startOptions.primary,
-				now: startOptions.primary.now ?? now
-			};
+			const policy =
+				startOptions.primary &&
+				livePrimaryPolicy(
+					startOptions.primary,
+					now,
+					startOptions.onError ?? options.onError
+				);
 			const pricing = policy
 				? primaryNodePrice(payments, policy)
 				: (startOptions.price ?? userNodePrice(payments, { now }));
@@ -464,6 +468,7 @@ export const createAssetLightningHost = <F = unknown>(
 				payments,
 				{
 					...startOptions,
+					primary: policy,
 					now,
 					onError: startOptions.onError ?? options.onError,
 					assumeNegotiatedChannelConfig

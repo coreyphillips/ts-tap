@@ -5035,9 +5035,11 @@ const sameAsset = (
 const checkPrimaryPolicy = (policy: PrimaryPricePolicy): void => {
 	const bad = (message: string): never =>
 		refuse(BeignetLightningErrorCode.Invalid, message);
-	if (!policy || !Array.isArray(policy.assets) || !policy.assets.length)
-		bad('a primary prices at least one asset');
-	policy.assets.forEach((entry, index) => {
+	const assets = policy?.assets;
+	if (!Array.isArray(assets))
+		bad('a primary price policy requires an array of assets');
+	const seen = new Set<string>();
+	assets.forEach((entry, index) => {
 		const asset = entry?.asset;
 		if (
 			!asset ||
@@ -5070,12 +5072,39 @@ const checkPrimaryPolicy = (policy: PrimaryPricePolicy): void => {
 			lifetime > PRIMARY_QUOTE_MAX_LIFETIME_SECONDS
 		)
 			bad(`the lifetime of asset ${index} is not from 1 to 3600 seconds`);
-		if (
-			policy.assets.findIndex((other) => sameAsset(other.asset, asset)) !==
-			index
-		)
-			bad(`asset ${index} is priced twice`);
+		// The lengths distinguish an asset ID from a group key.
+		const key = (asset.assetId ?? asset.groupKey!).toString('hex');
+		if (seen.has(key)) bad(`asset ${index} is priced twice`);
+		seen.add(key);
 	});
+};
+
+/** Keeps discovery, forwards and new quotes on the same validated asset list. */
+export const livePrimaryPolicy = (
+	configured: PrimaryPricePolicy,
+	now?: () => bigint,
+	onError?: (error: unknown) => void
+): PrimaryPricePolicy => {
+	// primaryNodePrice checks this initial list before the service starts.
+	let previous = configured.assets;
+	let offered = previous;
+	return {
+		now: configured.now ?? now,
+		get assets(): readonly PrimaryAssetPrice[] {
+			const assets = configured.assets;
+			if (assets !== previous) {
+				previous = assets;
+				try {
+					checkPrimaryPolicy({ assets });
+					offered = assets;
+				} catch (error) {
+					offered = [];
+					onError?.(error);
+				}
+			}
+			return offered;
+		}
+	};
 };
 
 /** A quote priced here that the book does not hold yet. */

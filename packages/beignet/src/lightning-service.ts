@@ -33,6 +33,7 @@ import {
 	unsignedFunding
 } from './lightning-funding-form';
 import { BeignetFundingTransport } from './lightning-transport';
+import { PeerAssetDiscovery } from './lightning-discovery';
 import {
 	decodeAssetFunding,
 	encodeAssetFunding,
@@ -942,6 +943,7 @@ export class AssetLightningService {
 	private readonly fundingWallet: lightning.FundingWallet;
 	private readonly recoveryService: AssetRecoveryService;
 	private readonly transport: BeignetFundingTransport;
+	private readonly discovery: PeerAssetDiscovery;
 	private readonly outgoing = new Map<string, Promise<Buffer>>();
 	private readonly confirming = new Map<string, Promise<void>>();
 	/** Opens the host gave up, by pending channel ID: they stop at their next step. */
@@ -1097,6 +1099,14 @@ export class AssetLightningService {
 					.catch((error) => this.options.onError?.(error));
 			}
 		};
+		try {
+			this.discovery = new PeerAssetDiscovery(node, options.primary, (peer) =>
+				this.connected(peer)
+			);
+		} catch (error) {
+			this.stopFundingAndRecovery();
+			throw error;
+		}
 	}
 
 	private verification(
@@ -1560,6 +1570,12 @@ export class AssetLightningService {
 		return this.node
 			.listPeers()
 			.some((item) => item.pubkey === key && !!item.remoteInit);
+	}
+
+	/** The explicit asset IDs a connected peer currently offers for a quote. */
+	async listPeerAssetIds(peer: Buffer): Promise<Buffer[]> {
+		this.active();
+		return this.discovery.list(peer);
 	}
 
 	/**
@@ -4773,6 +4789,12 @@ export class AssetLightningService {
 	close(): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		this.discovery.close();
+		this.stopFundingAndRecovery();
+		this.onClose();
+	}
+
+	private stopFundingAndRecovery(): void {
 		this.node.off('channel:opening', this.opening);
 		this.node.off('channel:voided', this.voided);
 		this.node.off('peer:connect', this.peerConnected);
@@ -4780,6 +4802,5 @@ export class AssetLightningService {
 		this.recoveryService.stop();
 		this.funding.stop();
 		this.transport.close();
-		this.onClose();
 	}
 }
