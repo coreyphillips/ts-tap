@@ -530,7 +530,7 @@ export function loadWalletUpdateReceipt(
 		return m;
 	}
 	const r = readSpliceRecord<Retained>(store, key + 'retained');
-	const m = r.members.find((m) => m.outpoint === outpoint);
+	const m = r.members.find((member) => member.outpoint === outpoint);
 	if (
 		!m ||
 		r.channelId !== channelId ||

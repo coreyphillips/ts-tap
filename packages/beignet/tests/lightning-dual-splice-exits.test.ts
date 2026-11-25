@@ -79,14 +79,14 @@ function holderView(
 	};
 }
 function exact(
-	view: SpliceHolderView,
+	holder: SpliceHolderView,
 	output: IAssetOpenExit,
 	funding: Transaction,
 	index: number,
 	key: Buffer,
 	local: boolean
 ): Transaction {
-	const tx = Transaction.fromHex(view.tx.toHex());
+	const tx = Transaction.fromHex(holder.tx.toHex());
 	const c = tapchannelmsg.decodeCommitment(unhex(output.proofs));
 	const source = (c.localAssets[0] ?? c.remoteAssets[0]).proof.anchorTx;
 	tx.outs = source.txOut.map((o) => ({
@@ -169,12 +169,13 @@ describe('splice commitment proof retention', function () {
 					const before = device.wallet.chain.isAnchorUnspent.bind(
 						device.wallet.chain
 					);
-					device.wallet.chain.isAnchorUnspent = (op, script) =>
+					device.wallet.chain.isAnchorUnspent = (op, lockingScript) =>
 						op.hash.equals(proof.txid(extra))
 							? Promise.resolve(
-									op.index === 0 && script.equals(extra.txOut[0].pkScript)
+									op.index === 0 &&
+										lockingScript.equals(extra.txOut[0].pkScript)
 								)
-							: before(op, script);
+							: before(op, lockingScript);
 					device.wallet.anchor = {
 						protectAnchor: async () => undefined,
 						reserveSpliceBitcoin: async (

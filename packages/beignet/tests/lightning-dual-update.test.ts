@@ -442,7 +442,7 @@ describe('joint wallet asset commitment updates', function () {
 					await assert.rejects(
 						wallets[0].verifySpliceExits(ctx[0], views[0], joints)
 					);
-					const children = inSpliceOrder(
+					const spliceChildren = inSpliceOrder(
 						await both((i) =>
 							wallets[i].signSpliceExitHtlcs(ctx[i], views[i], joints, {
 								signHtlc: (hash, p, b, op) => {
@@ -462,30 +462,35 @@ describe('joint wallet asset commitment updates', function () {
 							ctx[0],
 							views[0],
 							joints,
-							inSpliceOrder(children)
+							inSpliceOrder(spliceChildren)
 						)
 					);
 					const exits = await both((i) =>
-						wallets[i].verifySpliceExits(ctx[i], views[i], joints, children)
+						wallets[i].verifySpliceExits(
+							ctx[i],
+							views[i],
+							joints,
+							spliceChildren
+						)
 					);
 					for (const i of [0, 1]) {
 						const recovery = exits[i];
 						const signed = (side: 'local' | 'remote') => {
 							const e = recovery.candidate[side],
-								tx = views[i].candidate[side].tx.clone(),
+								commitmentTx = views[i].candidate[side].tx.clone(),
 								c = tapchannelmsg.decodeCommitment(
 									Buffer.from(e.proofs, 'hex')
 								);
 							const anchor = c.localAssets[0].proof.anchorTx;
-							tx.outs = anchor.txOut.map((o) => ({
+							commitmentTx.outs = anchor.txOut.map((o) => ({
 								value: Number(o.value),
 								script: o.pkScript
 							}));
 							if (side === 'local')
-								tx.setWitness(0, [
+								commitmentTx.setWitness(0, [
 									Buffer.from(
 										ecc.signSchnorr(
-											tx.hashForWitnessV1(
+											commitmentTx.hashForWitnessV1(
 												0,
 												[next.outs[0].script],
 												[next.outs[0].value],
@@ -495,7 +500,7 @@ describe('joint wallet asset commitment updates', function () {
 										)
 									)
 								]);
-							return tx;
+							return commitmentTx;
 						};
 						const parent = {
 							local: Transaction.fromHex(pred[i].localCommitment),

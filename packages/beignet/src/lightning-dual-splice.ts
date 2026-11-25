@@ -488,8 +488,8 @@ export async function prepareWalletSplice(
 	const prefix = spliceKey(ctx.attempt),
 		id = hex(ctx.attempt);
 	const parent = origin.parent;
-	const oldLocked = (id: Buffer) =>
-		parent.balances.find((b) => b.assetId.equals(id))?.encumbered ?? 0n;
+	const oldLocked = (assetId: Buffer): bigint =>
+		parent.balances.find((b) => b.assetId.equals(assetId))?.encumbered ?? 0n;
 	retainSplice(
 		store,
 		prefix + 'inventory',

@@ -77,7 +77,7 @@ export function updateRequest(
 	const h = m[s],
 		local = s === 'local',
 		k = h.keys,
-		p = openingScripts(),
+		opening = openingScripts(),
 		port = scripts() as unknown as UpdateScripts;
 	const bp = (p: UpdateRound['terms']['localBasepoints']) => ({
 		revocationBasepoint: unhex(p.revocationBasepoint, 33),
@@ -185,14 +185,18 @@ export function updateRequest(
 		33
 	);
 	const payout = [local ? 0 : 1, local ? 1 : 0];
-	const left = p.buildTaprootToLocalOutput(
+	const left = opening.buildTaprootToLocalOutput(
 		k.revocationPubkey,
 		k.localDelayedPubkey,
 		h.toSelfDelay,
 		undefined,
 		'final'
 	);
-	const right = p.buildTaprootToRemoteOutput(remotePayment, undefined, 'final');
+	const right = opening.buildTaprootToRemoteOutput(
+		remotePayment,
+		undefined,
+		'final'
+	);
 	add(
 		h.outputMap.toLocal,
 		left,
@@ -213,7 +217,7 @@ export function updateRequest(
 		[h.outputMap.anchorLocal, k.localDelayedPubkey],
 		[h.outputMap.anchorRemote, remotePayment]
 	] as const) {
-		const t = p.buildTaprootAnchorOutput(key);
+		const t = opening.buildTaprootAnchorOutput(key);
 		add(i, t, [t.anyone], 0, 0n);
 	}
 	const dust = BigInt(
@@ -326,7 +330,7 @@ export function updateRequest(
 		local: BigInt(b[local ? 'local' : 'peer']),
 		remote: BigInt(b[local ? 'peer' : 'local']),
 		htlcs: l.htlcs.flatMap((x) => {
-			const a = x.allocations.find((a) => a.assetId === b.id);
+			const a = x.allocations.find((allocation) => allocation.assetId === b.id);
 			if (!a) return [];
 			const i = slots.get(x.offeredBy + '/' + x.id);
 			if (i === undefined)

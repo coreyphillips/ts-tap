@@ -96,6 +96,7 @@ import {
 import type {
 	UpdateRound,
 	UpdateHtlcSigner,
+	MemberEvidence,
 	SignedMember
 } from './lightning-dual-update-types';
 export interface FinalOpeningFunding {
@@ -125,14 +126,14 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	) {
 		this.payouts = new PayoutWallet(wallet, store, options);
 	}
-	signAssetUpdateViews(round: UpdateRound) {
+	signAssetUpdateViews(round: UpdateRound): Promise<Buffer> {
 		return signWalletUpdate(this.wallet, this.store, round);
 	}
 	signAssetUpdateHtlcs(
 		round: UpdateRound,
 		joints: AssetOpenPair<Buffer>,
 		signer: UpdateHtlcSigner
-	) {
+	): Promise<Buffer> {
 		return signWalletUpdateHtlcs(
 			this.wallet,
 			this.store,
@@ -145,10 +146,13 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		round: UpdateRound,
 		joints: AssetOpenPair<Buffer>,
 		htlcs: AssetOpenPair<Buffer>
-	) {
+	): Promise<MemberEvidence[]> {
 		return verifyWalletUpdate(this.store, round, joints, htlcs);
 	}
-	retainAssetUpdateViews(round: UpdateRound, members: readonly SignedMember[]) {
+	retainAssetUpdateViews(
+		round: UpdateRound,
+		members: readonly SignedMember[]
+	): Promise<void> {
 		return retainWalletUpdate(this.store, round, members);
 	}
 	contribution(
@@ -251,7 +255,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		ctx: WalletSpliceContext,
 		pair: AssetOpenPair<Buffer>,
 		bitcoin: WalletSpliceBitcoin
-	) {
+	): ReturnType<typeof describeWalletSplice> {
 		return describeWalletSplice(this.wallet, this.store, ctx, pair, bitcoin);
 	}
 	prepareSplice(

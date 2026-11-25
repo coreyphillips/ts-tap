@@ -140,8 +140,8 @@ export function updateFunding(
 			.map((k) => JSON.parse(tx.get(k)!) as string)
 	);
 	const pending: string[] = [];
-	for (const p of pointers) {
-		const prefix = spliceKey(unbytes(p)),
+	for (const candidateReference of pointers) {
+		const prefix = spliceKey(unbytes(candidateReference)),
 			receipt = readSpliceRecord<WalletSpliceExitReceipt>(
 				store,
 				prefix + 'exits'
@@ -284,7 +284,7 @@ export function advanceLedger(
 			if (l.next[h.offeredBy] !== h.id)
 				throw Error('Unexpected HTLC id for offerer');
 			for (const a of h.allocations) {
-				const b = l.balances.find((b) => b.id === a.assetId);
+				const b = l.balances.find((balance) => balance.id === a.assetId);
 				if (!b || BigInt(b[h.offeredBy]) < BigInt(a.units))
 					throw Error('Insufficient free units for this offerer and issuance');
 				b[h.offeredBy] = String(BigInt(b[h.offeredBy]) - BigInt(a.units));
@@ -308,7 +308,7 @@ export function advanceLedger(
 				throw Error('Fulfillment does not open the payment hash');
 			const who = c.kind === 'fulfill' ? other(h.offeredBy) : h.offeredBy;
 			for (const a of h.allocations) {
-				const b = l.balances.find((b) => b.id === a.assetId)!;
+				const b = l.balances.find((balance) => balance.id === a.assetId)!;
 				b[who] = String(BigInt(b[who]) + BigInt(a.units));
 			}
 			l.htlcs.splice(i, 1);

@@ -454,8 +454,8 @@ describe('native asset channel commitments', () => {
 			]
 		};
 		const digest = jointCommitmentDigests(req);
-		const shares = digest.map(({ assetId, sigHash }) => ({
-			assetId,
+		const shares = digest.map(({ assetId: issuanceId, sigHash }) => ({
+			assetId: issuanceId,
 			firstSignature: Buffer.from(
 				ecc.signSchnorr(sigHash, Buffer.alloc(32, 1))
 			),

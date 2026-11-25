@@ -334,12 +334,10 @@ describe('splicing a joint anchor with two independently issued group assets', f
 		};
 		const plan = await lightning.prepareDualFunding(source, verification);
 		const consent = spliceConsent(plan.layoutDigest);
-		const shares = lightning
-			.authorizeDualFunding(plan, consent)
-			.map((s) => ({
-				...s,
-				signature: sign(s.sigHash, s.owner === 'initiator' ? 1 : 2)
-			}));
+		const shares = lightning.authorizeDualFunding(plan, consent).map((s) => ({
+			...s,
+			signature: sign(s.sigHash, s.owner === 'initiator' ? 1 : 2)
+		}));
 		const result = lightning.completeDualFunding(plan, consent, shares);
 		await env.wallet.broadcast(result.transaction);
 		const receipts = result.prove(
