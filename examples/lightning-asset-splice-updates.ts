@@ -244,7 +244,9 @@ export class NativeMixedUpdate {
 		private readonly id: string,
 		private readonly channel: string,
 		private readonly wait: Wait,
-		private readonly parent: Expected
+		private readonly parent: Expected,
+		/** The splice spends the opening funding, so no splice was adopted yet. */
+		private readonly fromOpening = false
 	) {}
 	private async state(height: bigint, expected: Expected[], held: boolean) {
 		let result: Secured | undefined;
@@ -388,21 +390,24 @@ export class NativeMixedUpdate {
 						!head.inProgress && head.nextNumber === this.initialHeight + 1n
 					);
 					assert.equal(head.committed?.digest, this.prior!.digest);
-					assert(!info.awaitingImport && !info.reconciliation && info.active);
+					assert(!info.awaitingImport && !info.reconciliation);
+					assert.equal(!info.active, this.fromOpening);
 					assert(!o.spliceAdoptions.has(candidate.funding.txid));
 					assert.equal(info.pending.length, 1);
 					const [pending] = info.pending;
 					assert.equal(pending.priorDigest, this.prior!.digest);
-					assert.equal(
-						source(info.active.candidate),
-						point(this.parent.funding)
-					);
+					if (info.active) {
+						assert.equal(
+							source(info.active.candidate),
+							point(this.parent.funding)
+						);
+						assert.equal(
+							pending.parent.fundingRoot,
+							info.active.candidate.fundingRoot
+						);
+					}
 					assert.equal(source(pending.parent), point(this.parent.funding));
 					assert.equal(source(pending.candidate), point(candidate.funding));
-					assert.equal(
-						pending.parent.fundingRoot,
-						info.active.candidate.fundingRoot
-					);
 					const journal = storage.readAssetSpliceJournal(this.channel);
 					const manager =
 						o.node.lightningNode.getChannelManager() as unknown as ObservedFunding;

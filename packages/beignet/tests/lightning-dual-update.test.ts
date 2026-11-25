@@ -16,6 +16,7 @@ import {
 import { openingScripts, type AssetOpenPair } from '../src/lightning-engine';
 import {
 	copyUpdateData,
+	loadWalletPeerUpdateReceipt,
 	loadWalletUpdateReceipt
 } from '../src/lightning-dual-update';
 import type {
@@ -326,6 +327,50 @@ describe('joint wallet asset commitment updates', function () {
 						localEvidence: e.local,
 						remoteEvidence: e.remote
 					};
+					// Before signing the peer's commitment, its side alone is kept.
+					const peerSide = {
+						outpoint,
+						remote: saved.remote,
+						remoteEvidence: e.remote
+					};
+					if (state === 1) {
+						const forged = saved.remote.clone();
+						forged.outs[0].value--;
+						await assert.rejects(
+							wallets[i].retainAssetUpdatePeerViews(rounds[i], [
+								{ ...peerSide, remote: forged }
+							])
+						);
+						await assert.rejects(
+							wallets[i].retainAssetUpdatePeerViews(rounds[i], [
+								{ ...peerSide, remoteEvidence: e.local }
+							])
+						);
+						await assert.rejects(
+							wallets[i].retainAssetUpdatePeerViews(rounds[i], [])
+						);
+					}
+					await wallets[i].retainAssetUpdatePeerViews(rounds[i], [peerSide]);
+					const pending = loadWalletPeerUpdateReceipt(
+						ds[i].store,
+						opened.attempt,
+						hex(digest),
+						String(state),
+						outpoint
+					);
+					assert.equal(pending.remoteCommitment, saved.remote.toHex());
+					assert.equal(pending.remoteProofs, hex(e.remote.proofs));
+					assert.equal(pending.ledger.htlcs.length, m.remote.htlcs.length);
+					// A pending peer side is no secured receipt for this device's own exit.
+					assert.throws(() =>
+						loadWalletUpdateReceipt(
+							ds[i].store,
+							opened.attempt,
+							hex(digest),
+							String(state),
+							outpoint
+						)
+					);
 					if (state === 1) {
 						const wrong = saved.local.clone();
 						wrong.outs[0].value--;
@@ -336,6 +381,19 @@ describe('joint wallet asset commitment updates', function () {
 						);
 					}
 					await wallets[i].retainAssetUpdateViews(rounds[i], [saved]);
+					// Once secured, the peer side comes from the secured receipt.
+					const securedFirst = loadWalletPeerUpdateReceipt(
+						ds[i].store,
+						opened.attempt,
+						hex(digest),
+						String(state),
+						outpoint
+					);
+					assert.equal(securedFirst.remoteCommitment, saved.remote.toHex());
+					assert.equal(
+						(securedFirst as { localCommitment?: string }).localCommitment,
+						saved.local.toHex()
+					);
 					const row = loadWalletUpdateReceipt(
 						ds[i].store,
 						opened.attempt,

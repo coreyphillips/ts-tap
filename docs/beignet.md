@@ -1407,6 +1407,25 @@ after the signed splice. Add `LIGHTNING_REGTEST_ASSET_RECOVERY_HTLCS=1`
 to exercise a carried HTLC's timeout and preimage success through the
 fee-sponsored child, the CSV payout and a later wallet spend.
 
+Add `LIGHTNING_REGTEST_ASSET_BREACH=1` as well to have one wallet publish a
+commitment it has already revoked. The run reads that commitment from the
+cheating wallet's own storage before the round that revokes it. It covers the
+state holding an asset HTLC and a plain HTLC, on the splice output at one
+confirmation and on the original output after a reorg drops the splice, and
+the opening commitment on the original output while the splice is still in
+the mempool. Each wallet takes the cheating role at least once, and the
+defending wallet is offline in two of the five cases. The defending wallet's
+own node spends every output of the published commitment well inside its
+delay: the cheater's balance through the revocation leaf, each HTLC output
+through revocation, and its own balance. It imports every unit of the channel,
+checks each proof with `tapd` and spends the units on. Set
+`LIGHTNING_REGTEST_ASSET_BREACH_CASES=A,C` to run only some of the cases.
+
+Before a wallet signs the peer's new commitment in an update, the host keeps
+that commitment through `retainAssetUpdatePeerViews`. The peer can publish it
+before returning its own signatures, so the wallet can still claim its
+balance and HTLC outputs from it.
+
 ### An invoice paid in parts
 
 A payer may split a payment whenever the invoice lets it. A payment that

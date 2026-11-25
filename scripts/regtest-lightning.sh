@@ -47,6 +47,9 @@ example=examples/lightning-regtest.ts
 if [ "${LIGHTNING_REGTEST_DUAL_FUNDING:-0}" = 1 ] || [ "${LIGHTNING_REGTEST_ASSET_SPLICE:-0}" = 1 ] || [ "${LIGHTNING_REGTEST_ASSET_RECOVERY:-0}" = 1 ]; then
 	example=examples/lightning-dual-funding-regtest.ts
 fi
+if [ "${LIGHTNING_REGTEST_ASSET_BREACH:-0}" = 1 ]; then
+	example=examples/lightning-splice-breach.ts
+fi
 "${run[@]}" "$example" --check
 
 up=1

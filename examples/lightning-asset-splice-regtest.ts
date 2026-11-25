@@ -78,6 +78,29 @@ const capacityChanges = {
 	bitcoin: { initiator: -4600n, acceptor: 0n }
 };
 type Parent = { txid: string; index: number };
+/** Where a run that publishes a retired commitment leaves the splice. */
+export interface NativeBreachStop {
+	/** 'broadcast' leaves the splice unconfirmed in the mempool after the held
+	 * HTLC state revoked the opening. 'resolved' stops once that state is
+	 * itself revoked across both funding outputs at one confirmation. */
+	stop: 'broadcast' | 'resolved';
+	/** Runs with the held state signed on both outputs, before it is revoked. */
+	beforeResolve?: (candidate: Parent) => void | Promise<void>;
+}
+export interface NativeBreachPoint {
+	parent: Parent;
+	candidate: Parent;
+	/** The block that holds the splice, for the resolved stop. */
+	block?: string;
+}
+export interface NativeSpliceResult {
+	parent: Parent;
+	generations: string[];
+	sats: Record<Role, bigint>;
+	units: Record<Role, bigint>;
+	settledUnits: Record<Role, bigint>;
+	breach?: NativeBreachPoint;
+}
 type SelectContext = {
 	channelId: string;
 	peer: string;
@@ -291,27 +314,37 @@ export async function exerciseAssetSplices(
 		timeout?: number
 	) => Promise<void>,
 	pendingExit?: PendingExit,
-	held?: NativeRecoveryHtlc
-) {
+	held?: NativeRecoveryHtlc,
+	breach?: NativeBreachStop
+): Promise<NativeSpliceResult> {
 	const sats = { ...initialSats },
 		units = { ...initialUnits };
 	const generations = [opening.txid],
 		settledUnits = { initiator: 0n, acceptor: 0n };
 	let parent = opening;
-	const cases: NativeSpliceCase[] = pendingExit
-		? [{ move: 'deposit' }, { move: 'bitcoin' }]
-		: nativeSpliceCases(
-				process.env.LIGHTNING_REGTEST_ASSET_SPLICE_UPDATES === '1'
-			);
+	const cases: NativeSpliceCase[] = breach
+		? [{ move: 'bitcoin', exercise: 'mixed' }]
+		: pendingExit
+			? [{ move: 'deposit' }, { move: 'bitcoin' }]
+			: nativeSpliceCases(
+					process.env.LIGHTNING_REGTEST_ASSET_SPLICE_UPDATES === '1'
+				);
 	for (const { move, exercise } of cases) {
 		const starter = move === 'withdrawal' ? owners[1] : owners[0];
 		const mixed =
 			exercise === 'mixed'
-				? new NativeMixedUpdate(owners, id, channelId, waitFor, {
-						funding: parent,
-						sats: { ...sats },
-						units: { ...units }
-					})
+				? new NativeMixedUpdate(
+						owners,
+						id,
+						channelId,
+						waitFor,
+						{
+							funding: parent,
+							sats: { ...sats },
+							units: { ...units }
+						},
+						parent.txid === opening.txid
+					)
 				: undefined;
 		const walletAddress =
 			move === 'bitcoin' ? await owners[0].node.getNewAddress() : undefined;
@@ -394,6 +427,24 @@ export async function exerciseAssetSplices(
 		console.log(
 			JSON.stringify({ move, stage: 'Core accepted', parent, candidate })
 		);
+		if (breach?.stop === 'broadcast') {
+			assert(mixed);
+			const observed = await bitcoin<CoreTx>('getrawtransaction', [
+				candidate.txid,
+				true
+			]);
+			assert.equal(observed.confirmations ?? 0, 0);
+			for (const owner of owners)
+				assert(!owner.spliceAdoptions.has(candidate.txid));
+			return {
+				parent,
+				generations,
+				sats,
+				units,
+				settledUnits,
+				breach: { parent, candidate }
+			};
+		}
 		if (pendingExit && move === 'bitcoin') {
 			held?.select(owners, channelId, pendingExit);
 			if (pendingExit === 'candidate') await mine();
@@ -512,6 +563,7 @@ export async function exerciseAssetSplices(
 				confirmations: number;
 			}>('getblockheader', [snapshot.blockhash]);
 			assert.equal(confirmations, 1);
+			await breach?.beforeResolve?.(candidate);
 			const change = await mixed.resolve(
 				{
 					funding: candidate,
@@ -530,6 +582,15 @@ export async function exerciseAssetSplices(
 					.confirmations,
 				1
 			);
+			if (breach?.stop === 'resolved')
+				return {
+					parent,
+					generations,
+					sats,
+					units,
+					settledUnits,
+					breach: { parent, candidate, block: snapshot.blockhash }
+				};
 		}
 		await mine(2);
 		await waitFor(

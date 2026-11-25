@@ -56,11 +56,12 @@ import { NativeRecoveryHtlc } from './lightning-splice-htlc-recovery';
 export type Role = 'initiator' | 'acceptor';
 const recovery = process.env.LIGHTNING_REGTEST_ASSET_RECOVERY === '1';
 const splicing = recovery || process.env.LIGHTNING_REGTEST_ASSET_SPLICE === '1';
+const breachTrace = process.env.LIGHTNING_REGTEST_ASSET_BREACH === '1';
 type Adapter = ReturnType<typeof connectAdapter>;
 type Genesis = ReturnType<typeof asset.decodeAsset>['genesis'];
-const sats = { initiator: 400_000n, acceptor: 200_000n };
-const units = { initiator: 410n, acceptor: 250n };
-const before = { initiator: 600n, acceptor: 400n };
+export const sats = { initiator: 400_000n, acceptor: 200_000n };
+export const units = { initiator: 410n, acceptor: 250n };
+export const before = { initiator: 600n, acceptor: 400n };
 const roles = ['initiator', 'acceptor'] as const;
 
 const openingSteps = [
@@ -69,7 +70,7 @@ const openingSteps = [
 	'waiting for confirmed channel_ready'
 ];
 
-function capable(): boolean {
+export function capable(): boolean {
 	const api = (
 		native.channel as {
 			AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
@@ -78,7 +79,7 @@ function capable(): boolean {
 	return api?.surfaces.includes('dualFunding:v1') === true;
 }
 
-function describeError(error: unknown): string {
+export function describeError(error: unknown): string {
 	const message =
 		error instanceof Error
 			? error.message
@@ -96,7 +97,7 @@ function describeError(error: unknown): string {
 	return first.replace(/[a-zA-Z0-9+/=_-]{40,}/g, '[data]').slice(0, 240);
 }
 
-function wallet(
+export function wallet(
 	dir: string,
 	role: Role,
 	port: number,
@@ -112,6 +113,7 @@ function wallet(
 	let restoreNumber = 0;
 	const signedPayouts = new Map<string, string>();
 	const importedPayouts = new Set<string>();
+	const providerClaims: NativeProviderClaim[] = [];
 	let frame: Awaited<ReturnType<typeof captureNativeFrame>> | undefined;
 	const recoveredParents = new Set<string>();
 	let allowedPeer: string | undefined;
@@ -153,6 +155,17 @@ function wallet(
 					': A restored payout locator cannot confirm or adopt channel funding'
 		) {
 			console.log(role + ' retained its recovery-only funding refusal');
+			return;
+		}
+		if (
+			breachTrace &&
+			(method === 'verifySpliceFunding' || method === 'confirmSpliceFunding') &&
+			error instanceof Error &&
+			error.message === 'Candidate funding has already been spent'
+		) {
+			console.log(
+				JSON.stringify({ owner: role, refusedSpentCandidate: method })
+			);
 			return;
 		}
 		if (isSpliceParentObservationPending(error, input)) {
@@ -323,6 +336,42 @@ function wallet(
 							if (result instanceof Promise)
 								return result
 									.then((value: unknown) => {
+										if (
+											breachTrace &&
+											generation === walletGeneration &&
+											value &&
+											(property === 'recoverOutput' ||
+												property === 'recoverHtlc')
+										) {
+											const ctx = args[0] as {
+												kind?: string;
+												holder?: string;
+												delay?: number;
+												revocation?: unknown;
+												outputIndex: number;
+												parent: { getId(): string };
+											};
+											const claim: NativeProviderClaim = {
+												method: property,
+												parent: ctx.parent.getId(),
+												vout: ctx.outputIndex,
+												kind: ctx.kind ?? null,
+												holder: ctx.holder ?? null,
+												delay: ctx.delay ?? null,
+												revocation: ctx.revocation !== undefined,
+												claim: (value as { getId(): string }).getId()
+											};
+											if (
+												!providerClaims.some(
+													(c) => JSON.stringify(c) === JSON.stringify(claim)
+												)
+											) {
+												providerClaims.push(claim);
+												console.log(
+													JSON.stringify({ owner: role, providerClaim: claim })
+												);
+											}
+										}
 										if (property === 'recoverHtlc' && value) {
 											const ctx = args[0] as {
 												kind: string;
@@ -433,6 +482,7 @@ function wallet(
 		recoveredParents,
 		signedPayouts,
 		importedPayouts,
+		providerClaims,
 		async captureFrame(
 			stage: Parameters<typeof captureNativeFrame>[2],
 			channelId: string
@@ -526,6 +576,13 @@ function wallet(
 			await node.gracefulShutdown();
 			await this.start(words);
 		},
+		/** Stop the original wallet, keeping its data, and return its restart. */
+		async pause() {
+			const words = node.getMnemonic();
+			++walletGeneration;
+			await node.gracefulShutdown();
+			return () => this.start(words);
+		},
 		async close() {
 			++walletGeneration;
 			try {
@@ -538,22 +595,38 @@ function wallet(
 }
 export type NativeOwner = ReturnType<typeof wallet>;
 type Owner = NativeOwner;
+/** A claim the wallet's host signed for an observed commitment output. */
+export interface NativeProviderClaim {
+	method: 'recoverOutput' | 'recoverHtlc';
+	parent: string;
+	vout: number;
+	kind: string | null;
+	holder: string | null;
+	delay: number | null;
+	revocation: boolean;
+	claim: string;
+}
 
-async function refresh(owner: Owner) {
+export async function refresh(owner: Owner) {
 	unwrap(await owner.node.getWallet().refreshWallet({}));
 }
-async function balance(owner: Owner, id: string) {
+export async function balance(owner: Owner, id: string) {
 	return (
 		(await owner.adapter.freighter.listBalances()).find((b) => b.assetId === id)
 			?.balance ?? 0n
 	);
 }
-async function owned(owner: Owner, id: string) {
+export async function owned(owner: Owner, id: string) {
 	return (await owner.adapter.freighter.listAssets()).filter(
 		(r) => r.assetId === id && !r.watchOnly && !r.spent && BigInt(r.amount) > 0n
 	);
 }
-async function spend(from: Owner, to: Owner, genesis: Genesis, amount: bigint) {
+export async function spend(
+	from: Owner,
+	to: Owner,
+	genesis: Genesis,
+	amount: bigint
+) {
 	await refresh(from);
 	const receive = await to.adapter.freighter.createAddress({
 		genesis,
@@ -578,7 +651,7 @@ async function spend(from: Owner, to: Owner, genesis: Genesis, amount: bigint) {
 	return undefined;
 }
 
-function txid(tx: proof.MsgTx) {
+export function txid(tx: proof.MsgTx) {
 	return Buffer.from(proof.txid(tx)).reverse().toString('hex');
 }
 async function verifyPayout(
