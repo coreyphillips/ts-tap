@@ -118,3 +118,9 @@ export interface SignedMember {
 	localEvidence: HolderEvidence;
 	remoteEvidence: HolderEvidence;
 }
+/** The peer's unsigned commitment on one member, before this device signs it. */
+export interface PeerMember {
+	outpoint: string;
+	remote: Transaction;
+	remoteEvidence: HolderEvidence;
+}

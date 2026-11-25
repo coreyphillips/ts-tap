@@ -33,6 +33,7 @@ import type {
 	UpdateRound,
 	UpdateHtlcSigner,
 	MemberEvidence,
+	PeerMember,
 	SignedMember
 } from './lightning-dual-update-types';
 import type { AssetOpenPair } from './lightning-engine';
@@ -519,6 +520,131 @@ export async function retainWalletUpdate(
 			members
 		} satisfies Retained)
 	);
+}
+/** The peer's side of a round this device signed but has not secured. */
+export type PeerUpdateReceipt = Pick<
+	UpdateReceipt,
+	| 'outpoint'
+	| 'funding'
+	| 'remoteTemplateTxid'
+	| 'minimumDepth'
+	| 'fundingRoot'
+	| 'fundingProofs'
+	| 'remotePoint'
+	| 'remoteCommitment'
+	| 'remoteProofs'
+	| 'remoteHtlcSignatures'
+	| 'ledger'
+>;
+interface PeerRetained {
+	channelId: string;
+	digest: string;
+	stateNumber: string;
+	members: PeerUpdateReceipt[];
+}
+/**
+ * Keep the peer's exact commitment on every member before this device signs
+ * it. The peer can publish it before it returns its own signatures.
+ */
+export async function retainWalletPeerUpdate(
+	store: lightning.LightningStore,
+	source: UpdateRound,
+	input: readonly PeerMember[],
+	scope?: SpliceUpdateScope
+): Promise<void> {
+	const r = copyUpdateData(source),
+		supplied = copyUpdateData(input),
+		saved = readSpliceRecord<[string, string]>(
+			store,
+			scopeKey(r, scope) + 'joints'
+		),
+		partials = readSpliceRecord<[string, string]>(
+			store,
+			scopeKey(r, scope) + 'partials'
+		);
+	const group = verify(
+		store,
+		r,
+		[unbytes(saved[0]), unbytes(saved[1])],
+		[unbytes(partials[0]), unbytes(partials[1])],
+		scope
+	);
+	if (supplied.length !== group.length)
+		throw Error('Missing peer commitment member');
+	const members = group.map((g): PeerUpdateReceipt => {
+		const selected = supplied.filter((s) => s.outpoint === g.m.outpoint);
+		if (selected.length !== 1) throw Error('Unexpected peer commitment member');
+		const [member] = selected;
+		if (
+			member.remote.hasWitnesses() ||
+			member.remote.toHex() !== g.remote.tx.toHex() ||
+			!updateFingerprint(copyUpdateData(member.remoteEvidence)).equals(
+				updateFingerprint(copyUpdateData(g.remote.evidence))
+			)
+		)
+			throw Error(
+				'Peer commitment or auxiliary proofs do not match the negotiated holder'
+			);
+		return {
+			outpoint: g.m.outpoint,
+			funding: g.m.funding,
+			remoteTemplateTxid: g.m.remote.tx.getId(),
+			minimumDepth: g.f.final.minimumDepth,
+			fundingRoot: g.f.final.root,
+			fundingProofs: g.f.final.proofs,
+			remotePoint: hex(g.m.remote.point),
+			remoteCommitment: member.remote.toHex(),
+			remoteProofs: hex(g.remote.evidence.proofs),
+			remoteHtlcSignatures: hex(g.remote.evidence.htlcSignatures),
+			ledger: g.ledger
+		};
+	});
+	retainSplice(
+		store,
+		scopeKey(r, scope) + 'peer-retained',
+		pack({
+			channelId: r.channelId,
+			digest: hex(r.digest),
+			stateNumber: String(r.stateNumber),
+			members
+		} satisfies PeerRetained)
+	);
+}
+/** A secured receipt, or for the peer's side only, the commitment kept before signing it. */
+export function loadWalletPeerUpdateReceipt(
+	store: lightning.LightningStore,
+	channelId: string,
+	digest: string,
+	stateNumber: string,
+	outpoint: string
+): PeerUpdateReceipt {
+	unhex(channelId, 32);
+	const key = updateKey({
+		channelId,
+		stateNumber: BigInt(stateNumber),
+		digest: unhex(digest, 32)
+	});
+	if (
+		spliceEvidence(store, key + 'splice/' + outpoint) ||
+		spliceEvidence(store, key + 'retained')
+	)
+		return loadWalletUpdateReceipt(
+			store,
+			channelId,
+			digest,
+			stateNumber,
+			outpoint
+		);
+	const r = readSpliceRecord<PeerRetained>(store, key + 'peer-retained');
+	const m = r.members.find((member) => member.outpoint === outpoint);
+	if (
+		!m ||
+		r.channelId !== channelId ||
+		r.digest !== digest ||
+		r.stateNumber !== stateNumber
+	)
+		throw Error('Missing updated holder recovery evidence');
+	return m;
 }
 export function loadWalletUpdateReceipt(
 	store: lightning.LightningStore,

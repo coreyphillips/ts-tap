@@ -102,13 +102,16 @@ import {
 	signWalletUpdate,
 	signWalletUpdateHtlcs,
 	loadWalletUpdateReceipt,
+	loadWalletPeerUpdateReceipt,
 	verifyWalletUpdate,
-	retainWalletUpdate
+	retainWalletUpdate,
+	retainWalletPeerUpdate
 } from './lightning-dual-update';
 import type {
 	UpdateRound,
 	UpdateHtlcSigner,
 	MemberEvidence,
+	PeerMember,
 	SignedMember
 } from './lightning-dual-update-types';
 export interface FinalOpeningFunding {
@@ -166,6 +169,12 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		members: readonly SignedMember[]
 	): Promise<void> {
 		return retainWalletUpdate(this.store, round, members);
+	}
+	retainAssetUpdatePeerViews(
+		round: UpdateRound,
+		members: readonly PeerMember[]
+	): Promise<void> {
+		return retainWalletPeerUpdate(this.store, round, members);
 	}
 	private recoveryOnly(): boolean {
 		return this.store.transaction(
@@ -850,21 +859,35 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			this.checkedCandidate(id, ctx.candidate);
 			if (owner.walletGeneration !== 4 && owner.walletGeneration !== 5)
 				throw Error('Updated payout requires the enrolled original wallet');
-			const m = loadWalletUpdateReceipt(
-				this.store,
-				channelId,
-				roundDigest,
-				stateNumber,
-				fundingTxid + ':' + fundingOutputIndex
-			);
 			const mine = ctx.holder === 'local';
+			const fundingPoint = fundingTxid + ':' + fundingOutputIndex;
+			// The peer can publish its commitment once it has our signature, before
+			// this device secures the round, so its side may come from the pending copy.
+			const m = mine
+				? loadWalletUpdateReceipt(
+						this.store,
+						channelId,
+						roundDigest,
+						stateNumber,
+						fundingPoint
+					)
+				: undefined;
+			const peer = mine
+				? undefined
+				: loadWalletPeerUpdateReceipt(
+						this.store,
+						channelId,
+						roundDigest,
+						stateNumber,
+						fundingPoint
+					);
+			const exitProofs = m ? m.localProofs : peer!.remoteProofs,
+				commitment = m ? m.localCommitment : peer!.remoteCommitment,
+				receipt = m ?? peer!;
 			if (
-				!ctx.exitProofs.equals(unhex(mine ? m.localProofs : m.remoteProofs)) ||
-				!ctx.fundingProofs.equals(unbytes(m.fundingProofs)) ||
-				ctx.parent.getId() !==
-					Transaction.fromHex(
-						mine ? m.localCommitment : m.remoteCommitment
-					).getId()
+				!ctx.exitProofs.equals(unhex(exitProofs)) ||
+				!ctx.fundingProofs.equals(unbytes(receipt.fundingProofs)) ||
+				ctx.parent.getId() !== Transaction.fromHex(commitment).getId()
 			)
 				throw Error('Observed updated payout differs from the retained holder');
 			const c = tapchannelmsg.decodeCommitment(ctx.exitProofs),
@@ -882,7 +905,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			return this.payouts.recover(ctx, owner, {
 				fundingTxid,
 				fundingOutputIndex,
-				minimumDepth: m.minimumDepth,
+				minimumDepth: receipt.minimumDepth,
 				proofAttempt: fundingFiles(ctx.fundingProofs).id
 			});
 		}

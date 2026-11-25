@@ -253,6 +253,11 @@ export const createAssetLightningHost = <F = unknown>(
 							retainAssetUpdateViews: (
 								...args: Parameters<DualFundingWallet['retainAssetUpdateViews']>
 							) => running().retainAssetUpdateViews(...args),
+							retainAssetUpdatePeerViews: (
+								...args: Parameters<
+									DualFundingWallet['retainAssetUpdatePeerViews']
+								>
+							) => running().retainAssetUpdatePeerViews(...args),
 							signSpliceExitHtlcs: (
 								...args: Parameters<DualFundingWallet['signSpliceExitHtlcs']>
 							) => running().signSpliceExitHtlcs(...args),
