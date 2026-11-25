@@ -1,6 +1,7 @@
 import * as native from 'beignet/lightning';
 import { expect } from 'chai';
 import { createHash } from 'crypto';
+import { mock } from 'node:test';
 import { lightning, rfq } from 'ts-tap';
 import {
 	createAssetLightningHost,
@@ -34,6 +35,7 @@ import {
 	FUNDED_ASSET,
 	innards,
 	KEY,
+	rejection,
 	startedService,
 	tick,
 	withAssetEngine,
@@ -530,7 +532,7 @@ describe('the price of a primary', () => {
 			maxUnitsIn: 0n
 		};
 		for (const [why, assets] of [
-			['no asset', []],
+			['missing assets', undefined],
 			['a short asset ID', [{ ...good, asset: { assetId: Buffer.alloc(31) } }]],
 			['no rate', [{ ...good, rate: undefined }]],
 			['a spread of 100%', [{ ...good, spreadPpm: 1_000_000 }]],
@@ -2073,7 +2075,11 @@ describe('a host that forwards', () => {
 	};
 	const hosted = (
 		more: Partial<AssetLightningHostOptions> = {}
-	): { host: AssetLightningHost<unknown>; clock: { now: bigint } } => {
+	): {
+		host: AssetLightningHost<unknown>;
+		node: FakeNode;
+		clock: { now: bigint };
+	} => {
 		const clock = { now: 1_000n };
 		const host = createAssetLightningHost<unknown>({
 			store: lightningStore(fakeBackend(), 'tap/ln/'),
@@ -2090,7 +2096,7 @@ describe('a host that forwards', () => {
 		node.hooks = host.attachment.auxiliaryChannels as IAuxiliaryChannelConfig;
 		node.channels.push(fakeChannel(1, KEY.toString('hex'), 'NORMAL', 200n));
 		host.attachment.bind(node);
-		return { host, clock };
+		return { host, node, clock };
 	};
 	/** A bitcoin HTLC to B's quote, the HTLC `htlcId` of the channel IN. */
 	const toQuote = (htlcId: bigint): IAuxiliaryForwardRequest => ({
@@ -2107,6 +2113,271 @@ describe('a host that forwards', () => {
 		shortChannelId: alias(OUT_ID),
 		amountToForwardMsat: 150_000n,
 		outgoingCltvExpiry: 500
+	});
+
+	describe('peer asset discovery', () => {
+		const requestType = 54991;
+		const responseType = 54993;
+		const primaryPeer = OTHER.toString('hex');
+		const walletPeer = KEY.toString('hex');
+		type Message = { type: number; payload: Buffer };
+		let wallet: Started;
+		let provider: ReturnType<typeof hosted>;
+		let requests: Message[];
+		let replies: Message[];
+
+		beforeEach(() => {
+			provider = hosted();
+			wallet = startedService([{ pubkey: primaryPeer, remoteInit: {} }]);
+			requests = [];
+			replies = [];
+			const relay =
+				(to: FakeNode, from: string, sent: Message[]) =>
+				(peer: string, type: number, payload: Buffer): void => {
+					expect(peer).to.equal(from === walletPeer ? primaryPeer : walletPeer);
+					sent.push({ type, payload });
+					to.emit('raw-custom-message', { peerPubkey: from, type, payload });
+				};
+			wallet.node.sendRawCustomMessage = relay(
+				provider.node,
+				walletPeer,
+				requests
+			);
+			provider.node.sendRawCustomMessage = relay(
+				wallet.node,
+				primaryPeer,
+				replies
+			);
+		});
+		afterEach(() => {
+			wallet.host.close();
+			provider.host.close();
+		});
+
+		const startPrimary = (
+			assets: readonly PrimaryAssetPrice[]
+		): Started['service'] =>
+			provider.host.start(fakeWallet(), {
+				fetchProvenance,
+				forwarding: true,
+				primary: { assets }
+			});
+		const list = (): Promise<Buffer[]> =>
+			wallet.service.listPeerAssetIds(OTHER);
+		const respond = (peerPubkey: string, payload: Buffer): void =>
+			wallet.node.emit('raw-custom-message', {
+				peerPubkey,
+				type: responseType,
+				payload
+			});
+
+		it('returns only the explicit asset IDs in the primary policy over the peer connection', async () => {
+			const ids = [Buffer.alloc(32, 0x1a), Buffer.alloc(32, 0x2b)];
+			const price = policy.assets[0];
+			startPrimary([
+				{ ...price, asset: { assetId: ids[1] } },
+				{ ...price, asset: { groupKey: KEY } },
+				{ ...price, asset: { assetId: Buffer.alloc(32) } },
+				{ ...price, asset: { assetId: ids[0] } }
+			]);
+			// The wallet has no channel and the primary's channel holds a different asset.
+			expect(wallet.node.channels).to.be.empty;
+			const listed = await list();
+			expect(listed).to.deep.equal(ids);
+			expect(requests).to.have.length(1);
+			const request = requests[0];
+			expect(request.type).to.equal(requestType);
+			expect(request.payload).to.have.length(17);
+			expect(request.payload[0]).to.equal(1);
+			expect(replies).to.deep.equal([
+				{
+					type: responseType,
+					payload: Buffer.concat([request.payload, ...listed])
+				}
+			]);
+		});
+
+		it('answers with an empty list for a primary with no configured assets and for an ordinary wallet', async () => {
+			const empty = startPrimary([]);
+			expect(await list()).to.deep.equal([]);
+			empty.close();
+			provider.host.start(fakeWallet(), { fetchProvenance });
+			expect(await list()).to.deep.equal([]);
+			expect(replies).to.have.length(2);
+			for (const [index, reply] of replies.entries())
+				expect(reply).to.deep.equal({
+					type: responseType,
+					payload: requests[index].payload
+				});
+		});
+
+		for (const count of [2047, 2048]) {
+			it(`returns all ${count} configured IDs across a full first reply`, async () => {
+				const ids = Array.from({ length: count }, (_, index) => {
+					const id = Buffer.alloc(32);
+					id.writeUInt32BE(index + 1, 28);
+					return id;
+				});
+				startPrimary(
+					ids
+						.map((assetId) => ({ ...policy.assets[0], asset: { assetId } }))
+						.reverse()
+				);
+				expect(await list()).to.deep.equal(ids);
+				expect(requests).to.have.length(2);
+				expect(requests[1].payload).to.have.length(49);
+				expect(requests[1].payload.subarray(17)).to.deep.equal(ids[2046]);
+				expect(replies.map((reply) => reply.payload.length)).to.deep.equal([
+					17 + 2047 * 32,
+					17 + (count - 2047) * 32
+				]);
+			});
+		}
+
+		it('refuses a new quote for a withdrawn asset previously returned to its wallet', async () => {
+			const service = startPrimary(policy.assets);
+			const [assetId] = await list();
+			expect(assetId).to.deep.equal(FUNDED_ASSET);
+			wallet.node.channels.push(fakeChannel(1, primaryPeer, 'NORMAL', 0n));
+			service.close();
+			startPrimary([]);
+			expect(
+				await rejection(
+					wallet.service.quoteInvoice({
+						peer: OTHER,
+						asset: { assetId },
+						amount: 5n
+					})
+				)
+			).to.equal('ERR_BEIGNET_LN_NO_QUOTE');
+			expect(
+				replies.some((reply) => reply.type === rfq.RFQ_REJECT_TYPE)
+			).to.equal(true);
+			expect(await list()).to.deep.equal([]);
+			expect(wallet.node.invoiceCalls).to.be.empty;
+		});
+
+		it('reads a replacement offer list for discovery and pricing on the running primary', async () => {
+			const configured: PrimaryPricePolicy = { assets: policy.assets };
+			provider.host.start(fakeWallet(), {
+				fetchProvenance,
+				forwarding: true,
+				primary: configured
+			});
+			const [assetId] = await list();
+			expect(assetId).to.deep.equal(FUNDED_ASSET);
+			wallet.node.channels.push(fakeChannel(1, primaryPeer, 'NORMAL', 0n));
+
+			configured.assets = [];
+			const afterWithdrawal = await list();
+			const quoteError = await rejection(
+				wallet.service.quoteInvoice({
+					peer: OTHER,
+					asset: { assetId },
+					amount: 5n
+				})
+			);
+			expect({ ids: afterWithdrawal, quoteError }).to.deep.equal({
+				ids: [],
+				quoteError: 'ERR_BEIGNET_LN_NO_QUOTE'
+			});
+
+			configured.assets = policy.assets;
+			expect(await list()).to.deep.equal([assetId]);
+		});
+
+		it('refuses to offer or price assets under an invalid replacement and resumes with a valid policy', async () => {
+			const configured: PrimaryPricePolicy = { assets: policy.assets };
+			provider.host.start(fakeWallet(), {
+				fetchProvenance,
+				forwarding: true,
+				primary: configured
+			});
+			wallet.node.channels.push(fakeChannel(1, primaryPeer, 'NORMAL', 0n));
+			const [assetId] = await list();
+			const params = { peer: OTHER, asset: { assetId }, amount: 5n };
+
+			// A negative inbound bound is invalid even when this quote would send units out.
+			configured.assets = [{ ...policy.assets[0], maxUnitsIn: -1n }];
+			const offered = await list();
+			const rejected = await rejection(wallet.service.quoteInvoice(params));
+			expect({ offered, rejected }).to.deep.equal({
+				offered: [],
+				rejected: 'ERR_BEIGNET_LN_NO_QUOTE'
+			});
+
+			configured.assets = [...policy.assets];
+			expect(await list()).to.deep.equal([assetId]);
+			const quote = await wallet.service.quoteInvoice(params);
+			expect(quote.assetAmount).to.equal(params.amount);
+		});
+
+		it('accepts only a reply from the requested peer carrying its current token', async () => {
+			const seen: Buffer[] = [];
+			wallet.node.sendRawCustomMessage = (
+				_peer: string,
+				_type: number,
+				payload: Buffer
+			): void => {
+				seen.push(payload);
+			};
+			const first = list();
+			const token = seen[0];
+			const wrong = Buffer.from(token);
+			wrong[1] ^= 0xff;
+			respond(walletPeer, token);
+			respond(primaryPeer, wrong);
+			respond(primaryPeer, Buffer.concat([token, FUNDED_ASSET]));
+			expect(await first).to.deep.equal([FUNDED_ASSET]);
+			const next = list();
+			expect(seen[1]).not.to.deep.equal(token);
+			respond(primaryPeer, token);
+			respond(primaryPeer, Buffer.concat([seen[1], FUNDED_ASSET]));
+			expect(await next).to.deep.equal([FUNDED_ASSET]);
+		});
+
+		it('rejects a matching reply containing a partial ID, the bitcoin sentinel or duplicate IDs', async () => {
+			let header: Buffer;
+			wallet.node.sendRawCustomMessage = (
+				_peer: string,
+				_type: number,
+				payload: Buffer
+			): void => {
+				header = payload;
+			};
+			for (const invalid of [
+				Buffer.alloc(31),
+				Buffer.alloc(32),
+				Buffer.concat([FUNDED_ASSET, FUNDED_ASSET])
+			]) {
+				const result = rejection(list());
+				respond(primaryPeer, Buffer.concat([header!, invalid]));
+				expect(await result).to.be.a('string');
+			}
+		});
+
+		it('times out when the connected peer does not implement discovery', async () => {
+			wallet.node.sendRawCustomMessage = (): void => undefined;
+			mock.timers.enable({ apis: ['setTimeout'] });
+			try {
+				const pending = rejection(list());
+				mock.timers.tick(60_000);
+				expect(await pending).to.equal('ERR_BEIGNET_LN_TIMEOUT');
+			} finally {
+				mock.timers.reset();
+			}
+		});
+
+		it('rejects an offline peer before sending and releases an outstanding request on close', async () => {
+			wallet.node.peers = [];
+			expect(await rejection(list())).to.equal('ERR_BEIGNET_LN_PEER_OFFLINE');
+			expect(requests).to.be.empty;
+			wallet.node.peers.push({ pubkey: primaryPeer, remoteInit: {} });
+			wallet.node.sendRawCustomMessage = (): void => undefined;
+			const pending = rejection(list());
+			wallet.service.close();
+			expect(await pending).to.be.a('string');
+		});
 	});
 
 	it('hands the engine the forward hooks only when made to forward, with a fee coin pool and an engine that names prepareForward', () => {
@@ -2173,8 +2444,7 @@ describe('a host that forwards', () => {
 					assetRate: NOMINAL,
 					expiry: 2_000n
 				})
-			},
-			{ forwarding: true, primary: { assets: [] } }
+			}
 		])
 			expect(
 				codeOf(() => host.start(wallet, { fetchProvenance, ...options })),

@@ -1452,6 +1452,15 @@ const primaryStep = async (
 	const primaryNow = (): bigint =>
 		BigInt(Math.floor(Date.now() / 1000)) + clock.offset;
 	const named = { assetId };
+	const price = {
+		asset: named,
+		rate: (): rfq.FixedPoint => PRIMARY_MID,
+		spreadPpm: PRIMARY_SPREAD_PPM,
+		maxUnitsOut: CHANNEL_UNITS,
+		maxUnitsIn: CHANNEL_UNITS,
+		lifetimeSeconds: PRIMARY_LIFETIME_SECONDS
+	};
+	const pricePolicy: PrimaryPricePolicy = { assets: [price], now: primaryNow };
 	const mnemonicP = generateMnemonic(),
 		mnemonicC = generateMnemonic();
 	const primary = await startHost(
@@ -1461,19 +1470,7 @@ const primaryStep = async (
 		join(directory, 'primary.sqlite'),
 		undefined,
 		{
-			primary: {
-				assets: [
-					{
-						asset: named,
-						rate: (): rfq.FixedPoint => PRIMARY_MID,
-						spreadPpm: PRIMARY_SPREAD_PPM,
-						maxUnitsOut: CHANNEL_UNITS,
-						maxUnitsIn: CHANNEL_UNITS,
-						lifetimeSeconds: PRIMARY_LIFETIME_SECONDS
-					}
-				],
-				now: primaryNow
-			},
+			primary: pricePolicy,
 			now: primaryNow
 		}
 	);
@@ -1486,6 +1483,11 @@ const primaryStep = async (
 	);
 	hosts.push(carol);
 	for (const other of [alice, bob, carol]) await connect(other, primary);
+	// Bob asks the primary before it has any units or channels.
+	const primaryPeer = nodeKey(primary);
+	const offered = await bob.service.listPeerAssetIds(primaryPeer);
+	assert.deepEqual(offered, [assetId]);
+	const selected = { assetId: offered[0] };
 	// The units the primary pays bob with, sent to it on the chain.
 	const sent = await sendOn(alice, primary, genesis, CHANNEL_UNITS);
 	await primary.adapter.freighter.receive(sent.receive);
@@ -1624,6 +1626,27 @@ const primaryStep = async (
 	const carrierIn = carrierOf(
 		alice.node.getAuxiliaryChannelInfo(into.channelId)!.dustLimitSatoshis
 	);
+	// The primary withdraws the selected asset while the channel can still pay.
+	pricePolicy.assets = [];
+	const invoiceCount = bob.service.invoices().length;
+	await assert.rejects(
+		bob.service.quoteInvoice({
+			asset: selected,
+			amount: 100n,
+			peer: primaryPeer
+		}),
+		{
+			code: 'ERR_BEIGNET_LN_NO_QUOTE',
+			details: {
+				peerCode: rfq.RejectCode.PriceOracleUnavailable,
+				peerMessage: 'Quote is unavailable'
+			}
+		}
+	);
+	assert.equal(bob.service.invoices().length, invoiceCount);
+	assert.deepEqual(await bob.service.listPeerAssetIds(primaryPeer), []);
+	pricePolicy.assets = [price];
+	assert.deepEqual(await bob.service.listPeerAssetIds(primaryPeer), [assetId]);
 	/** Bob's invoice for `units`, under a quote the primary gave him at its bid. */
 	const bobInvoice = async (
 		units: bigint
@@ -1632,9 +1655,9 @@ const primaryStep = async (
 		invoice: Awaited<ReturnType<Service['createInvoice']>>;
 	}> => {
 		const quote = await bob.service.quoteInvoice({
-			asset: named,
+			asset: selected,
 			amount: units,
-			peer: nodeKey(primary)
+			peer: primaryPeer
 		});
 		assert.deepEqual(quote.assetRate, bidFor(units, carrierOut));
 		const invoice = await bob.service.createInvoice({

@@ -1736,6 +1736,49 @@ const service = host.start(adapter, {
 });
 ```
 
+A connected wallet can call `service.listPeerAssetIds(primaryPubkey)`
+before opening a channel. The primary replies privately with the explicit
+asset IDs in its current price policy. Group keys and the Bitcoin sentinel
+are omitted. An ordinary wallet or a primary configured with `assets: []`
+replies with an empty list. An offline peer raises
+`ERR_BEIGNET_LN_PEER_OFFLINE`. A peer that ignores discovery times out.
+
+To change the offers on a running primary, assign a new array to
+`primary.assets`. Discovery and new quotes use that list. If the
+replacement fails validation, the host reports the error through
+`onError` when provided and offers no assets until a valid replacement.
+
+To receive units over a funded channel, pass the selected ID and the same
+primary to `quoteInvoice`. The RFQ supplies the rate, amount and expiry.
+`createInvoice` uses the accepted quote to build the invoice route hint.
+If the primary has withdrawn the ID by the time it receives the RFQ, the
+quote request fails with `ERR_BEIGNET_LN_NO_QUOTE`. The wallet can ask
+for the list again. Discovery carries no channel ID, funding outpoint,
+balance or payment terms.
+
+The host uses two private, optional Lightning message types. A request
+(`54991`) contains version `1` in one byte and a fresh 16-byte token.
+A reply (`54993`) echoes the header followed by up to 2,047 ascending
+32-byte IDs. After a full page the wallet sends another request with the
+last ID appended as an exclusive cursor. A shorter page ends the read.
+The wallet accepts each reply only from the requested peer with the
+matching token. It allows five seconds for a read, up to eight concurrent
+reads and up to 65,536 IDs per read. A failed read returns an error.
+
+```ts
+const ids = await service.listPeerAssetIds(primaryPubkey);
+const selectedId = await chooseAsset(ids);
+if (selectedId) {
+	const quote = await service.quoteInvoice({
+		peer: primaryPubkey,
+		asset: { assetId: selectedId },
+		amount: units
+	});
+	const invoice = await service.createInvoice({ quoteId: quote.quoteId });
+	showInvoice(invoice.bolt11);
+}
+```
+
 - `forwards: true` puts the engine's `prepareForward` and
   `onForwardLegResolved` on the attachment. It needs `fixedOutputFees`,
   since the engine refuses a forward with an asset leg without a fee coin
