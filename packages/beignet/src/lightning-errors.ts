@@ -7,6 +7,8 @@ import { TapError } from 'ts-tap';
  * pass through unchanged where one of these does not say it better.
  */
 export const BeignetLightningErrorCode = {
+	/** The same admitted splice is waiting for its current funding observation. */
+	SpliceParentObservation: 'ERR_BEIGNET_LN_SPLICE_PARENT_OBSERVATION',
 	/** The engine beside the adapter cannot carry asset channels. */
 	Unsupported: 'ERR_BEIGNET_LN_UNSUPPORTED',
 	/** The node is not bound yet, or the service has not started or was closed. */

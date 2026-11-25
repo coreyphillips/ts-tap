@@ -10,6 +10,7 @@ import {
 import { proof, tapchannelmsg } from '../../../src';
 import { pub, secret } from '../../../tests/unit/dual_funding_fixtures';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
+import { isSpliceParentObservationPending } from '../src/lightning-dual-splice-proposal';
 import { hex, normalized, unhex } from '../src/lightning-dual-funding-data';
 import {
 	openingScripts,
@@ -351,10 +352,83 @@ describe('splice commitment proof retention', function () {
 						wallet.map((w, i) => w.signSpliceExits(ctx[i], views[i]))
 					)
 				);
+				if (scenario === 'bitcoin') {
+					const source = ctx[0];
+					let checks = 0;
+					let refreshing = true;
+					let deviceClosed = false;
+					type Parent = ReturnType<typeof source.currentParent>;
+					const pending = {
+						...source,
+						currentParent: (): Parent | undefined =>
+							++checks === 1 ? source.currentParent() : undefined,
+						parentObservationPending(): boolean {
+							assert.equal(this, pending);
+							if (deviceClosed) throw Error('Original device closed');
+							return refreshing;
+						}
+					};
+					await assert.rejects(
+						wallet[0].verifySpliceExits(pending, views[0], signatures),
+						(err: unknown) => {
+							assert(isSpliceParentObservationPending(err, pending));
+							assert(!isSpliceParentObservationPending(err, { ...pending }));
+							deviceClosed = true;
+							assert(!isSpliceParentObservationPending(err, pending));
+							deviceClosed = false;
+							refreshing = false;
+							assert(!isSpliceParentObservationPending(err, pending));
+							refreshing = true;
+							assert(
+								!isSpliceParentObservationPending(
+									new Error(
+										'Splice parent differs from the current original device state'
+									),
+									pending
+								)
+							);
+							return true;
+						}
+					);
+					assert(
+						checks >= 2,
+						'The live parent observation must expire during exit verification'
+					);
+					const different = {
+						...pending,
+						currentParent: (): Parent => ({
+							...source.currentParent(),
+							stateNumber: 1n
+						})
+					};
+					const absent = {
+						...source,
+						currentParent: (): undefined => undefined
+					};
+					const closed = {
+						...absent,
+						parentObservationPending: (): boolean => false
+					};
+					for (const wrong of [different, absent, closed]) {
+						await assert.rejects(
+							wallet[0].verifySpliceExits(wrong, views[0], signatures),
+							(error: unknown) => {
+								assert(!isSpliceParentObservationPending(error, wrong));
+								return (
+									error instanceof Error &&
+									/differs from the current original device state/.test(
+										error.message
+									)
+								);
+							}
+						);
+					}
+				}
 				const bad = Buffer.from(signatures[1]);
 				bad[bad.length - 7] ^= 1;
 				await assert.rejects(
-					wallet[0].verifySpliceExits(ctx[0], views[0], [signatures[0], bad])
+					wallet[0].verifySpliceExits(ctx[0], views[0], [signatures[0], bad]),
+					(error: unknown) => !isSpliceParentObservationPending(error, ctx[0])
 				);
 				const verified = await Promise.all(
 					wallet.map((w, i) =>

@@ -14,6 +14,7 @@ import { asset, isTapError, proof, tapfreighter, tapgarden } from 'ts-tap';
 import { BeignetErrorCode, unwrap } from '@ts-tap/beignet';
 import {
 	createAssetLightningHost,
+	isSpliceParentObservationPending,
 	lightningStore
 } from '@ts-tap/beignet/lightning';
 import {
@@ -111,10 +112,15 @@ function wallet(
 		input: unknown
 	): void => {
 		const stage = 'provider ' + method;
-		if (spliceObservations.historicalReadFailure(method, error, input)) {
+		if (isSpliceParentObservationPending(error, input)) {
 			console.log(
-				role + ' returned the failed historical funding read to its watcher'
+				role +
+					' returned the pending parent observation to the splice transport'
 			);
+			return;
+		}
+		if (spliceObservations.fundingReadFailure(method, error, input)) {
+			console.log(role + ' returned the failed funding read to its watcher');
 			return;
 		}
 		if (

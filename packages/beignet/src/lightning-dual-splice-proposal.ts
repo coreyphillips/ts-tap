@@ -1,4 +1,5 @@
-import { asset, lightning, proof, tapgarden } from 'ts-tap';
+import { asset, lightning, proof, tapgarden, TapError } from 'ts-tap';
+import { BeignetLightningErrorCode } from './lightning-errors';
 import {
 	spliceEvidence,
 	retainSplice,
@@ -46,9 +47,14 @@ export interface WalletSpliceContext extends WalletSpliceParentView {
 	isInitiator?: boolean;
 	/** Reads this original device's live, secured Lightning state. */
 	currentParent(): WalletSpliceParentView | undefined;
+	/** True only for the same admitted, connected parent while the original device refreshes its funding observation. */
+	parentObservationPending?(): boolean;
 }
 export type SelectWalletSplice = (
-	ctx: Omit<WalletSpliceContext, 'currentParent'> & { role: Side }
+	ctx: Omit<
+		WalletSpliceContext,
+		'currentParent' | 'parentObservationPending'
+	> & { role: Side }
 ) => Promise<{
 	assets: readonly { assetId: Buffer; delta: bigint }[];
 	relativeSatoshis: bigint;
@@ -107,6 +113,53 @@ export interface LocalSplice {
 	withdrawalScript: tapgarden.KeyRecord;
 	withdrawalAnchor: tapgarden.KeyRecord;
 }
+const originalContexts = new WeakMap<
+	WalletSpliceContext,
+	WalletSpliceContext
+>();
+const observationErrors = new WeakMap<Error, WalletSpliceContext>();
+
+function sameSpliceParent(
+	view: WalletSpliceParentView | undefined,
+	expected: WalletSpliceParentView
+): boolean {
+	return (
+		view?.walletGeneration === 4 &&
+		view.stateNumber === expected.stateNumber &&
+		view.oldOutpoint.index === expected.oldOutpoint.index &&
+		view.oldOutpoint.hash.equals(expected.oldOutpoint.hash) &&
+		(expected.priorDigest
+			? view.priorDigest?.equals(expected.priorDigest) === true
+			: view.priorDigest === undefined)
+	);
+}
+
+/** Match a wallet refusal to the original device and the exact host invocation that lost its observation. */
+export function isSpliceParentObservationPending(
+	error: unknown,
+	context: unknown
+): boolean {
+	const snapshot =
+		error instanceof Error ? observationErrors.get(error) : undefined;
+	if (!snapshot) return false;
+	const original = originalContexts.get(snapshot) ?? snapshot;
+	try {
+		return (
+			context === original &&
+			original.channelId === snapshot.channelId &&
+			original.peer === snapshot.peer &&
+			original.isInitiator === snapshot.isInitiator &&
+			original.attempt.equals(snapshot.attempt) &&
+			sameSpliceParent(original, snapshot) &&
+			(original.parentObservationPending?.() === true ||
+				sameSpliceParent(original.currentParent(), snapshot))
+		);
+	} catch {
+		// A closed device cannot corroborate the observation that failed.
+		return false;
+	}
+}
+
 export function spliceContext(
 	source: WalletSpliceContext
 ): WalletSpliceContext {
@@ -127,9 +180,12 @@ export function spliceContext(
 			typeof source.isInitiator !== 'boolean')
 	)
 		throw Error('Invalid splice context');
-	return {
+	const copy = {
 		...source,
 		currentParent: source.currentParent.bind(source),
+		...(source.parentObservationPending && {
+			parentObservationPending: source.parentObservationPending.bind(source)
+		}),
 		...(source.priorDigest && { priorDigest: Buffer.from(source.priorDigest) }),
 		attempt: Buffer.from(source.attempt),
 		oldOutpoint: {
@@ -137,6 +193,8 @@ export function spliceContext(
 			index: source.oldOutpoint.index
 		}
 	};
+	originalContexts.set(copy, originalContexts.get(source) ?? source);
+	return copy;
 }
 export function checkCurrent(
 	store: lightning.LightningStore,
@@ -156,20 +214,6 @@ export function checkCurrent(
 		throw Error(
 			'Locally adopted funding differs from the current splice parent'
 		);
-	const live = ctx.currentParent();
-	if (
-		ctx.walletGeneration !== 4 ||
-		typeof ctx.stateNumber !== 'bigint' ||
-		ctx.stateNumber < 0n ||
-		ctx.stateNumber >= 1n << 48n ||
-		(ctx.stateNumber === 0n
-			? ctx.priorDigest !== undefined || live?.priorDigest !== undefined
-			: !ctx.priorDigest || !live?.priorDigest?.equals(ctx.priorDigest)) ||
-		live?.walletGeneration !== 4 ||
-		live.stateNumber !== ctx.stateNumber ||
-		point(live.oldOutpoint) !== point(ctx.oldOutpoint)
-	)
-		throw Error('Splice parent differs from the current original device state');
 	const pointer = stored<string>(store, 'channel/' + ctx.channelId);
 	const local =
 		pointer && stored<LocalPlan>(store, 'local/' + hex(unbytes(pointer)));
@@ -182,7 +226,30 @@ export function checkCurrent(
 		throw Error(
 			'Splice requires an admitted generation 4 opening on this device'
 		);
+	if (
+		ctx.walletGeneration !== 4 ||
+		typeof ctx.stateNumber !== 'bigint' ||
+		ctx.stateNumber < 0n ||
+		ctx.stateNumber >= 1n << 48n ||
+		(ctx.stateNumber === 0n ? ctx.priorDigest !== undefined : !ctx.priorDigest)
+	)
+		throw Error('Splice parent differs from the current original device state');
 	if (ctx.priorDigest) loadSecuredSpliceInventory(store, ctx);
+	const live = ctx.currentParent();
+	if (
+		!live &&
+		ctx.parentObservationPending?.() === true &&
+		localSplice(store, ctx)
+	) {
+		const error = new TapError(
+			BeignetLightningErrorCode.SpliceParentObservation,
+			'Waiting for the admitted funding observation'
+		);
+		observationErrors.set(error, ctx);
+		throw error;
+	}
+	if (!sameSpliceParent(live, ctx))
+		throw Error('Splice parent differs from the current original device state');
 	return local.owner;
 }
 export function loadSecuredSpliceInventory(

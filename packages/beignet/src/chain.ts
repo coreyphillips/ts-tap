@@ -143,9 +143,18 @@ export class BeignetChain implements tapfreighter.TransferChain {
 			!result.utxos.some((u) => u.tx_hash === id && u.tx_pos === outPoint.index)
 		)
 			return false;
-		const details = await electrumRead(() =>
-			this.wallet.fetchTransactionDetails(id)
-		);
+		const details = await electrumRead(async () => {
+			const transaction = await this.wallet.fetchTransactionDetails(id);
+			if (
+				transaction.isErr() &&
+				transaction.error.code === 'ELECTRUM_TRANSACTION_RESPONSE_MISSING'
+			)
+				throw new TapError(BeignetErrorCode.Wallet, transaction.error.message, {
+					cause: transaction.error,
+					details: { txid: id, outputIndex: outPoint.index }
+				});
+			return transaction;
+		});
 		const tx = proof.decodeTx(Buffer.from(details.hex, 'hex'));
 		if (!proof.txid(tx).equals(outPoint.hash))
 			throw new TapError(

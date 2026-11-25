@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { message } from 'beignet/lightning';
 import { BeignetNode } from 'beignet/node';
-import { BeignetErrorCode } from '@ts-tap/beignet';
+import { BeignetChain, BeignetErrorCode } from '@ts-tap/beignet';
+import { err, ok, type Wallet } from 'beignet';
 import { TapError, tapchannelmsg } from 'ts-tap';
 import {
 	nativeSpliceCases,
@@ -54,9 +55,7 @@ describe('native mixed splice receipts', () => {
 		};
 		await track(failure);
 		observed.adopt(receipt);
-		assert(
-			!observed.historicalReadFailure('verifySpliceFunding', failure, ctx)
-		);
+		assert(!observed.fundingReadFailure('verifySpliceFunding', failure, ctx));
 		assert.throws(
 			() =>
 				observed.minedSuccessor(receipt.channelId, input, child, [
@@ -67,31 +66,31 @@ describe('native mixed splice receipts', () => {
 		observed.minedSuccessor(receipt.channelId, input, child, [
 			{ txid: input.txid, vout: input.index }
 		]);
-		assert(observed.historicalReadFailure('verifySpliceFunding', failure, ctx));
+		assert(observed.fundingReadFailure('verifySpliceFunding', failure, ctx));
 		assert(
-			observed.historicalReadFailure('verifySpliceFunding', failure, {
+			observed.fundingReadFailure('verifySpliceFunding', failure, {
 				...ctx,
 				currentLock: () => undefined
 			})
 		);
-		assert(!another.historicalReadFailure('verifySpliceFunding', failure, ctx));
+		assert(!another.fundingReadFailure('verifySpliceFunding', failure, ctx));
 		assert(
-			!observed.historicalReadFailure(
+			!observed.fundingReadFailure(
 				'verifySpliceFunding',
 				new TapError(BeignetErrorCode.Wallet, '{}'),
 				ctx
 			)
 		);
-		assert(!observed.historicalReadFailure('signSpliceFunding', failure, ctx));
+		assert(!observed.fundingReadFailure('signSpliceFunding', failure, ctx));
 		assert(
-			!observed.historicalReadFailure('verifySpliceFunding', failure, {
+			!observed.fundingReadFailure('verifySpliceFunding', failure, {
 				...ctx,
 				fundingTxid: child.txid,
 				fundingOutputIndex: child.index
 			})
 		);
 		assert(
-			!observed.historicalReadFailure('verifySpliceFunding', failure, {
+			!observed.fundingReadFailure('verifySpliceFunding', failure, {
 				...ctx,
 				currentLock: () => ({ ...lock, needsReconciliation: true })
 			})
@@ -101,10 +100,76 @@ describe('native mixed splice receipts', () => {
 			Error('Funding proof root mismatch')
 		]) {
 			await track(error);
-			assert(
-				!observed.historicalReadFailure('verifySpliceFunding', error, ctx)
-			);
+			assert(!observed.fundingReadFailure('verifySpliceFunding', error, ctx));
 		}
+	});
+	it('returns only a genuine missing transaction response for the exact funding observation to its verifier', async () => {
+		const tracker = new NativeSpliceObservations();
+		const txid = '18'.repeat(32);
+		const outpoint = { hash: Buffer.from(txid, 'hex').reverse(), index: 2 };
+		const expected = {
+			channelId: '19'.repeat(32),
+			finalDigest: '1a'.repeat(32),
+			fundingTxid: txid,
+			fundingOutputIndex: outpoint.index,
+			blockHash: '1b'.repeat(32),
+			blockHeight: 111
+		};
+		const lock = { ...expected, adopted: false, needsReconciliation: false };
+		const ctx = { ...expected, currentLock: (): typeof lock => lock };
+		const absent = err<never>(
+			'ELECTRUM_TRANSACTION_RESPONSE_MISSING',
+			'No transaction details'
+		);
+		const refused = err<never>('ELECTRUM_REJECTED', 'No transaction details');
+		let response = absent;
+		const chain = new BeignetChain({
+			electrum: {
+				listUnspentAddressScriptHashes: async (): Promise<unknown> =>
+					ok({ utxos: [{ tx_hash: txid, tx_pos: outpoint.index }] })
+			},
+			fetchTransactionDetails: async (): Promise<typeof absent> => response
+		} as unknown as Wallet);
+		const read = (): Promise<boolean> =>
+			tracker.anchorRead(() =>
+				chain.isAnchorUnspent(outpoint, Buffer.alloc(34, 1))
+			);
+		await assert.rejects(read(), (e: unknown) => {
+			assert(e instanceof TapError && e.cause === absent.error);
+			assert(tracker.fundingReadFailure('verifySpliceFunding', e, ctx));
+			assert(!tracker.fundingReadFailure('signSpliceFunding', e, ctx));
+			assert(
+				!tracker.fundingReadFailure('verifySpliceFunding', e, {
+					...ctx,
+					fundingOutputIndex: 3
+				})
+			);
+			assert(
+				!tracker.fundingReadFailure('verifySpliceFunding', e, {
+					...ctx,
+					currentLock: () => ({ ...lock, needsReconciliation: true })
+				})
+			);
+			assert(
+				!tracker.fundingReadFailure('verifySpliceFunding', e, {
+					...ctx,
+					currentLock: () => undefined
+				})
+			);
+			assert(
+				!new NativeSpliceObservations().fundingReadFailure(
+					'verifySpliceFunding',
+					e,
+					ctx
+				)
+			);
+			return true;
+		});
+		response = refused;
+		await assert.rejects(
+			read(),
+			(e: unknown) => !tracker.fundingReadFailure('verifySpliceFunding', e, ctx)
+		);
 	});
 	it('waits for both original chain observations and retries only an unchanged, unwritten mixed resolution', async () => {
 		let polls = 0,

@@ -76,19 +76,11 @@ export class NativeSpliceObservations {
 		if (saved) saved.successor = { ...child };
 	}
 
-	historicalReadFailure(
-		method: string,
-		error: unknown,
-		input: unknown
-	): boolean {
+	fundingReadFailure(method: string, error: unknown, input: unknown): boolean {
 		if (
 			method !== 'verifySpliceFunding' ||
 			!isTapError(error, BeignetErrorCode.Wallet) ||
-			!this.reads.has(error) ||
-			![
-				BeignetErrorCode.Wallet + ': {}',
-				BeignetErrorCode.Wallet + ': "Timed Out."'
-			].includes(error.message)
+			!this.reads.has(error)
 		)
 			return false;
 		if (!input || typeof input !== 'object') return false;
@@ -102,6 +94,40 @@ export class NativeSpliceObservations {
 			ctx.fundingOutputIndex === undefined
 		)
 			return false;
+		let live: Lock | undefined;
+		try {
+			live = ctx.currentLock();
+		} catch {
+			return false;
+		}
+		const missingDetails =
+			error.cause instanceof Error &&
+			'code' in error.cause &&
+			error.cause.code === 'ELECTRUM_TRANSACTION_RESPONSE_MISSING';
+		if (missingDetails) {
+			if (
+				error.details?.txid !== ctx.fundingTxid ||
+				error.details?.outputIndex !== ctx.fundingOutputIndex
+			)
+				return false;
+			if (
+				live &&
+				!live.needsReconciliation &&
+				live.channelId === ctx.channelId &&
+				live.finalDigest === ctx.finalDigest &&
+				live.fundingTxid === ctx.fundingTxid &&
+				live.fundingOutputIndex === ctx.fundingOutputIndex &&
+				(live.localBlockHash === undefined ||
+					live.localBlockHash === ctx.blockHash)
+			)
+				return true;
+		} else if (
+			![
+				BeignetErrorCode.Wallet + ': {}',
+				BeignetErrorCode.Wallet + ': "Timed Out."'
+			].includes(error.message)
+		)
+			return false;
 		const entry = this.receipts.get(
 			key(ctx.channelId, ctx.fundingTxid, ctx.fundingOutputIndex)
 		);
@@ -112,7 +138,6 @@ export class NativeSpliceObservations {
 			entry.height !== ctx.blockHeight
 		)
 			return false;
-		const live = ctx.currentLock();
 		return (
 			!live ||
 			(live.adopted &&
