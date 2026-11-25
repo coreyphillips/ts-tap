@@ -7,6 +7,19 @@ import { NativeMixedUpdate } from './lightning-asset-splice-updates';
 import type { NativeOwner, Role } from './lightning-dual-funding-regtest';
 
 type Move = 'deposit' | 'withdrawal' | 'bitcoin';
+interface NativeSpliceCase {
+	move: Move;
+	exercise?: 'reorg' | 'restart' | 'mixed';
+}
+export function nativeSpliceCases(updates: boolean): NativeSpliceCase[] {
+	if (updates)
+		return [{ move: 'deposit' }, { move: 'bitcoin', exercise: 'mixed' }];
+	return [
+		{ move: 'deposit', exercise: 'reorg' },
+		{ move: 'withdrawal', exercise: 'restart' },
+		{ move: 'bitcoin' }
+	];
+}
 const roles = ['initiator', 'acceptor'] as const;
 const amounts = {
 	deposit: { initiator: 47n, acceptor: 25n },
@@ -181,11 +194,13 @@ export async function exerciseAssetSplices(
 	const generations = [opening.txid],
 		settledUnits = { initiator: 0n, acceptor: 0n };
 	let parent = opening;
-	for (const move of ['deposit', 'withdrawal', 'bitcoin'] as const) {
+	const cases = nativeSpliceCases(
+		process.env.LIGHTNING_REGTEST_ASSET_SPLICE_UPDATES === '1'
+	);
+	for (const { move, exercise } of cases) {
 		const starter = move === 'withdrawal' ? owners[1] : owners[0];
 		const mixed =
-			move === 'bitcoin' &&
-			process.env.LIGHTNING_REGTEST_ASSET_SPLICE_UPDATES === '1'
+			exercise === 'mixed'
 				? new NativeMixedUpdate(owners, id, channelId, waitFor, {
 						funding: parent,
 						sats: { ...sats },
@@ -282,7 +297,7 @@ export async function exerciseAssetSplices(
 			})
 		);
 		for (const owner of owners) assert(!owner.spliceAdoptions.has(next.txid));
-		if (move === 'deposit') {
+		if (exercise === 'reorg') {
 			assert(snapshot.blockhash);
 			await bitcoin('invalidateblock', [snapshot.blockhash]);
 			await waitFor('orphaned splice returned to the mempool', async () =>
@@ -327,7 +342,7 @@ export async function exerciseAssetSplices(
 				})
 			);
 		}
-		if (move === 'withdrawal') {
+		if (exercise === 'restart') {
 			owners[0].node.disconnectPeer(owners[1].node.getInfo().nodeId);
 			await owners[1].restart();
 			await waitFor('both nodes observed the dropped connection', () =>

@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict';
 import { message } from 'beignet/lightning';
 import { tapchannelmsg } from 'ts-tap';
+import { nativeSpliceCases } from '../../../examples/lightning-asset-splice-regtest';
 import {
 	checkMixedRecords,
 	expectedMixedBalances
 } from '../../../examples/lightning-asset-splice-updates';
 
 describe('native mixed splice receipts', () => {
+	it('exercises the reorg and peer restart at state zero and updates a healthy confirmed deposit in the mixed run', () => {
+		assert.deepEqual(nativeSpliceCases(false), [
+			{ move: 'deposit', exercise: 'reorg' },
+			{ move: 'withdrawal', exercise: 'restart' },
+			{ move: 'bitcoin' }
+		]);
+		assert.deepEqual(nativeSpliceCases(true), [
+			{ move: 'deposit' },
+			{ move: 'bitcoin', exercise: 'mixed' }
+		]);
+	});
 	const a = { txid: 'ab'.repeat(32), index: 1 },
 		b = { txid: 'cd'.repeat(32), index: 0 },
 		id = '12'.repeat(32),
