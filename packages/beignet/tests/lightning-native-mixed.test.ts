@@ -5,12 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { message } from 'beignet/lightning';
 import { BeignetNode } from 'beignet/node';
-import { tapchannelmsg } from 'ts-tap';
+import { BeignetErrorCode } from '@ts-tap/beignet';
+import { TapError, tapchannelmsg } from 'ts-tap';
 import {
 	nativeSpliceCases,
 	startNativeSpliceWhenReady
 } from '../../../examples/lightning-asset-splice-regtest';
 import { stageNativePeerEngine } from '../../../examples/lightning-native-peer';
+import { NativeSpliceObservations } from '../../../examples/lightning-splice-observations';
 import {
 	checkMixedRecords,
 	expectedMixedBalances,
@@ -18,6 +20,90 @@ import {
 } from '../../../examples/lightning-asset-splice-updates';
 
 describe('native mixed splice receipts', () => {
+	it('returns the exact failed historical wallet read to its watcher only after Core observed its successor', async () => {
+		const observed = new NativeSpliceObservations(),
+			another = new NativeSpliceObservations();
+		const input = { txid: '11'.repeat(32), index: 1 },
+			child = { txid: '22'.repeat(32), index: 2 };
+		const receipt = {
+			channelId: '33'.repeat(32),
+			finalDigest: '44'.repeat(32),
+			fundingTxid: input.txid,
+			fundingOutputIndex: input.index,
+			blockHash: '55'.repeat(32),
+			blockHeight: 120
+		};
+		const lock = {
+			...receipt,
+			adopted: true,
+			needsReconciliation: false,
+			localBlockHash: receipt.blockHash,
+			peerFundingTxid: receipt.fundingTxid
+		};
+		const ctx = { ...receipt, currentLock: (): typeof lock => lock };
+		const failure = new TapError(BeignetErrorCode.Wallet, '{}');
+		const track = async (e: Error): Promise<void> => {
+			await assert.rejects(
+				observed.anchorRead(async () => {
+					throw e;
+				}),
+				(actual) => actual === e
+			);
+		};
+		await track(failure);
+		observed.adopt(receipt);
+		assert(
+			!observed.historicalReadFailure('verifySpliceFunding', failure, ctx)
+		);
+		assert.throws(
+			() =>
+				observed.minedSuccessor(receipt.channelId, input, child, [
+					{ txid: input.txid, vout: 0 }
+				]),
+			/outpoint/
+		);
+		observed.minedSuccessor(receipt.channelId, input, child, [
+			{ txid: input.txid, vout: input.index }
+		]);
+		assert(observed.historicalReadFailure('verifySpliceFunding', failure, ctx));
+		assert(
+			observed.historicalReadFailure('verifySpliceFunding', failure, {
+				...ctx,
+				currentLock: () => undefined
+			})
+		);
+		assert(!another.historicalReadFailure('verifySpliceFunding', failure, ctx));
+		assert(
+			!observed.historicalReadFailure(
+				'verifySpliceFunding',
+				new TapError(BeignetErrorCode.Wallet, '{}'),
+				ctx
+			)
+		);
+		assert(!observed.historicalReadFailure('signSpliceFunding', failure, ctx));
+		assert(
+			!observed.historicalReadFailure('verifySpliceFunding', failure, {
+				...ctx,
+				fundingTxid: child.txid,
+				fundingOutputIndex: child.index
+			})
+		);
+		assert(
+			!observed.historicalReadFailure('verifySpliceFunding', failure, {
+				...ctx,
+				currentLock: () => ({ ...lock, needsReconciliation: true })
+			})
+		);
+		for (const error of [
+			new TapError(BeignetErrorCode.Wallet, '{"error":{"code":-1}}'),
+			Error('Funding proof root mismatch')
+		]) {
+			await track(error);
+			assert(
+				!observed.historicalReadFailure('verifySpliceFunding', error, ctx)
+			);
+		}
+	});
 	it('waits for both original chain observations and retries only an unchanged, unwritten mixed resolution', async () => {
 		let reads = 0,
 			calls = 0,

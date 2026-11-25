@@ -27,6 +27,7 @@ import {
 import { freePort, until } from './lightning-regtest';
 import { openDurable } from './restart';
 import { stageNativePeerEngine } from './lightning-native-peer';
+import { NativeSpliceObservations } from './lightning-splice-observations';
 import {
 	exerciseAssetSplices,
 	NativeSplicePolicy,
@@ -91,6 +92,7 @@ function wallet(
 	let payoutDelay: number | undefined;
 	const splicePolicy = new NativeSplicePolicy(role);
 	const spliceAdoptions = new Set<string>();
+	const spliceObservations = new NativeSpliceObservations();
 	let pending = 'initialization';
 	const step = (label: string): void => {
 		pending = label;
@@ -109,6 +111,12 @@ function wallet(
 		input: unknown
 	): void => {
 		const stage = 'provider ' + method;
+		if (spliceObservations.historicalReadFailure(method, error, input)) {
+			console.log(
+				role + ' returned the failed historical funding read to its watcher'
+			);
+			return;
+		}
 		if (
 			(method === 'verifySpliceFunding' || method === 'confirmSpliceFunding') &&
 			error instanceof Error &&
@@ -171,6 +179,11 @@ function wallet(
 				durable.stores,
 				durable.keyIndexes
 			);
+			if (splicing) {
+				const read = adapter.chain.isAnchorUnspent.bind(adapter.chain);
+				adapter.chain.isAnchorUnspent = (...args) =>
+					spliceObservations.anchorRead(() => read(...args));
+			}
 			const host = createAssetLightningHost({
 				store: lightningStore(context.storage),
 				hrp: 'taprt',
@@ -238,10 +251,16 @@ function wallet(
 										if (
 											generation === walletGeneration &&
 											property === 'confirmSpliceFunding'
-										)
+										) {
+											spliceObservations.adopt(
+												args[0] as Parameters<
+													NativeSpliceObservations['adopt']
+												>[0]
+											);
 											spliceAdoptions.add(
 												(args[0] as { fundingTxid: string }).fundingTxid
 											);
+										}
 										return value;
 									})
 									.catch((error: unknown) => {
@@ -293,6 +312,7 @@ function wallet(
 		step,
 		splicePolicy,
 		spliceAdoptions,
+		spliceObservations,
 		get payoutDelay() {
 			return payoutDelay;
 		},

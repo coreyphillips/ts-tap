@@ -426,6 +426,14 @@ export async function exerciseAssetSplices(
 				owners[1].port
 			);
 		}
+		for (const owner of owners) {
+			owner.spliceObservations.minedSuccessor(
+				channelId,
+				parent,
+				candidate,
+				snapshot.vin
+			);
+		}
 		if (mixed) {
 			assert(snapshot.blockhash);
 			const { height, confirmations } = await bitcoin<{
