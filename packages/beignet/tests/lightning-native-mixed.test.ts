@@ -13,10 +13,49 @@ import {
 import { stageNativePeerEngine } from '../../../examples/lightning-native-peer';
 import {
 	checkMixedRecords,
-	expectedMixedBalances
+	expectedMixedBalances,
+	startNativeMixedResolution
 } from '../../../examples/lightning-asset-splice-updates';
 
 describe('native mixed splice receipts', () => {
+	it('waits for both original chain observations and retries only an unchanged, unwritten mixed resolution', async () => {
+		let reads = 0,
+			calls = 0,
+			stamp = 'both released candidates';
+		const wait = async (
+			_label: string,
+			poll: () => boolean | Promise<boolean>
+		): Promise<void> => {
+			for (let i = 0; i < 5; i++) if (await poll()) return;
+			throw Error('expired');
+		};
+		const absent = Error('Asset update is waiting for verified live funding');
+		await startNativeMixedResolution(
+			wait,
+			() => ({ stamp, ready: ++reads >= 3 }),
+			async () => {
+				if (++calls === 1) throw absent;
+			}
+		);
+		assert.equal(calls, 2);
+		for (const fault of ['journal', 'pending', 'permanent']) {
+			calls = 0;
+			await assert.rejects(
+				startNativeMixedResolution(
+					wait,
+					() => ({ stamp, ready: true }),
+					async () => {
+						calls++;
+						if (fault === 'permanent') throw Error('peer refused');
+						stamp += fault;
+						throw absent;
+					}
+				),
+				fault === 'permanent' ? /peer refused/ : /changed/
+			);
+			assert.equal(calls, 1);
+		}
+	});
 	it('installs the peer engine with a separate real Electrum connection and subscription registry', () => {
 		const dir = mkdtempSync(join(tmpdir(), 'peer-engine-'));
 		try {

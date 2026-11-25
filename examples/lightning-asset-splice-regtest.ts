@@ -427,11 +427,20 @@ export async function exerciseAssetSplices(
 			);
 		}
 		if (mixed) {
-			const change = await mixed.resolve({
-				funding: candidate,
-				sats: { ...sats },
-				units: { ...units }
-			});
+			assert(snapshot.blockhash);
+			const { height, confirmations } = await bitcoin<{
+				height: number;
+				confirmations: number;
+			}>('getblockheader', [snapshot.blockhash]);
+			assert.equal(confirmations, 1);
+			const change = await mixed.resolve(
+				{
+					funding: candidate,
+					sats: { ...sats },
+					units: { ...units }
+				},
+				{ height, hash: snapshot.blockhash }
+			);
 			for (const role of roles) {
 				settledUnits[role] += change.units[role];
 				sats[role] += change.sats[role];

@@ -23,6 +23,7 @@ interface Htlc {
 }
 interface Branch {
 	fundingTxid: string;
+	fundingRoot: string;
 	outputIndex: number;
 	localCommitment: string;
 	remoteCommitment: string;
@@ -49,8 +50,16 @@ interface Reader {
 	};
 	loadAssetSpliceFundingInfo(id: string): {
 		active?: { candidate: Branch };
-		pending: { priorDigest?: string; parent: Branch; candidate: Branch }[];
+		awaitingImport: boolean;
+		reconciliation: boolean;
+		pending: {
+			finalDigest: string;
+			priorDigest?: string;
+			parent: Branch;
+			candidate: Branch;
+		}[];
 	};
+	readAssetSpliceJournal(id: string): { hash: string; sequence: number };
 	loadFinalFundingExits(id: string): { exit: Buffer }[];
 }
 interface Author {
@@ -58,6 +67,55 @@ interface Author {
 		id: Buffer,
 		changes: readonly UpdateChange[]
 	): Promise<void>;
+}
+interface ObservedFunding {
+	assetUpdateHeight(id: string): number | undefined;
+	assetSpliceConfirmation: {
+		hasCurrentInclusion(id: string, txid: string, height: number): boolean;
+	};
+}
+export async function startNativeMixedResolution(
+	wait: Wait,
+	observe: () => { stamp: string; ready: boolean },
+	start: () => Promise<void>
+): Promise<void> {
+	const before = observe().stamp;
+	let failure: { error: unknown } | undefined;
+	await wait(
+		'both original wallets verified the one-confirmation candidate',
+		async () => {
+			try {
+				const now = observe();
+				assert.equal(
+					now.stamp,
+					before,
+					'Mixed resolution funding or journal changed'
+				);
+				if (!now.ready) return false;
+				try {
+					await start();
+				} catch (error) {
+					if (
+						!(error instanceof Error) ||
+						error.message !==
+							'Asset update is waiting for verified live funding'
+					)
+						throw error;
+					assert.equal(
+						observe().stamp,
+						before,
+						'Mixed resolution funding or journal changed'
+					);
+					return false;
+				}
+			} catch (error) {
+				failure = { error };
+			}
+			return true;
+		},
+		60000
+	);
+	if (failure) throw failure.error;
 }
 const roles = ['initiator', 'acceptor'] as const;
 const other = (r: Role): Role => (r === 'initiator' ? 'acceptor' : 'initiator');
@@ -271,7 +329,7 @@ export class NativeMixedUpdate {
 		);
 		this.prior = await this.state(this.initialHeight, [this.parent], true);
 	}
-	async resolve(candidate: Expected) {
+	async resolve(candidate: Expected, block: { height: number; hash: string }) {
 		assert(this.prior);
 		for (const [i, o] of this.owners.entries()) {
 			assert(!o.spliceAdoptions.has(candidate.funding.txid));
@@ -285,22 +343,86 @@ export class NativeMixedUpdate {
 		this.owners[1].step(
 			'fulfilling allocated units and failing the plain HTLC across both funding outputs'
 		);
-		await author(this.owners[1]).startAssetSpliceUpdate(
-			Buffer.from(this.channel, 'hex'),
-			[
-				{
-					kind: 'fulfill',
-					offeredBy: 'peer',
-					id: this.first,
-					preimage: Buffer.from(this.allocatedPreimage)
-				},
-				{
-					kind: 'fail',
-					offeredBy: 'peer',
-					id: this.first + 1n,
-					reason: Buffer.of(0x20, 0x02)
-				}
-			]
+		const changes: UpdateChange[] = [
+			{
+				kind: 'fulfill',
+				offeredBy: 'peer',
+				id: this.first,
+				preimage: Buffer.from(this.allocatedPreimage)
+			},
+			{
+				kind: 'fail',
+				offeredBy: 'peer',
+				id: this.first + 1n,
+				reason: Buffer.of(0x20, 0x02)
+			}
+		];
+		await startNativeMixedResolution(
+			this.wait,
+			() => {
+				const states = this.owners.map((o) => {
+					const storage = reader(o);
+					const head = storage.assetSpliceUpdateHead(this.channel);
+					const info = storage.loadAssetSpliceFundingInfo(this.channel);
+					assert(
+						!head.inProgress && head.nextNumber === this.initialHeight + 1n
+					);
+					assert.equal(head.committed?.digest, this.prior!.digest);
+					assert(!info.awaitingImport && !info.reconciliation && info.active);
+					assert(!o.spliceAdoptions.has(candidate.funding.txid));
+					assert.equal(info.pending.length, 1);
+					const [pending] = info.pending;
+					assert.equal(pending.priorDigest, this.prior!.digest);
+					assert.equal(
+						source(info.active.candidate),
+						point(this.parent.funding)
+					);
+					assert.equal(source(pending.parent), point(this.parent.funding));
+					assert.equal(source(pending.candidate), point(candidate.funding));
+					assert.equal(
+						pending.parent.fundingRoot,
+						info.active.candidate.fundingRoot
+					);
+					const journal = storage.readAssetSpliceJournal(this.channel);
+					const manager =
+						o.node.lightningNode.getChannelManager() as unknown as ObservedFunding;
+					const electrum = o.node.getWallet().electrum;
+					const tip = electrum.getBlockHeader();
+					assert(tip.height <= block.height, 'Mixed resolution height changed');
+					if (tip.height === block.height)
+						assert.equal(
+							electrum.getBlockHashFromHex({ blockHex: tip.hex }),
+							block.hash
+						);
+					return {
+						stamp: [
+							journal.sequence,
+							journal.hash,
+							pending.finalDigest,
+							pending.parent.fundingRoot,
+							pending.candidate.fundingRoot
+						],
+						ready:
+							tip.height === block.height &&
+							manager.assetSpliceConfirmation.hasCurrentInclusion(
+								this.channel,
+								candidate.funding.txid,
+								block.height
+							) &&
+							manager.assetUpdateHeight(this.channel) === block.height
+					};
+				});
+				assert.deepEqual(states[0].stamp.slice(2), states[1].stamp.slice(2));
+				return {
+					stamp: JSON.stringify(states.map((s) => s.stamp)),
+					ready: states.every((s) => s.ready)
+				};
+			},
+			() =>
+				author(this.owners[1]).startAssetSpliceUpdate(
+					Buffer.from(this.channel, 'hex'),
+					changes
+				)
 		);
 		this.settled = await this.state(
 			this.initialHeight + 1n,
