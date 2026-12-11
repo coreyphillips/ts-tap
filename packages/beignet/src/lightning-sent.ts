@@ -453,15 +453,30 @@ export class SentPayments {
 		}
 	}
 
-	/** Whether the channel, as the engine holds it, has an HTLC of the hash. */
+	/**
+	 * Whether the channel, as the engine holds it, has an HTLC of the hash.
+	 * A channel of the private splice profile has no raw `Channel`: its
+	 * info lists its HTLCs. An info that cannot be read, or none, says no.
+	 */
 	private inChannel(
 		channelId: string,
 		paymentHash: Buffer,
 		node: IAssetNode
 	): boolean {
-		const state = node
-			.getRawChannel(Buffer.from(channelId, 'hex'))
-			?.getFullState();
+		const id = Buffer.from(channelId, 'hex');
+		const channel = node.getRawChannel(id);
+		if (!channel) {
+			try {
+				const info = node.getAuxiliaryChannelInfo(id);
+				return (
+					info?.kind === 'profile' &&
+					info.htlcs.some((htlc) => htlc.paymentHash.equals(paymentHash))
+				);
+			} catch {
+				return false;
+			}
+		}
+		const state = channel.getFullState();
 		return (
 			!!state &&
 			[...state.htlcs.values(), ...(state.signedLocalRemovals ?? [])].some(

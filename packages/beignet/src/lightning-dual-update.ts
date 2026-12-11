@@ -117,10 +117,16 @@ const agreementKey = (r: UpdateRound, scope?: SpliceUpdateScope) =>
 	scope
 		? scope.prefix + 'agreement'
 		: 'update/' + r.channelId + '/' + r.stateNumber + '/agreement';
+/**
+ * Each member's views of a round. `sponsored`, the host's payments opt-in,
+ * lets an HTLC output keep dust only, its claim paid by a wallet coin
+ * (`updateRequest`); every member reads the round as the check did.
+ */
 function contexts(
 	store: lightning.LightningStore,
 	r: UpdateRound,
-	scope?: SpliceUpdateScope
+	scope?: SpliceUpdateScope,
+	sponsored = false
 ) {
 	if (scope) {
 		scope.current();
@@ -135,8 +141,8 @@ function contexts(
 				m,
 				ledger,
 				views: {
-					local: updateRequest(r, m, 'local', f, ledger),
-					remote: updateRequest(r, m, 'remote', f, ledger)
+					local: updateRequest(r, m, 'local', f, ledger, sponsored),
+					remote: updateRequest(r, m, 'remote', f, ledger, sponsored)
 				}
 			}
 		];
@@ -168,8 +174,8 @@ function contexts(
 		const prior = secured?.ledger;
 		const ledger = advanceLedger(r, f, prior);
 		const views = {
-			local: updateRequest(r, m, 'local', f, ledger),
-			remote: updateRequest(r, m, 'remote', f, ledger)
+			local: updateRequest(r, m, 'local', f, ledger, sponsored),
+			remote: updateRequest(r, m, 'remote', f, ledger, sponsored)
 		};
 		return { f, m, ledger, views };
 	});
@@ -232,12 +238,13 @@ export const CHECK_TEXTS: ReadonlySet<string> = new Set([
  * content. Synchronous, with no wallet lock: it writes nothing. A throw
  * refuses the round, and the engine sends its text to the peer, so a fault
  * of the store goes to `onError` and is refused as one text of the host's
- * own.
+ * own. `sponsored` is the host's payments opt-in, as every member reads it.
  */
 export function checkWalletUpdate(
 	store: lightning.LightningStore,
 	source: UpdateRound,
-	onError?: (error: unknown) => void
+	onError?: (error: unknown) => void,
+	sponsored = false
 ): void {
 	try {
 		const r = copyUpdateData(source);
@@ -246,7 +253,7 @@ export function checkWalletUpdate(
 		const agreed = spliceEvidence(store, agreementKey(r));
 		if (agreed !== undefined && agreed !== bytes(r.digest))
 			throw Error('Asset update height was agreed with another round');
-		contexts(store, r);
+		contexts(store, r, undefined, sponsored);
 	} catch (error) {
 		if (error instanceof Error && CHECK_TEXTS.has(error.message)) throw error;
 		// The engine sends the refusal's text to the peer, so a report that
@@ -283,13 +290,14 @@ export async function signWalletUpdate(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
 	source: UpdateRound,
-	scope?: SpliceUpdateScope
+	scope?: SpliceUpdateScope,
+	sponsored = false
 ): Promise<Buffer> {
 	const r = copyUpdateData(source);
 	return wallet.lock('wallet', async () => {
 		if (wallet.network !== 'regtest')
 			throw Error('Joint asset updates require an enrolled regtest wallet');
-		const group = contexts(store, r, scope);
+		const group = contexts(store, r, scope, sponsored);
 		slot(store, r, scope);
 		const prior = spliceEvidence(store, scopeKey(r, scope) + 'local');
 		if (prior) return unbytes(prior);
@@ -336,10 +344,11 @@ function jointResults(
 	store: lightning.LightningStore,
 	r: UpdateRound,
 	pieces: AssetOpenPair<Buffer>,
-	scope?: SpliceUpdateScope
+	scope?: SpliceUpdateScope,
+	sponsored = false
 ) {
 	checkBinding(store, r, scope);
-	const group = contexts(store, r, scope),
+	const group = contexts(store, r, scope, sponsored),
 		mine = r.localIsInitiator ? 0 : 1;
 	if (
 		spliceEvidence(store, scopeKey(r, scope) + 'local') !== bytes(pieces[mine])
@@ -388,12 +397,13 @@ export async function signWalletUpdateHtlcs(
 	source: UpdateRound,
 	pieces: AssetOpenPair<Buffer>,
 	signer: UpdateHtlcSigner,
-	scope?: SpliceUpdateScope
+	scope?: SpliceUpdateScope,
+	sponsored = false
 ): Promise<Buffer> {
 	const r = copyUpdateData(source),
 		pair = copyUpdateData(pieces);
 	return wallet.lock('wallet', async () => {
-		const group = jointResults(store, r, pair, scope);
+		const group = jointResults(store, r, pair, scope, sponsored);
 		retainSplice(store, scopeKey(r, scope) + 'joints', pack(pair.map(bytes)));
 		const past = spliceEvidence(store, scopeKey(r, scope) + 'local-htlcs');
 		if (past) return unbytes(past);
@@ -441,9 +451,10 @@ function verify(
 	r: UpdateRound,
 	joints: AssetOpenPair<Buffer>,
 	htlcs: AssetOpenPair<Buffer>,
-	scope?: SpliceUpdateScope
+	scope?: SpliceUpdateScope,
+	sponsored = false
 ) {
-	const group = jointResults(store, r, joints, scope),
+	const group = jointResults(store, r, joints, scope, sponsored),
 		mine = r.localIsInitiator ? 0 : 1;
 	if (
 		spliceEvidence(store, scopeKey(r, scope) + 'joints') !==
@@ -497,12 +508,13 @@ export async function verifyWalletUpdate(
 	source: UpdateRound,
 	input: AssetOpenPair<Buffer>,
 	htlcs: AssetOpenPair<Buffer>,
-	scope?: SpliceUpdateScope
+	scope?: SpliceUpdateScope,
+	sponsored = false
 ): Promise<MemberEvidence[]> {
 	const r = copyUpdateData(source),
 		s = copyUpdateData(input);
 	const partials = copyUpdateData(htlcs);
-	const full = verify(store, r, s, partials, scope);
+	const full = verify(store, r, s, partials, scope, sponsored);
 	retainSplice(
 		store,
 		scopeKey(r, scope) + 'partials',
@@ -518,7 +530,8 @@ export async function retainWalletUpdate(
 	store: lightning.LightningStore,
 	source: UpdateRound,
 	input: readonly SignedMember[],
-	scope?: SpliceUpdateScope
+	scope?: SpliceUpdateScope,
+	sponsored = false
 ): Promise<void> {
 	const r = copyUpdateData(source),
 		signed = copyUpdateData(input),
@@ -535,7 +548,8 @@ export async function retainWalletUpdate(
 		r,
 		[unbytes(saved[0]), unbytes(saved[1])],
 		[unbytes(partials[0]), unbytes(partials[1])],
-		scope
+		scope,
+		sponsored
 	);
 	if (signed.length !== group.length)
 		throw Error('Missing cross-signed funding member');
@@ -635,7 +649,8 @@ export async function retainWalletPeerUpdate(
 	store: lightning.LightningStore,
 	source: UpdateRound,
 	input: readonly PeerMember[],
-	scope?: SpliceUpdateScope
+	scope?: SpliceUpdateScope,
+	sponsored = false
 ): Promise<void> {
 	const r = copyUpdateData(source),
 		supplied = copyUpdateData(input),
@@ -652,7 +667,8 @@ export async function retainWalletPeerUpdate(
 		r,
 		[unbytes(saved[0]), unbytes(saved[1])],
 		[unbytes(partials[0]), unbytes(partials[1])],
-		scope
+		scope,
+		sponsored
 	);
 	if (supplied.length !== group.length)
 		throw Error('Missing peer commitment member');

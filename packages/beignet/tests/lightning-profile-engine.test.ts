@@ -12,7 +12,7 @@ import type { IAuxiliaryChannelConfig } from '../src/lightning-engine';
 import type { UpdateChange } from '../src/lightning-dual-update-types';
 import { exerciseUpdate } from './lightning-dual-update-world';
 import { fakeNode, withAssetEngine } from './lightning-fakes';
-import { overlayOutcomes } from './lightning-profile-fixture';
+import { checkAnsweredRun, overlayOutcomes } from './lightning-profile-fixture';
 
 // Run alone on an engine resolved outside the checkout, nothing else would
 // give this bitcoinjs-lib its curve for the generation 5 world's claims.
@@ -276,11 +276,12 @@ describe('the wallet host and an engine that runs routed asset payments on the p
 		expect(ran).to.equal(true);
 	});
 
-	it('I3: on this engine, the overlay leaves a profile channel whose info is answered out of every entry point, each giving what it gives with that info undefined', async function () {
+	it('I3: on this engine, a profile channel whose info is answered and whose ledger the store does not hold shows no units and is refused by ID with T10, and closes and resumes as with that info undefined', async function () {
 		if (!payments()) return this.skip();
 		const restore = withAssetEngine();
 		try {
-			expect(await overlayOutcomes('answered')).to.deep.equal(
+			checkAnsweredRun(
+				await overlayOutcomes('answered'),
 				await overlayOutcomes('undefined')
 			);
 		} finally {

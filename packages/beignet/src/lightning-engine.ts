@@ -1476,6 +1476,29 @@ const carriesRecords = (live: unknown, sent: CustomRecords): boolean => {
 	return true;
 };
 
+/**
+ * True when an HTLC of a channel of the private splice profile is in its
+ * channel with the allocations it was sent with, the same IDs and units in
+ * any order, and the same host record.
+ */
+const carriesAllocations = (
+	live: IProfileChannelHtlc,
+	sent: IAuxiliaryPayment
+): boolean => {
+	const units = (rows: readonly IAssetUpdateAmount[]): string =>
+		rows
+			.map((row) => `${String(row.assetId).toLowerCase()}:${row.units}`)
+			.sort()
+			.join(',');
+	return (
+		Array.isArray(live.allocations) &&
+		units(live.allocations) === units(sent.allocations ?? []) &&
+		Buffer.isBuffer(live.hostRecord) &&
+		Buffer.isBuffer(sent.hostRecord) &&
+		live.hostRecord.equals(sent.hostRecord)
+	);
+};
+
 /** The refusals of `sendAssetPayment` given before anything was recorded or sent. */
 const UNSENT = new WeakSet<object>();
 const unsent = (error: TapError): TapError => {
@@ -1658,7 +1681,8 @@ export const sendAssetPayment = (
 	}
 	if (payment.status === native.node.PaymentStatus.FAILED) return payment;
 	// Only this call's own HTLC: the other parts of a payment in parts carry
-	// records of their own.
+	// records of their own. One over a channel of the profile carries its
+	// allocations and host record instead.
 	const own = request.assetPayment;
 	const wrong = (
 		node.getAuxiliaryPaymentHtlcs?.(request.paymentHash) ?? []
@@ -1668,12 +1692,16 @@ export const sendAssetPayment = (
 			Buffer.from(item.channelId).equals(own.channelId) &&
 			(own.expectedHtlcId === undefined ||
 				item.htlcId === own.expectedHtlcId) &&
-			!carriesRecords(item.htlc.customRecords, own.customRecords)
+			!(own.allocations
+				? carriesAllocations(item.htlc as IProfileChannelHtlc, own)
+				: carriesRecords(item.htlc.customRecords, own.customRecords))
 	);
 	if (wrong)
 		throw new TapError(
 			BeignetLightningErrorCode.RecordsUnconfirmed,
-			`HTLC ${wrong.htlcId} of the payment is in its channel without the asset records it was sent with`
+			own.allocations
+				? `HTLC ${wrong.htlcId} of the payment is in its channel without the allocations and record it was sent with`
+				: `HTLC ${wrong.htlcId} of the payment is in its channel without the asset records it was sent with`
 		);
 	return payment;
 };

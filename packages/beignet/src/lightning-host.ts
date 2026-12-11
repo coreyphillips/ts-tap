@@ -230,6 +230,9 @@ export const createAssetLightningHost = <F = unknown>(
 			BeignetLightningErrorCode.Unsupported,
 			'Routed asset payments on the private splice profile require assetSpliceRecovery and the assetSplicePayments:v1 engine surface'
 		);
+	// Read once: the engine is told the version at attach, and the wallet's
+	// round check must keep to what it was told.
+	const declared = dualPolicy?.assetSplicePayments === true;
 	if (dualPolicy) openingScripts();
 	if (
 		dualPolicy &&
@@ -262,7 +265,7 @@ export const createAssetLightningHost = <F = unknown>(
 					): Promise<void> => running().retireHtlcPayout(...args),
 					// The engine judges every round through this once the
 					// version is declared, and advertises payments only then.
-					...(dualPolicy.assetSplicePayments && {
+					...(declared && {
 						assetSplicePaymentsVersion: 1 as const,
 						checkAssetUpdate: (
 							round: Parameters<DualFundingWallet['checkAssetUpdate']>[0]
@@ -525,7 +528,8 @@ export const createAssetLightningHost = <F = unknown>(
 					adapter,
 					options.store,
 					dualPolicy,
-					startOptions
+					startOptions,
+					declared
 				);
 			price = pricing;
 			primary = startOptions.forwarding === true;

@@ -1420,9 +1420,18 @@ refused, so a later record format needs a new payments version. A malformed
 fail returns the units to the offerer, as a fail does. The engine then
 advertises feature bit 465, pays HTLC claims from its fee wallet, and takes
 only fee changes through `startAssetSpliceUpdate` on those channels. This
-version does not send, receive or forward over them yet: it refuses each such
-payment, and its quotes, payments, limits, channel list and closes leave those
-channels out.
+version sends and receives over those channels directly with their peer, and
+forwards nothing over them yet: its channel list and payment limits show them
+with `kind: 'profile'` and their units from the ledger the wallet signed
+(`profileChannel` reads it), and a payment takes at most one part over each
+such channel, none when this side holds less bitcoin than one carrier. Such an
+HTLC carries only a carrier of a few hundred satoshis, so its claim on the
+chain takes a wallet coin (the engine's sponsor coins). Such a row shows the
+asset's decimal display only when the opening carries the issuance's meta (0
+otherwise), reads `CHANNEL_READY` while the channel takes no add, never
+`AWAITING_REESTABLISH`, and leaves the list once the engine stops answering
+for the channel. A channel whose peer is away adds nothing to
+`pendingSend` or `pendingReceive`.
 
 Run `LIGHTNING_REGTEST_ASSET_RECOVERY=1 npm run regtest:lightning` with the
 matching engine tarball to exercise each closer against either funding output.

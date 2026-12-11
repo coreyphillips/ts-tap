@@ -172,7 +172,12 @@ export async function recoverCurrentHtlc(
 	const delayed = new Transaction();
 	delayed.version = 2;
 	delayed.addInput(child.getHash(), pairedIndex, holder.toSelfDelay);
-	delayed.addOutput(Buffer.of(0x51), child.outs[pairedIndex].value - 450);
+	// A carrier of the profile cannot pay this plain claim's fee: a world of
+	// the profile's shape builds it at 0 and stops in its callback.
+	delayed.addOutput(
+		Buffer.of(0x51),
+		Math.max(child.outs[pairedIndex].value - 450, 0)
+	);
 	const delayedKey = derivedKey(57, holder.point);
 	const virtTrees = [
 		tapchannel.createScriptTree(keys.revocationPubkey, [

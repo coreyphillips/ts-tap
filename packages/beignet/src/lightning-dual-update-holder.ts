@@ -68,12 +68,21 @@ function stableHtlcs(h: UpdateHolder['htlcs']) {
 				Number(BigInt(a.id) - BigInt(b.id))
 		);
 }
+/**
+ * Side `s`'s view of round `r` over member `m`, as the members sign it.
+ * `sponsored` is the host's payments opt-in. With it, the engine pays from
+ * a wallet coin each claim of the channel's asset HTLCs that the carrier
+ * cannot, and keeps the carrier whole in the claim's output (#2187,
+ * decision 6), so an HTLC output need only be P2TR dust. A profile HTLC
+ * carries just above the dust limit, which no claim of its own could pay.
+ */
 export function updateRequest(
 	r: UpdateRound,
 	m: UpdateMember,
 	s: Side,
 	f: FundingInventory,
-	l: UpdateLedger
+	l: UpdateLedger,
+	sponsored = false
 ) {
 	const h = m[s],
 		local = s === 'local',
@@ -141,8 +150,10 @@ export function updateRequest(
 		amount: bigint,
 		scriptKey?: Buffer,
 		id?: bigint,
-		cltv?: number
-	) => {
+		cltv?: number,
+		// The output's claim takes a wallet coin, so it keeps dust only.
+		coin = false
+	): void => {
 		if (i === undefined) {
 			if (amount) throw Error('Missing asset commitment carrier');
 			return;
@@ -157,11 +168,13 @@ export function updateRequest(
 			throw Error('Commitment output differs from its negotiated Bitcoin tree');
 		if (
 			amount &&
-			payoutValue(
-				out.value,
-				Math.ceil(r.terms.commitmentFeeratePerKw / 250),
-				r.walletGeneration === 5 && type === tapsend.AllocationType.ToLocal
-			) === null
+			(coin
+				? BigInt(out.value) < tapchannel.TAPROOT_DUST_SATS
+				: payoutValue(
+						out.value,
+						Math.ceil(r.terms.commitmentFeeratePerKw / 250),
+						r.walletGeneration === 5 && type === tapsend.AllocationType.ToLocal
+					) === null)
 		)
 			throw Error('Asset output cannot pay the agreed recovery fee and dust');
 		allocations.set(i, {
@@ -243,6 +256,17 @@ export function updateRequest(
 		local ? r.terms.localDustLimitSatoshis : r.terms.remoteDustLimitSatoshis
 	);
 	const untrimmed = h.htlcs.filter((x) => x.amountMsat / 1000n >= dust);
+	// This round's adds without an onion are version 1 adds, which only a
+	// peer without the payments pair sends: each still pays its own claim.
+	// The round says nothing of an HTLC it carries, so under the opt-in a
+	// carried one is judged as the engine claims it, with a wallet coin.
+	const paysItsOwn = new Set(
+		r.changes.flatMap((c): string[] =>
+			c.kind === 'add' && !Buffer.isBuffer(c.onion)
+				? [c.htlc.offeredBy + '/' + c.htlc.id]
+				: []
+		)
+	);
 	if (
 		h.htlcOutputs.length !== h.outputMap.htlcs.length ||
 		untrimmed.length !== h.htlcOutputs.length ||
@@ -331,7 +355,8 @@ export function updateRequest(
 			total,
 			normalized(tapchannel.tweakHtlcTree(t, entry.id).taprootKey),
 			entry.id,
-			entry.cltvExpiry
+			entry.cltvExpiry,
+			sponsored && !paysItsOwn.has(key)
 		);
 		return {
 			entry,

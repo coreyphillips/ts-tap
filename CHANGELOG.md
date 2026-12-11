@@ -5,6 +5,13 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, private splice profile: with
+  `dualFunding.assetSplicePayments` on, the wallet quotes, invoices, sends and
+  receives asset payments over channels of the profile directly with their
+  peer, values them from each HTLC's allocations and quote record, lists them
+  in `channels()` (new `kind: 'profile'`) and `paymentLimits()`, and reads
+  their ledger with the new `profileChannel()`. Forwards over them stay
+  refused. Without the option nothing changes.
 - Asset Lightning, private splice profile: the new
   `dualFunding.assetSplicePayments` option declares routed asset payments to
   an engine that lists `assetSplicePayments:v1`, and judges each update round
