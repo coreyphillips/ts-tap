@@ -427,7 +427,8 @@ export async function recoverHtlcPayout(
 			(JSON.parse(held) as PendingPayout).transaction
 		);
 		// One kept payout an outpoint until the engine retires it. A one-input
-		// payout answers any claim of the outpoint: the engine still accepts it.
+		// payout answers a claim of the outpoint with its sequence and locktime,
+		// whatever fee inputs it carries: the engine still accepts it.
 		if (
 			!outpointMatches(saved.ins[0], parent, ctx.outputIndex) ||
 			saved.ins[0].sequence !== transaction.ins[0].sequence ||

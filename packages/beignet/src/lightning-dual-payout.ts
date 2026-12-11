@@ -275,7 +275,11 @@ export class PayoutWallet {
 			return k;
 		});
 		await this.confirm(at);
-		if (!this.store.transaction((tx) => decode(tx.get(at)!).confirmed))
+		if (
+			!this.store.transaction(
+				(tx): PendingPayout['confirmed'] => decode(tx.get(at)!).confirmed
+			)
+		)
 			throw Error(
 				'Terminal payout did not finish importing on the accepted chain'
 			);

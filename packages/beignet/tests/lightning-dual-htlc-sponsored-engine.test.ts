@@ -77,14 +77,19 @@ describe('the wallet host and the engine claim an asset HTLC a wallet coin pays'
 			false
 		);
 		let ran = false;
-		await exerciseUpdate.call(this, false, 0, async (w: HtlcWorld) => {
-			try {
-				await generations(w, engine);
-				ran = true;
-			} finally {
-				clearPayoutRows(w);
+		await exerciseUpdate.call(
+			this,
+			false,
+			0,
+			async (w: HtlcWorld): Promise<void> => {
+				try {
+					await generations(w, engine);
+					ran = true;
+				} finally {
+					clearPayoutRows(w);
+				}
 			}
-		});
+		);
 		assert(ran, 'the world never reached its child');
 	});
 });

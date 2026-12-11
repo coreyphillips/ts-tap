@@ -19,9 +19,9 @@ import type { AssetLightningWallet } from './lightning-service';
 const maxRecoveryReceiptBytes = 32 * 1024 * 1024;
 
 /**
- * The base key of an HTLC outpoint's payouts, for a signed payout: one
- * input and one output, or a claim the engine's fee wallet paid, every input
- * signed and its change a P2WPKH output 1.
+ * The base key of an output's payouts (a balance payout or an HTLC claim),
+ * for a signed payout: one input and one output, or a claim the engine's fee
+ * wallet paid, every input signed and its change a P2WPKH output 1.
  */
 export function payoutReceiptKey(
 	channelId: string,
