@@ -1401,6 +1401,14 @@ The engine retains the host's proof receipt with the authorized Bitcoin sweep.
 The host verifies the receipt against the accepted chain, the issuance and its
 own keys before importing a payout.
 
+An engine that pays an HTLC claim from its fee wallet hands `recoverHtlc` the
+coins as `feeInputs`. No released Beignet does yet. The host keeps the coins
+and the wallet's P2WPKH change as given and commits the units to output 0. It
+keeps one payout per HTLC output. When the engine's coin for a claim is gone,
+it calls `retireHtlcPayout`: the host keeps that payout's record and receipt
+under its transaction id and builds the next claim with the new coins. A
+retired payout that confirms is still imported.
+
 Run `LIGHTNING_REGTEST_ASSET_RECOVERY=1 npm run regtest:lightning` with the
 matching engine tarball to exercise each closer against either funding output.
 The wallets restore both engine formats with host backups taken before and

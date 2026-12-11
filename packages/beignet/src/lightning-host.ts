@@ -237,7 +237,12 @@ export const createAssetLightningHost = <F = unknown>(
 						...args: Parameters<DualFundingWallet['restoreOutputReceipt']>
 					) => running().restoreOutputReceipt(...args),
 					recoverHtlc: (ctx: Parameters<DualFundingWallet['recoverHtlc']>[0]) =>
-						running().recoverHtlc(ctx)
+						running().recoverHtlc(ctx),
+					// The engine retires only a claim recoverHtlc made: a host
+					// without the recovery members has none.
+					retireHtlcPayout: (
+						...args: Parameters<DualFundingWallet['retireHtlcPayout']>
+					): Promise<void> => running().retireHtlcPayout(...args)
 				}),
 				...(dualPolicy.selectSplice
 					? {

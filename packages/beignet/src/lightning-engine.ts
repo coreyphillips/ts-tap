@@ -717,6 +717,22 @@ export interface IAssetOpeningHtlcPayout {
 	childSignatureIndex: number;
 	secondLevelTemplate: bitcoin.Transaction;
 	transaction: bitcoin.Transaction;
+	/**
+	 * The wallet coins that pay the claim's fee, present only when the
+	 * carrier cannot pay it: inputs 1 to n of `transaction`, `hash` in the
+	 * order of `Transaction.ins`. Output 0 is the carrier whole and output 1
+	 * the wallet's P2WPKH change. The host sets output 0's script, calls
+	 * `signSweep`, keeps every other input and output as given (their
+	 * witnesses empty: the wallet signs them after) and accounts no units to
+	 * output 1.
+	 */
+	feeInputs?: {
+		hash: Buffer;
+		index: number;
+		sequence: number;
+		script: Buffer;
+		value: bigint;
+	}[];
 	signSweep(tx: bitcoin.Transaction): Buffer[];
 	signVirtual(spend: {
 		assetId: string;
@@ -736,6 +752,7 @@ export interface IAuxiliaryDualFunding {
 	recoverHtlc?(
 		ctx: IAssetOpeningHtlcPayout
 	): Promise<bitcoin.Transaction | null>;
+	retireHtlcPayout?: import('./lightning-dual-funding').DualFundingWallet['retireHtlcPayout'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

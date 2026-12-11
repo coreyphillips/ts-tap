@@ -145,6 +145,9 @@ export const ownedScript = (k: tapgarden.KeyRecord): Buffer =>
 	);
 export const point = (op: { hash: Buffer; index: number }): string =>
 	Buffer.from(op.hash).reverse().toString('hex') + ':' + op.index;
+/** A P2WPKH output script: version 0 and a 20-byte key hash. */
+export const isP2wpkh = (script: Buffer): boolean =>
+	script.length === 22 && script[0] === 0x00 && script[1] === 0x14;
 export const reservation = (attempt: string): string => 'dual-open/' + attempt;
 export function stored<T>(
 	store: lightning.LightningStore,

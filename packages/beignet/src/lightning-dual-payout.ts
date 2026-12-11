@@ -67,6 +67,69 @@ const keyFor = (ctx: IAssetOpeningPayout): string =>
 	(ctx.walletGeneration === 5 ? '/' + ctx.outputIndex : '');
 const decode = (raw: string): PendingPayout => JSON.parse(raw) as PendingPayout;
 const delayLimit = 65535;
+const settled = (): void => undefined;
+
+/**
+ * Where a payout's record is. The current payout of an HTLC outpoint is at
+ * the base key, as every payout was before the engine could retire one, so
+ * an unsponsored claim writes the row it always did. A payout of two inputs
+ * or more that is not there is a retired one, under its txid; its row is
+ * preferred, so a retired payout confirming while nothing is kept never
+ * gets a second row. A one-input payout is at the base key always: another
+ * one-input payout of the outpoint still reads as a conflict.
+ */
+const recordKey = (
+	tx: lightning.LightningStoreTransaction,
+	base: string,
+	payout: Transaction
+): string => {
+	if (payout.ins.length < 2) return base;
+	const retired = base + '/' + payout.getId();
+	if (tx.get(retired) !== undefined) return retired;
+	const kept = tx.get(base);
+	return kept === undefined ||
+		Transaction.fromHex(decode(kept).transaction).getId() === payout.getId()
+		? base
+		: retired;
+};
+
+/**
+ * Whether `payout` is the recorded payout with other wallet signatures: the
+ * same txid and HTLC input witness. The record holds the staged form until
+ * its first receipt, and the engine has the wallet sign again if its own
+ * write of a receipt failed, so the last signed form is the one it keeps.
+ */
+const resigned = (held: PendingPayout, payout: Transaction): boolean => {
+	if (payout.ins.length < 2) return false;
+	const staged = Transaction.fromHex(held.transaction);
+	const [ours, theirs] = [staged.ins[0].witness, payout.ins[0].witness];
+	return (
+		staged.getId() === payout.getId() &&
+		ours.length === theirs.length &&
+		ours.every((item, n): boolean => item.equals(theirs[n]))
+	);
+};
+
+/**
+ * The record of `payout`: its bytes, and the anchor of each proof's last
+ * transfer. The engine retains and later imports the payout with every
+ * witness and compares bytes, so the record must name the same ones.
+ */
+const signedRecord = (
+	held: PendingPayout,
+	payout: Transaction
+): PendingPayout => {
+	const anchorTx = proof.decodeTx(payout.toBuffer());
+	return {
+		...held,
+		transaction: payout.toHex(),
+		files: held.files.map((raw): string => {
+			const file = proof.decodeFile(Buffer.from(raw, 'base64'));
+			proof.replaceLastProof(file, { ...proof.fileLastProof(file), anchorTx });
+			return proof.encodeFile(file).toString('base64');
+		})
+	};
+};
 
 export class PayoutWallet {
 	private timer?: ReturnType<typeof setInterval>;
@@ -129,13 +192,22 @@ export class PayoutWallet {
 		outputIndex: number,
 		payout: Transaction
 	): Buffer | undefined {
-		const key = payoutReceiptKey(channelId, parentTxid, outputIndex, payout);
-		const raw = this.store.transaction((tx) => tx.get(key));
-		if (!raw) return undefined;
-		const held = decode(raw);
-		if (held.transaction !== payout.toHex())
-			throw Error('Recovery receipt differs from the staged payout');
-		return payoutReceiptBytes(channelId, parentTxid, outputIndex, held);
+		const base = payoutReceiptKey(channelId, parentTxid, outputIndex, payout);
+		return this.store.transaction((tx): Buffer | undefined => {
+			const key = recordKey(tx, base, payout);
+			const raw = tx.get(key);
+			if (!raw) return undefined;
+			let held = decode(raw);
+			if (held.transaction !== payout.toHex()) {
+				// A sponsored payout is staged with its coins unsigned and is
+				// published only once the engine keeps this answer.
+				if (!resigned(held, payout))
+					throw Error('Recovery receipt differs from the staged payout');
+				held = signedRecord(held, payout);
+				tx.put(key, JSON.stringify(held));
+			}
+			return payoutReceiptBytes(channelId, parentTxid, outputIndex, held);
+		});
 	}
 
 	async restoreOutputReceipt(
@@ -146,7 +218,7 @@ export class PayoutWallet {
 		raw: Buffer
 	): Promise<void> {
 		const payout = Transaction.fromBuffer(transaction.toBuffer());
-		const key = payoutReceiptKey(
+		const base = payoutReceiptKey(
 			owner.channelId,
 			parentTxid,
 			outputIndex,
@@ -160,19 +232,28 @@ export class PayoutWallet {
 			payout,
 			receipt
 		);
-		const prior = this.store.transaction((tx) => tx.get(key));
+		const same = (saved: PendingPayout): boolean =>
+			payoutReceiptBytes(
+				owner.channelId,
+				parentTxid,
+				outputIndex,
+				saved
+			).equals(receipt);
+		// A record of this payout with other wallet signatures, or none yet
+		// (a store from before its first receipt), is the same claim.
+		const conflicts = (saved: PendingPayout): boolean =>
+			!same(saved) && !resigned(saved, payout);
+		const [key, prior] = this.store.transaction(
+			(tx): [string, string | undefined] => {
+				const at = recordKey(tx, base, payout);
+				return [at, tx.get(at)];
+			}
+		);
 		if (prior) {
 			const saved = decode(prior);
-			if (
-				!payoutReceiptBytes(
-					owner.channelId,
-					parentTxid,
-					outputIndex,
-					saved
-				).equals(receipt)
-			)
+			if (conflicts(saved))
 				throw Error('Conflicting terminal payout recovery receipt');
-			if (saved.confirmed) {
+			if (saved.confirmed && same(saved)) {
 				await this.confirm(key);
 				if (
 					!this.closed &&
@@ -183,25 +264,66 @@ export class PayoutWallet {
 		}
 		await verifyPayoutReceipt(this.wallet, owner, payout, held);
 		if (this.closed) throw Error('Asset payout wallet stopped');
-		this.store.transaction((tx) => {
-			const old = tx.get(key);
-			if (
-				old &&
-				!payoutReceiptBytes(
-					owner.channelId,
-					parentTxid,
-					outputIndex,
-					decode(old)
-				).equals(receipt)
-			)
+		// Read again: a payout kept at the base key meanwhile moves this one
+		// under its txid, and is no conflict.
+		const at = this.store.transaction((tx): string => {
+			const k = recordKey(tx, base, payout);
+			const old = tx.get(k);
+			if (old && conflicts(decode(old)))
 				throw Error('Conflicting terminal payout recovery receipt');
-			if (!old) tx.put(key, JSON.stringify(held));
+			if (!old || !same(decode(old))) tx.put(k, JSON.stringify(held));
+			return k;
 		});
-		await this.confirm(key);
-		if (!this.store.transaction((tx) => decode(tx.get(key)!).confirmed))
+		await this.confirm(at);
+		if (!this.store.transaction((tx) => decode(tx.get(at)!).confirmed))
 			throw Error(
 				'Terminal payout did not finish importing on the accepted chain'
 			);
+	}
+
+	/**
+	 * The engine's coin for an HTLC claim is gone, and its next claim names
+	 * new coins: the outpoint's kept payout retires. Its record moves under
+	 * its txid rather than going: that payout may still confirm, and its
+	 * import needs the record.
+	 */
+	async retireHtlcPayout(
+		channelId: string,
+		parentTxid: string,
+		outputIndex: number
+	): Promise<void> {
+		if (this.closed) throw Error('Asset payout wallet stopped');
+		if (
+			!/^[0-9a-f]{64}$/.test(channelId) ||
+			!/^[0-9a-f]{64}$/.test(parentTxid) ||
+			!Number.isSafeInteger(outputIndex) ||
+			outputIndex < 0 ||
+			outputIndex > 0xffffffff
+		)
+			throw Error('Invalid HTLC payout outpoint');
+		const base = prefix + channelId + '/' + parentTxid + '/' + outputIndex;
+		const signing = 'htlc/' + channelId + '/' + parentTxid + '/' + outputIndex;
+		// A payout still being stored, or a confirmation that read the row and
+		// writes it back after its chain reads, would put the old payout at the
+		// base key after the move. The move runs in the turn of the last look.
+		for (
+			let busy = this.signing.get(signing) ?? this.confirmations.get(base);
+			busy;
+			busy = this.signing.get(signing) ?? this.confirmations.get(base)
+		)
+			await busy.then(settled, settled);
+		if (this.closed) throw Error('Asset payout wallet stopped');
+		this.store.transaction((tx): void => {
+			const raw = tx.get(base);
+			if (raw === undefined) return;
+			const retired =
+				base + '/' + Transaction.fromHex(decode(raw).transaction).getId();
+			const prior = tx.get(retired);
+			if (prior !== undefined && prior !== raw)
+				throw Error('Conflicting retired HTLC payout');
+			tx.put(retired, raw);
+			tx.remove(base);
+		});
 	}
 
 	private async check(): Promise<void> {

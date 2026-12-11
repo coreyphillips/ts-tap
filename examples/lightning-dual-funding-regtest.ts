@@ -316,6 +316,7 @@ export function wallet(
 									'retractFunding',
 									'recoverOutput',
 									'recoverHtlc',
+									'retireHtlcPayout',
 									'outputRecoveryReceipt',
 									'restoreOutputReceipt'
 								].includes(property)
