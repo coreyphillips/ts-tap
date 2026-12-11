@@ -291,14 +291,20 @@ function context(
 	retainSplice(store, prefix + 'live-exit-binding', updateFingerprint(v));
 	return { ctx, v, parent, round, scope, prior, prefix, final };
 }
+/**
+ * A live splice's exits sign a round of no changes over the parent's
+ * ledger, so each HTLC it carries is judged as the host's rounds judge it:
+ * with `sponsored`, the payments opt-in, its claim takes a wallet coin.
+ */
 export function signLiveSpliceExits(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
 	ctx: WalletSpliceContext,
-	views: WalletSpliceExitViews
-) {
+	views: WalletSpliceExitViews,
+	sponsored = false
+): Promise<Buffer> {
 	const c = context(store, ctx, views);
-	return signWalletUpdate(wallet, store, c.round, c.scope);
+	return signWalletUpdate(wallet, store, c.round, c.scope, sponsored);
 }
 export function signLiveSpliceHtlcs(
 	wallet: AssetLightningWallet,
@@ -306,21 +312,38 @@ export function signLiveSpliceHtlcs(
 	ctx: WalletSpliceContext,
 	views: WalletSpliceExitViews,
 	joints: AssetOpenPair<Buffer>,
-	signer: UpdateHtlcSigner
-) {
+	signer: UpdateHtlcSigner,
+	sponsored = false
+): Promise<Buffer> {
 	const c = context(store, ctx, views);
-	return signWalletUpdateHtlcs(wallet, store, c.round, joints, signer, c.scope);
+	return signWalletUpdateHtlcs(
+		wallet,
+		store,
+		c.round,
+		joints,
+		signer,
+		c.scope,
+		sponsored
+	);
 }
 export async function verifyLiveSpliceExits(
 	store: lightning.LightningStore,
 	ctx: WalletSpliceContext,
 	views: WalletSpliceExitViews,
 	joints: AssetOpenPair<Buffer>,
-	children?: AssetOpenPair<Buffer>
+	children?: AssetOpenPair<Buffer>,
+	sponsored = false
 ): Promise<WalletSpliceAuxiliaryExits> {
 	if (!children) throw Error('Missing candidate HTLC share exchange');
 	const c = context(store, ctx, views),
-		[e] = await verifyWalletUpdate(store, c.round, joints, children, c.scope);
+		[e] = await verifyWalletUpdate(
+			store,
+			c.round,
+			joints,
+			children,
+			c.scope,
+			sponsored
+		);
 	c.scope.current();
 	const accepted = {
 		parent: c.prior,
@@ -374,7 +397,8 @@ export async function retainLiveSpliceExits(
 	store: lightning.LightningStore,
 	ctx: WalletSpliceContext,
 	views: WalletSpliceExitViews,
-	exact: WalletSpliceExactCommitments
+	exact: WalletSpliceExactCommitments,
+	sponsored = false
 ): Promise<WalletSpliceExitReceipt> {
 	const c = context(store, ctx, views),
 		signed = copyUpdateData(exact),
@@ -394,7 +418,8 @@ export async function retainLiveSpliceExits(
 		c.round,
 		body('joints'),
 		body('partials'),
-		c.scope
+		c.scope,
+		sponsored
 	);
 	await retainWalletUpdate(
 		store,
@@ -407,7 +432,8 @@ export async function retainLiveSpliceExits(
 				remoteEvidence: e.remote
 			}
 		],
-		c.scope
+		c.scope,
+		sponsored
 	);
 	c.scope.current();
 	const candidate = readSpliceRecord<{ members: UpdateReceipt[] }>(

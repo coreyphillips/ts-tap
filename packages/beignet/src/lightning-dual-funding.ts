@@ -143,15 +143,29 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		this.payouts = new PayoutWallet(wallet, store, options);
 	}
 	/**
+	 * The payments opt-in, which the check, the members and the live splice
+	 * exits all read: the engine then pays from a wallet coin each HTLC
+	 * claim the carrier cannot pay, so an HTLC output keeps dust only.
+	 */
+	private get sponsored(): boolean {
+		return this.policy.assetSplicePayments === true;
+	}
+	/**
 	 * Judges a round before either side records it: its units by issuance,
 	 * its HTLC ids, its host records and each holder's view, as the round's
 	 * members read them. Synchronous; a throw refuses it.
 	 */
 	checkAssetUpdate(round: UpdateRound): void {
-		checkWalletUpdate(this.store, round, this.options.onError);
+		checkWalletUpdate(this.store, round, this.options.onError, this.sponsored);
 	}
 	signAssetUpdateViews(round: UpdateRound): Promise<Buffer> {
-		return signWalletUpdate(this.wallet, this.store, round);
+		return signWalletUpdate(
+			this.wallet,
+			this.store,
+			round,
+			undefined,
+			this.sponsored
+		);
 	}
 	signAssetUpdateHtlcs(
 		round: UpdateRound,
@@ -163,7 +177,9 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			this.store,
 			round,
 			joints,
-			signer
+			signer,
+			undefined,
+			this.sponsored
 		);
 	}
 	verifyAssetUpdateViews(
@@ -171,19 +187,38 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		joints: AssetOpenPair<Buffer>,
 		htlcs: AssetOpenPair<Buffer>
 	): Promise<MemberEvidence[]> {
-		return verifyWalletUpdate(this.store, round, joints, htlcs);
+		return verifyWalletUpdate(
+			this.store,
+			round,
+			joints,
+			htlcs,
+			undefined,
+			this.sponsored
+		);
 	}
 	retainAssetUpdateViews(
 		round: UpdateRound,
 		members: readonly SignedMember[]
 	): Promise<void> {
-		return retainWalletUpdate(this.store, round, members);
+		return retainWalletUpdate(
+			this.store,
+			round,
+			members,
+			undefined,
+			this.sponsored
+		);
 	}
 	retainAssetUpdatePeerViews(
 		round: UpdateRound,
 		members: readonly PeerMember[]
 	): Promise<void> {
-		return retainWalletPeerUpdate(this.store, round, members);
+		return retainWalletPeerUpdate(
+			this.store,
+			round,
+			members,
+			undefined,
+			this.sponsored
+		);
 	}
 	private recoveryOnly(): boolean {
 		return this.store.transaction(
@@ -216,7 +251,13 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	): Promise<Buffer> {
 		return ctx.stateNumber === 0n
 			? signWalletSpliceExits(this.wallet, this.store, ctx, views)
-			: signLiveSpliceExits(this.wallet, this.store, ctx, views);
+			: signLiveSpliceExits(
+					this.wallet,
+					this.store,
+					ctx,
+					views,
+					this.sponsored
+				);
 	}
 	signSpliceExitHtlcs(
 		ctx: WalletSpliceContext,
@@ -230,7 +271,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			ctx,
 			views,
 			joints,
-			signer
+			signer,
+			this.sponsored
 		);
 	}
 	verifySpliceExits(
@@ -241,7 +283,14 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	): Promise<WalletSpliceAuxiliaryExits> {
 		return ctx.stateNumber === 0n
 			? verifyWalletSpliceExits(this.wallet, this.store, ctx, views, shares)
-			: verifyLiveSpliceExits(this.store, ctx, views, shares, children);
+			: verifyLiveSpliceExits(
+					this.store,
+					ctx,
+					views,
+					shares,
+					children,
+					this.sponsored
+				);
 	}
 	retainSpliceExits(
 		ctx: WalletSpliceContext,
@@ -250,7 +299,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	): Promise<WalletSpliceExitReceipt> {
 		return ctx.stateNumber === 0n
 			? retainWalletSpliceExits(this.wallet, this.store, ctx, views, exact)
-			: retainLiveSpliceExits(this.store, ctx, views, exact);
+			: retainLiveSpliceExits(this.store, ctx, views, exact, this.sponsored);
 	}
 	signSpliceFunding(
 		ctx: WalletSpliceContext,
