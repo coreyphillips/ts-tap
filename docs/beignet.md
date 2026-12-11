@@ -1409,6 +1409,21 @@ it calls `retireHtlcPayout`: the host keeps that payout's record and receipt
 under its transaction id and builds the next claim with the new coins. A
 retired payout that confirms is still imported.
 
+Set `dualFunding.assetSplicePayments` with `assetSpliceRecovery` to declare
+routed asset payments on the private splice profile to an engine whose
+surfaces list `assetSplicePayments:v1`. No released Beignet does yet, and the
+host refuses the option on any other engine. The host then judges each update
+round with `checkAssetUpdate` before either side records it: each HTLC's units
+by issuance against what its offerer holds, the HTLC ids in order, and each
+host record, empty or a 32-byte quote id. A host record of any other length is
+refused, so a later record format needs a new payments version. A malformed
+fail returns the units to the offerer, as a fail does. The engine then
+advertises feature bit 465, pays HTLC claims from its fee wallet, and takes
+only fee changes through `startAssetSpliceUpdate` on those channels. This
+version does not send, receive or forward over them yet: it refuses each such
+payment, and its quotes, payments, limits, channel list and closes leave those
+channels out.
+
 Run `LIGHTNING_REGTEST_ASSET_RECOVERY=1 npm run regtest:lightning` with the
 matching engine tarball to exercise each closer against either funding output.
 The wallets restore both engine formats with host backups taken before and

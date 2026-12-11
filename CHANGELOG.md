@@ -5,6 +5,14 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, private splice profile: the new
+  `dualFunding.assetSplicePayments` option declares routed asset payments to
+  an engine that lists `assetSplicePayments:v1`, and judges each update round
+  with `checkAssetUpdate` (units by issuance, HTLC ids, host records,
+  malformed fails). With it on, the wallet's overlay quotes, payments,
+  limits, channel list and closes leave channels of the profile out, and it
+  refuses payments over them until it can value them. Without it nothing
+  changes, on any Beignet.
 - Asset Lightning, private splice profile: on an engine that pays an asset
   HTLC claim with fee wallet coins, `recoverHtlc` accepts the coins and the
   wallet's change, keeps one payout per HTLC output until the engine calls

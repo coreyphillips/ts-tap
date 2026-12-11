@@ -44,6 +44,13 @@ export function payoutValue(
 export type Side = 'initiator' | 'acceptor';
 export interface DualFundingPolicy {
 	assetSpliceRecovery?: boolean;
+	/**
+	 * Declares routed asset payments on the private splice profile to an
+	 * engine whose surfaces list `assetSplicePayments:v1`, and judges each
+	 * update round with `checkAssetUpdate`. Needs `assetSpliceRecovery`.
+	 * Off when left out.
+	 */
+	assetSplicePayments?: boolean;
 	selectSplice?: import('./lightning-dual-splice').SelectWalletSplice;
 	contribution(
 		peer: string,
