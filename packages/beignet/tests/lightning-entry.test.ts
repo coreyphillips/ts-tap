@@ -203,6 +203,46 @@ describe('the asset Lightning host', () => {
 		}
 	});
 
+	it('hands the engine retireHtlcPayout beside recoverHtlc when the wallet enrolls in splice recovery, and neither without', function (this: Mocha.Context): void {
+		const stated = (
+			native.channel as {
+				AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
+			}
+		).AUXILIARY_CHANNELS_API;
+		if (
+			!engineStatesItsOwnContract() ||
+			!stated?.surfaces.includes('assetSpliceRecovery:v1')
+		)
+			this.skip();
+		const hook = (
+			assetSpliceRecovery: boolean
+		): ReturnType<
+			typeof entry.createAssetLightningHost
+		>['attachment']['auxiliaryChannels']['dualFunding'] =>
+			entry.createAssetLightningHost({
+				store: entry.lightningStore(fakeBackend()),
+				hrp: 'taprt',
+				dualFunding: {
+					contribution: (): bigint => 50_000n,
+					selectContribution: async (): Promise<{
+						assets: [];
+						maximumFeeSats: bigint;
+					}> => ({ assets: [], maximumFeeSats: 700n }),
+					selectSplice: async (): Promise<never> => {
+						throw Error('No fixture spend');
+					},
+					...(assetSpliceRecovery && { assetSpliceRecovery })
+				}
+			}).attachment.auxiliaryChannels.dualFunding;
+		const enrolled = hook(true);
+		expect(enrolled?.recoverHtlc).to.be.a('function');
+		expect(enrolled?.retireHtlcPayout).to.be.a('function');
+		const plain = hook(false);
+		expect(plain).to.have.property('signAssetUpdateViews');
+		expect(plain).not.to.have.property('recoverHtlc');
+		expect(plain).not.to.have.property('retireHtlcPayout');
+	});
+
 	it('only attaches dual funding when the wallet requests it on a capable engine and has a running service', async function () {
 		const options = {
 			store: entry.lightningStore(fakeBackend()),
