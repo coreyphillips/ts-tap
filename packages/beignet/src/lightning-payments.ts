@@ -1514,6 +1514,15 @@ export class AssetPayments {
 	 * here before whose reservation still stands.
 	 */
 	private valueIncoming(context: IAuxiliaryIncomingHtlc): bigint | undefined {
+		// An HTLC of a channel of the private splice profile has no
+		// channel state and carries its units in allocations. This wallet
+		// cannot value those yet, so it refuses one by name before any read,
+		// never taking it as Bitcoin, and the engine fails it back.
+		if (context.state === undefined || context.allocations !== undefined)
+			return refuse(
+				BeignetLightningErrorCode.PaymentUnsupported,
+				'this wallet takes no asset payment over a channel of the private splice profile yet'
+			);
 		const carries = lightning.hasAssetHtlcRecords(context.customRecords);
 		// A read that cannot answer throws, and a throw refuses: an HTLC is
 		// never called someone else's while the invoices cannot be read.
@@ -1742,6 +1751,16 @@ export class AssetPayments {
 	prepareForward(
 		request: IAuxiliaryForwardRequest
 	): IAuxiliaryForwardTerms | undefined {
+		// No forward over a channel of the private splice profile yet, by
+		// either leg. Refused before the try: its release would read every
+		// quote for a forward that reserved nothing.
+		if (
+			request.incoming.kind !== undefined ||
+			request.outgoing?.kind !== undefined
+		)
+			fail(
+				'this node forwards no payment over a channel of the private splice profile yet'
+			);
 		try {
 			return this.forwardTerms(request);
 		} catch (error) {
@@ -1880,7 +1899,7 @@ export class AssetPayments {
 		const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
 		if (terms.transferType !== rfq.TransferType.PayInvoice)
 			fail('the quote of the incoming HTLC is not one to pay with the asset');
-		const info = this.requireNode().getAuxiliaryChannelInfo(incoming.channelId);
+		const info = this.overlayInfo(incoming.channelId);
 		if (!info) return fail('the incoming HTLC came in on no asset channel');
 		const data = decodeAssetFunding(info.channelData);
 		// As valueIncoming reads them: an ID the channel was funded with, or
@@ -2485,7 +2504,7 @@ export class AssetPayments {
 				const channelId = Buffer.from(parts[1], 'hex');
 				const direction = parts[2] as HtlcDirection;
 				const id = BigInt(parts[3]);
-				const info = node.getAuxiliaryChannelInfo(channelId);
+				const info = this.overlayInfo(channelId);
 				const state = node.getRawChannel(channelId)?.getFullState();
 				if (
 					!info ||
@@ -2826,13 +2845,26 @@ export class AssetPayments {
 		);
 	}
 
-	/** Every asset channel the node holds, in any state. */
+	/**
+	 * Every overlay asset channel the node holds, in any state. A channel of
+	 * the private splice profile is left out: its units are in no channel
+	 * data, and no overlay reader can value it.
+	 */
 	listChannels(): Info[] {
-		const node = this.requireNode();
-		return node
+		return this.requireNode()
 			.listChannels()
-			.map((info) => node.getAuxiliaryChannelInfo(info.channelId))
+			.map((info) => this.overlayInfo(info.channelId))
 			.filter((info): info is Info => info !== undefined);
+	}
+
+	/**
+	 * The info of an overlay asset channel, and undefined for any other: a
+	 * channel of the private splice profile, and any kind a later engine
+	 * names, read as no asset channel, as when the engine answers no info.
+	 */
+	overlayInfo(channelId: Buffer): Info | undefined {
+		const info = this.requireNode().getAuxiliaryChannelInfo(channelId);
+		return info?.kind === undefined ? info : undefined;
 	}
 
 	/** The usable channel with `peer` for the asset that holds the most of it. */
@@ -3525,7 +3557,7 @@ export class AssetPayments {
 	} {
 		const node = this.requireNode();
 		const { invoice, amountMsat, fee, destination } = this.readInvoice(params);
-		const selected = node.getAuxiliaryChannelInfo(params.channelId);
+		const selected = this.overlayInfo(params.channelId);
 		if (!selected || !this.matches(selected, params.asset))
 			return refuse(
 				BeignetLightningErrorCode.UnknownChannel,
@@ -4123,7 +4155,7 @@ export class AssetPayments {
 			!!invoice.paymentSecret?.length;
 		if (direct || !inParts || !short) throw failure;
 		const usable = ids
-			.map((id) => node.getAuxiliaryChannelInfo(id))
+			.map((id) => this.overlayInfo(id))
 			.filter(
 				(info): info is Info =>
 					!!info &&
@@ -4638,7 +4670,7 @@ export class AssetPayments {
 			fail('the invoice offers no payment in parts');
 		if (sumOf(parts.map((part) => part.valueMsat)) !== total)
 			fail('the parts do not come to the amount of the payment');
-		const first = node.getAuxiliaryChannelInfo(parts[0].channelId);
+		const first = this.overlayInfo(parts[0].channelId);
 		/** Each quote of the parts, by its ID, checked once. */
 		const held = new Map<string, lightning.StoredQuote>();
 		/** The quote of each part: its own, or the payment's. */
@@ -4685,7 +4717,7 @@ export class AssetPayments {
 		const cltv = (invoice.minFinalCltvExpiry ?? 18) + FINAL_CLTV_PADDING;
 		const planned = parts.map((part, index) => {
 			const stored = quotes[index];
-			const info = node.getAuxiliaryChannelInfo(part.channelId);
+			const info = this.overlayInfo(part.channelId);
 			if (
 				!info ||
 				info.state !== native.channel.ChannelState.NORMAL ||
@@ -4793,7 +4825,7 @@ export class AssetPayments {
 		let stopped: unknown;
 		for (let index = 0; index < planned.length; index++) {
 			const part = planned[index];
-			const info = node.getAuxiliaryChannelInfo(part.info.channelId);
+			const info = this.overlayInfo(part.info.channelId);
 			if (!info) {
 				const gone = new TapError(
 					BeignetLightningErrorCode.UnknownChannel,

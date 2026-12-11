@@ -1193,7 +1193,7 @@ export class AssetLightningService {
 		try {
 			// The balances as they stand now, for the list once the engine
 			// drops the channel.
-			const info = this.node.getAuxiliaryChannelInfo(outcome.channelId);
+			const info = this.payments.overlayInfo(outcome.channelId);
 			if (info) this.remember(info);
 		} catch (error) {
 			this.options.onError?.(error);
@@ -1642,7 +1642,7 @@ export class AssetLightningService {
 	private quoteReconnecting(row: PayQuoteRow): boolean {
 		const connected = this.connectedPeers();
 		return [row.channelId, ...(row.parts ?? []).map((part) => part.channelId)]
-			.map((id) => this.node.getAuxiliaryChannelInfo(unhex(id)))
+			.map((id) => this.payments.overlayInfo(unhex(id)))
 			.some(
 				(info) => !!info && this.readiness(info, connected) === 'reconnecting'
 			);
@@ -2308,7 +2308,7 @@ export class AssetLightningService {
 	private readonly opening = (data: { channelId?: Buffer }): void => {
 		if (this.stopped || !data?.channelId) return;
 		try {
-			const info = this.node.getAuxiliaryChannelInfo(data.channelId);
+			const info = this.payments.overlayInfo(data.channelId);
 			if (!info || !this.flow(info.temporaryChannelId)) return;
 			void this.markCommitted(
 				info.temporaryChannelId,
@@ -4006,7 +4006,7 @@ export class AssetLightningService {
 	}): Promise<void> {
 		this.active();
 		this.seedRecovery();
-		const info = this.node.getAuxiliaryChannelInfo(request.channelId);
+		const info = this.payments.overlayInfo(request.channelId);
 		if (!info)
 			return fail(
 				'no asset channel has this channel ID',
@@ -4513,7 +4513,7 @@ export class AssetLightningService {
 		// With the peer away the engine could only fail the payment, and a
 		// failed payment does not say why. Refused before anything is
 		// written or sent: the quote pays once the peer is back.
-		const through = this.node.getAuxiliaryChannelInfo(channelId);
+		const through = this.payments.overlayInfo(channelId);
 		if (through && !this.connected(unhex(through.peerPubkey)))
 			return fail(
 				"the channel's peer is not connected",
