@@ -168,7 +168,7 @@ async function first(world: UpdateWorldState): Promise<void> {
 		undefined
 	);
 	// A store that cannot be read: refused with a text of the host's own,
-	// the store's error to onError only.
+	// the store's error to onError only, even when onError throws it on.
 	const errors: unknown[] = [];
 	let broken = false;
 	const real = world.devices[0].store;
@@ -185,7 +185,10 @@ async function first(world: UpdateWorldState): Promise<void> {
 			fetchProvenance: async (): Promise<never> => {
 				throw Error('Unexpected external history');
 			},
-			onError: (error): number => errors.push(error)
+			onError: (error): never => {
+				errors.push(error);
+				throw error;
+			}
 		}
 	);
 	try {

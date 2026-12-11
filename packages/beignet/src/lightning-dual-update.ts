@@ -249,7 +249,13 @@ export function checkWalletUpdate(
 		contexts(store, r);
 	} catch (error) {
 		if (error instanceof Error && CHECK_TEXTS.has(error.message)) throw error;
-		onError?.(error);
+		// The engine sends the refusal's text to the peer, so a report that
+		// throws never takes the place of the host's own.
+		try {
+			onError?.(error);
+		} catch {
+			// The refusal below stands.
+		}
 		throw Error('Asset update check could not read this channel');
 	}
 }

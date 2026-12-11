@@ -378,8 +378,18 @@ export async function exerciseUpdate(
 				}
 			});
 			if (version2)
-				for (const [i, w] of wallets.entries())
+				for (const [i, w] of wallets.entries()) {
+					// The check writes nothing, on a round it passes too.
+					const rows = (): string =>
+						ds[i].store.transaction((read): string =>
+							JSON.stringify(
+								read.keys('').map((k): [string, unknown] => [k, read.get(k)])
+							)
+						);
+					const kept = rows();
 					assert.equal(w.checkAssetUpdate(rounds[i]), undefined);
+					assert.equal(rows(), kept, `state ${state} side ${i} check wrote`);
+				}
 			await options.beforeMembers?.({
 				state,
 				rounds,
