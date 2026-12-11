@@ -1644,7 +1644,7 @@ export class AssetLightningService {
 	): boolean {
 		const connected = this.connectedPeers();
 		let reconnecting = false;
-		for (const info of this.payments.listChannels()) {
+		for (const info of this.payments.paymentChannels()) {
 			if (
 				(channelId && !info.channelId.equals(channelId)) ||
 				!this.payments.matches(info, asset)
@@ -4239,18 +4239,18 @@ export class AssetLightningService {
 		});
 	}
 
-	private open(asset: rfq.AssetSpecifier): IAuxiliaryChannelInfo[] {
+	private open(asset: rfq.AssetSpecifier): PaymentChannelInfo[] {
 		return this.payments
-			.listChannels()
+			.paymentChannels()
 			.filter(
 				(info) => info.state === NORMAL && this.payments.matches(info, asset)
 			);
 	}
 
 	/** The asset's channels that wait only for their peer to come back. */
-	private away(asset: rfq.AssetSpecifier): IAuxiliaryChannelInfo[] {
+	private away(asset: rfq.AssetSpecifier): PaymentChannelInfo[] {
 		return this.payments
-			.listChannels()
+			.paymentChannels()
 			.filter(
 				(info) =>
 					String(info.state) === 'AWAITING_REESTABLISH' &&
@@ -4472,6 +4472,8 @@ export class AssetLightningService {
 		this.active();
 		const { invoice, destination } = this.payments.readInvoice(params);
 		this.refusePaid(invoice.paymentHash);
+		if (params.channelId)
+			this.payments.requireReadableChannel(params.channelId);
 		await this.settle(() =>
 			this.sendReconnecting(params.asset, params.channelId)
 		);
@@ -4659,7 +4661,7 @@ export class AssetLightningService {
 		// With the peer away the engine could only fail the payment, and a
 		// failed payment does not say why. Refused before anything is
 		// written or sent: the quote pays once the peer is back.
-		const through = this.payments.overlayInfo(channelId);
+		const through = this.payments.paymentInfo(channelId);
 		if (through && !this.connected(unhex(through.peerPubkey)))
 			return fail(
 				"the channel's peer is not connected",

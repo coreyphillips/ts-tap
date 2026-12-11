@@ -16,6 +16,7 @@ import {
 	type IAuxiliaryForwardTerms,
 	type IAuxiliaryHtlcResolved,
 	type IAuxiliaryIncomingHtlc,
+	type IAssetUpdateAmount,
 	type IAuxiliaryPayment,
 	type ICreateInvoiceResult,
 	type IInvoice,
@@ -44,6 +45,27 @@ export type PaymentProfileInfo = Omit<
 /** A channel a payment can take: an overlay channel, or one of the profile. */
 export type PaymentChannelInfo = IAuxiliaryChannelInfo | PaymentProfileInfo;
 type Info = PaymentChannelInfo;
+
+/** The refusal of a channel of the profile whose ledger cannot be read. */
+const PROFILE_UNREADABLE =
+	'the asset ledger of this channel cannot be read, so nothing is sent or taken over it';
+
+/**
+ * The asset records an HTLC of the profile stands for: its allocations
+ * under the quote its host record names, the form the overlay's HTLCs
+ * carry and the quote book reads. No quote when `rfqId` is absent.
+ */
+const profileRecords = (
+	allocations: readonly IAssetUpdateAmount[],
+	rfqId?: Buffer
+): CustomRecords =>
+	lightning.htlcToCustomRecords({
+		balances: allocations.map((item) => ({
+			assetId: Buffer.from(item.assetId, 'hex'),
+			amount: item.units
+		})),
+		...(rfqId ? { rfqId } : {})
+	});
 
 /**
  * The Bitcoin an asset HTLC carries on the wire: upstream's 354 satoshis,
@@ -907,7 +929,6 @@ export class AssetPayments {
 	private readonly retention: bigint;
 	/** The quotes an invoice is being made under in a call that has not returned. */
 	private readonly making = new Set<string>();
-
 	/**
 	 * The view each profile info was completed from, kept with the info for
 	 * the call that read it: one call reads each view once.
@@ -988,14 +1009,20 @@ export class AssetPayments {
 	 * that conflicts with what is on record, records that cannot be read,
 	 * and an outcome this adapter does not know, which ends nothing.
 	 */
-	private htlcResolved(context: IAuxiliaryHtlcResolved): void {
-		const said: string = context.outcome;
-		if (said === 'never-sent') return this.neverSent(context);
+	private htlcResolved(given: IAuxiliaryHtlcResolved): void {
+		const said: string = given.outcome;
+		if (said === 'never-sent') return this.neverSent(given);
 		if (said !== 'fulfilled' && said !== 'failed')
 			return this.unmatched(
-				context,
+				given,
 				`the outcome ${JSON.stringify(said)} is not one this wallet knows, so nothing is ended on it`
 			);
+		// The outcome of an HTLC of a channel of the profile carries its
+		// allocations and no records: it is taken as the records they stand
+		// for, under the quote of the reservation on its circuit and hash.
+		const context =
+			given.allocations !== undefined ? this.profileOutcome(given) : given;
+		if (!context) return;
 		const outcome = said === 'fulfilled' ? 'settled' : 'failed';
 		if (
 			outcome === 'failed' &&
@@ -1048,6 +1075,48 @@ export class AssetPayments {
 			outcome,
 			...(received === undefined ? {} : { receivedAssetAmount: received })
 		});
+	}
+
+	/**
+	 * An outcome of a channel of the profile with the asset records its
+	 * allocations stand for, under the quote of the one reservation on its
+	 * circuit with its hash: the engine's outcome names no quote. With none
+	 * there, the records name no quote and end nothing, as an overlay
+	 * outcome without one. Two or more cannot be told apart: the outcome is
+	 * written down as unmatched and nothing is ended. A store that cannot be
+	 * read throws, so the engine delivers it again.
+	 */
+	private profileOutcome(
+		context: IAuxiliaryHtlcResolved
+	): IAuxiliaryHtlcResolved | undefined {
+		const identity = circuit(
+			context.channelId,
+			context.direction,
+			context.htlcId
+		);
+		const hash = context.paymentHash.toString('hex');
+		const named = this.quotes
+			.list()
+			.filter((quote) =>
+				quote.reservations.some(
+					(reservation) =>
+						reservation.circuit === identity && reservation.paymentHash === hash
+				)
+			);
+		if (named.length > 1) {
+			this.unmatched(
+				context,
+				'two quote reservations name this HTLC and its payment hash, so nothing is ended on it'
+			);
+			return undefined;
+		}
+		return {
+			...context,
+			customRecords: profileRecords(
+				context.allocations!,
+				named.length ? Buffer.from(named[0].id, 'hex') : undefined
+			)
+		};
 	}
 
 	/**
@@ -1176,8 +1245,25 @@ export class AssetPayments {
 		// reached the channel, so the notice is true of whichever is on
 		// record. One delivered again while the later try's HTLC is in the
 		// channel is of the earlier try, and ends nothing.
-		const there = context.state?.htlcs?.get(`offered-${context.htlcId}`);
-		if (there?.paymentHash?.equals(context.paymentHash)) return;
+		if (context.state !== undefined) {
+			const there = context.state.htlcs?.get(`offered-${context.htlcId}`);
+			if (there?.paymentHash?.equals(context.paymentHash)) return;
+		} else {
+			// A notice of a channel of the profile has no state: the node's
+			// info lists what holds the id. A read that throws throws, and
+			// the engine delivers the notice again.
+			const info = this.node?.getAuxiliaryChannelInfo(context.channelId);
+			if (
+				info?.kind === 'profile' &&
+				info.htlcs.some(
+					(htlc) =>
+						htlc.direction === 'offered' &&
+						htlc.htlcId === context.htlcId &&
+						htlc.paymentHash.equals(context.paymentHash)
+				)
+			)
+				return;
+		}
 		const identity = circuit(context.channelId, OFFERED, context.htlcId);
 		const hash = context.paymentHash.toString('hex');
 		this.taking(context, () => {
@@ -1538,14 +1624,14 @@ export class AssetPayments {
 	 * here before whose reservation still stands.
 	 */
 	private valueIncoming(context: IAuxiliaryIncomingHtlc): bigint | undefined {
-		// An HTLC of a channel of the private splice profile has no
-		// channel state and carries its units in allocations. This wallet
-		// cannot value those yet, so it refuses one by name before any read,
-		// never taking it as Bitcoin, and the engine fails it back.
-		if (context.state === undefined || context.allocations !== undefined)
+		// An HTLC of a channel of the private splice profile has no channel
+		// state and carries its units in allocations.
+		if (context.allocations !== undefined)
+			return this.valueProfileIncoming(context);
+		if (context.state === undefined)
 			return refuse(
-				BeignetLightningErrorCode.PaymentUnsupported,
-				'this wallet takes no asset payment over a channel of the private splice profile yet'
+				BeignetLightningErrorCode.Payment,
+				'an HTLC of the private splice profile carries its units in allocations'
 			);
 		const carries = lightning.hasAssetHtlcRecords(context.customRecords);
 		// A read that cannot answer throws, and a throw refuses: an HTLC is
@@ -1655,6 +1741,38 @@ export class AssetPayments {
 				BeignetLightningErrorCode.Payment,
 				'the HTLC names an asset the channel was not funded with'
 			);
+		return this.valueAsset(
+			context,
+			invoice,
+			htlc.rfqId!,
+			units,
+			context.customRecords,
+			(id) =>
+				data.channel.groupKey?.subarray(1).equals(id)
+					? data.channel.groupKey
+					: data.channel.fundedAssets.find((output) =>
+							output.assetId.equals(id)
+						)?.proof.asset.groupKey?.groupPubKey
+		);
+	}
+
+	/**
+	 * The checks an asset HTLC that ends here makes against its invoice,
+	 * and its value by the core, the same over either kind of channel: the
+	 * invoice names the peer and `rfqId`; an invoice that offered parts is
+	 * paid at what each HTLC declares, any other by `units` the invoice's
+	 * rate comes to; then the core reserves the units under the quote, on
+	 * the HTLC's circuit, from `customRecords`. `group` names the group of
+	 * an asset ID of the channel.
+	 */
+	private valueAsset(
+		context: IAuxiliaryIncomingHtlc,
+		invoice: lightning.AssetInvoice | undefined,
+		rfqId: Buffer,
+		units: bigint,
+		customRecords: CustomRecords,
+		group: (id: Buffer) => Buffer | undefined
+	): bigint | undefined {
 		// An invoice that offered basic_mpp may be paid in parts: each HTLC,
 		// a part or the whole, is worth what its onion declares, as long as
 		// its units come to that at the rate within one unit.
@@ -1662,7 +1780,7 @@ export class AssetPayments {
 		if (context.isFinalHop && invoice) {
 			const peer = peerKey(context.peerPubkey);
 			const hint = invoice.quotes.find(
-				(allowed) => allowed.peer.equals(peer) && allowed.id.equals(htlc.rfqId!)
+				(allowed) => allowed.peer.equals(peer) && allowed.id.equals(rfqId)
 			);
 			if (!hint)
 				return refuse(
@@ -1694,7 +1812,7 @@ export class AssetPayments {
 				peer: peerKey(context.peerPubkey),
 				paymentHash: context.paymentHash,
 				circuit: circuit(context.channelId, RECEIVED, context.htlcId),
-				customRecords: context.customRecords,
+				customRecords,
 				wireMilliSatoshi: context.wireAmountMsat,
 				declaredMilliSatoshi:
 					declaredMsat ??
@@ -1705,12 +1823,7 @@ export class AssetPayments {
 					: { valueAtDeclared: true as const }),
 				finalHop: context.isFinalHop,
 				now: this.now(),
-				group: (id) =>
-					data.channel.groupKey?.subarray(1).equals(id)
-						? data.channel.groupKey
-						: data.channel.fundedAssets.find((output) =>
-								output.assetId.equals(id)
-							)?.proof.asset.groupKey?.groupPubKey,
+				group,
 				acceptedHtlcs: context.acceptedHtlcs.map((shard) => ({
 					circuit: circuit(shard.channelId, RECEIVED, shard.htlcId),
 					milliSatoshi: shard.amountMsat
@@ -1722,12 +1835,91 @@ export class AssetPayments {
 	}
 
 	/**
+	 * Values an HTLC of a channel of the private splice profile as an
+	 * overlay HTLC is valued, from its allocations and the quote its host
+	 * record names: its form, the wallet ready, its asset IDs among the
+	 * issuances of the channel's view, the invoice's checks, then the core
+	 * with the asset records they stand for. Each refusal comes before any
+	 * quote is read.
+	 */
+	private valueProfileIncoming(
+		context: IAuxiliaryIncomingHtlc
+	): bigint | undefined {
+		if (!context.isFinalHop)
+			refuse(
+				BeignetLightningErrorCode.Payment,
+				'this wallet forwards no asset payments'
+			);
+		const allocations = context.allocations!;
+		const record = context.hostRecord;
+		if (
+			!allocations.length ||
+			allocations.some((item) => item.units <= 0n) ||
+			!record ||
+			record.length !== 32
+		)
+			refuse(
+				BeignetLightningErrorCode.Payment,
+				'an asset HTLC carries an asset amount and the quote it is paid under'
+			);
+		let invoice = this.invoices.get(context.paymentHash);
+		if (!invoice) {
+			if (this.gone(context.paymentHash))
+				refuse(
+					BeignetLightningErrorCode.InvoiceExpired,
+					'the asset invoice of this payment hash is past its time'
+				);
+			invoice = this.adopt(context.paymentHash);
+		}
+		if (
+			this.options.ready &&
+			!this.options.ready() &&
+			!this.valuedBefore(context)
+		)
+			refuse(
+				BeignetLightningErrorCode.NotReady,
+				'asset channels have not started on this wallet'
+			);
+		// The issuances come from the ledger, not from what the engine lists
+		// in flight, so the view is read with no HTLCs.
+		const view = readProfileChannel(
+			this.options.store,
+			context.channelId,
+			[],
+			(error) => this.options.onError?.(error)
+		)?.view;
+		if (!view || view.unreadable)
+			return refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
+		const issuance = (id: string): boolean =>
+			view.issuances.some((held) => held.toString('hex') === id);
+		if (allocations.some((item) => !issuance(item.assetId)))
+			refuse(
+				BeignetLightningErrorCode.Payment,
+				'the HTLC names an asset the channel was not funded with'
+			);
+		return this.valueAsset(
+			context,
+			invoice,
+			record!,
+			allocations.reduce((sum, item) => sum + item.units, 0n),
+			profileRecords(allocations, record),
+			(id) => (issuance(id.toString('hex')) ? view.groupKey : undefined)
+		);
+	}
+
+	/**
 	 * Whether an HTLC was valued here before and its reservation is still
 	 * reserved: one on its circuit, for its payment hash and its units.
 	 */
 	private valuedBefore(context: IAuxiliaryIncomingHtlc): boolean {
 		try {
-			const htlc = lightning.htlcFromCustomRecords(context.customRecords);
+			// Over a channel of the profile, the records its allocations and
+			// host record stand for.
+			const htlc = lightning.htlcFromCustomRecords(
+				context.allocations !== undefined
+					? profileRecords(context.allocations, context.hostRecord)
+					: context.customRecords
+			);
 			if (!htlc.rfqId) return false;
 			const identity = circuit(context.channelId, RECEIVED, context.htlcId);
 			const hash = context.paymentHash.toString('hex');
@@ -2528,7 +2720,33 @@ export class AssetPayments {
 				const channelId = Buffer.from(parts[1], 'hex');
 				const direction = parts[2] as HtlcDirection;
 				const id = BigInt(parts[3]);
-				const info = this.overlayInfo(channelId);
+				const answered = node.getAuxiliaryChannelInfo(channelId);
+				// A channel of the profile: a send's reservation is written
+				// before the engine records the part, so a stop between the
+				// two leaves one that no outcome names. It is released while the
+				// info's next id is still its id and no offered HTLC holds it.
+				// An add the engine admitted has moved the next id past it or is
+				// listed, so nothing in flight is released.
+				if (answered?.kind === 'profile') {
+					if (
+						answered.peerPubkey === quote.peer &&
+						direction === OFFERED &&
+						answered.nextLocalHtlcId === id &&
+						!answered.htlcs.some(
+							(htlc) => htlc.direction === 'offered' && htlc.htlcId === id
+						)
+					) {
+						this.quotes.releaseUnadmitted(
+							peerKey(quote.peer),
+							Buffer.from(quote.id, 'hex'),
+							reservation.circuit,
+							reservation.paymentHash
+						);
+						result.released++;
+					} else result.retained++;
+					continue;
+				}
+				const info = answered?.kind === undefined ? answered : undefined;
 				const state = node.getRawChannel(channelId)?.getFullState();
 				if (
 					!info ||
@@ -2643,8 +2861,25 @@ export class AssetPayments {
 		let uncertain = false;
 		for (const channel of node.listChannels()) {
 			const state = node.getRawChannel(channel.channelId)?.getFullState();
+			if (!state) {
+				// A channel of the profile has no raw Channel: its info lists
+				// the HTLCs in it. A listed channel with no info, or whose info
+				// cannot be read, stays uncertain.
+				let info: ReturnType<IAssetNode['getAuxiliaryChannelInfo']>;
+				try {
+					info = node.getAuxiliaryChannelInfo(channel.channelId);
+				} catch {
+					info = undefined;
+				}
+				if (info?.kind === 'profile') {
+					for (const htlc of info.htlcs)
+						liveHashes.add(htlc.paymentHash.toString('hex'));
+					continue;
+				}
+				uncertain = true;
+				continue;
+			}
 			if (
-				!state ||
 				native.channel.isRecencyUnproven(state) ||
 				native.channel.mustNotBroadcastCommitment(state)
 			) {
@@ -2967,13 +3202,31 @@ export class AssetPayments {
 		return this.profiles.get(info);
 	}
 
+	/**
+	 * Refuses a call that names a channel of the profile whose ledger
+	 * cannot be read, or whose opening the store does not hold, with
+	 * `ERR_BEIGNET_LN_PAYMENT`. Any other channel passes.
+	 */
+	requireReadableChannel(channelId: Buffer): void {
+		const info = this.paymentInfo(channelId);
+		if (info) this.requireReadable(info);
+	}
+
+	/** Refuses a channel of the profile whose ledger cannot be read, before anything is reserved. */
+	private requireReadable(info: Info): void {
+		if (info.kind !== 'profile') return;
+		const read = this.profileReadOf(info);
+		if (!read || read.view.unreadable)
+			refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
+	}
+
 	/** The usable channel with `peer` for the asset that holds the most of it. */
 	selectChannel(
 		peer: Buffer,
 		specifier: rfq.AssetSpecifier,
 		incomingAmount = 0n
 	): Info {
-		const candidates = this.listChannels()
+		const candidates = this.paymentChannels()
 			.filter(
 				(info) =>
 					info.peerPubkey === peer.toString('hex') &&
@@ -3095,15 +3348,19 @@ export class AssetPayments {
 	 */
 	private requireCarrier(info: Info): AssetChannelBitcoinSide {
 		const side = this.bitcoinSide(info);
-		if (
-			side.spendableMsat !== undefined &&
-			side.carrierMsat > side.spendableMsat
-		) {
-			const missing = missingFor(side.carrierMsat, side.spendableMsat);
+		// The engine says nothing a side of a channel of the profile can
+		// spend. Its bitcoin on the acknowledged root never understates what
+		// admission takes, so a side below one carrier carries none.
+		const spendable =
+			info.kind === 'profile' && info.localBalanceMsat < side.carrierMsat
+				? info.localBalanceMsat
+				: side.spendableMsat;
+		if (spendable !== undefined && side.carrierMsat > spendable) {
+			const missing = missingFor(side.carrierMsat, spendable);
 			throw new TapError(
 				BeignetLightningErrorCode.CarrierUnfunded,
 				`this side of the channel can send ${
-					side.spendableMsat / 1000n
+					spendable / 1000n
 				} sat of Bitcoin and a payment carries ${
 					side.carrierMsat / 1000n
 				}: ${missing} sat are missing`,
@@ -3111,7 +3368,7 @@ export class AssetPayments {
 					details: {
 						channelId: info.channelId.toString('hex'),
 						carrierSatoshis: side.carrierMsat / 1000n,
-						spendableSatoshis: side.spendableMsat / 1000n,
+						spendableSatoshis: spendable / 1000n,
 						missingSatoshis: missing
 					}
 				}
@@ -3133,6 +3390,7 @@ export class AssetPayments {
 	} {
 		const request = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
 		const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
+		this.requireReadable(info);
 		if (
 			quote.peer !== info.peerPubkey ||
 			!this.matches(info, lightning.quoteAssetSpecifier(request))
@@ -3177,7 +3435,10 @@ export class AssetPayments {
 				expectedHtlcId: info.nextLocalHtlcId,
 				channelId: info.channelId,
 				wireAmountMsat: carrier,
-				customRecords: built.customRecords
+				customRecords: built.customRecords,
+				...(built.allocations
+					? { allocations: built.allocations, hostRecord: built.hostRecord }
+					: {})
 			}
 		};
 	}
@@ -3185,13 +3446,20 @@ export class AssetPayments {
 	/**
 	 * An asset HTLC of `units` under a quote over `info`: its records, the
 	 * units split over the channel's funded asset IDs in order, and its
-	 * carrier.
+	 * carrier. Over a channel of the profile, its allocations and host
+	 * record instead (`profileHtlc`).
 	 */
 	private assetHtlc(
 		info: Info,
 		units: bigint,
 		rfqId: Buffer
-	): { customRecords: CustomRecords; wireAmountMsat: bigint } {
+	): {
+		customRecords: CustomRecords;
+		wireAmountMsat: bigint;
+		allocations?: IAssetUpdateAmount[];
+		hostRecord?: Buffer;
+	} {
+		if (info.kind === 'profile') return this.profileHtlc(info, units, rfqId);
 		let remaining = units;
 		const balances: lightning.AssetBalance[] = [];
 		const assets = [
@@ -3207,6 +3475,56 @@ export class AssetPayments {
 		return {
 			customRecords: lightning.htlcToCustomRecords({ balances, rfqId }),
 			wireAmountMsat: carrierMsat(info.dustLimitSatoshis)
+		};
+	}
+
+	/**
+	 * An HTLC of `units` over a channel of the profile: its units allocated
+	 * from the free units by issuance, in issuance order, the quote it goes
+	 * under as its host record, no custom records, and its carrier. The
+	 * units of the channel's reservations the engine has not taken yet are
+	 * first taken from the issuances in that same order, so a second
+	 * payment never allocates what the first did.
+	 */
+	private profileHtlc(
+		info: PaymentProfileInfo,
+		units: bigint,
+		rfqId: Buffer
+	): {
+		customRecords: CustomRecords;
+		wireAmountMsat: bigint;
+		allocations: IAssetUpdateAmount[];
+		hostRecord: Buffer;
+	} {
+		const view = this.profileReadOf(info)?.view;
+		if (!view || view.unreadable)
+			return refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
+		let held = this.heldUnits(info);
+		let remaining = units;
+		const allocations: IAssetUpdateAmount[] = [];
+		for (const item of view.free) {
+			const taken = held < item.units ? held : item.units;
+			held -= taken;
+			const free = item.units - taken;
+			const amount = remaining < free ? remaining : free;
+			if (amount)
+				allocations.push({
+					assetId: item.assetId.toString('hex'),
+					units: amount
+				});
+			remaining -= amount;
+			if (!remaining) break;
+		}
+		if (remaining)
+			refuse(
+				BeignetLightningErrorCode.InsufficientOutbound,
+				'the channel holds fewer asset units than the payment takes'
+			);
+		return {
+			customRecords: new Map(),
+			wireAmountMsat: carrierMsat(info.dustLimitSatoshis),
+			allocations,
+			hostRecord: Buffer.from(rfqId)
 		};
 	}
 
@@ -3304,7 +3622,7 @@ export class AssetPayments {
 		// An invoice the peer has no Bitcoin left to pay through is not
 		// made: its payment could only fail, and for no reason the payer is
 		// told. Looked at before a price is asked for.
-		const through = this.listChannels()
+		const through = this.paymentChannels()
 			.filter(
 				(info) =>
 					info.peerPubkey === params.peer.toString('hex') &&
@@ -3312,19 +3630,29 @@ export class AssetPayments {
 					this.matches(info, params.asset) &&
 					info.remoteAssetBalance >= params.amount
 			)
-			.map((info) => ({ info, side: this.bitcoinSide(info) }));
+			.map((info) => {
+				const side = this.bitcoinSide(info);
+				// Over a channel of the profile, the peer's bitcoin on the
+				// acknowledged root: below one carrier it carries no add.
+				return {
+					info,
+					side,
+					peer:
+						info.kind === 'profile'
+							? info.remoteBalanceMsat
+							: side.peerSpendableMsat
+				};
+			});
 		const short = through.filter(
-			({ side }) =>
-				side.peerSpendableMsat !== undefined &&
-				side.carrierMsat > side.peerSpendableMsat
+			({ side, peer }) => peer !== undefined && side.carrierMsat > peer
 		);
 		if (through.length && short.length === through.length) {
-			const { info, side } = short[0];
-			const missing = missingFor(side.carrierMsat, side.peerSpendableMsat!);
+			const { info, side, peer } = short[0];
+			const missing = missingFor(side.carrierMsat, peer!);
 			throw new TapError(
 				BeignetLightningErrorCode.PeerCarrierUnfunded,
 				`the peer's side of the channel can send ${
-					side.peerSpendableMsat! / 1000n
+					peer! / 1000n
 				} sat of Bitcoin and a payment carries ${
 					side.carrierMsat / 1000n
 				}: ${missing} sat are missing on its side`,
@@ -3332,7 +3660,7 @@ export class AssetPayments {
 					details: {
 						channelId: info.channelId.toString('hex'),
 						carrierSatoshis: side.carrierMsat / 1000n,
-						spendableSatoshis: side.peerSpendableMsat! / 1000n,
+						spendableSatoshis: peer! / 1000n,
 						missingSatoshis: missing
 					}
 				}
@@ -3462,7 +3790,7 @@ export class AssetPayments {
 		rate: rfq.FixedPoint
 	): boolean {
 		if (params.inParts === false) return false;
-		const carriers = this.listChannels()
+		const carriers = this.paymentChannels()
 			.filter(
 				(info) =>
 					info.peerPubkey === params.peer.toString('hex') &&
@@ -3500,7 +3828,7 @@ export class AssetPayments {
 		feeProportionalMillionths: number;
 		cltvExpiryDelta: number;
 	} {
-		const through = this.listChannels()
+		const through = this.paymentChannels()
 			.filter(
 				(info) =>
 					info.peerPubkey === params.peer.toString('hex') &&
@@ -3657,7 +3985,8 @@ export class AssetPayments {
 	} {
 		const node = this.requireNode();
 		const { invoice, amountMsat, fee, destination } = this.readInvoice(params);
-		const selected = this.overlayInfo(params.channelId);
+		const selected = this.paymentInfo(params.channelId);
+		if (selected) this.requireReadable(selected);
 		if (!selected || !this.matches(selected, params.asset))
 			return refuse(
 				BeignetLightningErrorCode.UnknownChannel,
@@ -3881,6 +4210,12 @@ export class AssetPayments {
 	 * in the channel yet.
 	 */
 	freeUnits(info: Info): bigint {
+		const held = this.heldUnits(info);
+		return info.localAssetBalance > held ? info.localAssetBalance - held : 0n;
+	}
+
+	/** The units of the channel's reservations whose HTLC the engine has not taken yet. */
+	private heldUnits(info: Info): bigint {
 		const scope = `${info.channelId.toString('hex')}:${OFFERED}:`;
 		let held = 0n;
 		for (const quote of this.quotes.list())
@@ -3892,7 +4227,7 @@ export class AssetPayments {
 						info.nextLocalHtlcId
 				)
 					held += BigInt(reservation.assetAmount);
-		return info.localAssetBalance > held ? info.localAssetBalance - held : 0n;
+		return held;
 	}
 
 	/**
@@ -4270,9 +4605,9 @@ export class AssetPayments {
 			!!invoice.paymentSecret?.length;
 		if (direct || !inParts || !short) throw failure;
 		const usable = ids
-			.map((id) => this.overlayInfo(id))
+			.map((id) => this.paymentInfo(id))
 			.filter(
-				(info): info is IAuxiliaryChannelInfo =>
+				(info): info is Info =>
 					!!info &&
 					info.state === native.channel.ChannelState.NORMAL &&
 					this.matches(info, params.asset)
@@ -4689,6 +5024,14 @@ export class AssetPayments {
 		const current = plan.selected;
 		/** The HTLC id the records were made for, as it was then. */
 		const expected = prepared.payment.expectedHtlcId!;
+		// Over a channel of the profile the records are its allocations
+		// under the quote its host record names.
+		const records = prepared.payment.allocations
+			? profileRecords(
+					prepared.payment.allocations,
+					prepared.payment.hostRecord
+				)
+			: prepared.payment.customRecords;
 		const release = (): void =>
 			this.resolveReservation(
 				current.peerPubkey,
@@ -4696,7 +5039,7 @@ export class AssetPayments {
 				OFFERED,
 				expected,
 				plan.invoice.paymentHash,
-				prepared.payment.customRecords,
+				records,
 				'failed',
 				true
 			);
@@ -4785,7 +5128,7 @@ export class AssetPayments {
 			fail('the invoice offers no payment in parts');
 		if (sumOf(parts.map((part) => part.valueMsat)) !== total)
 			fail('the parts do not come to the amount of the payment');
-		const first = this.overlayInfo(parts[0].channelId);
+		const first = this.paymentInfo(parts[0].channelId);
 		/** Each quote of the parts, by its ID, checked once. */
 		const held = new Map<string, lightning.StoredQuote>();
 		/** The quote of each part: its own, or the payment's. */
@@ -4832,7 +5175,8 @@ export class AssetPayments {
 		const cltv = (invoice.minFinalCltvExpiry ?? 18) + FINAL_CLTV_PADDING;
 		const planned = parts.map((part, index) => {
 			const stored = quotes[index];
-			const info = this.overlayInfo(part.channelId);
+			const info = this.paymentInfo(part.channelId);
+			if (info) this.requireReadable(info);
 			if (
 				!info ||
 				info.state !== native.channel.ChannelState.NORMAL ||
@@ -4940,7 +5284,7 @@ export class AssetPayments {
 		let stopped: unknown;
 		for (let index = 0; index < planned.length; index++) {
 			const part = planned[index];
-			const info = this.overlayInfo(part.info.channelId);
+			const info = this.paymentInfo(part.info.channelId);
 			if (!info) {
 				const gone = new TapError(
 					BeignetLightningErrorCode.UnknownChannel,
@@ -5008,7 +5352,10 @@ export class AssetPayments {
 						expectedHtlcId: expected,
 						channelId: info.channelId,
 						wireAmountMsat: built.wireAmountMsat,
-						customRecords: built.customRecords
+						customRecords: built.customRecords,
+						...(built.allocations
+							? { allocations: built.allocations, hostRecord: built.hostRecord }
+							: {})
 					}
 				});
 				if (
