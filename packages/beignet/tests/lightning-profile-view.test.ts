@@ -24,11 +24,13 @@ import { exerciseUpdate } from './lightning-dual-update-world';
 import {
 	fakeBackend,
 	fakeProfileChannel,
+	FUNDED_ASSET,
 	KEY,
 	payable,
 	startedService,
 	withAssetEngine
 } from './lightning-fakes';
+import { profileStore } from './lightning-profile-fixture';
 
 // Run alone on an engine resolved outside the checkout, nothing else would
 // give this bitcoinjs-lib its curve for the world's splice.
@@ -527,5 +529,35 @@ describe('the view of a channel of the private splice profile', function () {
 				Buffer.from('{}')
 			);
 		expect(profileUpdateHead(other, ch)!.stateNumber).to.equal(11n);
+	});
+
+	it('V5b: reads the whole view, its head and its receipt, with no scan of the update rows', () => {
+		const backend = fakeBackend();
+		const listed: string[] = [];
+		const list = backend.list;
+		backend.list = (prefix): { key: string; value: string }[] => {
+			listed.push(prefix);
+			return list(prefix);
+		};
+		const store = lightningStore(backend);
+		const id = Buffer.alloc(32, 0x37);
+		profileStore(store, {
+			channelId: id,
+			initiator: true,
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }],
+			head: {
+				stateNumber: 37n,
+				balances: [{ assetId: FUNDED_ASSET, local: 30n, peer: 70n }],
+				next: { local: 3n, peer: 2n }
+			}
+		});
+		listed.length = 0;
+		const seen = profileChannelView(store, id, [])!;
+		expect(seen.unreadable).to.equal(undefined);
+		expect(seen.head!.stateNumber).to.equal(37n);
+		expect(seen.free).to.deep.equal([{ assetId: FUNDED_ASSET, units: 30n }]);
+		expect(listed.filter((prefix) => prefix.includes('update/'))).to.deep.equal(
+			[]
+		);
 	});
 });

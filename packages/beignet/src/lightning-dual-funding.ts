@@ -138,18 +138,20 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		private readonly wallet: AssetLightningWallet,
 		private readonly store: lightning.LightningStore,
 		private readonly policy: DualFundingPolicy,
-		private readonly options: AssetLightningStartOptions
+		private readonly options: AssetLightningStartOptions,
+		declared?: boolean
 	) {
 		this.payouts = new PayoutWallet(wallet, store, options);
+		this.sponsored = declared ?? policy.assetSplicePayments === true;
 	}
 	/**
 	 * The payments opt-in, which the check, the members and the live splice
 	 * exits all read: the engine then pays from a wallet coin each HTLC
-	 * claim the carrier cannot pay, so an HTLC output keeps dust only.
+	 * claim the carrier cannot pay, so an HTLC output keeps dust only. It is
+	 * read once, as the host declared it to the engine: a policy changed
+	 * later must not relax rounds the engine pays no coin-paid claim for.
 	 */
-	private get sponsored(): boolean {
-		return this.policy.assetSplicePayments === true;
-	}
+	private readonly sponsored: boolean;
 	/**
 	 * Judges a round before either side records it: its units by issuance,
 	 * its HTLC ids, its host records and each holder's view, as the round's

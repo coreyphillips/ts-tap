@@ -465,4 +465,103 @@ describe('sends over a channel of the private splice profile', () => {
 		// The engine is never asked for a route over the profile channel.
 		expect(asked).to.deep.equal([]);
 	});
+
+	it("S5: routes a payment over a profile channel as the engine's pathfinding routes over one local channel: one hop to the peer over its alias, the invoice's CLTV with its padding, no fee, and no route past the pathfinding's CLTV budget or without an alias", async () => {
+		const made = startedService();
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 100n, peer: 60n }]
+		});
+		routesThrough(made);
+		quotingPeer(made);
+		const own = payments(made);
+		/** An invoice of the peer itself for 25,000 msat, with `cltv` blocks. */
+		const peerInvoice = (cltv: number, seed: number): string => {
+			const { Feature, FeatureFlags } = native.features;
+			const featureBits = FeatureFlags.empty();
+			featureBits.setCompulsory(Feature.TLV_ONION);
+			featureBits.setCompulsory(Feature.PAYMENT_SECRET);
+			return native.invoice.encode({
+				network: native.invoice.Network.REGTEST,
+				amountMsat: 25_000n,
+				timestamp: Number(made.clock.now),
+				paymentHash: Buffer.alloc(32, seed),
+				paymentSecret: Buffer.alloc(32, 7),
+				description: 'direct',
+				expiry: 3600,
+				minFinalCltvExpiry: cltv,
+				featureBits,
+				privateKey: PEER_PAYEE
+			});
+		};
+		const direct = peerInvoice(18, 0x68);
+		const quote = await own.quotePayment({
+			invoice: direct,
+			asset,
+			channelId: channel.info.channelId
+		});
+		await own.payInvoice({
+			invoice: direct,
+			asset,
+			channelId: channel.info.channelId,
+			quoteId: quote.quoteId,
+			maxAssetAmount: 25n
+		});
+		expect(made.node.sends).to.have.length(1);
+		expect(made.node.sends[0][0]).to.deep.equal({
+			hops: [
+				{
+					pubkey: KEY,
+					// The alias the fake lists: the channel ID's first bytes.
+					shortChannelId: channel.info.channelId.subarray(0, 8),
+					amountToForwardMsat: 25_000n,
+					outgoingCltvValue: 18 + 3,
+					cltvExpiryDelta: 0,
+					feeBaseMsat: 0,
+					feeProportionalMillionths: 0
+				}
+			],
+			totalAmountMsat: 25_000n,
+			totalCltvDelta: 0,
+			totalFeeMsat: 0n
+		});
+		// The pathfinding finds no route whose first HTLC locks more than
+		// 2,016 blocks: 2,013 and its padding of 3 are within it, 2,014 not.
+		expect(
+			await refusal(() =>
+				own.quotePayment({
+					invoice: peerInvoice(2013, 0x69),
+					asset,
+					channelId: channel.info.channelId
+				})
+			)
+		).to.deep.equal({});
+		expect(
+			await refusal(() =>
+				own.quotePayment({
+					invoice: peerInvoice(2014, 0x6a),
+					asset,
+					channelId: channel.info.channelId
+				})
+			)
+		).to.include({ code: 'ERR_BEIGNET_LN_PAYMENT' });
+		// A channel the engine gives no alias has no route.
+		const listing = made.node.getAuxiliaryChannelInfo as (
+			id: Buffer
+		) => unknown;
+		made.node.getAuxiliaryChannelInfo = (id: Buffer): unknown => {
+			const info = listing(id) as Record<string, unknown> | undefined;
+			if (!info) return info;
+			const { shortChannelId: _alias, ...rest } = info;
+			return rest;
+		};
+		expect(
+			await refusal(() =>
+				own.quotePayment({
+					invoice: peerInvoice(18, 0x6b),
+					asset,
+					channelId: channel.info.channelId
+				})
+			)
+		).to.include({ code: 'ERR_BEIGNET_LN_PAYMENT' });
+	});
 });

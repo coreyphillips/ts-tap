@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import * as native from 'beignet/lightning';
-import { initEccLib } from 'bitcoinjs-lib';
+import { initEccLib, Transaction } from 'bitcoinjs-lib';
 import { encoding, type lightning } from 'ts-tap';
+// As the HC recovery tests: the world's proofs are the source tree's.
+import { asset, proof, tapgarden } from '../../../src';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
 import {
 	hex,
@@ -17,6 +19,13 @@ import {
 	profileChannelView,
 	type AssetProfileChannelView
 } from '../src/lightning-profile-view';
+import {
+	engineClaims,
+	mine,
+	payoutRows,
+	sponsoredClaim,
+	type HtlcWorld
+} from './lightning-dual-htlc-recovery-fixture';
 import { view } from './lightning-dual-update-fixture';
 import {
 	buildRound,
@@ -356,6 +365,25 @@ describe("a profile HTLC at the engine's carrier (H1b v1.2)", function () {
 				)
 			);
 			want[`side ${i}: an HTLC of 320 sat under a dust limit of 300`] = TEXT;
+			// The bound is P2TR dust exactly: 329 sat is refused, 330 passes.
+			for (const [sats, outcome] of [
+				[329, TEXT],
+				[330, 'pass']
+			] as const) {
+				const label = `side ${i}: an HTLC of ${sats} sat under a dust limit of 300`;
+				run(label, (): void =>
+					opted[i].checkAssetUpdate(
+						first(i, {
+							sats,
+							terms: {
+								localDustLimitSatoshis: 300,
+								remoteDustLimitSatoshis: 300
+							}
+						})
+					)
+				);
+				want[label] = outcome;
+			}
 			// r-open's shape: a version 1 add that pays its own claim.
 			for (const [host, wallet] of [
 				['no opt-in', world!.wallets[i]],
@@ -370,5 +398,127 @@ describe("a profile HTLC at the engine's carrier (H1b v1.2)", function () {
 			}
 		}
 		assert.deepEqual(results, want);
+	});
+
+	it('T6: the opt-in is read once: a wallet built without it stays strict when its policy is changed later, and one built with it stays relaxed', function () {
+		if (!world) return this.skip();
+		for (const i of [0, 1]) {
+			const round = first(i);
+			// The wallet keeps the very policy object, so a later change to it
+			// reaches the wallet unless the flag was read at construction.
+			const kept = (optIn: boolean): [DualFundingWallet, DualFundingPolicy] => {
+				const policy = {
+					assetSplicePayments: optIn,
+					contribution: (): undefined => undefined,
+					selectContribution: async (): Promise<never> => {
+						throw Error('Unexpected opening');
+					}
+				} as DualFundingPolicy;
+				return [
+					new DualFundingWallet(
+						world!.devices[i].wallet,
+						world!.devices[i].store,
+						policy,
+						{
+							fetchProvenance: async (): Promise<never> => {
+								throw Error('Unexpected external history');
+							}
+						}
+					),
+					policy
+				];
+			};
+			const [strict, later] = kept(false);
+			later.assetSplicePayments = true;
+			assert.throws((): void => strict.checkAssetUpdate(round), {
+				message: TEXT
+			});
+			const [relaxed, earlier] = kept(true);
+			earlier.assetSplicePayments = false;
+			assert.equal(relaxed.checkAssetUpdate(round), undefined, `side ${i}`);
+		}
+	});
+
+	it("T5: the host builds the coin-paid delayed claim of a 355 sat carrier: the carrier whole in output 0 with the units, the coin and change as given, and the engine's signer takes it", async function () {
+		if (!generation5()) return this.skip();
+		const done =
+			'T5: the claim is checked; the world stops before its plain claim';
+		let checked = false;
+		const run = exerciseUpdate.call(
+			this as unknown as Mocha.Context,
+			false,
+			0,
+			async (w: HtlcWorld): Promise<void> => {
+				const carrier = w.child.outs[w.pairedIndex];
+				assert.equal(carrier.value, CARRIER);
+				const claim = sponsoredClaim(w, 40, 5000);
+				const payout = (await w.service.recoverHtlc(claim.ctx))!;
+				assert.equal(payout.ins.length, 2);
+				assert.equal(payout.outs.length, 2);
+				assert.equal(payout.outs[0].value, CARRIER);
+				assert.deepEqual(
+					payout.outs[0].script.subarray(0, 2),
+					Buffer.of(0x51, 32)
+				);
+				assert.deepEqual(payout.ins[1].hash, claim.coin.hash);
+				assert.deepEqual(payout.outs[1].script, claim.change.script);
+				assert.equal(payout.outs[1].value, claim.change.value);
+				const { base } = payoutRows(w);
+				const held = JSON.parse(
+					w.store.transaction((t): string | undefined => t.get(base))!
+				) as { transaction: string; files: string[] };
+				assert.equal(held.transaction, payout.toHex());
+				const files = held.files.map((f): proof.File =>
+					proof.decodeFile(Buffer.from(f, 'base64'))
+				);
+				await mine(w, claim.sign(payout));
+				await tapgarden.refreshChainInclusion(w.wallet.chain, { files }, 1);
+				const v = await proof.verifyFile(
+					files[0],
+					w.opening.verification.context
+				);
+				assert.deepEqual(v.outPoint, { hash: payout.getHash(), index: 0 });
+				assert.equal(v.asset.amount, 70n);
+				assert.deepEqual(asset.assetId(v.asset), w.opening.idA);
+				const engine = engineClaims();
+				if (engine) {
+					const template = new Transaction();
+					template.version = 2;
+					template.addInput(
+						w.child.getHash(),
+						w.pairedIndex,
+						claim.ctx.transaction.ins[0].sequence
+					);
+					template.setWitness(0, [
+						Buffer.alloc(64),
+						w.keys.leaf.script,
+						w.keys.controlBlock
+					]);
+					template.addOutput(Buffer.of(0x51), carrier.value);
+					const signer = engine.bitcoin.assetHtlcSweepSigner(
+						template,
+						carrier,
+						w.keys.delayed,
+						w.keys.leaf,
+						{
+							inputs: [{ ...claim.coin, value: Number(claim.coin.value) }],
+							change: claim.change
+						}
+					);
+					assert.equal(signer.accepts(payout), true);
+				}
+				checked = true;
+				throw Error(done);
+			},
+			{
+				version2: true,
+				profile: { carrierMsat: BigInt(CARRIER) * 1000n, terms: PROFILE }
+			}
+		);
+		await assert.rejects(
+			run,
+			(error: Error): boolean => error.message === done
+		);
+		assert.equal(checked, true);
 	});
 });

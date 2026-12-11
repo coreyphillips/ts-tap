@@ -130,6 +130,14 @@ export interface ProfilePair {
 	 * acknowledges it.
 	 */
 	flush(afterRetain?: (side: number, round: number) => void): Promise<void>;
+	/**
+	 * Closes each add of `side` in the outbox before any round carries it,
+	 * as the engine closes an add never offered: the add leaves the info,
+	 * its id is held, and its payment's record fails. The host is told
+	 * 'never-sent' after the close (the engine's setImmediate), and the id
+	 * is let go once that call has returned.
+	 */
+	closeAdds(side: 0 | 1): Promise<void>;
 	close(): void;
 }
 
@@ -181,6 +189,8 @@ export const openProfilePair = async (
 	const closed: [Set<bigint>, Set<bigint>] = [new Set(), new Set()];
 	/** The engine's invoices by payment hash: the preimage the payee settles with. */
 	const preimages = new Map<string, Buffer>();
+	/** The engine's record of each invoice by payment hash: its string. */
+	const invoices = new Map<string, string>();
 	let state = 0;
 	let digest: Buffer | undefined;
 
@@ -312,6 +322,7 @@ export const openProfilePair = async (
 					)
 				});
 				preimages.set(paymentHash.toString('hex'), preimage);
+				invoices.set(paymentHash.toString('hex'), bolt11);
 				return { bolt11, paymentHash, paymentSecret };
 			},
 			// The engine's admission of an add over the profile: its form,
@@ -440,12 +451,20 @@ export const openProfilePair = async (
 		const hash = htlc.paymentHash.toString('hex');
 		let value: bigint | undefined;
 		try {
+			// The engine's context (LN:25296-25334): its units as the sum of the
+			// allocations as well, which this wallet's type does not name.
 			value = hooks(payee).valueIncomingHtlc!({
 				peerPubkey: keys[htlc.by].toString('hex'),
 				channelId,
 				htlcId: htlc.id,
 				paymentHash: htlc.paymentHash,
 				wireAmountMsat: CARRIER,
+				...{
+					auxiliaryAmount: htlc.allocations.reduce(
+						(sum, a) => sum + a.units,
+						0n
+					)
+				},
 				customRecords: new Map(),
 				allocations: htlc.allocations,
 				...(htlc.hostRecord.length ? { hostRecord: htlc.hostRecord } : {}),
@@ -454,7 +473,11 @@ export const openProfilePair = async (
 					totalMsat: htlc.declaredMsat
 				},
 				isFinalHop: true,
-				acceptedHtlcs: []
+				acceptedHtlcs: [],
+				// The engine's record of the invoice, when it made one.
+				...(invoices.has(hash)
+					? { invoice: { paymentHash: hash, bolt11: invoices.get(hash)! } }
+					: {})
 			});
 		} catch {
 			value = undefined;
@@ -559,6 +582,27 @@ export const openProfilePair = async (
 				}));
 				await round([], removals, afterRetain);
 				for (const { htlc, change } of removals) deliverEnd(htlc, change);
+			}
+		},
+		closeAdds: async (side): Promise<void> => {
+			const adds = outbox[side].splice(0);
+			for (const htlc of adds) {
+				closed[side].add(htlc.id);
+				const record = hosts[side].sent.get(htlc.paymentHash.toString('hex'));
+				if (record) record.status = FAILED;
+			}
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			for (const htlc of adds) {
+				hooks(side).onHtlcResolved!({
+					htlcId: htlc.id,
+					direction: native.channel.HtlcDirection.OFFERED,
+					paymentHash: htlc.paymentHash,
+					auxiliaryAmount: 0n,
+					outcome: 'never-sent',
+					peerPubkey: keys[1 - side].toString('hex'),
+					channelId
+				} as never);
+				closed[side].delete(htlc.id);
 			}
 		},
 		close: (): void => {

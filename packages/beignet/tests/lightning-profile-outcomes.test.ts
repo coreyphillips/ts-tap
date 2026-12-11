@@ -435,4 +435,56 @@ describe('the ends of HTLCs over a channel of the private splice profile', () =>
 		]);
 		expect(twice.made.service.unmatchedOutcomes()).to.have.length(1);
 	});
+
+	it("O6: keeps in reconcile, at the profile info's next id with no HTLC listed there, a received HTLC's reservation and one under a quote of another peer", () => {
+		// A channel that has sent nothing: its next id is 0, as is the id of
+		// the first HTLC its peer offers, valued here and in flight.
+		const { made, channel } = withProfile();
+		received(made, channel);
+		// A quote another peer gave, on this channel's circuit at the next id.
+		const stranger = Buffer.from(
+			'02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5',
+			'hex'
+		);
+		const id = Buffer.alloc(32, 0x2b);
+		const request: rfq.QuoteRequest = {
+			version: 1,
+			id,
+			transferType: rfq.TransferType.PayInvoice,
+			expiry: made.clock.now + 600n,
+			inAsset: { assetId: Buffer.alloc(32) },
+			outAsset: { assetId: FUNDED_ASSET },
+			maxInAsset: 1_000_000n
+		};
+		book(made).put(
+			new rfq.QuoteSession(stranger, request, made.clock.now).receive(
+				stranger,
+				rfq.RFQ_ACCEPT_TYPE,
+				rfq.encodeAccept({
+					version: 1,
+					id,
+					expiry: made.clock.now + 600n,
+					signature: Buffer.alloc(64),
+					inAssetRate: rfq.BTC_RATE,
+					outAssetRate: NOMINAL_ASSET_RATE
+				}),
+				made.clock.now
+			) as rfq.AcceptedQuote,
+			'peer'
+		);
+		book(made).reserve(stranger, id, {
+			circuit: `${channel.info.channelId.toString('hex')}:OFFERED:0`,
+			paymentHash: OTHER.toString('hex'),
+			assetAmount: '25',
+			milliSatoshi: '25000'
+		});
+		expect(channel.info.nextLocalHtlcId).to.equal(0n);
+		expect(payments(made).reconcileReservations()).to.include({
+			released: 0
+		});
+		expect(reservations(made)).to.deep.equal([
+			'0303 RECEIVED:0 0404 25 reserved',
+			'2b2b OFFERED:0 0606 25 reserved'
+		]);
+	});
 });

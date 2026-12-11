@@ -3715,6 +3715,18 @@ export class AssetLightningService {
 		const root = view?.fundings[0];
 		const remote = (id: Buffer): bigint =>
 			view?.peer.find((item) => item.assetId.equals(id))?.units ?? 0n;
+		// The funding amount of an issuance, as an overlay row gives it: the
+		// root funding's units of it on both sides and in its HTLCs, which no
+		// payment moves.
+		const funded = (id: Buffer): bigint => {
+			let units = 0n;
+			for (const balance of root?.balances ?? [])
+				if (balance.assetId.equals(id)) units += balance.local + balance.peer;
+			for (const htlc of root?.htlcs ?? [])
+				for (const item of htlc.allocations)
+					if (item.assetId.equals(id)) units += item.units;
+			return units;
+		};
 		return {
 			pendingChannelId: Buffer.from(info.temporaryChannelId),
 			channelId: Buffer.from(info.channelId),
@@ -3731,7 +3743,7 @@ export class AssetLightningService {
 			fundingSatoshis: read?.rootSatoshis ?? 0n,
 			assets: (view?.free ?? []).map((item) => ({
 				assetId: Buffer.from(item.assetId),
-				amount: item.units + remote(item.assetId),
+				amount: funded(item.assetId),
 				local: item.units,
 				remote: remote(item.assetId)
 			})),

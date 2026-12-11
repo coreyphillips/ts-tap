@@ -469,6 +469,37 @@ describe('a channel of the private splice profile beside the overlay', () => {
 		]);
 	});
 
+	it("A1b: gives each issuance of a profile row the root funding's amount, its units in HTLCs included, as an overlay row gives its funded amount while a payment is out", () => {
+		const made = startedService();
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }],
+			head: {
+				stateNumber: 2n,
+				balances: [{ assetId: FUNDED_ASSET, local: 30n, peer: 60n }],
+				htlcs: [
+					{
+						id: '0',
+						offeredBy: 'local',
+						amountMsat: '355000',
+						paymentHash: '11'.repeat(32),
+						cltvExpiry: 200,
+						allocations: [
+							{ assetId: FUNDED_ASSET.toString('hex'), units: '10' }
+						]
+					}
+				],
+				next: { local: 1n, peer: 0n }
+			}
+		});
+		const row = made.service
+			.channels()
+			.find((view) => view.channelId?.equals(channel.info.channelId))!;
+		expect(row.assets).to.deep.equal([
+			{ assetId: FUNDED_ASSET, amount: 100n, local: 30n, remote: 60n }
+		]);
+		expect(row).to.include({ localAssetBalance: 30n, remoteAssetBalance: 60n });
+	});
+
 	it('A2: counts a channel of the profile in paymentLimits, named by its asset or group, and leaves out of maxSend one whose side holds less bitcoin than one carrier', () => {
 		const made = startedService();
 		const channel = profileChannelWith(made, {

@@ -47,6 +47,13 @@ export type PaymentProfileInfo = Omit<
 export type PaymentChannelInfo = IAuxiliaryChannelInfo | PaymentProfileInfo;
 type Info = PaymentChannelInfo;
 
+/**
+ * The most blocks the engine's pathfinding lets a route lock its first HTLC
+ * for (`DEFAULT_MAX_CLTV_EXPIRY`): it finds no route past it. The one-hop
+ * route over a channel of the profile keeps the same budget.
+ */
+const ROUTE_MAX_CLTV_EXPIRY = 2016;
+
 /** The refusal of a channel of the profile whose ledger cannot be read. */
 const PROFILE_UNREADABLE =
 	'the asset ledger of this channel cannot be read, so nothing is sent or taken over it';
@@ -3225,8 +3232,9 @@ export class AssetPayments {
 	 * A route of an asset payment over `info`: the engine's for an overlay
 	 * channel. The engine finds none over a channel of the private splice
 	 * profile, which pays only its own peer in this version: there the
-	 * route is the one hop to the peer over the channel's alias, at no fee,
-	 * and no route goes anywhere else.
+	 * route is the one hop to the peer over the channel's alias, at no fee
+	 * and within the pathfinding's CLTV budget, and no route goes anywhere
+	 * else.
 	 */
 	private routeOver(
 		info: Info,
@@ -3248,7 +3256,8 @@ export class AssetPayments {
 		if (
 			destination.toString('hex') !== info.peerPubkey ||
 			!info.shortChannelId ||
-			maxFirstHopMsat < amountMsat
+			maxFirstHopMsat < amountMsat ||
+			finalCltvExpiry > ROUTE_MAX_CLTV_EXPIRY
 		)
 			return null;
 		// As the engine's pathfinding gives a route over one local channel.
