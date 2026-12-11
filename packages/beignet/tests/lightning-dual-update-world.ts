@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import * as native from 'beignet/lightning';
 import { Transaction } from 'bitcoinjs-lib';
-import { encoding, proof, tapchannelmsg } from '../../../src';
+import { encoding, proof, tapchannelmsg, type lightning } from '../../../src';
 import { pub, secret } from '../../../tests/unit/dual_funding_fixtures';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
 import {
@@ -18,6 +18,8 @@ import {
 	loadWalletPeerUpdateReceipt,
 	loadWalletUpdateReceipt
 } from '../src/lightning-dual-update';
+import { updateKey } from '../src/lightning-dual-update-state';
+import type { AssetLightningWallet } from '../src/lightning-service';
 import type {
 	UpdateRound,
 	UpdateHtlc,
@@ -88,6 +90,116 @@ const makeHtlc = (
 });
 
 /**
+ * The sha256 of each record the mixed world keeps, by state, side and
+ * record, recorded at f01e5ae: a version 2 round keeps no onion, host
+ * record or malformed fail, so both worlds keep these bytes.
+ */
+const PINS: Record<string, string> = {
+	'1/0/local':
+		'e8baadfccc06bfdcac24b57778660ed1d25e3d00674ce1178ae60782cc0021d6',
+	'1/0/local-htlcs':
+		'52dff9fff24b0ee96b205cb3964d1c4265f1f7fa9ab039ef546c43683f5a9ec6',
+	'1/0/partials':
+		'5f2cc2543051c24447a146d50a931b67eba825b6cb376b09f45cc1ef0916d503',
+	'1/0/retained':
+		'ee35c009bc546b9a1502045950a99b954d9f9d6748907be19a36bdd58eb4c419',
+	'1/0/peer-retained':
+		'e043a162aaf8b49c443402880042979f14058c1a2a2c5fb05e998b449658ecb0',
+	'1/1/local':
+		'97b2f9cac4afe7ba0f97aa46def670c91dac0b920e95a3ee12099e1ce2f1bd1b',
+	'1/1/local-htlcs':
+		'763cee1862c578cad6ed38cd487fbc06444904c6de826193a834667768c3e9c1',
+	'1/1/partials':
+		'5f2cc2543051c24447a146d50a931b67eba825b6cb376b09f45cc1ef0916d503',
+	'1/1/retained':
+		'4e468515167ec1bdeac86296f04a6c16d743207ee1486153127471b7d8025cda',
+	'1/1/peer-retained':
+		'4da2721589cc0d129573b44e009881cecdaa92399a8cc5a2b6704920a16b66de',
+	'2/0/local':
+		'1863bc7f3abf302273863ba7b7c3ebaf0fa0441a0cd61a41c011471b3b1959d4',
+	'2/0/local-htlcs':
+		'e2fe54800d5a8d727466fb64e8d72adedd42aae7aff280f7115f60f748c83c78',
+	'2/0/partials':
+		'30dc8ade9d8373cdf6f9184c3f8cac65fb403242c9b810a5dcc4e0675aa1f967',
+	'2/0/retained':
+		'd6940aaaa39363403fcba68452b66ce59364f7c19ebac9d086877fa7ff44873e',
+	'2/0/peer-retained':
+		'c3324e07d6d4dec8c7dba22d3f8207cb635a7bbcc4bfc032550d6d570ab7e4b3',
+	'2/1/local':
+		'5b2123a80e0da1389fea8004ca36bf28b5f60036447b0fd13cb83eec49b15cb0',
+	'2/1/local-htlcs':
+		'e2fe54800d5a8d727466fb64e8d72adedd42aae7aff280f7115f60f748c83c78',
+	'2/1/partials':
+		'30dc8ade9d8373cdf6f9184c3f8cac65fb403242c9b810a5dcc4e0675aa1f967',
+	'2/1/retained':
+		'df40c1f3d0639e0e25c606c58ad54d4f9861c07b27c5a27eeb974fbafaa62fd6',
+	'2/1/peer-retained':
+		'6071d54a4c3164436599ac9bdc8028eccf5b39da64f88fd7884d1e615bf5c2c7',
+	'3/0/local':
+		'01e3dc98d1b4844c37c52da2065f06e8ab1e1845b772fd7ee8db92dc18be83c6',
+	'3/0/local-htlcs':
+		'38fb06971eabfaf6d105b9f166fbaccdce7eec9d32de01d26c51b346137e6296',
+	'3/0/partials':
+		'ef949bc68cc1b46ee79a438e0c918afe8f5bc71a93905165076ebc2da73ffcde',
+	'3/0/retained':
+		'62158cf05738ea2525d3fc2a94e359da5d8a16d92fcfa2d57ff0419425423d57',
+	'3/0/peer-retained':
+		'99b19e63c78b32030bdea93510c1b0a3a997c73135cf1c7abdd0d30bcf6419b3',
+	'3/1/local':
+		'31aa8d9c8e07d0263d7278f59ec88001636e3398f3f8938060e95073921bd1c5',
+	'3/1/local-htlcs':
+		'2f7fad43fb9f07fbb9f98941d7d0825c8c66b776b53a8e2fa4353dcb2f7468ba',
+	'3/1/partials':
+		'ef949bc68cc1b46ee79a438e0c918afe8f5bc71a93905165076ebc2da73ffcde',
+	'3/1/retained':
+		'6be2a869a417c7d913637de7effc021d8988f0b733f6488c822bc7b141c35fb9',
+	'3/1/peer-retained':
+		'bfe61ac2d288bbdccf5a5eabedd4982fdb76a5e27b4c9071306d4b718a7d4c66',
+	'4/0/local':
+		'e96f46f27031fc7eb8074aba41f9c14ef617a237cf245a9e6ad15ae538be300d',
+	'4/1/local':
+		'55ea06a2f9425105db5c756eb08b3458d725fae38fa89412af5b31c67d420a3d'
+};
+const pinned = (
+	store: lightning.LightningStore,
+	round: UpdateRound,
+	side: number,
+	records: readonly string[]
+): void => {
+	for (const record of records) {
+		const kept = spliceEvidence(store, updateKey(round) + record);
+		assert.equal(
+			kept === undefined
+				? undefined
+				: encoding.sha256(Buffer.from(kept)).toString('hex'),
+			PINS[`${round.stateNumber}/${side}/${record}`],
+			`state ${round.stateNumber} side ${side} ${record}`
+		);
+	}
+};
+
+/** One state of the world, before its members run. */
+export interface UpdateWorldState {
+	state: number;
+	rounds: UpdateRound[];
+	wallets: DualFundingWallet[];
+	devices: { store: lightning.LightningStore; wallet: AssetLightningWallet }[];
+	/** The opening's funding transaction, which each member spends. */
+	funding: Transaction;
+}
+export interface UpdateWorldOptions {
+	/**
+	 * A version 2 world (#2187): state 1's adds carry onions and host
+	 * records, state 2 fails B as malformed, and both sides'
+	 * `checkAssetUpdate` judges each round before its members, state 4's
+	 * over each set of fundings too.
+	 */
+	version2?: boolean;
+	/** Runs before each state's members, after both sides' check. */
+	beforeMembers?: (world: UpdateWorldState) => void | Promise<void>;
+}
+
+/**
  * The joint wallet update world of lightning-dual-update.test.ts. With
  * `recoveryIndex` it recovers a confirmed HTLC through its presigned child
  * at that paired index, and `onRecovered` (when given) runs in that world
@@ -97,9 +209,13 @@ export async function exerciseUpdate(
 	this: Mocha.Context,
 	bitcoinOnly: boolean,
 	recoveryIndex?: 0 | 1,
-	onRecovered?: HtlcWorldCallback
+	onRecovered?: HtlcWorldCallback,
+	options: UpdateWorldOptions = {}
 ): Promise<void> {
 	const recovery = recoveryIndex !== undefined;
+	const { version2 } = options;
+	// The bytes of the mixed world, the one world of four states.
+	const pins = !bitcoinOnly && !recovery;
 	if (recovery && !('assetPayoutRevocationKey' in native.channel))
 		return this.skip();
 	const debitSats = bitcoinOnly ? 250n : 1250n;
@@ -171,7 +287,23 @@ export async function exerciseUpdate(
 				const htlcs = state === 1 ? [A, B, C] : state === 2 ? [C] : [C, D];
 				const changes: UpdateChange[] =
 					state === 1
-						? [A, B, C].map((htlc) => ({ kind: 'add', htlc }))
+						? version2
+							? [
+									{
+										kind: 'add',
+										htlc: A,
+										onion: Buffer.alloc(1366, 1),
+										hostRecord: Buffer.alloc(32, 7)
+									},
+									{
+										kind: 'add',
+										htlc: B,
+										onion: Buffer.alloc(1366, 2),
+										hostRecord: Buffer.alloc(0)
+									},
+									{ kind: 'add', htlc: C, onion: Buffer.alloc(1366, 3) }
+								]
+							: [A, B, C].map((htlc) => ({ kind: 'add', htlc }))
 						: state === 2
 							? [
 									{
@@ -180,12 +312,20 @@ export async function exerciseUpdate(
 										id: A.id,
 										preimage: preA
 									},
-									{
-										kind: 'fail',
-										offeredBy: B.offeredBy,
-										id: B.id,
-										reason: Buffer.of(1)
-									}
+									version2
+										? {
+												kind: 'malformed',
+												offeredBy: B.offeredBy,
+												id: B.id,
+												sha256OfOnion: Buffer.alloc(32, 2),
+												failureCode: 0x8000 | 5
+											}
+										: {
+												kind: 'fail',
+												offeredBy: B.offeredBy,
+												id: B.id,
+												reason: Buffer.of(1)
+											}
 								]
 							: [{ kind: 'add', htlc: D }];
 				const raw = unpack<{ proofs: string }>(
@@ -236,6 +376,26 @@ export async function exerciseUpdate(
 					)!;
 					return Buffer.from(ecc.signSchnorr(hash, key));
 				}
+			});
+			if (version2)
+				for (const [i, w] of wallets.entries()) {
+					// The check writes nothing, on a round it passes too.
+					const rows = (): string =>
+						ds[i].store.transaction((read): string =>
+							JSON.stringify(
+								read.keys('').map((k): [string, unknown] => [k, read.get(k)])
+							)
+						);
+					const kept = rows();
+					assert.equal(w.checkAssetUpdate(rounds[i]), undefined);
+					assert.equal(rows(), kept, `state ${state} side ${i} check wrote`);
+				}
+			await options.beforeMembers?.({
+				state,
+				rounds,
+				wallets,
+				devices: ds,
+				funding: tx
 			});
 			const shares = pair(
 				await Promise.all(
@@ -367,6 +527,14 @@ export async function exerciseUpdate(
 					);
 				}
 				await wallets[i].retainAssetUpdateViews(rounds[i], [saved]);
+				if (pins)
+					pinned(ds[i].store, rounds[i], i, [
+						'local',
+						'local-htlcs',
+						'partials',
+						'retained',
+						'peer-retained'
+					]);
 				// Once secured, the peer side comes from the secured receipt.
 				const securedFirst = loadWalletPeerUpdateReceipt(
 					ds[i].store,
@@ -713,6 +881,13 @@ export async function exerciseUpdate(
 						wallets[i].signAssetUpdateViews(round),
 						/Update must cover every enforceable funding output/
 					);
+					// The check refuses what the members refuse: a round over
+					// a candidate whose Bitcoin witnesses are not kept yet.
+					if (version2)
+						assert.throws(
+							() => wallets[i].checkAssetUpdate(round),
+							/Update must cover every enforceable funding output/
+						);
 					const different = next.clone();
 					different.locktime++;
 					await assert.rejects(
@@ -760,11 +935,25 @@ export async function exerciseUpdate(
 							}),
 							/Update must cover every enforceable funding output/
 						);
+						if (version2)
+							assert.throws(
+								() =>
+									wallets[i].checkAssetUpdate({
+										...round,
+										members: [member]
+									}),
+								/Update must cover every enforceable funding output/
+							);
 					}
+					if (version2)
+						assert.equal(wallets[i].checkAssetUpdate(round), undefined);
 				}
 				const all = await both((i) =>
 					wallets[i].signAssetUpdateViews(finishing[i])
 				);
+				if (pins)
+					for (const i of [0, 1])
+						pinned(ds[i].store, finishing[i], i, ['local']);
 				const resolved = await both((i) =>
 					wallets[i].signAssetUpdateHtlcs(finishing[i], all, {
 						signHtlc: () => {

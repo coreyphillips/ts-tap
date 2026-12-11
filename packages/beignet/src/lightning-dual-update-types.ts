@@ -14,10 +14,23 @@ export interface UpdateHtlc {
 	cltvExpiry: number;
 	allocations: readonly { assetId: string; units: bigint }[];
 }
+/**
+ * One change of an update round. A version 2 round of the private splice
+ * profile carries each add's onion, which the host never reads, and its
+ * host record on the change, never on its HTLC, so the records kept hold
+ * neither; and a malformed fail as its own change.
+ */
 export type UpdateChange =
-	| { kind: 'add'; htlc: UpdateHtlc }
+	| { kind: 'add'; htlc: UpdateHtlc; onion?: Buffer; hostRecord?: Buffer }
 	| { kind: 'fulfill'; offeredBy: Device; id: bigint; preimage: Buffer }
 	| { kind: 'fail'; offeredBy: Device; id: bigint; reason: Buffer }
+	| {
+			kind: 'malformed';
+			offeredBy: Device;
+			id: bigint;
+			sha256OfOnion: Buffer;
+			failureCode: number;
+	  }
 	| { kind: 'fee'; feeratePerKw: number };
 export interface UpdateHolder extends IOpeningView {
 	point: Buffer;

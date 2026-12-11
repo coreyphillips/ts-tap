@@ -281,6 +281,15 @@ export function advanceLedger(
 			continue;
 		}
 		if (c.kind === 'add') {
+			// The record one host leaves the other's: empty or one 32-byte
+			// quote id, so a later form needs a new payments version. The
+			// onion is the engine's and is never read here.
+			if (
+				c.hostRecord !== undefined &&
+				(!Buffer.isBuffer(c.hostRecord) ||
+					(c.hostRecord.length !== 0 && c.hostRecord.length !== 32))
+			)
+				throw Error('Invalid asset update host record');
 			const h = htlcRow(c.htlc);
 			if (l.next[h.offeredBy] !== h.id)
 				throw Error('Unexpected HTLC id for offerer');
@@ -293,8 +302,20 @@ export function advanceLedger(
 			l.htlcs.push(h);
 			l.next[h.offeredBy] = String(c.htlc.id + 1n);
 		} else {
-			if (c.kind !== 'fulfill' && c.kind !== 'fail')
+			if (c.kind !== 'fulfill' && c.kind !== 'fail' && c.kind !== 'malformed')
 				throw Error('Unknown asset update');
+			// A malformed fail returns the units to the offerer as a fail
+			// does. Its form is BOLT 2's: the hash of a 1,366-byte onion and
+			// a code with BADONION set.
+			if (
+				c.kind === 'malformed' &&
+				(!Buffer.isBuffer(c.sha256OfOnion) ||
+					c.sha256OfOnion.length !== 32 ||
+					!Number.isInteger(c.failureCode) ||
+					c.failureCode < 0x8000 ||
+					c.failureCode > 0xffff)
+			)
+				throw Error('Invalid malformed asset HTLC fail');
 			const i = l.htlcs.findIndex(
 				(h) => h.offeredBy === c.offeredBy && h.id === String(c.id)
 			);

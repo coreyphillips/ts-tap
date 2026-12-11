@@ -764,6 +764,24 @@ describe('a forward with an asset leg', () => {
 		]);
 	});
 
+	it('F1: reads an incoming leg that names no kind but came in over a channel the engine answers a profile info for as one over no asset channel, and reserves nothing', () => {
+		const p = forwarder();
+		const node = p.node as unknown as {
+			getAuxiliaryChannelInfo(id: Buffer): unknown;
+		};
+		const read = node.getAuxiliaryChannelInfo.bind(node);
+		// The overlay's reader of the incoming channel is a defence: the
+		// engine names the kind of every profile HTLC, which is refused first.
+		node.getAuxiliaryChannelInfo = (id: Buffer): unknown =>
+			id.equals(p.into.info.channelId)
+				? { ...p.into.info, kind: 'profile', channelData: Buffer.alloc(0) }
+				: read(id);
+		expect(refusal(() => p.payments.prepareForward(p.assetIn()))).to.equal(
+			'ERR_BEIGNET_LN_PAYMENT: ERR_BEIGNET_LN_PAYMENT: the incoming HTLC came in on no asset channel'
+		);
+		expect(p.reservations(PAY_ID)).to.deep.equal([]);
+	});
+
 	it('answers asset in and bitcoin out with what the incoming HTLC is worth, reserved on its own circuit', () => {
 		const p = forwarder();
 		const answer = p.payments.prepareForward(p.assetIn())!;

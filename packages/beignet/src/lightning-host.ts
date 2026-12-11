@@ -213,6 +213,23 @@ export const createAssetLightningHost = <F = unknown>(
 			BeignetLightningErrorCode.Unsupported,
 			'Revocable asset payouts require an enrolled splice policy and the assetSpliceRecovery:v1 engine surface'
 		);
+	const routed = dualPolicy?.assetSplicePayments;
+	if (routed !== undefined && typeof routed !== 'boolean')
+		refuse(
+			BeignetLightningErrorCode.Invalid,
+			'dualFunding.assetSplicePayments must be a boolean'
+		);
+	// The version declares hooks and rounds that only an engine naming the
+	// surface knows, over channels whose claims need the recovery members.
+	if (
+		dualPolicy?.assetSplicePayments &&
+		(!dualPolicy.assetSpliceRecovery ||
+			!engineApi()?.surfaces.includes('assetSplicePayments:v1'))
+	)
+		refuse(
+			BeignetLightningErrorCode.Unsupported,
+			'Routed asset payments on the private splice profile require assetSpliceRecovery and the assetSplicePayments:v1 engine surface'
+		);
 	if (dualPolicy) openingScripts();
 	if (
 		dualPolicy &&
@@ -242,7 +259,15 @@ export const createAssetLightningHost = <F = unknown>(
 					// without the recovery members has none.
 					retireHtlcPayout: (
 						...args: Parameters<DualFundingWallet['retireHtlcPayout']>
-					): Promise<void> => running().retireHtlcPayout(...args)
+					): Promise<void> => running().retireHtlcPayout(...args),
+					// The engine judges every round through this once the
+					// version is declared, and advertises payments only then.
+					...(dualPolicy.assetSplicePayments && {
+						assetSplicePaymentsVersion: 1 as const,
+						checkAssetUpdate: (
+							round: Parameters<DualFundingWallet['checkAssetUpdate']>[0]
+						): void => running().checkAssetUpdate(round)
+					})
 				}),
 				...(dualPolicy.selectSplice
 					? {

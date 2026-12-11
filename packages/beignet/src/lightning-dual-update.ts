@@ -174,6 +174,91 @@ function contexts(
 		return { f, m, ledger, views };
 	});
 }
+/**
+ * The texts of a round's own checks: the host's constants, which say
+ * nothing of balances, keys or paths, so a refusal sends them to the peer
+ * as they are. Any other error is a store or decode fault.
+ */
+export const CHECK_TEXTS: ReadonlySet<string> = new Set([
+	// The funding and the round's identity.
+	'Invalid state update identity',
+	'Missing original opening',
+	'Missing original asset channel record',
+	'Update requires the original enrolled device and channel role',
+	'Funding reorganization is awaiting reconciliation',
+	'Splice update funding belongs to another channel',
+	'Retained splice funding receipt changed',
+	'Update must cover every enforceable funding output',
+	'Update funding differs from the approved wallet generation',
+	// The predecessor and its secured receipt.
+	'Splice exit must bind its approved new funding',
+	'Missing or unexpected predecessor state digest',
+	'Secured predecessor belongs to another funding generation',
+	'Missing durable splice record',
+	'Wrong replacement update funding',
+	'Missing updated holder recovery evidence',
+	// The ledger.
+	'Invalid update fee',
+	'Invalid asset update HTLC',
+	'Invalid issuance-specific HTLC amount',
+	'Duplicate HTLC issuance',
+	'Unexpected HTLC id for offerer',
+	'Insufficient free units for this offerer and issuance',
+	'Unknown asset update',
+	'Missing prior directional HTLC',
+	'Fulfillment does not open the payment hash',
+	'Invalid asset update host record',
+	'Invalid malformed asset HTLC fail',
+	'Asset update height was agreed with another round',
+	// Each holder's view.
+	'Commitment spend keys or delay differ from channel terms',
+	'Update commitment spends unexpected funding',
+	'Logical HTLC state differs from the authorized update',
+	'Missing asset commitment carrier',
+	'Commitment output differs from its negotiated Bitcoin tree',
+	'Asset output cannot pay the agreed recovery fee and dust',
+	'Mismatched HTLC output map',
+	'HTLC wire and carrier metadata disagree',
+	'Duplicate or reversed HTLC carrier',
+	'HTLC spend tree, hash or amount changed',
+	'Bitcoin HTLC signature digest differs from its exact second-level spend',
+	'Unknown Bitcoin commitment output',
+	'Asset HTLC was trimmed from the Bitcoin commitment'
+]);
+/**
+ * Judges a round before either side records it: every read and check
+ * `signWalletUpdate` makes before it takes a key, so a round this passes
+ * fails at the members only by a key, the lock or the store, never by its
+ * content. Synchronous, with no wallet lock: it writes nothing. A throw
+ * refuses the round, and the engine sends its text to the peer, so a fault
+ * of the store goes to `onError` and is refused as one text of the host's
+ * own.
+ */
+export function checkWalletUpdate(
+	store: lightning.LightningStore,
+	source: UpdateRound,
+	onError?: (error: unknown) => void
+): void {
+	try {
+		const r = copyUpdateData(source);
+		// The round's own slot would refuse another round at a height
+		// already agreed, but only after both offers.
+		const agreed = spliceEvidence(store, agreementKey(r));
+		if (agreed !== undefined && agreed !== bytes(r.digest))
+			throw Error('Asset update height was agreed with another round');
+		contexts(store, r);
+	} catch (error) {
+		if (error instanceof Error && CHECK_TEXTS.has(error.message)) throw error;
+		// The engine sends the refusal's text to the peer, so a report that
+		// throws never takes the place of the host's own.
+		try {
+			onError?.(error);
+		} catch {
+			// The refusal below stands.
+		}
+		throw Error('Asset update check could not read this channel');
+	}
+}
 function slot(
 	store: lightning.LightningStore,
 	r: UpdateRound,

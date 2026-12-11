@@ -113,6 +113,11 @@ export interface IAuxiliaryHtlcResolution {
 	paymentHash: Buffer;
 	auxiliaryAmount: bigint;
 	customRecords?: CustomRecords;
+	/**
+	 * Its units by asset ID, for an HTLC of a channel of the private splice
+	 * profile only; absent on 'never-sent'.
+	 */
+	allocations?: readonly IAssetUpdateAmount[];
 	outcome: 'fulfilled' | 'failed';
 	/**
 	 * Only on a failed outcome of an HTLC this node received: the node had
@@ -136,7 +141,8 @@ export type IAuxiliaryHtlcResolved = Omit<
 	'outcome'
 > & {
 	outcome: IAuxiliaryHtlcResolution['outcome'] | 'never-sent';
-	state: IChannelState;
+	/** Absent on a channel of the private splice profile. */
+	state?: IChannelState;
 	peerPubkey: string;
 	channelId: Buffer;
 };
@@ -355,6 +361,8 @@ export interface IAuxiliaryFundingDescriptor {
 
 /** The asset balances and identity of one channel, with no key material. */
 export interface IAuxiliaryChannelInfo {
+	/** Absent on an overlay channel: a channel of the private splice profile answers `IProfileChannelInfo`. */
+	kind?: undefined;
 	channelId: Buffer;
 	temporaryChannelId: Buffer;
 	peerPubkey: string;
@@ -376,13 +384,56 @@ export interface IAuxiliaryChannelInfo {
 	undeliveredOutcomes?: number;
 }
 
+/** Units of one asset ID, as an update round and a profile HTLC carry them. */
+export interface IAssetUpdateAmount {
+	assetId: string;
+	units: bigint;
+}
+
+/** An HTLC in flight on a channel of the private splice profile. */
+export interface IProfileChannelHtlc extends IAuxiliaryChannelHtlc {
+	/** Its units by asset ID; `auxiliaryAmount` is their sum. */
+	allocations?: readonly IAssetUpdateAmount[];
+	/** The host record its add carried, when not empty. */
+	hostRecord?: Buffer;
+}
+
+/**
+ * A channel of the private splice profile, whose payments ride its update
+ * rounds: no channel data and no unit balances, which the host keeps from
+ * the views it signed. The engine answers it only to a host that declares
+ * the payments version.
+ */
+export interface IProfileChannelInfo extends Omit<
+	IAuxiliaryChannelInfo,
+	'kind' | 'localAssetBalance' | 'remoteAssetBalance'
+> {
+	kind: 'profile';
+	localAssetBalance?: undefined;
+	remoteAssetBalance?: undefined;
+	/** This node's changes in the outbox, not yet carried by a round both sides revoked for. */
+	outbox?: number;
+	/** Deliveries to the payment layer not yet acked. */
+	undelivered?: number;
+	/** A round, or a record of one, at the next height. */
+	roundInProgress?: true;
+	/** A round past this node's offer failed and has made no progress since. */
+	roundStuck?: true;
+	htlcs: IProfileChannelHtlc[];
+}
+
 /** The asset side of one outgoing HTLC. */
 export interface IAuxiliaryPayment {
 	/** The circuit whose quote was reserved before the engine admits it. */
 	expectedHtlcId?: bigint;
 	channelId: Buffer;
 	wireAmountMsat: bigint;
+	/** Empty over a channel of the private splice profile. */
 	customRecords: CustomRecords;
+	/** Its units by asset ID, over a channel of the private splice profile only. */
+	allocations?: readonly IAssetUpdateAmount[];
+	/** The host's record of it, at most 1,024 bytes, over a channel of the profile only. */
+	hostRecord?: Buffer;
 }
 
 /** One HTLC in flight on an asset channel, as the engine shows it. */
@@ -428,13 +479,18 @@ export interface IAuxiliaryPaymentHtlc {
 
 /** An incoming asset HTLC, for the host to value against its quote. */
 export interface IAuxiliaryIncomingHtlc {
-	state: IChannelState;
+	/** Absent for an HTLC of a channel of the private splice profile. */
+	state?: IChannelState;
 	peerPubkey: string;
 	channelId: Buffer;
 	htlcId: bigint;
 	paymentHash: Buffer;
 	wireAmountMsat: bigint;
 	customRecords: CustomRecords;
+	/** Its units by asset ID, for an HTLC of a channel of the profile only. */
+	allocations?: readonly IAssetUpdateAmount[];
+	/** The host record its add carried, when not empty. */
+	hostRecord?: Buffer;
 	/**
 	 * The onion's own figures: what the payer says this HTLC delivers, and
 	 * for a payment in parts the total it declares for all of them.
@@ -480,6 +536,12 @@ export interface IAuxiliaryForwardIncoming {
 	customRecords: CustomRecords;
 	/** It came in on an asset channel. */
 	auxiliaryChannel: boolean;
+	/** 'profile' when it came in on a channel of the private splice profile. */
+	kind?: 'profile';
+	/** Its units by asset ID, on a channel of the profile only. */
+	allocations?: readonly IAssetUpdateAmount[];
+	/** The host record its add carried, when not empty. */
+	hostRecord?: Buffer;
 }
 
 /** A channel of the node that a forward's next hop names. */
@@ -488,6 +550,8 @@ export interface IAuxiliaryForwardChannel {
 	peerPubkey: string;
 	/** It is an asset channel. */
 	auxiliaryChannel: boolean;
+	/** 'profile' for a channel of the private splice profile. */
+	kind?: 'profile';
 }
 
 /** A forward the host is asked about, once for each incoming HTLC. */
@@ -513,8 +577,17 @@ export interface IAuxiliaryForwardTerms {
 	outgoingChannel?: { channelId: Buffer; peerPubkey: string };
 	/** Given when the incoming leg is an asset leg, and only then. */
 	incomingValueMsat?: bigint;
-	/** Given when the outgoing leg is an asset leg, and only then. */
-	outgoingHtlc?: { customRecords: CustomRecords; wireAmountMsat: bigint };
+	/**
+	 * Given when the outgoing leg is an asset leg, and only then. Over a
+	 * channel of the private splice profile its units go in `allocations`,
+	 * with an optional `hostRecord`, never in custom records.
+	 */
+	outgoingHtlc?: {
+		customRecords: CustomRecords;
+		wireAmountMsat: bigint;
+		allocations?: readonly IAssetUpdateAmount[];
+		hostRecord?: Buffer;
+	};
 }
 
 /** The end of one leg of a forward the host took on. */
@@ -533,6 +606,11 @@ export interface IAuxiliaryForwardLegResolution {
 	onChain: boolean;
 	/** The asset units its HTLC carried. Absent for a bitcoin leg. */
 	auxiliaryAmount?: bigint;
+	/**
+	 * The units of an offered leg of the private splice profile, by asset
+	 * ID; `auxiliaryAmount` is their sum.
+	 */
+	allocations?: readonly IAssetUpdateAmount[];
 	/** The custom records its HTLC carried. Empty for a bitcoin leg. */
 	customRecords: CustomRecords;
 	/**
@@ -753,6 +831,13 @@ export interface IAuxiliaryDualFunding {
 		ctx: IAssetOpeningHtlcPayout
 	): Promise<bitcoin.Transaction | null>;
 	retireHtlcPayout?: import('./lightning-dual-funding').DualFundingWallet['retireHtlcPayout'];
+	/**
+	 * Routed asset payments on the private splice profile: the host reads
+	 * version 2 rounds, a malformed fail and the profile's hooks.
+	 */
+	assetSplicePaymentsVersion?: 1;
+	/** Synchronous: a throw refuses the round with its text, before either side records it. */
+	checkAssetUpdate?: import('./lightning-dual-funding').DualFundingWallet['checkAssetUpdate'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];
@@ -949,7 +1034,13 @@ export interface IAssetNode {
 	listPeers(): { pubkey: string; remoteInit?: unknown }[];
 	getRawChannel(channelId: Buffer): IAssetChannel | null | undefined;
 	getPeerCustomRecords(peerPubkey: string): Map<bigint, Buffer>;
-	getAuxiliaryChannelInfo(channelId: Buffer): IAuxiliaryChannelInfo | undefined;
+	/**
+	 * An overlay channel's info, or a profile channel's from an engine whose
+	 * host declares the payments version.
+	 */
+	getAuxiliaryChannelInfo(
+		channelId: Buffer
+	): IAuxiliaryChannelInfo | IProfileChannelInfo | undefined;
 	/** Throws unless the peer is connected and advertises asset channels. */
 	getAuxiliaryHtlcMode(peerPubkey: string): 'fixed' | 'legacy';
 	/**

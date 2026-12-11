@@ -99,6 +99,7 @@ import {
 	type SplicePrevouts
 } from './lightning-dual-splice-signing';
 import {
+	checkWalletUpdate,
 	signWalletUpdate,
 	signWalletUpdateHtlcs,
 	loadWalletUpdateReceipt,
@@ -140,6 +141,14 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		private readonly options: AssetLightningStartOptions
 	) {
 		this.payouts = new PayoutWallet(wallet, store, options);
+	}
+	/**
+	 * Judges a round before either side records it: its units by issuance,
+	 * its HTLC ids, its host records and each holder's view, as the round's
+	 * members read them. Synchronous; a throw refuses it.
+	 */
+	checkAssetUpdate(round: UpdateRound): void {
+		checkWalletUpdate(this.store, round, this.options.onError);
 	}
 	signAssetUpdateViews(round: UpdateRound): Promise<Buffer> {
 		return signWalletUpdate(this.wallet, this.store, round);
