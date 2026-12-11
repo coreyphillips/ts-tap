@@ -274,6 +274,17 @@ describe('the ends of HTLCs over a channel of the private splice profile', () =>
 		).to.deep.equal([
 			'ERR_BEIGNET_LN_PAYMENT: HTLC outcome conflicts with its quote reservation'
 		]);
+		// A reservation of another hash on the same circuit is another
+		// try's: the outcome settles its own.
+		const other = withProfile();
+		reserve(other.made, other.channel, 'RECEIVED:0', OTHER, 0x22);
+		received(other.made, other.channel);
+		hooks(other.made).onHtlcResolved!(outcome(other.channel, {}));
+		expect(reservations(other.made)).to.deep.equal([
+			'0303 RECEIVED:0 0404 25 settled',
+			'2222 RECEIVED:0 0606 25 reserved'
+		]);
+		expect(other.made.service.unmatchedOutcomes()).to.deep.equal([]);
 	});
 
 	it('O3: releases on never-sent the reservation of its circuit and hash only, and ends the earlier try when the channel lists another hash at the id', () => {

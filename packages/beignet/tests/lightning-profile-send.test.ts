@@ -3,6 +3,7 @@ import { expect } from 'chai';
 import { lightning, rfq } from 'ts-tap';
 import { userNodePrice, type AssetPayments } from '../src/lightning-payments';
 import {
+	fakeChannel,
 	FUNDED_ASSET,
 	GROUP,
 	innards,
@@ -368,6 +369,47 @@ describe('sends over a channel of the private splice profile', () => {
 		expect(
 			theirs.selectChannel(KEY, { groupKey: GROUP }).channelId
 		).to.deep.equal(two.info.channelId);
+		// The peer's side holds less bitcoin than one carrier: no invoice is
+		// made through it.
+		const thin = startedService();
+		profileChannelWith(thin, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }],
+			remoteBalanceMsat: 354_999n
+		});
+		quotingPeer(thin);
+		const short = await thin.service.quoteInvoice({ asset, amount: 30n });
+		expect(
+			(
+				await refusal(() =>
+					thin.service.createInvoice({ quoteId: short.quoteId })
+				)
+			).code
+		).to.equal('ERR_BEIGNET_LN_PEER_CARRIER_UNFUNDED');
+		expect(thin.node.invoiceCalls).to.deep.equal([]);
+	});
+
+	it('S4: quotes a payment over a usable profile channel at once while an overlay channel of the asset is reconnecting', async () => {
+		const made = startedService();
+		const overlay = fakeChannel(
+			1,
+			KEY.toString('hex'),
+			native.channel.ChannelState.AWAITING_REESTABLISH,
+			50n
+		);
+		overlay.state.preReestablishState = native.channel.ChannelState.NORMAL;
+		made.node.channels.push(overlay);
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }]
+		});
+		const paying = payable(made, 25n);
+		quotingPeer(made);
+		const started = Date.now();
+		const quote = await made.service.quotePayment({
+			invoice: paying.invoice,
+			asset
+		});
+		expect(quote.channelId).to.deep.equal(channel.info.channelId);
+		expect(Date.now() - started).to.be.below(2000);
 	});
 
 	it('S5: sends a payment in parts over an overlay and a profile channel of one peer, each part in the form of its kind', async () => {

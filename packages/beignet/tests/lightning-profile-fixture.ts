@@ -263,13 +263,15 @@ export const profileChannelWith = (
 	options: Omit<ProfileStoreOptions, 'channelId' | 'initiator'> & {
 		seed?: number;
 		localBalanceMsat?: bigint;
+		remoteBalanceMsat?: bigint;
 		initiator?: boolean;
 	}
 ): FakeChannel => {
 	const channel = fakeProfileChannel(
 		options.seed ?? 0x77,
 		KEY.toString('hex'),
-		options.localBalanceMsat
+		options.localBalanceMsat,
+		options.remoteBalanceMsat
 	);
 	made.node.channels.unshift(channel);
 	profileStore(made.store, {
