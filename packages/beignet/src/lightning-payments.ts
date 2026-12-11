@@ -9,6 +9,7 @@ import {
 	type HtlcDirection,
 	type IAssetNode,
 	type IAssetRoute,
+	type IAssetRoutingHint,
 	type IAuxiliaryChannelConfig,
 	type IAuxiliaryChannelInfo,
 	type IAuxiliaryForwardLegResolution,
@@ -3220,6 +3221,54 @@ export class AssetPayments {
 			refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
 	}
 
+	/**
+	 * A route of an asset payment over `info`: the engine's for an overlay
+	 * channel. The engine finds none over a channel of the private splice
+	 * profile, which pays only its own peer in this version: there the
+	 * route is the one hop to the peer over the channel's alias, at no fee,
+	 * and no route goes anywhere else.
+	 */
+	private routeOver(
+		info: Info,
+		destination: Buffer,
+		amountMsat: bigint,
+		maxFirstHopMsat: bigint,
+		finalCltvExpiry: number,
+		routingHints?: IAssetRoutingHint[][]
+	): IAssetRoute | null {
+		if (info.kind !== 'profile')
+			return this.requireNode().queryAuxiliaryRoute(
+				info.channelId,
+				destination,
+				amountMsat,
+				maxFirstHopMsat,
+				finalCltvExpiry,
+				routingHints
+			);
+		if (
+			destination.toString('hex') !== info.peerPubkey ||
+			!info.shortChannelId ||
+			maxFirstHopMsat < amountMsat
+		)
+			return null;
+		// As the engine's pathfinding gives a route over one local channel.
+		const hop = {
+			pubkey: Buffer.from(destination),
+			shortChannelId: Buffer.from(info.shortChannelId),
+			amountToForwardMsat: amountMsat,
+			outgoingCltvValue: finalCltvExpiry,
+			cltvExpiryDelta: 0,
+			feeBaseMsat: 0,
+			feeProportionalMillionths: 0
+		};
+		return {
+			hops: [hop],
+			totalAmountMsat: amountMsat,
+			totalCltvDelta: 0,
+			totalFeeMsat: 0n
+		} as IAssetRoute;
+	}
+
 	/** The usable channel with `peer` for the asset that holds the most of it. */
 	selectChannel(
 		peer: Buffer,
@@ -3993,8 +4042,8 @@ export class AssetPayments {
 				'no asset channel with this ID carries the payment asset'
 			);
 		this.requireCarrier(selected);
-		const route = node.queryAuxiliaryRoute(
-			params.channelId,
+		const route = this.routeOver(
+			selected,
 			destination,
 			amountMsat,
 			amountMsat + fee,
@@ -4440,7 +4489,6 @@ export class AssetPayments {
 	async quotePayment(params: AssetPayQuoteOptions): Promise<AssetPayQuote> {
 		const client = this.requireClient();
 		this.reconcileReservations();
-		const node = this.requireNode();
 		const ids = params.channelId
 			? [params.channelId]
 			: (params.channelIds ?? []);
@@ -4627,8 +4675,8 @@ export class AssetPayments {
 			value: bigint
 		): IAssetRoute | undefined => {
 			const share = (feeLimit * value) / total;
-			const route = node.queryAuxiliaryRoute(
-				channel.info.channelId,
+			const route = this.routeOver(
+				channel.info,
 				destination,
 				value,
 				value + share,
@@ -5188,8 +5236,8 @@ export class AssetPayments {
 					"a channel of the payment is no longer an open asset channel of the quote's peer for the asset"
 				);
 			const share = (feeLimit * part.valueMsat) / total;
-			const route = node.queryAuxiliaryRoute(
-				part.channelId,
+			const route = this.routeOver(
+				info,
 				destination,
 				part.valueMsat,
 				part.valueMsat + share,

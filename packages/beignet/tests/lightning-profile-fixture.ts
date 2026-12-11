@@ -394,7 +394,13 @@ export const profileSends = async (): Promise<
 		assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }]
 	});
 	routesThrough(made);
-	const both = inParts(made, [overlay, profile.info.channelId], 0x63);
+	// Paid to the peer itself: a profile channel pays only its own peer.
+	const both = inParts(
+		made,
+		[overlay, profile.info.channelId],
+		0x63,
+		PEER_PAYEE
+	);
 	await made.service.payInvoice({ quoteId: both.quoteId, maxAssetAmount: 50n });
 	shapes.push({
 		name: 'in parts over an overlay and a profile channel',
@@ -423,14 +429,19 @@ const said = async (call: string, run: () => unknown): Promise<string> => {
 	}
 };
 
+/** The private key of `KEY`: the peer itself is the payee. */
+export const PEER_PAYEE = Buffer.from('00'.repeat(31) + '01', 'hex');
+
 /**
  * A payment in parts under a quote of the peer, one part over each of
- * `channels` in that order, for an invoice that offers basic_mpp.
+ * `channels` in that order, for an invoice that offers basic_mpp. The
+ * payee is behind the peer unless `payee` names another key.
  */
 export const inParts = (
 	made: Started,
 	channels: Buffer[],
-	seed: number
+	seed: number,
+	payee: Buffer = PAYEE_KEY
 ): { quoteId: Buffer; invoice: string } => {
 	const preimage = Buffer.alloc(32, seed);
 	const paymentHash = createHash('sha256').update(preimage).digest();
@@ -450,7 +461,7 @@ export const inParts = (
 		expiry: 3600,
 		minFinalCltvExpiry: 18,
 		featureBits,
-		privateKey: PAYEE_KEY
+		privateKey: payee
 	});
 	const quoteId = Buffer.alloc(32, seed + 1);
 	const expiry = made.clock.now + 600n;

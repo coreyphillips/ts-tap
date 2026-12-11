@@ -19,6 +19,7 @@ import {
 	GROUP_X,
 	GROUP_Y,
 	inParts,
+	PEER_PAYEE,
 	peerPayQuote,
 	profileChannelWith,
 	profileSends
@@ -221,7 +222,8 @@ describe('sends over a channel of the private splice profile', () => {
 		const { quoteId } = inParts(
 			twice,
 			[one.info.channelId, one.info.channelId],
-			0x64
+			0x64,
+			PEER_PAYEE
 		);
 		expect(
 			(
@@ -431,5 +433,36 @@ describe('sends over a channel of the private splice profile', () => {
 			{ assetId: hex(FUNDED_ASSET), units: 25n }
 		]);
 		expect(profile.wireAmountMsat).to.equal(355_000n);
+	});
+
+	it("S5: routes a payment over a profile channel to the channel's peer only, in one hop over its alias, and finds no route to a payee behind the peer", async () => {
+		const made = startedService();
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 100n, peer: 60n }]
+		});
+		const asked = routesThrough(made);
+		quotingPeer(made);
+		const own = payments(made);
+		const direct = inParts(made, [channel.info.channelId], 0x65, PEER_PAYEE);
+		const quote = await own.quotePayment({
+			invoice: direct.invoice,
+			asset,
+			channelId: channel.info.channelId
+		});
+		expect(quote.parts.map((part) => part.channelId)).to.deep.equal([
+			channel.info.channelId
+		]);
+		const behind = inParts(made, [channel.info.channelId], 0x67);
+		expect(
+			await refusal(() =>
+				own.quotePayment({
+					invoice: behind.invoice,
+					asset,
+					channelId: channel.info.channelId
+				})
+			)
+		).to.include({ code: 'ERR_BEIGNET_LN_PAYMENT' });
+		// The engine is never asked for a route over the profile channel.
+		expect(asked).to.deep.equal([]);
 	});
 });
