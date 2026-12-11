@@ -221,6 +221,11 @@ describe('the wallet host claims an asset HTLC a wallet coin pays', function () 
 				],
 				['an outpoint', (c): void => void (c.ctx.transaction.ins[1].index = 1)],
 				[
+					'another coin txid',
+					(c): void =>
+						void (c.ctx.transaction.ins[1].hash = Buffer.alloc(32, 79))
+				],
+				[
 					'a sequence',
 					(c): void => void (c.ctx.transaction.ins[1].sequence = 0xffffffff)
 				],
@@ -274,6 +279,23 @@ describe('the wallet host claims an asset HTLC a wallet coin pays', function () 
 				[
 					'three outputs',
 					(c): void => void c.ctx.transaction.addOutput(c.change.script, 1)
+				],
+				[
+					'feeInputs that is not an array',
+					(c): void =>
+						void (c.ctx.feeInputs = null as unknown as typeof c.ctx.feeInputs)
+				],
+				[
+					'a zero-value coin beside another',
+					(c): void => {
+						const coin = {
+							...c.ctx.feeInputs![0],
+							hash: Buffer.alloc(32, 78),
+							value: 0n
+						};
+						c.ctx.transaction.addInput(coin.hash, coin.index, coin.sequence);
+						c.ctx.feeInputs!.push(coin);
+					}
 				]
 			];
 			for (const [name, breakIt] of breaks) {
@@ -328,10 +350,20 @@ describe('the wallet host claims an asset HTLC a wallet coin pays', function () 
 			assert.equal(kept.toHex(), payout.toHex());
 			assert.equal(claim.calls.length, 1);
 			const other = sponsoredClaim(w, 42, 6000);
+			// The same coin with another change, or at another sequence.
+			const changed = sponsoredClaim(w, 40, 5000);
+			changed.ctx.transaction.outs[1].value--;
+			const resequenced = sponsoredClaim(w, 40, 5000);
+			resequenced.ctx.transaction.ins[1].sequence = 0xfffffffe;
+			resequenced.ctx.feeInputs![0].sequence = 0xfffffffe;
 			const before = snapshot(w.store);
-			await assert.rejects(w.service.recoverHtlc(other.ctx), { message: T2 });
+			for (const claimed of [other, changed, resequenced]) {
+				await assert.rejects(w.service.recoverHtlc(claimed.ctx), {
+					message: T2
+				});
+				assert.equal(claimed.calls.length, 0);
+			}
 			assert.deepEqual(snapshot(w.store), before);
-			assert.equal(other.calls.length, 0);
 		});
 	});
 
@@ -538,6 +570,38 @@ describe('the wallet host claims an asset HTLC a wallet coin pays', function () 
 				w.store.transaction((t) => t.get(retiredKey)),
 				retired
 			);
+			// On a restored store, a claim kept while the retired payout's
+			// receipt is being verified moves that receipt's row under its txid.
+			const fresh = restoredStore(w);
+			let open = (): void => undefined;
+			const gate = new Promise<void>((resolve) => (open = resolve));
+			const status = w.wallet.chain.transactionStatus!.bind(w.wallet.chain);
+			const restored = importingService(w, fresh, {
+				transactionStatus: async (
+					...args: Parameters<typeof status>
+				): ReturnType<typeof status> => {
+					if (args[0].equals(zero.signed.getHash())) await gate;
+					return status(...args);
+				}
+			});
+			try {
+				const restoring = restored.service.restoreOutputReceipt(
+					...coordinates(w),
+					zero.signed,
+					zero.receipt
+				);
+				await tick(20);
+				const next = sponsoredClaim(w, 43, 7000);
+				const kept = (await restored.service.recoverHtlc(next.ctx))!;
+				assert.equal(row(fresh, base).transaction, kept.toHex());
+				open();
+				await restoring;
+				assert.deepEqual(payoutRows(w, fresh).keys, [base, retiredKey]);
+				assert(row(fresh, retiredKey).confirmed);
+				assert.equal(row(fresh, base).transaction, kept.toHex());
+			} finally {
+				restored.service.close();
+			}
 		});
 	});
 

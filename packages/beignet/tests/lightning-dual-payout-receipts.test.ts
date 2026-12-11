@@ -69,17 +69,22 @@ const receipt = (raw: string): Buffer =>
  * not this device's, so no receipt here verifies: a pure test reaches only
  * the store.
  */
-function payouts(): {
+function payouts(
+	seed: [string, string][] = [],
+	transactionStatus = async (): Promise<'absent'> => 'absent'
+): {
 	wallet: PayoutWallet;
 	store: lightning.MemoryLightningStore;
 	rows(): [string, string][];
 	put(key: string, value: string): void;
 } {
 	const store = new lightning.MemoryLightningStore();
+	// Rows there before the wallet starts are read by its first loop pass.
+	store.transaction((t) => seed.forEach(([k, v]) => t.put(k, v)));
 	const host = {
 		network: 'testnet',
 		chain: {
-			transactionStatus: async (): Promise<'absent'> => 'absent',
+			transactionStatus,
 			verifyHeader: async (): Promise<void> => undefined
 		},
 		keys: { isLocalKey: async (): Promise<boolean> => false }
@@ -130,6 +135,10 @@ describe('the wallet host keys a receipt for each HTLC payout', () => {
 		const version = sponsored(40);
 		version.version = 1;
 		shapes.push(['version 1', version]);
+		const none = new Transaction();
+		none.version = 2;
+		none.addOutput(p2tr(7), 300);
+		shapes.push(['no inputs', none]);
 		for (const [name, tx] of shapes)
 			assert.throws(
 				() => payoutReceiptKey(channelId, parent, 1, tx),
@@ -231,7 +240,39 @@ describe('the wallet host keys a receipt for each HTLC payout', () => {
 			await assert.rejects(wallet.retireHtlcPayout(channelId, parent, 1), {
 				message: 'Asset payout wallet stopped'
 			});
+			await assert.rejects(wallet.retireHtlcPayout(channelId, parent, -1), {
+				message: 'Asset payout wallet stopped'
+			});
 			assert.deepEqual(rows(), kept);
+		} finally {
+			wallet.close();
+		}
+	});
+
+	it('U2: waits for the payout loop to read the kept row, and moves nothing once the wallet stops meanwhile', async () => {
+		let open = (): void => undefined;
+		const gate = new Promise<void>((resolve) => (open = resolve));
+		const { wallet, rows } = payouts(
+			[[base, record(sponsored(40))]],
+			async (): Promise<'absent'> => {
+				await gate;
+				return 'absent';
+			}
+		);
+		try {
+			const before = rows();
+			let done = false;
+			const retiring = wallet
+				.retireHtlcPayout(channelId, parent, 1)
+				.finally((): void => void (done = true));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.equal(done, false);
+			wallet.close();
+			open();
+			await assert.rejects(retiring, {
+				message: 'Asset payout wallet stopped'
+			});
+			assert.deepEqual(rows(), before);
 		} finally {
 			wallet.close();
 		}
