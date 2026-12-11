@@ -11,7 +11,8 @@ import {
 	unbytes,
 	stored,
 	unpack,
-	pack
+	pack,
+	type DualFundingPolicy
 } from '../src/lightning-dual-funding-data';
 import { openingScripts, type AssetOpenPair } from '../src/lightning-engine';
 import {
@@ -79,11 +80,12 @@ const makeHtlc = (
 	offerer: number,
 	me: number,
 	id: bigint,
-	allocations: UpdateHtlc['allocations']
+	allocations: UpdateHtlc['allocations'],
+	amountMsat = 2000000n
 ): UpdateHtlc => ({
 	id,
 	offeredBy: offerer === me ? 'local' : 'peer',
-	amountMsat: 2000000n,
+	amountMsat,
 	paymentHash: encoding.sha256(offerer ? preB : preA),
 	cltvExpiry: 180 + offerer,
 	allocations
@@ -197,7 +199,19 @@ export interface UpdateWorldOptions {
 	version2?: boolean;
 	/** Runs before each state's members, after both sides' check. */
 	beforeMembers?: (world: UpdateWorldState) => void | Promise<void>;
+	/**
+	 * The private splice profile's shape (#2187 H1b v1.2): every HTLC at
+	 * `carrierMsat`, every round at `terms`, every add with its onion, and
+	 * both wallets opted in to payments. Its bytes are not the PINS'.
+	 */
+	profile?: { carrierMsat: bigint; terms: Partial<UpdateRound['terms']> };
 }
+
+/** The payments opt-in, with the splice recovery it needs. */
+export const PAYMENTS_OPT_IN: Pick<
+	DualFundingPolicy,
+	'assetSpliceRecovery' | 'assetSplicePayments'
+> = { assetSpliceRecovery: true, assetSplicePayments: true };
 
 /** The two devices of the joint wallet update world, its channel opened and confirmed. */
 export interface UpdateWorld {
@@ -214,11 +228,13 @@ export interface UpdateWorld {
 /**
  * Opens the world's channel on two devices of `generation`: the initiator
  * at index 0. A splice withdraws 10 of the first asset from the splice's
- * initiator, none with `bitcoinOnly`. Close its wallets when done.
+ * initiator, none with `bitcoinOnly`. Both wallets take `optIn` into
+ * their policy. Close its wallets when done.
  */
 export async function openUpdateWorld(
 	bitcoinOnly: boolean,
-	generation: 4 | 5
+	generation: 4 | 5,
+	optIn: Partial<typeof PAYMENTS_OPT_IN> = {}
 ): Promise<UpdateWorld> {
 	const debitSats = bitcoinOnly ? 250n : 1250n;
 	const opened = await openingFixture({
@@ -243,6 +259,7 @@ export async function openUpdateWorld(
 				d.wallet,
 				d.store,
 				{
+					...optIn,
 					contribution: () => undefined,
 					selectContribution: async () => {
 						throw Error('Unexpected opening');
@@ -273,7 +290,8 @@ export async function openUpdateWorld(
 
 /**
  * Side `i`'s round at `state` over the opening's funding: `changes` and,
- * after them, `htlcs`, in that side's terms.
+ * after them, `htlcs`, in that side's terms. `terms` replaces those of the
+ * world's channel it names.
  */
 export function buildRound(
 	world: UpdateWorld,
@@ -285,6 +303,7 @@ export function buildRound(
 		changes: UpdateChange[];
 		htlcs: UpdateHtlc[];
 		walletGeneration?: 5;
+		terms?: Partial<UpdateRound['terms']>;
 	}
 ): UpdateRound {
 	const { opened, devices: ds, tx, outpoint } = world;
@@ -307,7 +326,8 @@ export function buildRound(
 			localToSelfDelay: 12,
 			localDustLimitSatoshis: 546,
 			remoteDustLimitSatoshis: 546,
-			remoteToSelfDelay: 12
+			remoteToSelfDelay: 12,
+			...round.terms
 		},
 		members: [
 			{
@@ -385,6 +405,7 @@ export function exactCommitment(
  * signatures, HTLC signatures and verification, then for side 0 and then
  * side 1 its peer's view retained and its own secured. `afterRetain` runs
  * once a side has secured the round, before the other side retains.
+ * `walletGeneration` and `terms` are `buildRound`'s.
  */
 export async function runRound(
 	world: UpdateWorld,
@@ -394,6 +415,8 @@ export async function runRound(
 		priorDigest?: Buffer;
 		changes: (i: number) => UpdateChange[];
 		htlcs: (i: number) => UpdateHtlc[];
+		walletGeneration?: 5;
+		terms?: Partial<UpdateRound['terms']>;
 	},
 	afterRetain?: (i: number) => void
 ): Promise<UpdateRound[]> {
@@ -454,29 +477,50 @@ export async function exerciseUpdate(
 	options: UpdateWorldOptions = {}
 ): Promise<void> {
 	const recovery = recoveryIndex !== undefined;
-	const { version2 } = options;
+	const { version2, profile } = options;
 	// The bytes of the mixed world, the one world of four states.
-	const pins = !bitcoinOnly && !recovery;
+	const pins = !bitcoinOnly && !recovery && !profile;
 	if (recovery && !('assetPayoutRevocationKey' in native.channel))
 		return this.skip();
 	const debitSats = bitcoinOnly ? 250n : 1250n;
 	if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
 	const generation = recovery ? 5 : 4;
-	const world = await openUpdateWorld(bitcoinOnly, generation);
+	const world = await openUpdateWorld(
+		bitcoinOnly,
+		generation,
+		profile ? PAYMENTS_OPT_IN : {}
+	);
 	const { opened, devices: ds, wallets, tx, outpoint } = world;
 	try {
 		for (const state of recovery ? [1] : [1, 2, 3]) {
 			const digest = Buffer.alloc(32, 90 + state);
 			const rounds = ds.map((_d, i): UpdateRound => {
-				const A = makeHtlc(0, i, 0n, [
-						{ assetId: hex(opened.idA), units: 70n }
-					]),
-					B = makeHtlc(1, i, 0n, [{ assetId: hex(opened.idB), units: 30n }]),
-					C = makeHtlc(0, i, 1n, []),
-					D = makeHtlc(1, i, 1n, [
-						{ assetId: hex(opened.idA), units: 30n },
-						{ assetId: hex(opened.idB), units: 20n }
-					]);
+				const carrier = profile?.carrierMsat;
+				const A = makeHtlc(
+						0,
+						i,
+						0n,
+						[{ assetId: hex(opened.idA), units: 70n }],
+						carrier
+					),
+					B = makeHtlc(
+						1,
+						i,
+						0n,
+						[{ assetId: hex(opened.idB), units: 30n }],
+						carrier
+					),
+					C = makeHtlc(0, i, 1n, [], carrier),
+					D = makeHtlc(
+						1,
+						i,
+						1n,
+						[
+							{ assetId: hex(opened.idA), units: 30n },
+							{ assetId: hex(opened.idB), units: 20n }
+						],
+						carrier
+					);
 				const htlcs = state === 1 ? [A, B, C] : state === 2 ? [C] : [C, D];
 				const changes: UpdateChange[] =
 					state === 1
@@ -520,14 +564,26 @@ export async function exerciseUpdate(
 												reason: Buffer.of(1)
 											}
 								]
-							: [{ kind: 'add', htlc: D }];
+							: // On the profile every add is a payment's, with its
+								// onion; an add without one pays its own claim.
+								profile
+								? [
+										{
+											kind: 'add',
+											htlc: D,
+											onion: Buffer.alloc(1366, 4),
+											hostRecord: Buffer.alloc(32, 8)
+										}
+									]
+								: [{ kind: 'add', htlc: D }];
 				return buildRound(world, i, {
 					state,
 					digest,
 					priorDigest: state === 1 ? undefined : Buffer.alloc(32, 89 + state),
 					changes,
 					htlcs,
-					...(recovery && { walletGeneration: 5 as const })
+					...(recovery && { walletGeneration: 5 as const }),
+					...(profile && { terms: profile.terms })
 				});
 			});
 			const signer = (i: number) => htlcSigner(i, outpoint);

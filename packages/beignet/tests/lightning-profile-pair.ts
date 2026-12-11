@@ -14,13 +14,19 @@ import type {
 	IProfileChannelHtlc,
 	IProfileChannelInfo
 } from '../src/lightning-engine';
-import { AssetPayments, userNodePrice } from '../src/lightning-payments';
+import {
+	AssetPayments,
+	carrierMsat,
+	userNodePrice
+} from '../src/lightning-payments';
 import {
 	profileChannelView,
 	type AssetProfileChannelView
 } from '../src/lightning-profile-view';
+import type { UpdateRound } from '../src/lightning-dual-update-types';
 import {
 	openUpdateWorld,
+	PAYMENTS_OPT_IN,
 	runRound,
 	type UpdateWorld
 } from './lightning-dual-update-world';
@@ -44,11 +50,39 @@ export const assetPaymentForm = ():
 	}
 };
 
+/** The channel a pair stands in for: its carrier, dust limit, terms and opt-in. */
+interface PairShape {
+	carrierMsat: bigint;
+	dustLimitSatoshis: bigint;
+	terms?: Partial<UpdateRound['terms']>;
+	optIn: Partial<typeof PAYMENTS_OPT_IN>;
+}
 /**
  * The carrier of a profile HTLC: one satoshi above the world's dust limit
- * of 546, enough for the output's own recovery fee and dust.
+ * of 546, enough for the output's own recovery fee and dust, so the rounds
+ * pass hosts without the payments opt-in.
  */
-const CARRIER = 547_000n;
+const STAND_IN: PairShape = {
+	carrierMsat: 547_000n,
+	dustLimitSatoshis: 546n,
+	optIn: {}
+};
+/**
+ * The engine's own shape of the profile (#2187 H1b v1.2): both dust limits
+ * 354, so the engine's carrier of 355 sat, which pays no claim of its own,
+ * rounds at 1,000 sat/kw, and both wallets opted in, so a wallet coin pays
+ * each claim.
+ */
+const ENGINE: PairShape = {
+	carrierMsat: carrierMsat(354n),
+	dustLimitSatoshis: 354n,
+	terms: {
+		commitmentFeeratePerKw: 1000,
+		localDustLimitSatoshis: 354,
+		remoteDustLimitSatoshis: 354
+	},
+	optIn: PAYMENTS_OPT_IN
+};
 const { OUTGOING } = native.node.PaymentDirection;
 const { COMPLETED, FAILED, PENDING } = native.node.PaymentStatus;
 
@@ -119,10 +153,15 @@ const keyOf = (scalar: number): Buffer =>
  * add as the incoming context of the engine, each removal as an outcome
  * with allocations and no records or state. Each send passes the engine's
  * own form check, and a closed id is refused at admission until its
- * never-sent has returned.
+ * never-sent has returned. With `engineCarrier` the channel is in the
+ * engine's shape (`ENGINE`), else in the stand-in's (`STAND_IN`).
  */
-export const openProfilePair = async (): Promise<ProfilePair> => {
-	const world = await openUpdateWorld(false, 4);
+export const openProfilePair = async (
+	options: { engineCarrier?: boolean } = {}
+): Promise<ProfilePair> => {
+	const shape = options.engineCarrier ? ENGINE : STAND_IN;
+	const CARRIER = shape.carrierMsat;
+	const world = await openUpdateWorld(false, 4, shape.optIn);
 	const channelId = Buffer.from(world.opened.attempt, 'hex');
 	const scid = Buffer.alloc(8, 0x2b);
 	const form = assetPaymentForm();
@@ -166,7 +205,7 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 		nextLocalHtlcId: next[side] + BigInt(outbox[side].length),
 		localBalanceMsat: 10_000_000n,
 		remoteBalanceMsat: 10_000_000n,
-		dustLimitSatoshis: 546n,
+		dustLimitSatoshis: shape.dustLimitSatoshis,
 		shortChannelId: scid,
 		htlcs: [
 			...acked
@@ -367,6 +406,7 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 				state,
 				digest,
 				priorDigest: prior,
+				...(shape.terms && { terms: shape.terms }),
 				changes: (side): UpdateChange[] => [
 					...adds.map((htlc): UpdateChange => ({
 						kind: 'add',
