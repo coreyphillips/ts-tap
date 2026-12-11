@@ -46,8 +46,15 @@ import {
 	type AssetHtlcOutcome,
 	type UnmatchedOutcome,
 	type AssetPaymentCircuit,
-	type AssetPayments
+	type AssetPayments,
+	type PaymentChannelInfo,
+	type PaymentProfileInfo
 } from './lightning-payments';
+import {
+	profileChannelView,
+	profileDecimalDisplay,
+	type AssetProfileChannelView
+} from './lightning-profile-view';
 import {
 	SENT_PREFIX,
 	SentPayments,
@@ -415,6 +422,14 @@ export interface AssetChannelView {
 	 * nothing else; `error` has the library's own words.
 	 */
 	reasonCode?: AssetOpenEndedReason;
+	/**
+	 * `profile` for a channel of the private splice profile, listed only
+	 * with `dualFunding.assetSplicePayments`: its units are from the ledger
+	 * this wallet signed (`profileChannel`), free of HTLCs and pending adds,
+	 * and it takes at most one part of a payment. Absent on an overlay
+	 * channel.
+	 */
+	kind?: 'profile';
 }
 
 export interface AssetFundingQuote {
@@ -953,6 +968,8 @@ export class AssetLightningService {
 	private readonly releasing = new Map<string, Promise<unknown>>();
 	/** Channels a close was asked for here, until the engine says so itself. */
 	private readonly closing = new Set<string>();
+	/** The decimal display of each channel of the profile, once read from its issuance's meta. */
+	private readonly decimals = new Map<string, number>();
 	private readonly noted = new Set<string>();
 	private recoveryKnown?: Map<string, AssetChannelView['recovery']>;
 	private readonly now: () => bigint;
@@ -1536,7 +1553,7 @@ export class AssetLightningService {
 
 	/** The Bitcoin side of an open channel, as its view says it. */
 	private bitcoinOf(
-		info: IAuxiliaryChannelInfo
+		info: PaymentChannelInfo
 	): Pick<
 		AssetChannelView,
 		| 'carrierSatoshis'
@@ -1601,12 +1618,15 @@ export class AssetLightningService {
 	 * or awaits a reestablish that does not return it to the open state.
 	 */
 	private readiness(
-		info: IAuxiliaryChannelInfo,
+		info: PaymentChannelInfo,
 		connected: ReadonlySet<string>
 	): 'usable' | 'reconnecting' | undefined {
 		if (!connected.has(info.peerPubkey)) return undefined;
 		if (info.state === NORMAL) return 'usable';
-		if (info.state !== AWAITING_REESTABLISH) return undefined;
+		// A channel of the profile names no reestablish: it is counted only
+		// while it takes an add.
+		if (info.state !== AWAITING_REESTABLISH || info.kind === 'profile')
+			return undefined;
 		const returnsTo = this.node
 			.getRawChannel(info.channelId)
 			?.getFullState().preReestablishState;
@@ -3547,19 +3567,18 @@ export class AssetLightningService {
 		>();
 		/** By asset: the most one reconnecting channel would receive. */
 		const receiving = new Map<string, bigint>();
-		for (const info of this.payments.listChannels()) {
+		for (const info of this.payments.paymentChannels()) {
 			const readiness = this.readiness(info, connected);
 			if (!readiness) continue;
-			const data = decodeAssetFunding(info.channelData).channel;
-			const first = data.fundedAssets[0];
-			if (!first) continue;
-			const name = data.groupKey
-				? `group:${hex(data.groupKey)}`
-				: `asset:${hex(first.assetId)}`;
+			const named = this.assetOf(info);
+			if (!named) continue;
+			const name = named.groupKey
+				? `group:${hex(named.groupKey)}`
+				: `asset:${hex(named.assetId!)}`;
 			const limit: AssetPaymentLimit = limits.get(name) ?? {
-				...(data.groupKey
-					? { groupKey: Buffer.from(data.groupKey) }
-					: { assetId: Buffer.from(first.assetId) }),
+				...(named.groupKey
+					? { groupKey: Buffer.from(named.groupKey) }
+					: { assetId: Buffer.from(named.assetId!) }),
 				maxSend: 0n,
 				maxReceive: 0n,
 				pendingSend: 0n,
@@ -3655,8 +3674,123 @@ export class AssetLightningService {
 		this.write('last/' + hex(info.channelId), seen);
 	}
 
+	/**
+	 * What a channel is named by in the limits: its group, else its first
+	 * asset ID. None for a channel with no asset, such as one of the profile
+	 * whose ledger cannot be read.
+	 */
+	private assetOf(
+		info: PaymentChannelInfo
+	): { groupKey?: Buffer; assetId?: Buffer } | undefined {
+		if (info.kind === 'profile') {
+			const view = this.payments.profileReadOf(info)?.view;
+			if (!view || view.unreadable || !view.issuances.length) return undefined;
+			return view.groupKey
+				? { groupKey: view.groupKey }
+				: { assetId: view.issuances[0] };
+		}
+		const data = decodeAssetFunding(info.channelData).channel;
+		const first = data.fundedAssets[0];
+		if (!first) return undefined;
+		return data.groupKey
+			? { groupKey: data.groupKey }
+			: { assetId: first.assetId };
+	}
+
+	/**
+	 * The row of a channel of the private splice profile: open and held,
+	 * its funding the root's, and its units by issuance from its ledger,
+	 * this side's free units and the peer's. The dual opening keeps no flow
+	 * of the overlay's, so it has no open phase or funding records. One
+	 * whose ledger cannot be read shows no assets and no units. Its decimal
+	 * display is the issuance's meta's where the opening holds it, else 0.
+	 */
+	private profileRow(
+		info: PaymentProfileInfo,
+		status: 'pending' | 'complete' | undefined,
+		waiting: { recoveryWaitsUntil?: number }
+	): AssetChannelView {
+		const read = this.payments.profileReadOf(info);
+		const view = read && !read.view.unreadable ? read.view : undefined;
+		const root = view?.fundings[0];
+		const remote = (id: Buffer): bigint =>
+			view?.peer.find((item) => item.assetId.equals(id))?.units ?? 0n;
+		return {
+			pendingChannelId: Buffer.from(info.temporaryChannelId),
+			channelId: Buffer.from(info.channelId),
+			peer: unhex(info.peerPubkey),
+			initiator: read?.view.initiator ?? false,
+			phase: 'active',
+			engine: 'held',
+			signed: true,
+			committed: true,
+			confirmed: true,
+			// The txid as the funding's own `getId()` gives it, in display order.
+			...(root ? { fundingTxid: root.outpoint.split(':')[0] } : {}),
+			state: String(info.state),
+			fundingSatoshis: read?.rootSatoshis ?? 0n,
+			assets: (view?.free ?? []).map((item) => ({
+				assetId: Buffer.from(item.assetId),
+				amount: item.units + remote(item.assetId),
+				local: item.units,
+				remote: remote(item.assetId)
+			})),
+			...(view?.groupKey ? { groupKey: Buffer.from(view.groupKey) } : {}),
+			decimalDisplay: view?.issuances.length
+				? this.profileDecimals(info.channelId, view.issuances[0])
+				: 0,
+			localAssetBalance: info.localAssetBalance,
+			remoteAssetBalance: info.remoteAssetBalance,
+			reserved: view && info.state === NORMAL ? this.reserved(info) : 0n,
+			...(info.state === NORMAL ? this.bitcoinOf(info) : {}),
+			...(typeof info.undeliveredOutcomes === 'number' &&
+			info.undeliveredOutcomes > 0
+				? { undeliveredOutcomes: info.undeliveredOutcomes }
+				: {}),
+			recovery: this.recoveryOf(
+				status,
+				String(info.state),
+				info.localAssetBalance,
+				info.channelId
+			),
+			...waiting,
+			kind: 'profile'
+		};
+	}
+
+	/** The decimal display of a channel's issuance, from its meta, kept once found. */
+	private profileDecimals(channelId: Buffer, issuance: Buffer): number {
+		const key = hex(channelId);
+		let found = this.decimals.get(key);
+		if (found === undefined) {
+			found = profileDecimalDisplay(this.store, channelId, issuance);
+			if (found !== undefined) this.decimals.set(key, found);
+		}
+		return found ?? 0;
+	}
+
+	/**
+	 * The ledger of a channel of the private splice profile, as this wallet
+	 * signed it: every live funding's balances and HTLCs at its last secured
+	 * round, and what this side can send and receive by issuance. Undefined
+	 * when the node's info of the channel is no profile info, which it never
+	 * is without `dualFunding.assetSplicePayments`, or the store holds no
+	 * opening of it. A ledger that cannot be read comes back `unreadable`.
+	 */
+	profileChannel(channelId: Buffer): AssetProfileChannelView | undefined {
+		this.active();
+		const info = this.node.getAuxiliaryChannelInfo(channelId);
+		if (info?.kind !== 'profile') return undefined;
+		return profileChannelView(
+			this.store,
+			channelId,
+			info.htlcs ?? [],
+			(error) => this.options.onError?.(error)
+		);
+	}
+
 	/** Local units of quote reservations whose HTLC the channel does not hold yet. */
-	private reserved(info: IAuxiliaryChannelInfo): bigint {
+	private reserved(info: PaymentChannelInfo): bigint {
 		const scope = `${hex(info.channelId)}:${native.channel.HtlcDirection.OFFERED}:`;
 		let total = 0n;
 		for (const quote of this.payments.quotes.list())
@@ -3743,7 +3877,19 @@ export class AssetLightningService {
 		const ended = marked('unfunded/');
 		const funded = marked('funded/');
 		const held = new Set<string>();
-		for (const info of this.payments.listChannels()) {
+		for (const info of this.payments.paymentChannels()) {
+			if (info.kind === 'profile') {
+				listed.add(hex(info.temporaryChannelId));
+				held.add(hex(info.channelId));
+				views.push(
+					this.profileRow(
+						info,
+						statuses.get(hex(info.channelId)),
+						waiting(info.channelId)
+					)
+				);
+				continue;
+			}
 			const pending = hex(info.temporaryChannelId);
 			const flow = flows.get(pending);
 			const wallet = wallets.get(pending);

@@ -20,15 +20,30 @@ import {
 	type ICreateInvoiceResult,
 	type IInvoice,
 	type IPaymentInfo,
+	type IProfileChannelInfo,
 	type ITrackedOutput
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import { BeignetRfqTransport } from './lightning-transport';
 import { AssetChannelProvider, decodeAssetFunding } from './lightning-channel';
 import { SentPayments } from './lightning-sent';
+import {
+	readProfileChannel,
+	type ProfileChannelRead
+} from './lightning-profile-view';
 
 type Config = IAuxiliaryChannelConfig;
-type Info = IAuxiliaryChannelInfo;
+/**
+ * A channel of the private splice profile as the payment planners take it:
+ * the engine's info, its units summed from the ledger this wallet signed.
+ */
+export type PaymentProfileInfo = Omit<
+	IProfileChannelInfo,
+	'localAssetBalance' | 'remoteAssetBalance'
+> & { localAssetBalance: bigint; remoteAssetBalance: bigint };
+/** A channel a payment can take: an overlay channel, or one of the profile. */
+export type PaymentChannelInfo = IAuxiliaryChannelInfo | PaymentProfileInfo;
+type Info = PaymentChannelInfo;
 
 /**
  * The Bitcoin an asset HTLC carries on the wire: upstream's 354 satoshis,
@@ -892,6 +907,15 @@ export class AssetPayments {
 	private readonly retention: bigint;
 	/** The quotes an invoice is being made under in a call that has not returned. */
 	private readonly making = new Set<string>();
+
+	/**
+	 * The view each profile info was completed from, kept with the info for
+	 * the call that read it: one call reads each view once.
+	 */
+	private readonly profiles = new WeakMap<
+		object,
+		ProfileChannelRead | undefined
+	>();
 
 	constructor(private readonly options: AssetPaymentsOptions) {
 		this.now =
@@ -2832,6 +2856,19 @@ export class AssetPayments {
 
 	/** True when every asset funded into the channel is the one `specifier` names. */
 	matches(info: Info, specifier: rfq.AssetSpecifier): boolean {
+		// A channel of the profile carries an asset ID when that is its one
+		// issuance, and a group when its proposals named it: as the overlay
+		// reads its funded assets. One whose ledger cannot be read has no
+		// issuances, and no planner picks it.
+		if (info.kind === 'profile') {
+			const view = this.profileReadOf(info)?.view;
+			if (!view || view.unreadable || !view.issuances.length) return false;
+			return specifier.assetId
+				? view.issuances.length === 1 &&
+						view.issuances[0].equals(specifier.assetId)
+				: !!specifier.groupKey &&
+						view.groupKey?.equals(specifier.groupKey) === true;
+		}
 		const channel = decodeAssetFunding(info.channelData).channel;
 		return (
 			channel.fundedAssets.length > 0 &&
@@ -2850,11 +2887,11 @@ export class AssetPayments {
 	 * the private splice profile is left out: its units are in no channel
 	 * data, and no overlay reader can value it.
 	 */
-	listChannels(): Info[] {
+	listChannels(): IAuxiliaryChannelInfo[] {
 		return this.requireNode()
 			.listChannels()
 			.map((info) => this.overlayInfo(info.channelId))
-			.filter((info): info is Info => info !== undefined);
+			.filter((info): info is IAuxiliaryChannelInfo => info !== undefined);
 	}
 
 	/**
@@ -2862,9 +2899,72 @@ export class AssetPayments {
 	 * channel of the private splice profile, and any kind a later engine
 	 * names, read as no asset channel, as when the engine answers no info.
 	 */
-	overlayInfo(channelId: Buffer): Info | undefined {
+	overlayInfo(channelId: Buffer): IAuxiliaryChannelInfo | undefined {
 		const info = this.requireNode().getAuxiliaryChannelInfo(channelId);
 		return info?.kind === undefined ? info : undefined;
+	}
+
+	/**
+	 * Every channel a payment can take, in any state: the overlay's, as
+	 * `listChannels` gives them, and each channel of the private splice
+	 * profile with its units from the ledger this wallet signed. Forwards,
+	 * closes and the backstop stay with `listChannels`.
+	 */
+	paymentChannels(): Info[] {
+		return this.requireNode()
+			.listChannels()
+			.map((info) => this.paymentInfo(info.channelId))
+			.filter((info): info is Info => info !== undefined);
+	}
+
+	/**
+	 * The info of a channel a payment can take: an overlay channel's as
+	 * `overlayInfo` gives it, and a channel of the profile's completed from
+	 * its view, so that the overlay's planners take it unchanged:
+	 * `localAssetBalance` is the sum of its free units and
+	 * `remoteAssetBalance` of the peer's. One whose ledger cannot be read,
+	 * or whose opening the store does not hold, has both at 0. Undefined
+	 * for any other channel.
+	 */
+	paymentInfo(channelId: Buffer): Info | undefined {
+		const info = this.requireNode().getAuxiliaryChannelInfo(channelId);
+		if (info?.kind === undefined) return info;
+		if ((info.kind as string) !== 'profile') return undefined;
+		const read = this.readProfile(info);
+		const readable = read && !read.view.unreadable ? read.view : undefined;
+		const sum = (rows: readonly { units: bigint }[] = []): bigint =>
+			rows.reduce((total, row) => total + row.units, 0n);
+		const completed: PaymentProfileInfo = {
+			...info,
+			localAssetBalance: sum(readable?.free),
+			remoteAssetBalance: sum(readable?.peer)
+		};
+		this.profiles.set(completed, read);
+		return completed;
+	}
+
+	/** The view of a channel of the profile, read from the store with the HTLCs its info lists. */
+	private readProfile(
+		info: Pick<IProfileChannelInfo, 'channelId' | 'htlcs'>
+	): ProfileChannelRead | undefined {
+		return readProfileChannel(
+			this.options.store,
+			info.channelId,
+			info.htlcs ?? [],
+			(error) => this.options.onError?.(error)
+		);
+	}
+
+	/**
+	 * The view a profile info was completed from (`paymentInfo`), read now
+	 * for one that was not. Undefined for an overlay info, and when the
+	 * store holds no opening of the channel.
+	 */
+	profileReadOf(info: Info): ProfileChannelRead | undefined {
+		if (info.kind !== 'profile') return undefined;
+		if (!this.profiles.has(info))
+			this.profiles.set(info, this.readProfile(info));
+		return this.profiles.get(info);
 	}
 
 	/** The usable channel with `peer` for the asset that holds the most of it. */
@@ -3804,6 +3904,16 @@ export class AssetPayments {
 	 * when the channel's state does not say.
 	 */
 	private freeSlots(info: Info): number {
+		// Over a channel of the profile, the engine's own bound against every
+		// HTLC this node offered that its info lists, ledger and outbox, as
+		// the engine counts them. The peer's max_accepted_htlcs is not read
+		// (no raw Channel): admission refuses past it, nothing reserved.
+		if (info.kind === 'profile')
+			return Math.max(
+				0,
+				ENGINE_OFFERED_HTLCS -
+					info.htlcs.filter((htlc) => htlc.direction === 'offered').length
+			);
 		const state = this.node?.getRawChannel(info.channelId)?.getFullState();
 		const accepted = state?.remoteConfig?.maxAcceptedHtlcs;
 		if (!state || typeof accepted !== 'number') return 1;
@@ -3859,6 +3969,11 @@ export class AssetPayments {
 	 */
 	private carriersOf(info: Info): number {
 		const side = this.bitcoinSide(info);
+		// The engine gives no spendable bitcoin for a channel of the
+		// profile: one part, or none when its side holds less than one
+		// carrier, which can carry no add whatever the reserve and fee.
+		if (info.kind === 'profile')
+			return info.localBalanceMsat < side.carrierMsat ? 0 : 1;
 		if (side.spendableMsat === undefined) return 1;
 		if (side.spendableMsat < side.carrierMsat) return 0;
 		const feerate = this.commitmentFeerate(info);
@@ -4157,7 +4272,7 @@ export class AssetPayments {
 		const usable = ids
 			.map((id) => this.overlayInfo(id))
 			.filter(
-				(info): info is Info =>
+				(info): info is IAuxiliaryChannelInfo =>
 					!!info &&
 					info.state === native.channel.ChannelState.NORMAL &&
 					this.matches(info, params.asset)

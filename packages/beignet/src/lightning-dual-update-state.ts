@@ -77,36 +77,40 @@ function opening<T>(s: lightning.LightningStore, field: string): T {
 	if (!x) throw Error('Missing original asset channel record');
 	return unpack<T>(unbytes(x));
 }
-/** Select the authenticated funding inventory and the next still enforceable candidate on this device. */
-export function updateFunding(
+/** A channel's original opening on this device: its attempt and this side's plan. */
+export interface UpdateOpening {
+	attempt: string;
+	local: LocalPlan;
+}
+/** The opening of `channelId` this device enrolled, read from its pointer. */
+export function openingOf(
 	store: lightning.LightningStore,
-	r: UpdateRound
-): FundingInventory[] {
-	unhex(r.channelId, 32);
-	if (
-		!Buffer.isBuffer(r.digest) ||
-		r.digest.length !== 32 ||
-		typeof r.stateNumber !== 'bigint' ||
-		r.stateNumber < 1n ||
-		r.stateNumber >= 1n << 48n
-	)
-		throw Error('Invalid state update identity');
-	const pointer = stored<string>(store, 'channel/' + r.channelId);
+	channelId: string
+): UpdateOpening {
+	const pointer = stored<string>(store, 'channel/' + channelId);
 	if (!pointer) throw Error('Missing original opening');
 	const attempt = hex(unbytes(pointer)),
 		local = stored<LocalPlan>(store, 'local/' + attempt);
-	if (
-		!local ||
-		local.walletGeneration !== (r.walletGeneration ?? 4) ||
-		local.channelId !== r.channelId ||
-		(local.owner === 'initiator') !== r.localIsInitiator
-	)
+	if (!local)
 		throw Error(
 			'Update requires the original enrolled device and channel role'
 		);
+	return { attempt, local };
+}
+/**
+ * The fundings a round of `channelId` covers on this device: the root (the
+ * active splice's head or the opening) and each pending candidate of it
+ * whose Bitcoin witnesses are kept, root first. A splice not yet witnessed
+ * is not among them. This side is the plan's owner.
+ */
+export function liveFundings(
+	store: lightning.LightningStore,
+	channelId: string,
+	{ attempt, local }: UpdateOpening
+): { live: string[]; candidates: Map<string, FundingInventory> } {
 	const pair = opening<[Proposal, Proposal]>(store, 'paired/' + attempt),
-		mine = r.localIsInitiator ? 0 : 1;
-	const totals = (ps: Proposal[]) => {
+		mine = local.owner === 'initiator' ? 0 : 1;
+	const totals = (ps: Proposal[]): Balance[] => {
 		const ids = new Set(ps.flatMap((p) => p.assets.map((a) => a.id)));
 		return [...ids].sort().map((id) => ({
 			id,
@@ -128,8 +132,8 @@ export function updateFunding(
 		balances: totals([pair[mine], pair[1 - mine]])
 	};
 	const head =
-		spliceEvidence(store, 'active/' + r.channelId) &&
-		readSpliceRecord<ActiveSplice>(store, 'active/' + r.channelId);
+		spliceEvidence(store, 'active/' + channelId) &&
+		readSpliceRecord<ActiveSplice>(store, 'active/' + channelId);
 	if (head && head.reconciling)
 		throw Error('Funding reorganization is awaiting reconciliation');
 	const root = head ? head.outpoint : base.outpoint;
@@ -137,7 +141,7 @@ export function updateFunding(
 	candidates.set(base.outpoint, base);
 	const pointers = store.transaction((tx) =>
 		tx
-			.keys(spliceNamespace + 'exits/' + r.channelId + '/')
+			.keys(spliceNamespace + 'exits/' + channelId + '/')
 			.map((k) => JSON.parse(tx.get(k)!) as string)
 	);
 	const pending: string[] = [];
@@ -148,10 +152,7 @@ export function updateFunding(
 				prefix + 'exits'
 			);
 		const loc = readSpliceRecord<LocalSplice>(store, prefix + 'local');
-		if (
-			receipt.channelId !== r.channelId ||
-			loc.proposal.channelId !== r.channelId
-		)
+		if (receipt.channelId !== channelId || loc.proposal.channelId !== channelId)
 			throw Error('Splice update funding belongs to another channel');
 		const op =
 			receipt.candidate.fundingTxid + ':' + receipt.candidate.outputIndex;
@@ -201,7 +202,41 @@ export function updateFunding(
 		});
 		if (isPending) pending.push(op);
 	}
-	const live = new Set([root, ...pending]);
+	return { live: [...new Set([root, ...pending])], candidates };
+}
+/** Select the authenticated funding inventory and the next still enforceable candidate on this device. */
+export function updateFunding(
+	store: lightning.LightningStore,
+	r: UpdateRound
+): FundingInventory[] {
+	unhex(r.channelId, 32);
+	if (
+		!Buffer.isBuffer(r.digest) ||
+		r.digest.length !== 32 ||
+		typeof r.stateNumber !== 'bigint' ||
+		r.stateNumber < 1n ||
+		r.stateNumber >= 1n << 48n
+	)
+		throw Error('Invalid state update identity');
+	// Split in this order so that every throw keeps its place: the
+	// opening, its plan against the round, then the live fundings, which
+	// the profile's view reads the same way with no round.
+	const enrolled = openingOf(store, r.channelId),
+		local = enrolled.local;
+	if (
+		local.walletGeneration !== (r.walletGeneration ?? 4) ||
+		local.channelId !== r.channelId ||
+		(local.owner === 'initiator') !== r.localIsInitiator
+	)
+		throw Error(
+			'Update requires the original enrolled device and channel role'
+		);
+	const { live: fundings, candidates } = liveFundings(
+		store,
+		r.channelId,
+		enrolled
+	);
+	const live = new Set(fundings);
 	if (
 		live.size !== r.members.length ||
 		new Set(r.members.map((x) => x.outpoint)).size !== live.size

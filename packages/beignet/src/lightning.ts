@@ -66,6 +66,7 @@ export type {
 	FixedOutputFeeRefusal,
 	FixedOutputFeeStatus
 } from './lightning-engine';
+export type { AssetProfileChannelView } from './lightning-profile-view';
 export type { AssetRecoveryReport } from './lightning-recovery-service';
 export {
 	assetLightningBackup,
