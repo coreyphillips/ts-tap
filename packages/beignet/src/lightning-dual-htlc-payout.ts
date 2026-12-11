@@ -16,6 +16,7 @@ import { type UpdateScripts } from './lightning-dual-update-holder';
 import {
 	fundingFiles,
 	hex,
+	isP2wpkh,
 	ownedScript,
 	point
 } from './lightning-dual-funding-data';
@@ -32,6 +33,68 @@ const outpointMatches = (
 	index: number
 ): boolean =>
 	!!input && input.index === index && input.hash.equals(parent.getHash());
+
+/**
+ * A claim the engine's fee wallet pays: its coins follow the HTLC input as
+ * named, unsigned (the wallet signs them once the host returns), the carrier
+ * stays whole in output 0 and output 1 is the wallet's change. Coins and
+ * change are P2WPKH only: a P2TR coin could be one of the wallet's asset
+ * anchors, and a P2TR change would owe an exclusion proof this sweep never
+ * makes. The engine signs the HTLC input over every prevout's script and
+ * value, so a coin that is not as declared only makes the claim invalid.
+ */
+function sponsoredShape(
+	transaction: Transaction,
+	feeInputs: NonNullable<Context['feeInputs']>,
+	carrier: number
+): boolean {
+	if (
+		!Array.isArray(feeInputs) ||
+		!feeInputs.length ||
+		transaction.ins.length !== 1 + feeInputs.length ||
+		new Set(transaction.ins.map(point)).size !== transaction.ins.length ||
+		transaction.outs.length !== 2 ||
+		transaction.outs[0].value !== carrier ||
+		!isP2wpkh(transaction.outs[1].script)
+	)
+		return false;
+	let coins = 0n;
+	for (const [n, coin] of feeInputs.entries()) {
+		const input = transaction.ins[n + 1];
+		if (
+			!input.hash.equals(coin.hash) ||
+			input.index !== coin.index ||
+			input.sequence !== coin.sequence ||
+			input.script.length ||
+			input.witness.length ||
+			!isP2wpkh(coin.script) ||
+			typeof coin.value !== 'bigint' ||
+			coin.value <= 0n
+		)
+			return false;
+		coins += coin.value;
+	}
+	return BigInt(transaction.outs[1].value) < coins;
+}
+
+/**
+ * A kept payout of two inputs or more answers only the claim it was built
+ * for: the same inputs in order, the same outputs but output 0's script,
+ * which the host sets.
+ */
+const sameClaim = (saved: Transaction, given: Transaction): boolean =>
+	saved.ins.length === given.ins.length &&
+	saved.ins.every(
+		(input, n): boolean =>
+			point(input) === point(given.ins[n]) &&
+			input.sequence === given.ins[n].sequence
+	) &&
+	saved.outs.length === given.outs.length &&
+	saved.outs.every(
+		(output, n): boolean =>
+			output.value === given.outs[n].value &&
+			(n === 0 || output.script.equals(given.outs[n].script))
+	);
 
 function witnessSignature(
 	ctx: Context,
@@ -136,11 +199,19 @@ function coordinates(
 				commitment,
 				ctx.commitmentOutputIndex
 			)) ||
+		// The engine pays no child's fee from its wallet through the host.
+		(child && ctx.feeInputs !== undefined) ||
 		(!child &&
-			(transaction.ins.length !== 1 ||
-				transaction.outs.length !== 1 ||
-				transaction.outs[0].value < 330 ||
-				transaction.outs[0].value > parent.outs[ctx.outputIndex].value))
+			(ctx.feeInputs === undefined
+				? transaction.ins.length !== 1 ||
+					transaction.outs.length !== 1 ||
+					transaction.outs[0].value < 330 ||
+					transaction.outs[0].value > parent.outs[ctx.outputIndex].value
+				: !sponsoredShape(
+						transaction,
+						ctx.feeInputs,
+						parent.outs[ctx.outputIndex].value
+					)))
 	)
 		throw Error('Invalid HTLC recovery funding, input or output');
 	if (
@@ -355,13 +426,19 @@ export async function recoverHtlcPayout(
 		const saved = Transaction.fromHex(
 			(JSON.parse(held) as PendingPayout).transaction
 		);
+		// One kept payout an outpoint until the engine retires it. A one-input
+		// payout answers a claim of the outpoint with its sequence and locktime,
+		// whatever fee inputs it carries: the engine still accepts it.
 		if (
-			saved.ins.length !== 1 ||
 			!outpointMatches(saved.ins[0], parent, ctx.outputIndex) ||
 			saved.ins[0].sequence !== transaction.ins[0].sequence ||
-			saved.locktime !== transaction.locktime
+			saved.locktime !== transaction.locktime ||
+			(saved.ins.length !== 1 && !sameClaim(saved, transaction))
 		)
 			throw Error('Stored HTLC sweep differs from the observed spend');
+		// Its receipt stored the wallet's signatures; the engine has the wallet
+		// sign again over the payout it is handed.
+		for (let n = 1; n < saved.ins.length; n++) saved.setWitness(n, []);
 		return saved;
 	}
 	if (

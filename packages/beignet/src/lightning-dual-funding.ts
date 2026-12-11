@@ -821,6 +821,18 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		const owner = this.recoveryOwner(ctx.candidate.channelId);
 		return this.payouts.recoverHtlc(ctx, owner);
 	}
+	/**
+	 * The engine's coin for an HTLC claim is gone: the outpoint's kept payout
+	 * retires, and the next claim names new coins. No locator check: a channel
+	 * without one kept no payout, so this changes nothing there.
+	 */
+	async retireHtlcPayout(
+		channelId: string,
+		parentTxid: string,
+		outputIndex: number
+	): Promise<void> {
+		return this.payouts.retireHtlcPayout(channelId, parentTxid, outputIndex);
+	}
 
 	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null> {
 		const restored = this.store.transaction((tx) =>

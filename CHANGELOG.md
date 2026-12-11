@@ -5,6 +5,13 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, private splice profile: on an engine that pays an asset
+  HTLC claim with fee wallet coins, `recoverHtlc` accepts the coins and the
+  wallet's change, keeps one payout per HTLC output until the engine calls
+  the new `retireHtlcPayout`, and gives each payout its own proof receipt, so
+  a retired payout that confirms is still imported. On Beignet 0.45.1 and
+  0.46.x nothing changes: no claim carries fee inputs and nothing calls
+  `retireHtlcPayout`.
 - `@ts-tap/beignet` accepts `>=0.45.1 <0.47.0` as its peer. It is still
   built and tested on 0.45.1, the floor, and its tests also pass on
   Beignet 0.46.0. On 0.46.0 a wallet enrolled in the

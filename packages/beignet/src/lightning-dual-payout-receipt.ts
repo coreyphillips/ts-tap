@@ -3,6 +3,7 @@ import { asset, proof, tapgarden } from 'ts-tap';
 import type { DualRecoveryLocator } from './lightning-dual-backup';
 import {
 	hex,
+	isP2wpkh,
 	ownedScript,
 	point,
 	unbytes
@@ -17,12 +18,18 @@ import type { AssetLightningWallet } from './lightning-service';
 
 const maxRecoveryReceiptBytes = 32 * 1024 * 1024;
 
+/**
+ * The base key of an output's payouts (a balance payout or an HTLC claim),
+ * for a signed payout: one input and one output, or a claim the engine's fee
+ * wallet paid, every input signed and its change a P2WPKH output 1.
+ */
 export function payoutReceiptKey(
 	channelId: string,
 	parentTxid: string,
 	outputIndex: number,
 	payout: Transaction
 ): string {
+	const sponsored = payout.ins.length > 1;
 	if (
 		!/^[0-9a-f]{64}$/.test(channelId) ||
 		!/^[0-9a-f]{64}$/.test(parentTxid) ||
@@ -30,9 +37,10 @@ export function payoutReceiptKey(
 		outputIndex < 0 ||
 		outputIndex > 0xffffffff ||
 		payout.version !== 2 ||
-		payout.ins.length !== 1 ||
-		!payout.ins[0].witness.length ||
-		payout.outs.length !== 1 ||
+		!payout.ins.length ||
+		payout.ins.some((input): boolean => !input.witness.length) ||
+		payout.outs.length !== (sponsored ? 2 : 1) ||
+		(sponsored && !isP2wpkh(payout.outs[1].script)) ||
 		point(payout.ins[0]) !== parentTxid + ':' + outputIndex
 	)
 		throw Error('Recovery receipt differs from the signed terminal payout');
