@@ -215,6 +215,8 @@ export const withAssetEngine = (): (() => void) => {
 
 export interface FakeChannel {
 	info: {
+		/** Set on a channel of the private splice profile (`fakeProfileChannel`). */
+		kind?: 'profile';
 		channelId: Buffer;
 		temporaryChannelId: Buffer;
 		peerPubkey: string;
@@ -229,6 +231,37 @@ export interface FakeChannel {
 	};
 	state: Record<string, unknown>;
 }
+
+/**
+ * A channel of the private splice profile on the fake node, as the engine
+ * holds one for a host that declares the payments version: no raw
+ * `Channel` and no channel data. Its info lists the HTLCs in it with their
+ * allocations and host records, and moves with each send. Its units are in
+ * the host's own store (`profileStore` of the profile fixture), never here:
+ * the balances below are never listed.
+ */
+export const fakeProfileChannel = (
+	seed: number,
+	peer: string,
+	localBalanceMsat = 10_000_000n,
+	remoteBalanceMsat = 10_000_000n
+): FakeChannel => ({
+	info: {
+		kind: 'profile',
+		channelId: Buffer.alloc(32, seed),
+		temporaryChannelId: Buffer.alloc(32, seed),
+		peerPubkey: peer,
+		state: 'NORMAL',
+		channelData: Buffer.alloc(0),
+		localAssetBalance: 0n,
+		remoteAssetBalance: 0n,
+		nextLocalHtlcId: 0n,
+		localBalanceMsat,
+		remoteBalanceMsat,
+		dustLimitSatoshis: 354n
+	},
+	state: { htlcs: new Map<string, FakeHtlc>() }
+});
 
 /** A channel of the fake node, with the close key every test checks for. */
 export const fakeChannel = (
@@ -472,12 +505,18 @@ export interface FakeHtlc {
 	amountMsat: bigint;
 	auxiliaryAmount?: bigint;
 	customRecords: Map<bigint, Buffer>;
+	/** On a channel of the profile: its units by asset ID. */
+	allocations?: { assetId: string; units: bigint }[];
+	/** On a channel of the profile: the host record its add carried. */
+	hostRecord?: Buffer;
 }
 interface FakeAssetPayment {
 	expectedHtlcId?: bigint;
 	channelId: Buffer;
 	wireAmountMsat: bigint;
 	customRecords: Map<bigint, Buffer>;
+	allocations?: { assetId: string; units: bigint }[];
+	hostRecord?: Buffer;
 }
 
 /** An HTLC an asset payment went out as, as the fake engine lists it. */
@@ -647,6 +686,18 @@ export interface FakeNode {
 	/** Makes the engine put the HTLC out with other records than it was given. */
 	altersRecords?: (records: Map<bigint, Buffer>) => Map<bigint, Buffer>;
 	/**
+	 * Over a channel of the profile: makes the engine list the HTLC with
+	 * other allocations or another host record than it was given.
+	 */
+	altersProfile?: (given: {
+		allocations?: { assetId: string; units: bigint }[];
+		hostRecord?: Buffer;
+	}) => { allocations?: { assetId: string; units: bigint }[]; hostRecord?: Buffer };
+	/** Makes the info of a channel of the profile throw, as a store fault does. */
+	profileInfoThrows?: boolean;
+	/** Every call of `getAuxiliaryChannelInfo`, by channel ID in hex. */
+	infoReads?: string[];
+	/**
 	 * Ends an HTLC this node offered, as the engine does: its own record
 	 * first, then the provider is told, until the hook returns.
 	 */
@@ -727,6 +778,36 @@ export const fakeNode = (
 						?.state.htlcs as Map<string, FakeHtlc> | undefined
 				)?.has(`offered-${sent.htlcId}`) === true
 		);
+	/**
+	 * The info of a channel of the profile as the engine answers it: no
+	 * unit balances, its HTLCs listed with their allocations, and the host
+	 * record only when not empty. Throws for `profileInfoThrows`.
+	 */
+	const profileListing = (channel: FakeChannel): unknown => {
+		if (node.profileInfoThrows) throw new Error('disk');
+		const {
+			localAssetBalance: _local,
+			remoteAssetBalance: _remote,
+			...info
+		} = channel.info;
+		return {
+			...info,
+			shortChannelId: Buffer.from(info.channelId.subarray(0, 8)),
+			htlcs: [...(channel.state.htlcs as Map<string, FakeHtlc>).values()].map(
+				(htlc) => ({
+					htlcId: htlc.id,
+					direction: htlc.direction === OFFERED ? 'offered' : 'received',
+					paymentHash: htlc.paymentHash,
+					wireAmountMsat: htlc.amountMsat,
+					cltvExpiry: 0,
+					auxiliaryAmount: htlc.auxiliaryAmount ?? 0n,
+					customRecords: new Map(),
+					...(htlc.allocations ? { allocations: htlc.allocations } : {}),
+					...(htlc.hostRecord?.length ? { hostRecord: htlc.hostRecord } : {})
+				})
+			)
+		};
+	};
 	/** Puts an HTLC this node offers in its channel, with the records the engine gives it. */
 	const offer = (
 		channel: FakeChannel,
@@ -734,6 +815,30 @@ export const fakeNode = (
 		payment: FakeAssetPayment
 	): bigint => {
 		const id = channel.info.nextLocalHtlcId;
+		if (channel.info.kind === 'profile') {
+			// As the engine: the units and the record ride the add, and the
+			// HTLC carries no custom records.
+			const given = {
+				...(payment.allocations ? { allocations: payment.allocations } : {}),
+				...(payment.hostRecord?.length ? { hostRecord: payment.hostRecord } : {})
+			};
+			const listed = node.altersProfile?.(given) ?? given;
+			(channel.state.htlcs as Map<string, FakeHtlc>).set(`offered-${id}`, {
+				id,
+				direction: OFFERED,
+				state: HTLC.COMMITTED,
+				paymentHash,
+				amountMsat: payment.wireAmountMsat,
+				customRecords: new Map(),
+				auxiliaryAmount: (listed.allocations ?? []).reduce(
+					(sum, item) => sum + item.units,
+					0n
+				),
+				...listed
+			});
+			channel.info.nextLocalHtlcId = id + 1n;
+			return id;
+		}
 		const records = node.dropsRecords
 			? new Map<bigint, Buffer>()
 			: (node.altersRecords?.(new Map(payment.customRecords)) ??
@@ -1376,6 +1481,21 @@ export const fakeNode = (
 				else record.failureReason = more.failureReason ?? 'temporary';
 				endedAt.set(key, now());
 			}
+			if (channel.info.kind === 'profile') {
+				// As the engine: the outcome of a profile HTLC carries its
+				// allocations, and no custom records or channel state.
+				node.hooks?.onHtlcResolved?.({
+					htlcId,
+					direction: OFFERED,
+					paymentHash: entry.paymentHash,
+					auxiliaryAmount: entry.auxiliaryAmount ?? 0n,
+					...(entry.allocations ? { allocations: entry.allocations } : {}),
+					outcome,
+					peerPubkey: channel.info.peerPubkey,
+					channelId: channel.info.channelId
+				} as never);
+				return;
+			}
 			if (outcome === 'fulfilled') {
 				channel.info.localAssetBalance -= entry.auxiliaryAmount ?? 0n;
 				channel.info.remoteAssetBalance += entry.auxiliaryAmount ?? 0n;
@@ -1419,7 +1539,7 @@ export const fakeNode = (
 			// channel says it once a test gave it the figure.
 			const spendable = (found as { spendableMsat?: bigint } | undefined)
 				?.spendableMsat;
-			return found
+			return found && found.info.kind !== 'profile'
 				? {
 						getFullState: () => found.state,
 						getFundingPubkeys: () => undefined,
@@ -1432,10 +1552,16 @@ export const fakeNode = (
 		getPeerCustomRecords: (peer: string): Map<bigint, Buffer> =>
 			node.peers.find((item) => item.pubkey === peer)?.records ?? new Map(),
 		// As the engine: no asset view of an ordinary channel.
-		getAuxiliaryChannelInfo: (id: Buffer): unknown =>
-			node.channels.find(
+		getAuxiliaryChannelInfo: (id: Buffer): unknown => {
+			node.infoReads?.push(id.toString('hex'));
+			const profile = node.channels.find(
+				(c) => c.info.kind === 'profile' && c.info.channelId.equals(id)
+			);
+			if (profile) return profileListing(profile);
+			return node.channels.find(
 				(c) => c.info.channelId.equals(id) && c.state.auxiliaryState
-			)?.info,
+			)?.info;
+		},
 		getAuxiliaryHtlcMode: (peer: string): string => {
 			if (!node.peers.some((item) => item.pubkey === peer))
 				throw new Error('peer is not connected');
@@ -1502,7 +1628,11 @@ export const fakeNode = (
 									...(entry.auxiliaryAmount === undefined
 										? {}
 										: { auxiliaryAmount: entry.auxiliaryAmount }),
-									customRecords: new Map(entry.customRecords)
+									customRecords: new Map(entry.customRecords),
+									...(entry.allocations
+										? { allocations: entry.allocations }
+										: {}),
+									...(entry.hostRecord ? { hostRecord: entry.hostRecord } : {})
 								}
 							}
 						: {})
@@ -1895,7 +2025,7 @@ export const routesThrough = (
 		const channel = started.node.channels.find(
 			(item) =>
 				item.info.channelId.equals(channelId) &&
-				!!item.state.auxiliaryState &&
+				(!!item.state.auxiliaryState || item.info.kind === 'profile') &&
 				item.info.state === 'NORMAL'
 		);
 		if (!channel) return null;

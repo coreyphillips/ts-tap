@@ -1,6 +1,6 @@
 import * as native from 'beignet/lightning';
 import { expect } from 'chai';
-import { lightning, rfq } from 'ts-tap';
+import { lightning, proof, rfq } from 'ts-tap';
 import { lightningStore, NOMINAL_ASSET_RATE } from '../src/lightning';
 import type {
 	IAuxiliaryChannelConfig,
@@ -10,7 +10,9 @@ import type {
 import { AssetPayments } from '../src/lightning-payments';
 import {
 	fakeBackend,
+	FUNDED,
 	FUNDED_ASSET,
+	GROUP,
 	innards,
 	KEY,
 	payable,
@@ -20,8 +22,12 @@ import {
 	withAssetEngine
 } from './lightning-fakes';
 import {
+	checkAnsweredRun,
+	GROUP_X,
+	GROUP_Y,
 	overlayOutcomes,
 	PROFILE,
+	profileChannelWith,
 	withProfileChannel
 } from './lightning-profile-fixture';
 
@@ -34,8 +40,8 @@ const HASH = Buffer.alloc(32, 4);
 const UNKNOWN = Buffer.alloc(32, 5);
 /** The engine's units of a profile HTLC, by issuance. */
 const allocations = [{ assetId: FUNDED_ASSET.toString('hex'), units: 25n }];
-const T5 =
-	'this wallet takes no asset payment over a channel of the private splice profile yet';
+const T12 =
+	'an HTLC of the private splice profile carries its units in allocations';
 const T6 =
 	'this node forwards no payment over a channel of the private splice profile yet';
 const { RECEIVED } = native.channel.HtlcDirection;
@@ -149,10 +155,16 @@ describe('a channel of the private splice profile beside the overlay', () => {
 		);
 	});
 
-	it('K1: leaves a profile channel whose info the engine answers out of every overlay entry point, each giving what it gives with that info undefined', async () => {
-		expect(await overlayOutcomes('answered')).to.deep.equal(
-			await overlayOutcomes('undefined')
+	it("K1: shows a profile channel whose info the engine answers and whose ledger the store does not hold as a channel of no units, refused by ID with T10, closes and resumes as with that info undefined, and shows the units of one whose ledger it holds", async () => {
+		const left = await overlayOutcomes('undefined');
+		checkAnsweredRun(await overlayOutcomes('answered'), left);
+		const stored = await overlayOutcomes('stored');
+		expect(stored[0]).to.match(
+			/"channelId":"(77){32}".*"localAssetBalance":"40n","remoteAssetBalance":"60n".*"kind":"profile"/
 		);
+		expect(stored[1]).to.not.equal(left[1]);
+		expect(stored[10]).to.equal(left[10]);
+		expect(stored[11]).to.equal(left[11]);
 	});
 
 	it("K2: answers an overlay channel's info as the node gives it, and none for a channel of the profile or of any kind this wallet does not know", () => {
@@ -224,19 +236,16 @@ describe('a channel of the private splice profile beside the overlay', () => {
 			]);
 		});
 
-	it('V1: refuses a profile HTLC, one with no channel state or one with allocations, with ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED before any read or reservation, and values an overlay HTLC as before', () => {
+	it('V1: refuses an HTLC with no channel state and no allocations with T12 before any read or reservation, and values an overlay HTLC as before', () => {
 		const made = payments();
 		const value = made.payments.hooks.valueIncomingHtlc!;
-		const profile = [
-			incoming({ state: undefined }),
-			incoming({ allocations, hostRecord: Buffer.alloc(32, 1) })
-		];
+		const profile = [incoming({ state: undefined })];
 		const rows = new Map(made.backend.rows);
 		for (const context of profile)
 			for (const paymentHash of [HASH, UNKNOWN])
 				expect(thrown(() => value({ ...context, paymentHash }))).to.include({
-					code: 'ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED',
-					message: 'ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED: ' + T5
+					code: 'ERR_BEIGNET_LN_PAYMENT',
+					message: 'ERR_BEIGNET_LN_PAYMENT: ' + T12
 				});
 		expect(made.backend.rows).to.deep.equal(rows);
 		expect(made.payments.quotes.get(KEY, QUOTE)!.reservations).to.deep.equal(
@@ -256,12 +265,12 @@ describe('a channel of the private splice profile beside the overlay', () => {
 		expect(thrown(() => value(incoming())).message).to.equal(
 			'ERR_BEIGNET_LN_PAYMENT: an asset invoice is paid with its asset, never with Bitcoin'
 		);
-		// With the store unreadable, the profile HTLC is still refused by
-		// name, and the overlay's reaches the store.
+		// With the store unreadable, the HTLC is still refused by name, and
+		// the overlay's reaches the store.
 		made.backend.broken = 'get';
 		for (const context of profile)
 			expect(thrown(() => value(context)).message).to.equal(
-				'ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED: ' + T5
+				'ERR_BEIGNET_LN_PAYMENT: ' + T12
 			);
 		expect(thrown(() => value(incoming())).message).to.equal(
 			"ERR_LIGHTNING_STORAGE: the node's storage refused a read"
@@ -336,5 +345,178 @@ describe('a channel of the private splice profile beside the overlay', () => {
 			thrown(() => made.payments.prepareForward(request({}))).message
 		).to.equal('quote store read');
 		expect(reads[0]).to.equal('findByScid');
+	});
+	it("N2: with the profile channel's info undefined, lists the payment channels as the overlay's and reads no profile view", () => {
+		const made = startedService();
+		payable(made, 25n);
+		withProfileChannel(made, false);
+		const own = innards(made.service).payments as unknown as AssetPayments;
+		expect(own.paymentChannels()).to.deep.equal(own.listChannels());
+		expect(made.service.profileChannel(PROFILE)).to.equal(undefined);
+	});
+
+	it("N2: with the profile channel's info undefined, takes an overlay payment, read-back and outcome as before, and reads no info for an overlay never-sent or refresh", async () => {
+		const made = startedService();
+		const paying = payable(made, 25n);
+		quotingPeer(made);
+		withProfileChannel(made, false);
+		const own = innards(made.service).payments as unknown as AssetPayments;
+		await paying.pay();
+		const channel = paying.channel;
+		const book = (): unknown =>
+			new lightning.QuoteBook(made.store, { now: (): bigint => made.clock.now })
+				.list()
+				.flatMap((quote) => quote.reservations.map((r) => r.state));
+		expect(book()).to.deep.equal(['reserved']);
+		made.node.endHtlc(channel, 0n, 'fulfilled', { preimage: paying.preimage });
+		for (let i = 0; i < 5; i++) await tick();
+		expect(book()).to.deep.equal(['settled']);
+		expect(made.service.unmatchedOutcomes()).to.deep.equal([]);
+		// An overlay never-sent and a refresh read no channel info.
+		let reads = 0;
+		const read = made.node.getAuxiliaryChannelInfo as (id: Buffer) => unknown;
+		made.node.getAuxiliaryChannelInfo = (id: Buffer): unknown => {
+			reads++;
+			return read(id);
+		};
+		(made.host.attachment.auxiliaryChannels as IAuxiliaryChannelConfig)
+			.onHtlcResolved!({
+			htlcId: 3n,
+			direction: native.channel.HtlcDirection.OFFERED,
+			paymentHash: UNKNOWN,
+			auxiliaryAmount: 0n,
+			outcome: 'never-sent',
+			state: channel.state,
+			peerPubkey: PEER,
+			channelId: channel.info.channelId
+		} as never);
+		own.sent.put(UNKNOWN, {
+			assetAmount: '25',
+			channelId: channel.info.channelId.toString('hex'),
+			at: '1000',
+			status: 'pending',
+			handedOver: true,
+			htlcId: '3'
+		});
+		own.sent.refresh(UNKNOWN, made.node as never);
+		expect(reads).to.equal(0);
+	});
+
+	it("A1: lists a channel of the profile in channels() with its units from the ledger by issuance, its funding, its asset's decimal display from the issuance's meta, recovery none and kind profile", () => {
+		const made = startedService();
+		const meta = proof.encodeFile(
+			proof.newFile(proof.FileVersion.V0, [
+				{
+					...FUNDED,
+					metaReveal: {
+						type: 0,
+						data: Buffer.from('meta'),
+						decimalDisplay: 2,
+						universeCommitments: false,
+						unknownOddTypes: []
+					}
+				}
+			])
+		);
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }],
+			histories: [meta]
+		});
+		const id = channel.info.channelId;
+		const row = made.service.channels().find((view) => view.channelId?.equals(id))!;
+		const { fundingTxid, ...rest } = row;
+		expect(fundingTxid).to.match(/^[0-9a-f]{64}$/);
+		expect(rest).to.deep.equal({
+			pendingChannelId: id,
+			channelId: id,
+			peer: KEY,
+			initiator: true,
+			phase: 'active',
+			engine: 'held',
+			signed: true,
+			committed: true,
+			confirmed: true,
+			state: 'NORMAL',
+			fundingSatoshis: 100_000n,
+			assets: [{ assetId: FUNDED_ASSET, amount: 100n, local: 40n, remote: 60n }],
+			decimalDisplay: 2,
+			localAssetBalance: 40n,
+			remoteAssetBalance: 60n,
+			reserved: 0n,
+			carrierSatoshis: 355n,
+			recovery: 'none',
+			kind: 'profile'
+		});
+		// A grouped channel names its group; with no meta held, no decimals.
+		const grouped = startedService();
+		profileChannelWith(grouped, {
+			assets: [
+				{ assetId: GROUP_X, local: 10n, peer: 5n },
+				{ assetId: GROUP_Y, local: 30n, peer: 5n }
+			],
+			group: GROUP
+		});
+		const both = grouped.service.channels()[0];
+		expect(both).to.include({ decimalDisplay: 0, localAssetBalance: 40n });
+		expect(both.groupKey).to.deep.equal(GROUP);
+		expect(both.assets.map((item) => item.assetId)).to.deep.equal([GROUP_X, GROUP_Y]);
+	});
+
+	it('A2: counts a channel of the profile in paymentLimits, named by its asset or group, and leaves out of maxSend one whose side holds less bitcoin than one carrier', () => {
+		const made = startedService();
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }]
+		});
+		expect(made.service.paymentLimits()).to.deep.equal([
+			{
+				assetId: FUNDED_ASSET,
+				maxSend: 40n,
+				maxReceive: 60n,
+				pendingSend: 0n,
+				pendingReceive: 0n,
+				sendChannelId: channel.info.channelId,
+				sendPeer: KEY,
+				receiveChannelId: channel.info.channelId
+			}
+		]);
+		const grouped = startedService();
+		profileChannelWith(grouped, {
+			assets: [
+				{ assetId: GROUP_X, local: 10n, peer: 5n },
+				{ assetId: GROUP_Y, local: 30n, peer: 5n }
+			],
+			group: GROUP
+		});
+		expect(grouped.service.paymentLimits()[0]).to.include({
+			maxSend: 40n,
+			maxReceive: 10n
+		});
+		expect(grouped.service.paymentLimits()[0].groupKey).to.deep.equal(GROUP);
+		const poor = startedService();
+		profileChannelWith(poor, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }],
+			localBalanceMsat: 354_999n
+		});
+		expect(poor.service.paymentLimits()[0]).to.include({ maxSend: 0n, maxReceive: 60n });
+	});
+
+	it('A3: shows a channel of the profile whose ledger cannot be read with no units, in channels() and nowhere in paymentLimits, and neither read throws', () => {
+		const made = startedService();
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }]
+		});
+		for (const key of [...made.backend.rows.keys()])
+			if (key.includes('/dual-opening/v1/final/')) made.backend.rows.delete(key);
+		const row = made.service.channels()[0];
+		expect(row).to.include({
+			localAssetBalance: 0n,
+			remoteAssetBalance: 0n,
+			reserved: 0n,
+			kind: 'profile'
+		});
+		expect(row.channelId).to.deep.equal(channel.info.channelId);
+		expect(row.assets).to.deep.equal([]);
+		expect(row).to.not.have.property('groupKey');
+		expect(made.service.paymentLimits()).to.deep.equal([]);
 	});
 });

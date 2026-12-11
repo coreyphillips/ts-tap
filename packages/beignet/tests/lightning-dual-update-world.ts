@@ -199,6 +199,239 @@ export interface UpdateWorldOptions {
 	beforeMembers?: (world: UpdateWorldState) => void | Promise<void>;
 }
 
+/** The two devices of the joint wallet update world, its channel opened and confirmed. */
+export interface UpdateWorld {
+	opened: Awaited<ReturnType<typeof openingFixture>>;
+	devices: Awaited<
+		ReturnType<Awaited<ReturnType<typeof openingFixture>>['device']>
+	>[];
+	wallets: DualFundingWallet[];
+	/** The opening's funding transaction, which each member spends. */
+	tx: Transaction;
+	outpoint: string;
+}
+
+/**
+ * Opens the world's channel on two devices of `generation`: the initiator
+ * at index 0. A splice withdraws 10 of the first asset from the splice's
+ * initiator, none with `bitcoinOnly`. Close its wallets when done.
+ */
+export async function openUpdateWorld(
+	bitcoinOnly: boolean,
+	generation: 4 | 5
+): Promise<UpdateWorld> {
+	const debitSats = bitcoinOnly ? 250n : 1250n;
+	const opened = await openingFixture({
+		fundingInternalKey: fundingInternal(ids),
+		fundingValue: 50000n,
+		trees: (holder, i) => {
+			const leaf = trees(holder)[i];
+			return {
+				internalKey: normalized(leaf.controlBlock.subarray(1, 33)),
+				nonAssetLeaves: [leaf]
+			};
+		}
+	});
+	const ds = await Promise.all([
+		opened.device(0, generation),
+		opened.device(1, generation)
+	]);
+	await Promise.all(ds.map((d) => d.importConfirmed(true)));
+	const wallets = ds.map(
+		(d) =>
+			new DualFundingWallet(
+				d.wallet,
+				d.store,
+				{
+					contribution: () => undefined,
+					selectContribution: async () => {
+						throw Error('Unexpected opening');
+					},
+					selectSplice: async (c) =>
+						c.role === 'initiator'
+							? {
+									assets: bitcoinOnly
+										? []
+										: [{ assetId: opened.idA, delta: -10n }],
+									relativeSatoshis: -debitSats,
+									maximumFeeSats: 250n
+								}
+							: { assets: [], relativeSatoshis: 0n, maximumFeeSats: 0n }
+				},
+				{
+					fetchProvenance: async () => {
+						throw Error('Unexpected external history');
+					},
+					groupProofResolver: async () =>
+						proof.encodeFile(opened.verification.groupProofs![0])
+				}
+			)
+	);
+	const tx = Transaction.fromBuffer(proof.encodeTx(opened.result.transaction));
+	return { opened, devices: ds, wallets, tx, outpoint: tx.getId() + ':0' };
+}
+
+/**
+ * Side `i`'s round at `state` over the opening's funding: `changes` and,
+ * after them, `htlcs`, in that side's terms.
+ */
+export function buildRound(
+	world: UpdateWorld,
+	i: number,
+	round: {
+		state: number;
+		digest: Buffer;
+		priorDigest?: Buffer;
+		changes: UpdateChange[];
+		htlcs: UpdateHtlc[];
+		walletGeneration?: 5;
+	}
+): UpdateRound {
+	const { opened, devices: ds, tx, outpoint } = world;
+	const { state, htlcs } = round;
+	const raw = unpack<{ proofs: string }>(
+		unbytes(stored<string>(ds[i].store, 'final/' + opened.attempt)!)
+	);
+	return {
+		channelId: opened.attempt,
+		...(round.walletGeneration && { walletGeneration: round.walletGeneration }),
+		localIsInitiator: !i,
+		stateNumber: BigInt(state),
+		digest: round.digest,
+		priorDigest: round.priorDigest,
+		changes: round.changes,
+		terms: {
+			localBasepoints: base(i),
+			remoteBasepoints: base(1 - i),
+			commitmentFeeratePerKw: 250,
+			localToSelfDelay: 12,
+			localDustLimitSatoshis: 546,
+			remoteDustLimitSatoshis: 546,
+			remoteToSelfDelay: 12
+		},
+		members: [
+			{
+				outpoint,
+				funding: {
+					fundingTxHex: tx.toHex(),
+					fundingOutputIndex: 0,
+					localFundingPubkey: hex(pub(ids[i])),
+					remoteFundingPubkey: hex(pub(ids[1 - i])),
+					localFundingKeyIndex: 1
+				},
+				fundingRoot: opened.result.fundingRoot,
+				fundingProofs: unbytes(raw.proofs),
+				local: view(i, i, state, tx, htlcs),
+				remote: view(i, 1 - i, state, tx, htlcs)
+			}
+		]
+	};
+}
+
+/** Side `i`'s signer of the HTLC transactions of a round over `outpoint`. */
+export const htlcSigner = (i: number, outpoint: string) => ({
+	signHtlc: (hash: Buffer, p: Buffer, b: Buffer, op: string) => {
+		assert.equal(op, outpoint);
+		assert.deepEqual(b, bp(i).htlcBasepoint);
+		const key = ecc.privateAdd(
+			secret(65 + i),
+			encoding.sha256(Buffer.concat([p, b]))
+		)!;
+		return Buffer.from(ecc.signSchnorr(hash, key));
+	}
+});
+
+/**
+ * The commitment of `side` a member's evidence proves, with the asset
+ * outputs its proofs anchor: the local one signed over the funding.
+ */
+export function exactCommitment(
+	world: UpdateWorld,
+	m: UpdateRound['members'][number],
+	side: 'local' | 'remote',
+	proofs: MemberEvidence['local']
+) {
+	const { opened, tx } = world;
+	const v = PeerTransaction.fromHex(m[side].tx.toHex()),
+		c = tapchannelmsg.decodeCommitment(proofs.proofs);
+	const parent = c.localAssets[0].proof.anchorTx;
+	assert.deepEqual(parent.txIn[0].sequence, v.ins[0].sequence);
+	v.outs = parent.txOut.map((o) => ({
+		script: o.pkScript,
+		value: Number(o.value)
+	}));
+	if (side === 'local') {
+		const hash = v.hashForWitnessV1(0, [tx.outs[0].script], [tx.outs[0].value], 0);
+		v.setWitness(0, [
+			Buffer.from(
+				ecc.signSchnorr(hash, fundingPrivateKey(ids, opened.result.fundingRoot))
+			)
+		]);
+	}
+	return v;
+}
+
+/**
+ * One version 2 round of the world's channel, through both devices'
+ * members in the world's order: each side's check, both sides' view
+ * signatures, HTLC signatures and verification, then for side 0 and then
+ * side 1 its peer's view retained and its own secured. `afterRetain` runs
+ * once a side has secured the round, before the other side retains.
+ */
+export async function runRound(
+	world: UpdateWorld,
+	round: {
+		state: number;
+		digest: Buffer;
+		priorDigest?: Buffer;
+		changes: (i: number) => UpdateChange[];
+		htlcs: (i: number) => UpdateHtlc[];
+	},
+	afterRetain?: (i: number) => void
+): Promise<UpdateRound[]> {
+	const { wallets, outpoint } = world;
+	const rounds = [0, 1].map((i) =>
+		buildRound(world, i, {
+			...round,
+			changes: round.changes(i),
+			htlcs: round.htlcs(i)
+		})
+	);
+	for (const [i, w] of wallets.entries()) w.checkAssetUpdate(rounds[i]);
+	const shares = pair(
+		await Promise.all(wallets.map((w, i) => w.signAssetUpdateViews(rounds[i])))
+	);
+	const children = pair(
+		await Promise.all(
+			wallets.map((w, i) =>
+				w.signAssetUpdateHtlcs(rounds[i], shares, htlcSigner(i, outpoint))
+			)
+		)
+	);
+	const evidence = await Promise.all(
+		wallets.map((w, i) => w.verifyAssetUpdateViews(rounds[i], shares, children))
+	);
+	for (const i of [0, 1]) {
+		const m = rounds[i].members[0],
+			e = evidence[i][0];
+		const remote = exactCommitment(world, m, 'remote', e.remote);
+		await wallets[i].retainAssetUpdatePeerViews(rounds[i], [
+			{ outpoint, remote, remoteEvidence: e.remote }
+		]);
+		await wallets[i].retainAssetUpdateViews(rounds[i], [
+			{
+				outpoint,
+				local: exactCommitment(world, m, 'local', e.local),
+				remote,
+				localEvidence: e.local,
+				remoteEvidence: e.remote
+			}
+		]);
+		afterRetain?.(i);
+	}
+	return rounds;
+}
+
 /**
  * The joint wallet update world of lightning-dual-update.test.ts. With
  * `recoveryIndex` it recovers a confirmed HTLC through its presigned child
@@ -220,61 +453,13 @@ export async function exerciseUpdate(
 		return this.skip();
 	const debitSats = bitcoinOnly ? 250n : 1250n;
 	if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
-	const opened = await openingFixture({
-		fundingInternalKey: fundingInternal(ids),
-		fundingValue: 50000n,
-		trees: (holder, i) => {
-			const leaf = trees(holder)[i];
-			return {
-				internalKey: normalized(leaf.controlBlock.subarray(1, 33)),
-				nonAssetLeaves: [leaf]
-			};
-		}
-	});
 	const generation = recovery ? 5 : 4;
-	const ds = await Promise.all([
-		opened.device(0, generation),
-		opened.device(1, generation)
-	]);
-	await Promise.all(ds.map((d) => d.importConfirmed(true)));
-	const providers = () =>
-		ds.map(
-			(d) =>
-				new DualFundingWallet(
-					d.wallet,
-					d.store,
-					{
-						contribution: () => undefined,
-						selectContribution: async () => {
-							throw Error('Unexpected opening');
-						},
-						selectSplice: async (c) =>
-							c.role === 'initiator'
-								? {
-										assets: bitcoinOnly
-											? []
-											: [{ assetId: opened.idA, delta: -10n }],
-										relativeSatoshis: -debitSats,
-										maximumFeeSats: 250n
-									}
-								: { assets: [], relativeSatoshis: 0n, maximumFeeSats: 0n }
-					},
-					{
-						fetchProvenance: async () => {
-							throw Error('Unexpected external history');
-						},
-						groupProofResolver: async () =>
-							proof.encodeFile(opened.verification.groupProofs![0])
-					}
-				)
-		);
-	const wallets = providers(),
-		tx = Transaction.fromBuffer(proof.encodeTx(opened.result.transaction)),
-		outpoint = tx.getId() + ':0';
+	const world = await openUpdateWorld(bitcoinOnly, generation);
+	const { opened, devices: ds, wallets, tx, outpoint } = world;
 	try {
 		for (const state of recovery ? [1] : [1, 2, 3]) {
 			const digest = Buffer.alloc(32, 90 + state);
-			const rounds = ds.map((d, i): UpdateRound => {
+			const rounds = ds.map((_d, i): UpdateRound => {
 				const A = makeHtlc(0, i, 0n, [
 						{ assetId: hex(opened.idA), units: 70n }
 					]),
@@ -328,55 +513,16 @@ export async function exerciseUpdate(
 											}
 								]
 							: [{ kind: 'add', htlc: D }];
-				const raw = unpack<{ proofs: string }>(
-					unbytes(stored<string>(d.store, 'final/' + opened.attempt)!)
-				);
-				return {
-					channelId: opened.attempt,
-					...(recovery && { walletGeneration: 5 as const }),
-					localIsInitiator: !i,
-					stateNumber: BigInt(state),
+				return buildRound(world, i, {
+					state,
 					digest,
 					priorDigest: state === 1 ? undefined : Buffer.alloc(32, 89 + state),
 					changes,
-					terms: {
-						localBasepoints: base(i),
-						remoteBasepoints: base(1 - i),
-						commitmentFeeratePerKw: 250,
-						localToSelfDelay: 12,
-						localDustLimitSatoshis: 546,
-						remoteDustLimitSatoshis: 546,
-						remoteToSelfDelay: 12
-					},
-					members: [
-						{
-							outpoint,
-							funding: {
-								fundingTxHex: tx.toHex(),
-								fundingOutputIndex: 0,
-								localFundingPubkey: hex(pub(ids[i])),
-								remoteFundingPubkey: hex(pub(ids[1 - i])),
-								localFundingKeyIndex: 1
-							},
-							fundingRoot: opened.result.fundingRoot,
-							fundingProofs: unbytes(raw.proofs),
-							local: view(i, i, state, tx, htlcs),
-							remote: view(i, 1 - i, state, tx, htlcs)
-						}
-					]
-				};
+					htlcs,
+					...(recovery && { walletGeneration: 5 as const })
+				});
 			});
-			const signer = (i: number) => ({
-				signHtlc: (hash: Buffer, p: Buffer, b: Buffer, op: string) => {
-					assert.equal(op, outpoint);
-					assert.deepEqual(b, bp(i).htlcBasepoint);
-					const key = ecc.privateAdd(
-						secret(65 + i),
-						encoding.sha256(Buffer.concat([p, b]))
-					)!;
-					return Buffer.from(ecc.signSchnorr(hash, key));
-				}
-			});
+			const signer = (i: number) => htlcSigner(i, outpoint);
 			if (version2)
 				for (const [i, w] of wallets.entries()) {
 					// The check writes nothing, on a round it passes too.
@@ -436,36 +582,10 @@ export async function exerciseUpdate(
 						state === 1 ? [1, 1, 0] : state === 2 ? [0] : [0, 2]
 					);
 				}
-				function exact(
+				const exact = (
 					side: 'local' | 'remote',
 					proofs: MemberEvidence['local']
-				) {
-					const v = PeerTransaction.fromHex(m[side].tx.toHex()),
-						c = tapchannelmsg.decodeCommitment(proofs.proofs);
-					const parent = c.localAssets[0].proof.anchorTx;
-					assert.deepEqual(parent.txIn[0].sequence, v.ins[0].sequence);
-					v.outs = parent.txOut.map((o) => ({
-						script: o.pkScript,
-						value: Number(o.value)
-					}));
-					if (side === 'local') {
-						const hash = v.hashForWitnessV1(
-							0,
-							[tx.outs[0].script],
-							[tx.outs[0].value],
-							0
-						);
-						v.setWitness(0, [
-							Buffer.from(
-								ecc.signSchnorr(
-									hash,
-									fundingPrivateKey(ids, opened.result.fundingRoot)
-								)
-							)
-						]);
-					}
-					return v;
-				}
+				): Transaction => exactCommitment(world, m, side, proofs);
 				const saved = {
 					outpoint,
 					local: exact('local', e.local),
