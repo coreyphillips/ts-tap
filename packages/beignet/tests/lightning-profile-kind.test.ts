@@ -263,7 +263,9 @@ describe('a channel of the private splice profile beside the overlay', () => {
 			expect(thrown(() => value(context)).message).to.equal(
 				'ERR_BEIGNET_LN_PAYMENT_UNSUPPORTED: ' + T5
 			);
-		expect(thrown(() => value(incoming())).message).to.equal('disk');
+		expect(thrown(() => value(incoming())).message).to.equal(
+			"ERR_LIGHTNING_STORAGE: the node's storage refused a read"
+		);
 	});
 
 	it('F1: refuses a forward with a leg over a channel of the profile, in, out or both, with ERR_BEIGNET_LN_PAYMENT before any quote is read', () => {

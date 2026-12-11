@@ -212,8 +212,8 @@ async function first(world: UpdateWorldState): Promise<void> {
 	);
 	await tick();
 	try {
-		for (const w of world.wallets)
-			assert.equal(w.checkAssetUpdate(r0), undefined);
+		for (const [i, w] of world.wallets.entries())
+			assert.equal(w.checkAssetUpdate(world.rounds[i]), undefined);
 	} finally {
 		release();
 		await held;
@@ -284,7 +284,7 @@ function second(world: UpdateWorldState): void {
 		unbytes(JSON.parse(kept) as string)
 	);
 	record.members[0].fundingRoot = '00'.repeat(32);
-	store.transaction((tx) => tx.set(key, JSON.stringify(bytes(pack(record)))));
+	store.transaction((tx) => tx.put(key, JSON.stringify(bytes(pack(record)))));
 	try {
 		assert.throws(
 			() => world.wallets[0].checkAssetUpdate(r0),
@@ -293,7 +293,7 @@ function second(world: UpdateWorldState): void {
 				'Secured predecessor belongs to another funding generation'
 		);
 	} finally {
-		store.transaction((tx) => tx.set(key, kept));
+		store.transaction((tx) => tx.put(key, kept));
 	}
 }
 

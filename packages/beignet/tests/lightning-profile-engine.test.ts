@@ -201,11 +201,16 @@ describe('the wallet host and an engine that runs routed asset payments on the p
 						dualFunding: policy({ assetSplicePayments: true })
 					});
 					host.attachment.bind(fakeNode());
-					const service = host.start(world.devices[0].wallet, {
-						fetchProvenance: async (): Promise<never> => {
-							throw Error('Unexpected external history');
+					// The world's wallet keeps no anchor reader, which the
+					// service only asks for when it imports.
+					const service = host.start(
+						{ ...world.devices[0].wallet, anchor: {} } as never,
+						{
+							fetchProvenance: async (): Promise<never> => {
+								throw Error('Unexpected external history');
+							}
 						}
-					});
+					);
 					try {
 						const member = (
 							host.attachment.auxiliaryChannels as IAuxiliaryChannelConfig

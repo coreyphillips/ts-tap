@@ -22,7 +22,7 @@ const inventory = {
 	]
 } as FundingInventory;
 const round = (changes: unknown[]): UpdateRound =>
-	({ changes: changes as UpdateChange[] }) as UpdateRound;
+	({ changes: changes as UpdateChange[] }) as unknown as UpdateRound;
 const add = (
 	offeredBy: Device,
 	id: bigint,
