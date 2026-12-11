@@ -9,25 +9,32 @@ import {
 	KEY,
 	payable,
 	quotingPeer,
+	routesThrough,
 	startedService,
 	type Started
 } from './lightning-fakes';
 
 /** A channel of the private splice profile beside the overlay's: no raw `Channel`. */
 export const PROFILE = Buffer.alloc(32, 0x77);
+/** A second one, whose peer is not connected: an overlay reader of it would say so. */
+export const PROFILE_AWAY = Buffer.alloc(32, 0x79);
 const ROWS = 'tap/ln/tap/channel/v1/';
 /** The payee of the payment in parts: its key is twice the generator point. */
 const PAYEE_KEY = Buffer.from('00'.repeat(31) + '02', 'hex');
+const AWAY = '03' + KEY.subarray(1).toString('hex');
 
 /**
  * The engine's info of a channel of the profile, as it answers a host that
  * declares the payments version: no channel data and no unit balances.
  */
-export const profileInfo = (): IProfileChannelInfo => ({
+export const profileInfo = (
+	channelId = PROFILE,
+	peerPubkey = KEY.toString('hex')
+): IProfileChannelInfo => ({
 	kind: 'profile',
-	channelId: Buffer.from(PROFILE),
-	temporaryChannelId: Buffer.from(PROFILE),
-	peerPubkey: KEY.toString('hex'),
+	channelId: Buffer.from(channelId),
+	temporaryChannelId: Buffer.from(channelId),
+	peerPubkey,
 	state: native.channel.ChannelState.NORMAL,
 	channelData: Buffer.alloc(0),
 	nextLocalHtlcId: 0n,
@@ -39,15 +46,19 @@ export const profileInfo = (): IProfileChannelInfo => ({
 });
 
 /**
- * Lists `PROFILE` on the fake node and answers its info: the profile's,
- * `info`'s when given, or undefined, as an engine answers a host that
- * declares no payments version. The node has no raw `Channel` for it.
+ * Lists `PROFILE` and `PROFILE_AWAY` on the fake node and answers their
+ * infos: the profile's (`info`'s for `PROFILE` when given), or undefined,
+ * as an engine answers a host that declares no payments version. The node
+ * has no raw `Channel` for either.
  */
 export const withProfileChannel = (
 	started: Started,
 	answered: boolean,
-	info: () => unknown = profileInfo
+	info: () => unknown = (): unknown => profileInfo()
 ): void => {
+	const away = (): unknown => profileInfo(PROFILE_AWAY, AWAY);
+	const ours = (id: Buffer): boolean =>
+		id.equals(PROFILE) || id.equals(PROFILE_AWAY);
 	const node = started.node as unknown as Record<
 		string,
 		(...args: unknown[]) => unknown
@@ -57,12 +68,19 @@ export const withProfileChannel = (
 	const raw = node.getRawChannel.bind(node);
 	node.listChannels = (): unknown => [
 		...(list() as { channelId: Buffer }[]),
-		{ channelId: Buffer.from(PROFILE) }
+		{ channelId: Buffer.from(PROFILE) },
+		{ channelId: Buffer.from(PROFILE_AWAY) }
 	];
 	node.getAuxiliaryChannelInfo = (id: unknown): unknown =>
-		(id as Buffer).equals(PROFILE) ? (answered ? info() : undefined) : read(id);
+		!ours(id as Buffer)
+			? read(id)
+			: !answered
+				? undefined
+				: (id as Buffer).equals(PROFILE)
+					? info()
+					: away();
 	node.getRawChannel = (id: unknown): unknown =>
-		(id as Buffer).equals(PROFILE) ? null : raw(id);
+		ours(id as Buffer) ? null : raw(id);
 };
 
 /** A result or a refusal, as text, so that two runs compare whole. */
@@ -88,7 +106,11 @@ const said = async (call: string, run: () => unknown): Promise<string> => {
  * A payment in parts under a quote of the peer, one part over each of
  * `channels` in that order, for an invoice that offers basic_mpp.
  */
-const inParts = (made: Started, channels: Buffer[], seed: number): Buffer => {
+const inParts = (
+	made: Started,
+	channels: Buffer[],
+	seed: number
+): { quoteId: Buffer; invoice: string } => {
 	const preimage = Buffer.alloc(32, seed);
 	const paymentHash = createHash('sha256').update(preimage).digest();
 	const { Feature, FeatureFlags } = native.features;
@@ -155,7 +177,7 @@ const inParts = (made: Started, channels: Buffer[], seed: number): Buffer => {
 			}))
 		})
 	);
-	return quoteId;
+	return { quoteId, invoice };
 };
 
 /**
@@ -200,6 +222,7 @@ export const overlayOutcomes = async (
 		const overlay = paying.channel.info.channelId;
 		const second = inParts(made, [overlay, PROFILE], 0x5b);
 		const first = inParts(made, [PROFILE, overlay], 0x5d);
+		const away = inParts(made, [PROFILE_AWAY, overlay], 0x5f);
 		const payments = innards(s).payments as unknown as AssetPayments;
 		return [
 			await said('channels', () => s.channels()),
@@ -221,16 +244,33 @@ export const overlayOutcomes = async (
 			),
 			await said(
 				'payInvoice in parts, the second over the profile channel',
-				() => s.payInvoice({ quoteId: second, maxAssetAmount: 50n })
+				() => s.payInvoice({ quoteId: second.quoteId, maxAssetAmount: 50n })
 			),
 			await said(
 				'payInvoice in parts, the first over the profile channel',
-				() => s.payInvoice({ quoteId: first, maxAssetAmount: 50n })
+				() => s.payInvoice({ quoteId: first.quoteId, maxAssetAmount: 50n })
+			),
+			await said(
+				'payInvoice in parts, the first over the profile channel whose peer is away',
+				() => s.payInvoice({ quoteId: away.quoteId, maxAssetAmount: 50n })
 			),
 			await said('closeChannel of the profile channel', () =>
 				s.closeChannel({ channelId: PROFILE })
 			),
 			await said('resume', () => s.resume()),
+			// No route carries the whole over the overlay channel, so the
+			// payments look for channels to split it over.
+			await said(
+				'quotePayment of the payments in parts over the overlay and the profile channel',
+				() => {
+					routesThrough(made, { limitMsat: 30_000n });
+					return payments.quotePayment({
+						invoice: second.invoice,
+						asset,
+						channelIds: [overlay, PROFILE]
+					});
+				}
+			),
 			await said('channels after', () => s.channels()),
 			await said('paymentLimits after', () => s.paymentLimits())
 		];
