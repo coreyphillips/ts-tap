@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { lightning, TapError } from 'ts-tap';
 import * as native from 'beignet/lightning';
 import * as entry from '../src/lightning';
+import { DualFundingWallet } from '../src/lightning-dual-funding';
 import { REQUIRED_SURFACES } from '../src/lightning-engine';
 import {
 	codeOf,
@@ -241,6 +242,189 @@ describe('the asset Lightning host', () => {
 		expect(plain).to.have.property('signAssetUpdateViews');
 		expect(plain).not.to.have.property('recoverHtlc');
 		expect(plain).not.to.have.property('retireHtlcPayout');
+	});
+
+	/** The engine's own statement of its surfaces, when it makes one. */
+	const statedSurfaces = (): readonly string[] | undefined =>
+		engineStatesItsOwnContract()
+			? (
+					native.channel as {
+						AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
+					}
+				).AUXILIARY_CHANNELS_API?.surfaces
+			: undefined;
+	/** A host with a splice policy and `extra`, its dual funding member as handed to the engine. */
+	const spliceHost = (
+		extra: Record<string, unknown>
+	): entry.AssetLightningHost<unknown> =>
+		entry.createAssetLightningHost({
+			store: entry.lightningStore(fakeBackend()),
+			hrp: 'taprt',
+			dualFunding: {
+				contribution: (): bigint => 50_000n,
+				selectContribution: async (): Promise<{
+					assets: [];
+					maximumFeeSats: bigint;
+				}> => ({ assets: [], maximumFeeSats: 700n }),
+				selectSplice: async (): Promise<never> => {
+					throw Error('No fixture spend');
+				},
+				...extra
+			}
+		});
+	const memberKeys = (host: entry.AssetLightningHost<unknown>): string[] =>
+		Object.keys(host.attachment.auxiliaryChannels.dualFunding ?? {}).sort();
+	/** The dual funding members at f01e5ae, without and with splice recovery. */
+	const SPLICE_MEMBERS = [
+		'abandon',
+		'abandonSplice',
+		'confirmFunding',
+		'confirmSpliceFunding',
+		'contribution',
+		'describe',
+		'describeSplice',
+		'prepare',
+		'prepareSplice',
+		'propose',
+		'proposeSplice',
+		'recoverOutput',
+		'retainAssetUpdatePeerViews',
+		'retainAssetUpdateViews',
+		'retainSpliceExits',
+		'retractFunding',
+		'retractSpliceFunding',
+		'signAssetUpdateHtlcs',
+		'signAssetUpdateViews',
+		'signExits',
+		'signFunding',
+		'signSpliceExitHtlcs',
+		'signSpliceExits',
+		'signSpliceFunding',
+		'spliceContribution',
+		'verifyAssetUpdateViews',
+		'verifyExits',
+		'verifySpliceExits',
+		'verifySpliceFunding',
+		'version'
+	];
+	const RECOVERY_MEMBERS = [
+		...SPLICE_MEMBERS,
+		'assetSpliceRecoveryVersion',
+		'outputRecoveryReceipt',
+		'recoverHtlc',
+		'restoreOutputReceipt',
+		'retireHtlcPayout'
+	].sort();
+	const T8 =
+		'ERR_BEIGNET_LN_UNSUPPORTED: Routed asset payments on the private splice profile require assetSpliceRecovery and the assetSplicePayments:v1 engine surface';
+
+	it('N1: hands the engine the members of f01e5ae when the wallet does not opt in to routed asset payments, with splice recovery or without', function (this: Mocha.Context): void {
+		const stated = statedSurfaces();
+		if (!stated?.includes('assetSpliceRecovery:v1')) this.skip();
+		for (const off of [{}, { assetSplicePayments: false }]) {
+			expect(memberKeys(spliceHost(off))).to.deep.equal(SPLICE_MEMBERS);
+			const enrolled = spliceHost({ ...off, assetSpliceRecovery: true });
+			expect(memberKeys(enrolled)).to.deep.equal(RECOVERY_MEMBERS);
+			expect(
+				Object.keys(enrolled.attachment.auxiliaryChannels).sort()
+			).to.deep.equal([
+				'beforeAccept',
+				'beforeFundingCreated',
+				'dualFunding',
+				'initCustomRecords',
+				'onAccepted',
+				'onFundingSigned',
+				'onHtlcResolved',
+				'provider',
+				'receiveInParts',
+				'resolveIncoming',
+				'sendInParts',
+				'valueIncomingHtlc'
+			]);
+		}
+	});
+
+	it("O1: with the opt-in, declares the payments version and hands the engine checkAssetUpdate beside the recovery members; it refuses until the wallet's service starts, then calls the wallet's check", function (this: Mocha.Context): void {
+		if (!statedSurfaces()?.includes('assetSplicePayments:v1')) this.skip();
+		const host = spliceHost({
+			assetSpliceRecovery: true,
+			assetSplicePayments: true
+		});
+		expect(memberKeys(host)).to.deep.equal(
+			[
+				...RECOVERY_MEMBERS,
+				'assetSplicePaymentsVersion',
+				'checkAssetUpdate'
+			].sort()
+		);
+		const hook = host.attachment.auxiliaryChannels.dualFunding!;
+		expect(hook.assetSplicePaymentsVersion).to.equal(1);
+		const round = { channelId: 'ab'.repeat(32) } as never;
+		let refused: { code?: string; message?: string } = {};
+		try {
+			hook.checkAssetUpdate!(round);
+		} catch (error) {
+			refused = error as typeof refused;
+		}
+		expect(refused).to.include({
+			code: 'ERR_BEIGNET_LN_NOT_READY',
+			message:
+				'ERR_BEIGNET_LN_NOT_READY: asset channels have not started on this wallet'
+		});
+		host.attachment.bind(fakeNode());
+		const service = host.start(fakeWallet(), { fetchProvenance });
+		const calls: [unknown, unknown][] = [];
+		const check = DualFundingWallet.prototype.checkAssetUpdate;
+		DualFundingWallet.prototype.checkAssetUpdate = function (
+			this: DualFundingWallet,
+			given
+		): void {
+			calls.push([this, given]);
+		};
+		try {
+			expect(hook.checkAssetUpdate!(round)).to.equal(undefined);
+		} finally {
+			DualFundingWallet.prototype.checkAssetUpdate = check;
+			service.close();
+		}
+		expect(calls).to.have.length(1);
+		expect(calls[0][0]).to.be.instanceOf(DualFundingWallet);
+		expect(calls[0][1]).to.equal(round);
+	});
+
+	it('O2: refuses the opt-in without splice recovery or on an engine that names no assetSplicePayments:v1, and an option that is not a boolean', function (this: Mocha.Context): void {
+		const stated = statedSurfaces();
+		if (!stated) this.skip();
+		const refusal = (extra: Record<string, unknown>): string | undefined => {
+			try {
+				spliceHost(extra);
+			} catch (error) {
+				return `${(error as { code?: string }).code} ${(error as Error).message}`;
+			}
+			return undefined;
+		};
+		const on = { assetSpliceRecovery: true, assetSplicePayments: true };
+		if (!stated!.includes('dualFunding:v1')) {
+			// Beignet 0.45.1: every splice policy is refused first, as today.
+			expect(refusal(on)).to.equal(
+				'ERR_BEIGNET_LN_UNSUPPORTED ERR_BEIGNET_LN_UNSUPPORTED: Dual funding requires the dualFunding:v1 engine surface on regtest'
+			);
+			return;
+		}
+		expect(refusal({ assetSplicePayments: true })).to.equal(
+			'ERR_BEIGNET_LN_UNSUPPORTED ' + T8
+		);
+		expect(refusal(on)).to.equal(
+			stated!.includes('assetSplicePayments:v1')
+				? undefined
+				: 'ERR_BEIGNET_LN_UNSUPPORTED ' + T8
+		);
+		for (const assetSplicePayments of ['yes', 1, null])
+			expect(
+				refusal({ assetSpliceRecovery: true, assetSplicePayments })
+			).to.equal(
+				'ERR_BEIGNET_LN_INVALID ERR_BEIGNET_LN_INVALID: dualFunding.assetSplicePayments must be a boolean'
+			);
 	});
 
 	it('only attaches dual funding when the wallet requests it on a capable engine and has a running service', async function () {
