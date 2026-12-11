@@ -155,7 +155,7 @@ describe('a channel of the private splice profile beside the overlay', () => {
 		);
 	});
 
-	it("K1: shows a profile channel whose info the engine answers and whose ledger the store does not hold as a channel of no units, refused by ID with T10, closes and resumes as with that info undefined, and shows the units of one whose ledger it holds", async () => {
+	it('K1: shows a profile channel whose info the engine answers and whose ledger the store does not hold as a channel of no units, refused by ID with T10, closes and resumes as with that info undefined, and shows the units of one whose ledger it holds', async () => {
 		const left = await overlayOutcomes('undefined');
 		checkAnsweredRun(await overlayOutcomes('answered'), left);
 		const stored = await overlayOutcomes('stored');
@@ -423,7 +423,9 @@ describe('a channel of the private splice profile beside the overlay', () => {
 			histories: [meta]
 		});
 		const id = channel.info.channelId;
-		const row = made.service.channels().find((view) => view.channelId?.equals(id))!;
+		const row = made.service
+			.channels()
+			.find((view) => view.channelId?.equals(id))!;
 		const { fundingTxid, ...rest } = row;
 		expect(fundingTxid).to.match(/^[0-9a-f]{64}$/);
 		expect(rest).to.deep.equal({
@@ -438,7 +440,9 @@ describe('a channel of the private splice profile beside the overlay', () => {
 			confirmed: true,
 			state: 'NORMAL',
 			fundingSatoshis: 100_000n,
-			assets: [{ assetId: FUNDED_ASSET, amount: 100n, local: 40n, remote: 60n }],
+			assets: [
+				{ assetId: FUNDED_ASSET, amount: 100n, local: 40n, remote: 60n }
+			],
 			decimalDisplay: 2,
 			localAssetBalance: 40n,
 			remoteAssetBalance: 60n,
@@ -459,7 +463,10 @@ describe('a channel of the private splice profile beside the overlay', () => {
 		const both = grouped.service.channels()[0];
 		expect(both).to.include({ decimalDisplay: 0, localAssetBalance: 40n });
 		expect(both.groupKey).to.deep.equal(GROUP);
-		expect(both.assets.map((item) => item.assetId)).to.deep.equal([GROUP_X, GROUP_Y]);
+		expect(both.assets.map((item) => item.assetId)).to.deep.equal([
+			GROUP_X,
+			GROUP_Y
+		]);
 	});
 
 	it('A2: counts a channel of the profile in paymentLimits, named by its asset or group, and leaves out of maxSend one whose side holds less bitcoin than one carrier', () => {
@@ -497,7 +504,10 @@ describe('a channel of the private splice profile beside the overlay', () => {
 			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }],
 			localBalanceMsat: 354_999n
 		});
-		expect(poor.service.paymentLimits()[0]).to.include({ maxSend: 0n, maxReceive: 60n });
+		expect(poor.service.paymentLimits()[0]).to.include({
+			maxSend: 0n,
+			maxReceive: 60n
+		});
 	});
 
 	it('A3: shows a channel of the profile whose ledger cannot be read with no units, in channels() and nowhere in paymentLimits, and neither read throws', () => {
@@ -506,7 +516,8 @@ describe('a channel of the private splice profile beside the overlay', () => {
 			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }]
 		});
 		for (const key of [...made.backend.rows.keys()])
-			if (key.includes('/dual-opening/v1/final/')) made.backend.rows.delete(key);
+			if (key.includes('/dual-opening/v1/final/'))
+				made.backend.rows.delete(key);
 		const row = made.service.channels()[0];
 		expect(row).to.include({
 			localAssetBalance: 0n,

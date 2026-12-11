@@ -12,10 +12,7 @@ import type { IAuxiliaryChannelConfig } from '../src/lightning-engine';
 import type { UpdateChange } from '../src/lightning-dual-update-types';
 import { exerciseUpdate } from './lightning-dual-update-world';
 import { fakeNode, withAssetEngine } from './lightning-fakes';
-import {
-	checkAnsweredRun,
-	overlayOutcomes
-} from './lightning-profile-fixture';
+import { checkAnsweredRun, overlayOutcomes } from './lightning-profile-fixture';
 
 // Run alone on an engine resolved outside the checkout, nothing else would
 // give this bitcoinjs-lib its curve for the generation 5 world's claims.

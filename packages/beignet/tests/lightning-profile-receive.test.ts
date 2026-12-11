@@ -29,7 +29,8 @@ const T10 =
 	'the asset ledger of this channel cannot be read, so nothing is sent or taken over it';
 const T12 =
 	'an HTLC of the private splice profile carries its units in allocations';
-const FORM = 'an asset HTLC carries an asset amount and the quote it is paid under';
+const FORM =
+	'an asset HTLC carries an asset amount and the quote it is paid under';
 const { RECEIVED } = native.channel.HtlcDirection;
 
 const thrown = (run: () => unknown): { code?: string; message?: string } => {
@@ -40,7 +41,10 @@ const thrown = (run: () => unknown): { code?: string; message?: string } => {
 	}
 	return {};
 };
-const units = (assetId: Buffer, amount: bigint): { assetId: string; units: bigint } => ({
+const units = (
+	assetId: Buffer,
+	amount: bigint
+): { assetId: string; units: bigint } => ({
 	assetId: assetId.toString('hex'),
 	units: amount
 });
@@ -64,7 +68,9 @@ const receiving = (
 	reservations: () => unknown[];
 } => {
 	const made = startedService();
-	const specifier = options.grouped ? { groupKey: GROUP } : { assetId: FUNDED_ASSET };
+	const specifier = options.grouped
+		? { groupKey: GROUP }
+		: { assetId: FUNDED_ASSET };
 	if (options.overlay) payable(made, 25n);
 	else
 		profileChannelWith(made, {
@@ -228,7 +234,10 @@ describe('receives over a channel of the private splice profile', () => {
 		});
 		// A set of two parts, each worth what it declares.
 		const parts = receiving({ inParts: true });
-		const invoice = { paymentHash: HASH.toString('hex'), bolt11: parts.bolt11! };
+		const invoice = {
+			paymentHash: HASH.toString('hex'),
+			bolt11: parts.bolt11!
+		};
 		expect(
 			parts.value(
 				profileHtlc({
@@ -245,21 +254,33 @@ describe('receives over a channel of the private splice profile', () => {
 					allocations: [units(FUNDED_ASSET, 13n)],
 					hopPayload: { amountToForwardMsat: 13_000n, totalMsat: 25_000n },
 					invoice,
-					acceptedHtlcs: [{ channelId: PROFILE, htlcId: 0n, amountMsat: 12_000n }]
+					acceptedHtlcs: [
+						{ channelId: PROFILE, htlcId: 0n, amountMsat: 12_000n }
+					]
 				})
 			)
 		).to.equal(13_000n);
 		expect(
-			parts.reservations().map((row) => (row as { assetAmount: string }).assetAmount)
+			parts
+				.reservations()
+				.map((row) => (row as { assetAmount: string }).assetAmount)
 		).to.deep.equal(['12', '13']);
 	});
 
 	it('R2: refuses a profile HTLC with the text of each check, before any quote is read', () => {
 		const made = receiving();
-		const book = (innards(made.made.service).payments as unknown as AssetPayments)
-			.quotes as unknown as Record<string, (...args: unknown[]) => unknown>;
+		const book = (
+			innards(made.made.service).payments as unknown as AssetPayments
+		).quotes as unknown as Record<string, (...args: unknown[]) => unknown>;
 		const reads: string[] = [];
-		for (const name of ['get', 'list', 'reserve', 'reserveAll', 'put', 'findByScid'])
+		for (const name of [
+			'get',
+			'list',
+			'reserve',
+			'reserveAll',
+			'put',
+			'findByScid'
+		])
 			book[name] = (): never => {
 				reads.push(name);
 				throw new Error('quote store read');
@@ -290,9 +311,10 @@ describe('receives over a channel of the private splice profile', () => {
 			]
 		];
 		for (const [over, text] of cases)
-			expect(thrown(() => made.value(profileHtlc(over))), text).to.include(
-				payment(text)
-			);
+			expect(
+				thrown(() => made.value(profileHtlc(over))),
+				text
+			).to.include(payment(text));
 		// The ledger of the channel cannot be read: its opening's funding
 		// record is gone.
 		for (const key of [...made.made.backend.rows.keys()])
@@ -317,20 +339,22 @@ describe('receives over a channel of the private splice profile', () => {
 			code: 'ERR_BEIGNET_LN_NOT_READY'
 		});
 		// Another record or other units were not valued before.
-		expect(thrown(() => value(profileHtlc({ hostRecord: Buffer.alloc(32, 8) })))).to.include({
+		expect(
+			thrown(() => value(profileHtlc({ hostRecord: Buffer.alloc(32, 8) })))
+		).to.include({
 			code: 'ERR_BEIGNET_LN_NOT_READY'
 		});
 		expect(
-			thrown(() => value(profileHtlc({ allocations: [units(FUNDED_ASSET, 26n)] })))
+			thrown(() =>
+				value(profileHtlc({ allocations: [units(FUNDED_ASSET, 26n)] }))
+			)
 		).to.include({ code: 'ERR_BEIGNET_LN_NOT_READY' });
 	});
 
 	it('R4: refuses an HTLC with no channel state and no allocations with T12', () => {
 		const made = receiving({ overlay: true });
 		expect(
-			thrown(() =>
-				made.value({ ...overlayHtlc(made.made), state: undefined })
-			)
+			thrown(() => made.value({ ...overlayHtlc(made.made), state: undefined }))
 		).to.include({
 			code: 'ERR_BEIGNET_LN_PAYMENT',
 			message: 'ERR_BEIGNET_LN_PAYMENT: ' + T12

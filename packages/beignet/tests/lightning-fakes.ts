@@ -692,7 +692,10 @@ export interface FakeNode {
 	altersProfile?: (given: {
 		allocations?: { assetId: string; units: bigint }[];
 		hostRecord?: Buffer;
-	}) => { allocations?: { assetId: string; units: bigint }[]; hostRecord?: Buffer };
+	}) => {
+		allocations?: { assetId: string; units: bigint }[];
+		hostRecord?: Buffer;
+	};
 	/** Makes the info of a channel of the profile throw, as a store fault does. */
 	profileInfoThrows?: boolean;
 	/** Every call of `getAuxiliaryChannelInfo`, by channel ID in hex. */
@@ -820,7 +823,9 @@ export const fakeNode = (
 			// HTLC carries no custom records.
 			const given = {
 				...(payment.allocations ? { allocations: payment.allocations } : {}),
-				...(payment.hostRecord?.length ? { hostRecord: payment.hostRecord } : {})
+				...(payment.hostRecord?.length
+					? { hostRecord: payment.hostRecord }
+					: {})
 			};
 			const listed = node.altersProfile?.(given) ?? given;
 			(channel.state.htlcs as Map<string, FakeHtlc>).set(`offered-${id}`, {

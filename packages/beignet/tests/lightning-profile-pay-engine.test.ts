@@ -7,7 +7,11 @@ import type { AssetPayments } from '../src/lightning-payments';
 import type { AssetProfileChannelView } from '../src/lightning-profile-view';
 import { FUNDED_ASSET, withAssetEngine } from './lightning-fakes';
 import { profileSends } from './lightning-profile-fixture';
-import { assetPaymentForm, openProfilePair, type ProfilePair } from './lightning-profile-pair';
+import {
+	assetPaymentForm,
+	openProfilePair,
+	type ProfilePair
+} from './lightning-profile-pair';
 
 // Run alone on an engine resolved outside the checkout, nothing else would
 // give this bitcoinjs-lib its curve for the world's rounds.
@@ -19,7 +23,8 @@ const payments = (): boolean =>
 		native.channel as {
 			AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
 		}
-	).AUXILIARY_CHANNELS_API?.surfaces.includes('assetSplicePayments:v1') === true;
+	).AUXILIARY_CHANNELS_API?.surfaces.includes('assetSplicePayments:v1') ===
+	true;
 
 const thrown = (run: () => unknown): { code?: string; message?: string } => {
 	try {
@@ -31,9 +36,15 @@ const thrown = (run: () => unknown): { code?: string; message?: string } => {
 };
 
 /** Free and peer units of a view, by issuance, as `id units` rows. */
-const units = (view: AssetProfileChannelView): { free: string[]; peer: string[] } => ({
-	free: view.free.map((f) => `${f.assetId.toString('hex').slice(0, 4)} ${f.units}`),
-	peer: view.peer.map((f) => `${f.assetId.toString('hex').slice(0, 4)} ${f.units}`)
+const units = (
+	view: AssetProfileChannelView
+): { free: string[]; peer: string[] } => ({
+	free: view.free.map(
+		(f) => `${f.assetId.toString('hex').slice(0, 4)} ${f.units}`
+	),
+	peer: view.peer.map(
+		(f) => `${f.assetId.toString('hex').slice(0, 4)} ${f.units}`
+	)
 });
 const total = (rows: { units: bigint }[]): bigint =>
 	rows.reduce((sum, row) => sum + row.units, 0n);
@@ -55,7 +66,11 @@ describe('payments over a channel of the private splice profile, against the eng
 		for (const shape of shapes)
 			for (const payment of shape.payments) {
 				if (!payment.allocations) continue;
-				expect(form(payment, true), shape.name).to.deep.equal(payment);
+				// The engine keeps the units and the record it was given.
+				expect(form(payment, true), shape.name).to.deep.equal({
+					allocations: payment.allocations,
+					hostRecord: payment.hostRecord
+				});
 				checked++;
 			}
 		expect(checked).to.equal(4);
@@ -110,18 +125,34 @@ describe('payments over a channel of the private splice profile, against the eng
 				});
 				const after = pair.views();
 				// The payer's free fell by the units at its own secure step.
-				expect(total(seen[0][payer].free)).to.equal(total(before[payer].free) - amount);
-				expect(total(after[payer].free)).to.equal(total(before[payer].free) - amount);
-				expect(total(after[payer].peer)).to.equal(total(before[payer].peer) + amount);
-				expect(total(after[payee].free)).to.equal(total(before[payee].free) + amount);
-				expect(total(after[payee].peer)).to.equal(total(before[payee].peer) - amount);
-				expect(units(after[payer]).free).to.deep.equal(units(after[payee]).peer);
-				const record = pair.hosts[payer].sent.get(invoice.paymentHash.toString('hex'))!;
+				expect(total(seen[0][payer].free)).to.equal(
+					total(before[payer].free) - amount
+				);
+				expect(total(after[payer].free)).to.equal(
+					total(before[payer].free) - amount
+				);
+				expect(total(after[payer].peer)).to.equal(
+					total(before[payer].peer) + amount
+				);
+				expect(total(after[payee].free)).to.equal(
+					total(before[payee].free) + amount
+				);
+				expect(total(after[payee].peer)).to.equal(
+					total(before[payee].peer) - amount
+				);
+				expect(units(after[payer]).free).to.deep.equal(
+					units(after[payee]).peer
+				);
+				const record = pair.hosts[payer].sent.get(
+					invoice.paymentHash.toString('hex')
+				)!;
 				expect(record.status).to.equal(native.node.PaymentStatus.COMPLETED);
 				expect(
 					createHash('sha256').update(record.preimage!).digest()
 				).to.deep.equal(invoice.paymentHash);
-				expect(pair.hosts[payee].payments.receivedUnits(invoice.paymentHash)).to.equal(amount);
+				expect(
+					pair.hosts[payee].payments.receivedUnits(invoice.paymentHash)
+				).to.equal(amount);
 				for (const host of pair.hosts) {
 					expect(
 						host.payments.quotes

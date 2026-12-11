@@ -9,6 +9,7 @@ import {
 	KEY,
 	payable,
 	quotingPeer,
+	routesThrough,
 	startedService,
 	withAssetEngine,
 	type Started
@@ -16,6 +17,7 @@ import {
 import {
 	GROUP_X,
 	GROUP_Y,
+	inParts,
 	peerPayQuote,
 	profileChannelWith,
 	profileSends
@@ -109,10 +111,12 @@ describe('sends over a channel of the private splice profile', () => {
 			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }]
 		});
 		const faults: unknown[] = [];
-		(payments(broken) as unknown as { options: Record<string, unknown> }).options.onError =
-			(error: unknown): number => faults.push(error);
+		(
+			payments(broken) as unknown as { options: Record<string, unknown> }
+		).options.onError = (error: unknown): number => faults.push(error);
 		for (const key of [...broken.backend.rows.keys()])
-			if (key.includes('/dual-opening/v1/final/')) broken.backend.rows.delete(key);
+			if (key.includes('/dual-opening/v1/final/'))
+				broken.backend.rows.delete(key);
 		const paying = payable(broken, 25n);
 		expect(
 			await refusal(() =>
@@ -199,7 +203,9 @@ describe('sends over a channel of the private splice profile', () => {
 			});
 		busy.info.nextLocalHtlcId = 8n;
 		const own = payments(full);
-		expect(own.sendableUnits(own.paymentInfo(busy.info.channelId)!)).to.equal(0n);
+		expect(own.sendableUnits(own.paymentInfo(busy.info.channelId)!)).to.equal(
+			0n
+		);
 		expect(full.service.paymentLimits()[0]).to.include({
 			maxSend: 0n,
 			maxReceive: 60n
@@ -210,22 +216,11 @@ describe('sends over a channel of the private splice profile', () => {
 		const one = profileChannelWith(twice, {
 			assets: [{ assetId: FUNDED_ASSET, local: 100n, peer: 60n }]
 		});
-		const quoteId = peerPayQuote(twice, asset, 50_000n, 0x64);
-		const both = payable(twice, 50n);
-		twice.backend.set(
-			'tap/ln/tap/channel/v1/pay-quote/' + hex(quoteId),
-			JSON.stringify({
-				invoice: both.invoice,
-				asset: { assetId: hex(FUNDED_ASSET) },
-				channelId: hex(one.info.channelId),
-				paymentHash: hex(both.paymentHash),
-				assetAmount: '50',
-				expiresAt: String(twice.clock.now + 600n),
-				parts: [0, 1].map(() => ({
-					channelId: hex(one.info.channelId),
-					valueMsat: '25000'
-				}))
-			})
+		routesThrough(twice);
+		const { quoteId } = inParts(
+			twice,
+			[one.info.channelId, one.info.channelId],
+			0x64
 		);
 		expect(
 			(
@@ -275,7 +270,10 @@ describe('sends over a channel of the private splice profile', () => {
 		for (const alter of [
 			(given: Listed): Listed => ({
 				...given,
-				allocations: [given.allocations![0], { ...given.allocations![1], units: 14n }]
+				allocations: [
+					given.allocations![0],
+					{ ...given.allocations![1], units: 14n }
+				]
 			}),
 			(given: Listed): Listed => ({
 				...given,
@@ -302,9 +300,9 @@ describe('sends over a channel of the private splice profile', () => {
 		expect(own.selectChannel(KEY, asset, 60n).channelId).to.deep.equal(
 			channel.info.channelId
 		);
-		expect((await refusal(() => own.selectChannel(KEY, asset, 61n))).code).to.equal(
-			'ERR_BEIGNET_LN_INSUFFICIENT_INBOUND'
-		);
+		expect(
+			(await refusal(() => own.selectChannel(KEY, asset, 61n))).code
+		).to.equal('ERR_BEIGNET_LN_INSUFFICIENT_INBOUND');
 		const request = (units: bigint): rfq.QuoteRequest => ({
 			version: 1,
 			id: Buffer.alloc(32, 9),
@@ -317,8 +315,12 @@ describe('sends over a channel of the private splice profile', () => {
 			executionPolicy: rfq.ExecutionPolicy.FillOrKill
 		});
 		expect(
-			(await userNodePrice(own, { now: () => made.clock.now })(KEY, request(40n)))
-				.assetRate
+			(
+				await userNodePrice(own, { now: () => made.clock.now })(
+					KEY,
+					request(40n)
+				)
+			).assetRate
 		).to.deep.equal({ coefficient: 100_000_000n, scale: 0 });
 		expect(
 			(
@@ -333,7 +335,10 @@ describe('sends over a channel of the private splice profile', () => {
 		await made.service.createInvoice({ quoteId: quote.quoteId });
 		expect(made.node.invoiceCalls).to.have.length(1);
 		const info = own.paymentInfo(channel.info.channelId)!;
-		expect(info).to.include({ localAssetBalance: 40n, remoteAssetBalance: 60n });
+		expect(info).to.include({
+			localAssetBalance: 40n,
+			remoteAssetBalance: 60n
+		});
 		expect(own.matches(info, asset)).to.equal(true);
 		expect(own.matches(info, { assetId: GROUP_X })).to.equal(false);
 		expect(own.matches(info, { groupKey: GROUP })).to.equal(false);
@@ -350,9 +355,14 @@ describe('sends over a channel of the private splice profile', () => {
 		});
 		const theirs = payments(grouped);
 		const both = theirs.paymentInfo(two.info.channelId)!;
-		expect(both).to.include({ localAssetBalance: 40n, remoteAssetBalance: 10n });
+		expect(both).to.include({
+			localAssetBalance: 40n,
+			remoteAssetBalance: 10n
+		});
 		expect(theirs.matches(both, { groupKey: GROUP })).to.equal(true);
-		expect(theirs.matches(both, { groupKey: GROUP.subarray(1) })).to.equal(false);
+		expect(theirs.matches(both, { groupKey: GROUP.subarray(1) })).to.equal(
+			false
+		);
 		expect(theirs.matches(both, { assetId: GROUP_X })).to.equal(false);
 		expect(theirs.matches(both, { assetId: GROUP_Y })).to.equal(false);
 		expect(
@@ -369,7 +379,11 @@ describe('sends over a channel of the private splice profile', () => {
 		expect(overlay).to.not.have.property('allocations');
 		expect(overlay).to.not.have.property('hostRecord');
 		expect(lightning.hasAssetHtlcRecords(records)).to.equal(true);
-		expect(lightning.sumAssetBalances(lightning.htlcFromCustomRecords(records).balances)).to.equal(25n);
+		expect(
+			lightning.sumAssetBalances(
+				lightning.htlcFromCustomRecords(records).balances
+			)
+		).to.equal(25n);
 		expect(profile.customRecords).to.deep.equal(new Map());
 		expect(profile.allocations).to.deep.equal([
 			{ assetId: hex(FUNDED_ASSET), units: 25n }

@@ -4,7 +4,7 @@ import { expect } from 'chai';
 import { createHash } from 'crypto';
 import { lightning, rfq } from 'ts-tap';
 import {
-	bytes,
+	bytes as base64,
 	hex,
 	keep,
 	pack,
@@ -170,7 +170,7 @@ export const profileStore = (
 								serial: '0',
 								assets: options.histories.map((history) => ({
 									proof: '',
-									history: bytes(history)
+									history: base64(history)
 								}))
 							}
 						]
@@ -182,7 +182,10 @@ export const profileStore = (
 	const funding = new Transaction();
 	funding.version = 2;
 	funding.addInput(Buffer.alloc(32, 0x31), 0);
-	funding.addOutput(Buffer.concat([Buffer.of(0x51, 0x20), Buffer.alloc(32, 7)]), 100_000);
+	funding.addOutput(
+		Buffer.concat([Buffer.of(0x51, 0x20), Buffer.alloc(32, 7)]),
+		100_000
+	);
 	const owner = options.initiator ? 'initiator' : 'acceptor';
 	save(store, 'local/' + hex(attempt), {
 		walletGeneration: 4,
@@ -200,7 +203,7 @@ export const profileStore = (
 		pack({
 			fundingIndex: 0,
 			minimumDepth: 1,
-			transaction: bytes(funding.toBuffer()),
+			transaction: base64(funding.toBuffer()),
 			root: '00'.repeat(32),
 			proofs: '',
 			proofDigest: '00'.repeat(32)
@@ -324,7 +327,8 @@ export const peerPayQuote = (
 /** The asset side of each payment the fake node was asked to send, in order. */
 export const sentPayments = (made: Started): Record<string, unknown>[] =>
 	made.node.sends.map(
-		(args) => (args[8] as { assetPayment: Record<string, unknown> }).assetPayment
+		(args) =>
+			(args[8] as { assetPayment: Record<string, unknown> }).assetPayment
 	);
 
 /**
@@ -616,7 +620,8 @@ const T10 =
 export const checkAnsweredRun = (answered: string[], left: string[]): void => {
 	expect(answered).to.have.length(left.length);
 	const same = [1, 2, 3, 5, 10, 11, 12, 14];
-	for (const index of same) expect(answered[index], left[index]).to.equal(left[index]);
+	for (const index of same)
+		expect(answered[index], left[index]).to.equal(left[index]);
 	for (const index of [0, 13]) {
 		expect(answered[index]).to.match(
 			new RegExp(
@@ -624,12 +629,16 @@ export const checkAnsweredRun = (answered: string[], left: string[]): void => {
 			)
 		);
 		expect(answered[index]).to.match(
-			new RegExp(`"channelId":"${PROFILE_AWAY.toString('hex')}".*"kind":"profile"`)
+			new RegExp(
+				`"channelId":"${PROFILE_AWAY.toString('hex')}".*"kind":"profile"`
+			)
 		);
 	}
 	for (const index of [4, 6, 7, 8])
 		expect(answered[index]).to.match(
-			new RegExp(': refused ERR_BEIGNET_LN_PAYMENT ERR_BEIGNET_LN_PAYMENT: ' + T10 + '$')
+			new RegExp(
+				': refused ERR_BEIGNET_LN_PAYMENT ERR_BEIGNET_LN_PAYMENT: ' + T10 + '$'
+			)
 		);
 	expect(answered[9]).to.match(/: refused ERR_BEIGNET_LN_PEER_OFFLINE /);
 };

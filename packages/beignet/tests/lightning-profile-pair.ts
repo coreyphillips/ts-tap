@@ -4,7 +4,10 @@ import { createHash } from 'crypto';
 import { createRequire } from 'module';
 import path from 'path';
 import { rfq } from 'ts-tap';
-import type { UpdateChange, UpdateHtlc } from '../src/lightning-dual-update-types';
+import type {
+	UpdateChange,
+	UpdateHtlc
+} from '../src/lightning-dual-update-types';
 import type {
 	IAssetUpdateAmount,
 	IAuxiliaryChannelConfig,
@@ -27,8 +30,7 @@ import {
  * engine resolved for this run, or undefined on an engine without it.
  */
 export const assetPaymentForm = ():
-	| ((payment: unknown, profile: boolean) => unknown)
-	| undefined => {
+	((payment: unknown, profile: boolean) => unknown) | undefined => {
 	try {
 		const load = createRequire(__filename);
 		const lib = path.dirname(load.resolve('beignet/lightning'));
@@ -42,8 +44,11 @@ export const assetPaymentForm = ():
 	}
 };
 
-/** The carrier of a profile HTLC: the larger dust limit, 354 sat, and one more. */
-const CARRIER = 355_000n;
+/**
+ * The carrier of a profile HTLC: one satoshi above the world's dust limit
+ * of 546, enough for the output's own recovery fee and dust.
+ */
+const CARRIER = 547_000n;
 const { OUTGOING } = native.node.PaymentDirection;
 const { COMPLETED, FAILED, PENDING } = native.node.PaymentStatus;
 
@@ -96,7 +101,10 @@ export interface ProfilePair {
 
 const keyOf = (scalar: number): Buffer =>
 	Buffer.from(
-		ecc.pointFromScalar(Buffer.from(scalar.toString(16).padStart(64, '0'), 'hex'), true)!
+		ecc.pointFromScalar(
+			Buffer.from(scalar.toString(16).padStart(64, '0'), 'hex'),
+			true
+		)!
 	);
 
 /**
@@ -158,7 +166,7 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 		nextLocalHtlcId: next[side] + BigInt(outbox[side].length),
 		localBalanceMsat: 10_000_000n,
 		remoteBalanceMsat: 10_000_000n,
-		dustLimitSatoshis: 354n,
+		dustLimitSatoshis: 546n,
 		shortChannelId: scid,
 		htlcs: [
 			...acked
@@ -190,6 +198,16 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 				throw Error('not in the pair');
 			},
 			getChannelMonitorState: (): undefined => undefined,
+			getCurrentBlockHeight: (): number => 100,
+			listPeers: (): { pubkey: string }[] => [
+				{ pubkey: keys[1 - s].toString('hex') }
+			],
+			closeChannel: (): never => {
+				throw Error('not in the pair');
+			},
+			forceCloseChannel: (): never => {
+				throw Error('not in the pair');
+			},
 			on: (): void => undefined,
 			off: (): void => undefined,
 			getNodeId: (): string => keys[s].toString('hex'),
@@ -249,7 +267,10 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 					minFinalCltvExpiry: params.minFinalCltvExpiry,
 					routingHints: params.extraRoutingHints,
 					featureBits,
-					privateKey: Buffer.from(scalars[s].toString(16).padStart(64, '0'), 'hex')
+					privateKey: Buffer.from(
+						scalars[s].toString(16).padStart(64, '0'),
+						'hex'
+					)
 				});
 				preimages.set(paymentHash.toString('hex'), preimage);
 				return { bolt11, paymentHash, paymentSecret };
@@ -269,7 +290,10 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 					hostRecord?: Buffer;
 				};
 				const id = next[s] + BigInt(outbox[s].length);
-				if (payment.expectedHtlcId !== undefined && payment.expectedHtlcId !== id)
+				if (
+					payment.expectedHtlcId !== undefined &&
+					payment.expectedHtlcId !== id
+				)
 					throw Object.assign(Error('the circuit moved'), {
 						code: 'ASSET_PAYMENT_CIRCUIT_CHANGED'
 					});
@@ -298,7 +322,9 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 			},
 			getAuxiliaryPaymentHtlcs: (hash: Buffer): unknown[] =>
 				info(s)
-					.htlcs.filter((h) => h.direction === 'offered' && h.paymentHash.equals(hash))
+					.htlcs.filter(
+						(h) => h.direction === 'offered' && h.paymentHash.equals(hash)
+					)
 					.map((htlc) => ({
 						channelId,
 						htlcId: htlc.htlcId,
@@ -342,18 +368,19 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 				digest,
 				priorDigest: prior,
 				changes: (side): UpdateChange[] => [
-					...adds.map(
-						(htlc): UpdateChange => ({
-							kind: 'add',
-							htlc: termsOf(side, htlc),
-							onion: htlc.onion,
-							hostRecord: htlc.hostRecord
-						})
-					),
-					...removals.map(({ htlc, change }): UpdateChange => ({
-						...change,
-						offeredBy: htlc.by === side ? 'local' : 'peer'
-					}) as UpdateChange)
+					...adds.map((htlc): UpdateChange => ({
+						kind: 'add',
+						htlc: termsOf(side, htlc),
+						onion: htlc.onion,
+						hostRecord: htlc.hostRecord
+					})),
+					...removals.map(
+						({ htlc, change }): UpdateChange =>
+							({
+								...change,
+								offeredBy: htlc.by === side ? 'local' : 'peer'
+							}) as UpdateChange
+					)
 				],
 				htlcs: (side): UpdateHtlc[] => live.map((h) => termsOf(side, h))
 			},
@@ -396,7 +423,12 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 		const change: UpdateChange =
 			preimage && value !== undefined && value >= htlc.declaredMsat
 				? { kind: 'fulfill', offeredBy: 'peer', id: htlc.id, preimage }
-				: { kind: 'fail', offeredBy: 'peer', id: htlc.id, reason: Buffer.of(1) };
+				: {
+						kind: 'fail',
+						offeredBy: 'peer',
+						id: htlc.id,
+						reason: Buffer.of(1)
+					};
 		resolving[payee].set(htlc.id, change);
 		return change;
 	};
@@ -428,13 +460,12 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 		group: world.opened.group,
 		hosts,
 		views: () =>
-			[0, 1].map(
-				(side) =>
-					profileChannelView(
-						world.devices[side].store,
-						channelId,
-						info(side as 0 | 1).htlcs
-					)!
+			[0, 1].map((side) =>
+				profileChannelView(
+					world.devices[side].store,
+					channelId,
+					info(side as 0 | 1).htlcs
+				)!
 			) as [AssetProfileChannelView, AssetProfileChannelView],
 		quote: (payer, amount): Buffer => {
 			const payee = 1 - payer;
@@ -482,7 +513,10 @@ export const openProfilePair = async (): Promise<ProfilePair> => {
 			while (outbox[0].length || outbox[1].length) {
 				const adds = [...outbox[0], ...outbox[1]];
 				await round(adds, [], afterRetain);
-				const removals = adds.map((htlc) => ({ htlc, change: deliverAdd(htlc) }));
+				const removals = adds.map((htlc) => ({
+					htlc,
+					change: deliverAdd(htlc)
+				}));
 				await round([], removals, afterRetain);
 				for (const { htlc, change } of removals) deliverEnd(htlc, change);
 			}

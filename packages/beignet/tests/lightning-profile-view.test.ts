@@ -5,7 +5,12 @@ import { expect } from 'chai';
 import { lightning } from 'ts-tap';
 import { lightningStore } from '../src/lightning';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
-import { bytes, pack, unbytes, unpack } from '../src/lightning-dual-funding-data';
+import {
+	bytes,
+	pack,
+	unbytes,
+	unpack
+} from '../src/lightning-dual-funding-data';
 import { retainSplice } from '../src/lightning-dual-splice-store';
 import type { UpdateRound } from '../src/lightning-dual-update-types';
 import type { IProfileChannelHtlc } from '../src/lightning-engine';
@@ -30,7 +35,9 @@ import {
 initEccLib(ecc);
 
 /** A copy of a memory store, row for row. */
-const copyOf = (store: lightning.LightningStore): lightning.MemoryLightningStore => {
+const copyOf = (
+	store: lightning.LightningStore
+): lightning.MemoryLightningStore => {
 	const rows = store.transaction((tx) =>
 		tx.keys('').map((key): [string, string] => [key, tx.get(key)!])
 	);
@@ -78,7 +85,9 @@ describe('the view of a channel of the private splice profile', function () {
 		view && {
 			head: view.head?.stateNumber,
 			fundings: view.fundings.map((f) => ({
-				balances: f.balances.map((b) => `${name(b.assetId)} ${b.local}/${b.peer}`),
+				balances: f.balances.map(
+					(b) => `${name(b.assetId)} ${b.local}/${b.peer}`
+				),
 				htlcs: f.htlcs.map(
 					(h) =>
 						`${h.offeredBy}#${h.id}` +
@@ -92,9 +101,15 @@ describe('the view of a channel of the private splice profile', function () {
 			...(view.overcommitted ? { overcommitted: true } : {}),
 			...(view.unreadable ? { unreadable: true } : {})
 		};
-	const at = (state: number, side: 'I' | 'A', members = 1, first = false): Read => {
+	const at = (
+		state: number,
+		side: 'I' | 'A',
+		members = 1,
+		first = false
+	): Read => {
 		const found = reads.filter(
-			(read) => read.state === state && read.side === side && read.members === members
+			(read) =>
+				read.state === state && read.side === side && read.members === members
 		);
 		return first ? found[0] : found[found.length - 1];
 	};
@@ -109,7 +124,8 @@ describe('the view of a channel of the private splice profile', function () {
 			this: DualFundingWallet,
 			round: UpdateRound
 		): void {
-			const store = (this as unknown as { store: lightning.LightningStore }).store;
+			const store = (this as unknown as { store: lightning.LightningStore })
+				.store;
 			channelId = Buffer.from(round.channelId, 'hex');
 			reads.push({
 				state: Number(round.stateNumber),
@@ -117,19 +133,31 @@ describe('the view of a channel of the private splice profile', function () {
 				members: round.members.length,
 				store: copyOf(store)
 			});
-			if (!finals.includes(store)) finals[round.localIsInitiator ? 0 : 1] = store;
+			if (!finals.includes(store))
+				finals[round.localIsInitiator ? 0 : 1] = store;
 			return original.call(this, round);
 		};
 		try {
-			await exerciseUpdate.call(this as unknown as Mocha.Context, false, undefined, undefined, {
-				version2: true
-			});
+			await exerciseUpdate.call(
+				this as unknown as Mocha.Context,
+				false,
+				undefined,
+				undefined,
+				{
+					version2: true
+				}
+			);
 		} finally {
 			DualFundingWallet.prototype.checkAssetUpdate = original;
 		}
 		// After the last round, both sides.
 		finals.forEach((store, i) =>
-			reads.push({ state: 5, side: i ? 'A' : 'I', members: 2, store: copyOf(store) })
+			reads.push({
+				state: 5,
+				side: i ? 'A' : 'I',
+				members: 2,
+				store: copyOf(store)
+			})
 		);
 		// The issuance the initiator opened with is a, the acceptor's b.
 		const opening = profileChannelView(at(1, 'I').store, channelId, [])!;
@@ -137,7 +165,7 @@ describe('the view of a channel of the private splice profile', function () {
 			names.set(balance.assetId.toString('hex'), balance.local ? 'a' : 'b');
 	});
 
-	it("V1: reads before each round and after the last, on both sides, every live funding's ledger at the host's head, and the least of their free and peer units by issuance: the splice's initiator has 30 of a free at state 4", () => {
+	it("V1: reads before each round and after the last, on both sides, every live funding's ledger at the host's secured head, and the least of their free and peer units by issuance: the splice's initiator has 30 of a free at state 4", () => {
 		const funding = (
 			balances: string[],
 			htlcs: string[] = [],
@@ -150,22 +178,44 @@ describe('the view of a channel of the private splice profile', function () {
 			peer: string[]
 		): unknown => ({ head, fundings, issuances: ['a', 'b'], free, peer });
 		// Rows are in issuance order: a first only when its ID sorts first.
-		const aFirst = [...names].sort(([x], [y]) => (x < y ? -1 : 1))[0][1] === 'a';
-		const sorted = (rows: string[]): string[] => (aFirst ? rows : [...rows].reverse());
+		const aFirst =
+			[...names].sort(([x], [y]) => (x < y ? -1 : 1))[0][1] === 'a';
+		const sorted = (rows: string[]): string[] =>
+			aFirst ? rows : [...rows].reverse();
 		const I = (state: number, members = 1, first = false): unknown =>
-			short(profileChannelView(at(state, 'I', members, first).store, channelId, []));
+			short(
+				profileChannelView(at(state, 'I', members, first).store, channelId, [])
+			);
 		const A = (state: number, members = 1, first = false): unknown =>
-			short(profileChannelView(at(state, 'A', members, first).store, channelId, []));
+			short(
+				profileChannelView(at(state, 'A', members, first).store, channelId, [])
+			);
 		expect(I(1)).to.deep.equal(
-			view(undefined, [funding(sorted(['a 410/0', 'b 0/250']))], sorted(['a 410', 'b 0']), sorted(['a 0', 'b 250']))
+			view(
+				undefined,
+				[funding(sorted(['a 410/0', 'b 0/250']))],
+				sorted(['a 410', 'b 0']),
+				sorted(['a 0', 'b 250'])
+			)
 		);
 		expect(A(1)).to.deep.equal(
-			view(undefined, [funding(sorted(['a 0/410', 'b 250/0']))], sorted(['a 0', 'b 250']), sorted(['a 410', 'b 0']))
+			view(
+				undefined,
+				[funding(sorted(['a 0/410', 'b 250/0']))],
+				sorted(['a 0', 'b 250']),
+				sorted(['a 410', 'b 0'])
+			)
 		);
 		expect(I(2)).to.deep.equal(
 			view(
 				1n,
-				[funding(sorted(['a 340/0', 'b 0/220']), ['local#0 a70', 'peer#0 b30', 'local#1'], '2/1')],
+				[
+					funding(
+						sorted(['a 340/0', 'b 0/220']),
+						['local#0 a70', 'peer#0 b30', 'local#1'],
+						'2/1'
+					)
+				],
 				sorted(['a 340', 'b 0']),
 				sorted(['a 0', 'b 220'])
 			)
@@ -173,66 +223,94 @@ describe('the view of a channel of the private splice profile', function () {
 		expect(A(2)).to.deep.equal(
 			view(
 				1n,
-				[funding(sorted(['a 0/340', 'b 220/0']), ['peer#0 a70', 'local#0 b30', 'peer#1'], '1/2')],
+				[
+					funding(
+						sorted(['a 0/340', 'b 220/0']),
+						['peer#0 a70', 'local#0 b30', 'peer#1'],
+						'1/2'
+					)
+				],
 				sorted(['a 0', 'b 220']),
 				sorted(['a 340', 'b 0'])
 			)
 		);
 		expect(I(3)).to.deep.equal(
-			view(2n, [funding(sorted(['a 340/70', 'b 0/250']), ['local#1'], '2/1')], sorted(['a 340', 'b 0']), sorted(['a 70', 'b 250']))
+			view(
+				2n,
+				[funding(sorted(['a 340/70', 'b 0/250']), ['local#1'], '2/1')],
+				sorted(['a 340', 'b 0']),
+				sorted(['a 70', 'b 250'])
+			)
 		);
 		// Before the splice's Bitcoin witnesses are kept: its candidate is
 		// not live yet, and the view reads the root alone.
 		expect(I(4, 2, true)).to.deep.equal(
 			view(
 				3n,
-				[funding(sorted(['a 340/40', 'b 0/230']), ['local#1', 'peer#1 a30 b20'], '2/2')],
+				[
+					funding(
+						sorted(['a 340/40', 'b 0/230']),
+						['local#1', 'peer#1 a30 b20'],
+						'2/2'
+					)
+				],
 				sorted(['a 340', 'b 0']),
 				sorted(['a 40', 'b 230'])
 			)
 		);
-		const root = funding(sorted(['a 340/40', 'b 0/230']), ['local#1', 'peer#1 a30 b20'], '2/2');
-		const candidate = funding(sorted(['a 340/30', 'b 0/230']), ['local#1', 'peer#1 a30 b20'], '2/2');
+		const root = funding(
+			sorted(['a 340/40', 'b 0/230']),
+			['local#1', 'peer#1 a30 b20'],
+			'2/2'
+		);
+		const candidate = funding(
+			sorted(['a 340/30', 'b 0/230']),
+			['local#1', 'peer#1 a30 b20'],
+			'2/2'
+		);
 		expect(I(4, 2)).to.deep.equal(
-			view(3n, [root, candidate], sorted(['a 340', 'b 0']), sorted(['a 30', 'b 230']))
+			view(
+				3n,
+				[root, candidate],
+				sorted(['a 340', 'b 0']),
+				sorted(['a 30', 'b 230'])
+			)
 		);
 		expect(A(4, 2)).to.deep.equal(
 			view(
 				3n,
 				[
-					funding(sorted(['a 40/340', 'b 230/0']), ['peer#1', 'local#1 a30 b20'], '2/2'),
-					funding(sorted(['a 30/340', 'b 230/0']), ['peer#1', 'local#1 a30 b20'], '2/2')
+					funding(
+						sorted(['a 40/340', 'b 230/0']),
+						['peer#1', 'local#1 a30 b20'],
+						'2/2'
+					),
+					funding(
+						sorted(['a 30/340', 'b 230/0']),
+						['peer#1', 'local#1 a30 b20'],
+						'2/2'
+					)
 				],
 				sorted(['a 30', 'b 230']),
 				sorted(['a 340', 'b 0'])
 			)
 		);
-		// After the last round: the fail and the fulfil of state 4 on both fundings.
-		expect(short(profileChannelView(at(5, 'I', 2).store, channelId, []))).to.deep.equal(
-			view(
-				4n,
-				[
-					funding(sorted(['a 370/40', 'b 20/230']), [], '2/2'),
-					funding(sorted(['a 370/30', 'b 20/230']), [], '2/2')
-				],
-				sorted(['a 370', 'b 20']),
-				sorted(['a 30', 'b 230'])
-			)
-		);
-		expect(short(profileChannelView(at(5, 'A', 2).store, channelId, []))).to.deep.equal(
-			view(
-				4n,
-				[
-					funding(sorted(['a 40/370', 'b 230/20']), [], '2/2'),
-					funding(sorted(['a 30/370', 'b 230/20']), [], '2/2')
-				],
-				sorted(['a 30', 'b 230']),
-				sorted(['a 370', 'b 20'])
-			)
-		);
+		// After the last round, which the world signs and never secures: its
+		// agreement is kept at height 4 and no receipt, so the head stays 3.
+		expect(
+			short(profileChannelView(at(5, 'I', 2).store, channelId, []))
+		).to.deep.equal(I(4, 2));
+		expect(
+			short(profileChannelView(at(5, 'A', 2).store, channelId, []))
+		).to.deep.equal(A(4, 2));
+		expect(
+			profileUpdateHead(at(5, 'I', 2).store, channelId.toString('hex'))
+		).to.include({
+			stateNumber: 3n
+		});
 	});
 
-	it("V1b: takes the least over only the issuances every live funding holds: an issuance one funding lacks counts as none and leaves free and peer", () => {
+	it('V1b: takes the least over only the issuances every live funding holds: an issuance one funding lacks counts as none and leaves free and peer', () => {
 		const id = (byte: number): Buffer => Buffer.alloc(32, byte);
 		const least = profileLeast(
 			[
@@ -274,7 +352,8 @@ describe('the view of a channel of the private splice profile', function () {
 			infoHtlc(0n, 'received', [{ assetId: a, units: 9n }])
 		];
 		const free = (htlcs: IProfileChannelHtlc[]): string[] =>
-			(short(profileChannelView(store, channelId, htlcs)) as { free: string[] }).free;
+			(short(profileChannelView(store, channelId, htlcs)) as { free: string[] })
+				.free;
 		expect(free(pending)).to.deep.equal(
 			free([]).map((row) => (row === 'a 340' ? 'a 333' : row))
 		);
@@ -292,7 +371,8 @@ describe('the view of a channel of the private splice profile', function () {
 
 	it('V3: reads a store that throws, a reconciling head and a missing receipt as unreadable, never throwing, and reports each fault', () => {
 		const faults: string[] = [];
-		const report = (error: unknown): number => faults.push((error as Error).message);
+		const report = (error: unknown): number =>
+			faults.push((error as Error).message);
 		const throwing = {
 			transaction: (): never => {
 				throw new Error('disk');
@@ -304,7 +384,9 @@ describe('the view of a channel of the private splice profile', function () {
 			peer: [],
 			unreadable: true
 		};
-		expect(profileChannelView(throwing, channelId, [], report)).to.deep.include(empty);
+		expect(profileChannelView(throwing, channelId, [], report)).to.deep.include(
+			empty
+		);
 		const ch = channelId.toString('hex');
 		const reconciling = copyOf(at(3, 'I').store);
 		retainSplice(
@@ -320,7 +402,9 @@ describe('the view of a channel of the private splice profile', function () {
 				reconciling: true
 			})
 		);
-		expect(profileChannelView(reconciling, channelId, [], report)).to.deep.include(empty);
+		expect(
+			profileChannelView(reconciling, channelId, [], report)
+		).to.deep.include(empty);
 		// The head's receipt holds no member for the funding.
 		const missing = copyOf(at(3, 'I').store);
 		const head = profileUpdateHead(missing, ch)!;
@@ -332,7 +416,9 @@ describe('the view of a channel of the private splice profile', function () {
 			kept.members[0].outpoint = 'elsewhere:0';
 			tx.put(key, JSON.stringify(bytes(pack(kept))));
 		});
-		expect(profileChannelView(missing, channelId, [], report)).to.deep.include(empty);
+		expect(profileChannelView(missing, channelId, [], report)).to.deep.include(
+			empty
+		);
 		expect(faults).to.deep.equal([
 			'disk',
 			'Funding reorganization is awaiting reconciliation',
@@ -365,8 +451,12 @@ describe('the view of a channel of the private splice profile', function () {
 			expect(seen.head!.stateNumber).to.equal(2n);
 			expect(Buffer.isBuffer(seen.head!.digest)).to.equal(true);
 			expect(seen.fundings[0].outpoint).to.match(/^[0-9a-f]{64}:0$/);
-			expect(seen.issuances.every((id) => Buffer.isBuffer(id) && id.length === 32)).to.equal(true);
-			expect(Buffer.isBuffer(seen.groupKey) && seen.groupKey.length).to.equal(33);
+			expect(
+				seen.issuances.every((id) => Buffer.isBuffer(id) && id.length === 32)
+			).to.equal(true);
+			expect(Buffer.isBuffer(seen.groupKey) && seen.groupKey.length).to.equal(
+				33
+			);
 			expect(seen.fundings[0].htlcs[0]).to.deep.equal({
 				id: 1n,
 				offeredBy: 'local',
@@ -374,7 +464,9 @@ describe('the view of a channel of the private splice profile', function () {
 				allocations: []
 			});
 			expect(made.service.profileChannel(overlay)).to.equal(undefined);
-			expect(made.service.profileChannel(stranger.info.channelId)).to.equal(undefined);
+			expect(made.service.profileChannel(stranger.info.channelId)).to.equal(
+				undefined
+			);
 		} finally {
 			restore();
 		}
@@ -421,7 +513,9 @@ describe('the view of a channel of the private splice profile', function () {
 			digest: digest(37).toString('hex')
 		});
 		expect(gets).to.be.at.most(Math.floor(2 * Math.log2(37) + 3));
-		expect(listed.filter((prefix) => prefix.includes('update/'))).to.deep.equal([]);
+		expect(listed.filter((prefix) => prefix.includes('update/'))).to.deep.equal(
+			[]
+		);
 		// Heights 9, 10 and 11 secured, as text sorts them 10, 11, 9.
 		const other = lightningStore(fakeBackend());
 		for (let n = 1; n <= 11; n++)

@@ -158,7 +158,11 @@ const reserve = (
 	});
 };
 /** Lists an HTLC this node offered in the profile channel. */
-const listOffered = (channel: FakeChannel, id: bigint, paymentHash: Buffer): void => {
+const listOffered = (
+	channel: FakeChannel,
+	id: bigint,
+	paymentHash: Buffer
+): void => {
 	(channel.state.htlcs as Map<string, unknown>).set(`offered-${id}`, {
 		id,
 		direction: OFFERED,
@@ -197,28 +201,58 @@ describe('the ends of HTLCs over a channel of the private splice profile', () =>
 		const { made, channel } = withProfile();
 		received(made, channel);
 		hooks(made).onHtlcResolved!(outcome(channel, {}));
-		expect(reservations(made)).to.deep.equal(['0303 RECEIVED:0 0404 25 settled']);
-		expect(payments(made).receivedUnits(HASH)).to.equal(25n);
-		received(made, channel, 1n);
-		hooks(made).onHtlcResolved!(outcome(channel, { htlcId: 1n, outcome: 'failed' }));
 		expect(reservations(made)).to.deep.equal([
-			'0303 RECEIVED:0 0404 25 settled',
-			'0303 RECEIVED:1 0404 25 failed'
+			'0303 RECEIVED:0 0404 25 settled'
 		]);
 		expect(payments(made).receivedUnits(HASH)).to.equal(25n);
+		// Each end is said once the engine's call has returned.
+		for (let i = 0; i < 5; i++) await tick();
 		expect(
-			made.events.filter((event) => (event as { type: string }).type === 'invoice')
+			made.events.filter(
+				(event) => (event as { type: string }).type === 'invoice'
+			)
 		).to.have.length(1);
+		// Another HTLC of the invoice, failed back: the quote is not spent.
+		const other = withProfile();
+		received(other.made, other.channel);
+		hooks(other.made).onHtlcResolved!(
+			outcome(other.channel, { outcome: 'failed' })
+		);
+		expect(reservations(other.made)).to.deep.equal([
+			'0303 RECEIVED:0 0404 25 failed'
+		]);
+		expect(payments(other.made).receivedUnits(HASH)).to.equal(0n);
+		for (let i = 0; i < 5; i++) await tick();
+		expect(
+			other.made.events.filter(
+				(event) => (event as { type: string }).type === 'invoice'
+			)
+		).to.have.length(0);
 		// A payment over the profile channel, settled by the peer.
 		const paying = payable(made, 25n);
-		await made.service.payInvoice({ quoteId: paying.quote(0x31), maxAssetAmount: 25n });
-		expect(reservations(made)).to.include('3131 OFFERED:0 ' + paying.paymentHash.toString('hex').slice(0, 4) + ' 25 reserved');
+		await made.service.payInvoice({
+			quoteId: paying.quote(0x31),
+			maxAssetAmount: 25n
+		});
+		expect(reservations(made)).to.include(
+			'3131 OFFERED:0 ' +
+				paying.paymentHash.toString('hex').slice(0, 4) +
+				' 25 reserved'
+		);
 		made.node.endHtlc(channel, 0n, 'fulfilled', { preimage: paying.preimage });
 		for (let i = 0; i < 5; i++) await tick();
-		expect(reservations(made)).to.include('3131 OFFERED:0 ' + paying.paymentHash.toString('hex').slice(0, 4) + ' 25 settled');
-		expect(made.service.payment(paying.paymentHash)?.status).to.equal('complete');
+		expect(reservations(made)).to.include(
+			'3131 OFFERED:0 ' +
+				paying.paymentHash.toString('hex').slice(0, 4) +
+				' 25 settled'
+		);
+		expect(made.service.payment(paying.paymentHash)?.status).to.equal(
+			'complete'
+		);
 		expect(
-			made.events.filter((event) => (event as { type: string }).type === 'payment')
+			made.events.filter(
+				(event) => (event as { type: string }).type === 'payment'
+			)
 		).to.have.length(1);
 		expect(made.service.unmatchedOutcomes()).to.deep.equal([]);
 	});
@@ -232,9 +266,13 @@ describe('the ends of HTLCs over a channel of the private splice profile', () =>
 				auxiliaryAmount: 24n
 			})
 		);
-		expect(reservations(made)).to.deep.equal(['0303 RECEIVED:0 0404 25 reserved']);
-		expect(made.service.unmatchedOutcomes().map((row) => row.reason)).to.deep.equal([
-			'HTLC outcome conflicts with its quote reservation'
+		expect(reservations(made)).to.deep.equal([
+			'0303 RECEIVED:0 0404 25 reserved'
+		]);
+		expect(
+			made.service.unmatchedOutcomes().map((row) => row.reason)
+		).to.deep.equal([
+			'ERR_BEIGNET_LN_PAYMENT: HTLC outcome conflicts with its quote reservation'
 		]);
 	});
 
@@ -265,25 +303,39 @@ describe('the ends of HTLCs over a channel of the private splice profile', () =>
 		listOffered(later.channel, 0n, HASH);
 		later.channel.info.nextLocalHtlcId = 1n;
 		hooks(later.made).onHtlcResolved!(neverSent(later.channel));
-		expect(reservations(later.made)).to.deep.equal(['2121 OFFERED:0 0404 25 reserved']);
+		expect(reservations(later.made)).to.deep.equal([
+			'2121 OFFERED:0 0404 25 reserved'
+		]);
 		// An info that throws: the engine delivers the notice again.
 		const faulty = withProfile();
 		reserve(faulty.made, faulty.channel, 'OFFERED:0', HASH, 0x21);
 		faulty.made.node.profileInfoThrows = true;
-		expect(() => hooks(faulty.made).onHtlcResolved!(neverSent(faulty.channel))).to.throw('disk');
-		expect(reservations(faulty.made)).to.deep.equal(['2121 OFFERED:0 0404 25 reserved']);
+		expect(() =>
+			hooks(faulty.made).onHtlcResolved!(neverSent(faulty.channel))
+		).to.throw('disk');
+		expect(reservations(faulty.made)).to.deep.equal([
+			'2121 OFFERED:0 0404 25 reserved'
+		]);
 	});
 
 	it('O4: takes a received profile HTLC the payer took back after its preimage left as lost: its reserved reservation fails, its settled one stays, and its units are counted as lost', () => {
 		const { made, channel } = withProfile();
 		received(made, channel);
-		hooks(made).onHtlcResolved!(outcome(channel, { outcome: 'failed', preimageRevealed: true }));
-		expect(reservations(made)).to.deep.equal(['0303 RECEIVED:0 0404 25 failed']);
+		hooks(made).onHtlcResolved!(
+			outcome(channel, { outcome: 'failed', preimageRevealed: true })
+		);
+		expect(reservations(made)).to.deep.equal([
+			'0303 RECEIVED:0 0404 25 failed'
+		]);
 		expect(payments(made).lostUnits(HASH)).to.equal(25n);
 		received(made, channel, 1n);
 		hooks(made).onHtlcResolved!(outcome(channel, { htlcId: 1n }));
 		hooks(made).onHtlcResolved!(
-			outcome(channel, { htlcId: 1n, outcome: 'failed', preimageRevealed: true })
+			outcome(channel, {
+				htlcId: 1n,
+				outcome: 'failed',
+				preimageRevealed: true
+			})
 		);
 		expect(reservations(made)).to.include('0303 RECEIVED:1 0404 25 settled');
 		expect(made.service.unmatchedOutcomes()).to.deep.equal([]);
@@ -302,12 +354,18 @@ describe('the ends of HTLCs over a channel of the private splice profile', () =>
 		});
 		sent.put(HASH, row());
 		listOffered(channel, 0n, HASH);
-		expect(sent.refresh(HASH, made.node as never)).to.not.have.property('engineHasNoRecord');
+		expect(sent.refresh(HASH, made.node as never)).to.not.have.property(
+			'engineHasNoRecord'
+		);
 		made.node.profileInfoThrows = true;
-		expect(sent.refresh(HASH, made.node as never)).to.include({ engineHasNoRecord: true });
+		expect(sent.refresh(HASH, made.node as never)).to.include({
+			engineHasNoRecord: true
+		});
 		made.node.profileInfoThrows = false;
 		sent.put(OTHER, row());
-		expect(sent.refresh(OTHER, made.node as never)).to.include({ engineHasNoRecord: true });
+		expect(sent.refresh(OTHER, made.node as never)).to.include({
+			engineHasNoRecord: true
+		});
 		// Two invoices past their time and retention: one whose hash the
 		// profile channel lists is held, the other retires.
 		for (const paymentHash of [HASH, OTHER])
@@ -325,14 +383,17 @@ describe('the ends of HTLCs over a channel of the private splice profile', () =>
 		expect(payments(made).invoices.get(OTHER)).to.equal(undefined);
 	});
 
-	it('O6: releases in reconcile a reservation at the profile info\'s next id with no HTLC listed there, so a send of every free unit then goes; keeps one at a listed id, one at a lower id and a received one; and writes down an outcome two reservations name as unmatched', async () => {
+	it("O6: releases in reconcile a reservation at the profile info's next id with no HTLC listed there, so a send of every free unit then goes; keeps one at a listed id, one at a lower id and a received one; and writes down an outcome two reservations name as unmatched", async () => {
 		const { made, channel } = withProfile();
 		const paying = payable(made, 40n);
 		// A send of every free unit stopped between its reservation and the
 		// engine's record of it.
 		reserve(made, channel, 'OFFERED:0', paying.paymentHash, 0x24, '40');
 		expect(payments(made).reconcileReservations()).to.include({ released: 1 });
-		await made.service.payInvoice({ quoteId: paying.quote(0x32), maxAssetAmount: 40n });
+		await made.service.payInvoice({
+			quoteId: paying.quote(0x32),
+			maxAssetAmount: 40n
+		});
 		expect(made.node.sends).to.have.length(1);
 		// Now id 0 is listed, and the next id is 1.
 		reserve(made, channel, 'OFFERED:0', OTHER, 0x25);
@@ -342,7 +403,9 @@ describe('the ends of HTLCs over a channel of the private splice profile', () =>
 		reserve(made, channel, 'OFFERED:1', OTHER, 0x28);
 		const result = payments(made).reconcileReservations();
 		expect(result.released).to.equal(0);
-		expect(reservations(made).filter((line) => / 0606 /.test(line))).to.deep.equal([
+		expect(
+			reservations(made).filter((line) => / 0606 /.test(line))
+		).to.deep.equal([
 			'2525 OFFERED:0 0606 25 reserved',
 			'2626 RECEIVED:0 0606 25 reserved',
 			'2727 OFFERED:2 0606 25 reserved',

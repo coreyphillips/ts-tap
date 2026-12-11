@@ -329,8 +329,11 @@ export function buildRound(
 }
 
 /** Side `i`'s signer of the HTLC transactions of a round over `outpoint`. */
-export const htlcSigner = (i: number, outpoint: string) => ({
-	signHtlc: (hash: Buffer, p: Buffer, b: Buffer, op: string) => {
+export const htlcSigner = (
+	i: number,
+	outpoint: string
+): { signHtlc(hash: Buffer, p: Buffer, b: Buffer, op: string): Buffer } => ({
+	signHtlc: (hash: Buffer, p: Buffer, b: Buffer, op: string): Buffer => {
 		assert.equal(op, outpoint);
 		assert.deepEqual(b, bp(i).htlcBasepoint);
 		const key = ecc.privateAdd(
@@ -350,7 +353,7 @@ export function exactCommitment(
 	m: UpdateRound['members'][number],
 	side: 'local' | 'remote',
 	proofs: MemberEvidence['local']
-) {
+): Transaction {
 	const { opened, tx } = world;
 	const v = PeerTransaction.fromHex(m[side].tx.toHex()),
 		c = tapchannelmsg.decodeCommitment(proofs.proofs);
@@ -361,7 +364,12 @@ export function exactCommitment(
 		value: Number(o.value)
 	}));
 	if (side === 'local') {
-		const hash = v.hashForWitnessV1(0, [tx.outs[0].script], [tx.outs[0].value], 0);
+		const hash = v.hashForWitnessV1(
+			0,
+			[tx.outs[0].script],
+			[tx.outs[0].value],
+			0
+		);
 		v.setWitness(0, [
 			Buffer.from(
 				ecc.signSchnorr(hash, fundingPrivateKey(ids, opened.result.fundingRoot))
