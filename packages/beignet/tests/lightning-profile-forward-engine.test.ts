@@ -2,15 +2,13 @@ import * as ecc from '@bitcoinerlab/secp256k1';
 import * as native from 'beignet/lightning';
 import { initEccLib } from 'bitcoinjs-lib';
 import { expect } from 'chai';
-import { createRequire } from 'module';
-import path from 'path';
 import { lightning } from 'ts-tap';
 import type { IAuxiliaryForwardRequest } from '../src/lightning-engine';
-import type { AssetForwardingTerms } from '../src/lightning-payments';
 import { FUNDED_ASSET, KEY, withAssetEngine } from './lightning-fakes';
 import {
 	alias,
 	closePrimaries,
+	engineReads,
 	issuedQuote,
 	OTHER,
 	PAY_ID,
@@ -26,81 +24,6 @@ initEccLib(ecc);
 
 const FUNDED = FUNDED_ASSET.toString('hex');
 const B = KEY.toString('hex');
-
-interface EngineReads {
-	readTerms(
-		p: ProfilePrimary,
-		answer: unknown,
-		legs: { named?: Buffer; incomingAsset: boolean; outgoingAsset: boolean }
-	): Record<string, unknown>;
-	incomingOf(
-		p: ProfilePrimary,
-		leg: IAuxiliaryForwardRequest['incoming']
-	): IAuxiliaryForwardRequest['incoming'];
-	required(terms: AssetForwardingTerms, amount: bigint): bigint;
-}
-
-/**
- * The engine's own reader of a host's forward terms, its builder of a
- * forward's incoming leg and its fee check, from the engine resolved for
- * this run, with the node's channel reads stood in from a primary's fake
- * node; undefined on an engine without them.
- */
-const engineReads = (): EngineReads | undefined => {
-	try {
-		const load = createRequire(__filename);
-		const lib = path.dirname(load.resolve('beignet/lightning'));
-		const { LightningNode } = load(path.join(lib, 'node/lightning-node.js'));
-		const proto = LightningNode?.prototype;
-		if (
-			typeof proto?.readForwardTermsOf !== 'function' ||
-			typeof proto?.forwardIncomingOf !== 'function' ||
-			typeof LightningNode.requiredForwardingFeeMsat !== 'function'
-		)
-			return undefined;
-		const standIn = (p: ProfilePrimary): unknown => {
-			const of = (id: Buffer): (typeof p.node.channels)[number] | undefined =>
-				p.node.channels.find((c) => c.info.channelId.equals(id));
-			return {
-				channelManager: {
-					getChannel: (id: Buffer): unknown => {
-						const found = of(id);
-						return found && found.info.kind !== 'profile'
-							? { getFullState: (): unknown => ({ auxiliaryState: {} }) }
-							: undefined;
-					},
-					getPeerForChannel: (id: Buffer): string | undefined =>
-						of(id)?.info.peerPubkey
-				},
-				profileOutChannel: (id: Buffer): boolean =>
-					of(id)?.info.kind === 'profile',
-				profilePaymentsOn: (): boolean => true
-			};
-		};
-		return {
-			readTerms: (p, answer, legs) =>
-				proto.readForwardTermsOf.call(standIn(p), answer, legs),
-			incomingOf: (p, leg) =>
-				proto.forwardIncomingOf.call(standIn(p), {
-					inChannelId: leg.channelId,
-					inHtlcId: leg.htlcId,
-					incomingAmountMsat: leg.wireAmountMsat,
-					incomingCltvExpiry: leg.cltvExpiry,
-					incoming: {
-						kind: leg.kind,
-						allocations: leg.allocations,
-						hostRecord: leg.hostRecord,
-						auxiliaryAmount: leg.auxiliaryAmount,
-						customRecords: new Map()
-					}
-				}),
-			required: (terms, amount) =>
-				LightningNode.requiredForwardingFeeMsat(terms, amount)
-		};
-	} catch {
-		return undefined;
-	}
-};
 
 describe("a primary's forwards over the private splice profile on the engine", function () {
 	this.timeout(120_000);

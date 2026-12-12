@@ -19,6 +19,8 @@ import {
 	GROUP_X,
 	GROUP_Y,
 	inParts,
+	PAYEE,
+	payerInvoice,
 	PEER_PAYEE,
 	peerPayQuote,
 	profileChannelWith,
@@ -435,7 +437,7 @@ describe('sends over a channel of the private splice profile', () => {
 		expect(profile.wireAmountMsat).to.equal(355_000n);
 	});
 
-	it("S5: routes a payment over a profile channel to the channel's peer only, in one hop over its alias, and finds no route to a payee behind the peer", async () => {
+	it("S5: routes a payment over a profile channel to the channel's peer in one hop over its alias, and a payee behind the peer only through a graph or the invoice's hints: with neither, no route, and the engine is never asked", async () => {
 		const made = startedService();
 		const channel = profileChannelWith(made, {
 			assets: [{ assetId: FUNDED_ASSET, local: 100n, peer: 60n }]
@@ -452,6 +454,7 @@ describe('sends over a channel of the private splice profile', () => {
 		expect(quote.parts.map((part) => part.channelId)).to.deep.equal([
 			channel.info.channelId
 		]);
+		// The fake node gives no graph, and this invoice has no hint.
 		const behind = inParts(made, [channel.info.channelId], 0x67);
 		expect(
 			await refusal(() =>
@@ -563,5 +566,72 @@ describe('sends over a channel of the private splice profile', () => {
 				})
 			)
 		).to.include({ code: 'ERR_BEIGNET_LN_PAYMENT' });
+	});
+	it('N4: an overlay-only wallet asks the engine for the route of one HTLC, of parts and at pay time with the arguments it always did, and never reads a graph or its restore', async () => {
+		const made = startedService();
+		for (const name of ['getGraph', 'isGraphRestoring', 'whenGraphRestored'])
+			made.node[name] = (): never => {
+				throw new Error(`${name} was read`);
+			};
+		const first = fakeChannel(0x21, KEY.toString('hex'), 'NORMAL', 30n);
+		const second = fakeChannel(0x22, KEY.toString('hex'), 'NORMAL', 30n);
+		made.node.channels.push(first, second);
+		routesThrough(made, { feeBaseMsat: 100n });
+		const routed = made.node.queryAuxiliaryRoute as (
+			...args: unknown[]
+		) => unknown;
+		const queried: unknown[][] = [];
+		made.node.queryAuxiliaryRoute = (...args: unknown[]): unknown => {
+			queried.push(args);
+			return routed(...args);
+		};
+		quotingPeer(made);
+		// One HTLC of 20 units, then a payment of 50 that no channel holds.
+		const one = payerInvoice(made, 20_000n, 0x71);
+		const single = await made.service.quotePayment({
+			invoice: one.invoice,
+			asset
+		});
+		await made.service.payInvoice({
+			quoteId: single.quoteId,
+			maxAssetAmount: single.assetAmount
+		});
+		const both = payerInvoice(made, 50_000n, 0x72);
+		const split = await made.service.quotePayment({
+			invoice: both.invoice,
+			asset
+		});
+		expect(split.parts).to.equal(2);
+		await made.service.payInvoice({
+			quoteId: split.quoteId,
+			maxAssetAmount: split.assetAmount
+		});
+		expect(made.node.sends).to.have.length(3);
+		const hints = native.invoice.decode(one.invoice).routingHints;
+		// Each call as the planners always made it: the channel, the payee,
+		// the amount, it and its share of the fee limit, the final CLTV with
+		// its padding, and the invoice's hints.
+		const at = (
+			channel: typeof first,
+			amountMsat: bigint,
+			maxMsat: bigint
+		): unknown[] => [
+			channel.info.channelId,
+			PAYEE,
+			amountMsat,
+			maxMsat,
+			18 + 3,
+			hints
+		];
+		expect(queried).to.deep.equal([
+			at(first, 20_000n, 21_200n),
+			at(first, 20_000n, 21_200n),
+			at(first, 50_000n, 51_500n),
+			at(second, 50_000n, 51_500n),
+			at(first, 25_000n, 25_750n),
+			at(second, 25_000n, 25_750n),
+			at(first, 25_000n, 25_750n),
+			at(second, 25_000n, 25_750n)
+		]);
 	});
 });

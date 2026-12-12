@@ -2,6 +2,8 @@ import * as native from 'beignet/lightning';
 import { Transaction } from 'bitcoinjs-lib';
 import { expect } from 'chai';
 import { createHash } from 'crypto';
+import { createRequire } from 'module';
+import path from 'path';
 import { lightning, rfq } from 'ts-tap';
 import {
 	bytes as base64,
@@ -27,6 +29,7 @@ import type {
 import {
 	AssetPayments,
 	type AssetForwardEnd,
+	type AssetForwardingTerms,
 	type AssetHtlcOutcome,
 	type PrimaryPricePolicy
 } from '../src/lightning-payments';
@@ -1039,3 +1042,291 @@ export const spliceHost = (
 		} as AssetLightningHostOptions['dualFunding'],
 		...more
 	});
+
+export interface EngineReads {
+	readTerms(
+		p: ProfilePrimary,
+		answer: unknown,
+		legs: { named?: Buffer; incomingAsset: boolean; outgoingAsset: boolean }
+	): Record<string, unknown>;
+	incomingOf(
+		p: ProfilePrimary,
+		leg: IAuxiliaryForwardRequest['incoming']
+	): IAuxiliaryForwardRequest['incoming'];
+	required(terms: AssetForwardingTerms, amount: bigint): bigint;
+}
+
+/**
+ * The engine's own reader of a host's forward terms, its builder of a
+ * forward's incoming leg and its fee check, from the engine resolved for
+ * this run, with the node's channel reads stood in from a primary's fake
+ * node; undefined on an engine without them.
+ */
+export const engineReads = (): EngineReads | undefined => {
+	try {
+		const load = createRequire(__filename);
+		const lib = path.dirname(load.resolve('beignet/lightning'));
+		const { LightningNode } = load(path.join(lib, 'node/lightning-node.js'));
+		const proto = LightningNode?.prototype;
+		if (
+			typeof proto?.readForwardTermsOf !== 'function' ||
+			typeof proto?.forwardIncomingOf !== 'function' ||
+			typeof LightningNode.requiredForwardingFeeMsat !== 'function'
+		)
+			return undefined;
+		const standIn = (p: ProfilePrimary): unknown => {
+			const of = (id: Buffer): (typeof p.node.channels)[number] | undefined =>
+				p.node.channels.find((c) => c.info.channelId.equals(id));
+			return {
+				channelManager: {
+					getChannel: (id: Buffer): unknown => {
+						const found = of(id);
+						return found && found.info.kind !== 'profile'
+							? { getFullState: (): unknown => ({ auxiliaryState: {} }) }
+							: undefined;
+					},
+					getPeerForChannel: (id: Buffer): string | undefined =>
+						of(id)?.info.peerPubkey
+				},
+				profileOutChannel: (id: Buffer): boolean =>
+					of(id)?.info.kind === 'profile',
+				profilePaymentsOn: (): boolean => true
+			};
+		};
+		return {
+			readTerms: (p, answer, legs) =>
+				proto.readForwardTermsOf.call(standIn(p), answer, legs),
+			incomingOf: (p, leg) =>
+				proto.forwardIncomingOf.call(standIn(p), {
+					inChannelId: leg.channelId,
+					inHtlcId: leg.htlcId,
+					incomingAmountMsat: leg.wireAmountMsat,
+					incomingCltvExpiry: leg.cltvExpiry,
+					incoming: {
+						kind: leg.kind,
+						allocations: leg.allocations,
+						hostRecord: leg.hostRecord,
+						auxiliaryAmount: leg.auxiliaryAmount,
+						customRecords: new Map()
+					}
+				}),
+			required: (terms, amount) =>
+				LightningNode.requiredForwardingFeeMsat(terms, amount)
+		};
+	} catch {
+		return undefined;
+	}
+};
+
+/** A wallet's own node key past its primary: three times the generator point. */
+export const WALLET_KEY = Buffer.from(
+	'02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9',
+	'hex'
+);
+/** The private key of `PAYEE`: a payee past the primary. */
+export const PAYEE_PRIVATE = Buffer.from('00'.repeat(31) + '05', 'hex');
+/** A payee past the primary: five times the generator point. */
+export const PAYEE = Buffer.from(
+	'022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4',
+	'hex'
+);
+/** The channel of the primary to the payee that the payer's hint names. */
+export const HINT_SCID = Buffer.from('0000650000010000', 'hex');
+/** The primary's terms in the payer's hint. */
+export const HINT_TERMS = {
+	feeBaseMsat: 2000,
+	feeProportionalMillionths: 100,
+	cltvExpiryDelta: 50
+};
+/** One asset unit for 10 satoshis, in units per BTC. */
+export const TEN_SAT: rfq.FixedPoint = { coefficient: 10_000_000n, scale: 0 };
+
+/**
+ * A wallet past its primary: a started service whose node has a key of its
+ * own (`WALLET_KEY`), answers a fresh gossip graph as its own, and holds a
+ * channel of the profile to the primary (`KEY`) for each of `units`, the
+ * first at seed 0x77, with that many units of the funded asset on its side
+ * and 100 on the primary's. Call inside `withAssetEngine()`.
+ */
+export const routedWallet = (
+	units: readonly bigint[] = [250n, 150n]
+): { made: Started; channels: FakeChannel[] } => {
+	const made = startedService();
+	made.node.getNodeId = (): string => WALLET_KEY.toString('hex');
+	const graph = new native.gossip.NetworkGraph();
+	made.node.getGraph = (): native.gossip.NetworkGraph => graph;
+	const channels = units.map((local, index) =>
+		profileChannelWith(made, {
+			seed: 0x77 + index,
+			assets: [{ assetId: FUNDED_ASSET, local, peer: 100n }]
+		})
+	);
+	return { made, channels };
+};
+
+/**
+ * An invoice of `PAYEE` for `amountMsat`, with the payment secret of 9s,
+ * offering basic_mpp unless `mpp` is false, and the hint of the primary's
+ * channel to it (`HINT_SCID` at `HINT_TERMS`) unless `hints` says others.
+ */
+export const payerInvoice = (
+	made: Started,
+	amountMsat: bigint,
+	seed: number,
+	options: {
+		hints?: native.invoice.IRoutingHintHop[][];
+		mpp?: boolean;
+		minFinalCltvExpiry?: number;
+	} = {}
+): { invoice: string; paymentHash: Buffer; preimage: Buffer } => {
+	const preimage = Buffer.alloc(32, seed);
+	const paymentHash = createHash('sha256').update(preimage).digest();
+	const { Feature, FeatureFlags } = native.features;
+	const featureBits = FeatureFlags.empty();
+	featureBits.setCompulsory(Feature.TLV_ONION);
+	featureBits.setCompulsory(Feature.PAYMENT_SECRET);
+	if (options.mpp !== false) featureBits.setOptional(Feature.BASIC_MPP);
+	const hints = options.hints ?? [
+		[{ pubkey: KEY, shortChannelId: HINT_SCID, ...HINT_TERMS }]
+	];
+	const invoice = native.invoice.encode({
+		network: native.invoice.Network.REGTEST,
+		amountMsat,
+		timestamp: Number(made.clock.now),
+		paymentHash,
+		paymentSecret: Buffer.alloc(32, 9),
+		description: 'payer',
+		expiry: 3600,
+		minFinalCltvExpiry: options.minFinalCltvExpiry ?? 18,
+		featureBits,
+		...(hints.length ? { routingHints: hints } : {}),
+		privateKey: PAYEE_PRIVATE
+	});
+	return { invoice, paymentHash, preimage };
+};
+
+/** A hop of a route as the engine hands it to the onion builder. */
+export interface RouteHop {
+	pubkey: Buffer;
+	shortChannelId: Buffer;
+	amountToForwardMsat: bigint;
+	outgoingCltvValue: number;
+}
+
+/**
+ * The private members of the engine's node the routed tests call, by name,
+ * in the order they are looked for.
+ */
+const ROUTED_MEMBERS = [
+	'buildRouteOnion',
+	'forwardIncomingOf',
+	'readForwardTermsOf'
+] as const;
+
+/**
+ * What the engine resolved for this run lacks to take a routed payment's
+ * onion through a primary: the payments surface, or the first private
+ * member of its node it does not have. Undefined when it has them all.
+ */
+export const routedEngineMissing = (): string | undefined => {
+	if (!paymentsSurface()) return 'the assetSplicePayments:v1 surface';
+	try {
+		const load = createRequire(__filename);
+		const lib = path.dirname(load.resolve('beignet/lightning'));
+		const { LightningNode } = load(path.join(lib, 'node/lightning-node.js'));
+		const missing = ROUTED_MEMBERS.find(
+			(name) => typeof LightningNode?.prototype?.[name] !== 'function'
+		);
+		if (missing) return missing;
+		return typeof LightningNode.requiredForwardingFeeMsat === 'function'
+			? undefined
+			: 'requiredForwardingFeeMsat';
+	} catch {
+		return 'the node module';
+	}
+};
+
+/**
+ * The onion the engine resolved for this run builds for `route` at block
+ * 100, peeled at the primary (`KEY`, private key 1), and what is left
+ * peeled at the payee (`PAYEE`) when the route ends there. Undefined on an
+ * engine without the builder.
+ */
+export const onionAt = (
+	route: { hops: readonly RouteHop[] },
+	paymentHash: Buffer,
+	paymentSecret: Buffer,
+	totalMsat: bigint
+):
+	| {
+			primary: native.onion.IHopPayload;
+			payee?: native.onion.IHopPayload;
+	  }
+	| undefined => {
+	let build: unknown;
+	try {
+		const load = createRequire(__filename);
+		const lib = path.dirname(load.resolve('beignet/lightning'));
+		build = load(path.join(lib, 'node/lightning-node.js')).LightningNode
+			?.prototype?.buildRouteOnion;
+	} catch {
+		return undefined;
+	}
+	if (typeof build !== 'function') return undefined;
+	const { onionBuf } = build.call(
+		{ assertOnionFits: (): void => undefined },
+		route.hops,
+		paymentHash,
+		100,
+		paymentSecret,
+		totalMsat
+	) as { onionBuf: Buffer };
+	const primary = native.onion.processOnionPacket(
+		native.onion.decodeOnionPacket(onionBuf),
+		Buffer.from('00'.repeat(31) + '01', 'hex'),
+		paymentHash
+	);
+	const last = route.hops[route.hops.length - 1];
+	return {
+		primary: primary.hopPayload,
+		...(last.pubkey.equals(PAYEE)
+			? {
+					payee: native.onion.processOnionPacket(
+						primary.nextPacket,
+						PAYEE_PRIVATE,
+						paymentHash
+					).hopPayload
+				}
+			: {})
+	};
+};
+
+/**
+ * Books at the primary `p` the quote the wallet `made` holds of it under
+ * `quoteId`, as the primary's own book keeps a quote it gave wallet A
+ * (`OTHER`): as `local`.
+ */
+export const bookAtPrimary = (
+	p: ProfilePrimary,
+	made: Started,
+	quoteId: Buffer,
+	request?: (asked: rfq.QuoteRequest) => rfq.QuoteRequest
+): void => {
+	const stored = new lightning.QuoteBook(made.store, {
+		now: (): bigint => made.clock.now
+	}).get(KEY, quoteId)!;
+	const asked = rfq.decodeRequest(Buffer.from(stored.request, 'hex'));
+	p.payments.quotes.put(
+		new rfq.QuoteSession(
+			OTHER,
+			request ? request(asked) : asked,
+			made.clock.now
+		).receive(
+			OTHER,
+			rfq.RFQ_ACCEPT_TYPE,
+			Buffer.from(stored.accept, 'hex'),
+			made.clock.now
+		) as rfq.AcceptedQuote,
+		'local'
+	);
+};
