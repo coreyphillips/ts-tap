@@ -1036,6 +1036,12 @@ export interface IAssetNode {
 	getNodeId(): string;
 	getNodeInfo(): { network: native.invoice.Network };
 	getCurrentBlockHeight(): number;
+	/** The node's gossip graph. Absent on a stand-in. */
+	getGraph?(): native.gossip.NetworkGraph;
+	/** Whether a cooperative restore of the node's graph is running. Absent on a stand-in. */
+	isGraphRestoring?(): boolean;
+	/** Settles once a cooperative restore of the node's graph has ended. Absent on a stand-in. */
+	whenGraphRestored?(): Promise<boolean>;
 	listChannels(): native.node.IChannelInfo[];
 	/** The peers the node has a connection to. `remoteInit` is set once init is exchanged. */
 	listPeers(): { pubkey: string; remoteInit?: unknown }[];

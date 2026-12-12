@@ -1420,8 +1420,12 @@ refused, so a later record format needs a new payments version. A malformed
 fail returns the units to the offerer, as a fail does. The engine then
 advertises feature bit 465, pays HTLC claims from its fee wallet, and takes
 only fee changes through `startAssetSpliceUpdate` on those channels. This
-version sends and receives over those channels directly with their peer: its
-channel list and payment limits show them
+version receives over those channels from their peer and pays their peer, or
+pays a payee past its primary that the invoice's hints or the wallet's graph
+reach through it: the route leaves over the channel's alias and goes on by the
+engine's pathfinding through the invoice's hints and the wallet's graph, and
+its fee is the primary's and any later hop's, within the payment's fee limit.
+Its channel list and payment limits show them
 with `kind: 'profile'` and their units from the ledger the wallet signed
 (`profileChannel` reads it), and a payment takes at most one part over each
 such channel, none when this side holds less bitcoin than one carrier. Such an
@@ -1434,6 +1438,37 @@ for the channel. A channel whose peer is away adds nothing to
 `pendingSend` or `pendingReceive`. This version also forwards over those
 channels as a primary, by its quotes, mixed with the overlay both ways, prices
 its quotes over them, and states its forwarding terms to its wallets.
+
+A payment past the primary over those channels, and what this version leaves
+as it is:
+
+- One HTLC carries the units its quote stated, which the primary values at
+  the quote's face: when the route found again at the pay is cheaper, the
+  primary keeps the rest. A route that is now dearer is refused before
+  anything is reserved, with `ERR_BEIGNET_LN_PRICE_BOUND` when it takes more
+  units than `maxAssetAmount`, and otherwise with `ERR_BEIGNET_LN_PAYMENT`
+  naming `ERR_LIGHTNING_QUOTE_EXHAUSTED`: ask for a new quote. Over an overlay
+  channel one HTLC still carries the units of the route found at the pay,
+  which a primary can refuse when that route got cheaper.
+- While the node restores its graph cooperatively after its start, a quote
+  or a payment over those channels waits for the restore to end, as the
+  engine's own route queries do.
+- The engine's record of routes that failed is not read: a payment the app
+  sends again finds the same route, and fails on the same hop until the
+  graph or the invoice changes.
+- A payee that the invoice's hints do not reach, and whose path is not in
+  the wallet's graph, has no route, as over the overlay. When no path exists
+  at all, a payment that could go in parts is refused with the parts text,
+  which names the fee limit, as over the overlay.
+- A forward with an asset leg needs 40 blocks between its expiries, whatever
+  the primary's policy on the outgoing channel says: a primary whose policy
+  states a smaller CLTV delta refuses every routed asset part, as over the
+  overlay. A Beignet primary forwards at a delta of 40 by default, and the
+  terms page of a primary of this library states at least 40.
+- `maxSend` is the units, unchanged; the amount they buy is the invoice's,
+  less the route's fee the quote states. An app sizing an invoice that names
+  no amount quotes once at the units' worth, then again less the stated
+  fee.
 
 Run `LIGHTNING_REGTEST_ASSET_RECOVERY=1 npm run regtest:lightning` with the
 matching engine tarball to exercise each closer against either funding output.
@@ -1725,6 +1760,11 @@ What may refuse a part that the payer cannot see:
   a channel are asked only of a peer that refused one for its size, which
   a primary of this library never does; a tapd peer holds each to its own
   cap, which the parts under it stay within.
+- Over channels of the private splice profile each part pays the primary's
+  base fee out of its share of the fee limit, and `maxSend` counts units:
+  the amount they buy is less the route's fee, which `quotePayment` states
+  as `feeMsat`. A channel whose free units are worth less than the
+  primary's base fee over its share of the fee limit carries no part of it.
 - A part bound for another wallet behind the same primary, asset in and
   asset out, also has to pay its own carrier at the primary's mid on its
   outgoing leg (see [a primary](#a-primary)). The wallet splits into the
