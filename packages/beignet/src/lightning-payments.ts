@@ -3483,21 +3483,28 @@ export class AssetPayments {
 	}
 
 	/**
-	 * Waits out a cooperative restore of the node's graph before a route
-	 * over a channel of the profile is found, as the engine's own route
-	 * queries finish it first: a route found on part of the graph can be
-	 * none, or dearer than the whole graph gives. Asks the node nothing
-	 * when no channel of `channelIds` is of the profile.
+	 * What a route over a channel of the profile waits for while the node
+	 * restores its graph cooperatively: the end of the restore, as the
+	 * engine's own route queries finish it first, since a route found on
+	 * part of the graph can be none, or dearer than the whole graph gives.
+	 * Asks the node nothing when no channel of `channelIds` is of the
+	 * profile. Undefined when there is nothing to wait for, so that the
+	 * caller goes on in the same step, as it did before.
 	 */
-	private async graphRestored(channelIds: readonly Buffer[]): Promise<void> {
+	private graphRestored(
+		channelIds: readonly Buffer[]
+	): Promise<boolean> | undefined {
 		const node = this.requireNode();
+		// The kind is the engine's info's: no ledger is read here, so an
+		// unreadable one is reported where the payment reads it, once.
 		if (
 			channelIds.some(
-				(id): boolean => this.paymentInfo(id)?.kind === 'profile'
+				(id): boolean => node.getAuxiliaryChannelInfo(id)?.kind === 'profile'
 			) &&
 			node.isGraphRestoring?.() === true
 		)
-			await node.whenGraphRestored?.();
+			return node.whenGraphRestored?.();
+		return undefined;
 	}
 
 	/** The usable channel with `peer` for the asset that holds the most of it. */
@@ -4371,8 +4378,17 @@ export class AssetPayments {
 		const request = rfq.decodeRequest(Buffer.from(stored.request, 'hex'));
 		const accept = rfq.decodeAccept(Buffer.from(stored.accept, 'hex'));
 		const rate = lightning.quoteAssetRate(request, accept);
-		const assetAmount = this.outgoingUnits(stored, plan.routed);
 		const hops = plan.route.hops;
+		// One HTLC past the peer of a channel of the profile carries its
+		// quote's whole (payOnce): a quote this call gave for a dearer route
+		// over another channel is stated at that whole.
+		const fill = fillOf(stored);
+		const assetAmount = this.outgoingUnits(
+			stored,
+			plan.selected.kind === 'profile' && hops.length > 1 && plan.routed < fill
+				? fill
+				: plan.routed
+		);
 		return {
 			quoteId: Buffer.from(stored.id, 'hex'),
 			peer: peerKey(stored.peer),
@@ -4769,7 +4785,8 @@ export class AssetPayments {
 				BeignetLightningErrorCode.InsufficientOutbound,
 				'no open asset channel carries this asset'
 			);
-		await this.graphRestored(ids);
+		const restoring = this.graphRestored(ids);
+		if (restoring) await restoring;
 		const {
 			invoice,
 			amountMsat: total,
@@ -5306,11 +5323,14 @@ export class AssetPayments {
 		this.paying.set(key, barrier);
 		try {
 			if (previous) await previous;
-			await this.graphRestored(
+			// Awaited only while a restore runs: otherwise the payment is
+			// handed to the engine in the step of this call, as before.
+			const restoring = this.graphRestored(
 				params.parts?.map((part): Buffer => part.channelId) ?? [
 					params.channelId
 				]
 			);
+			if (restoring) await restoring;
 			return this.payOnce(params);
 		} finally {
 			release();
