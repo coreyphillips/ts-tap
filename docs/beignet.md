@@ -1420,8 +1420,8 @@ refused, so a later record format needs a new payments version. A malformed
 fail returns the units to the offerer, as a fail does. The engine then
 advertises feature bit 465, pays HTLC claims from its fee wallet, and takes
 only fee changes through `startAssetSpliceUpdate` on those channels. This
-version sends and receives over those channels directly with their peer, and
-forwards nothing over them yet: its channel list and payment limits show them
+version sends and receives over those channels directly with their peer: its
+channel list and payment limits show them
 with `kind: 'profile'` and their units from the ledger the wallet signed
 (`profileChannel` reads it), and a payment takes at most one part over each
 such channel, none when this side holds less bitcoin than one carrier. Such an
@@ -1431,7 +1431,9 @@ asset's decimal display only when the opening carries the issuance's meta (0
 otherwise), reads `CHANNEL_READY` while the channel takes no add, never
 `AWAITING_REESTABLISH`, and leaves the list once the engine stops answering
 for the channel. A channel whose peer is away adds nothing to
-`pendingSend` or `pendingReceive`.
+`pendingSend` or `pendingReceive`. This version also forwards over those
+channels as a primary, by its quotes, mixed with the overlay both ways, prices
+its quotes over them, and states its forwarding terms to its wallets.
 
 Run `LIGHTNING_REGTEST_ASSET_RECOVERY=1 npm run regtest:lightning` with the
 matching engine tarball to exercise each closer against either funding output.
@@ -1805,17 +1807,28 @@ primary to `quoteInvoice`. The RFQ supplies the rate, amount and expiry.
 `createInvoice` uses the accepted quote to build the invoice route hint.
 If the primary has withdrawn the ID by the time it receives the RFQ, the
 quote request fails with `ERR_BEIGNET_LN_NO_QUOTE`. The wallet can ask
-for the list again. Discovery carries no channel ID, funding outpoint,
-balance or payment terms.
+for the list again. Discovery carries no channel ID, funding outpoint or
+balance. With the payments option, its terms page carries the primary's
+forwarding terms.
 
 The host uses two private, optional Lightning message types. A request
-(`54991`) contains version `1` in one byte and a fresh 16-byte token.
+(`54991`) contains page kind `1` in one byte and a fresh 16-byte token.
 A reply (`54993`) echoes the header followed by up to 2,047 ascending
 32-byte IDs. After a full page the wallet sends another request with the
 last ID appended as an exclusive cursor. A shorter page ends the read.
 The wallet accepts each reply only from the requested peer with the
 matching token. It allows five seconds for a read, up to eight concurrent
-reads and up to 65,536 IDs per read. A failed read returns an error.
+reads and up to 65,536 IDs per read (the terms page: two seconds, one read in
+flight per peer). A failed read returns an error. With
+`dualFunding.assetSplicePayments` on, a request of kind `2` (17 bytes) asks
+for the primary's forwarding terms, and the reply carries its base fee and
+proportional fee (u32 each) and CLTV delta (u16, at least 40), or nothing
+when it states none. A wallet reads it before it makes an asset invoice whose
+hint ends over a channel of the private splice profile, and waits at most two
+seconds. `service.peerForwardingTerms(peer)` reads it for the app. A refused
+read is said to `onError`, and the invoice names the last terms that peer
+stated, or lnd's defaults; with channels of both kinds, each field of the hint
+is the larger of the overlay channel's terms and the page's.
 
 ```ts
 const ids = await service.listPeerAssetIds(primaryPubkey);
@@ -1843,7 +1856,18 @@ if (selectedId) {
   started refuses forwards with an asset leg until its first coins are
   made and confirmed, which it does on each block. A host made without it
   hands the engine no forward hook, and `start` refuses `forwarding` and
-  `primary` as before.
+  `primary` as before. With `dualFunding.assetSplicePayments` on, a host
+  made with `forwards` needs no `fixedOutputFees`: the engine then counts
+  its legs over the private splice profile by sponsor coins, forwards a
+  legacy overlay leg as with a pool, and refuses a fixed-mode overlay leg.
+  Such a host also tells the engine `requireFeeCoinsToSettle`, fixed when
+  the host is made and whether or not a primary is started: it settles no
+  payment that ends at it while the sponsor coins of a channel of the
+  profile, or the fee coins of a fixed-mode overlay channel, are short. A
+  host meant to receive as a wallet is made without `forwards`.
+  `host.sponsorStatus()` hands through the engine's read of those sponsor
+  coins (needed, ready, shortfall, coin size, rate), undefined before bind
+  and on an engine without the read; warn while `shortfall` is above 0.
 - `primary` is the price policy (`primaryNodePrice`), per asset ID or
   group key. `rate()` is the application's mid; a throw refuses the
   request, and both rates keep its scale, so give it at a scale fine
@@ -1851,7 +1875,16 @@ if (selectedId) {
   `maxUnitsOut` and `maxUnitsIn` bound what live quotes may commit the node
   to pay out and to take in, and `lifetimeSeconds` is at most and by
   default 3600. `start` refuses `forwarding` without `primary`, `primary`
-  without `forwarding`, and both with `price`.
+  without `forwarding`, and both with `price`. `forwardingTerms` (whole
+  fees from 0 to 4,294,967,295 and a CLTV delta from 1 to 65,535, else
+  `ERR_BEIGNET_LN_INVALID`) states the node's own `forwarding` config on the
+  terms page, at which every channel of the private splice profile forwards;
+  left out, wallets name lnd's defaults. `forwardingTerms` is read once at
+  start, unlike `assets`: a change takes a new `start`. With the payments
+  option, `start` compares it with the node's own policy of each ordinary or
+  overlay channel that keeps no override, and says through `onError` each
+  field it states below the node's, as wallets' invoices over the profile
+  would then be refused there; it never refuses.
 - A quote to be paid in the asset (bitcoin in, units out) is priced at the
   bid, lowered so that the invoice's face also covers the carrier the node
   pays with the units. One the wallet asking would refuse as too coarse,

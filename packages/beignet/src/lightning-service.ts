@@ -42,6 +42,7 @@ import {
 import {
 	PARTS_QUOTE_MARGIN_SECONDS,
 	type AssetForwardEnd,
+	type AssetForwardingTerms,
 	type PrimaryPricePolicy,
 	type AssetHtlcOutcome,
 	type UnmatchedOutcome,
@@ -265,6 +266,11 @@ export interface AssetLightningServiceOptions extends AssetLightningStartOptions
 	 * peer's asset features are read.
 	 */
 	assumeNegotiatedChannelConfig?: (peerPubkey: string) => boolean;
+	/**
+	 * The host declares the payments version (`dualFunding.assetSplicePayments`):
+	 * its discovery answers the terms page.
+	 */
+	profilePayments?: boolean;
 }
 
 export interface OpenAssetChannel {
@@ -1117,8 +1123,11 @@ export class AssetLightningService {
 			}
 		};
 		try {
-			this.discovery = new PeerAssetDiscovery(node, options.primary, (peer) =>
-				this.connected(peer)
+			this.discovery = new PeerAssetDiscovery(
+				node,
+				options.primary,
+				(peer) => this.connected(peer),
+				options.profilePayments === true
 			);
 		} catch (error) {
 			this.stopFundingAndRecovery();
@@ -1593,6 +1602,20 @@ export class AssetLightningService {
 	async listPeerAssetIds(peer: Buffer): Promise<Buffer[]> {
 		this.active();
 		return this.discovery.list(peer);
+	}
+
+	/**
+	 * The forwarding terms a connected primary states on the terms page of
+	 * its discovery message, the CLTV delta at least 40, or `undefined` when
+	 * it states none. Asset invoices over a channel of the private splice
+	 * profile name them in their hint. A primary at or before this version
+	 * drops the request, which then times out after two seconds.
+	 */
+	async peerForwardingTerms(
+		peer: Buffer
+	): Promise<AssetForwardingTerms | undefined> {
+		this.active();
+		return this.discovery.terms(peer);
 	}
 
 	/**

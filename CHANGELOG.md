@@ -6,12 +6,24 @@ published yet; both packages are at 0.0.1 and marked private.
 ## Unreleased
 
 - Asset Lightning, private splice profile: with
+  `dualFunding.assetSplicePayments` on, a primary forwards asset payments over
+  channels of the profile by its quotes, either leg or both, mixed with the
+  overlay both ways; prices both quote requests over them; and states its
+  forwarding terms on a second page of its discovery message (new
+  `primary.forwardingTerms`, new `service.peerForwardingTerms()`), which its
+  wallets name in the hints of asset invoices over those channels. A
+  forwarding primary with the option requires sponsor coins to settle a
+  payment that ends at it, and fee coins for one on a fixed-mode overlay
+  channel, needs no `fixedOutputFees` for the profile alone, and every host
+  reads its sponsor coins with the new `sponsorStatus()`. Without the option
+  nothing changes.
+- Asset Lightning, private splice profile: with
   `dualFunding.assetSplicePayments` on, the wallet quotes, invoices, sends and
   receives asset payments over channels of the profile directly with their
   peer, values them from each HTLC's allocations and quote record, lists them
   in `channels()` (new `kind: 'profile'`) and `paymentLimits()`, and reads
-  their ledger with the new `profileChannel()`. Forwards over them stay
-  refused. Without the option nothing changes.
+  their ledger with the new `profileChannel()`. Without the option nothing
+  changes.
 - Asset Lightning, private splice profile: the new
   `dualFunding.assetSplicePayments` option declares routed asset payments to
   an engine that lists `assetSplicePayments:v1`, and judges each update round
