@@ -6,6 +6,13 @@ published yet; both packages are at 0.0.1 and marked private.
 ## Unreleased
 
 - Asset Lightning, private splice profile: with
+  `dualFunding.assetSplicePayments` on, a wallet pays a payee past its
+  primary that the invoice's hints or the wallet's graph reach through it,
+  over channels of the profile, in one HTLC or in parts over several of
+  them: the route leaves over the channel's alias and goes on by the
+  engine's pathfinding, priced by the primary's quote, within the payment's
+  fee limit. Without the option nothing changes.
+- Asset Lightning, private splice profile: with
   `dualFunding.assetSplicePayments` on, a primary forwards asset payments over
   channels of the profile by its quotes, either leg or both, mixed with the
   overlay both ways; prices both quote requests over them; and states its

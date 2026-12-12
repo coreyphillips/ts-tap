@@ -3398,11 +3398,11 @@ export class AssetPayments {
 
 	/**
 	 * A route of an asset payment over `info`: the engine's for an overlay
-	 * channel. The engine finds none over a channel of the private splice
-	 * profile, which pays only its own peer in this version: there the
-	 * route is the one hop to the peer over the channel's alias, at no fee
-	 * and within the pathfinding's CLTV budget, and no route goes anywhere
-	 * else.
+	 * channel. Over a channel of the private splice profile, the one hop to
+	 * the peer over the channel's alias, at no fee and within the
+	 * pathfinding's CLTV budget; and to any other payee the engine's
+	 * pathfinding over the node's graph and the invoice's hints, with the
+	 * channel's alias as its only first hop.
 	 */
 	private routeOver(
 		info: Info,
@@ -3421,29 +3421,83 @@ export class AssetPayments {
 				finalCltvExpiry,
 				routingHints
 			);
+		if (!info.shortChannelId) return null;
+		if (destination.toString('hex') === info.peerPubkey) {
+			if (
+				maxFirstHopMsat < amountMsat ||
+				finalCltvExpiry > ROUTE_MAX_CLTV_EXPIRY
+			)
+				return null;
+			// As the engine's pathfinding gives a route over one local channel.
+			const hop = {
+				pubkey: Buffer.from(destination),
+				shortChannelId: Buffer.from(info.shortChannelId),
+				amountToForwardMsat: amountMsat,
+				outgoingCltvValue: finalCltvExpiry,
+				cltvExpiryDelta: 0,
+				feeBaseMsat: 0,
+				feeProportionalMillionths: 0
+			};
+			return {
+				hops: [hop],
+				totalAmountMsat: amountMsat,
+				totalCltvDelta: 0,
+				totalFeeMsat: 0n
+			} as IAssetRoute;
+		}
+		// The engine's route query needs a raw `Channel`, which a channel of
+		// the profile has none of: its own pathfinding is asked as that query
+		// asks it, over the node's graph and the invoice's hints, with the
+		// channel's alias the one first hop it may take. A node that gives no
+		// graph routes nothing past the peer.
+		const node = this.requireNode();
+		const graph = node.getGraph?.();
+		if (!graph) return null;
+		const route = native.gossip.findRoute(
+			graph,
+			Buffer.from(node.getNodeId(), 'hex'),
+			destination,
+			amountMsat,
+			finalCltvExpiry,
+			undefined,
+			undefined,
+			undefined,
+			ROUTE_MAX_CLTV_EXPIRY,
+			routingHints,
+			undefined,
+			[
+				{
+					shortChannelId: Buffer.from(info.shortChannelId),
+					peer: Buffer.from(info.peerPubkey, 'hex'),
+					outboundMsat: maxFirstHopMsat,
+					htlcMinimumMsat: 1n
+				}
+			]
+		);
+		// A hint that names this node past its start can lead the route out
+		// of it over another edge: only a route whose first hop is the peer
+		// leaves over this channel.
+		return route?.hops[0]?.pubkey.toString('hex') === info.peerPubkey
+			? route
+			: null;
+	}
+
+	/**
+	 * Waits out a cooperative restore of the node's graph before a route
+	 * over a channel of the profile is found, as the engine's own route
+	 * queries finish it first: a route found on part of the graph can be
+	 * none, or dearer than the whole graph gives. Asks the node nothing
+	 * when no channel of `channelIds` is of the profile.
+	 */
+	private async graphRestored(channelIds: readonly Buffer[]): Promise<void> {
+		const node = this.requireNode();
 		if (
-			destination.toString('hex') !== info.peerPubkey ||
-			!info.shortChannelId ||
-			maxFirstHopMsat < amountMsat ||
-			finalCltvExpiry > ROUTE_MAX_CLTV_EXPIRY
+			channelIds.some(
+				(id): boolean => this.paymentInfo(id)?.kind === 'profile'
+			) &&
+			node.isGraphRestoring?.() === true
 		)
-			return null;
-		// As the engine's pathfinding gives a route over one local channel.
-		const hop = {
-			pubkey: Buffer.from(destination),
-			shortChannelId: Buffer.from(info.shortChannelId),
-			amountToForwardMsat: amountMsat,
-			outgoingCltvValue: finalCltvExpiry,
-			cltvExpiryDelta: 0,
-			feeBaseMsat: 0,
-			feeProportionalMillionths: 0
-		};
-		return {
-			hops: [hop],
-			totalAmountMsat: amountMsat,
-			totalCltvDelta: 0,
-			totalFeeMsat: 0n
-		} as IAssetRoute;
+			await node.whenGraphRestored?.();
 	}
 
 	/** The usable channel with `peer` for the asset that holds the most of it. */
@@ -4715,6 +4769,7 @@ export class AssetPayments {
 				BeignetLightningErrorCode.InsufficientOutbound,
 				'no open asset channel carries this asset'
 			);
+		await this.graphRestored(ids);
 		const {
 			invoice,
 			amountMsat: total,
@@ -5251,6 +5306,11 @@ export class AssetPayments {
 		this.paying.set(key, barrier);
 		try {
 			if (previous) await previous;
+			await this.graphRestored(
+				params.parts?.map((part): Buffer => part.channelId) ?? [
+					params.channelId
+				]
+			);
 			return this.payOnce(params);
 		} finally {
 			release();
@@ -5280,11 +5340,19 @@ export class AssetPayments {
 			);
 		if (plan.direct ? plan.direct.id !== stored.id : stored.origin !== 'peer')
 			fail('the quote is not the one this invoice is paid under');
+		// One HTLC past the peer of a channel of the profile carries the
+		// quote's whole, which its primary values at the quote's face: a
+		// route found again that carries less pays the primary the rest.
+		const fill = fillOf(stored);
 		const prepared = this.prepareOutgoing(
 			plan.selected,
 			stored,
 			plan.invoice.paymentHash,
-			plan.routed,
+			plan.selected.kind === 'profile' &&
+				plan.route.hops.length > 1 &&
+				plan.routed < fill
+				? fill
+				: plan.routed,
 			params.maxAssetAmount
 		);
 		const current = plan.selected;

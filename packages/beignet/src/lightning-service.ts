@@ -4471,7 +4471,10 @@ export class AssetLightningService {
 	 * channel is chosen here unless `channelId` names one: one HTLC is tried
 	 * over each channel in turn, whatever its peer, the payee's channels
 	 * first and then the one that holds the most, each priced by a quote of
-	 * its own peer. `amountMsat` is for an invoice that names no amount.
+	 * its own peer. Over a channel of the private splice profile the route
+	 * leaves over the channel's alias, and goes on by the engine's
+	 * pathfinding from the peer. `amountMsat` is for an invoice that names
+	 * no amount.
 	 *
 	 * A payment one HTLC cannot carry, because no channel holds its units
 	 * or no route carries it whole, goes in parts over the asset channels of
