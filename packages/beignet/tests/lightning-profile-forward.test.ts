@@ -411,6 +411,17 @@ describe('a primary forwards over channels of the private splice profile', () =>
 				{ allocations: [{ assetId: X, units: 50n }] },
 				payment('the HTLC names an asset its channel was not funded with')
 			],
+			// A channel of the profile names issuances only: the group's key
+			// without its first byte, as the overlay reads a group, is none.
+			[
+				{
+					channelId: grouped.info.channelId,
+					allocations: [
+						{ assetId: GROUP.subarray(1).toString('hex'), units: 50n }
+					]
+				},
+				payment('the HTLC names an asset its channel was not funded with')
+			],
 			[
 				{
 					channelId: grouped.info.channelId,

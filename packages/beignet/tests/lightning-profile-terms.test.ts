@@ -527,13 +527,15 @@ describe('the forwarding terms page of the discovery message', () => {
 			below('feeBaseMsat', 1000, 2000),
 			below('feeProportionalMillionths', 1, 100)
 		]);
-		// A lease lowers the fees one channel shows: the highest counts.
-		expect(
-			forwardingTermsBelow(
-				node([{ ...node2000, feeBaseMsat: 500 }, node2000]),
-				{ ...TERMS, feeBaseMsat: 1500 }
-			)
-		).to.deep.equal([below('feeBaseMsat', 1500, 2000)]);
+		// A lease lowers the fees one channel shows: the highest counts,
+		// listed first or last.
+		for (const policies of [
+			[{ ...node2000, feeBaseMsat: 500 }, node2000],
+			[node2000, { ...node2000, feeBaseMsat: 500 }]
+		])
+			expect(
+				forwardingTermsBelow(node(policies), { ...TERMS, feeBaseMsat: 1500 })
+			).to.deep.equal([below('feeBaseMsat', 1500, 2000)]);
 		for (const quiet of [
 			forwardingTermsBelow(node([node2000]), TERMS),
 			forwardingTermsBelow(node([node2000]), {
