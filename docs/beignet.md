@@ -1857,17 +1857,19 @@ if (selectedId) {
   made and confirmed, which it does on each block. A host made without it
   hands the engine no forward hook, and `start` refuses `forwarding` and
   `primary` as before. With `dualFunding.assetSplicePayments` on, a host
-  made with `forwards` needs no `fixedOutputFees`: the engine then counts
-  its legs over the private splice profile by sponsor coins, forwards a
-  legacy overlay leg as with a pool, and refuses a fixed-mode overlay leg.
-  Such a host also tells the engine `requireFeeCoinsToSettle`, fixed when
-  the host is made and whether or not a primary is started: it settles no
-  payment that ends at it while the sponsor coins of a channel of the
-  profile, or the fee coins of a fixed-mode overlay channel, are short. A
-  host meant to receive as a wallet is made without `forwards`.
+  made with `forwards` also tells the engine `requireFeeCoinsToSettle`,
+  fixed when the host is made and whether or not a primary is started: it
+  settles no payment that ends at it while the sponsor coins of a channel
+  of the profile, or the fee coins of a fixed-mode overlay channel, are
+  short. A host meant to receive as a wallet is made without `forwards`.
   `host.sponsorStatus()` hands through the engine's read of those sponsor
   coins (needed, ready, shortfall, coin size, rate), undefined before bind
-  and on an engine without the read; warn while `shortfall` is above 0.
+  and on an engine without the read. The engine takes a new HTLC of the
+  profile that such a host settles or forwards only while `ready` covers
+  `needed` and that HTLC's own coins: 2, and its channel's anchor child's
+  (4 in all at 10 sat/vB on a channel with no other HTLC). `shortfall`
+  stays 0 below that, and reads 0 with no coin at all, so warn while
+  `ready - needed` is below what one HTLC takes.
 - `primary` is the price policy (`primaryNodePrice`), per asset ID or
   group key. `rate()` is the application's mid; a throw refuses the
   request, and both rates keep its scale, so give it at a scale fine

@@ -2027,10 +2027,16 @@ export class AssetPayments {
 	prepareForward(
 		request: IAuxiliaryForwardRequest
 	): IAuxiliaryForwardTerms | undefined {
-		// The form of an incoming leg of the private splice profile is
-		// refused before the try: its release would read every quote for a
-		// forward that reserved nothing.
-		if (request.incoming.kind === 'profile') profileLeg(request.incoming);
+		// The form of an incoming leg of the private splice profile, and a
+		// leg of a kind this node does not know, are refused before the try:
+		// its release would read every quote for a forward that reserved
+		// nothing.
+		const kind: unknown = request.incoming.kind;
+		if (kind === 'profile') profileLeg(request.incoming);
+		else if (kind !== undefined)
+			fail(
+				'this node forwards no payment over a channel of the private splice profile yet'
+			);
 		try {
 			return this.forwardTerms(request);
 		} catch (error) {
@@ -2396,6 +2402,8 @@ export class AssetPayments {
 		const channel = this.paymentChannels(quote.peer)
 			.filter(
 				(info) =>
+					// The peer the engine sends the HTLC to is the info's.
+					info.peerPubkey === quote.peer &&
 					info.state === native.channel.ChannelState.NORMAL &&
 					!info.channelId.equals(incoming.channelId) &&
 					this.matches(info, specifier) &&

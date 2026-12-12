@@ -1819,7 +1819,10 @@ export interface SponsorStatus {
 	needed: number;
 	/** The coins of at least `coinSatoshis` the wallet lists that no other spend holds. */
 	ready: number;
-	/** `max(0, needed - ready)`: while above 0, the app warns. */
+	/**
+	 * `max(0, needed - ready)`. 0 is not enough for a new HTLC of the
+	 * profile, which also takes its own 2 coins and its anchor child's.
+	 */
 	shortfall: number;
 	/** The size of one coin at `ratePerVbyte`. */
 	coinSatoshis: bigint;

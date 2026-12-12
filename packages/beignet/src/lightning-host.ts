@@ -94,16 +94,14 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 * wallets behind it. The attachment then carries the engine's
 	 * `prepareForward` and `onForwardLegResolved`, and
 	 * `start({ forwarding: true, primary })` takes new forwards. It needs
-	 * `fixedOutputFees`, since the engine refuses a forward with an overlay
-	 * leg of the fixed mode without a fee coin pool, unless
-	 * `dualFunding.assetSplicePayments` is on: a primary of the private
-	 * splice profile alone counts its legs by sponsor coins (then a legacy
-	 * overlay leg forwards as with a pool, and a fixed-mode one is refused).
-	 * It needs an engine that names `prepareForward` among its surfaces.
-	 * With the opt-in, the engine is also told to settle no payment that
-	 * ends at this node while its sponsor or fee coins are short, whether or
-	 * not a primary is started (`sponsorStatus()`). Left out, the engine is
-	 * handed no forward hook and refuses every forward with an asset leg.
+	 * `fixedOutputFees`, since the engine refuses a forward with an asset
+	 * leg without a fee coin pool, and an engine that names
+	 * `prepareForward` among its surfaces. With
+	 * `dualFunding.assetSplicePayments` on, the engine is also told to
+	 * settle no payment that ends at this node while its sponsor or fee
+	 * coins are short, whether or not a primary is started
+	 * (`sponsorStatus()`). Left out, the engine is handed no forward hook
+	 * and refuses every forward with an asset leg.
 	 */
 	forwards?: boolean;
 	now?: () => bigint;
@@ -147,9 +145,14 @@ export interface AssetLightningHost<F = unknown> {
 	 * private splice profile's channels take: needed, ready, the shortfall,
 	 * the coin size and the rate. The engine's answer, handed through
 	 * unchanged, and nothing is made by asking. Undefined before the node
-	 * is bound and on an engine without the read. Warn while `shortfall` is
-	 * above 0: a primary with the payments opt-in settles nothing that ends
-	 * at it until then.
+	 * is bound and on an engine without the read. The engine takes a new
+	 * HTLC of the profile that this node forwards, or that ends at a host
+	 * made with `forwards` and the payments opt-in, only while `ready`
+	 * covers `needed` and that HTLC's own coins: 2, and its channel's
+	 * anchor child's (4 in all at 10 sat/vB on a channel with no other
+	 * HTLC). `shortfall` stays 0 below that, and reads 0 with no coin at
+	 * all, so warn while `ready - needed` is below what one HTLC takes, not
+	 * only while `shortfall` is above 0.
 	 */
 	sponsorStatus(): SponsorStatus | undefined;
 	/** The running service, if one is. */
@@ -195,10 +198,7 @@ export const createAssetLightningHost = <F = unknown>(
 		: undefined;
 	const forwards = options.forwards === true;
 	if (forwards) {
-		if (
-			options.fixedOutputFees === undefined &&
-			options.dualFunding?.assetSplicePayments !== true
-		)
+		if (options.fixedOutputFees === undefined)
 			refuse(
 				BeignetLightningErrorCode.Invalid,
 				'a host that forwards needs fixedOutputFees: the engine refuses a forward with an asset leg without a fee coin pool'

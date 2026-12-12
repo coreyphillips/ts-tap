@@ -1608,8 +1608,9 @@ export class AssetLightningService {
 	 * The forwarding terms a connected primary states on the terms page of
 	 * its discovery message, the CLTV delta at least 40, or `undefined` when
 	 * it states none. Asset invoices over a channel of the private splice
-	 * profile name them in their hint. A primary at or before this version
-	 * drops the request, which then times out after two seconds.
+	 * profile name them in their hint. A primary from before this version,
+	 * or one made without `dualFunding.assetSplicePayments`, drops the
+	 * request, which then times out after two seconds.
 	 */
 	async peerForwardingTerms(
 		peer: Buffer

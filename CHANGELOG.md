@@ -14,9 +14,8 @@ published yet; both packages are at 0.0.1 and marked private.
   wallets name in the hints of asset invoices over those channels. A
   forwarding primary with the option requires sponsor coins to settle a
   payment that ends at it, and fee coins for one on a fixed-mode overlay
-  channel, needs no `fixedOutputFees` for the profile alone, and every host
-  reads its sponsor coins with the new `sponsorStatus()`. Without the option
-  nothing changes.
+  channel; every host reads its sponsor coins with the new
+  `sponsorStatus()`. Without the option nothing changes.
 - Asset Lightning, private splice profile: with
   `dualFunding.assetSplicePayments` on, the wallet quotes, invoices, sends and
   receives asset payments over channels of the profile directly with their
