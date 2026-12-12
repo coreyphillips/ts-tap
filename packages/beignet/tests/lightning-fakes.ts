@@ -1535,8 +1535,12 @@ export const fakeNode = (
 			network: native.invoice.Network.REGTEST
 		}),
 		getCurrentBlockHeight: (): number => 100,
-		listChannels: (): { channelId: Buffer }[] =>
-			node.channels.map((channel) => ({ channelId: channel.info.channelId })),
+		// As the engine lists them: each channel with its peer.
+		listChannels: (): { channelId: Buffer; peerPubkey: string }[] =>
+			node.channels.map((channel) => ({
+				channelId: channel.info.channelId,
+				peerPubkey: channel.info.peerPubkey
+			})),
 		listPeers: (): FakePeer[] => node.peers,
 		getRawChannel: (id: Buffer): unknown => {
 			const found = node.channels.find((c) => c.info.channelId.equals(id));

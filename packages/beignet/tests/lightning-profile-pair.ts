@@ -138,6 +138,24 @@ export interface ProfilePair {
 	 * is let go once that call has returned.
 	 */
 	closeAdds(side: 0 | 1): Promise<void>;
+	/**
+	 * Stages the outgoing HTLC of a forward `side` answered, as the engine
+	 * adds one over the profile: through the engine's own form check, at
+	 * the side's next id, declaring `declaredMsat` to its payee. Its end
+	 * reaches the payee as any add's, and the forwarder's own end is the
+	 * test's to give (`onForwardLegResolved`).
+	 */
+	forward(
+		side: 0 | 1,
+		htlc: {
+			customRecords: ReadonlyMap<bigint, Buffer>;
+			wireAmountMsat: bigint;
+			allocations?: readonly IAssetUpdateAmount[];
+			hostRecord?: Buffer;
+		},
+		paymentHash: Buffer,
+		declaredMsat: bigint
+	): bigint;
 	close(): void;
 }
 
@@ -263,7 +281,9 @@ export const openProfilePair = async (
 			getNodeInfo: (): { network: string } => ({
 				network: native.invoice.Network.REGTEST
 			}),
-			listChannels: (): { channelId: Buffer }[] => [{ channelId }],
+			listChannels: (): { channelId: Buffer; peerPubkey: string }[] => [
+				{ channelId, peerPubkey: keys[1 - s].toString('hex') }
+			],
 			// The engine holds no raw `Channel` for a channel of the profile.
 			getRawChannel: (): null => null,
 			getInvoice: (): null => null,
@@ -604,6 +624,25 @@ export const openProfilePair = async (
 				} as never);
 				closed[side].delete(htlc.id);
 			}
+		},
+		forward: (side, htlc, paymentHash, declaredMsat): bigint => {
+			const given = { channelId, ...htlc };
+			const payment = (form ? form(given, true) : given) as {
+				allocations: IAssetUpdateAmount[];
+				hostRecord?: Buffer;
+			};
+			const id = next[side] + BigInt(outbox[side].length);
+			outbox[side].push({
+				id,
+				by: side,
+				paymentHash,
+				cltvExpiry: 140,
+				allocations: payment.allocations,
+				hostRecord: payment.hostRecord ?? Buffer.alloc(0),
+				onion: Buffer.alloc(1366, Number(id % 200n) + 1),
+				declaredMsat
+			});
+			return id;
 		},
 		close: (): void => {
 			for (const host of hosts) host.payments.close();

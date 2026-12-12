@@ -911,6 +911,13 @@ export interface IAuxiliaryChannelConfig {
 	 * channel's refusal at the add is thrown (`ASSET_HTLC_NOT_ADMITTED`).
 	 */
 	sendInParts?: boolean;
+	/**
+	 * Refuses to settle a payment that ends at this node while the fee
+	 * coins its claims would take are short: the sponsor coins of a channel
+	 * of the private splice profile, the fee coins of a fixed-mode overlay
+	 * channel. A decided HTLC is never refused.
+	 */
+	requireFeeCoinsToSettle?: boolean;
 	openingCsvPolicy?(peerPubkey: string): IAuxiliaryOpeningCsvPolicy | undefined;
 	allowLegacyHtlcSignatures?(peerPubkey: string): boolean;
 	provider: IChannelAuxiliaryProvider;
@@ -1050,6 +1057,22 @@ export interface IAssetNode {
 	getFixedOutputFeeStatus?(
 		forFeeSatoshis?: bigint
 	): FixedOutputFeeStatus | undefined;
+	/**
+	 * The engine's read of the sponsor coins the private splice profile's
+	 * chain spends take. Absent on an engine from before the read existed.
+	 */
+	getFinalSponsorStatus?(): SponsorStatus;
+	/**
+	 * The fee and CLTV policy a raw `Channel` forwards at: the node's
+	 * `forwarding` config with `source: 'default'` when the channel keeps
+	 * no override. Null for an ID with no raw `Channel`.
+	 */
+	getChannelPolicy?(channelId: Buffer): {
+		feeBaseMsat: number;
+		feeProportionalMillionths: number;
+		cltvExpiryDelta: number;
+		source?: string;
+	} | null;
 	openAuxiliaryChannel(
 		peerPubkey: string,
 		fundingSatoshis: bigint,
@@ -1784,6 +1807,27 @@ export interface AssetLightningAttachment<F = unknown> {
 	 */
 	fixedOutputFees: F;
 	bind(node: unknown): void;
+}
+
+/**
+ * What the engine says of the sponsor coins the chain spends of the private
+ * splice profile's channels take, as its `getFinalSponsorStatus` returned
+ * it: nothing of it is copied or changed here.
+ */
+export interface SponsorStatus {
+	/** The coins the spends with a deadline may still take. */
+	needed: number;
+	/** The coins of at least `coinSatoshis` the wallet lists that no other spend holds. */
+	ready: number;
+	/**
+	 * `max(0, needed - ready)`. 0 is not enough for a new HTLC of the
+	 * profile, which also takes its own 2 coins and its anchor child's.
+	 */
+	shortfall: number;
+	/** The size of one coin at `ratePerVbyte`. */
+	coinSatoshis: bigint;
+	/** The rate the claims are signed at, sat/vB. */
+	ratePerVbyte: number;
 }
 
 /** What the engine's lifetime budget for fixed-output fees stands at. */

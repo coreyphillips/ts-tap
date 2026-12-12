@@ -57,6 +57,7 @@ export {
 } from './lightning-payments';
 export type {
 	AssetForwardEnd,
+	AssetForwardingTerms,
 	PrimaryAssetPrice,
 	PrimaryPricePolicy,
 	UnmatchedOutcome
@@ -64,7 +65,8 @@ export type {
 export type {
 	FixedOutputFeeBudget,
 	FixedOutputFeeRefusal,
-	FixedOutputFeeStatus
+	FixedOutputFeeStatus,
+	SponsorStatus
 } from './lightning-engine';
 export type { AssetProfileChannelView } from './lightning-profile-view';
 export type { AssetRecoveryReport } from './lightning-recovery-service';

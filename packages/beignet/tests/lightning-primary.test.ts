@@ -44,6 +44,7 @@ import {
 	type FakeNode,
 	type Started
 } from './lightning-fakes';
+import { relayDiscovery } from './lightning-profile-fixture';
 
 /** Another peer: the negation of the generator point. */
 const OTHER = Buffer.from('03' + KEY.subarray(1).toString('hex'), 'hex');
@@ -2147,25 +2148,12 @@ describe('a host that forwards', () => {
 		beforeEach(() => {
 			provider = hosted();
 			wallet = startedService([{ pubkey: primaryPeer, remoteInit: {} }]);
-			requests = [];
-			replies = [];
-			const relay =
-				(to: FakeNode, from: string, sent: Message[]) =>
-				(peer: string, type: number, payload: Buffer): void => {
-					expect(peer).to.equal(from === walletPeer ? primaryPeer : walletPeer);
-					sent.push({ type, payload });
-					to.emit('raw-custom-message', { peerPubkey: from, type, payload });
-				};
-			wallet.node.sendRawCustomMessage = relay(
-				provider.node,
-				walletPeer,
-				requests
+			const sent = relayDiscovery(
+				{ node: wallet.node, key: walletPeer },
+				{ node: provider.node, key: primaryPeer }
 			);
-			provider.node.sendRawCustomMessage = relay(
-				wallet.node,
-				primaryPeer,
-				replies
-			);
+			requests = sent.ab;
+			replies = sent.ba;
 		});
 		afterEach(() => {
 			wallet.host.close();

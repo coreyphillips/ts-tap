@@ -76,6 +76,46 @@ const profileRecords = (
 	});
 
 /**
+ * The units and quote of an incoming forward leg of the private splice
+ * profile, read from its form alone: allocations of 32-byte asset IDs, each
+ * with units above 0, a host record of exactly 32 bytes that names the
+ * quote, and `auxiliaryAmount` their sum. Refused otherwise, before any
+ * quote is read.
+ */
+const profileLeg = (
+	incoming: IAuxiliaryForwardRequest['incoming']
+): { rfqId: Buffer; units: bigint; balances: lightning.AssetBalance[] } => {
+	const allocations = incoming.allocations;
+	const record = incoming.hostRecord;
+	if (
+		!Array.isArray(allocations) ||
+		!allocations.length ||
+		allocations.some(
+			(item) =>
+				!/^[0-9a-f]{64}$/.test(String(item?.assetId)) ||
+				typeof item.units !== 'bigint' ||
+				item.units <= 0n
+		) ||
+		!Buffer.isBuffer(record) ||
+		record.length !== 32
+	)
+		fail('the incoming HTLC carries no units under a quote');
+	const units = allocations!.reduce((sum, item) => sum + item.units, 0n);
+	if (incoming.auxiliaryAmount !== units)
+		fail(
+			'the units the incoming HTLC carries are not those its allocations name'
+		);
+	return {
+		rfqId: Buffer.from(record!),
+		units,
+		balances: allocations!.map((item) => ({
+			assetId: Buffer.from(item.assetId, 'hex'),
+			amount: item.units
+		}))
+	};
+};
+
+/**
  * The Bitcoin an asset HTLC carries on the wire: upstream's 354 satoshis,
  * or just above the channel's dust limit when that is more. A payment that
  * settles moves it from the payer's side of the channel to the payee's for
@@ -255,6 +295,13 @@ export interface AssetPaymentsOptions {
 	onForward?: (end: AssetForwardEnd) => void;
 	/** Called when the engine reports an opening of this node at its point of no return. */
 	onFundingSigned?: (context: { channelId: Buffer }) => void;
+	/**
+	 * The forwarding terms a peer states on its discovery message's terms
+	 * page, read for the hint of an asset invoice over a channel of the
+	 * private splice profile: `undefined` when it states none. A throw is
+	 * said to `onError`, and the invoice names the last terms read.
+	 */
+	peerTerms?: (peer: Buffer) => Promise<AssetForwardingTerms | undefined>;
 }
 
 export interface AssetReceiveOptions {
@@ -937,6 +984,11 @@ export class AssetPayments {
 	private readonly retention: bigint;
 	/** The quotes an invoice is being made under in a call that has not returned. */
 	private readonly making = new Set<string>();
+	/** The last terms each peer's terms page answered (`undefined`: none), by peer. */
+	private readonly lastTerms = new Map<
+		string,
+		AssetForwardingTerms | undefined
+	>();
 	/**
 	 * The view each profile info was completed from, kept with the info for
 	 * the call that read it: one call reads each view once.
@@ -1975,13 +2027,13 @@ export class AssetPayments {
 	prepareForward(
 		request: IAuxiliaryForwardRequest
 	): IAuxiliaryForwardTerms | undefined {
-		// No forward over a channel of the private splice profile yet, by
-		// either leg. Refused before the try: its release would read every
-		// quote for a forward that reserved nothing.
-		if (
-			request.incoming.kind !== undefined ||
-			request.outgoing?.kind !== undefined
-		)
+		// The form of an incoming leg of the private splice profile, and a
+		// leg of a kind this node does not know, are refused before the try:
+		// its release would read every quote for a forward that reserved
+		// nothing.
+		const kind: unknown = request.incoming.kind;
+		if (kind === 'profile') profileLeg(request.incoming);
+		else if (kind !== undefined)
 			fail(
 				'this node forwards no payment over a channel of the private splice profile yet'
 			);
@@ -2107,48 +2159,47 @@ export class AssetPayments {
 		again: boolean
 	): { face: bigint; reservation?: ForwardReservation } {
 		const incoming = request.incoming;
-		const htlc = lightning.htlcFromCustomRecords(incoming.customRecords);
-		const units = lightning.sumAssetBalances(htlc.balances);
-		if (!htlc.rfqId || !htlc.balances.length || units <= 0n)
-			fail('the incoming HTLC carries no units under a quote');
-		if (incoming.auxiliaryAmount !== units)
-			fail(
-				'the units the incoming HTLC carries are not those its records name'
-			);
+		// A leg of the private splice profile carries its units in
+		// allocations and its quote in the host record; the overlay's in
+		// records.
+		const profile = incoming.kind === 'profile';
+		let leg: {
+			rfqId: Buffer;
+			units: bigint;
+			balances: lightning.AssetBalance[];
+		};
+		if (profile) leg = profileLeg(incoming);
+		else {
+			const htlc = lightning.htlcFromCustomRecords(incoming.customRecords);
+			leg = {
+				rfqId: htlc.rfqId!,
+				units: lightning.sumAssetBalances(htlc.balances),
+				balances: htlc.balances
+			};
+			if (!htlc.rfqId || !htlc.balances.length || leg.units <= 0n)
+				fail('the incoming HTLC carries no units under a quote');
+			if (incoming.auxiliaryAmount !== leg.units)
+				fail(
+					'the units the incoming HTLC carries are not those its records name'
+				);
+		}
+		const units = leg.units;
 		const peer = peerKey(incoming.peerPubkey);
-		const quote = this.quotes.get(peer, htlc.rfqId!);
+		const quote = this.quotes.get(peer, leg.rfqId);
 		if (!quote || quote.origin !== 'local')
 			return fail('the incoming HTLC names no quote this node gave its peer');
 		const terms = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
 		const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
 		if (terms.transferType !== rfq.TransferType.PayInvoice)
 			fail('the quote of the incoming HTLC is not one to pay with the asset');
-		const info = this.overlayInfo(incoming.channelId);
-		if (!info) return fail('the incoming HTLC came in on no asset channel');
-		const data = decodeAssetFunding(info.channelData);
-		// As valueIncoming reads them: an ID the channel was funded with, or
-		// the group's key without its first byte for a channel of a group.
-		const declared = data.channel.groupKey?.subarray(1);
-		if (
-			htlc.balances.some(
-				(balance) =>
-					!declared?.equals(balance.assetId) &&
-					!data.channel.fundedAssets.some((output) =>
-						output.assetId.equals(balance.assetId)
-					)
-			)
-		)
-			fail('the HTLC names an asset its channel was not funded with');
+		const group = profile
+			? this.profileLegGroup(incoming.channelId, leg.balances)
+			: this.overlayLegGroup(incoming.channelId, leg.balances);
 		if (
 			!lightning.balancesMatchSpecifier(
-				htlc.balances,
+				leg.balances,
 				lightning.quoteAssetSpecifier(terms),
-				(id) =>
-					declared?.equals(id)
-						? data.channel.groupKey
-						: data.channel.fundedAssets.find((output) =>
-								output.assetId.equals(id)
-							)?.proof.asset.groupKey?.groupPubKey
+				group
 			)
 		)
 			fail("the HTLC carries an asset other than its quote's");
@@ -2186,7 +2237,7 @@ export class AssetPayments {
 		this.requireLiveQuote(quote, accept);
 		const reserved = (milliSatoshi: bigint): ForwardReservation => ({
 			peer,
-			id: htlc.rfqId!,
+			id: leg.rfqId,
 			reservation: {
 				circuit: circuit(incoming.channelId, RECEIVED, incoming.htlcId),
 				paymentHash: request.paymentHash.toString('hex'),
@@ -2215,6 +2266,61 @@ export class AssetPayments {
 	}
 
 	/**
+	 * The group of each asset ID an overlay leg names, from its channel's
+	 * funding, once every ID is one the channel was funded with or, as
+	 * valueIncoming reads them, the group's key without its first byte.
+	 */
+	private overlayLegGroup(
+		channelId: Buffer,
+		balances: readonly lightning.AssetBalance[]
+	): (id: Buffer) => Buffer | undefined {
+		const info = this.overlayInfo(channelId);
+		if (!info) return fail('the incoming HTLC came in on no asset channel');
+		const data = decodeAssetFunding(info.channelData);
+		const declared = data.channel.groupKey?.subarray(1);
+		if (
+			balances.some(
+				(balance) =>
+					!declared?.equals(balance.assetId) &&
+					!data.channel.fundedAssets.some((output) =>
+						output.assetId.equals(balance.assetId)
+					)
+			)
+		)
+			fail('the HTLC names an asset its channel was not funded with');
+		return (id) =>
+			declared?.equals(id)
+				? data.channel.groupKey
+				: data.channel.fundedAssets.find((output) => output.assetId.equals(id))
+						?.proof.asset.groupKey?.groupPubKey;
+	}
+
+	/**
+	 * The group of each asset ID a leg of the private splice profile names:
+	 * the group of the channel's view, once every ID is among the view's
+	 * issuances. A channel of the profile names issuances only, so there is
+	 * no group-key form of an ID. Its ledger must read (T10).
+	 */
+	private profileLegGroup(
+		channelId: Buffer,
+		balances: readonly lightning.AssetBalance[]
+	): (id: Buffer) => Buffer | undefined {
+		const info = this.paymentInfo(channelId);
+		if (info?.kind !== 'profile')
+			return fail('the incoming HTLC came in on no asset channel');
+		const view = this.profileReadOf(info)?.view;
+		if (!view || view.unreadable)
+			return refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
+		if (
+			balances.some(
+				(balance) => !view.issuances.some((id) => id.equals(balance.assetId))
+			)
+		)
+			fail('the HTLC names an asset its channel was not funded with');
+		return () => view.groupKey;
+	}
+
+	/**
 	 * The outgoing asset leg of a quote this node gave to be paid, over a
 	 * usable asset channel with the quote's peer that holds its units and is
 	 * not the incoming one, the fullest first, with records and a carrier as
@@ -2237,7 +2343,12 @@ export class AssetPayments {
 		again: boolean
 	): {
 		channel: Info;
-		htlc: { customRecords: CustomRecords; wireAmountMsat: bigint };
+		htlc: {
+			customRecords: CustomRecords;
+			wireAmountMsat: bigint;
+			allocations?: IAssetUpdateAmount[];
+			hostRecord?: Buffer;
+		};
 		reservation?: ForwardReservation;
 	} {
 		const terms = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
@@ -2276,14 +2387,29 @@ export class AssetPayments {
 			this.requireLiveQuote(quote, accept);
 		}
 		const specifier = lightning.quoteAssetSpecifier(terms);
-		const channel = this.listChannels()
+		const incoming = request.incoming;
+		// The engine takes a plain final inbound (no kind, no raw `Channel`,
+		// as it tells one) only toward the profile, so profile channels go
+		// first for it. Without the opt-in the engine never asks about one.
+		const plainFinal =
+			!incoming.auxiliaryChannel &&
+			incoming.kind === undefined &&
+			!this.requireNode().getRawChannel(incoming.channelId);
+		// A profile channel holds what its ledger leaves free of sends not
+		// admitted yet, and carries an add only with one carrier of bitcoin.
+		const holds = (info: Info): bigint =>
+			info.kind === 'profile' ? this.freeUnits(info) : info.localAssetBalance;
+		const channel = this.paymentChannels(quote.peer)
 			.filter(
 				(info) =>
+					// The peer the engine sends the HTLC to is the info's.
 					info.peerPubkey === quote.peer &&
 					info.state === native.channel.ChannelState.NORMAL &&
-					!info.channelId.equals(request.incoming.channelId) &&
+					!info.channelId.equals(incoming.channelId) &&
 					this.matches(info, specifier) &&
-					info.localAssetBalance >= units
+					holds(info) >= units &&
+					(info.kind !== 'profile' ||
+						info.localBalanceMsat >= carrierMsat(info.dustLimitSatoshis))
 			)
 			// A part goes over the channel whose carrier is the smallest,
 			// the fullest of those, on a first ask and a second alike: a
@@ -2291,12 +2417,14 @@ export class AssetPayments {
 			// is larger than the one its first ask found the part pays.
 			// The whole quote goes over the fullest channel, as before.
 			.sort((a, b) => {
+				if (plainFinal && (a.kind === 'profile') !== (b.kind === 'profile'))
+					return a.kind === 'profile' ? -1 : 1;
 				if (!whole) {
 					const left = carrierMsat(a.dustLimitSatoshis);
 					const right = carrierMsat(b.dustLimitSatoshis);
 					if (left !== right) return left < right ? -1 : 1;
 				}
-				return a.localAssetBalance > b.localAssetBalance ? -1 : 1;
+				return holds(a) > holds(b) ? -1 : 1;
 			})[0];
 		if (!channel)
 			return refuse(
@@ -2420,10 +2548,9 @@ export class AssetPayments {
 		face: bigint
 	): bigint {
 		const asset = lightning.quoteAssetSpecifier(terms);
-		const carrier = this.listChannels()
+		const carrier = this.paymentChannels(quote.peer)
 			.filter(
 				(info) =>
-					info.peerPubkey === quote.peer &&
 					info.state === native.channel.ChannelState.NORMAL &&
 					this.matches(info, asset)
 			)
@@ -2487,10 +2614,21 @@ export class AssetPayments {
 		if (leg === 'outgoing' && out)
 			this.forwardTaking(resolution, () => {
 				const { quote, reservation } = out;
+				// A leg of the profile names its units by allocations as well:
+				// their sum is the HTLC's units and the reservation's.
+				const given = resolution.allocations;
 				if (
 					reservation.paymentHash !== resolution.paymentHash.toString('hex') ||
 					(typeof resolution.auxiliaryAmount === 'bigint' &&
-						resolution.auxiliaryAmount.toString() !== reservation.assetAmount)
+						resolution.auxiliaryAmount.toString() !==
+							reservation.assetAmount) ||
+					(given !== undefined &&
+						(!Array.isArray(given) ||
+							given.some((item) => typeof item?.units !== 'bigint') ||
+							given.reduce((sum, item) => sum + item.units, 0n) !==
+								resolution.auxiliaryAmount ||
+							resolution.auxiliaryAmount!.toString() !==
+								reservation.assetAmount))
 				)
 					fail("the end conflicts with the forward's reservation");
 				const peer = peerKey(quote.peer);
@@ -2619,6 +2757,11 @@ export class AssetPayments {
 	 * Whether a forward is over as far as its quote goes: the quote has
 	 * expired, and the incoming HTLC is gone from its channel, which is open
 	 * and whose state is current. It covers an end the engine never told.
+	 * An incoming channel of the private splice profile has no raw
+	 * `Channel`: there its info must list no received HTLC of the id, with
+	 * nothing of this side's still to be carried by a round, and its view
+	 * must read. A read that throws keeps the forward. A forward from a
+	 * plain final inbound has neither, and the engine's own row ends it.
 	 */
 	private forwardOver(
 		quote: lightning.StoredQuote,
@@ -2627,7 +2770,29 @@ export class AssetPayments {
 	): boolean {
 		if (rfq.decodeAccept(Buffer.from(quote.accept, 'hex')).expiry > this.now())
 			return false;
-		const state = this.requireNode().getRawChannel(channelId)?.getFullState();
+		const raw = this.requireNode().getRawChannel(channelId);
+		if (!raw) {
+			try {
+				const info = this.paymentInfo(channelId);
+				const view = info && this.profileReadOf(info)?.view;
+				return (
+					info?.kind === 'profile' &&
+					!!view &&
+					!view.unreadable &&
+					info.state === native.channel.ChannelState.NORMAL &&
+					!info.outbox &&
+					!info.undelivered &&
+					!info.roundInProgress &&
+					!info.htlcs.some(
+						(htlc) => htlc.direction === 'received' && htlc.htlcId === htlcId
+					)
+				);
+			} catch {
+				// What cannot be read proves nothing over.
+				return false;
+			}
+		}
+		const state = raw.getFullState();
 		if (
 			!state ||
 			state.state !== native.channel.ChannelState.NORMAL ||
@@ -3150,12 +3315,15 @@ export class AssetPayments {
 	/**
 	 * Every channel a payment can take, in any state: the overlay's, as
 	 * `listChannels` gives them, and each channel of the private splice
-	 * profile with its units from the ledger this wallet signed. Forwards,
-	 * closes and the backstop stay with `listChannels`.
+	 * profile with its units from the ledger this wallet signed. With
+	 * `peer`, that peer's channels only. Closes stay with `listChannels`.
 	 */
-	paymentChannels(): Info[] {
+	paymentChannels(peer?: string): Info[] {
+		// Filtered by the listing's peer before any view is read: a forward
+		// or a quote of one peer reads no other peer's ledgers.
 		return this.requireNode()
 			.listChannels()
+			.filter((info) => peer === undefined || info.peerPubkey === peer)
 			.map((info) => this.paymentInfo(info.channelId))
 			.filter((info): info is Info => info !== undefined);
 	}
@@ -3751,6 +3919,7 @@ export class AssetPayments {
 			quote = this.receiveQuoteOf(params.peer, stored, params.amount);
 			requireFineRate(params.amount, quote.rate);
 		} else quote = await this.quoteInvoice(params);
+		const page = await this.pageTerms(params);
 		const expiry = Math.min(lifetime, Number(quote.expiresAt - this.now()));
 		if (!quote.milliSatoshi || expiry < 1)
 			throw new TapError(
@@ -3783,7 +3952,7 @@ export class AssetPayments {
 		);
 		this.making.add(row.quoteId);
 		try {
-			return this.finishInvoice(node, params, quote, row, scid, expiry);
+			return this.finishInvoice(node, params, quote, row, scid, expiry, page);
 		} finally {
 			this.making.delete(row.quoteId);
 		}
@@ -3795,7 +3964,8 @@ export class AssetPayments {
 		quote: AssetReceiveQuote,
 		row: MakingRow,
 		scid: Buffer,
-		expiry: number
+		expiry: number,
+		page?: AssetForwardingTerms
 	): AssetInvoiceResult {
 		const invoice = createAssetInvoice(node, {
 			amountMsat: quote.milliSatoshi,
@@ -3810,7 +3980,7 @@ export class AssetPayments {
 					{
 						pubkey: params.peer,
 						shortChannelId: scid,
-						...this.hintTerms(node, params)
+						...this.hintTerms(node, params, page)
 					}
 				]
 			],
@@ -3864,61 +4034,100 @@ export class AssetPayments {
 	}
 
 	/**
-	 * The terms the peer forwards to this wallet at, for the hint of an
-	 * invoice: those of the peer's own channel_update for the channel the
-	 * payment comes in by, the latest the engine kept for it, as tapd puts a
-	 * channel's inbound policy into the hint of its asset invoices. A payer
-	 * that took a lower CLTV delta from the hint than the peer's node keeps is
-	 * refused with incorrect_cltv_expiry at the peer, and its node then has to
-	 * learn the peer's terms from that refusal and try again; a payer that
-	 * splits the payment has every part refused at once, and fails. Without
-	 * such an update, or with one whose terms are not whole numbers, lnd's
-	 * defaults (`ASSET_HINT_DEFAULT_TERMS`), which Lightning Labs peers keep.
-	 * The delta is never below 40 (`ASSET_FORWARD_MIN_CLTV_DELTA`), whatever
-	 * the peer's policy says: a node of this engine that forwards to the
-	 * invoice refuses less.
+	 * The channels the hint of an invoice for `params` ends over: the
+	 * peer's usable channels for the asset whose peer side holds the
+	 * amount, the fullest first.
 	 */
-	private hintTerms(
-		node: IAssetNode,
-		params: AssetReceiveOptions
-	): {
-		feeBaseMsat: number;
-		feeProportionalMillionths: number;
-		cltvExpiryDelta: number;
-	} {
-		const through = this.paymentChannels()
+	private hintChannels(params: AssetReceiveOptions): Info[] {
+		return this.paymentChannels(params.peer.toString('hex'))
 			.filter(
 				(info) =>
-					info.peerPubkey === params.peer.toString('hex') &&
 					info.state === native.channel.ChannelState.NORMAL &&
 					this.matches(info, params.asset) &&
 					info.remoteAssetBalance >= params.amount
 			)
 			.sort((a, b) => (a.remoteAssetBalance > b.remoteAssetBalance ? -1 : 1));
-		const state = through.length
-			? (node.getRawChannel(through[0].channelId)?.getFullState() as
-					| {
-							remoteForwardingPolicy?: {
-								feeBaseMsat: number;
-								feeProportionalMillionths: number;
-								cltvExpiryDelta: number;
-							} | null;
-					  }
-					| undefined)
+	}
+
+	/**
+	 * The peer's terms page, read once for an invoice whose hint ends over a
+	 * channel of the private splice profile, where the peer's node sends no
+	 * channel_update of its own: `undefined` for any other invoice, and when
+	 * the peer states none. A refused read is said to `onError`, and the
+	 * last answer read from the peer stands in: the peer, having the
+	 * payments pair on such a channel, answers the page, so a refusal is a
+	 * slow or broken link.
+	 */
+	private async pageTerms(
+		params: AssetReceiveOptions
+	): Promise<AssetForwardingTerms | undefined> {
+		const read = this.options.peerTerms;
+		if (
+			!read ||
+			!this.hintChannels(params).some((info) => info.kind === 'profile')
+		)
+			return undefined;
+		const peer = params.peer.toString('hex');
+		try {
+			const terms = await read(params.peer);
+			this.lastTerms.set(peer, terms);
+			return terms;
+		} catch (error) {
+			this.options.onError?.(error);
+			return this.lastTerms.get(peer);
+		}
+	}
+
+	/**
+	 * The terms the peer forwards to this wallet at, for the hint of an
+	 * invoice. Over an overlay channel, those of the peer's own
+	 * channel_update for the channel the payment comes in by, the latest the
+	 * engine kept for it, as tapd puts a channel's inbound policy into the
+	 * hint of its asset invoices. Over a channel of the private splice
+	 * profile, the terms its page states (`page`). A payer that took a lower
+	 * CLTV delta from the hint than the peer's node keeps is refused with
+	 * incorrect_cltv_expiry at the peer, and its node then has to learn the
+	 * peer's terms from that refusal and try again; a payer that splits the
+	 * payment has every part refused at once, and fails. Without such terms,
+	 * or with ones that are not whole numbers, lnd's defaults
+	 * (`ASSET_HINT_DEFAULT_TERMS`), which Lightning Labs peers keep. With
+	 * channels of both kinds, the peer may forward over either, so each
+	 * field is the larger of the two. The delta is never below 40
+	 * (`ASSET_FORWARD_MIN_CLTV_DELTA`), whatever the peer's policy says: a
+	 * node of this engine that forwards to the invoice refuses less.
+	 */
+	private hintTerms(
+		node: IAssetNode,
+		params: AssetReceiveOptions,
+		page?: AssetForwardingTerms
+	): AssetForwardingTerms {
+		const through = this.hintChannels(params);
+		const overlay = through.find((info) => info.kind !== 'profile');
+		const state = overlay
+			? (node.getRawChannel(overlay.channelId)?.getFullState() as
+					{ remoteForwardingPolicy?: AssetForwardingTerms | null } | undefined)
 			: undefined;
 		const policy = state?.remoteForwardingPolicy;
-		const terms =
-			policy &&
-			Number.isInteger(policy.feeBaseMsat) &&
-			Number.isInteger(policy.feeProportionalMillionths) &&
-			Number.isInteger(policy.cltvExpiryDelta)
-				? policy
+		const whole = (
+			terms?: AssetForwardingTerms | null
+		): AssetForwardingTerms =>
+			terms &&
+			Number.isInteger(terms.feeBaseMsat) &&
+			Number.isInteger(terms.feeProportionalMillionths) &&
+			Number.isInteger(terms.cltvExpiryDelta)
+				? terms
 				: ASSET_HINT_DEFAULT_TERMS;
+		const kinds = [
+			...(overlay || !through.length ? [whole(policy)] : []),
+			...(through.some((info) => info.kind === 'profile') ? [whole(page)] : [])
+		];
+		const most = (field: keyof AssetForwardingTerms): number =>
+			Math.max(...kinds.map((terms) => terms[field]));
 		return {
-			feeBaseMsat: terms.feeBaseMsat,
-			feeProportionalMillionths: terms.feeProportionalMillionths,
+			feeBaseMsat: most('feeBaseMsat'),
+			feeProportionalMillionths: most('feeProportionalMillionths'),
 			cltvExpiryDelta: Math.max(
-				terms.cltvExpiryDelta,
+				most('cltvExpiryDelta'),
 				ASSET_FORWARD_MIN_CLTV_DELTA
 			)
 		};
@@ -5562,10 +5771,28 @@ export interface PrimaryAssetPrice {
 	lifetimeSeconds?: number;
 }
 
+/**
+ * The terms a node forwards at, as BOLT 7's channel_update sizes them: a
+ * base fee and a proportional fee (u32 each), and a CLTV delta (u16).
+ */
+export interface AssetForwardingTerms {
+	feeBaseMsat: number;
+	feeProportionalMillionths: number;
+	cltvExpiryDelta: number;
+}
+
 /** How a primary prices: the assets it converts, each with its own terms. */
 export interface PrimaryPricePolicy {
 	assets: readonly PrimaryAssetPrice[];
 	now?: () => bigint;
+	/**
+	 * The node's default forwarding terms, its `forwarding` config, at
+	 * which every channel of the private splice profile forwards. Stated to
+	 * its wallets on the terms page of its discovery message, for the hints
+	 * of their asset invoices over those channels; left out, they name
+	 * lnd's defaults. Read once at start.
+	 */
+	forwardingTerms?: AssetForwardingTerms;
 }
 
 /** The longest a quote of a primary lives: an hour, as a user wallet's. */
@@ -5586,6 +5813,22 @@ const sameAsset = (
 const checkPrimaryPolicy = (policy: PrimaryPricePolicy): void => {
 	const bad = (message: string): never =>
 		refuse(BeignetLightningErrorCode.Invalid, message);
+	const terms = policy?.forwardingTerms;
+	const whole = (value: unknown, least: number, most: number): boolean =>
+		Number.isSafeInteger(value) &&
+		(value as number) >= least &&
+		(value as number) <= most;
+	if (
+		terms !== undefined &&
+		!(
+			whole(terms?.feeBaseMsat, 0, 0xffff_ffff) &&
+			whole(terms?.feeProportionalMillionths, 0, 0xffff_ffff) &&
+			whole(terms?.cltvExpiryDelta, 1, 0xffff)
+		)
+	)
+		bad(
+			'forwardingTerms must give whole fees from 0 to 4,294,967,295 and a CLTV delta from 1 to 65,535'
+		);
 	const assets = policy?.assets;
 	if (!Array.isArray(assets))
 		bad('a primary price policy requires an array of assets');
@@ -5639,8 +5882,20 @@ export const livePrimaryPolicy = (
 	// primaryNodePrice checks this initial list before the service starts.
 	let previous = configured.assets;
 	let offered = previous;
+	// Copied once, at start: the node's forwarding config is fixed for its
+	// life, so a later change to the application's object reaches no page.
+	const terms = configured.forwardingTerms;
 	return {
 		now: configured.now ?? now,
+		...(terms === undefined
+			? {}
+			: {
+					forwardingTerms: Object.freeze({
+						feeBaseMsat: terms?.feeBaseMsat,
+						feeProportionalMillionths: terms?.feeProportionalMillionths,
+						cltvExpiryDelta: terms?.cltvExpiryDelta
+					} as AssetForwardingTerms)
+				}),
 		get assets(): readonly PrimaryAssetPrice[] {
 			const assets = configured.assets;
 			if (assets !== previous) {
@@ -5705,7 +5960,8 @@ interface PricedQuote {
  * refused, so that no peer can make a wallet's alias ambiguous.
  */
 export const primaryNodePrice = (
-	payments: Pick<AssetPayments, 'listChannels' | 'matches' | 'quotes'>,
+	payments: Pick<AssetPayments, 'listChannels' | 'matches' | 'quotes'> &
+		Partial<Pick<AssetPayments, 'paymentChannels'>>,
 	policy: PrimaryPricePolicy
 ): lightning.RfqServerOptions['price'] => {
 	checkPrimaryPolicy(policy);
@@ -5793,14 +6049,16 @@ export const primaryNodePrice = (
 		/** A BTC in millisatoshis, at the mid's scale. */
 		const btc = rfq.MILLI_SATOSHIS_PER_BTC * 10n ** BigInt(mid.scale);
 		const spread = BigInt(entry.spreadPpm);
-		const channels = payments
-			.listChannels()
-			.filter(
-				(info) =>
-					info.peerPubkey === peerHex &&
-					info.state === native.channel.ChannelState.NORMAL &&
-					payments.matches(info, asset)
-			);
+		// Channels of the private splice profile count by their ledgers'
+		// free and peer units; a caller of the older shape prices the overlay.
+		const channels = (
+			payments.paymentChannels?.(peerHex) ?? payments.listChannels()
+		).filter(
+			(info) =>
+				info.peerPubkey === peerHex &&
+				info.state === native.channel.ChannelState.NORMAL &&
+				payments.matches(info, asset)
+		);
 		let rate: rfq.FixedPoint;
 		let units: bigint;
 		if (buy) {
@@ -5894,4 +6152,43 @@ export const primaryNodePrice = (
 		});
 		return { assetRate: rate, expiry };
 	};
+};
+
+/**
+ * What the terms a primary states fall short of its node's own forwarding
+ * policy by, one text for each field below it: the node's answer for any
+ * raw `Channel` that keeps no override (`source: 'default'`), the highest
+ * where several answer, since a lease only lowers its fees. The terms are
+ * `stated`, or lnd's defaults when the primary states none. Empty when the
+ * node has no such read or no such channel.
+ */
+export const forwardingTermsBelow = (
+	node: Pick<IAssetNode, 'listChannels' | 'getRawChannel' | 'getChannelPolicy'>,
+	stated: AssetForwardingTerms | undefined
+): string[] => {
+	const terms = stated ?? ASSET_HINT_DEFAULT_TERMS;
+	const fields = [
+		'feeBaseMsat',
+		'feeProportionalMillionths',
+		'cltvExpiryDelta'
+	] as const;
+	const most = {
+		feeBaseMsat: -1,
+		feeProportionalMillionths: -1,
+		cltvExpiryDelta: -1
+	};
+	for (const { channelId } of node.listChannels()) {
+		if (!node.getRawChannel(channelId)) continue;
+		const policy = node.getChannelPolicy?.(channelId);
+		if (policy?.source !== 'default') continue;
+		for (const field of fields)
+			if (Number.isSafeInteger(policy[field]))
+				most[field] = Math.max(most[field], policy[field]);
+	}
+	return fields
+		.filter((field) => terms[field] < most[field])
+		.map(
+			(field) =>
+				`the forwarding terms this primary states are below the node's: ${field} ${terms[field]} under ${most[field]}; its wallets' asset invoices over the profile would be refused`
+		);
 };

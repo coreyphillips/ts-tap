@@ -1,3 +1,4 @@
+import { TapError } from 'ts-tap';
 import { DualFundingWallet } from './lightning-dual-funding';
 import type { DualFundingPolicy } from './lightning-dual-funding-data';
 import type { IAuxiliaryDualFunding } from './lightning-engine';
@@ -13,11 +14,14 @@ import {
 	type IAuxiliaryForwardLegResolution,
 	type IAuxiliaryForwardRequest,
 	type IAuxiliaryForwardTerms,
-	type IAuxiliaryOpeningCsvPolicy
+	type IAuxiliaryOpeningCsvPolicy,
+	type SponsorStatus
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import {
 	AssetPayments,
+	forwardingTermsBelow,
+	type AssetForwardingTerms,
 	livePrimaryPolicy,
 	primaryNodePrice,
 	userNodePrice,
@@ -92,8 +96,12 @@ export interface AssetLightningHostOptions<F = unknown> {
 	 * `start({ forwarding: true, primary })` takes new forwards. It needs
 	 * `fixedOutputFees`, since the engine refuses a forward with an asset
 	 * leg without a fee coin pool, and an engine that names
-	 * `prepareForward` among its surfaces. Left out, the engine is handed
-	 * no forward hook and refuses every forward with an asset leg.
+	 * `prepareForward` among its surfaces. With
+	 * `dualFunding.assetSplicePayments` on, the engine is also told to
+	 * settle no payment that ends at this node while its sponsor or fee
+	 * coins are short, whether or not a primary is started
+	 * (`sponsorStatus()`). Left out, the engine is handed no forward hook
+	 * and refuses every forward with an asset leg.
 	 */
 	forwards?: boolean;
 	now?: () => bigint;
@@ -132,6 +140,21 @@ export interface AssetLightningHost<F = unknown> {
 	fixedOutputFeeStatus(
 		forFeeSatoshis?: bigint
 	): FixedOutputFeeStatus | undefined;
+	/**
+	 * The engine's read of the sponsor coins the chain spends of the
+	 * private splice profile's channels take: needed, ready, the shortfall,
+	 * the coin size and the rate. The engine's answer, handed through
+	 * unchanged, and nothing is made by asking. Undefined before the node
+	 * is bound and on an engine without the read. The engine takes a new
+	 * HTLC of the profile that this node forwards, or that ends at a host
+	 * made with `forwards` and the payments opt-in, only while `ready`
+	 * covers `needed` and that HTLC's own coins: 2, and its channel's
+	 * anchor child's (4 in all at 10 sat/vB on a channel with no other
+	 * HTLC). `shortfall` stays 0 below that, and reads 0 with no coin at
+	 * all, so warn while `ready - needed` is below what one HTLC takes, not
+	 * only while `shortfall` is above 0.
+	 */
+	sponsorStatus(): SponsorStatus | undefined;
 	/** The running service, if one is. */
 	service(): AssetLightningService | undefined;
 	/** Closes the service and the quote transport. For when the node stops. */
@@ -397,7 +420,9 @@ export const createAssetLightningHost = <F = unknown>(
 			service && primary ? primaryPolicy : undefined,
 		onHtlc: (outcome): void => service?.htlcResolved(outcome),
 		onForward: (end): void => service?.forwardResolved(end),
-		onFundingSigned: (context): void => service?.fundingSigned(context)
+		onFundingSigned: (context): void => service?.fundingSigned(context),
+		peerTerms: async (peer): Promise<AssetForwardingTerms | undefined> =>
+			(service ?? waiting()).peerForwardingTerms(peer)
 	});
 	const attachment: AssetLightningAttachment<F | undefined> = {
 		auxiliaryChannels: {
@@ -427,6 +452,11 @@ export const createAssetLightningHost = <F = unknown>(
 						): void => payments.onForwardLegResolved(resolution)
 					}
 				: {}),
+			// A primary of the private splice profile settles nothing that
+			// ends at it while its claims' coins are short. Fixed at attach,
+			// as the engine reads it: a wallet, which does not forward, is
+			// made without it.
+			...(forwards && declared ? { requireFeeCoinsToSettle: true } : {}),
 			resolveIncoming: (peer, id) => service?.hooks.resolveIncoming(peer, id),
 			beforeAccept: async (channel, peer) =>
 				(service ?? waiting()).hooks.beforeAccept!(channel, peer),
@@ -452,6 +482,9 @@ export const createAssetLightningHost = <F = unknown>(
 		attachment,
 		fixedOutputFeeStatus(forFeeSatoshis): FixedOutputFeeStatus | undefined {
 			return node?.getFixedOutputFeeStatus?.(forFeeSatoshis);
+		},
+		sponsorStatus(): SponsorStatus | undefined {
+			return node?.getFinalSponsorStatus?.();
 		},
 		start(adapter, startOptions): AssetLightningService {
 			if (!node)
@@ -509,7 +542,8 @@ export const createAssetLightningHost = <F = unknown>(
 					primary: policy,
 					now,
 					onError: startOptions.onError ?? options.onError,
-					assumeNegotiatedChannelConfig
+					assumeNegotiatedChannelConfig,
+					profilePayments: declared
 				},
 				() => {
 					if (service === started) {
@@ -534,6 +568,14 @@ export const createAssetLightningHost = <F = unknown>(
 			price = pricing;
 			primary = startOptions.forwarding === true;
 			primaryPolicy = policy;
+			// Wallets name the page's terms over the profile: terms below
+			// what the node charges would have every such payment refused.
+			// Said, never refused.
+			if (declared && policy)
+				for (const text of forwardingTermsBelow(node, policy.forwardingTerms))
+					(startOptions.onError ?? options.onError)?.(
+						new TapError(BeignetLightningErrorCode.Invalid, text)
+					);
 			return started;
 		},
 		service: () => service,

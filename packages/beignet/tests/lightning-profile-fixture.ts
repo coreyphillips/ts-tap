@@ -13,9 +13,29 @@ import {
 } from '../src/lightning-dual-funding-data';
 import { retainSplice } from '../src/lightning-dual-splice-store';
 import type { StoredHtlc } from '../src/lightning-dual-update-state';
-import type { IProfileChannelInfo } from '../src/lightning-engine';
-import type { AssetPayments } from '../src/lightning-payments';
 import {
+	createAssetLightningHost,
+	lightningStore,
+	type AssetLightningHost,
+	type AssetLightningHostOptions
+} from '../src/lightning';
+import type {
+	IAuxiliaryChannelConfig,
+	IAuxiliaryForwardRequest,
+	IProfileChannelInfo
+} from '../src/lightning-engine';
+import {
+	AssetPayments,
+	type AssetForwardEnd,
+	type AssetHtlcOutcome,
+	type PrimaryPricePolicy
+} from '../src/lightning-payments';
+import {
+	engineStatesItsOwnContract,
+	fakeBackend,
+	fakeChannel,
+	fakeNode,
+	fakeOrdinaryChannel,
 	fakeProfileChannel,
 	FUNDED_ASSET,
 	GROUP,
@@ -26,6 +46,8 @@ import {
 	routesThrough,
 	startedService,
 	type FakeChannel,
+	type FakeHtlc,
+	type FakeNode,
 	type Started
 } from './lightning-fakes';
 
@@ -83,8 +105,8 @@ export const withProfileChannel = (
 	const raw = node.getRawChannel.bind(node);
 	node.listChannels = (): unknown => [
 		...(list() as { channelId: Buffer }[]),
-		{ channelId: Buffer.from(PROFILE) },
-		{ channelId: Buffer.from(PROFILE_AWAY) }
+		{ channelId: Buffer.from(PROFILE), peerPubkey: KEY.toString('hex') },
+		{ channelId: Buffer.from(PROFILE_AWAY), peerPubkey: AWAY }
 	];
 	node.getAuxiliaryChannelInfo = (id: unknown): unknown =>
 		!ours(id as Buffer)
@@ -655,3 +677,365 @@ export const checkAnsweredRun = (answered: string[], left: string[]): void => {
 		);
 	expect(answered[9]).to.match(/: refused ERR_BEIGNET_LN_PEER_OFFLINE /);
 };
+
+/** Wallet A of a primary's tests: the negation of the generator point. */
+export const OTHER = Buffer.from(AWAY, 'hex');
+/** One asset unit for one satoshi, in units per BTC. */
+export const NOMINAL: rfq.FixedPoint = { coefficient: 100_000_000n, scale: 0 };
+/** The quote B was given to be paid 150 units, at one unit a satoshi. */
+export const OUT_ID = Buffer.alloc(32, 0x51);
+/** The quote A was given to pay 50,000 msat with 50 units. */
+export const PAY_ID = Buffer.alloc(32, 0x52);
+/** The payment hash of the forwards of a primary's tests. */
+export const FORWARD_HASH = createHash('sha256')
+	.update(Buffer.alloc(32, 0x77))
+	.digest();
+/** The ordinary channel a bitcoin HTLC comes in on, with a third node. */
+export const IN = Buffer.alloc(32, 0x31);
+/** The short channel id of a quote: its alias. */
+export const alias = (id: Buffer): Buffer => {
+	const scid = Buffer.alloc(8);
+	scid.writeBigUInt64BE(rfq.quoteIdToScid(id));
+	return scid;
+};
+
+/**
+ * A quote a primary issued because `from` asked, as the rfq server keeps
+ * it: to be paid `units` (`ReceivePayment`) or, for `sell`, to pay `msat`
+ * with `asset` (`PayInvoice`), at `rate`.
+ */
+export const issuedQuote = (
+	seed: number,
+	options: {
+		sell?: boolean;
+		units?: bigint;
+		msat?: bigint;
+		rate?: rfq.FixedPoint;
+		expiry?: bigint;
+		from?: Buffer;
+		asset?: rfq.AssetSpecifier;
+	} = {}
+): rfq.AcceptedQuote => {
+	const id = Buffer.alloc(32, seed);
+	const now = 1_000n;
+	const expiry = options.expiry ?? now + 600n;
+	const from = options.from ?? KEY;
+	const bitcoin = { assetId: Buffer.alloc(32) };
+	const asset = options.asset ?? { assetId: FUNDED_ASSET };
+	const rate = options.rate ?? NOMINAL;
+	return new rfq.QuoteSession(
+		from,
+		{
+			version: 1,
+			id,
+			transferType: options.sell
+				? rfq.TransferType.PayInvoice
+				: rfq.TransferType.ReceivePayment,
+			expiry,
+			inAsset: options.sell ? bitcoin : asset,
+			outAsset: options.sell ? asset : bitcoin,
+			maxInAsset: options.sell
+				? (options.msat ?? 25_000n)
+				: (options.units ?? 25n),
+			executionPolicy: rfq.ExecutionPolicy.FillOrKill
+		},
+		now
+	).receive(
+		from,
+		rfq.RFQ_ACCEPT_TYPE,
+		rfq.encodeAccept({
+			version: 1,
+			id,
+			expiry,
+			signature: Buffer.alloc(64),
+			inAssetRate: options.sell ? rfq.BTC_RATE : rate,
+			outAssetRate: options.sell ? rate : rfq.BTC_RATE
+		}),
+		now
+	) as rfq.AcceptedQuote;
+};
+
+export interface ProfilePrimary {
+	backend: ReturnType<typeof fakeBackend>;
+	store: lightning.LightningStore;
+	payments: AssetPayments;
+	node: FakeNode;
+	clock: { now: bigint };
+	/** Whether a primary is started, and the policy the payments read. */
+	switch: { forwarding: boolean; policy?: PrimaryPricePolicy };
+	ends: AssetForwardEnd[];
+	htlcs: AssetHtlcOutcome[];
+	errors: unknown[];
+	/** P's profile channel with B (KEY): 200 units of FUNDED_ASSET on P's side, 100 on B's. */
+	toB: FakeChannel;
+	/** A's profile channel with P (OTHER): 100 units on P's side, 200 on A's. */
+	fromA: FakeChannel;
+	/** Adds a channel of the profile with `peer`, its opening in P's store. */
+	addProfile: (
+		seed: number,
+		peer: Buffer,
+		assets: readonly ProfileUnits[],
+		more?: { group?: Buffer; localBalanceMsat?: bigint }
+	) => FakeChannel;
+	/** Adds an overlay channel with `peer` holding `local` units of FUNDED_ASSET on P's side. */
+	addOverlay: (seed: number, peer: Buffer, local: bigint) => FakeChannel;
+	/** A forward of a bitcoin HTLC that came in on IN (no raw `Channel`), to `quote`. */
+	btcIn: (
+		more?: Partial<IAuxiliaryForwardRequest>,
+		quote?: Buffer
+	) => IAuxiliaryForwardRequest;
+	/**
+	 * A forward of A's HTLC of `units` over `fromA` under PAY_ID, as the
+	 * engine builds the incoming leg of the profile, out over an ordinary
+	 * channel the onion names unless `request` says otherwise.
+	 */
+	profileIn: (
+		units?: bigint,
+		more?: Partial<IAuxiliaryForwardRequest['incoming']>,
+		request?: Partial<IAuxiliaryForwardRequest>
+	) => IAuxiliaryForwardRequest;
+	reservations: (id: Buffer, peer?: Buffer) => lightning.QuoteReservation[];
+}
+
+const primaries: AssetPayments[] = [];
+/** Closes every payments object `profilePrimary` made. */
+export const closePrimaries = (): void => {
+	for (const payments of primaries.splice(0)) payments.close();
+};
+
+/**
+ * A primary P between wallet B (KEY) and wallet A (OTHER) over channels of
+ * the private splice profile, as the forward tests of the overlay's
+ * primary make one: B's quote to be paid (OUT_ID) and A's quote to pay
+ * (PAY_ID) in its book, its hooks called directly, and each channel's
+ * opening in P's store. Call inside `withAssetEngine()`.
+ */
+export const profilePrimary = (): ProfilePrimary => {
+	const backend = fakeBackend();
+	const store = lightningStore(backend, 'tap/ln/');
+	const clock = { now: 1_000n };
+	const toggle: ProfilePrimary['switch'] = { forwarding: true };
+	const ends: AssetForwardEnd[] = [];
+	const htlcs: AssetHtlcOutcome[] = [];
+	const errors: unknown[] = [];
+	const payments = new AssetPayments({
+		store,
+		chainParamsHrp: 'taprt',
+		now: (): bigint => clock.now,
+		forwarding: (): boolean => toggle.forwarding,
+		primaryPolicy: (): PrimaryPricePolicy | undefined => toggle.policy,
+		onForward: (end): number => ends.push(end),
+		onHtlc: (outcome): number => htlcs.push(outcome),
+		onError: (error): number => errors.push(error)
+	});
+	primaries.push(payments);
+	const node = fakeNode(
+		[
+			{ pubkey: KEY.toString('hex'), remoteInit: {} },
+			{ pubkey: AWAY, remoteInit: {} }
+		],
+		() => clock.now
+	);
+	node.hooks = payments.hooks as IAuxiliaryChannelConfig;
+	const addProfile: ProfilePrimary['addProfile'] = (
+		seed,
+		peer,
+		assets,
+		more = {}
+	) => {
+		const channel = fakeProfileChannel(
+			seed,
+			peer.toString('hex'),
+			more.localBalanceMsat
+		);
+		node.channels.push(channel);
+		profileStore(store, {
+			channelId: channel.info.channelId,
+			initiator: true,
+			assets,
+			...(more.group ? { group: more.group } : {})
+		});
+		return channel;
+	};
+	const addOverlay: ProfilePrimary['addOverlay'] = (seed, peer, local) => {
+		const channel = fakeChannel(seed, peer.toString('hex'), 'NORMAL', local);
+		node.channels.push(channel);
+		return channel;
+	};
+	const toB = addProfile(0x77, KEY, [
+		{ assetId: FUNDED_ASSET, local: 200n, peer: 100n }
+	]);
+	const fromA = addProfile(0x78, OTHER, [
+		{ assetId: FUNDED_ASSET, local: 100n, peer: 200n }
+	]);
+	payments.bind(node);
+	payments.quotes.put(issuedQuote(0x51, { units: 150n }), 'local');
+	payments.quotes.put(
+		issuedQuote(0x52, { sell: true, msat: 50_000n, from: OTHER }),
+		'local'
+	);
+	return {
+		backend,
+		store,
+		payments,
+		node,
+		clock,
+		switch: toggle,
+		ends,
+		htlcs,
+		errors,
+		toB,
+		fromA,
+		addProfile,
+		addOverlay,
+		btcIn: (more = {}, quote = OUT_ID): IAuxiliaryForwardRequest => ({
+			paymentHash: FORWARD_HASH,
+			incoming: {
+				channelId: IN,
+				peerPubkey: AWAY,
+				htlcId: 5n,
+				wireAmountMsat: 151_000n,
+				cltvExpiry: 600,
+				customRecords: new Map(),
+				auxiliaryChannel: false
+			},
+			shortChannelId: alias(quote),
+			amountToForwardMsat: 150_000n,
+			outgoingCltvExpiry: 500,
+			...more
+		}),
+		profileIn: (
+			units = 50n,
+			more = {},
+			request = {}
+		): IAuxiliaryForwardRequest => ({
+			paymentHash: FORWARD_HASH,
+			incoming: {
+				channelId: fromA.info.channelId,
+				peerPubkey: AWAY,
+				htlcId: 7n,
+				wireAmountMsat: 355_000n,
+				cltvExpiry: 600,
+				auxiliaryAmount: units,
+				customRecords: new Map(),
+				auxiliaryChannel: true,
+				kind: 'profile',
+				allocations: [{ assetId: FUNDED_ASSET.toString('hex'), units }],
+				hostRecord: Buffer.from(PAY_ID),
+				...more
+			},
+			shortChannelId: Buffer.alloc(8, 0x61),
+			amountToForwardMsat: 49_000n,
+			outgoingCltvExpiry: 500,
+			outgoing: {
+				channelId: Buffer.alloc(32, 0x41),
+				peerPubkey: KEY.toString('hex'),
+				auxiliaryChannel: false
+			},
+			...request
+		}),
+		reservations: (id, peer = id.equals(PAY_ID) ? OTHER : KEY) =>
+			payments.quotes.get(peer, id)?.reservations ?? []
+	};
+};
+
+/**
+ * Lists the outgoing HTLC of a forward's answer in its profile channel, as
+ * the engine stages the add in the same turn as the answer: offered at the
+ * channel's next id, with the answer's allocations and record.
+ */
+export const stageAdd = (
+	channel: FakeChannel,
+	htlc: { allocations?: readonly IAssetUpdateUnits[]; hostRecord?: Buffer },
+	paymentHash: Buffer = FORWARD_HASH
+): bigint => {
+	const id = channel.info.nextLocalHtlcId;
+	const allocations = (htlc.allocations ?? []).map((item) => ({ ...item }));
+	(channel.state.htlcs as Map<string, FakeHtlc>).set(`offered-${id}`, {
+		id,
+		direction: native.channel.HtlcDirection.OFFERED,
+		state: native.channel.HtlcState.COMMITTED,
+		paymentHash,
+		amountMsat: 355_000n,
+		customRecords: new Map(),
+		auxiliaryAmount: allocations.reduce((sum, item) => sum + item.units, 0n),
+		allocations,
+		...(htlc.hostRecord ? { hostRecord: Buffer.from(htlc.hostRecord) } : {})
+	});
+	channel.info.nextLocalHtlcId = id + 1n;
+	return id;
+};
+type IAssetUpdateUnits = { assetId: string; units: bigint };
+
+/** Gives `channel` a raw ordinary `Channel` on the node, as a plain channel the payer came in on. */
+export const ordinaryIn = (node: FakeNode, channelId: Buffer = IN): void => {
+	const channel = fakeOrdinaryChannel(channelId[0], AWAY);
+	channel.info.channelId = Buffer.from(channelId);
+	node.channels.push(channel);
+};
+
+/** Makes the ledger of every channel of the profile in `backend` unreadable: the openings' funding records are gone. */
+export const breakLedgers = (backend: { rows: Map<string, unknown> }): void => {
+	for (const key of [...backend.rows.keys()])
+		if (key.includes('/dual-opening/v1/final/')) backend.rows.delete(key);
+};
+
+type Message = { type: number; payload: Buffer };
+/**
+ * Relays the discovery messages of two fake nodes to each other, each
+ * from its own key, and records each one sent: `a` (key `aKey`) to `b`
+ * (key `bKey`) in `sent.ab`, and back in `sent.ba`.
+ */
+export const relayDiscovery = (
+	a: { node: FakeNode; key: string },
+	b: { node: FakeNode; key: string }
+): { ab: Message[]; ba: Message[] } => {
+	const sent = { ab: [] as Message[], ba: [] as Message[] };
+	const relay =
+		(to: FakeNode, from: string, peer: string, log: Message[]) =>
+		(target: string, type: number, payload: Buffer): void => {
+			expect(target).to.equal(peer);
+			log.push({ type, payload: Buffer.from(payload) });
+			to.emit('raw-custom-message', { peerPubkey: from, type, payload });
+		};
+	a.node.sendRawCustomMessage = relay(b.node, a.key, b.key, sent.ab);
+	b.node.sendRawCustomMessage = relay(a.node, b.key, a.key, sent.ba);
+	return sent;
+};
+
+/** Whether the engine under test states the payments surface: a host with the opt-in can be made. */
+export const paymentsSurface = (): boolean =>
+	engineStatesItsOwnContract() &&
+	(
+		native.channel as {
+			AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
+		}
+	).AUXILIARY_CHANNELS_API?.surfaces.includes('assetSplicePayments:v1') ===
+		true;
+
+/**
+ * A host with a splice policy, splice recovery and, unless `optIn` is
+ * false, the payments opt-in, made with `more`. Needs an engine that
+ * states the payments surface for the opt-in (`paymentsSurface`).
+ */
+export const spliceHost = (
+	more: Partial<AssetLightningHostOptions> = {},
+	optIn = true
+): AssetLightningHost<unknown> =>
+	createAssetLightningHost<unknown>({
+		store: lightningStore(fakeBackend(), 'tap/ln/'),
+		hrp: 'taprt',
+		dualFunding: {
+			contribution: (): bigint => 50_000n,
+			selectContribution: async (): Promise<{
+				assets: [];
+				maximumFeeSats: bigint;
+			}> => ({ assets: [], maximumFeeSats: 700n }),
+			selectSplice: async (): Promise<never> => {
+				throw Error('No fixture spend');
+			},
+			assetSpliceRecovery: true,
+			assetSplicePayments: optIn
+		} as AssetLightningHostOptions['dualFunding'],
+		...more
+	});
