@@ -10,6 +10,7 @@ import {
 	KEY,
 	quotingPeer,
 	routesThrough,
+	startedService,
 	tick,
 	withAssetEngine,
 	type Started
@@ -1118,5 +1119,40 @@ describe('a wallet pays past its primary over channels of the private splice pro
 		expect(
 			reservations(made).map((reservation) => reservation.milliSatoshi)
 		).to.deep.equal(['25000']);
+	});
+	it("RT10: over an overlay channel, one HTLC whose route got cheaper after the quote carries the cheaper route's units, as before", async () => {
+		const made = startedService();
+		const overlay = fakeChannel(0x24, KEY.toString('hex'), 'NORMAL', 250n);
+		made.node.channels.push(overlay);
+		const terms = { feeBaseMsat: 10_500n, feeProportionalMillionths: 10n };
+		routesThrough(made, terms);
+		quotingPeer(made, () => TEN_SAT);
+		const quote = await made.service.quotePayment({
+			invoice: payerInvoice(made, 1_000_000n, 0xb6).invoice,
+			asset
+		});
+		expect({
+			milliSatoshi: quote.milliSatoshi,
+			assetAmount: quote.assetAmount
+		}).to.deep.equal({ milliSatoshi: 1_010_510n, assetAmount: 101n });
+		terms.feeBaseMsat = 1_500n;
+		await made.service.payInvoice({
+			quoteId: quote.quoteId,
+			maxAssetAmount: quote.assetAmount
+		});
+		const [only] = sent(made);
+		expect(only.route.hops[0].amountToForwardMsat).to.equal(1_001_510n);
+		expect(
+			lightning.sumAssetBalances(
+				lightning.htlcFromCustomRecords(only.assetPayment.customRecords)
+					.balances
+			)
+		).to.equal(100n);
+		expect(
+			reservations(made).map((reservation) => [
+				reservation.assetAmount,
+				reservation.milliSatoshi
+			])
+		).to.deep.equal([['100', '1001510']]);
 	});
 });
