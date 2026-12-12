@@ -1,7 +1,11 @@
 import * as native from 'beignet/lightning';
 import { expect } from 'chai';
 import { lightning, proof, rfq } from 'ts-tap';
-import { lightningStore, NOMINAL_ASSET_RATE } from '../src/lightning';
+import {
+	createAssetLightningHost,
+	lightningStore,
+	NOMINAL_ASSET_RATE
+} from '../src/lightning';
 import type {
 	IAuxiliaryChannelConfig,
 	IAuxiliaryForwardRequest,
@@ -23,12 +27,19 @@ import {
 } from './lightning-fakes';
 import {
 	checkAnsweredRun,
+	closePrimaries,
 	GROUP_X,
 	GROUP_Y,
+	IN,
+	ordinaryIn,
+	OTHER,
 	overlayOutcomes,
+	PAY_ID,
 	PROFILE,
 	profileChannelWith,
-	withProfileChannel
+	profilePrimary,
+	withProfileChannel,
+	type ProfilePrimary
 } from './lightning-profile-fixture';
 
 const PEER = KEY.toString('hex');
@@ -42,8 +53,8 @@ const UNKNOWN = Buffer.alloc(32, 5);
 const allocations = [{ assetId: FUNDED_ASSET.toString('hex'), units: 25n }];
 const T12 =
 	'an HTLC of the private splice profile carries its units in allocations';
-const T6 =
-	'this node forwards no payment over a channel of the private splice profile yet';
+const NAMED =
+	'this node has no price for a forward over an asset channel the onion names';
 const { RECEIVED } = native.channel.HtlcDirection;
 
 const thrown = (run: () => unknown): { code?: string; message?: string } => {
@@ -277,7 +288,7 @@ describe('a channel of the private splice profile beside the overlay', () => {
 		);
 	});
 
-	it('F1: refuses a forward with a leg over a channel of the profile, in, out or both, with ERR_BEIGNET_LN_PAYMENT before any quote is read', () => {
+	it('F1: takes a forward whose incoming leg is over a channel of the profile on to its quote, and refuses one that names a profile channel out as any named asset channel', () => {
 		const made = payments();
 		const reads: string[] = [];
 		const book = made.payments.quotes as unknown as Record<
@@ -329,23 +340,116 @@ describe('a channel of the private splice profile beside the overlay', () => {
 			outgoingCltvExpiry: 400,
 			...over
 		});
-		for (const refused of [
-			request({ incoming: profileIn }),
+		// Its form passes, and the quote its short channel id names is read.
+		expect(
+			thrown(() =>
+				made.payments.prepareForward(request({ incoming: profileIn }))
+			).message
+		).to.equal('quote store read');
+		expect(reads[0]).to.equal('findByScid');
+		reads.splice(0);
+		for (const named of [
 			request({ outgoing: profileOut }),
 			request({ incoming: profileIn, outgoing: profileOut })
 		])
-			expect(thrown(() => made.payments.prepareForward(refused))).to.include({
+			expect(thrown(() => made.payments.prepareForward(named))).to.include({
 				code: 'ERR_BEIGNET_LN_PAYMENT',
-				message: 'ERR_BEIGNET_LN_PAYMENT: ' + T6
+				message: 'ERR_BEIGNET_LN_PAYMENT: ' + NAMED
 			});
-		expect(reads).to.deep.equal([]);
-		expect(made.errors).to.deep.equal([]);
+		// Nothing was reserved: only the release looked for a reservation.
+		expect(reads.filter((name) => name !== 'list')).to.deep.equal([]);
+		reads.splice(0);
 		// A forward of the overlay still reads the book.
 		expect(
 			thrown(() => made.payments.prepareForward(request({}))).message
 		).to.equal('quote store read');
 		expect(reads[0]).to.equal('findByScid');
 	});
+	it('N3: without the opt-in, a forwarding host hands the engine the members it did before, an overlay forward is answered and reserved as with no profile channel listed, and the backstop reads no info of an incoming channel with a raw Channel', () => {
+		const host = createAssetLightningHost({
+			store: lightningStore(fakeBackend()),
+			hrp: 'taprt',
+			fixedOutputFees: {},
+			forwards: true
+		});
+		expect(Object.keys(host.attachment.auxiliaryChannels).sort()).to.deep.equal(
+			[
+				'beforeAccept',
+				'beforeFundingCreated',
+				'initCustomRecords',
+				'onAccepted',
+				'onForwardLegResolved',
+				'onFundingSigned',
+				'onHtlcResolved',
+				'prepareForward',
+				'provider',
+				'receiveInParts',
+				'resolveIncoming',
+				'sendInParts',
+				'valueIncomingHtlc'
+			]
+		);
+		const run = (listed: boolean): unknown[] => {
+			const p = profilePrimary();
+			const profiles = [p.toB, p.fromA].map((c) => c.info.channelId);
+			if (listed) {
+				// An engine without the version answers no info for them.
+				const node = p.node as unknown as Record<
+					string,
+					(id: Buffer) => unknown
+				>;
+				const read = node.getAuxiliaryChannelInfo.bind(node);
+				node.getAuxiliaryChannelInfo = (id: Buffer): unknown =>
+					profiles.some((c) => c.equals(id)) ? undefined : read(id);
+			} else
+				p.node.channels = p.node.channels.filter(
+					(c) => !profiles.some((id) => id.equals(c.info.channelId))
+				);
+			p.addOverlay(0x24, KEY, 200n);
+			const into = p.addOverlay(0x25, OTHER, 0n);
+			const answers = [
+				p.payments.prepareForward(p.btcIn()),
+				p.payments.prepareForward({
+					...p.profileIn(),
+					incoming: {
+						channelId: into.info.channelId,
+						peerPubkey: OTHER.toString('hex'),
+						htlcId: 7n,
+						wireAmountMsat: 354_000n,
+						cltvExpiry: 600,
+						auxiliaryAmount: 50n,
+						customRecords: lightning.htlcToCustomRecords({
+							balances: [{ assetId: FUNDED_ASSET, amount: 50n }],
+							rfqId: PAY_ID
+						}) as Map<bigint, Buffer>,
+						auxiliaryChannel: true
+					}
+				})
+			];
+			return [
+				...answers,
+				p.payments.quotes.list().map((quote) => quote.reservations)
+			];
+		};
+		try {
+			expect(run(true)).to.deep.equal(run(false));
+			// The backstop of a forward from an ordinary channel reads its state only.
+			const p: ProfilePrimary = profilePrimary();
+			ordinaryIn(p.node);
+			p.addOverlay(0x24, KEY, 200n);
+			p.node.channels = p.node.channels.filter(
+				(c) => c.info.kind !== 'profile'
+			);
+			p.payments.prepareForward(p.btcIn());
+			p.clock.now += 10_000n;
+			p.node.infoReads = [];
+			p.payments.reconcileReservations();
+			expect(p.node.infoReads).to.not.include(IN.toString('hex'));
+		} finally {
+			closePrimaries();
+		}
+	});
+
 	it("N2: with the profile channel's info undefined, lists the payment channels as the overlay's and reads no profile view", () => {
 		const made = startedService();
 		payable(made, 25n);
