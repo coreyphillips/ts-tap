@@ -16,6 +16,7 @@ import {
 	type Started
 } from './lightning-fakes';
 import {
+	breakLedgers,
 	GROUP_X,
 	GROUP_Y,
 	inParts,
@@ -24,7 +25,9 @@ import {
 	PEER_PAYEE,
 	peerPayQuote,
 	profileChannelWith,
-	profileSends
+	profileSends,
+	routedWallet,
+	TEN_SAT
 } from './lightning-profile-fixture';
 
 const T10 =
@@ -632,6 +635,88 @@ describe('sends over a channel of the private splice profile', () => {
 			at(second, 25_000n, 25_750n),
 			at(first, 25_000n, 25_750n),
 			at(second, 25_000n, 25_750n)
+		]);
+	});
+	it("N5: hands one HTLC to the engine in payInvoice's own step, as before, unless a restore of the graph runs for a channel of the profile: a second call for the same quote at once is refused as already paying, by an overlay-only wallet and by a profile wallet paying past its primary", async () => {
+		const twice = async (made: Started, invoice: string): Promise<void> => {
+			const quote = await made.service.quotePayment({ invoice, asset });
+			const pay = (): Promise<unknown> =>
+				made.service.payInvoice({
+					quoteId: quote.quoteId,
+					maxAssetAmount: quote.assetAmount
+				});
+			const first = pay();
+			expect(made.node.sends).to.have.length(1);
+			expect(await refusal(pay)).to.include({
+				code: 'ERR_BEIGNET_LN_ALREADY_PAID'
+			});
+			await first;
+			expect(made.node.sends).to.have.length(1);
+		};
+		const overlayOnly = startedService();
+		for (const name of ['getGraph', 'isGraphRestoring', 'whenGraphRestored'])
+			overlayOnly.node[name] = (): never => {
+				throw new Error(`${name} was read`);
+			};
+		overlayOnly.node.channels.push(
+			fakeChannel(0x21, KEY.toString('hex'), 'NORMAL', 30n)
+		);
+		routesThrough(overlayOnly, { feeBaseMsat: 100n });
+		quotingPeer(overlayOnly);
+		await twice(overlayOnly, payerInvoice(overlayOnly, 20_000n, 0x73).invoice);
+		const profile = routedWallet([250n]).made;
+		profile.node.isGraphRestoring = (): boolean => false;
+		// As the engine answers with no restore running: settled at once.
+		profile.node.whenGraphRestored = (): Promise<boolean> =>
+			Promise.resolve(true);
+		quotingPeer(profile, () => TEN_SAT);
+		await twice(profile, payerInvoice(profile, 1_500_000n, 0x74).invoice);
+	});
+	it("N6: reports a profile channel's unreadable ledger to onError as often as before, for a quote and for a payment that name the channel: the check for a running restore reads the engine's info of the channel, not its ledger", async () => {
+		const made = startedService();
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40n, peer: 60n }]
+		});
+		const faults: string[] = [];
+		(
+			payments(made) as unknown as { options: Record<string, unknown> }
+		).options.onError = (error: unknown): number =>
+			faults.push((error as Error).message);
+		breakLedgers(made.backend);
+		const paying = payable(made, 25n);
+		const channelId = channel.info.channelId;
+		const unreadable = {
+			code: 'ERR_BEIGNET_LN_PAYMENT',
+			message: 'ERR_BEIGNET_LN_PAYMENT: ' + T10
+		};
+		expect(
+			await refusal(() =>
+				payments(made).quotePayment({
+					invoice: paying.invoice,
+					asset,
+					channelId
+				})
+			)
+		).to.include(unreadable);
+		const quoted = faults.length;
+		expect(
+			await refusal(() =>
+				payments(made).payInvoice({
+					invoice: paying.invoice,
+					asset,
+					channelId,
+					quoteId: peerPayQuote(made, asset, 25_000n, 0x62),
+					maxAssetAmount: 25n
+				})
+			)
+		).to.include(unreadable);
+		// Once each, where the quote and the payment read the ledger.
+		expect([quoted, faults]).to.deep.equal([
+			1,
+			[
+				'Missing original asset channel record',
+				'Missing original asset channel record'
+			]
 		]);
 	});
 });

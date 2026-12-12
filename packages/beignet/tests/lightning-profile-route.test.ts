@@ -20,12 +20,14 @@ import {
 	bookAtPrimary,
 	closePrimaries,
 	HINT_SCID,
+	issuedQuote,
 	OTHER,
 	OUT_ID,
 	PAYEE,
 	PEER_PAYEE,
 	payerInvoice,
 	peerPayQuote,
+	profileChannelWith,
 	profilePrimary,
 	routedWallet,
 	TEN_SAT,
@@ -1154,5 +1156,143 @@ describe('a wallet pays past its primary over channels of the private splice pro
 				reservation.milliSatoshi
 			])
 		).to.deep.equal([['100', '1001510']]);
+	});
+	it('RT11: a quote the call gave for a dearer route over an overlay channel of the primary, taken on for a profile channel whose route needs less, is stated at the units its one HTLC carries: what the wallet pays at that bound is what it was quoted', async () => {
+		const { made } = routedWallet([500n]);
+		made.node.getGraph = (): native.gossip.NetworkGraph =>
+			graphOf([primaryToPayee(1_500)]);
+		// The overlay holds more, so it is tried first, and is a unit short
+		// for its route, which (as after mission control ranked the cheap
+		// path down) costs 20,500 msat base.
+		const overlay = fakeChannel(0x24, KEY.toString('hex'), 'NORMAL', 501n);
+		made.node.channels.push(overlay);
+		routesThrough(made, {
+			feeBaseMsat: 20_500n,
+			feeProportionalMillionths: 10n
+		});
+		quotingPeer(made, () => TEN_SAT);
+		const quote = await made.service.quotePayment({
+			invoice: payerInvoice(made, 5_000_000n, 0xc1, { hints: [] }).invoice,
+			asset
+		});
+		expect(
+			await refusal(() =>
+				made.service.payInvoice({
+					quoteId: quote.quoteId,
+					maxAssetAmount: quote.assetAmount
+				})
+			)
+		).to.deep.equal({});
+		const units = sent(made).map((one) =>
+			one.assetPayment.allocations
+				? one.assetPayment.allocations.reduce(
+						(sum, item) => sum + item.units,
+						0n
+					)
+				: lightning.sumAssetBalances(
+						lightning.htlcFromCustomRecords(one.assetPayment.customRecords)
+							.balances
+					)
+		);
+		expect(units.reduce((sum, value) => sum + value, 0n)).to.equal(
+			quote.assetAmount
+		);
+	});
+	it("RT11: an overlay channel that takes on the call's quote for a profile channel's dearer route is stated at its own route's units, as before, and one HTLC over it pays them", async () => {
+		const { made } = routedWallet([251n]);
+		made.node.getGraph = (): native.gossip.NetworkGraph =>
+			graphOf([primaryToPayee(20_500)]);
+		// The profile channel holds more, so it is tried first, and is a
+		// unit short for its route; the overlay's route is cheaper.
+		const overlay = fakeChannel(0x24, KEY.toString('hex'), 'NORMAL', 250n);
+		made.node.channels.push(overlay);
+		routesThrough(made, {
+			feeBaseMsat: 1_500n,
+			feeProportionalMillionths: 10n
+		});
+		const quotes = quotingPeer(made, () => TEN_SAT);
+		const quote = await made.service.quotePayment({
+			invoice: payerInvoice(made, 2_500_000n, 0xc2, { hints: [] }).invoice,
+			asset
+		});
+		expect(quotes.map((request) => request.maxInAsset)).to.deep.equal([
+			2_520_525n
+		]);
+		expect({
+			channelId: quote.channelId,
+			parts: quote.parts,
+			milliSatoshi: quote.milliSatoshi,
+			assetAmount: quote.assetAmount
+		}).to.deep.equal({
+			channelId: overlay.info.channelId,
+			parts: 1,
+			milliSatoshi: 2_501_525n,
+			assetAmount: 250n
+		});
+		await made.service.payInvoice({
+			quoteId: quote.quoteId,
+			maxAssetAmount: quote.assetAmount
+		});
+		const [only] = sent(made);
+		expect(
+			lightning.sumAssetBalances(
+				lightning.htlcFromCustomRecords(only.assetPayment.customRecords)
+					.balances
+			)
+		).to.equal(250n);
+	});
+
+	it("RT11: the peer's asset invoice that names this wallet's quote is stated at that quote's units over the one hop to the peer, a unit worth less than a millisatoshi included", async () => {
+		const made = startedService();
+		const channel = profileChannelWith(made, {
+			assets: [{ assetId: FUNDED_ASSET, local: 40_000n, peer: 60n }]
+		});
+		// 30,000 units to be paid 25,000 msat: 120,000,000,000 units a BTC.
+		const given = issuedQuote(0xc3, {
+			units: 30_000n,
+			rate: { coefficient: 120_000_000_000n, scale: 0 }
+		});
+		payments(made).quotes.put(given, 'local');
+		const { Feature, FeatureFlags } = native.features;
+		const featureBits = FeatureFlags.empty();
+		featureBits.setCompulsory(Feature.TLV_ONION);
+		featureBits.setCompulsory(Feature.PAYMENT_SECRET);
+		const invoice = native.invoice.encode({
+			network: native.invoice.Network.REGTEST,
+			amountMsat: 25_000n,
+			timestamp: Number(made.clock.now),
+			paymentHash: Buffer.alloc(32, 0xc4),
+			paymentSecret: Buffer.alloc(32, 7),
+			description: 'the peer asks for units',
+			expiry: 3600,
+			minFinalCltvExpiry: 18,
+			featureBits,
+			routingHints: [
+				[
+					{
+						pubkey: KEY,
+						shortChannelId: alias(Buffer.alloc(32, 0xc3)),
+						feeBaseMsat: 0,
+						feeProportionalMillionths: 0,
+						cltvExpiryDelta: 40
+					}
+				]
+			],
+			privateKey: PEER_PAYEE
+		});
+		const quote = await payments(made).quotePayment({
+			invoice,
+			asset,
+			channelId: channel.info.channelId
+		});
+		expect({
+			quoteId: quote.quoteId,
+			milliSatoshi: quote.milliSatoshi,
+			assetAmount: quote.assetAmount
+		}).to.deep.equal({
+			quoteId: Buffer.alloc(32, 0xc3),
+			milliSatoshi: 25_000n,
+			assetAmount: 30_000n
+		});
 	});
 });
