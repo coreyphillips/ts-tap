@@ -6,7 +6,6 @@ import {
 	type PrimaryPricePolicy
 } from '../src/lightning-payments';
 import {
-	codeOf,
 	fakeBackend,
 	fakeNode,
 	fakeWallet,
@@ -234,7 +233,7 @@ describe('the sponsor policy of a primary of the private splice profile', () => 
 		expect(
 			'requireFeeCoinsToSettle' in spliceHost().attachment.auxiliaryChannels
 		).to.equal(false);
-		const primary = spliceHost({ forwards: true });
+		const primary = spliceHost({ forwards: true, fixedOutputFees: {} });
 		expect(settles(primary)).to.equal(true);
 		primary.attachment.bind(fakeNode());
 		const service = primary.start(fakeWallet(), {
@@ -275,37 +274,36 @@ describe('the sponsor policy of a primary of the private splice profile', () => 
 		expect(asked).to.equal(1);
 	});
 
-	it('SP3: takes forwards without fixedOutputFees with the opt-in, and refuses it without in today’s text', function () {
+	it('SP3: refuses forwards without fixedOutputFees in today’s text, with the opt-in as without it, and takes it with a fee coin pool', function () {
+		const made = (make: () => unknown): string => {
+			try {
+				make();
+				return 'taken';
+			} catch (error) {
+				return `${(error as { code?: string }).code}: ${(error as Error).message}`;
+			}
+		};
+		const refused =
+			'ERR_BEIGNET_LN_INVALID: ERR_BEIGNET_LN_INVALID: a host that forwards needs fixedOutputFees: the engine refuses a forward with an asset leg without a fee coin pool';
 		expect(
-			codeOf(() =>
+			made(() =>
 				createAssetLightningHost({
 					store: lightningStore(fakeBackend()),
 					hrp: 'taprt',
 					forwards: true
 				})
 			)
-		).to.equal('ERR_BEIGNET_LN_INVALID');
-		let text = '';
-		try {
-			createAssetLightningHost({
-				store: lightningStore(fakeBackend()),
-				hrp: 'taprt',
-				forwards: true
-			});
-		} catch (error) {
-			text = (error as Error).message;
-		}
-		expect(text).to.equal(
-			'ERR_BEIGNET_LN_INVALID: a host that forwards needs fixedOutputFees: the engine refuses a forward with an asset leg without a fee coin pool'
-		);
+		).to.equal(refused);
+		// Read before the engine's surfaces, so on every engine. A primary of
+		// the profile keeps the pool too: without one the engine advertises
+		// no fixed HTLC outputs (451), so none of the profile's bits.
+		expect(made(() => spliceHost({ forwards: true }, false))).to.equal(refused);
+		expect(made(() => spliceHost({ forwards: true }))).to.equal(refused);
 		if (!paymentsSurface()) return this.skip();
-		expect(codeOf(() => spliceHost({ forwards: true }, false))).to.equal(
-			'ERR_BEIGNET_LN_INVALID'
-		);
-		const host = spliceHost({ forwards: true });
+		const host = spliceHost({ forwards: true, fixedOutputFees: {} });
 		expect(typeof host.attachment.auxiliaryChannels.prepareForward).to.equal(
 			'function'
 		);
-		expect(host.attachment.fixedOutputFees).to.equal(undefined);
+		expect(host.attachment.fixedOutputFees).to.deep.equal({});
 	});
 });

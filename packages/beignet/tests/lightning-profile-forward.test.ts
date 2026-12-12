@@ -40,6 +40,9 @@ const T10 =
 const H2_T1 =
 	'the units the incoming HTLC carries are not those its allocations name';
 const NO_UNITS = 'the incoming HTLC carries no units under a quote';
+/** The base's refusal of a leg of the profile, kept for a kind this node does not know. */
+const T6 =
+	'this node forwards no payment over a channel of the private splice profile yet';
 const SHORT =
 	"no asset channel with the quote's peer holds its units on this side";
 const { RECEIVED } = native.channel.HtlcDirection;
@@ -759,6 +762,12 @@ describe('a primary forwards over channels of the private splice profile', () =>
 		closing.p.fromA.info.state = 'SHUTDOWN';
 		const busy = reserved();
 		Object.assign(busy.p.fromA.info, { outbox: 1 });
+		// A delivery not acked, or a round under way, may still carry this
+		// side's resolution of the HTLC, as an outbox does.
+		const undelivered = reserved();
+		Object.assign(undelivered.p.fromA.info, { undelivered: 1 });
+		const round = reserved();
+		Object.assign(round.p.fromA.info, { roundInProgress: true });
 		// The incoming leg's own reservation ended first: the profile arm of
 		// sends and receives reads the same info, and lets its throw out.
 		const throwing = reserved();
@@ -778,6 +787,8 @@ describe('a primary forwards over channels of the private splice profile', () =>
 			unreadable,
 			closing,
 			busy,
+			undelivered,
+			round,
 			throwing
 		})) {
 			expect(() => p.payments.reconcileReservations(), name).to.not.throw();
@@ -832,5 +843,60 @@ describe('a primary forwards over channels of the private splice profile', () =>
 			q.payments.prepareForward(q.btcIn())!.outgoingChannel!.channelId
 		).to.deep.equal(fuller.info.channelId);
 		expect(overlay.info.channelId).to.deep.equal(fuller.info.channelId);
+	});
+
+	it("FW13: sends a quote's units over a channel only when the info the engine sends by names the quote's peer, whatever the listing says", () => {
+		const p = profilePrimary();
+		const quote = toBePaid(p, 0x65, 50n);
+		// B's own channel is gone; the listing names B for A's channel, while
+		// A's info, whose peer the engine sends the HTLC to, names A.
+		p.node.channels = p.node.channels.filter((c) => c !== p.toB);
+		const list = p.node.listChannels.bind(p.node);
+		p.node.listChannels = (): ReturnType<typeof list> =>
+			list().map((row) =>
+				row.channelId.equals(p.fromA.info.channelId)
+					? { ...row, peerPubkey: B }
+					: row
+			);
+		expect(
+			refusal(() =>
+				p.payments.prepareForward(
+					p.btcIn({ amountToForwardMsat: 50_000n }, quote)
+				)
+			)
+		).to.equal(
+			`ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND: ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND: ${SHORT}`
+		);
+		expect(p.reservations(quote)).to.deep.equal([]);
+	});
+
+	it('FW14: refuses an incoming leg of a kind this node does not know with the text of the base, before any quote is read or anything reserved', () => {
+		const p = profilePrimary();
+		const book = p.payments.quotes as unknown as Record<
+			string,
+			(...args: unknown[]) => unknown
+		>;
+		const names = ['findByScid', 'list', 'get', 'reserveAll'];
+		const reads: string[] = [];
+		for (const name of names)
+			book[name] = (): never => {
+				reads.push(name);
+				throw new Error('quote store read');
+			};
+		// Neither the overlay's form (no kind) nor the profile's: a kind the
+		// engine does not give is no leg this node can value.
+		for (const request of [p.profileIn(), p.btcIn()])
+			expect(
+				refusal(() =>
+					p.payments.prepareForward({
+						...request,
+						incoming: { ...request.incoming, kind: 'other' as never }
+					})
+				)
+			).to.equal(payment(T6));
+		expect(reads).to.deep.equal([]);
+		for (const name of names) delete book[name];
+		expect(p.reservations(PAY_ID)).to.deep.equal([]);
+		expect(p.reservations(OUT_ID)).to.deep.equal([]);
 	});
 });

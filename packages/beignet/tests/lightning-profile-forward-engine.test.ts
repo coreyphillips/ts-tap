@@ -220,7 +220,8 @@ describe("a primary's forwards over the private splice profile on the engine", f
 			'outgoingHtlc does not carry allocations of 1 to 483 issuances, at most a 1,024-byte host record and a carrier above zero, and no custom records'
 		);
 		// The node forwards over the profile at its own forwarding config;
-		// a payer adds the hint's fee, which at the page's terms is that.
+		// a payer adds the hint's fee, which at the page's terms is exactly
+		// what the node's fee check asks.
 		const terms = {
 			feeBaseMsat: 2000,
 			feeProportionalMillionths: 100,
@@ -232,7 +233,6 @@ describe("a primary's forwards over the private splice profile on the engine", f
 				(amount * BigInt(terms.feeProportionalMillionths)) / 1_000_000n;
 			const asked = engine.required(terms, amount);
 			expect(asked).to.equal(payer);
-			expect(payer - 1n < asked).to.equal(true);
 		}
 	});
 

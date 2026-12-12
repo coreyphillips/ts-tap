@@ -2,6 +2,7 @@ import * as native from 'beignet/lightning';
 import { expect } from 'chai';
 import { mock } from 'node:test';
 import { rfq } from 'ts-tap';
+import { createAssetLightningHost, lightningStore } from '../src/lightning';
 import { PeerAssetDiscovery } from '../src/lightning-discovery';
 import type { IAssetNode } from '../src/lightning-engine';
 import {
@@ -12,6 +13,7 @@ import {
 	type PrimaryPricePolicy
 } from '../src/lightning-payments';
 import {
+	fakeBackend,
 	fakeChannel,
 	fakeNode,
 	fakeOrdinaryChannel,
@@ -249,7 +251,7 @@ describe('the forwarding terms page of the discovery message', () => {
 
 	it('TP1: a primary host made with the opt-in answers the terms it was started with, through its own service', async function () {
 		if (!paymentsSurface()) return this.skip();
-		const host = spliceHost({ forwards: true });
+		const host = spliceHost({ forwards: true, fixedOutputFees: {} });
 		const provider = fakeNode([{ pubkey: W, remoteInit: {} }]);
 		host.attachment.bind(provider);
 		const primary = host.start(fakeWallet(), {
@@ -381,6 +383,30 @@ describe('the forwarding terms page of the discovery message', () => {
 		expect(await Promise.all(lists)).to.have.length(8);
 		expect(await refused(made.service.peerForwardingTerms(OTHER))).to.match(
 			/^ERR_BEIGNET_LN_NOT_READY: /
+		);
+	});
+
+	it("TP4: an asset list read refuses a reply of the terms page's kind to its own token", async () => {
+		const made = startedService([{ pubkey: P, remoteInit: {} }]);
+		closing.push(() => made.host.close());
+		made.node.sendRawCustomMessage = (
+			peer: string,
+			type: number,
+			payload: Buffer
+		): void => {
+			if (type !== REQUEST || payload[0] !== 1) return;
+			// The header alone, as a terms page that states none.
+			const page = reply(payload.subarray(0, 17));
+			setImmediate(() =>
+				made.node.emit('raw-custom-message', {
+					peerPubkey: peer,
+					type: RESPONSE,
+					payload: page
+				})
+			);
+		};
+		expect(await refused(made.service.listPeerAssetIds(OTHER))).to.equal(
+			'ERR_BEIGNET_LN_INVALID: ERR_BEIGNET_LN_INVALID: invalid peer asset list page'
 		);
 	});
 
@@ -558,6 +584,7 @@ describe('the forwarding terms page of the discovery message', () => {
 		const errors: unknown[] = [];
 		const host = spliceHost({
 			forwards: true,
+			fixedOutputFees: {},
 			onError: (error): number => errors.push(error)
 		});
 		const bound = fakeNode();
@@ -576,6 +603,60 @@ describe('the forwarding terms page of the discovery message', () => {
 			expect(errors.map((e) => (e as Error).message)).to.deep.equal([
 				'ERR_BEIGNET_LN_INVALID: ' + below('feeBaseMsat', 1000, 2000)
 			]);
+		} finally {
+			service.close();
+			host.close();
+		}
+	});
+
+	it('N3: a primary host made without the opt-in drops the terms page and checks no terms at start, whatever it states and its node charges', async () => {
+		const errors: unknown[] = [];
+		const host = createAssetLightningHost({
+			store: lightningStore(fakeBackend()),
+			hrp: 'taprt',
+			fixedOutputFees: {},
+			forwards: true,
+			onError: (error): number => errors.push(error)
+		});
+		const provider = fakeNode([{ pubkey: W, remoteInit: {} }]);
+		provider.channels.push(fakeOrdinaryChannel(0x21, W));
+		(provider as unknown as Record<string, unknown>).getChannelPolicy =
+			(): unknown => ({
+				feeBaseMsat: 2000,
+				feeProportionalMillionths: 100,
+				cltvExpiryDelta: 50,
+				source: 'default'
+			});
+		host.attachment.bind(provider);
+		const service = host.start(fakeWallet(), {
+			fetchProvenance: async (): Promise<never> => {
+				throw new Error('not reached in this test');
+			},
+			forwarding: true,
+			primary: { assets: [], forwardingTerms: { ...TERMS, feeBaseMsat: 1000 } }
+		});
+		const sent: { type: number; payload: Buffer }[] = [];
+		provider.sendRawCustomMessage = (
+			_peer: string,
+			type: number,
+			payload: Buffer
+		): void => {
+			sent.push({ type, payload: Buffer.from(payload) });
+		};
+		const ask = (payload: Buffer): void =>
+			provider.emit('raw-custom-message', {
+				peerPubkey: W,
+				type: REQUEST,
+				payload
+			});
+		try {
+			expect(errors).to.deep.equal([]);
+			ask(Buffer.concat([Buffer.of(2), Buffer.alloc(16, 0x3c)]));
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(sent).to.deep.equal([]);
+			const list = Buffer.concat([Buffer.of(1), Buffer.alloc(16, 0x3e)]);
+			ask(list);
+			expect(sent).to.deep.equal([{ type: RESPONSE, payload: list }]);
 		} finally {
 			service.close();
 			host.close();
