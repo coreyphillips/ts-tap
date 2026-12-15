@@ -1,8 +1,9 @@
 # Using Taproot Assets with Beignet
 
 The adapter lives in the private workspace package `@ts-tap/beignet`. It
-is built and tested on Beignet 0.45.1, also passes its tests on 0.46.0,
-accepts any Beignet from 0.45.1 up to but not including 0.47.0 as its peer,
+is built and tested on Beignet 0.45.1, also passes its tests on 0.46.0 and
+0.47.0, accepts any Beignet from 0.45.1 up to but not including 0.48.0 as its
+peer,
 and uses the public APIs of `ts-tap`.
 Private keys remain in
 Beignet's process, behind the adapter's signer. Nothing under the core

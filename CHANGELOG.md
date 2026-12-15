@@ -5,6 +5,12 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- `@ts-tap/beignet` accepts `>=0.45.1 <0.48.0` as its peer, so it takes
+  Beignet 0.47.0. It is still built and tested on 0.45.1, the floor, and its
+  tests also pass on 0.47.0. 0.47.0 lists `assetConversion:v1` among its
+  surfaces and makes four host-facing fields optional; the adapter declares
+  the engine's types by shape and implements no conversion members, so
+  neither changes it.
 - Asset Lightning, private splice profile: with
   `dualFunding.assetSplicePayments` on, a wallet pays a payee past its
   primary that the invoice's hints or the wallet's graph reach through it,
