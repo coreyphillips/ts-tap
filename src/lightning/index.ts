@@ -9,3 +9,4 @@ export * from './features';
 export * from './funding';
 export * from './funding-wallet';
 export * from './dual-funding';
+export * from './dual-funding-conversion';

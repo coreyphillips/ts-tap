@@ -695,6 +695,39 @@ describe('a conversion trade: determinism', function () {
 		);
 	});
 
+	it('D2: A1 and B1 keep their plan digest, transaction and proofs, as recorded from a run of the code commit', async () => {
+		const a1 = await convert(
+			await toAsset({ seller: 'initiator', units: [[410n, 150n]] })
+		);
+		const b1 = await convert(await toBitcoin({ buyer: 'acceptor' }));
+		assert.deepEqual(
+			{
+				A1: [
+					hex(a1.plan.layoutDigest),
+					hex(proof.txid(a1.completed.transaction)),
+					hex(sha(files(a1.completed.prove())))
+				],
+				B1: [
+					hex(b1.plan.layoutDigest),
+					hex(proof.txid(b1.completed.transaction)),
+					hex(b1.completed.proofDigest!)
+				]
+			},
+			{
+				A1: [
+					'f8159bceb462ea73eceb209e2cfc8fc602b0f819757cca51230cf495a6b577c3',
+					'9d1749622256a22a7d02b1ecce2745e1a789eff47d245a1ec15238170b11f3b7',
+					'dc733e37385c1e08962311b0dfec8c7c095b403d2fd79c37faef6e3883e79c7c'
+				],
+				B1: [
+					'1437508f0abfb495a5f9ad7dd59b9f63a651b90c5a6e6ca3ef07c5a6bbe0107c',
+					'7819af0d94ed6bd39b7279e492697137d748202e1e67cddcec62261f5590ff6c',
+					'0cdcedeba6ef0ff383661d6aeeb2a8d381a349fcbdac4a6faa0243f09282e49a'
+				]
+			}
+		);
+	});
+
 	it('D2: encodeConversionProofs of a fixed receipt set equals the bytes assembled by hand', async () => {
 		const { receipts } = await fund(await groupedFundingFixture());
 		const attempt = secret(44);

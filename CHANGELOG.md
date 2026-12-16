@@ -5,6 +5,16 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- `lightning` builds a conversion's funding transfer in either direction:
+  `prepareConversionFunding` and `completeConversionFunding` take one
+  request both peers build alike and give them the same plan digest,
+  transaction and proofs. To an asset, the plain parent and the seller's
+  units fund both holders' balances under a new root; to bitcoin, every unit
+  of the joint asset parent goes to the buyer's withdrawals and the funding
+  output has no root, with `encodeConversionProofs` holding the buyer's
+  withdrawal proofs. `conversionMovements` lists the trade's movements in
+  the engine's order. Openings and splices keep every byte; nothing calls
+  the new entry yet.
 - `@ts-tap/beignet` accepts `>=0.45.1 <0.48.0` as its peer, so it takes
   Beignet 0.47.0. It is still built and tested on 0.45.1, the floor, and its
   tests also pass on 0.47.0. 0.47.0 lists `assetConversion:v1` among its
