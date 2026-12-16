@@ -18,6 +18,7 @@ import {
 	peers,
 	plainParent,
 	spendWithdrawal,
+	threeCoins,
 	toAsset,
 	toBitcoin,
 	type ConversionFixture
@@ -262,6 +263,31 @@ describe('a conversion trade: the funding transfer to an asset', function () {
 				row(1, idA, 600n, pub(8)),
 				row(1, idB, 350n, pub(8))
 			].sort()
+		);
+	});
+
+	it('A6: three seller coins of one issuance: each proof carries the other two coins as additional inputs, in serial order', async () => {
+		const fx = await threeCoins();
+		const [id] = fx.ids;
+		const { spends, completed } = await convert(fx);
+		assert.equal(spends.length, 3);
+		const tx = completed.transaction;
+		assert.equal(tx.txIn.length, 4);
+		const coins = proof.txid(fx.request.inputs[0].prevTx);
+		const block = await confirm(fx, tx);
+		const receipts = completed.prove(block);
+		for (const r of receipts)
+			assert.deepEqual(
+				proof
+					.fileLastProof(r.provenance)
+					.additionalInputs.map((f) =>
+						proof.proofOutPoint(proof.fileLastProof(f))
+					),
+				[1, 2].map((index) => ({ hash: coins, index }))
+			);
+		assert.deepEqual(
+			await verified(receipts, fx.context, tx),
+			[row(0, id, 950n, jointKey(1, 2)), row(1, id, 50n, pub(8))].sort()
 		);
 	});
 });
@@ -536,6 +562,7 @@ describe('a conversion trade: determinism', function () {
 					oneCoin: true
 				})
 		],
+		['A6', (): Promise<ConversionFixture> => threeCoins()],
 		['B1', (): Promise<ConversionFixture> => toBitcoin({ buyer: 'acceptor' })],
 		[
 			'B2',

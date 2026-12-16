@@ -16,8 +16,8 @@ import {
 	sign
 } from './dual_funding_fixtures';
 import { fund, groupedFundingFixture } from './dual_grouped_funding_fixture';
-import type { Env, TestKeys } from './tapgarden_fixtures';
-import type { KeyDescriptor } from '../../src/tapgarden';
+import { newEnv, type Env, type TestKeys } from './tapgarden_fixtures';
+import { keyFromRecord, type KeyDescriptor } from '../../src/tapgarden';
 
 type Owner = 'initiator' | 'acceptor';
 type Witness = lightning.DualFundingSpend & { signature: Buffer };
@@ -363,6 +363,159 @@ export async function toAsset(opts: {
 		verification: counting(base, coins),
 		coins,
 		ids,
+		consent: acknowledge,
+		witness: signer(rings)
+	};
+}
+
+/**
+ * To an asset from three seller coins of one issuance (a fresh mint of 1,000
+ * split 500, 300 and 200 at anchor outputs 0, 1 and 2, serials 2, 6 and 10):
+ * one packet with three inputs, so each proof carries two additional input
+ * files, in the packet's input order. The initiator sells 800 and 150; 50
+ * return as change.
+ */
+export async function threeCoins(): Promise<ConversionFixture> {
+	const env = newEnv({ activationHeight: 1 });
+	await env.minter.queue({
+		name: 'three coins',
+		type: asset.AssetType.Normal,
+		amount: 1000n
+	});
+	const batch = await env.minter.finalize({ feeRate: 1 });
+	await env.minter.waitForConfirmation(batch.batchId);
+	const [record] = await env.minter.listAssets();
+	const history = proof.decodeFile(
+		await env.minter.exportProof(
+			Buffer.from(record.assetId, 'hex'),
+			Buffer.from(record.scriptKey, 'hex')
+		)
+	);
+	const genesis = proof.fileLastProof(history);
+	const keys: KeyDescriptor[] = [];
+	const anchors: KeyDescriptor[] = [];
+	for (let i = 0; i < 3; i++) keys.push(await env.keys.deriveNextKey(212));
+	for (let i = 0; i < 3; i++) anchors.push(await env.keys.deriveNextKey(212));
+	const derivation = (k: KeyDescriptor): tappsbt.TweakedScriptKey => ({
+		rawKey: keychain.toPsbtKeyDescriptor(k),
+		tweak: Buffer.alloc(0)
+	});
+	const [packet] = tapsend.distributeCoins(
+		[genesis],
+		[500n, 300n, 200n].map((amount, i) => ({
+			type: tapsend.AllocationType.ToLocal,
+			amount,
+			outputIndex: i,
+			internalKey: anchors[i].pubKey,
+			assetVersion: 1,
+			genScriptKey: tapsend.staticScriptKeyGen({
+				pubKey: proof.taprootOutputKey(keys[i].pubKey, Buffer.alloc(0)),
+				tweakedScriptKey: derivation(keys[i])
+			})
+		})),
+		'taprt',
+		true,
+		tappsbt.VPacketVersion.V1
+	);
+	tappsbt.setInputAsset(packet, 0, genesis.asset, {
+		rawKey: keychain.toPsbtKeyDescriptor(
+			keyFromRecord(record.scriptKeyDescriptor!)
+		),
+		tweak: Buffer.alloc(0)
+	});
+	tapsend.prepareOutputAssets(packet);
+	await tapsend.signVirtualTransaction(packet, env.keys);
+	const commitments = tapsend.createOutputCommitments([packet], {
+		noSTXOProofs: false,
+		spenderLeaves: true
+	});
+	const template = tapsend.prepareAnchoringTemplate([packet]);
+	for (const out of template.tx.txOut) out.value = 65000n;
+	tapsend.updateTaprootOutputKeys(template, packet, commitments);
+	await env.wallet.broadcast(template.tx);
+	const block = await env.chain.waitForConfirmation(template.tx);
+	const context: proof.VerifierContext = {
+		activationHeight: 1,
+		chainLookup: env.chain,
+		headerVerifier: env.chain.verifyHeader.bind(env.chain),
+		groupVerifier: async () => {
+			throw Error('Expected an ungrouped mint');
+		}
+	};
+	const { tx: parentTx, parent } = plainParent(100000n, 20);
+	const coins = new Map<string, Buffer>([
+		[outpointKey(parent.outpoint), parentTx.txOut[0].pkScript]
+	]);
+	const rings = new Map<string, { ring: TestKeys; key: KeyDescriptor }>();
+	const inputs: lightning.DualFundingInput[] = [];
+	for (let i = 0; i < 3; i++) {
+		const suffix = tapsend.createProofSuffix({
+			finalTx: template.tx,
+			template,
+			block,
+			vPkt: packet,
+			outputCommitments: commitments,
+			outIndex: i,
+			noSTXOProofs: false
+		});
+		const provenance = proof.decodeFile(proof.encodeFile(history));
+		proof.appendProof(provenance, suffix);
+		const ownership = await lightning.signFundingOwnershipProof(suffix, {
+			chainParamsHrp: 'taprt',
+			signer: env.keys,
+			scriptKeyDerivation: derivation(keys[i])
+		});
+		const op = { hash: proof.txid(template.tx), index: i };
+		coins.set(outpointKey(op), template.tx.txOut[i].pkScript);
+		rings.set(outpointKey(op), { ring: env.keys, key: keys[i] });
+		inputs.push({
+			owner: 'initiator',
+			serialId: BigInt(2 + 4 * i),
+			prevTx: template.tx,
+			outputIndex: i,
+			sequence: 0xfffffffd,
+			assets: [{ ownership, provenance }]
+		});
+	}
+	const id = asset.assetId(genesis.asset);
+	return {
+		env,
+		context,
+		request: {
+			direction: 'to-asset',
+			seller: 'initiator',
+			attemptId: secret(71),
+			termsDigest: secret(72),
+			initiatorKey: pub(1).subarray(1),
+			acceptorKey: pub(2).subarray(1),
+			lockTime: 0,
+			parent,
+			units: [{ assetId: id, initiator: 800n, acceptor: 150n }],
+			inputs,
+			outputs: [
+				{ role: 'funding', serialId: 4n, internalKey: pub(6), value: 150000n },
+				{
+					role: 'asset-change',
+					owner: 'initiator',
+					serialId: 8n,
+					value: 9000n,
+					internalKey: pub(7),
+					scriptKey: pub(8)
+				}
+			]
+		},
+		verification: counting(
+			{
+				context,
+				fetchProvenance: async () => {
+					throw Error('History must be supplied by the contributing wallet');
+				},
+				isAnchorUnspent: async () => false
+			},
+			coins
+		),
+		coins,
+		ids: [id],
 		consent: acknowledge,
 		witness: signer(rings)
 	};
