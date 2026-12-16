@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { asset, lightning, proof, tapchannel, tapsend } from '../../src';
+import {
+	asset,
+	keychain,
+	lightning,
+	proof,
+	tapchannel,
+	tappsbt,
+	tapsend
+} from '../../src';
 import {
 	acknowledge,
 	fixture,
@@ -138,6 +146,100 @@ function signer(
 }
 
 /**
+ * GFX's two coins moved into one anchor under one new key of the opener's
+ * ring (A's 1,000 units and B's 600), so one seller input holds both
+ * issuances of the group.
+ */
+async function oneCoin(
+	gfx: Awaited<ReturnType<typeof groupedFundingFixture>>
+): Promise<{
+	input: lightning.DualFundingInput;
+	ring: TestKeys;
+	key: KeyDescriptor;
+}> {
+	const { env } = gfx;
+	const key = await env.keys.deriveNextKey(212);
+	const anchor = await env.keys.deriveNextKey(212);
+	const derivation = (k: KeyDescriptor): tappsbt.TweakedScriptKey => ({
+		rawKey: keychain.toPsbtKeyDescriptor(k),
+		tweak: Buffer.alloc(0)
+	});
+	const packets = gfx.request.inputs.map((i, n) => {
+		const tip = proof.fileLastProof(i.assets![0].provenance);
+		const [p] = tapsend.distributeCoins(
+			[tip],
+			[
+				{
+					type: tapsend.AllocationType.ToLocal,
+					amount: tip.asset.amount,
+					outputIndex: 0,
+					internalKey: anchor.pubKey,
+					assetVersion: 1,
+					genScriptKey: tapsend.staticScriptKeyGen({
+						pubKey: proof.taprootOutputKey(key.pubKey, Buffer.alloc(0)),
+						tweakedScriptKey: derivation(key)
+					})
+				}
+			],
+			'taprt',
+			true,
+			tappsbt.VPacketVersion.V1
+		);
+		tappsbt.setInputAsset(p, 0, tip.asset, derivation(gfx.keys[n]));
+		tapsend.prepareOutputAssets(p);
+		return p;
+	});
+	for (const [n, p] of packets.entries())
+		await tapsend.signVirtualTransaction(p, gfx.owners[n]);
+	const commitments = tapsend.createOutputCommitments(packets, {
+		noSTXOProofs: false,
+		spenderLeaves: true
+	});
+	const template = tapsend.prepareAnchoringTemplate(packets);
+	template.tx.txOut[0].value = 1500n;
+	for (const p of packets)
+		tapsend.updateTaprootOutputKeys(template, p, commitments);
+	await env.wallet.broadcast(template.tx);
+	const block = await env.chain.waitForConfirmation(template.tx);
+	const assets = await Promise.all(
+		packets.map(async (p, n) => {
+			const suffix = tapsend.createProofSuffix({
+				finalTx: template.tx,
+				template,
+				block,
+				vPkt: p,
+				outputCommitments: commitments,
+				outIndex: 0,
+				allPackets: packets,
+				noSTXOProofs: false
+			});
+			const provenance = proof.decodeFile(
+				proof.encodeFile(gfx.request.inputs[n].assets![0].provenance)
+			);
+			proof.appendProof(provenance, suffix);
+			const ownership = await lightning.signFundingOwnershipProof(suffix, {
+				chainParamsHrp: 'taprt',
+				signer: env.keys,
+				scriptKeyDerivation: derivation(key)
+			});
+			return { ownership, provenance };
+		})
+	);
+	return {
+		input: {
+			owner: 'initiator',
+			serialId: 0n,
+			prevTx: template.tx,
+			outputIndex: 0,
+			sequence: 0xfffffffd,
+			assets
+		},
+		ring: env.keys,
+		key
+	};
+}
+
+/**
  * To an asset over FX's mint (one issuance: the initiator's 600-unit coin, the
  * acceptor's 400) or GFX's two issuances of one group (A's 1000-unit coin and
  * B's 600, both labelled the seller's). `units` are the rows by splice role, in
@@ -148,6 +250,8 @@ export async function toAsset(opts: {
 	seller: Owner;
 	units: readonly (readonly [bigint, bigint])[];
 	grouped?: boolean;
+	/** With `grouped`: one seller coin holds both issuances. */
+	oneCoin?: boolean;
 	/** The buyer also pays from a wallet coin and takes bitcoin change. */
 	wallet?: boolean;
 }): Promise<ConversionFixture> {
@@ -168,11 +272,19 @@ export async function toAsset(opts: {
 		groupKey = gfx.group;
 		base = gfx.verification;
 		ids = [gfx.idA, gfx.idB];
-		held = gfx.request.inputs.map((i, n) => {
-			const op = { hash: proof.txid(i.prevTx), index: i.outputIndex };
-			rings.set(outpointKey(op), { ring: gfx.owners[n], key: gfx.keys[n] });
-			return { ...i, owner: seller, serialId: serials[n] };
-		});
+		if (opts.oneCoin) {
+			const { input, ring, key } = await oneCoin(gfx);
+			rings.set(outpointKey({ hash: proof.txid(input.prevTx), index: 0 }), {
+				ring,
+				key
+			});
+			held = [{ ...input, owner: seller, serialId: serials[0] }];
+		} else
+			held = gfx.request.inputs.map((i, n) => {
+				const op = { hash: proof.txid(i.prevTx), index: i.outputIndex };
+				rings.set(outpointKey(op), { ring: gfx.owners[n], key: gfx.keys[n] });
+				return { ...i, owner: seller, serialId: serials[n] };
+			});
 	} else {
 		const fx = await fixture();
 		env = fx.env;

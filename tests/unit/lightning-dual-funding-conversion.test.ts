@@ -234,6 +234,36 @@ describe('a conversion trade: the funding transfer to an asset', function () {
 			].sort()
 		);
 	});
+	it('A5: one seller coin holding both issuances of the group funds both holders and keeps both changes', async () => {
+		const fx = await toAsset({
+			seller: 'initiator',
+			units: [
+				[300n, 100n],
+				[0n, 250n]
+			],
+			grouped: true,
+			oneCoin: true
+		});
+		const [idA, idB] = fx.ids;
+		assert.equal(fx.request.inputs.length, 1);
+		assert.equal(fx.request.inputs[0].assets?.length, 2);
+		const { spends, completed } = await convert(fx);
+		assert.deepEqual(
+			spends.map((s) => s.owner),
+			['initiator', 'initiator']
+		);
+		const tx = completed.transaction;
+		const block = await confirm(fx, tx);
+		assert.deepEqual(
+			await verified(completed.prove(block), fx.context, tx),
+			[
+				row(0, idA, 400n, jointKey(1, 2)),
+				row(0, idB, 250n, jointKey(1, 2)),
+				row(1, idA, 600n, pub(8)),
+				row(1, idB, 350n, pub(8))
+			].sort()
+		);
+	});
 });
 
 describe('a conversion trade: the funding transfer to bitcoin', function () {
@@ -491,6 +521,19 @@ describe('a conversion trade: determinism', function () {
 					],
 					grouped: true,
 					wallet: true
+				})
+		],
+		[
+			'A5',
+			(): Promise<ConversionFixture> =>
+				toAsset({
+					seller: 'initiator',
+					units: [
+						[300n, 100n],
+						[0n, 250n]
+					],
+					grouped: true,
+					oneCoin: true
 				})
 		],
 		['B1', (): Promise<ConversionFixture> => toBitcoin({ buyer: 'acceptor' })],
@@ -978,6 +1021,11 @@ const REFUSALS: Refusal[] = [
 			'fa',
 			'an unknown direction',
 			({ a }): unknown => ({ ...a, direction: 'sideways' })
+		],
+		[
+			'fb',
+			'an unknown direction with a buyer and an asset parent',
+			({ b }): unknown => ({ ...b, direction: 'sideways' })
 		],
 		[
 			'fa',
