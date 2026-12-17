@@ -842,6 +842,125 @@ export interface IAssetConversionContext {
 	direction: 'to-plain' | 'to-asset';
 }
 
+/** A side of a channel by its role in the opening: how conversion terms name it. */
+export type OpeningRole = 'opener' | 'acceptor';
+/** One value for each opening role. */
+export interface ByOpeningRole<T> {
+	opener: T;
+	acceptor: T;
+}
+
+/**
+ * The parent's facts the engine checks a conversion's terms against, from
+ * the read its own checks make, by opening role in the terms' own forms
+ * (#2151). Given only to the two terms calls.
+ */
+export interface IAssetConversionParentFacts {
+	/** Lowercase hex; the terms' `targetType` must equal it. */
+	targetType: string;
+	/** Decimal sats; the terms' `candidate.dustLimitSats` must equal it. */
+	dustLimitSats: ByOpeningRole<string>;
+	/** The terms' `candidate.maxAcceptedHtlcs` must equal it. */
+	maxAcceptedHtlcs: ByOpeningRole<number>;
+	/** The terms' `firstCommitment.commitmentFeeratePerKw` must equal it. */
+	commitmentFeeratePerKw: number;
+	/** Decimal sats: the parent funding output's value. */
+	parentValueSats: string;
+	/**
+	 * Decimal msat: each role's balance at the parent's state, before the
+	 * commitment fee and the anchors. How the trade splits them is the
+	 * hosts' agreement.
+	 */
+	balanceMsat: ByOpeningRole<string>;
+}
+/** The context of the two terms calls: the attempt's, with the parent's facts. */
+export interface IAssetConversionTermsContext extends IAssetConversionContext {
+	facts: IAssetConversionParentFacts;
+}
+/**
+ * The terms of a conversion both hosts confirm by digest (#2151). Every
+ * side is named by its opening role, so both build the same bytes; the
+ * canonical form is JSON in this key order, the two optional keys left out
+ * when absent.
+ */
+export interface IAssetConversionTerms {
+	version: 1;
+	/** 64 lowercase hex characters. */
+	channelId: string;
+	/** The live funding outpoint (display-order txid) and the state number. */
+	parent: { txid: string; outputIndex: number; stateNumber: string };
+	direction: 'to-plain' | 'to-asset';
+	/** The target channel type, lowercase hex. */
+	targetType: string;
+	giver: OpeningRole;
+	candidate: {
+		dustLimitSats: ByOpeningRole<string>;
+		maxAcceptedHtlcs: ByOpeningRole<number>;
+	};
+	/** Each role's signed splice contribution in satoshis. */
+	contributions: ByOpeningRole<string>;
+	units: {
+		holder: OpeningRole;
+		/** At most 16, ascending by asset ID. */
+		issuances: { assetId: string; amount: string }[];
+	};
+	/** The candidate's first commitment: balances before its fee and anchors. */
+	firstCommitment: {
+		commitmentFeeratePerKw: number;
+		balanceMsat: ByOpeningRole<string>;
+		/** To an asset only, in the order of the issuances. */
+		units?: { assetId: string; opener: string; acceptor: string }[];
+	};
+	fees: {
+		fundingPayer: OpeningRole;
+		budgets: ByOpeningRole<string>;
+		feeratePerKw: number;
+		/** To plain only. */
+		withdrawalPayer?: OpeningRole;
+	};
+	/** The hosts' agreement: 1 to 64 bytes in lowercase hex, and an expiry in unix seconds. */
+	agreement: { reference: string; expiresAt: number };
+	lockDepth: number;
+}
+/**
+ * A channel's conversion as the engine's listing gives it: the newest
+ * attempt only, and without the agreement's reference (#2151).
+ */
+export interface IConversionStatus {
+	state:
+		| 'pending'
+		| 'withdrawn'
+		| 'released'
+		| 'funded'
+		| 'cancelled'
+		| 'adopted'
+		| 'reverted'
+		| 'parent-closed'
+		| 'stuck'
+		| 'unreadable';
+	attempt?: string;
+	direction?: 'to-plain' | 'to-asset';
+	giver?: OpeningRole;
+	isInitiator?: boolean;
+	agreementDigest?: string;
+	candidateTxid?: string;
+	/** A peer's text where the peer ended it: data only. */
+	reason?: string;
+	/** `pending` from the store only: no live attempt holds the record. */
+	orphan?: true;
+	unanswered?: true;
+	conflicted?: true;
+	bumpTxid?: string;
+	cancelTxid?: string;
+	/** The conversion holds the channel. */
+	held?: true;
+	revertedConfirmed?: true;
+}
+/** A listing row with the conversion an engine from 0.47.0 adds to it. */
+export type ConversionChannelInfo = native.node.IChannelInfo & {
+	conversion?: IConversionStatus;
+};
+
 export interface IAuxiliaryDualFunding {
 	version: 1;
 	assetSpliceRecoveryVersion?: 1;
@@ -865,6 +984,10 @@ export interface IAuxiliaryDualFunding {
 	assetConversionVersion?: 1;
 	/** How far below its own fee estimate the engine's floor goes, in sat/kw. */
 	conversionFeerateMarginPerKw?: number;
+	/** The initiator's terms of a conversion under the agreement `request.reference`. */
+	conversionTerms?: import('./lightning-dual-conversion').DualConversionHost['conversionTerms'];
+	/** Confirms the exact canonical terms and their digest at either side: only `true` confirms. */
+	verifyConversionTerms?: import('./lightning-dual-conversion').DualConversionHost['verifyConversionTerms'];
 	/** Called before a start too: after a restart the engine tells an end from its constructor. */
 	abandonConversion?: import('./lightning-dual-conversion').DualConversionHost['abandonConversion'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];

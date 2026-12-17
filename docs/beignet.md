@@ -1502,12 +1502,21 @@ conversion surface (beignet#2151) to an engine whose surfaces list
 `assetConversion:v1`, as Beignet 0.47.0 and later do; the host refuses it on
 any other engine, and `false` leaves it off. Its `feerateMarginPerKw`, 250
 sat/kw by default and at most 100,000, is how far below this node's own fee
-estimate a conversion's feerate may be. This version implements only
+estimate a conversion's feerate may be. This version implements
 `abandonConversion`, which it writes to its store at once, before `start()`
 too, and whose releases it makes under the wallet lock, at `start()` when it
-was not running. The engine converts a channel only for a host with every
-conversion member, so with the option on the node runs as without it. It is
-not for apps yet.
+was not running, and the agreement: `conversionTerms`, which builds the
+terms of a start from a conversion quote (see "A primary"), and
+`verifyConversionTerms`, which confirms them at either side only when they
+are the terms that quote, the engine's facts and this wallet's own ledger
+build, and records the attempt with its terms and its quote used in one
+write. A quote starts one attempt, and only its taker may start it. A
+declined verify writes nothing, and says why to `onError` with
+`ERR_BEIGNET_LN_CONVERSION_REFUSED`; the engine's end of that attempt then
+writes nothing either. The engine converts a channel only for a host with
+every conversion member, so with the option on the node runs as without it.
+It is not for apps yet: payments over a converted channel need a later
+version.
 
 ### An invoice paid in parts
 
@@ -2001,6 +2010,29 @@ if (selectedId) {
   505 sat: two parts at most, and every part from 20,955 sat (206 units)
   pays its own way, a smaller one only where it pays nearly a unit more
   than its units are worth.
+- With `dualFunding.assetConversion` on (regtest only, and not for apps
+  yet: payments over a converted channel need a later version), a started
+  primary also gives conversion quotes (beignet#2151): an RFQ quote whose
+  request carries the odd TLV 65,537 with the channel and the funding's
+  feerate, for an asset ID of a policy entry by its ID or its group. To an
+  asset (a buy quote) it is priced at the bid and fills the most units the
+  channel's capacity buys; to bitcoin (a sell quote) at the ask and fills
+  what every unit of the channel fetches; neither takes the payments'
+  carrier adjustment, and each counts against `maxUnitsOut` or
+  `maxUnitsIn` but never against what a peer's channels hold for payments.
+  A channel has one live, unused conversion quote at a time and 24 in a UTC
+  day (`ERR_BEIGNET_LN_PRICE_BOUND`), and one that is not open with the
+  peer, has a conversion in progress or does not fit the direction is
+  refused. The taker trades its whole balance at the quote's rate when it
+  starts: to an asset the most units its balance buys above its reserve, to
+  bitcoin every unit it holds, and it pays a flat fee of
+  `ceil(feerate * 3000 / 1000)` sats, whatever the funding weighs; the
+  primary pays the funding's fee from its own coin and keeps the rest of
+  that fee. A conversion quote prices no payment: no forward, invoice or
+  payment takes one (`ERR_BEIGNET_LN_PAYMENT`, "a conversion quote prices
+  no payment", where one is named). A host without the option, a wallet,
+  and an application's own `price` refuse every conversion request with
+  `ERR_BEIGNET_LN_NO_QUOTE`, and the application's price is never asked.
 - The fee and the CLTV delta of a forward are the node's own channel
   policy (`setChannelPolicy`) for its asset channels, and a forward with
   an asset leg needs a delta of at least 40 blocks: the hint of a wallet's

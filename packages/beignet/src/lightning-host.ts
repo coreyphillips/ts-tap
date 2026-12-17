@@ -1,5 +1,9 @@
 import { TapError } from 'ts-tap';
 import {
+	isConversionRequest,
+	NO_CONVERSION_QUOTE
+} from './lightning-conversion-quote';
+import {
 	DEFAULT_CONVERSION_MARGIN_PER_KW,
 	DualConversionHost
 } from './lightning-dual-conversion';
@@ -346,6 +350,16 @@ export const createAssetLightningHost = <F = unknown>(
 					...(conversions && {
 						assetConversionVersion: 1 as const,
 						conversionFeerateMarginPerKw: conversions.policy.feerateMarginPerKw,
+						// On the conversion host as abandon is: each declines
+						// NotReady until the payments are linked and a wallet
+						// is attached.
+						conversionTerms: (
+							...args: Parameters<DualConversionHost['conversionTerms']>
+						): ReturnType<DualConversionHost['conversionTerms']> =>
+							conversions.conversionTerms(...args),
+						verifyConversionTerms: (
+							...args: Parameters<DualConversionHost['verifyConversionTerms']>
+						): Promise<boolean> => conversions.verifyConversionTerms(...args),
 						// Not through running(): after a restart the engine tells
 						// an attempt's end before the service starts.
 						abandonConversion: (
@@ -466,8 +480,13 @@ export const createAssetLightningHost = <F = unknown>(
 	const payments = new AssetPayments({
 		store: options.store,
 		chainParamsHrp: options.hrp,
-		price: (peer, request): ReturnType<lightning.RfqServerOptions['price']> =>
-			(price ?? waiting())(peer, request),
+		price: (peer, request): ReturnType<lightning.RfqServerOptions['price']> => {
+			// Only a started primary with the conversion opt-in prices a
+			// conversion request: no wallet's or application's price sees one.
+			if (isConversionRequest(request) && !(conversions && primary))
+				return refuse(BeignetLightningErrorCode.NoQuote, NO_CONVERSION_QUOTE);
+			return (price ?? waiting())(peer, request);
+		},
 		invoiceRetentionSeconds: options.invoiceRetentionSeconds,
 		maxIssuedQuotesPerPeer: options.maxIssuedQuotesPerPeer,
 		now: options.now,
@@ -481,6 +500,13 @@ export const createAssetLightningHost = <F = unknown>(
 		onFundingSigned: (context): void => service?.fundingSigned(context),
 		peerTerms: async (peer): Promise<AssetForwardingTerms | undefined> =>
 			(service ?? waiting()).peerForwardingTerms(peer)
+	});
+	// The members read the book and the node through this, and the wallet
+	// from each start's attach.
+	conversions?.link({
+		quotes: payments.quotes,
+		node: (): IAssetNode | undefined => node,
+		now: options.now
 	});
 	const attachment: AssetLightningAttachment<F | undefined> = {
 		auxiliaryChannels: {
@@ -588,7 +614,7 @@ export const createAssetLightningHost = <F = unknown>(
 					startOptions.onError ?? options.onError
 				);
 			const pricing = policy
-				? primaryNodePrice(payments, policy)
+				? primaryNodePrice(payments, policy, conversions)
 				: (startOptions.price ?? userNodePrice(payments, { now }));
 			const started: AssetLightningService = new AssetLightningService(
 				node,
