@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { lightning, TapError } from 'ts-tap';
 import * as native from 'beignet/lightning';
 import * as entry from '../src/lightning';
+import { DualConversionHost } from '../src/lightning-dual-conversion';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
 import { REQUIRED_SURFACES } from '../src/lightning-engine';
 import {
@@ -943,6 +944,44 @@ describe('the asset Lightning host', () => {
 				'prepareConversion'
 			]);
 		}
+	});
+
+	it('C4: each start hands the conversion host its fetchProvenance and, when given, its groupProofResolver, which prepare verifies histories with', async function (this: Mocha.Context): Promise<void> {
+		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
+		const attach = DualConversionHost.prototype.attach;
+		const handed: unknown[] = [];
+		DualConversionHost.prototype.attach = function (
+			this: DualConversionHost,
+			...args: Parameters<DualConversionHost['attach']>
+		): Promise<void> {
+			handed.push(args[2]);
+			return attach.apply(this, args);
+		};
+		const groupProofResolver = async (): Promise<Buffer> => Buffer.alloc(0);
+		try {
+			const host = spliceHost({
+				assetSpliceRecovery: true,
+				assetConversion: {}
+			});
+			host.attachment.bind(fakeNode());
+			let service = host.start(releasing().wallet, {
+				fetchProvenance,
+				groupProofResolver
+			});
+			await tick();
+			service.close();
+			service = host.start(releasing().wallet, { fetchProvenance });
+			await tick();
+			service.close();
+		} finally {
+			DualConversionHost.prototype.attach = attach;
+		}
+		expect(handed).to.have.length(2);
+		expect(handed[0]).to.deep.equal({ fetchProvenance, groupProofResolver });
+		expect(
+			(handed[0] as { groupProofResolver?: unknown }).groupProofResolver
+		).to.equal(groupProofResolver);
+		expect(handed[1]).to.deep.equal({ fetchProvenance });
 	});
 
 	it('only attaches dual funding when the wallet requests it on a capable engine and has a running service', async function () {

@@ -67,6 +67,7 @@ const T = {
 	direction: 'Asset conversion giver outputs do not suit the direction',
 	dust: 'Asset conversion output is below the dust floor',
 	large: "Asset conversion giver coin's transaction is too large",
+	native: 'Asset conversion giver coin is not a native witness coin',
 	bitcoin: 'Asset conversion Bitcoin facts differ from the terms',
 	value: 'Asset conversion parent value differs from its terms',
 	fee: 'Asset conversion funding fee differs from its budget',
@@ -194,6 +195,10 @@ const preparedBoth = async (
 const LAYOUT = sha(Buffer.from('the engine layout digest'));
 /** To bitcoin, balances that leave the giver (the acceptor) short of its reserve: it brings coin. */
 const BRINGS = { balanceMsat: { opener: '90000000', acceptor: '10000000' } };
+/** The same with the roles swapped: the giver is the opener and brings coin. */
+const BRINGS_OPENER = {
+	balanceMsat: { opener: '10000000', acceptor: '90000000' }
+};
 const sidesOf = (w: World): [WorldSide, WorldSide] => [w.initiator, w.acceptor];
 /** The units each splice role holds of the opened channel: the opener 410, the acceptor 250. */
 const openedUnits = (w: World): [bigint, bigint] =>
@@ -585,6 +590,24 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 					];
 				})
 			).to.equal(refused(T.large));
+			// A P2TR coin without its BIP 86 key is not a coin the engine takes.
+			const v = await world({
+				toAsset: true,
+				coins: [{ kind: 'p2tr', value: 200_000n }]
+			});
+			const vpair = await v.pair();
+			expect(
+				await outcome(() =>
+					v.taker.describe(
+						alter(vpair, giverIndex(v), (p) => {
+							const plain = p.inputs.find((i) => !i.assets.length)!;
+							expect(plain.bip86).to.be.a('string');
+							delete plain.bip86;
+						})
+					)
+				)
+			).to.equal(refused(T.native));
+			expect(await outcome(() => v.taker.describe(vpair))).to.equal('answered');
 		});
 
 		it("the engine's Bitcoin facts against the terms, and N2: the parent's value is the terms'", async () => {
@@ -642,6 +665,10 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 				[
 					'parent type',
 					fact((b) => (b.parent = { ...b.parent, type: 'asset' }))
+				],
+				[
+					'parent channel type',
+					fact((b) => (b.parent = { ...b.parent, channelType: '01' }))
 				],
 				[
 					'a parent root to an asset',
@@ -1039,6 +1066,19 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 				refused(T.abandoned)
 			);
 		});
+
+		it('two overlapping prepares of one attempt: both read it proposed, one writes the plan and the other finds it past its proposal in its write', async () => {
+			const w = await world({ toAsset: true });
+			const pair = await w.pair();
+			const s = w.taker;
+			const both = await Promise.all([
+				outcome(() => s.prepare(pair, LAYOUT)),
+				outcome(() => s.prepare(pair, LAYOUT))
+			]);
+			expect([...both].sort()).to.deep.equal(
+				[refused(T.past), 'answered'].sort()
+			);
+		});
 	});
 
 	describe('P2: the plan consents, authorizes and finalizes, each once', () => {
@@ -1209,6 +1249,29 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 				await plans[0].consent(),
 				await plans[1].consent()
 			] as const;
+			// Each way a selected record stops being the giver's own, though
+			// still reserved by the tag: spent, spent elsewhere, watched only,
+			// or another asset.
+			const assets = w.giver.wallet.stores.assets;
+			const list = assets.listAssets.bind(assets);
+			type Row = Awaited<ReturnType<typeof list>>[number];
+			for (const [name, change] of [
+				['spent', (r: Row): Row => ({ ...r, spent: true })],
+				[
+					'spent externally',
+					(r: Row): Row => ({ ...r, spentExternally: true })
+				],
+				['watch only', (r: Row): Row => ({ ...r, watchOnly: true })],
+				['another asset', (r: Row): Row => ({ ...r, asset: r.asset + '00' })]
+			] as const) {
+				assets.listAssets = async (): ReturnType<typeof list> =>
+					(await list()).map((r) => (r.reservedBy === w.tag ? change(r) : r));
+				expect(
+					await outcome(() => plans[g].authorize(consents)),
+					name
+				).to.equal(refused(T.reservation));
+			}
+			assets.listAssets = list;
 			await w.giver.wallet.stores.assets.releaseAssets!(w.tag);
 			expect(await outcome(() => plans[g].authorize(consents))).to.equal(
 				refused(T.reservation)
@@ -1377,13 +1440,17 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 			return 'passed';
 		};
 
-		for (const [toAsset, giverInitiates] of [
-			[true, false],
-			[true, true],
-			[false, false],
-			[false, true]
+		for (const [toAsset, giverInitiates, takerRole] of [
+			[true, false, 'opener'],
+			[true, false, 'acceptor'],
+			[true, true, 'opener'],
+			[true, true, 'acceptor'],
+			[false, false, 'opener'],
+			[false, false, 'acceptor'],
+			[false, true, 'opener'],
+			[false, true, 'acceptor']
 		] as const)
-			it(`${toAsset ? 'to an asset' : 'to bitcoin'}, the giver ${giverInitiates ? 'initiating' : 'accepting'}${!toAsset && giverInitiates ? ' and bringing coin' : ''}: both descriptions pass the layout checks with equal digests, the finalized funding passes the frozen-candidate check, and a fee past B fails check 7`, async function () {
+			it(`${toAsset ? 'to an asset' : 'to bitcoin'}, the giver ${giverInitiates ? 'initiating' : 'accepting'}${!toAsset && giverInitiates ? ' and bringing coin' : ''}, the taker the ${takerRole}: both descriptions pass the layout checks with equal digests, the finalized funding passes the frozen-candidate check, and a fee past B fails check 7`, async function () {
 				const engine = internals();
 				if (
 					!engine?.layout ||
@@ -1396,7 +1463,11 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 				const w = await world({
 					toAsset,
 					giverInitiates,
-					...(!toAsset && giverInitiates && { facts: BRINGS })
+					takerRole,
+					...(!toAsset &&
+						giverInitiates && {
+							facts: takerRole === 'opener' ? BRINGS : BRINGS_OPENER
+						})
 				});
 				if (!toAsset && giverInitiates)
 					expect(BigInt(w.terms.contributions[w.terms.giver]) > 0n).to.equal(
