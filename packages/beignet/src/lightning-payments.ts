@@ -6299,6 +6299,20 @@ export const primaryNodePrice = (
 				BeignetLightningErrorCode.Invalid,
 				'a conversion quote names an asset ID, not a group key'
 			);
+		// Shaped as the taker's ask sends it, so that this server's own
+		// session takes the accept: any other shape would spend a quota
+		// slot and hold the channel's live slot for a quote never kept.
+		if (
+			request.maxInAsset !== 0xffff_ffff_ffff_ffffn ||
+			request.executionPolicy !== rfq.ExecutionPolicy.ImmediateOrCancel ||
+			request.minInAsset !== undefined ||
+			request.minOutAsset !== undefined ||
+			request.assetRateLimit !== undefined
+		)
+			return refuse(
+				BeignetLightningErrorCode.Invalid,
+				'a conversion request asks the most, immediate or cancel, with no minimum or rate limit'
+			);
 		const row = host.channelRow(marker.channelId);
 		if (
 			!row ||

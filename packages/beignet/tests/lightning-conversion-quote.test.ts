@@ -461,6 +461,30 @@ describe('the conversion quote kind (#2151 T1b)', () => {
 			);
 		});
 
+		it('refuses, spending nothing, a request whose accept its own session would refuse: a smaller maximum, fill or kill, a minimum or a rate limit', async () => {
+			for (const odd of [
+				{ maxInAsset: 1_000n },
+				{ executionPolicy: rfq.ExecutionPolicy.FillOrKill },
+				{ minInAsset: 10n ** 12n },
+				{ assetRateLimit: { coefficient: 10n ** 15n, scale: 0 } }
+			]) {
+				const g = await giving();
+				// As the rfq server does: priced, then kept through its session.
+				expect(
+					await outcome(g.serve({ ...g.request(), ...odd })),
+					Object.keys(odd)[0]
+				).to.equal(
+					'ERR_BEIGNET_LN_INVALID a conversion request asks the most, immediate or cancel, with no minimum or rate limit'
+				);
+				expect(g.side.book.list(), Object.keys(odd)[0]).to.deep.equal([]);
+				expect(g.side.conversionRows(), Object.keys(odd)[0]).to.deep.equal({});
+				expect(
+					await outcome(g.price(g.request({ seed: 0x32 }))),
+					Object.keys(odd)[0]
+				).to.equal('priced');
+			}
+		});
+
 		it("prices by the entry of the asset ID or its group: to an asset the group of the units the giver holds, to bitcoin the channel's where the giver holds none", async () => {
 			const byGroup = [entry({ asset: { groupKey: GROUP } })];
 			const toAsset = await giving(true, byGroup);
