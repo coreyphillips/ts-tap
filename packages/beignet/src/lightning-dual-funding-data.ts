@@ -42,6 +42,15 @@ export function payoutValue(
 	return Number.isSafeInteger(value) && value >= 330 ? value : null;
 }
 export type Side = 'initiator' | 'acceptor';
+/** The conversion splice's policy (#2151): later versions add theirs beside it. */
+export interface AssetConversionPolicy {
+	/**
+	 * How far below this node's own fee estimate a conversion's feerate may
+	 * be, in sat/kw: an integer from 0 to 100,000, 250 (1 sat/vB) when left
+	 * out. Read once, when the host is made.
+	 */
+	feerateMarginPerKw?: number;
+}
 export interface DualFundingPolicy {
 	assetSpliceRecovery?: boolean;
 	/**
@@ -51,6 +60,15 @@ export interface DualFundingPolicy {
 	 * Off when left out.
 	 */
 	assetSplicePayments?: boolean;
+	/**
+	 * Declares the conversion surface to an engine whose surfaces list
+	 * `assetConversion:v1`, and answers `abandonConversion` from the store,
+	 * before a start too. Needs `assetSpliceRecovery`. Off when left out or
+	 * `false`; any other value but an object is refused. The engine converts
+	 * no channel until the host carries every member, so the node runs as
+	 * without it: not for apps yet.
+	 */
+	assetConversion?: AssetConversionPolicy | false;
 	selectSplice?: import('./lightning-dual-splice').SelectWalletSplice;
 	contribution(
 		peer: string,

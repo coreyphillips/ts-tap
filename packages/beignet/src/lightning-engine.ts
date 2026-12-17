@@ -821,6 +821,26 @@ export interface IAssetOpeningHtlcPayout {
 		sequence: number;
 	}): Buffer;
 }
+/** The attempt a conversion host call concerns (#2151). */
+export interface IAssetConversionContext {
+	channelId: string;
+	peer: string;
+	/** The engine's attempt id: its hex keys this host's record. */
+	attempt: Buffer;
+	isInitiator: boolean;
+	/** Whether this side opened the channel: the role the terms name it by. */
+	isOpener: boolean;
+	parent: {
+		/** In display order. */
+		txid: string;
+		outputIndex: number;
+		stateNumber: string;
+		type: 'plain' | 'asset';
+		channelType: string;
+	};
+	/** `to-plain` is the engine's name here for what its later calls name `to-bitcoin`. */
+	direction: 'to-plain' | 'to-asset';
+}
 
 export interface IAuxiliaryDualFunding {
 	version: 1;
@@ -838,6 +858,15 @@ export interface IAuxiliaryDualFunding {
 	assetSplicePaymentsVersion?: 1;
 	/** Synchronous: a throw refuses the round with its text, before either side records it. */
 	checkAssetUpdate?: import('./lightning-dual-funding').DualFundingWallet['checkAssetUpdate'];
+	/**
+	 * The conversion splice (#2151). The engine converts a channel only for
+	 * a host with every conversion member, and sets bits 462 and 463 itself.
+	 */
+	assetConversionVersion?: 1;
+	/** How far below its own fee estimate the engine's floor goes, in sat/kw. */
+	conversionFeerateMarginPerKw?: number;
+	/** Called before a start too: after a restart the engine tells an end from its constructor. */
+	abandonConversion?: import('./lightning-dual-conversion').DualConversionHost['abandonConversion'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

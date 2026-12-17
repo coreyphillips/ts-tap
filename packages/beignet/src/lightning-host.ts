@@ -1,6 +1,13 @@
 import { TapError } from 'ts-tap';
+import {
+	DEFAULT_CONVERSION_MARGIN_PER_KW,
+	DualConversionHost
+} from './lightning-dual-conversion';
 import { DualFundingWallet } from './lightning-dual-funding';
-import type { DualFundingPolicy } from './lightning-dual-funding-data';
+import type {
+	AssetConversionPolicy,
+	DualFundingPolicy
+} from './lightning-dual-funding-data';
 import type { IAuxiliaryDualFunding } from './lightning-engine';
 import type { lightning } from 'ts-tap';
 import {
@@ -256,6 +263,46 @@ export const createAssetLightningHost = <F = unknown>(
 	// Read once: the engine is told the version at attach, and the wallet's
 	// round check must keep to what it was told.
 	const declared = dualPolicy?.assetSplicePayments === true;
+	// Read once too, as the engine reads the version and the margin at
+	// attach. False is off, as for the payments opt-in.
+	const asked: unknown = dualPolicy?.assetConversion;
+	if (
+		asked !== undefined &&
+		asked !== false &&
+		(!asked || typeof asked !== 'object' || Array.isArray(asked))
+	)
+		refuse(
+			BeignetLightningErrorCode.Invalid,
+			'dualFunding.assetConversion must be an object or false'
+		);
+	const conversionPolicy = asked ? (asked as AssetConversionPolicy) : undefined;
+	const margin = conversionPolicy?.feerateMarginPerKw;
+	// The engine's own bound: it takes no host whose margin is outside it.
+	if (
+		margin !== undefined &&
+		!(Number.isSafeInteger(margin) && margin >= 0 && margin <= 100_000)
+	)
+		refuse(
+			BeignetLightningErrorCode.Invalid,
+			'dualFunding.assetConversion.feerateMarginPerKw must be an integer from 0 to 100000'
+		);
+	// The engine converts only over a complete recovery host, and a host
+	// relies on a part only once the engine's surfaces name it.
+	if (
+		conversionPolicy &&
+		(!dualPolicy?.assetSpliceRecovery ||
+			!engineApi()?.surfaces.includes('assetConversion:v1'))
+	)
+		refuse(
+			BeignetLightningErrorCode.Unsupported,
+			'Asset conversion requires assetSpliceRecovery and the assetConversion:v1 engine surface'
+		);
+	const conversion = conversionPolicy && {
+		feerateMarginPerKw: margin ?? DEFAULT_CONVERSION_MARGIN_PER_KW
+	};
+	const conversions =
+		conversion &&
+		new DualConversionHost(options.store, conversion, options.onError);
 	if (dualPolicy) openingScripts();
 	if (
 		dualPolicy &&
@@ -293,6 +340,17 @@ export const createAssetLightningHost = <F = unknown>(
 						checkAssetUpdate: (
 							round: Parameters<DualFundingWallet['checkAssetUpdate']>[0]
 						): void => running().checkAssetUpdate(round)
+					}),
+					// Only the members this version implements: with every one
+					// the engine would convert and advertise bit 463.
+					...(conversions && {
+						assetConversionVersion: 1 as const,
+						conversionFeerateMarginPerKw: conversions.policy.feerateMarginPerKw,
+						// Not through running(): after a restart the engine tells
+						// an attempt's end before the service starts.
+						abandonConversion: (
+							...args: Parameters<DualConversionHost['abandonConversion']>
+						): Promise<void> => conversions.abandonConversion(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice
@@ -550,6 +608,7 @@ export const createAssetLightningHost = <F = unknown>(
 						service = undefined;
 						dual?.close();
 						dual = undefined;
+						conversions?.detach();
 						price = undefined;
 						primary = false;
 						primaryPolicy = undefined;
@@ -565,6 +624,10 @@ export const createAssetLightningHost = <F = unknown>(
 					startOptions,
 					declared
 				);
+			// The releases abandons owed before this start. start() stays
+			// synchronous: the pass says a failure to onError and never
+			// rejects.
+			if (conversions) void conversions.attach(adapter, startOptions.onError);
 			price = pricing;
 			primary = startOptions.forwarding === true;
 			primaryPolicy = policy;

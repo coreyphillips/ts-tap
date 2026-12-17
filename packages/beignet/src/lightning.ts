@@ -18,7 +18,10 @@ export type {
 export { isSpliceParentObservationPending } from './lightning-dual-splice-proposal';
 export { lightningStore } from './lightning-store';
 export type { LightningStoreBackend } from './lightning-store';
-export type { DualFundingPolicy } from './lightning-dual-funding-data';
+export type {
+	AssetConversionPolicy,
+	DualFundingPolicy
+} from './lightning-dual-funding-data';
 export { createAssetLightningHost } from './lightning-host';
 export type {
 	AssetLightningHost,

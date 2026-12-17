@@ -5,6 +5,14 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: the new `dualFunding.assetConversion` option declares the
+  conversion surface to an engine that lists `assetConversion:v1`, with a fee
+  margin, and answers `abandonConversion` from the store before the service
+  starts. The engine runs no conversion until the host carries every member,
+  so the node behaves as without it. Without the option, or with it `false`,
+  nothing changes, on any Beignet; any other value but an object is refused.
+  The docs now say that Beignet 0.47.0 hands HTLC claims their fee inputs and
+  lists `assetSplicePayments:v1`.
 - `lightning` builds a conversion's funding transfer in either direction:
   `prepareConversionFunding` and `completeConversionFunding` take one
   request both peers build alike and give them the same plan digest,
