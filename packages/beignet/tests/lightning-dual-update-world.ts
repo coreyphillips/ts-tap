@@ -892,6 +892,20 @@ export async function exerciseUpdate(
 						}
 					})
 				);
+				if (pins) {
+					// The opening's paired proposals gone once the splice began
+					// (#2151 T5a, CH1): the live exits refuse the store as a
+					// missing record, and with the row put back the world goes on.
+					const paired = 'dual-opening/v1/paired/' + opened.attempt;
+					const row = ds[0].store.transaction((rows) => rows.get(paired));
+					assert.ok(row);
+					ds[0].store.transaction((rows) => rows.remove(paired));
+					await assert.rejects(
+						async () => wallets[0].signSpliceExits(ctx[0], views[0]),
+						{ message: 'Missing original asset channel record' }
+					);
+					ds[0].store.transaction((rows) => rows.put(paired, row));
+				}
 				const pred = await both(async (i) =>
 					loadWalletUpdateReceipt(
 						ds[i].store,
