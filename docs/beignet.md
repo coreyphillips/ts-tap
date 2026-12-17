@@ -1532,9 +1532,10 @@ freeze spendable native witness coins: a primary that must keep claim fee
 coins (`requireFeeCoinsToSettle`) keeps them frozen or apart. Attempts a
 process left before their funding signatures are abandoned, and their coins
 and units released, at the first start after the node binds; a service
-closed and started again on the same node keeps its attempts. A downgrade
-to a build without this keeps the reservations of an attempt the engine
-never recorded until this build starts again.
+closed and started again, or a host closed and bound again, on the same
+node keeps its attempts. A downgrade to a build without this keeps the
+reservations of an attempt the engine never recorded until this build
+starts again.
 
 With the option on, the service has the calls of the conversion's taker,
 the wallet that asks its primary for a conversion quote and starts it.

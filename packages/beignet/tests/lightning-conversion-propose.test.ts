@@ -552,10 +552,12 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 					'code',
 					'ERR_BEIGNET_LN_FUNDING_INPUTS'
 				);
-				// A wallet that ignores nativeWitnessOnly: a P2SH coin, and a
+				// A wallet that ignores nativeWitnessOnly: a P2SH coin, a P2WSH
+				// coin (a witness program the engine does not take), and a
 				// P2TR coin whose PSBT input names no internal key.
 				for (const [n, kind, noKey] of [
 					[0xc1, 'p2sh', false],
+					[0xc9, 'p2wsh', false],
 					[0xc2, 'p2tr', true]
 				] as const) {
 					const odd = await conversionWorld({
@@ -614,6 +616,39 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 					'answered'
 				);
 			}
+		});
+
+		it("a release that fails in the catch still releases the units, says the failure and throws the call's own refusal", async () => {
+			const w = await conversionWorld({ toAsset: true, attempt: 0xc8 });
+			const listed = w.giver.funding.coins[0];
+			// Refused after the units and the coin were reserved.
+			await w.giver.wallet.stores.assets.putAsset({
+				...w.minted.record,
+				assetId: 'cc'.repeat(32),
+				anchorOutPoint: listed.outpoint
+			});
+			const anchor = w.giver.wallet.anchor as {
+				releaseFunding?(tag: string): Promise<void>;
+			};
+			const release = anchor.releaseFunding!;
+			anchor.releaseFunding = async (): Promise<void> => {
+				throw Error('the wallet is offline');
+			};
+			expect(await outcome(() => w.giver.propose())).to.equal(
+				refused(T.carries)
+			);
+			expect(await w.giver.reserved()).to.deep.equal({
+				coins: [listed.outpoint],
+				units: []
+			});
+			expect(w.giver.errors.map((e) => (e as Error).message)).to.deep.equal([
+				'the wallet is offline',
+				`${R}: ${T.carries}`
+			]);
+			// The attempt's abandon releases the coin by the tag.
+			anchor.releaseFunding = release;
+			await w.giver.host.abandonConversion(w.giver.ctx, 'peer left');
+			await nothingHeld(w.giver);
 		});
 
 		it("refuses an anchor of the giver's own records listed as a wallet coin", async () => {
@@ -1376,6 +1411,52 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 				'funding ' + conversionReservation(live),
 				'assets ' + conversionReservation(live)
 			]);
+			service.close();
+		});
+
+		it("over the host: a host closed and bound to the same node again runs no step, since that node's attempts may still live", async function () {
+			if (!surfaces()?.includes('assetConversion:v1')) return this.skip();
+			const s = seeded();
+			const host = createAssetLightningHost({
+				store: s.store,
+				hrp: 'taprt',
+				dualFunding: {
+					contribution: (): undefined => undefined,
+					selectContribution: async (): Promise<never> => {
+						throw Error('no opening in this test');
+					},
+					selectSplice: async (): Promise<never> => {
+						throw Error('no splice in this test');
+					},
+					assetSpliceRecovery: true,
+					assetConversion: {}
+				}
+			});
+			const fetchProvenance = async (): Promise<never> => {
+				throw Error('no proof server in this test');
+			};
+			const node = fakeNode();
+			host.attachment.bind(node);
+			const r = releasing();
+			let service = host.start(r.wallet, { fetchProvenance });
+			for (let i = 0; i < 50 && r.calls.length < 6; i++) await tick();
+			expect(r.calls).to.have.length(6);
+			service.close();
+			host.close();
+			// A proposed attempt of that node's engine, which still runs.
+			const live = ID(0xd9);
+			const proposed = s
+				.rows()
+				[conversionAttemptKey(ID(0xd1))].replace(/d1/g, 'd9')
+				.replace(/"state":"abandoned","reason":"[^"]*"/, '"state":"proposed"');
+			s.store.transaction((tx) => tx.put(conversionAttemptKey(live), proposed));
+			host.attachment.bind(node);
+			service = host.start(r.wallet, { fetchProvenance });
+			for (let i = 0; i < 10; i++) await tick();
+			expect(JSON.parse(s.rows()[conversionAttemptKey(live)]).state).to.equal(
+				'proposed'
+			);
+			expect(r.calls).to.have.length(6);
 			service.close();
 		});
 	});

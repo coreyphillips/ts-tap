@@ -63,7 +63,7 @@ export interface WorldCoin {
 }
 
 export interface CoinSpec {
-	kind: 'p2wpkh' | 'p2tr' | 'p2sh';
+	kind: 'p2wpkh' | 'p2tr' | 'p2sh' | 'p2wsh';
 	value: bigint;
 	/** Pads the coin's transaction with an output of about this many bytes. */
 	pad?: number;
@@ -139,11 +139,13 @@ export const makeCoin = (spec: CoinSpec, n: number): WorldCoin => {
 			? Buffer.concat([Buffer.of(0, 20), Buffer.alloc(20, n + 1)])
 			: spec.kind === 'p2tr'
 				? bip86(internalKey!)
-				: Buffer.concat([
-						Buffer.of(0xa9, 20),
-						Buffer.alloc(20, n + 1),
-						Buffer.of(0x87)
-					]);
+				: spec.kind === 'p2wsh'
+					? Buffer.concat([Buffer.of(0, 32), Buffer.alloc(32, n + 1)])
+					: Buffer.concat([
+							Buffer.of(0xa9, 20),
+							Buffer.alloc(20, n + 1),
+							Buffer.of(0x87)
+						]);
 	const tx = coinTx(script, spec.value, spec.pad);
 	return {
 		outpoint: point({ hash: proof.txid(tx), index: 0 }),

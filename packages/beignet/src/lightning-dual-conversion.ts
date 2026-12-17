@@ -692,11 +692,26 @@ export class DualConversionHost {
 					);
 				} catch (error) {
 					// Only what this call reserved: an overlapping call's
-					// reservations under the same tag are that call's.
-					if (held.reserved) {
-						await wallet.anchor.releaseFunding?.(tag);
-						await wallet.stores.assets.releaseAssets?.(tag);
-					}
+					// reservations under the same tag are that call's. Each
+					// release is tried and this call's own refusal is thrown:
+					// what a failed release leaves held waits for the
+					// attempt's abandon, whose marker releases by the tag.
+					if (held.reserved)
+						for (const release of [
+							(): Promise<void> | undefined =>
+								wallet.anchor.releaseFunding?.(tag),
+							(): Promise<void> | undefined =>
+								wallet.stores.assets.releaseAssets?.(tag)
+						])
+							try {
+								await release();
+							} catch (failure) {
+								try {
+									this.onError?.(failure);
+								} catch {
+									// A reporter that fails changes no answer.
+								}
+							}
 					throw error;
 				}
 			});
