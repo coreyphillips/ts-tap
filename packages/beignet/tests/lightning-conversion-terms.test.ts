@@ -600,7 +600,10 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 					state: 'verified',
 					reference: REFERENCE.toString('hex'),
 					termsDigest: digest.toString('hex'),
-					role: 'giver'
+					role: 'giver',
+					// The quote's rate, kept for the trade (#2151 T2a): to an
+					// asset there are no taker's units to keep.
+					rate: { coefficient: '100000000', scale: 0 }
 				}),
 				[conversionTermsKey(ID)]: JSON.stringify(terms),
 				[conversionQuoteUseKey(TAKER_HEX, REFERENCE.toString('hex'))]:

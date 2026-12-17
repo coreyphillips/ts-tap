@@ -55,6 +55,44 @@ export interface Internals {
 	};
 	/** The texts a start is refused with: undefined before 0.47.0. */
 	startTexts?: Record<string, string>;
+	/** The engine's frozen-candidate rebuild of a splice: undefined on an engine without it. */
+	splice?: {
+		buildFinalSpliceCandidate(
+			terms: Record<string, unknown>,
+			inputs: readonly Record<string, unknown>[],
+			outputs: readonly {
+				serialId: bigint;
+				amountSats: bigint;
+				scriptPubkey: Buffer;
+			}[]
+		): {
+			tx: {
+				ins: { hash: Buffer }[];
+				weight(): number;
+				clone(): {
+					setWitness(index: number, witness: Buffer[]): void;
+					weight(): number;
+				};
+			};
+		};
+	};
+	/** The engine's taproot funding script: undefined on an engine without it. */
+	fundingScript?: {
+		createTaprootFundingScript(
+			first: Buffer,
+			second: Buffer,
+			tweak?: Buffer,
+			root?: Buffer
+		): { p2trOutput: Buffer };
+	};
+	/** The engine's fee floor: undefined on an engine without it. */
+	fees?: {
+		checkFeeSufficiency(
+			fee: bigint,
+			weight: number,
+			feeratePerKw: number
+		): string | null;
+	};
 	check: (this: { request(): unknown }, host: unknown) => void;
 	refused: new (...args: never[]) => Error;
 	/**
@@ -101,6 +139,13 @@ export const internals = (): Internals | undefined => {
 		const carrier = optional<Internals['carrier']>(
 			'channel/auxiliary-funding.js'
 		);
+		const splice = optional<Internals['splice']>(
+			'channel/final-splice-candidate.js'
+		);
+		const fundingScript = optional<Internals['fundingScript']>(
+			'script/funding-taproot.js'
+		);
+		const fees = optional<Internals['fees']>('interactive-tx/validation.js');
 		const startTexts = (
 			conversion as { ASSET_CONVERSION_START_TEXTS?: Record<string, string> }
 		).ASSET_CONVERSION_START_TEXTS;
@@ -165,6 +210,15 @@ export const internals = (): Internals | undefined => {
 					? carrier
 					: undefined,
 			startTexts,
+			splice:
+				typeof splice?.buildFinalSpliceCandidate === 'function'
+					? splice
+					: undefined,
+			fundingScript:
+				typeof fundingScript?.createTaprootFundingScript === 'function'
+					? fundingScript
+					: undefined,
+			fees: typeof fees?.checkFeeSufficiency === 'function' ? fees : undefined,
 			check,
 			refused: batch.AssetUpdateRefused,
 			node: (

@@ -459,6 +459,7 @@ describe('the asset Lightning host', () => {
 		'assetConversionVersion',
 		'conversionFeerateMarginPerKw',
 		'conversionTerms',
+		'proposeConversion',
 		'verifyConversionTerms'
 	];
 	const PAYMENTS_KEYS = ['assetSplicePaymentsVersion', 'checkAssetUpdate'];
@@ -710,6 +711,14 @@ describe('the asset Lightning host', () => {
 				).to.deep.equal([
 					['ERR_BEIGNET_LN_CONVERSION_REFUSED', 'ERR_BEIGNET_LN_NOT_READY']
 				]);
+				// The proposal reaches the host too, and declines NotReady,
+				// unsaid, before a start.
+				expect(
+					await rejection(
+						hook.proposeConversion!(conversionContext(), unquoted.terms)
+					)
+				).to.equal('ERR_BEIGNET_LN_NOT_READY');
+				expect(said).to.have.length(1);
 
 				host.attachment.bind(fakeNode());
 				const r = releasing();
@@ -743,6 +752,20 @@ describe('the asset Lightning host', () => {
 					'ERR_BEIGNET_LN_CONVERSION_REFUSED: ' + noQuote
 				);
 				expect(said).to.have.length(2);
+				expect(Object.keys(conversionRows(backend))).to.deep.equal([record]);
+				// Started, a proposal of an attempt it never verified is refused.
+				expect(
+					await rejection(
+						hook.proposeConversion!(
+							conversionContext(Buffer.alloc(32, 0xc5)),
+							unquoted.terms
+						)
+					)
+				).to.equal('ERR_BEIGNET_LN_CONVERSION_REFUSED');
+				expect((said[said.length - 1] as Error).message).to.equal(
+					'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion context differs from its record'
+				);
+				expect(said).to.have.length(3);
 				expect(Object.keys(conversionRows(backend))).to.deep.equal([record]);
 
 				// Closed, an abandon is answered from the store alone again.
@@ -857,7 +880,7 @@ describe('the asset Lightning host', () => {
 		}
 	});
 
-	it('C3: hands the engine conversionTerms, verifyConversionTerms and abandonConversion, and no other of its conversion members', function (this: Mocha.Context): void {
+	it('C3: hands the engine conversionTerms, verifyConversionTerms, abandonConversion and proposeConversion, and no other of its conversion members', function (this: Mocha.Context): void {
 		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
 		for (const payments of [false, true]) {
 			const hook = spliceHost({
@@ -868,7 +891,8 @@ describe('the asset Lightning host', () => {
 			expect(CONVERSION_MEMBERS.filter((name) => name in hook)).to.deep.equal([
 				'conversionTerms',
 				'verifyConversionTerms',
-				'abandonConversion'
+				'abandonConversion',
+				'proposeConversion'
 			]);
 		}
 	});
