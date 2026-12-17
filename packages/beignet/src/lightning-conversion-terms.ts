@@ -1,0 +1,311 @@
+import { encoding, lightning, rfq, TapError } from 'ts-tap';
+import { conversionMarkerOf } from './lightning-conversion-quote';
+import type {
+	IAssetConversionParentFacts,
+	IAssetConversionTerms,
+	IAssetConversionTermsContext,
+	OpeningRole
+} from './lightning-engine';
+import { BeignetLightningErrorCode } from './lightning-errors';
+import type { AssetProfileChannelView } from './lightning-profile-view';
+
+/*
+ * The terms of a conversion (#2151 T1b), built alike on both hosts from
+ * the quote both books hold and the engine's facts, so the taker's start
+ * and the giver's rebuild give the same canonical bytes.
+ */
+
+/**
+ * The weight the fee a conversion's taker pays is priced at: the shared
+ * input, six wallet coins and four outputs, with room. The charge is flat:
+ * the taker pays it whatever the funding weighs, and the giver keeps it
+ * less the fee it pays.
+ */
+export const CONVERSION_FEE_WEIGHT = 3_000;
+/** The lock depth every conversion of this version names (the owner's call). */
+export const CONVERSION_LOCK_DEPTH = 3;
+
+/** What `conversionTermsOf` and the two members refuse with. */
+export const CONVERSION_TERMS_TEXTS = {
+	nothing: 'Asset conversion has nothing to trade',
+	exceeds: 'Asset conversion exceeds its quote',
+	balances: 'Asset conversion parent balances do not add up',
+	reserve: "Asset conversion would breach the quote giver's reserve",
+	several: 'Asset conversion of several issuances needs a later version',
+	another: 'Asset conversion quote names another asset',
+	converted:
+		'Asset conversion of a converted channel to bitcoin needs a later version',
+	ledger: "Asset conversion host ledger is not at the parent's state"
+} as const;
+
+const refuse = (text: string): never => {
+	throw new TapError(BeignetLightningErrorCode.ConversionRefused, text);
+};
+
+/** The flat fee `B` in sats a conversion at `feeratePerKw` charges its taker. */
+export const conversionFeeSats = (feeratePerKw: number): bigint =>
+	(BigInt(feeratePerKw) * BigInt(CONVERSION_FEE_WEIGHT) + 999n) / 1000n;
+
+/**
+ * The msat a side keeps at capacity `capacitySats`: the reserve its own
+ * engine keeps (`v2ReserveWeKeep`: a hundredth, at least 546 sats and the
+ * larger dust limit) and, for the opener, the candidate's commitment fee
+ * with no HTLC and its two anchors, as the engine's final reserve check
+ * prices a taproot commitment.
+ */
+export const conversionKeepMsat = (
+	opener: boolean,
+	capacitySats: bigint,
+	facts: Pick<
+		IAssetConversionParentFacts,
+		'dustLimitSats' | 'commitmentFeeratePerKw'
+	>
+): bigint => {
+	const dust = [facts.dustLimitSats.opener, facts.dustLimitSats.acceptor]
+		.map(BigInt)
+		.reduce((a, b) => (a > b ? a : b));
+	let reserve = capacitySats / 100n;
+	if (reserve < 546n) reserve = 546n;
+	if (dust > reserve) reserve = dust;
+	const cost = opener
+		? BigInt(Math.floor((968 * facts.commitmentFeeratePerKw) / 1000)) + 660n
+		: 0n;
+	return 1000n * (reserve + cost);
+};
+
+/** What `units` whole units are worth at `rate`, in msat, as the protocol rounds. */
+export const unitsWorthMsat = (units: bigint, rate: rfq.FixedPoint): bigint =>
+	rfq.unitsToMilliSatoshi({ coefficient: units, scale: 0 }, rate);
+
+/**
+ * The most whole units worth no more than `limitMsat` at `rate`; 0 when
+ * the limit is below 0. The worth rounds down, so the count starts at the
+ * units the limit comes to and steps up, doubling, then halving.
+ */
+export const mostUnitsWithin = (
+	limitMsat: bigint,
+	rate: rfq.FixedPoint
+): bigint => {
+	if (limitMsat < 0n) return 0n;
+	const within = (units: bigint): boolean => {
+		try {
+			return unitsWorthMsat(units, rate) <= limitMsat;
+		} catch {
+			// Worth more than any amount: past the limit.
+			return false;
+		}
+	};
+	let low = rfq.scaleFixedPoint(
+		rfq.milliSatoshiToUnits(limitMsat, rate),
+		0
+	).coefficient;
+	let step = 1n;
+	let high = low + step;
+	while (within(high)) {
+		low = high;
+		step *= 2n;
+		high = low + step;
+	}
+	while (high - low > 1n) {
+		const middle = (low + high) / 2n;
+		if (within(middle)) low = middle;
+		else high = middle;
+	}
+	return low;
+};
+
+/** The engine's terms digest of canonical bytes: its domain, then the bytes. */
+export const conversionTermsDigest = (bytes: string): Buffer =>
+	encoding.sha256(
+		Buffer.concat([
+			Buffer.from('beignet/asset-conversion/terms/v1\0', 'ascii'),
+			Buffer.from(bytes, 'utf8')
+		])
+	);
+
+/** What a to-bitcoin build reads of this side's channel ledger. */
+export interface ConversionLedger {
+	/** This side's view of the channel's ledger; undefined when the store holds no opening. */
+	view: AssetProfileChannelView | undefined;
+	/** The channel has a conversion era row (`dual-conversion/v1/era/`). */
+	converted: boolean;
+}
+
+const other = (role: OpeningRole): OpeningRole =>
+	role === 'opener' ? 'acceptor' : 'opener';
+/** `{ opener, acceptor }` from a value for the giver and one for the taker. */
+const byRole = <T>(
+	giver: OpeningRole,
+	given: T,
+	taken: T
+): { opener: T; acceptor: T } =>
+	giver === 'opener'
+		? { opener: given, acceptor: taken }
+		: { opener: taken, acceptor: given };
+
+/**
+ * The terms of the conversion `quote` prices, over the parent `facts`
+ * give: one function, run by the taker's start, by both sides' verify and
+ * by an app's estimate, so equal inputs give equal bytes. Pure: the
+ * to-bitcoin ledger is read by the caller. Throws a refusal with its text,
+ * in this order: the balances add up; to bitcoin, the ledger is at the
+ * parent's state, the channel was never converted, and it holds exactly
+ * the quote's asset; there is something to trade, within the quote's
+ * fill; to an asset, the giver keeps its reserve.
+ *
+ * The giver is this side when the quote is `'local'` (this book issued
+ * it) and the peer when it is `'peer'`. To an asset the taker pays its
+ * whole balance less what it keeps and the flat fee for the most units
+ * that buys, at the quote's rate, and the giver funds the fee from its own
+ * coin. To bitcoin the taker sells every unit it holds at the rate, less
+ * the fee, and the giver brings on chain only what its balance cannot pay
+ * of the units' worth and its own reserve; its own units come home
+ * unpriced.
+ */
+export function conversionTermsOf(
+	ctx: Pick<
+		IAssetConversionTermsContext,
+		'channelId' | 'parent' | 'direction' | 'isOpener'
+	>,
+	facts: IAssetConversionParentFacts,
+	quote: lightning.StoredQuote,
+	ledger?: ConversionLedger
+): IAssetConversionTerms {
+	const x = CONVERSION_TERMS_TEXTS;
+	const request = rfq.decodeRequest(Buffer.from(quote.request, 'hex'));
+	const accept = rfq.decodeAccept(Buffer.from(quote.accept, 'hex'));
+	const { feeratePerKw } = conversionMarkerOf(request);
+	const assetId =
+		request.transferType === rfq.TransferType.ReceivePayment
+			? request.inAsset.assetId
+			: request.outAsset.assetId;
+	if (!assetId) return refuse(x.another);
+	const asset = assetId.toString('hex');
+	const rate = lightning.quoteAssetRate(request, accept);
+	const fill = accept.maxInAsset ?? 0n;
+	const mine: OpeningRole = ctx.isOpener ? 'opener' : 'acceptor';
+	const g: OpeningRole = quote.origin === 'local' ? mine : other(mine);
+	const t = other(g);
+	const fee = conversionFeeSats(feeratePerKw);
+	const parent = BigInt(facts.parentValueSats);
+	const balance = {
+		opener: BigInt(facts.balanceMsat.opener),
+		acceptor: BigInt(facts.balanceMsat.acceptor)
+	};
+	const keep = (role: OpeningRole, capacity: bigint): bigint =>
+		conversionKeepMsat(role === 'opener', capacity, facts);
+	if (balance.opener + balance.acceptor !== 1000n * parent) refuse(x.balances);
+	const toAsset = ctx.direction === 'to-asset';
+	let contributions = { opener: 0n, acceptor: 0n };
+	let issuance: bigint;
+	let firstUnits: IAssetConversionTerms['firstCommitment']['units'];
+	let after: { opener: bigint; acceptor: bigint };
+	if (toAsset) {
+		// The most units the taker's balance buys above its keep and the fee.
+		const units = mostUnitsWithin(
+			balance[t] - keep(t, parent) - 1000n * fee,
+			rate
+		);
+		if (units < 1n) refuse(x.nothing);
+		if (units > fill) refuse(x.exceeds);
+		const paid = unitsWorthMsat(units, rate) + 1000n * fee;
+		after = byRole(g, balance[g] + paid, balance[t] - paid);
+		if (after[g] < keep(g, parent)) refuse(x.reserve);
+		issuance = units;
+		const split = byRole(g, '0', String(units));
+		firstUnits = [
+			{ assetId: asset, opener: split.opener, acceptor: split.acceptor }
+		];
+	} else {
+		const view = ledger?.view;
+		if (
+			!view ||
+			view.unreadable ||
+			view.fundings.length !== 1 ||
+			(view.head?.stateNumber ?? 0n) !== BigInt(ctx.parent.stateNumber)
+		)
+			refuse(x.ledger);
+		// Until the era reader knows conversions (T5b), a converted
+		// channel's ledger is not the one its units are now in.
+		if (ledger!.converted) refuse(x.converted);
+		if (view!.issuances.length > 1) refuse(x.several);
+		if (view!.issuances.length !== 1 || !view!.issuances[0].equals(assetId))
+			refuse(x.another);
+		const held = view!.fundings[0].balances.find((b) =>
+			b.assetId.equals(assetId)
+		);
+		const local = held?.local ?? 0n;
+		const peer = held?.peer ?? 0n;
+		const taken = g === mine ? peer : local;
+		const given = g === mine ? local : peer;
+		const worth = taken > 0n ? unitsWorthMsat(taken, rate) : 0n;
+		const paid = worth - 1000n * fee;
+		if (taken < 1n || paid < 1000n) refuse(x.nothing);
+		if (worth > fill) refuse(x.exceeds);
+		// The least the giver brings so that it keeps its reserve at the
+		// capacity its bringing makes. What a bringing of `sats` still needs
+		// grows with `sats`, by a hundredth at most, so stepping up to it
+		// from 0 reaches the least that needs no more in a few steps.
+		const needs = (sats: bigint): bigint => {
+			const missing = keep(g, parent + sats) - (balance[g] - paid);
+			return missing > 0n ? (missing + 999n) / 1000n : 0n;
+		};
+		let bring = 0n;
+		for (let need = needs(bring); need > bring; need = needs(bring))
+			bring = need;
+		contributions = byRole(g, bring, 0n);
+		after = byRole(g, balance[g] - paid + 1000n * bring, balance[t] + paid);
+		issuance = taken + given;
+		firstUnits = undefined;
+	}
+	const budgets = byRole(g, String(fee), '0');
+	return {
+		version: 1,
+		channelId: ctx.channelId,
+		parent: {
+			txid: ctx.parent.txid,
+			outputIndex: ctx.parent.outputIndex,
+			stateNumber: ctx.parent.stateNumber
+		},
+		direction: ctx.direction,
+		targetType: facts.targetType,
+		giver: g,
+		candidate: {
+			dustLimitSats: {
+				opener: facts.dustLimitSats.opener,
+				acceptor: facts.dustLimitSats.acceptor
+			},
+			maxAcceptedHtlcs: {
+				opener: facts.maxAcceptedHtlcs.opener,
+				acceptor: facts.maxAcceptedHtlcs.acceptor
+			}
+		},
+		contributions: {
+			opener: String(contributions.opener),
+			acceptor: String(contributions.acceptor)
+		},
+		units: {
+			holder: g,
+			issuances: [{ assetId: asset, amount: String(issuance) }]
+		},
+		firstCommitment: {
+			commitmentFeeratePerKw: facts.commitmentFeeratePerKw,
+			balanceMsat: {
+				opener: String(after.opener),
+				acceptor: String(after.acceptor)
+			},
+			...(firstUnits ? { units: firstUnits } : {})
+		},
+		fees: {
+			fundingPayer: g,
+			budgets: { opener: budgets.opener, acceptor: budgets.acceptor },
+			feeratePerKw,
+			...(toAsset ? {} : { withdrawalPayer: g })
+		},
+		agreement: {
+			reference: quote.id,
+			expiresAt: Number(accept.expiry)
+		},
+		lockDepth: CONVERSION_LOCK_DEPTH
+	};
+}
