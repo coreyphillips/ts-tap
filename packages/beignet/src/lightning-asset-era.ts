@@ -70,7 +70,13 @@ export interface OpeningEra {
 	funding(): FinalOpeningFunding | undefined;
 	/** The exits signed at state 0: `exits/<attempt>`. */
 	exits(): EraExits | undefined;
-	/** The base64 input histories of both proposals, initiator first. */
+	/**
+	 * The base64 input histories of both proposals, initiator first, all
+	 * gathered before the caller decodes one: a proposal with no `inputs`
+	 * throws here even where the other's files would match. No writer keeps
+	 * one: `checkedPair` refuses it, and `publicRequest` decodes every
+	 * history, before `paired/` is kept.
+	 */
 	issuanceFiles(): string[] | undefined;
 }
 /** A channel's asset era. A conversion's era joins this union (#2151 T5b). */

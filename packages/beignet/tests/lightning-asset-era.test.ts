@@ -531,6 +531,11 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 		});
 
 		it('site 4, signLiveSpliceExits', async () => {
+			// Every store here is refused before site 4's own read: without the
+			// pointer or local/ by checkCurrent (site 1), and the full store at
+			// the secured inventory, which a splice at state 0 lacks. Site 4
+			// itself is held by the update world on 0.47.0: its PINS, and the
+			// CH1 case before signSpliceExits there.
 			await table(
 				async (missing) => {
 					const d = await device(4, missing);
