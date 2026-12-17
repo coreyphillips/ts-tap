@@ -1,14 +1,14 @@
 # Using Taproot Assets with Beignet
 
-The adapter lives in the private workspace package `@ts-tap/beignet`. It
-is built and tested on Beignet 0.45.1, also passes its tests on 0.46.0 and
-0.47.0, accepts any Beignet from 0.45.1 up to but not including 0.48.0 as its
-peer,
-and uses the public APIs of `ts-tap`.
-Private keys remain in
-Beignet's process, behind the adapter's signer. Nothing under the core
-library's `src/` imports Node built-ins, and the adapter loads none beyond
-those Beignet's own entry point loads. The adapter never touches the wallet's
+The private workspace package `@ts-tap/beignet` accepts Beignet
+`>=0.45.1 <0.48.0` and uses the public APIs of `ts-tap`. CI builds and
+tests the adapter on 0.45.1, the minimum supported version. On Node 24 it
+also runs the adapter tests on 0.47.1 to exercise the newer Lightning
+features. The tests have also passed on 0.46.0 and 0.47.0.
+
+Private keys remain in Beignet's process, behind the adapter's signer.
+The core library's `src/` imports no Node built-ins, and the adapter loads
+none beyond those Beignet's own entry point loads. It never touches the wallet's
 staged send, so a send the user is composing survives a mint or transfer.
 
 ## Run the examples

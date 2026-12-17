@@ -335,9 +335,11 @@ not a declaration.
 Before it reports success it installs both tarballs with Beignet into an
 empty CommonJS project and checks that every entry point loads, that
 `npm ls` is clean, and that npm resolved one copy of Beignet, `bitcoinjs-lib`
-and every other library the packages share with it. `--beignet <version>`
-picks the Beignet to install with; the default is the one the adapter is
-tested on. The adapter's peer range is `beignet >=0.45.1 <0.48.0`, and it
+and every other library the packages share with it. In the host, use
+`npm install --prefer-dedupe` so transitive dependencies can reuse
+compatible pinned versions. `--beignet <version>` selects the engine for
+the smoke test. The default is the adapter's minimum supported version.
+The adapter's peer range is `beignet >=0.45.1 <0.48.0`, and it
 peers on exactly its own version of `ts-tap`, so vendor the two tarballs
 from one run together.
 
