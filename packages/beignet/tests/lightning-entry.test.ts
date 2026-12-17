@@ -255,10 +255,11 @@ describe('the asset Lightning host', () => {
 			: undefined;
 	/** A host with a splice policy and `extra`, its dual funding member as handed to the engine. */
 	const spliceHost = (
-		extra: Record<string, unknown>
+		extra: Record<string, unknown>,
+		store = entry.lightningStore(fakeBackend())
 	): entry.AssetLightningHost<unknown> =>
 		entry.createAssetLightningHost({
-			store: entry.lightningStore(fakeBackend()),
+			store,
 			hrp: 'taprt',
 			dualFunding: {
 				contribution: (): bigint => 50_000n,
@@ -425,6 +426,319 @@ describe('the asset Lightning host', () => {
 			).to.equal(
 				'ERR_BEIGNET_LN_INVALID ERR_BEIGNET_LN_INVALID: dualFunding.assetSplicePayments must be a boolean'
 			);
+	});
+
+	/**
+	 * The engine's conversion members (`HOST_MEMBERS` of its
+	 * asset-conversion-transport.ts at 0.47.0). It converts only for a host
+	 * with all fifteen, so each joins the hook in the PR that implements it,
+	 * and this list of those the hook has grows with them (#2151).
+	 */
+	const CONVERSION_MEMBERS = [
+		'conversionTerms',
+		'verifyConversionTerms',
+		'abandonConversion',
+		'proposeConversion',
+		'describeConversion',
+		'prepareConversion',
+		'signConversionExits',
+		'verifyConversionExits',
+		'retainConversionExits',
+		'signConversionFunding',
+		'verifyConversionFunding',
+		'confirmConversionFunding',
+		'retractConversionFunding',
+		'revertConversionFunding',
+		'signConversionCancel'
+	];
+	const CONVERSION_KEYS = [
+		'abandonConversion',
+		'assetConversionVersion',
+		'conversionFeerateMarginPerKw'
+	];
+	const PAYMENTS_KEYS = ['assetSplicePaymentsVersion', 'checkAssetUpdate'];
+	const V1 =
+		'ERR_BEIGNET_LN_INVALID ERR_BEIGNET_LN_INVALID: dualFunding.assetConversion must be an object or false';
+	const V2 =
+		'ERR_BEIGNET_LN_INVALID ERR_BEIGNET_LN_INVALID: dualFunding.assetConversion.feerateMarginPerKw must be an integer from 0 to 100000';
+	const V3 =
+		'ERR_BEIGNET_LN_UNSUPPORTED ERR_BEIGNET_LN_UNSUPPORTED: Asset conversion requires assetSpliceRecovery and the assetConversion:v1 engine surface';
+	const NO_DUAL =
+		'ERR_BEIGNET_LN_UNSUPPORTED ERR_BEIGNET_LN_UNSUPPORTED: Dual funding requires the dualFunding:v1 engine surface on regtest';
+	/** The code and text `spliceHost(extra)` is refused with, or undefined. */
+	const refusalOf = (extra: Record<string, unknown>): string | undefined => {
+		try {
+			spliceHost(extra);
+		} catch (error) {
+			return `${(error as { code?: string }).code} ${(error as Error).message}`;
+		}
+		return undefined;
+	};
+	/** A conversion's context as the engine hands it, before any start too. */
+	const CONVERSION_ATTEMPT = Buffer.alloc(32, 0xa1);
+	const conversionContext = (
+		attempt = CONVERSION_ATTEMPT
+	): {
+		channelId: string;
+		peer: string;
+		attempt: Buffer;
+		isInitiator: boolean;
+		isOpener: boolean;
+		parent: {
+			txid: string;
+			outputIndex: number;
+			stateNumber: string;
+			type: 'plain' | 'asset';
+			channelType: string;
+		};
+		direction: 'to-plain' | 'to-asset';
+	} => ({
+		channelId: 'cd'.repeat(32),
+		peer: PEER,
+		attempt,
+		isInitiator: false,
+		isOpener: true,
+		parent: {
+			txid: 'ef'.repeat(32),
+			outputIndex: 0,
+			stateNumber: '3',
+			type: 'plain',
+			channelType: '00'
+		},
+		direction: 'to-asset'
+	});
+	/** The rows under `dual-conversion/`, by their key in the backend. */
+	const conversionRows = (backend: FakeBackend): Record<string, string> =>
+		Object.fromEntries(
+			[...backend.rows].filter(([key]) =>
+				key.startsWith('tap/ln/dual-conversion/')
+			)
+		);
+	/**
+	 * A wallet that lists each release of a conversion's tag it is asked
+	 * for, and wakes `next()` once one has released the assets.
+	 */
+	const releasing = (): {
+		wallet: entry.AssetLightningWallet;
+		calls: string[];
+		next(): Promise<void>;
+	} => {
+		const wallet = fakeWallet();
+		const calls: string[] = [];
+		let wake: (() => void) | undefined;
+		(
+			wallet.anchor as { releaseFunding?(tag: string): Promise<void> }
+		).releaseFunding = async (tag): Promise<void> => {
+			if (tag.startsWith('dual-conversion/')) calls.push('funding ' + tag);
+		};
+		const assets = wallet.stores.assets;
+		const release = assets.releaseAssets!.bind(assets);
+		assets.releaseAssets = async (tag): Promise<void> => {
+			if (tag.startsWith('dual-conversion/')) calls.push('assets ' + tag);
+			await release(tag);
+			if (tag.startsWith('dual-conversion/')) wake?.();
+		};
+		return {
+			wallet,
+			calls,
+			next: (): Promise<void> =>
+				new Promise<void>((resolve) => (wake = resolve))
+		};
+	};
+
+	it('N2: without the conversion opt-in, or with it false, hands the engine the members it hands today, and reads and writes nothing under dual-conversion/', async function (this: Mocha.Context): Promise<void> {
+		const stated = statedSurfaces();
+		if (!stated?.includes('assetSpliceRecovery:v1')) this.skip();
+		const payments = stated!.includes('assetSplicePayments:v1');
+		for (const off of [
+			{},
+			{ assetConversion: undefined },
+			{ assetConversion: false }
+		]) {
+			expect(memberKeys(spliceHost(off))).to.deep.equal(SPLICE_MEMBERS);
+			expect(
+				memberKeys(spliceHost({ ...off, assetSpliceRecovery: true }))
+			).to.deep.equal(RECOVERY_MEMBERS);
+			if (payments)
+				expect(
+					memberKeys(
+						spliceHost({
+							...off,
+							assetSpliceRecovery: true,
+							assetSplicePayments: true
+						})
+					)
+				).to.deep.equal([...RECOVERY_MEMBERS, ...PAYMENTS_KEYS].sort());
+			// A marker an opted-in host left stays where it is.
+			const backend = fakeBackend();
+			const store = entry.lightningStore(backend, 'tap/ln/');
+			store.transaction((tx) =>
+				tx.put('dual-conversion/v1/release/' + 'a1'.repeat(32), '{"version":1}')
+			);
+			const before = conversionRows(backend);
+			const host = spliceHost({ ...off, assetSpliceRecovery: true }, store);
+			host.attachment.bind(fakeNode());
+			const r = releasing();
+			const service = host.start(r.wallet, { fetchProvenance });
+			await tick();
+			await tick();
+			service.close();
+			await tick();
+			expect(r.calls).to.deep.equal([]);
+			expect(conversionRows(backend)).to.deep.equal(before);
+		}
+	});
+
+	it('C1: with the conversion opt-in, declares the version and the margin, answers abandonConversion from the store before a start, and makes its releases at the start', async function (this: Mocha.Context): Promise<void> {
+		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
+		const id = CONVERSION_ATTEMPT.toString('hex');
+		const record = 'tap/ln/dual-conversion/v1/attempt/' + id;
+		const marker = 'tap/ln/dual-conversion/v1/release/' + id;
+		for (const [asked, margin] of [
+			[{}, 250],
+			[{ feerateMarginPerKw: 1000 }, 1000]
+		] as const)
+			for (const payments of [false, true]) {
+				const backend = fakeBackend();
+				const store = entry.lightningStore(backend, 'tap/ln/');
+				const assetConversion: { feerateMarginPerKw?: number } = { ...asked };
+				const host = spliceHost(
+					{
+						assetSpliceRecovery: true,
+						...(payments && { assetSplicePayments: true }),
+						assetConversion
+					},
+					store
+				);
+				expect(memberKeys(host)).to.deep.equal(
+					[
+						...RECOVERY_MEMBERS,
+						...CONVERSION_KEYS,
+						...(payments ? PAYMENTS_KEYS : [])
+					].sort()
+				);
+				const hook = host.attachment.auxiliaryChannels.dualFunding!;
+				expect(hook.assetConversionVersion).to.equal(1);
+				expect(hook.conversionFeerateMarginPerKw).to.equal(margin);
+				// Read once, at creation.
+				assetConversion.feerateMarginPerKw = 7;
+				expect(hook.conversionFeerateMarginPerKw).to.equal(margin);
+				expect(
+					memberKeys(host).filter((key) => /onversion/.test(key))
+				).to.deep.equal(CONVERSION_KEYS);
+
+				// Before the node is bound and the service started.
+				await hook.abandonConversion!(conversionContext(), 'before the start');
+				expect(Object.keys(conversionRows(backend)).sort()).to.deep.equal([
+					record,
+					marker
+				]);
+				expect(JSON.parse(conversionRows(backend)[record])).to.deep.equal({
+					version: 1,
+					attempt: id,
+					channelId: 'cd'.repeat(32),
+					peer: PEER,
+					isInitiator: false,
+					isOpener: true,
+					direction: 'to-asset',
+					parent: conversionContext().parent,
+					state: 'abandoned',
+					reason: 'before the start'
+				});
+				expect(conversionRows(backend)[marker]).to.equal('{"version":1}');
+
+				host.attachment.bind(fakeNode());
+				const r = releasing();
+				const releasedAtStart = r.next();
+				const service = host.start(r.wallet, { fetchProvenance });
+				// start() does not wait for the pass; the wallet says when it ran.
+				await Promise.race([
+					releasedAtStart,
+					new Promise((resolve) => setTimeout(resolve, 2000))
+				]);
+				await tick();
+				expect(r.calls).to.deep.equal([
+					'funding dual-conversion/' + id,
+					'assets dual-conversion/' + id
+				]);
+				expect(Object.keys(conversionRows(backend))).to.deep.equal([record]);
+
+				// Closed, an abandon is answered from the store alone again.
+				service.close();
+				const later = Buffer.alloc(32, 0xb2);
+				await hook.abandonConversion!(
+					conversionContext(later),
+					'after the close'
+				);
+				await tick();
+				expect(r.calls).to.have.length(2);
+				expect(conversionRows(backend)).to.have.property(
+					'tap/ln/dual-conversion/v1/release/' + later.toString('hex')
+				);
+			}
+	});
+
+	it('C2: refuses a conversion opt-in that is not an object or false, a margin out of bounds, and one without splice recovery or on an engine that names no assetConversion:v1', function (this: Mocha.Context): void {
+		const stated = statedSurfaces();
+		if (!stated) this.skip();
+		const opted = (
+			assetConversion: unknown,
+			assetSpliceRecovery = true
+		): string | undefined =>
+			refusalOf({
+				...(assetSpliceRecovery && { assetSpliceRecovery }),
+				assetConversion
+			});
+		const notObjects = [null, [], true, 0, 'yes', (): object => ({})];
+		const badMargins = [-1, 100_001, 1.5, '250', NaN].map(
+			(feerateMarginPerKw) => ({ feerateMarginPerKw })
+		);
+		const good: { feerateMarginPerKw?: number }[] = [
+			{},
+			{ feerateMarginPerKw: 0 },
+			{ feerateMarginPerKw: 100_000 }
+		];
+		if (!stated!.includes('dualFunding:v1')) {
+			// Beignet 0.45.1: every dual funding policy is refused first, as today.
+			for (const value of [...notObjects, ...badMargins, ...good]) {
+				expect(opted(value)).to.equal(NO_DUAL);
+				expect(opted(value, false)).to.equal(NO_DUAL);
+			}
+			return;
+		}
+		// In this order, whether recovery is on or not.
+		for (const recovery of [true, false]) {
+			for (const value of notObjects)
+				expect(opted(value, recovery)).to.equal(V1);
+			for (const value of badMargins)
+				expect(opted(value, recovery)).to.equal(V2);
+		}
+		const converting = stated!.includes('assetConversion:v1');
+		for (const value of good) {
+			expect(opted(value, false)).to.equal(V3);
+			// Beignet 0.46.x names dual funding and recovery, not conversion.
+			expect(opted(value)).to.equal(converting ? undefined : V3);
+			if (converting)
+				expect(
+					spliceHost({ assetSpliceRecovery: true, assetConversion: value })
+						.attachment.auxiliaryChannels.dualFunding!
+						.conversionFeerateMarginPerKw
+				).to.equal(value.feerateMarginPerKw ?? 250);
+		}
+	});
+
+	it('C3: hands the engine abandonConversion and no other of its conversion members', function (this: Mocha.Context): void {
+		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
+		for (const payments of [false, true]) {
+			const hook = spliceHost({
+				assetSpliceRecovery: true,
+				...(payments && { assetSplicePayments: true }),
+				assetConversion: {}
+			}).attachment.auxiliaryChannels.dualFunding!;
+			expect(CONVERSION_MEMBERS.filter((name) => name in hook)).to.deep.equal([
+				'abandonConversion'
+			]);
+		}
 	});
 
 	it('only attaches dual funding when the wallet requests it on a capable engine and has a running service', async function () {
