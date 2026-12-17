@@ -1518,6 +1518,47 @@ every conversion member, so with the option on the node runs as without it.
 It is not for apps yet: payments over a converted channel need a later
 version.
 
+With the option on, the service has the calls of the conversion's taker,
+the wallet that asks its primary for a conversion quote and starts it.
+`quoteConversion({ channelId, asset?, feeRate, lifetimeSeconds? })` asks
+the channel's peer for one: to an asset over a plain channel, `asset`
+naming the asset ID to buy, and to bitcoin over a channel of the private
+splice profile, for the asset its ledger holds. `feeRate` is in sat/vB, as
+an open takes it, and prices the fee at `ceil(250 * feeRate)` sat/kw, from
+253 to 100,000; the quote lives `lifetimeSeconds`, 120 by default and 30
+to 600. It gives the quote's ID, its rate, the flat fee `feeSats` (the
+taker pays it whatever the funding weighs), `expiresAt` and an `estimate`
+of the units and the msat the trade moves at the balances the node lists
+now: the rate and the fee are firm, the amount is not.
+`startConversion({ channelId, quoteId })` starts the conversion under a
+quote this wallet took, unused and unexpired, and converts the whole
+balance at its rate and fee. It resolves once the engine has sent the
+terms, with the attempt, the terms digest and the exact `trade` read from
+the terms this side confirmed (`units`, and `bitcoinMsat`, which the fee is
+in), or without `trade` when an abandon took them first.
+`conversionStatus(channelId)` is undefined while the node lists no
+conversion of the channel, and otherwise the engine's status of its newest
+attempt (`engine`, unchanged) with this wallet's record beside it (`host`:
+its state, role and quote, and the trade while those terms and the quote
+last). A `reason` in either is the peer's text when the peer ended the
+attempt: data, never to be trusted. Each call refuses first a closed
+service (`ERR_BEIGNET_LN_NOT_READY`) and a host without the option
+(`ERR_BEIGNET_LN_UNSUPPORTED`). The quote and the start then refuse early,
+in this order and in the engine's own words where it has them, what the
+engine would refuse later: a channel the node does not list
+(`ERR_BEIGNET_LN_UNKNOWN_CHANNEL`), a peer not connected
+(`ERR_BEIGNET_LN_PEER_OFFLINE`), for the start a quote it cannot start
+(`ERR_BEIGNET_LN_QUOTE_EXPIRED`), then with
+`ERR_BEIGNET_LN_CONVERSION_REFUSED` a conversion in progress, an HTLC, a
+pending asset payment change, an asset update not delivered or a round in
+progress, and to bitcoin a ledger the host cannot convert. The engine's
+own refusal of a start is `ERR_BEIGNET_LN_CONVERSION_REFUSED` with its
+text, and its "Asset conversion host declined the terms" says this
+wallet's reason instead when the decline was this start's. Until the
+engine converts for this host it refuses every start ("Asset conversion is
+not offered by this node"). It is not for apps yet: payments over a
+converted channel need a later version.
+
 ### An invoice paid in parts
 
 A payer may split a payment whenever the invoice lets it. A payment that

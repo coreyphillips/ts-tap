@@ -69,6 +69,17 @@ import {
 } from './lightning-recovery-service';
 import { confirmAssetFunding } from './lightning-funding-proof';
 import {
+	CONVERSION_START_TEXTS,
+	conversionStatus,
+	quoteConversion,
+	startConversion,
+	type AssetConversionQuoteView,
+	type AssetConversionStart,
+	type AssetConversionStatusView,
+	type ConversionStartContext
+} from './lightning-conversion-start';
+import type { DualConversionHost } from './lightning-dual-conversion';
+import {
 	fundingBalances,
 	liveBalances,
 	storedBalances,
@@ -271,6 +282,11 @@ export interface AssetLightningServiceOptions extends AssetLightningStartOptions
 	 * its discovery answers the terms page.
 	 */
 	profilePayments?: boolean;
+	/**
+	 * The host's conversion surface (`dualFunding.assetConversion`), for
+	 * the conversion API. Given by the host's start only.
+	 */
+	conversions?: DualConversionHost;
 }
 
 export interface OpenAssetChannel {
@@ -4946,6 +4962,76 @@ export class AssetLightningService {
 			...(row.recordsUnconfirmed
 				? { assetRecordsUnconfirmed: true as const }
 				: {})
+		};
+	}
+
+	/**
+	 * Asks the peer of `channelId`, a primary, for a conversion quote this
+	 * wallet takes (#2151, with `dualFunding.assetConversion`; not for apps
+	 * yet): to an asset over a plain channel, `asset` naming the asset ID
+	 * to buy, or to bitcoin over a channel of the private splice profile,
+	 * the asset its ledger holds. `feeRate` in sat/vB, as an open takes it,
+	 * prices the flat fee at `ceil(250 * feeRate)` sat/kw, from 253 to
+	 * 100,000; the quote lives `lifetimeSeconds`, 120 by default, 30 to
+	 * 600. The rate and the fee are firm until `expiresAt`, the amount only
+	 * an estimate: a start converts the whole balance at the engine's facts
+	 * then. Refused before the peer is asked, in this order: a closed
+	 * service, a host without the option, a channel the node does not list,
+	 * a peer not connected, a conversion in progress, an HTLC, a pending
+	 * asset payment change, an undelivered update, a round in progress,
+	 * and to bitcoin a ledger the host cannot convert.
+	 */
+	async quoteConversion(params: {
+		channelId: Buffer;
+		asset?: Buffer;
+		feeRate: number;
+		lifetimeSeconds?: number;
+	}): Promise<AssetConversionQuoteView> {
+		return quoteConversion(this.converting(), params);
+	}
+
+	/**
+	 * Starts converting `channelId` under a quote this wallet took
+	 * (`quoteConversion`), unused and unexpired: the whole balance at the
+	 * quote's rate and fee. Resolves once the engine has sent the terms,
+	 * with the exact trade from the terms this side confirmed. Refused
+	 * early as `quoteConversion` is, with a quote this wallet cannot start
+	 * (`ERR_BEIGNET_LN_QUOTE_EXPIRED`) after the peer; any refusal of the
+	 * engine's is `ERR_BEIGNET_LN_CONVERSION_REFUSED` with its text.
+	 */
+	async startConversion(params: {
+		channelId: Buffer;
+		quoteId: Buffer;
+	}): Promise<AssetConversionStart> {
+		return startConversion(this.converting(), params);
+	}
+
+	/**
+	 * The conversion of `channelId`: undefined while the engine lists none,
+	 * else its status of the newest attempt with this wallet's record of
+	 * it, and the trade while its terms and quote last.
+	 */
+	conversionStatus(channelId: Buffer): AssetConversionStatusView | undefined {
+		return conversionStatus(this.converting(), channelId);
+	}
+
+	/** What the conversion API reads, or its refusal. */
+	private converting(): ConversionStartContext {
+		this.active();
+		const conversions = this.options.conversions;
+		if (!conversions)
+			return fail(
+				CONVERSION_START_TEXTS.unsupported,
+				BeignetLightningErrorCode.Unsupported
+			);
+		return {
+			node: this.node,
+			store: this.store,
+			payments: this.payments,
+			conversions,
+			now: this.now,
+			connected: (peer): boolean => this.connected(peer),
+			onError: this.options.onError
 		};
 	}
 

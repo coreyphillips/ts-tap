@@ -11,6 +11,12 @@ published yet; both packages are at 0.0.1 and marked private.
   CI checks the tarballs and the adapter with Beignet 0.47.1 in addition to
   testing the adapter on 0.45.1.
 - Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, the service has `quoteConversion`,
+  `startConversion` and `conversionStatus` for the wallet that takes a
+  conversion quote, refusing early, in the engine's own words where it has
+  them, what the engine would refuse later; it is not for apps yet, and the
+  engine still refuses every start for this host.
+- Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, a started primary gives conversion
   quotes at its bid and ask for an asset ID with a flat fee, one live per
   channel and 24 a day, which no payment can use and every other node

@@ -46,7 +46,10 @@ import {
 	mostUnitsWithin,
 	unitsWorthMsat
 } from './lightning-conversion-terms';
-import type { DualConversionHost } from './lightning-dual-conversion';
+import {
+	conversionInProgress,
+	type DualConversionHost
+} from './lightning-dual-conversion';
 
 type Config = IAuxiliaryChannelConfig;
 /**
@@ -6330,14 +6333,7 @@ export const primaryNodePrice = (
 					? 'an asset channel converts to bitcoin, not to an asset'
 					: 'a bitcoin channel converts to an asset, not to bitcoin'
 			);
-		const live = row.conversion;
-		if (
-			live &&
-			((live.state === 'pending' && !live.orphan) ||
-				live.state === 'released' ||
-				live.state === 'funded' ||
-				live.held)
-		)
+		if (conversionInProgress(row.conversion))
 			refuse(refused, 'A conversion of this channel is in progress');
 		/** To bitcoin, every unit of the asset the channel holds. */
 		let held = 0n;

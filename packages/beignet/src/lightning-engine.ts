@@ -923,6 +923,17 @@ export interface IAssetConversionTerms {
 	lockDepth: number;
 }
 /**
+ * What the engine's start of a conversion resolves with once the terms are
+ * sent (#2151): the attempt and the terms digest in lowercase hex.
+ */
+export interface IConversionStartResult {
+	started: true;
+	channelId: string;
+	attempt: string;
+	termsDigest: string;
+	direction: 'to-plain' | 'to-asset';
+}
+/**
  * A channel's conversion as the engine's listing gives it: the newest
  * attempt only, and without the agreement's reference (#2151).
  */
@@ -1268,6 +1279,15 @@ export interface IAssetNode {
 	 */
 	getAuxiliaryPaymentHtlcs?(paymentHash: Buffer): IAuxiliaryPaymentHtlc[];
 	getPayment(paymentHash: Buffer): IPaymentInfo | undefined;
+	/**
+	 * Starts converting a channel under the host's agreement `reference`
+	 * (#2151): resolves once the terms are sent, and a refusal throws its
+	 * text. Absent on an engine before 0.47.0.
+	 */
+	startConversion?(
+		channelId: Buffer,
+		request: { reference: Buffer }
+	): Promise<IConversionStartResult>;
 	/** Every invoice the engine keeps. Used to find one whose record here was never written. */
 	listInvoices?(): { paymentHash: string; bolt11?: string }[];
 	getInvoice(paymentHash: string):
