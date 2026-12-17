@@ -256,11 +256,13 @@ describe('the asset Lightning host', () => {
 	/** A host with a splice policy and `extra`, its dual funding member as handed to the engine. */
 	const spliceHost = (
 		extra: Record<string, unknown>,
-		store = entry.lightningStore(fakeBackend())
+		store = entry.lightningStore(fakeBackend()),
+		onError?: (error: unknown) => void
 	): entry.AssetLightningHost<unknown> =>
 		entry.createAssetLightningHost({
 			store,
 			hrp: 'taprt',
+			onError,
 			dualFunding: {
 				contribution: (): bigint => 50_000n,
 				selectContribution: async (): Promise<{
@@ -676,6 +678,54 @@ describe('the asset Lightning host', () => {
 					'tap/ln/dual-conversion/v1/release/' + later.toString('hex')
 				);
 			}
+	});
+
+	it("C1: says a release that fails at a start to that start's onError, else to the host's, and rejects an abandon whose release fails", async function (this: Mocha.Context): Promise<void> {
+		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
+		const said: string[] = [];
+		const host = spliceHost(
+			{ assetSpliceRecovery: true, assetConversion: {} },
+			entry.lightningStore(fakeBackend(), 'tap/ln/'),
+			(error) => said.push('host: ' + (error as Error).message)
+		);
+		const hook = host.attachment.auxiliaryChannels.dualFunding!;
+		await hook.abandonConversion!(conversionContext(), 'before the start');
+		host.attachment.bind(fakeNode());
+		const wallet = fakeWallet();
+		(
+			wallet.anchor as { releaseFunding?(tag: string): Promise<void> }
+		).releaseFunding = async (tag): Promise<void> => {
+			if (tag.startsWith('dual-conversion/')) throw Error('release failed');
+		};
+		const failed = (): string[] =>
+			said.filter((line) => line.endsWith(': release failed'));
+		const settle = async (count: number): Promise<void> => {
+			for (let i = 0; i < 100 && failed().length < count; i++) await tick();
+		};
+		let service = host.start(wallet, {
+			fetchProvenance,
+			onError: (error) => said.push('start: ' + (error as Error).message)
+		});
+		await settle(1);
+		expect(failed()).to.deep.equal(['start: release failed']);
+		service.close();
+		service = host.start(wallet, { fetchProvenance });
+		await settle(2);
+		expect(failed()).to.deep.equal([
+			'start: release failed',
+			'host: release failed'
+		]);
+		// Running, an abandon whose release fails rejects through the hook.
+		expect(
+			await rejection(
+				hook.abandonConversion!(
+					conversionContext(Buffer.alloc(32, 0xb2)),
+					'while running'
+				)
+			)
+		).to.equal('Error: release failed');
+		expect(failed()).to.have.length(2);
+		service.close();
 	});
 
 	it('C2: refuses a conversion opt-in that is not an object or false, a margin out of bounds, and one without splice recovery or on an engine that names no assetConversion:v1', function (this: Mocha.Context): void {

@@ -473,6 +473,27 @@ describe('the conversion host of the wallet (#2151 T1a)', () => {
 			expect(w.rows()).to.have.property(conversionReleaseKey(ID));
 		});
 
+		it('A5: a repeat while the service runs retries a release still owed, and keeps the first reason', async () => {
+			const w = world();
+			const r = recording(w.store);
+			const host = w.host();
+			await host.attach(r.wallet);
+			r.failNext.add('funding');
+			expect(
+				await failure(host.abandonConversion(context(), 'first'))
+			).to.equal('funding release failed');
+			const failed = released().slice(0, 1);
+			expect(r.calls).to.deep.equal(failed);
+			expect(w.rows()).to.have.property(conversionReleaseKey(ID));
+			await host.abandonConversion(context(), 'second');
+			expect(r.calls).to.deep.equal([...failed, ...released()]);
+			expect(w.rows()).to.deep.equal({
+				[conversionAttemptKey(ID)]: JSON.stringify(
+					record({ state: 'abandoned', reason: 'first' })
+				)
+			});
+		});
+
 		it('A5: a pass that cannot read the store says so to onError and resolves, since start() does not wait for it', async () => {
 			const w = world();
 			await w.host().abandonConversion(context(), 'x');
@@ -487,6 +508,34 @@ describe('the conversion host of the wallet (#2151 T1a)', () => {
 			expect(errors).to.have.length(1);
 			expect(r.calls).to.deep.equal([]);
 			expect(w.rows()).to.have.property(conversionReleaseKey(ID));
+		});
+
+		it('A5: a pass goes on past a marker whose release fails, and keeps only that marker', async () => {
+			const w = world();
+			const host = w.host();
+			const [a, b] = [0xc1, 0xc2].map((byte) =>
+				Buffer.alloc(32, byte).toString('hex')
+			);
+			for (const id of [a, b])
+				await host.abandonConversion(
+					context({ attempt: Buffer.from(id, 'hex') }),
+					id
+				);
+			const r = recording(w.store);
+			r.failNext.add('funding');
+			const errors: unknown[] = [];
+			await host.attach(r.wallet, (error) => errors.push(error));
+			expect(errors.map((e) => (e as Error).message)).to.deep.equal([
+				'funding release failed'
+			]);
+			expect(r.calls).to.deep.equal([released(a)[0], ...released(b)]);
+			expect(Object.keys(w.rows()).sort()).to.deep.equal(
+				[
+					conversionAttemptKey(a),
+					conversionAttemptKey(b),
+					conversionReleaseKey(a)
+				].sort()
+			);
 		});
 
 		it('A6: deletes the parts of the attempt it abandons, and no other row', async () => {

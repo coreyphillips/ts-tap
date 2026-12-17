@@ -149,8 +149,10 @@ export class DualConversionHost {
 	 * Takes the wallet of a start and makes the releases earlier abandons
 	 * owe, one marker at a time. Resolves when that pass ends, and never
 	 * rejects: a failure goes to `onError` and its marker waits for the next
-	 * attach or abandon. A step that must run at the first attach after a
-	 * bind of a node (#2151 T2) goes before the markers.
+	 * attach or abandon. It runs at every start, and a node stays bound
+	 * across a service's close and the next start, so a step that must run
+	 * only at the first attach after a bind of a node (#2151 T2) keys on a
+	 * flag the host sets in `bind`, and goes before the markers.
 	 */
 	attach(
 		wallet: AssetLightningWallet,
