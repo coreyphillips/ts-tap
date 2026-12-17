@@ -1403,7 +1403,7 @@ The host verifies the receipt against the accepted chain, the issuance and its
 own keys before importing a payout.
 
 An engine that pays an HTLC claim from its fee wallet hands `recoverHtlc` the
-coins as `feeInputs`. No released Beignet does yet. The host keeps the coins
+coins as `feeInputs`, as Beignet 0.47.0 and later do. The host keeps the coins
 and the wallet's P2WPKH change as given and commits the units to output 0. It
 keeps one payout per HTLC output. When the engine's coin for a claim is gone,
 it calls `retireHtlcPayout`: the host keeps that payout's record and receipt
@@ -1412,7 +1412,7 @@ retired payout that confirms is still imported.
 
 Set `dualFunding.assetSplicePayments` with `assetSpliceRecovery` to declare
 routed asset payments on the private splice profile to an engine whose
-surfaces list `assetSplicePayments:v1`. No released Beignet does yet, and the
+surfaces list `assetSplicePayments:v1`, as Beignet 0.47.0 and later do. The
 host refuses the option on any other engine. The host then judges each update
 round with `checkAssetUpdate` before either side records it: each HTLC's units
 by issuance against what its offerer holds, the HTLC ids in order, and each
@@ -1496,6 +1496,18 @@ Before a wallet signs the peer's new commitment in an update, the host keeps
 that commitment through `retainAssetUpdatePeerViews`. The peer can publish it
 before returning its own signatures, so the wallet can still claim its
 balance and HTLC outputs from it.
+
+Set `dualFunding.assetConversion` with `assetSpliceRecovery` to declare the
+conversion surface (beignet#2151) to an engine whose surfaces list
+`assetConversion:v1`, as Beignet 0.47.0 and later do; the host refuses it on
+any other engine, and `false` leaves it off. Its `feerateMarginPerKw`, 250
+sat/kw by default and at most 100,000, is how far below this node's own fee
+estimate a conversion's feerate may be. This version implements only
+`abandonConversion`, which it writes to its store at once, before `start()`
+too, and whose releases it makes under the wallet lock, at `start()` when it
+was not running. The engine converts a channel only for a host with every
+conversion member, so with the option on the node runs as without it. It is
+not for apps yet.
 
 ### An invoice paid in parts
 
