@@ -66,6 +66,34 @@ const serialOrder = (
 	a: { serialId: bigint },
 	b: { serialId: bigint }
 ): number => (a.serialId < b.serialId ? -1 : a.serialId > b.serialId ? 1 : 0);
+/** One holder's commitment record limit, as the engine reads it. */
+export interface RecordLimit {
+	type: bigint;
+	maxBytes: number;
+}
+/**
+ * Each holder's commitment record limits: the HTLC signatures record at
+ * its largest, `maximums` HTLCs of `width` issuances each. The splice and
+ * the conversion (#2151 T2b) declare the same rule, so both call this.
+ */
+export const htlcRecordLimits = (
+	maximums: readonly number[],
+	width: number
+): readonly [RecordLimit[], RecordLimit[]] => {
+	const maximumRecord = tapchannelmsg.encodeHtlcPartialSigs(
+		Array.from({ length: maximums[0] + maximums[1] }, () =>
+			Array.from({ length: width }, () => ({
+				assetId: Buffer.alloc(32),
+				signature: Buffer.alloc(64),
+				sigHashType: 0x83
+			}))
+		)
+	).length;
+	const record = (): RecordLimit[] => [
+		{ type: tapchannelmsg.ChannelRecordType.HtlcSigs, maxBytes: maximumRecord }
+	];
+	return [record(), record()] as const;
+};
 function integer(s: string, signed = false): bigint {
 	if (
 		typeof s !== 'string' ||
@@ -387,18 +415,6 @@ export async function describeWalletSplice(
 		})
 	);
 	const width = Math.max(issuances.length, req.balances.length);
-	const maximumRecord = tapchannelmsg.encodeHtlcPartialSigs(
-		Array.from({ length: maximums[0] + maximums[1] }, () =>
-			Array.from({ length: width }, () => ({
-				assetId: Buffer.alloc(32),
-				signature: Buffer.alloc(64),
-				sigHashType: 0x83
-			}))
-		)
-	).length;
-	const record = () => [
-		{ type: tapchannelmsg.ChannelRecordType.HtlcSigs, maxBytes: maximumRecord }
-	];
 	return {
 		inputs: req.inputs.map((i) => ({
 			serialId: i.serialId,
@@ -454,7 +470,7 @@ export async function describeWalletSplice(
 				})) ?? []
 		},
 		movements,
-		commitmentRecordLimits: [record(), record()] as const,
+		commitmentRecordLimits: htlcRecordLimits(maximums, width),
 		feeBudgets: pair.map((p) => BigInt(p.maximumFeeSats)),
 		relativeSatoshis: pair.map((p) => BigInt(p.relativeSatoshis))
 	};

@@ -1,13 +1,21 @@
-import { lightning, rfq, TapError, tapgarden, type asset } from 'ts-tap';
+import { lightning, proof, rfq, TapError, tapgarden, type asset } from 'ts-tap';
 import {
 	conversionMarkerOf,
 	CONVERSION_QUOTES_PER_DAY,
 	isConversionQuote
 } from './lightning-conversion-quote';
 import {
+	CONVERSION_PLAN_TEXTS,
+	conversionLayout,
+	conversionPlan,
+	loadConversionParent,
+	type ConversionLayout
+} from './lightning-conversion-plan';
+import {
 	CONVERSION_PROPOSE_TEXTS,
 	conversionProofsFit,
 	giverCoin,
+	storedConversionLocal,
 	storedConversionProposal,
 	type ConversionLocalPlan,
 	type ConversionProposal
@@ -18,12 +26,19 @@ import {
 	conversionTermsOf,
 	type ConversionLedger
 } from './lightning-conversion-terms';
-import { ownedScript, pack, type Side } from './lightning-dual-funding-data';
+import {
+	bytes as base64,
+	hex,
+	ownedScript,
+	pack,
+	type Side
+} from './lightning-dual-funding-data';
 import {
 	conversionAttemptKey,
 	conversionEraKey,
 	conversionLocalKey,
 	conversionNamespace,
+	conversionPartKey,
 	conversionQuotaKey,
 	conversionQuoteUseKey,
 	conversionReleaseKey,
@@ -37,8 +52,12 @@ import {
 } from './lightning-dual-conversion-store';
 import { selectAssets } from './lightning-dual-proposal';
 import type {
+	AssetOpenPair,
 	ConversionChannelInfo,
+	IAssetConversionBitcoin,
 	IAssetConversionContext,
+	IAssetConversionDescription,
+	IAssetConversionPlan,
 	IAssetConversionTerms,
 	IAssetConversionTermsContext,
 	IAssetNode,
@@ -172,6 +191,15 @@ export const CONVERSION_VERIFY_TEXTS = {
 	tooFew: 'Asset conversion giver holds too few units to sell'
 } as const;
 
+/**
+ * What a start gives the members that verify histories (#2151 T2b): its
+ * `fetchProvenance` and, for a grouped asset, its group proof resolver.
+ */
+export interface ConversionVerification {
+	fetchProvenance: lightning.FundingVerification['fetchProvenance'];
+	groupProofResolver?: (groupKey: string) => Promise<Buffer>;
+}
+
 /** What the members read beside the store, linked once the host's payments exist. */
 export interface ConversionLink {
 	/** The book both kinds of quote are kept in. */
@@ -222,6 +250,8 @@ export class DualConversionHost {
 	private readonly groups = new Map<string, string | null>();
 	/** A node was bound and no attach has run since: the next one ends what a restart left. */
 	private fresh = false;
+	/** The verification options of the attached start: prepare needs them. */
+	private verification: ConversionVerification | undefined;
 
 	constructor(
 		private readonly store: lightning.LightningStore,
@@ -289,15 +319,18 @@ export class DualConversionHost {
 	 * attach or abandon. It runs at every start, and a node stays bound
 	 * across a service's close and the next start, so the step that ends
 	 * what a restart left runs only at the first attach after `bound()`,
-	 * before this returns and before the pass lists its markers.
+	 * before this returns and before the pass lists its markers. The start's
+	 * `verification` options are kept for prepare, which verifies histories.
 	 */
 	attach(
 		wallet: AssetLightningWallet,
-		onError?: (error: unknown) => void
+		onError?: (error: unknown) => void,
+		verification?: ConversionVerification
 	): Promise<void> {
 		const session = {};
 		this.session = session;
 		this.wallet = wallet;
+		this.verification = verification;
 		const report = (error: unknown): void => (onError ?? this.onError)?.(error);
 		if (this.fresh) {
 			// Cleared first, so a fault leaves no later attach of this bind
@@ -330,6 +363,7 @@ export class DualConversionHost {
 	detach(): void {
 		this.session = undefined;
 		this.wallet = undefined;
+		this.verification = undefined;
 	}
 
 	/**
@@ -721,6 +755,140 @@ export class DualConversionHost {
 	}
 
 	/**
+	 * The layout both proposals describe (#2151 T2b), the same at both
+	 * hosts: a pure function of the pair, the stored terms, record and
+	 * local plan, the engine's facts and, to bitcoin, this host's own
+	 * parent at N. Writes nothing; refuses an abandoned attempt. Every
+	 * refusal but `NotReady` is `ConversionRefused`, said to `onError`.
+	 */
+	async describeConversion(
+		ctx: IAssetConversionContext,
+		proposals: AssetOpenPair<Buffer>,
+		bitcoin: IAssetConversionBitcoin
+	): Promise<IAssetConversionDescription> {
+		if (!validContext(ctx))
+			return this.refused(Error('Invalid asset conversion context'));
+		const { wallet } = this.ready();
+		try {
+			const { layout } = await this.layout(
+				wallet,
+				ctx,
+				proposals,
+				bitcoin,
+				Buffer.alloc(32)
+			);
+			return layout.description;
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
+	 * The plan over the layout the engine checked and hashed (#2151 T2b):
+	 * describe's request with T0's terms digest the engine's layout digest
+	 * (never the record's terms digest), T0's plan over it, then in one
+	 * transaction the pair and the binding written and the attempt
+	 * `prepared`. Its consent, authorize and finalize each answer once,
+	 * under the wallet lock and after the tombstone read, from the part
+	 * they write. Needs the start's verification options, else `NotReady`.
+	 */
+	async prepareConversion(
+		ctx: IAssetConversionContext,
+		proposals: AssetOpenPair<Buffer>,
+		bitcoin: IAssetConversionBitcoin,
+		layoutDigest: Buffer
+	): Promise<IAssetConversionPlan> {
+		if (!validContext(ctx))
+			return this.refused(Error('Invalid asset conversion context'));
+		const { wallet } = this.ready();
+		const verification =
+			this.verification ??
+			refuse(
+				BeignetLightningErrorCode.NotReady,
+				'asset channels have not started on this wallet'
+			);
+		const code = BeignetLightningErrorCode.ConversionRefused;
+		const attempt = ctx.attempt.toString('hex');
+		try {
+			if (!Buffer.isBuffer(layoutDigest) || layoutDigest.length !== 32)
+				refuse(code, CONVERSION_PLAN_TEXTS.layoutDigest);
+			const digest = Buffer.from(layoutDigest);
+			const { local, layout } = await this.layout(
+				wallet,
+				ctx,
+				proposals,
+				bitcoin,
+				digest,
+				true
+			);
+			const plan = await lightning.prepareConversionFunding(layout.request, {
+				context: wallet.freighter.verifierContext(),
+				fetchProvenance: verification.fetchProvenance,
+				resolveGroupProof: verification.groupProofResolver
+					? async (key): Promise<proof.File> =>
+							proof.decodeFile(await verification.groupProofResolver!(hex(key)))
+					: undefined,
+				isAnchorUnspent: wallet.chain.isAnchorUnspent.bind(wallet.chain)
+			});
+			this.store.transaction((tx) => {
+				const record =
+					requireLiveConversion(tx, attempt) ??
+					refuse(code, CONVERSION_PROPOSE_TEXTS.context);
+				if (record.state !== 'proposed')
+					refuse(code, CONVERSION_PROPOSE_TEXTS.past);
+				tx.put(
+					conversionPartKey(attempt, 'paired'),
+					base64(pack(proposals.map((raw) => base64(Buffer.from(raw)))))
+				);
+				tx.put(
+					conversionPartKey(attempt, 'binding'),
+					base64(
+						pack({
+							version: 1,
+							layoutDigest: hex(digest),
+							planDigest: hex(plan.layoutDigest),
+							minimumDepth: bitcoin.minimumDepth,
+							lockTime: bitcoin.lockTime,
+							fundingKeys: bitcoin.fundingKeys.map((key) => hex(key)),
+							fundingIndex: layout.request.outputs.findIndex(
+								(o) => o.role === 'funding'
+							)
+						})
+					)
+				);
+				tx.put(
+					conversionAttemptKey(attempt),
+					JSON.stringify({ ...record, state: 'prepared' })
+				);
+			});
+			const made = conversionPlan({
+				wallet,
+				store: this.store,
+				attempt,
+				direction: conversionDirection(ctx.direction),
+				owner: ctx.isInitiator ? 'initiator' : 'acceptor',
+				local,
+				plan,
+				layoutDigest: digest,
+				...(layout.parent && { parent: layout.parent }),
+				outpoint: parentOutPoint(ctx)
+			});
+			// Each call's refusal is said to onError as a member's is.
+			const guarded = <T>(call: () => Promise<T>): Promise<T> =>
+				call().catch((error: unknown) => this.refused(error));
+			return {
+				digest: made.digest,
+				consent: () => guarded(() => made.consent()),
+				authorize: (consents) => guarded(() => made.authorize(consents)),
+				finalize: (consents, authorizations) =>
+					guarded(() => made.finalize(consents, authorizations))
+			};
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
 	 * The raw lengths of the proof files of every asset record at
 	 * `outpoint` (`txid:index`, display order), as N1 reads them: a record
 	 * without one counts nothing, and fails the parent's own load later.
@@ -879,6 +1047,75 @@ export class DualConversionHost {
 			// A reporter that fails changes no answer.
 		}
 		throw refusal;
+	}
+
+	/**
+	 * Describe's and prepare's read and layout: in one transaction the
+	 * record, which must be this context's and live (and, to prepare,
+	 * `proposed`), its terms part and its local plan; then the layout.
+	 */
+	private async layout(
+		wallet: AssetLightningWallet,
+		ctx: IAssetConversionContext,
+		raws: AssetOpenPair<Buffer>,
+		bitcoin: IAssetConversionBitcoin,
+		termsDigest: Buffer,
+		preparing = false
+	): Promise<{ local: ConversionLocalPlan; layout: ConversionLayout }> {
+		const x = CONVERSION_PROPOSE_TEXTS;
+		const code = BeignetLightningErrorCode.ConversionRefused;
+		const attempt = ctx.attempt.toString('hex');
+		const direction = conversionDirection(ctx.direction);
+		const read = this.store.transaction((tx) => {
+			const record = readConversionAttempt(tx, attempt);
+			if (
+				!record ||
+				record.channelId !== ctx.channelId ||
+				record.peer !== ctx.peer ||
+				record.isInitiator !== ctx.isInitiator ||
+				record.isOpener !== ctx.isOpener ||
+				record.direction !== direction ||
+				!sameParent(record.parent, ctx.parent)
+			)
+				return refuse(code, x.context);
+			if (record.state === 'abandoned') refuse(code, x.abandoned);
+			const local = storedConversionLocal(tx, attempt);
+			if (!Array.isArray(local.selected))
+				throw Error('Unreadable asset conversion local plan');
+			const terms = tx.get(conversionTermsKey(attempt));
+			if (
+				terms === undefined ||
+				conversionTermsDigest(terms).toString('hex') !== record.termsDigest
+			)
+				refuse(code, x.terms);
+			if (preparing && record.state !== 'proposed') refuse(code, x.past);
+			return {
+				record,
+				local,
+				terms: JSON.parse(terms!) as IAssetConversionTerms
+			};
+		});
+		const { record, local, terms } = read;
+		const issuance = terms.units.issuances[0];
+		const layout = await conversionLayout({
+			ctx,
+			raws,
+			bitcoin,
+			record,
+			terms,
+			local,
+			giver: spliceRole(ctx, terms.giver),
+			termsDigest,
+			parent: () =>
+				loadConversionParent(
+					wallet,
+					this.store,
+					ctx,
+					issuance,
+					bitcoin.parent.root
+				)
+		});
+		return { local, layout };
 	}
 
 	/** To bitcoin, the ledger the build reads; to an asset, none. */

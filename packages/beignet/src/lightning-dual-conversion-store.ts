@@ -71,6 +71,15 @@ export const conversionReleaseKey = (attempt: string): string =>
 export const conversionTermsKey = (attempt: string): string =>
 	conversionAttemptKey(attempt) + '/terms';
 /**
+ * A part an attempt's later steps write once, from `prepared` on (#2151
+ * T2b): `paired` and `binding` with the state, then the plan's `consent`,
+ * `auth` and `final`. An abandon deletes them with every other part.
+ */
+export const conversionPartKey = (
+	attempt: string,
+	part: 'paired' | 'binding' | 'consent' | 'auth' | 'final'
+): string => conversionAttemptKey(attempt) + '/' + part;
+/**
  * The attempt a conversion quote was used by, kept for good: a quote
  * starts one attempt only.
  */

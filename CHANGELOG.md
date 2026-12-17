@@ -7,6 +7,12 @@ published yet; both packages are at 0.0.1 and marked private.
 
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, the host hands the engine
+  `describeConversion`, the layout both sides describe alike, and
+  `prepareConversion`, the funding plan over it, which consents, authorizes
+  and gives the unsigned transaction once each; it is not for apps yet, and
+  the engine still converts nothing for this host.
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, the host hands the engine
   `proposeConversion`, in which the quote giver reserves its units and
   native witness coins under the attempt and pays the whole funding fee
   within the agreed budget while the taker adds nothing; it is not for apps

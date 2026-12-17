@@ -967,6 +967,111 @@ export interface IConversionStatus {
 	held?: true;
 	revertedConfirmed?: true;
 }
+/**
+ * What the engine knows of a conversion's bitcoin side, rebuilt for each
+ * describe and prepare call, initiator first where paired (#2151 T2b).
+ */
+export interface IAssetConversionBitcoin {
+	/** The candidate funding keys, from `splice_init` and `splice_ack`. */
+	fundingKeys: AssetOpenPair<Buffer>;
+	/** `splice_init.locktime`. */
+	lockTime: number;
+	/** The terms' lock depth. */
+	minimumDepth: number;
+	/** The terms' funding feerate. */
+	feeratePerKw: number;
+	parent: {
+		type: 'plain' | 'asset';
+		channelType: string;
+		/** The live funding output's value. */
+		valueSats: bigint;
+		/** The parent funding keys. */
+		fundingKeys: AssetOpenPair<Buffer>;
+		/** An asset parent's funding root, and only there. */
+		root?: Buffer;
+	};
+	candidate: {
+		type: 'plain' | 'asset';
+		channelType: string;
+		maxAcceptedHtlcs: AssetOpenPair<number>;
+		dustLimitSats: AssetOpenPair<bigint>;
+	};
+}
+/** Units of one issuance that move in a conversion (#2151 T2b). */
+export interface IAssetConversionMovement {
+	/** 64 lowercase hex characters. */
+	assetId: string;
+	/** The side whose units move: from its channel balance (to bitcoin) or its own inputs (to an asset). */
+	from: 'initiator' | 'acceptor';
+	/** The output that receives them. */
+	outputSerial: bigint;
+	units: bigint;
+}
+/**
+ * A host's description of a conversion's layout, initiator first where
+ * paired (#2151 T2b): both hosts give the same one for an attempt.
+ */
+export interface IAssetConversionDescription {
+	inputs: readonly {
+		serialId: bigint;
+		txid: Buffer;
+		vout: number;
+		sequence: number;
+		/** The parent's funding output, the one input without `prevTx`. */
+		isShared: boolean;
+		prevTx?: Buffer;
+	}[];
+	outputs: readonly {
+		serialId: bigint;
+		kind: 'funding' | 'withdrawal' | 'change';
+		valueSats: bigint;
+		descriptorHash: Buffer;
+	}[];
+	movements: readonly IAssetConversionMovement[];
+	/** To bitcoin: the parent's funded issuances by holder. To an asset: empty. */
+	parentUnits: readonly {
+		assetId: string;
+		initiator: bigint;
+		acceptor: bigint;
+	}[];
+	/** Two. */
+	feeBudgets: readonly bigint[];
+	/** Two. */
+	relativeSatoshis: readonly bigint[];
+	/** To an asset only: each holder's commitment record limits. */
+	commitmentRecordLimits?: readonly (readonly {
+		type: bigint;
+		maxBytes: number;
+	}[])[];
+}
+/** The plan's frozen funding (#2151 T2b). */
+export interface IAssetConversionFunding {
+	layoutDigest: Buffer;
+	transaction: Buffer;
+	/** To an asset sha256(fundingProofs); to bitcoin the withdrawal proofs'. */
+	proofDigest: Buffer;
+	/** To an asset only: the candidate's funding root. */
+	fundingRoot?: Buffer;
+	/** To an asset only: the candidate's funding proofs, 1 byte to 4 MiB. */
+	fundingProofs?: Buffer;
+}
+/**
+ * The plan over the layout the engine checked and hashed (#2151 T2b): its
+ * digest is equal at both hosts, and each call answers once.
+ */
+export interface IAssetConversionPlan {
+	/** 32 bytes. */
+	digest: Buffer;
+	/** This side's 64-byte consent to the plan. */
+	consent(): Promise<Buffer>;
+	/** This side's asset authorizations, given both consents. */
+	authorize(consents: AssetOpenPair<Buffer>): Promise<Buffer>;
+	/** The unsigned funding transaction, from both consents and both authorizations. */
+	finalize(
+		consents: AssetOpenPair<Buffer>,
+		authorizations: AssetOpenPair<Buffer>
+	): Promise<IAssetConversionFunding>;
+}
 /** A listing row with the conversion an engine from 0.47.0 adds to it. */
 export type ConversionChannelInfo = native.node.IChannelInfo & {
 	conversion?: IConversionStatus;
@@ -1003,6 +1108,10 @@ export interface IAuxiliaryDualFunding {
 	abandonConversion?: import('./lightning-dual-conversion').DualConversionHost['abandonConversion'];
 	/** This side's half of a verified conversion: the giver's coins and units, the taker's nothing (#2151 T2a). */
 	proposeConversion?: import('./lightning-dual-conversion').DualConversionHost['proposeConversion'];
+	/** The layout both proposals describe, the same at both hosts (#2151 T2b). */
+	describeConversion?: import('./lightning-dual-conversion').DualConversionHost['describeConversion'];
+	/** The plan over the layout the engine hashed: its calls answer once each (#2151 T2b). */
+	prepareConversion?: import('./lightning-dual-conversion').DualConversionHost['prepareConversion'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

@@ -202,11 +202,11 @@ export interface ConversionLocalPlan {
 	fee?: string;
 }
 
-/** The stored proposal's bytes of an attempt, or a throw when its plan does not read. */
-export const storedConversionProposal = (
+/** The stored plan of an attempt, or a throw when it does not read. */
+export const storedConversionLocal = (
 	tx: lightning.LightningStoreTransaction,
 	attempt: string
-): Buffer => {
+): ConversionLocalPlan => {
 	const raw = tx.get(conversionLocalKey(attempt));
 	let local: Partial<ConversionLocalPlan> | undefined;
 	try {
@@ -223,8 +223,14 @@ export const storedConversionProposal = (
 		typeof local.proposal !== 'object'
 	)
 		throw Error('Unreadable asset conversion local plan');
-	return pack(local.proposal);
+	return local as ConversionLocalPlan;
 };
+
+/** The stored proposal's bytes of an attempt, or a throw when its plan does not read. */
+export const storedConversionProposal = (
+	tx: lightning.LightningStoreTransaction,
+	attempt: string
+): Buffer => pack(storedConversionLocal(tx, attempt).proposal);
 
 /** A BIP 86 output script of `key`. */
 const bip86Script = (key: Buffer): Buffer =>
