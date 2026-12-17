@@ -5,6 +5,11 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- `pack:release` now prefers compatible copies of shared dependencies when
+  installing its tarballs. This lets Beignet and `ts-tap` share the pinned
+  `@noble/hashes` even when a transitive dependency accepts a newer patch.
+  CI checks the tarballs and the adapter with Beignet 0.47.1 in addition to
+  testing the adapter on 0.45.1.
 - Asset Lightning: the new `dualFunding.assetConversion` option declares the
   conversion surface to an engine that lists `assetConversion:v1`, with a fee
   margin, and answers `abandonConversion` from the store before the service

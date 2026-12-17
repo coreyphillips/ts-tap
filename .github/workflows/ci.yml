@@ -33,7 +33,7 @@ jobs:
           cache: 'npm'
 
       - run: npm ci
-      # The only build. Later steps that need dist/ reuse it.
+      # The checks at the peer floor reuse this build.
       - run: npm run build:all
       - run: npm run lint
       - run: npm run tsc:check
@@ -52,6 +52,17 @@ jobs:
       - run: npm run tsc:check:beignet
       - run: npm run tsc:check:examples
       - run: npm run test:beignet
+      # Exercise the newer engine surfaces after checking the peer floor.
+      - name: Test the release tarballs and adapter with Beignet 0.47.1
+        if: matrix.node == '24.22.1'
+        env:
+          BEIGNET_VERSION: '0.47.1'
+        run: |
+          npm run pack:release -- "$RUNNER_TEMP/ts-tap-pack" --beignet "$BEIGNET_VERSION"
+          cd packages/beignet
+          npm install --no-save --prefer-dedupe --no-audit --no-fund "beignet@$BEIGNET_VERSION"
+          node -e 'require("node:assert/strict").equal(require("beignet/package.json").version, process.env.BEIGNET_VERSION)'
+          npm test
 
   go:
     name: Go comparisons

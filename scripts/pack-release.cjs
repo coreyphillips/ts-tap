@@ -184,6 +184,8 @@ const smokeTest = (tarballs, manifests, beignet, info) => {
 			path.join(project, 'package.json'),
 			JSON.stringify({ name: 'pack-smoke', version: '0.0.0', private: true })
 		);
+		// Prefer the versions pinned by both packages and Beignet when a
+		// transitive range also accepts a newer patch of a shared dependency.
 		// Nothing here needs a dependency's install script to load.
 		step(
 			'npm',
@@ -192,6 +194,7 @@ const smokeTest = (tarballs, manifests, beignet, info) => {
 				'--no-audit',
 				'--no-fund',
 				'--ignore-scripts',
+				'--prefer-dedupe',
 				`beignet@${beignet}`,
 				...tarballs
 			],
