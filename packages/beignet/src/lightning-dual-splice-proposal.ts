@@ -21,17 +21,16 @@ import {
 	ownedScript,
 	pack,
 	point,
-	stored,
 	unbytes,
 	unhex,
 	unpack,
-	type LocalPlan,
 	type Proposal,
 	type Side
 } from './lightning-dual-funding-data';
 import type { AssetLightningWallet } from './lightning-service';
 import { loadWalletUpdateReceipt } from './lightning-dual-update';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
+import { assetEra } from './lightning-asset-era';
 
 export interface WalletSpliceParentView {
 	priorDigest?: Buffer;
@@ -215,9 +214,7 @@ export function checkCurrent(
 		throw Error(
 			'Locally adopted funding differs from the current splice parent'
 		);
-	const pointer = stored<string>(store, 'channel/' + ctx.channelId);
-	const local =
-		pointer && stored<LocalPlan>(store, 'local/' + hex(unbytes(pointer)));
+	const local = assetEra(store, ctx.channelId)?.local();
 	if (
 		!local ||
 		(local.walletGeneration !== 4 && local.walletGeneration !== 5) ||

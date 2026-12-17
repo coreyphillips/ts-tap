@@ -1,17 +1,12 @@
 import { Transaction } from 'bitcoinjs-lib';
 import { asset, type lightning, proof, tapgarden } from 'ts-tap';
-import {
-	hex,
-	stored,
-	unbytes,
-	unpack,
-	type Proposal
-} from './lightning-dual-funding-data';
+import { hex, unbytes } from './lightning-dual-funding-data';
+import { assetEra } from './lightning-asset-era';
 import { spliceEvidence } from './lightning-dual-splice-store';
 import { loadWalletUpdateReceipt } from './lightning-dual-update';
 import {
+	enrolledEra,
 	liveFundings,
-	openingOf,
 	type Balance,
 	type UpdateLedger
 } from './lightning-dual-update-state';
@@ -170,16 +165,6 @@ export const profileLeast = (
 	};
 };
 
-/** The paired proposals of an opening attempt, as the opening kept them. */
-const proposalsOf = (
-	store: lightning.LightningStore,
-	attempt: string
-): [Proposal, Proposal] => {
-	const raw = stored<string>(store, 'paired/' + attempt);
-	if (!raw) throw Error('Missing original asset channel record');
-	return unpack<[Proposal, Proposal]>(unbytes(raw));
-};
-
 const unitsOf = (
 	balances: readonly Balance[]
 ): AssetProfileChannelView['fundings'][number]['balances'] =>
@@ -220,12 +205,19 @@ export const readProfileChannel = (
 	};
 	let rootSatoshis: bigint | undefined;
 	try {
-		if (stored<string>(store, 'channel/' + id) === undefined) return undefined;
-		const opening = openingOf(store, id);
-		view.initiator = opening.local.owner === 'initiator';
-		const { live, candidates } = liveFundings(store, id, opening);
+		// One era for the whole read: its pointer and paired proposals are
+		// read once, for the plan, the fundings and the group alike.
+		const era = assetEra(store, id);
+		if (era === undefined) return undefined;
+		const enrolled = enrolledEra(era);
+		view.initiator = enrolled.local.owner === 'initiator';
+		const { live, candidates } = liveFundings(store, id, enrolled);
 		// Both proposals name the same group, checked when they were paired.
-		const group = proposalsOf(store, opening.attempt)[0].group;
+		// liveFundings read them; a pair missing is refused as it refused.
+		const pair = era.participants();
+		if (pair === undefined)
+			throw Error('Missing original asset channel record');
+		const group = pair[0].group;
 		if (group) view.groupKey = Buffer.from(group, 'hex');
 		const head = profileUpdateHead(store, id);
 		if (head)
@@ -314,18 +306,16 @@ export const profileDecimalDisplay = (
 	issuance: Buffer
 ): number | undefined => {
 	try {
-		const pointer = stored<string>(store, 'channel/' + hex(channelId));
-		if (pointer === undefined) return undefined;
-		for (const proposal of proposalsOf(store, hex(unbytes(pointer))))
-			for (const input of proposal.inputs)
-				for (const held of input.assets) {
-					const first = proof.fileProofAt(
-						proof.decodeFile(unbytes(held.history)),
-						0
-					);
-					if (first.metaReveal && asset.assetId(first.asset).equals(issuance))
-						return tapgarden.seedlingDecDisplay(first.metaReveal);
-				}
+		const era = assetEra(store, hex(channelId));
+		if (era === undefined) return undefined;
+		const files = era.issuanceFiles();
+		if (files === undefined)
+			throw Error('Missing original asset channel record');
+		for (const history of files) {
+			const first = proof.fileProofAt(proof.decodeFile(unbytes(history)), 0);
+			if (first.metaReveal && asset.assetId(first.asset).equals(issuance))
+				return tapgarden.seedlingDecDisplay(first.metaReveal);
+		}
 	} catch {
 		// What cannot be read shows no decimals.
 	}
