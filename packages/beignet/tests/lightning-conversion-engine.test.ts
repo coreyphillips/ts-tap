@@ -2,6 +2,9 @@ import { expect } from 'chai';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import * as native from 'beignet/lightning';
 import { initEccLib } from 'bitcoinjs-lib';
+import { readdirSync, readFileSync } from 'fs';
+import { createRequire } from 'module';
+import path from 'path';
 import { lightning } from 'ts-tap';
 import { createAssetLightningHost } from '../src/lightning';
 import { internals, type Features } from './lightning-engine-internals';
@@ -324,5 +327,41 @@ describe('the wallet host and an engine that converts asset channels (#2151 T1a)
 		expect(
 			brought.some((c) => c.acceptor !== '0' || c.opener !== '0')
 		).to.equal(true);
+	});
+
+	it("E3: each early refusal of a conversion start in the engine's words is a start text of the engine's or a precondition it refuses in those words (#2151 T1b-app)", async function () {
+		const engine = internals();
+		if (!engine?.startTexts || !named('assetConversion:v1')) return this.skip();
+		const { CONVERSION_ENGINE_TEXTS } =
+			await import('../src/lightning-conversion-start');
+		expect(CONVERSION_ENGINE_TEXTS).to.deep.equal({
+			peer: 'Asset conversion requires a connected peer',
+			held: 'A conversion of this channel is in progress',
+			htlc: 'Asset conversion requires a channel with no HTLC',
+			outbox: 'Asset conversion requires no pending asset payment change',
+			undelivered: 'Asset conversion requires every asset update delivered',
+			round: 'Asset conversion requires no asset update round in progress',
+			declined: 'Asset conversion host declined the terms'
+		});
+		const starts = Object.values(engine.startTexts);
+		// The engine's own sources, where it refuses in each text.
+		const lib = path.dirname(
+			createRequire(__filename).resolve('beignet/lightning')
+		);
+		const source = ['channel', 'storage']
+			.flatMap((dir) =>
+				readdirSync(path.join(lib, dir))
+					.filter((file) => file.endsWith('.js'))
+					.map((file) => readFileSync(path.join(lib, dir, file), 'utf8'))
+			)
+			.join('\n');
+		// The decline a start's own reason replaces is the engine's, word
+		// for word.
+		expect(starts).to.include(CONVERSION_ENGINE_TEXTS.declined);
+		for (const [key, text] of Object.entries(CONVERSION_ENGINE_TEXTS)) {
+			if (starts.includes(text)) continue;
+			expect(text.startsWith('Asset conversion requires '), key).to.equal(true);
+			expect(source.includes(`'${text}'`), key).to.equal(true);
+		}
 	});
 });

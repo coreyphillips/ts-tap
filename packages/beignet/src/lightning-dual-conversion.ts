@@ -36,7 +36,8 @@ import type {
 	IAssetConversionContext,
 	IAssetConversionTerms,
 	IAssetConversionTermsContext,
-	IAssetNode
+	IAssetNode,
+	IConversionStatus
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import { profileChannelView } from './lightning-profile-view';
@@ -88,6 +89,21 @@ export const parentOutPoint = (
 	hash: Buffer.from(ctx.parent.txid, 'hex').reverse(),
 	index: ctx.parent.outputIndex
 });
+
+/**
+ * Whether a listing row's conversion holds its channel: an attempt a live
+ * process keeps pending, one released or funded, or one the engine says
+ * holds the channel. The giver's price and the taker's early refusals
+ * read it alike.
+ */
+export const conversionInProgress = (
+	status: IConversionStatus | undefined
+): boolean =>
+	!!status &&
+	((status.state === 'pending' && !status.orphan) ||
+		status.state === 'released' ||
+		status.state === 'funded' ||
+		status.held === true);
 
 /** What an abandon keeps of its reason, which may be a peer's text. */
 const MAX_REASON = 256;

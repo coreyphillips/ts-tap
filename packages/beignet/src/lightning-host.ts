@@ -627,7 +627,9 @@ export const createAssetLightningHost = <F = unknown>(
 					now,
 					onError: startOptions.onError ?? options.onError,
 					assumeNegotiatedChannelConfig,
-					profilePayments: declared
+					profilePayments: declared,
+					// After the start options: only the opt-in gives one.
+					conversions
 				},
 				() => {
 					if (service === started) {

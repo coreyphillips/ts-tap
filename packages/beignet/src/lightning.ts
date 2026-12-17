@@ -72,6 +72,13 @@ export type {
 	SponsorStatus
 } from './lightning-engine';
 export type { AssetProfileChannelView } from './lightning-profile-view';
+export type {
+	AssetConversionDirection,
+	AssetConversionQuoteView,
+	AssetConversionStart,
+	AssetConversionStatusView,
+	AssetConversionTrade
+} from './lightning-conversion-start';
 export type { AssetRecoveryReport } from './lightning-recovery-service';
 export {
 	assetLightningBackup,
