@@ -1529,7 +1529,13 @@ an open takes it, and prices the fee at `ceil(250 * feeRate)` sat/kw, from
 to 600. It gives the quote's ID, its rate, the flat fee `feeSats` (the
 taker pays it whatever the funding weighs), `expiresAt` and an `estimate`
 of the units and the msat the trade moves at the balances the node lists
-now: the rate and the fee are firm, the amount is not.
+now: the rate and the fee are firm, the amount is not. Each quote the
+primary gives counts toward its 24 a day for the channel and holds the
+channel's one live quote until a start uses it or `expiresAt` passes, so
+an ask before then is refused (`ERR_BEIGNET_LN_NO_QUOTE`); a balance that
+no rate makes worth trading is refused before the ask ("Asset conversion
+has nothing to trade"), and one the quote's rate makes worth nothing is
+refused after it, with that quote spent.
 `startConversion({ channelId, quoteId })` starts the conversion under a
 quote this wallet took, unused and unexpired, and converts the whole
 balance at its rate and fee. It resolves once the engine has sent the
@@ -1539,9 +1545,13 @@ in), or without `trade` when an abandon took them first.
 `conversionStatus(channelId)` is undefined while the node lists no
 conversion of the channel, and otherwise the engine's status of its newest
 attempt (`engine`, unchanged) with this wallet's record beside it (`host`:
-its state, role and quote, and the trade while those terms and the quote
-last). A `reason` in either is the peer's text when the peer ended the
-attempt: data, never to be trusted. Each call refuses first a closed
+its state, role and quote). `host.trade` shows only while both the terms
+this side confirmed and the quote are still kept: the terms carry no rate,
+and the book lets an expired quote go within about a minute, so the trade
+drops from the status one to three minutes after the start, while the
+conversion runs on; the start's own result carries it in full. A `reason`
+in either is the peer's text when the peer ended the attempt: data, never
+to be trusted. Each call refuses first a closed
 service (`ERR_BEIGNET_LN_NOT_READY`) and a host without the option
 (`ERR_BEIGNET_LN_UNSUPPORTED`). The quote and the start then refuse early,
 in this order and in the engine's own words where it has them, what the

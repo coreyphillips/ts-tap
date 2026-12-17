@@ -5009,7 +5009,8 @@ export class AssetLightningService {
 	/**
 	 * The conversion of `channelId`: undefined while the engine lists none,
 	 * else its status of the newest attempt with this wallet's record of
-	 * it, and the trade while its terms and quote last.
+	 * it, and the trade only while both its terms and its quote are kept,
+	 * which is one to three minutes after the start.
 	 */
 	conversionStatus(channelId: Buffer): AssetConversionStatusView | undefined {
 		return conversionStatus(this.converting(), channelId);

@@ -7,6 +7,7 @@ import {
 import {
 	CONVERSION_TERMS_TEXTS,
 	conversionFeeSats,
+	conversionKeepMsat,
 	conversionTermsDigest,
 	conversionTermsOf,
 	unitsWorthMsat,
@@ -122,7 +123,12 @@ export interface AssetConversionStatusView {
 		quoteId: Buffer;
 		/** The first reason an abandon gave, perhaps the peer's text: data only. */
 		reason?: string;
-		/** While the terms and the quote last. */
+		/**
+		 * Only while both the terms part and the quote are kept: the terms
+		 * carry no rate, and the book lets an expired quote go within about
+		 * a minute, so the trade drops one to three minutes after the start
+		 * (the start's result carries it in full).
+		 */
 		trade?: AssetConversionTrade;
 	};
 }
@@ -135,6 +141,8 @@ export const CONVERSION_START_TEXTS = {
 	feeRate: 'feeRate must give a conversion feerate from 253 to 100000 sat/kw',
 	assetId: 'a conversion quote names an asset ID of 32 bytes',
 	asset: 'a conversion to an asset names the asset ID it buys',
+	/** The words of the ask's own refusal, given before the channel is read. */
+	lifetime: 'a conversion quote lives from 30 to 600 seconds',
 	unknownChannel: 'no channel of this node has this channel ID',
 	quote: 'the conversion quote is used or expired: ask for a new one',
 	engine: 'this engine starts no asset conversion'
@@ -430,10 +438,45 @@ export async function quoteConversion(
 	const asked = params.asset;
 	if (asked !== undefined && !(Buffer.isBuffer(asked) && asked.length === 32))
 		refuse(Code.Invalid, T.assetId);
+	const lifetime = params.lifetimeSeconds;
+	if (
+		lifetime !== undefined &&
+		!(Number.isSafeInteger(lifetime) && lifetime >= 30 && lifetime <= 600)
+	)
+		refuse(Code.Invalid, T.lifetime);
 	const { row, peer, toAsset } = channelOf(c, channelId);
+	// The one argument the direction decides, before the engine's
+	// preconditions.
+	if (toAsset && asked === undefined) refuse(Code.Invalid, T.asset);
 	const bitcoin = preconditions(c, row, toAsset, asked);
 	const assetId = bitcoin?.assetId ?? asked;
 	if (!assetId) return refuse(Code.Invalid, T.asset);
+	// What no rate makes worth trading is the builder's "nothing to trade"
+	// whatever the peer answers, so it is refused before the ask, which
+	// would spend a quote of the giver's day and hold the channel's one
+	// live quote: to bitcoin no unit of the asset on this side, to an asset
+	// a balance short of this side's keep and the fee. Balances that do not
+	// add up are left to the builder, which refuses them first.
+	const parentSats = BigInt(row.fundingSatoshis);
+	const localMsat = BigInt(row.localBalanceMsat);
+	if (localMsat + BigInt(row.remoteBalanceMsat) === 1000n * parentSats) {
+		const held = bitcoin?.ledger.view?.fundings[0].balances.find((b) =>
+			b.assetId.equals(assetId)
+		);
+		if (
+			bitcoin
+				? (held?.local ?? 0n) < 1n
+				: localMsat -
+						conversionKeepMsat(
+							row.isOpener === true,
+							parentSats,
+							listingFacts(row)
+						) -
+						1000n * conversionFeeSats(feeratePerKw) <
+					0n
+		)
+			refuse(Code.ConversionRefused, X.nothing);
+	}
 	const stored = await c.payments.askConversionQuote({
 		peer,
 		channelId,

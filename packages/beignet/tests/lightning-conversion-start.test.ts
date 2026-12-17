@@ -440,6 +440,11 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			expect(await quote({ asset: Buffer.alloc(31) })).to.equal(
 				invalid('a conversion quote names an asset ID of 32 bytes')
 			);
+			for (const lifetimeSeconds of [29, 601, 120.5])
+				expect(
+					await quote({ lifetimeSeconds }),
+					String(lifetimeSeconds)
+				).to.equal(invalid('a conversion quote lives from 30 to 600 seconds'));
 			expect(await quote({})).to.equal(UNKNOWN);
 			expect(c.asked).to.deep.equal([]);
 		});
@@ -543,6 +548,14 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 				'ERR_BEIGNET_LN_INVALID a conversion to an asset names the asset ID it buys'
 			);
 			c.rows[0].htlcCount = 2;
+			// The missing asset is an argument error, before the preconditions.
+			expect(
+				await outcome(() =>
+					c.made.service.quoteConversion({ channelId: CHANNEL_ID, feeRate: 4 })
+				)
+			).to.equal(
+				'ERR_BEIGNET_LN_INVALID a conversion to an asset names the asset ID it buys'
+			);
 			expect(
 				await outcome(() =>
 					c.made.service.quoteConversion({
@@ -553,6 +566,45 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 				)
 			).to.equal(HTLC);
 			expect(c.asked).to.deep.equal([]);
+		});
+
+		it('quoteConversion refuses before the ask what no rate makes worth trading: to bitcoin no unit on this side, to an asset a balance short of its keep and the fee', async () => {
+			const NOTHING = `${R} Asset conversion has nothing to trade`;
+			const empty = track(await converting({ toAsset: false, ledger: false }));
+			ledger(empty, [{ assetId: ASSET, local: 0n, peer: 100_000n }]);
+			expect(
+				await outcome(() =>
+					empty.made.service.quoteConversion({
+						channelId: CHANNEL_ID,
+						feeRate: 4
+					})
+				)
+			).to.equal(NOTHING);
+			expect(empty.asked).to.deep.equal([]);
+			// To an asset the opener keeps 10,904,000 msat at 1,000,000 sats
+			// and 253 sat/kw, and the fee at 4 sat/vB is 3,000 sats.
+			const poor = track(await converting());
+			const quote = (): Promise<string> =>
+				outcome(() =>
+					poor.made.service.quoteConversion({
+						channelId: CHANNEL_ID,
+						asset: ASSET,
+						feeRate: 4
+					})
+				);
+			Object.assign(poor.rows[0], {
+				localBalanceMsat: 13_903_999n,
+				remoteBalanceMsat: 986_096_001n
+			});
+			expect(await quote()).to.equal(NOTHING);
+			expect(poor.asked).to.deep.equal([]);
+			// At the keep and the fee the rate decides, after the ask.
+			Object.assign(poor.rows[0], {
+				localBalanceMsat: 13_904_000n,
+				remoteBalanceMsat: 986_096_000n
+			});
+			expect(await quote()).to.equal(NOTHING);
+			expect(poor.asked).to.have.length(1);
 		});
 
 		it("startConversion refuses, in order and before the node's call, an unknown channel, a peer not connected, a quote that is not this side's to start, a conversion in progress, an HTLC, a pending asset change, an undelivered update, a round in progress, a ledger it cannot convert to bitcoin and an engine without the call", async () => {
@@ -690,6 +742,45 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			expect(c.starts).to.deep.equal([
 				{ channelId: CHANNEL_ID, reference: quoteId }
 			]);
+		});
+
+		it('with every refusal due at once, each call gives the first in the contract order, then the next as each clears', async () => {
+			const c = track(await converting({ toAsset: false, ledger: false }));
+			const quoteId = keptQuote(c);
+			const start = (id: Buffer): Promise<string> =>
+				outcome(() =>
+					c.made.service.startConversion({ channelId: CHANNEL_ID, quoteId: id })
+				);
+			const quote = (): Promise<string> =>
+				outcome(() =>
+					c.made.service.quoteConversion({ channelId: CHANNEL_ID, feeRate: 4 })
+				);
+			const info = c.infos.get(CHANNEL)!;
+			const peers = c.made.node.peers.splice(0);
+			c.rows[0].conversion = { state: 'funded' };
+			c.rows[0].htlcCount = 1;
+			info.outbox = 1;
+			info.undelivered = 1;
+			info.roundInProgress = true;
+			const none = Buffer.alloc(32, 0x99);
+			expect(await start(none), 'start: no peer').to.equal(OFFLINE);
+			expect(await quote(), 'quote: no peer').to.equal(OFFLINE);
+			c.made.node.peers.push(...peers);
+			expect(await start(none), 'start: no quote').to.equal(NO_QUOTE);
+			for (const text of [HELD, HTLC, OUTBOX, UNDELIVERED, ROUND]) {
+				expect(await start(quoteId), `start: ${text}`).to.equal(text);
+				expect(await quote(), `quote: ${text}`).to.equal(text);
+				// Clears the refusal just given, and only that one.
+				if (text === HELD) delete c.rows[0].conversion;
+				if (text === HTLC) c.rows[0].htlcCount = 0;
+				if (text === OUTBOX) info.outbox = 0;
+				if (text === UNDELIVERED) info.undelivered = 0;
+				if (text === ROUND) delete info.roundInProgress;
+			}
+			expect(await start(quoteId)).to.equal(LEDGER);
+			expect(await quote()).to.equal(LEDGER);
+			expect(c.asked).to.deep.equal([]);
+			expect(c.starts).to.deep.equal([]);
 		});
 	});
 
