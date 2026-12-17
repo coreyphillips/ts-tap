@@ -364,7 +364,10 @@ export const createAssetLightningHost = <F = unknown>(
 						// an attempt's end before the service starts.
 						abandonConversion: (
 							...args: Parameters<DualConversionHost['abandonConversion']>
-						): Promise<void> => conversions.abandonConversion(...args)
+						): Promise<void> => conversions.abandonConversion(...args),
+						proposeConversion: (
+							...args: Parameters<DualConversionHost['proposeConversion']>
+						): Promise<Buffer> => conversions.proposeConversion(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice
@@ -560,6 +563,9 @@ export const createAssetLightningHost = <F = unknown>(
 			const checked = requireAssetNode(bound);
 			payments.bind(checked);
 			node = checked;
+			// A new bind: the first start after it ends the attempts a
+			// process before it left (the same node's return above does not).
+			conversions?.bound();
 		}
 	};
 	return {

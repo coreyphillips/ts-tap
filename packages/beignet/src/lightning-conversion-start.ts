@@ -5,6 +5,10 @@ import {
 	conversionMarkerOf
 } from './lightning-conversion-quote';
 import {
+	CONVERSION_PROPOSE_TEXTS,
+	conversionProofsFit
+} from './lightning-conversion-propose';
+import {
 	CONVERSION_TERMS_TEXTS,
 	conversionFeeSats,
 	conversionKeepMsat,
@@ -124,10 +128,12 @@ export interface AssetConversionStatusView {
 		/** The first reason an abandon gave, perhaps the peer's text: data only. */
 		reason?: string;
 		/**
-		 * Only while both the terms part and the quote are kept: the terms
-		 * carry no rate, and the book lets an expired quote go within about
-		 * a minute, so the trade drops one to three minutes after the start
-		 * (the start's result carries it in full).
+		 * While the terms this side confirmed are kept (an abandon deletes
+		 * them): the record keeps the quote's rate and, to bitcoin, the
+		 * taker's units beside them. A record an earlier version wrote has
+		 * neither, and shows the trade only while the book still holds the
+		 * quote (one to three minutes after the start) and, to bitcoin,
+		 * while the ledger is at the parent's state.
 		 */
 		trade?: AssetConversionTrade;
 	};
@@ -303,16 +309,36 @@ const preconditions = (
 };
 
 /**
+ * To bitcoin, N1 after the ledger checks: the withdrawal's proofs carry
+ * the histories of the records at the listing row's funding outpoint, and
+ * past 4 MiB the engine refuses them only once the funding is built.
+ */
+const proofsFit = async (
+	c: ConversionStartContext,
+	row: ConversionChannelInfo
+): Promise<void> => {
+	const sizes = row.fundingTxid
+		? await c.conversions.parentHistoryBytes(
+				row.fundingTxid + ':' + (row.fundingOutputIndex ?? 0)
+			)
+		: [];
+	if (!conversionProofsFit('to-bitcoin', sizes))
+		refuse(Code.ConversionRefused, CONVERSION_PROPOSE_TEXTS.proofs);
+};
+
+/**
  * The trade `terms` make at `rate`, as its taker makes it: to an asset the
- * units the terms give the taker, to bitcoin the units the taker holds in
- * this side's ledger at the parent's state (the terms carry their sum with
- * the giver's). Undefined when that ledger has moved on.
+ * units the terms give the taker, to bitcoin `taken` when the record kept
+ * them, else the units the taker holds in this side's ledger at the
+ * parent's state (the terms carry their sum with the giver's). Undefined
+ * when that ledger has moved on.
  */
 const tradeOf = (
 	terms: IAssetConversionTerms,
 	rate: rfq.FixedPoint,
 	isOpener: boolean,
-	ledger?: ConversionLedger
+	ledger?: ConversionLedger,
+	taken?: bigint
 ): AssetConversionTrade | undefined => {
 	const taker = other(terms.giver);
 	const feeSats = BigInt(terms.fees.budgets[terms.giver]);
@@ -324,6 +350,9 @@ const tradeOf = (
 		if (!split) throw Error('Asset conversion terms give no units');
 		units = BigInt(split[taker]);
 		bitcoinMsat = unitsWorthMsat(units, rate) + 1000n * feeSats;
+	} else if (taken !== undefined) {
+		units = taken;
+		bitcoinMsat = unitsWorthMsat(units, rate) - 1000n * feeSats;
 	} else {
 		const view = ledger?.view;
 		if (
@@ -357,8 +386,10 @@ const rateOf = (stored: lightning.StoredQuote): rfq.FixedPoint =>
 
 /**
  * The trade of a recorded attempt, from the terms its verify wrote and the
- * quote they name: undefined while either is gone, a throw when they are
- * not the record's.
+ * rate (and, to bitcoin, the taker's units) it kept with them: undefined
+ * once an abandon took the terms, a throw when they are not the record's.
+ * A record written before it kept them reads the quote's rate while the
+ * book holds the quote, and the ledger while it is at the parent's state.
  */
 const recordedTrade = (
 	c: ConversionStartContext,
@@ -377,19 +408,34 @@ const recordedTrade = (
 		throw Error(
 			'Asset conversion terms on record are not those of the attempt'
 		);
-	const stored = c.payments.quotes.get(
-		Buffer.from(record.peer, 'hex'),
-		Buffer.from(record.reference, 'hex')
-	);
-	if (!stored) return undefined;
-	return tradeOf(
-		terms,
-		rateOf(stored),
-		record.isOpener,
-		terms.direction === 'to-asset'
-			? undefined
-			: c.conversions.conversionLedger(record.channelId)
-	);
+	let rate: rfq.FixedPoint | undefined = record.rate && {
+		coefficient: BigInt(record.rate.coefficient),
+		scale: record.rate.scale
+	};
+	if (!rate) {
+		const stored = c.payments.quotes.get(
+			Buffer.from(record.peer, 'hex'),
+			Buffer.from(record.reference, 'hex')
+		);
+		if (!stored) return undefined;
+		rate = rateOf(stored);
+	}
+	if (terms.direction === 'to-asset')
+		return tradeOf(terms, rate, record.isOpener);
+	return record.takerUnits !== undefined
+		? tradeOf(
+				terms,
+				rate,
+				record.isOpener,
+				undefined,
+				BigInt(record.takerUnits)
+			)
+		: tradeOf(
+				terms,
+				rate,
+				record.isOpener,
+				c.conversions.conversionLedger(record.channelId)
+			);
 };
 
 /** The facts the estimate takes from the listing row, by opening role. */
@@ -449,6 +495,7 @@ export async function quoteConversion(
 	// preconditions.
 	if (toAsset && asked === undefined) refuse(Code.Invalid, T.asset);
 	const bitcoin = preconditions(c, row, toAsset, asked);
+	if (bitcoin) await proofsFit(c, row);
 	const assetId = bitcoin?.assetId ?? asked;
 	if (!assetId) return refuse(Code.Invalid, T.asset);
 	// What no rate makes worth trading is the builder's "nothing to trade"
@@ -541,7 +588,7 @@ export async function startConversion(
 	const { row, peer, toAsset } = channelOf(c, channelId);
 	const channel = hex(channelId);
 	const assetId = startableQuote(c, peer, quoteId, channel, toAsset);
-	preconditions(c, row, toAsset, assetId);
+	if (preconditions(c, row, toAsset, assetId)) await proofsFit(c, row);
 	if (typeof c.node.startConversion !== 'function')
 		refuse(Code.Unsupported, T.engine);
 	// Only a text a member keeps during this start replaces the engine's

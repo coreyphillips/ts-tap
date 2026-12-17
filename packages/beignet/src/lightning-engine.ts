@@ -1001,6 +1001,8 @@ export interface IAuxiliaryDualFunding {
 	verifyConversionTerms?: import('./lightning-dual-conversion').DualConversionHost['verifyConversionTerms'];
 	/** Called before a start too: after a restart the engine tells an end from its constructor. */
 	abandonConversion?: import('./lightning-dual-conversion').DualConversionHost['abandonConversion'];
+	/** This side's half of a verified conversion: the giver's coins and units, the taker's nothing (#2151 T2a). */
+	proposeConversion?: import('./lightning-dual-conversion').DualConversionHost['proposeConversion'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

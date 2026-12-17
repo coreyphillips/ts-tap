@@ -131,6 +131,34 @@ export interface ConversionLedger {
 	converted: boolean;
 }
 
+/**
+ * To bitcoin, this side's ledger as the build reads it, refused in the
+ * build's order: at the parent's state with one funding, never converted,
+ * and holding exactly `assetId`. The proposal reads it again (#2151 T2a).
+ */
+export const conversionLedgerAt = (
+	ledger: ConversionLedger | undefined,
+	stateNumber: string,
+	assetId: Buffer
+): AssetProfileChannelView => {
+	const x = CONVERSION_TERMS_TEXTS;
+	const view = ledger?.view;
+	if (
+		!view ||
+		view.unreadable ||
+		view.fundings.length !== 1 ||
+		(view.head?.stateNumber ?? 0n) !== BigInt(stateNumber)
+	)
+		return refuse(x.ledger);
+	// Until the era reader knows conversions (T5b), a converted
+	// channel's ledger is not the one its units are now in.
+	if (ledger!.converted) refuse(x.converted);
+	if (view.issuances.length > 1) refuse(x.several);
+	if (view.issuances.length !== 1 || !view.issuances[0].equals(assetId))
+		refuse(x.another);
+	return view;
+};
+
 const other = (role: OpeningRole): OpeningRole =>
 	role === 'opener' ? 'acceptor' : 'opener';
 /** `{ opener, acceptor }` from a value for the giver and one for the taker. */
@@ -217,21 +245,8 @@ export function conversionTermsOf(
 			{ assetId: asset, opener: split.opener, acceptor: split.acceptor }
 		];
 	} else {
-		const view = ledger?.view;
-		if (
-			!view ||
-			view.unreadable ||
-			view.fundings.length !== 1 ||
-			(view.head?.stateNumber ?? 0n) !== BigInt(ctx.parent.stateNumber)
-		)
-			refuse(x.ledger);
-		// Until the era reader knows conversions (T5b), a converted
-		// channel's ledger is not the one its units are now in.
-		if (ledger!.converted) refuse(x.converted);
-		if (view!.issuances.length > 1) refuse(x.several);
-		if (view!.issuances.length !== 1 || !view!.issuances[0].equals(assetId))
-			refuse(x.another);
-		const held = view!.fundings[0].balances.find((b) =>
+		const view = conversionLedgerAt(ledger, ctx.parent.stateNumber, assetId);
+		const held = view.fundings[0].balances.find((b) =>
 			b.assetId.equals(assetId)
 		);
 		const local = held?.local ?? 0n;
