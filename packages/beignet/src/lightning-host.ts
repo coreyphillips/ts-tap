@@ -367,7 +367,15 @@ export const createAssetLightningHost = <F = unknown>(
 						): Promise<void> => conversions.abandonConversion(...args),
 						proposeConversion: (
 							...args: Parameters<DualConversionHost['proposeConversion']>
-						): Promise<Buffer> => conversions.proposeConversion(...args)
+						): Promise<Buffer> => conversions.proposeConversion(...args),
+						describeConversion: (
+							...args: Parameters<DualConversionHost['describeConversion']>
+						): ReturnType<DualConversionHost['describeConversion']> =>
+							conversions.describeConversion(...args),
+						prepareConversion: (
+							...args: Parameters<DualConversionHost['prepareConversion']>
+						): ReturnType<DualConversionHost['prepareConversion']> =>
+							conversions.prepareConversion(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice
@@ -667,8 +675,14 @@ export const createAssetLightningHost = <F = unknown>(
 				);
 			// The releases abandons owed before this start. start() stays
 			// synchronous: the pass says a failure to onError and never
-			// rejects.
-			if (conversions) void conversions.attach(adapter, startOptions.onError);
+			// rejects. Prepare verifies histories with this start's options.
+			if (conversions)
+				void conversions.attach(adapter, startOptions.onError, {
+					fetchProvenance: startOptions.fetchProvenance,
+					...(startOptions.groupProofResolver && {
+						groupProofResolver: startOptions.groupProofResolver
+					})
+				});
 			price = pricing;
 			primary = startOptions.forwarding === true;
 			primaryPolicy = policy;

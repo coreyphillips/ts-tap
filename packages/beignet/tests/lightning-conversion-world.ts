@@ -2,10 +2,12 @@ import { Psbt } from 'bitcoinjs-lib';
 import { createHash } from 'crypto';
 import {
 	asset,
+	lightning,
 	proof,
 	TapError,
 	tapgarden,
 	WalletErrorCode,
+	type rfq,
 	type tapfreighter,
 	type tapsend
 } from 'ts-tap';
@@ -15,13 +17,29 @@ import {
 } from '../../../tests/unit/dual_funding_fixtures';
 import { TestKeys } from '../../../tests/unit/tapgarden_fixtures';
 import { conversionTermsDigest } from '../src/lightning-conversion-terms';
-import { conversionReservation } from '../src/lightning-dual-conversion-store';
-import { hex, point } from '../src/lightning-dual-funding-data';
-import type {
-	IAssetConversionContext,
-	IAssetConversionParentFacts,
-	IAssetConversionTerms,
-	IAssetConversionTermsContext
+import {
+	conversionDirection,
+	DualConversionHost
+} from '../src/lightning-dual-conversion';
+import {
+	conversionAttemptKey,
+	conversionReservation,
+	conversionTermsKey
+} from '../src/lightning-dual-conversion-store';
+import { hex, normalized, point } from '../src/lightning-dual-funding-data';
+import { delayedAssetPayout } from '../src/lightning-dual-revocation';
+import {
+	scripts,
+	type AssetOpenPair,
+	type ByOpeningRole,
+	type IAssetConversionBitcoin,
+	type IAssetConversionContext,
+	type IAssetConversionDescription,
+	type IAssetConversionParentFacts,
+	type IAssetConversionPlan,
+	type IAssetConversionTerms,
+	type IAssetConversionTermsContext,
+	type IAssetNode
 } from '../src/lightning-engine';
 import { BeignetLightningErrorCode } from '../src/lightning-errors';
 import type { AssetLightningWallet } from '../src/lightning-service';
@@ -32,12 +50,13 @@ import {
 	conversionSide,
 	facts as parentFacts,
 	GIVER,
-	GIVER_HEX,
+	NOW,
 	TAKER,
-	TAKER_HEX,
 	termsContext,
 	type ConversionSide
 } from './lightning-conversion-fixture';
+import { openingFixture } from './lightning-dual-splice-fixture';
+import { fundingInternal } from './lightning-dual-splice-test-keys';
 
 /*
  * Two hosts of one conversion over two stores (#2151 T2), as the engine
@@ -320,6 +339,11 @@ export interface MintedCoin {
 	anchorTx: proof.MsgTx;
 	/** The ring's seed: FX's first owner is the env's own ring. */
 	seed: Buffer;
+	/** FX's verifier context, and its chain's answer for the coin's anchor. */
+	verification: Pick<
+		lightning.DualFundingVerification,
+		'context' | 'isAnchorUnspent'
+	>;
 }
 
 let minted: Promise<MintedCoin> | undefined;
@@ -363,7 +387,8 @@ export const mintedCoin = (): Promise<MintedCoin> =>
 			record,
 			file,
 			anchorTx: tip.anchorTx,
-			seed
+			seed,
+			verification: fx.verification as unknown as MintedCoin['verification']
 		};
 	})());
 
@@ -377,6 +402,15 @@ export interface WorldSide extends ConversionSide {
 	propose(): Promise<Buffer>;
 	/** The coins frozen and the units reserved under the attempt's tag. */
 	reserved(): Promise<{ coins: string[]; units: string[] }>;
+	/** A plan world's: the engine's facts as this side gets them, initiator first. */
+	bitcoin(): IAssetConversionBitcoin;
+	/** describeConversion as the engine asks it: fresh copies of each argument. */
+	describe(pair: AssetOpenPair<Buffer>): Promise<IAssetConversionDescription>;
+	/** prepareConversion as the engine asks it: fresh copies of each argument. */
+	prepare(
+		pair: AssetOpenPair<Buffer>,
+		layoutDigest: Buffer
+	): Promise<IAssetConversionPlan>;
 }
 
 export interface WorldOptions {
@@ -396,6 +430,17 @@ export interface WorldOptions {
 	attempt?: number;
 	/** Leaves the giver's minted coin out of its wallet. */
 	noUnits?: boolean;
+	/**
+	 * For describe and prepare (#2151 T2b): to an asset a plain parent
+	 * transaction paying the engine's funding script, to bitcoin the asset
+	 * channel of SF's single-issuance opening at state 0 (generation 5), and
+	 * each wallet with the verifier and the chain T0 reads. With the giver
+	 * initiating, the taker's record is written as its verify would write
+	 * it, since T1b's taker verify refuses a start it did not make.
+	 */
+	plan?: boolean;
+	/** To bitcoin in a plan world: the quote's rate, 100 sats a unit when left out. */
+	rate?: rfq.FixedPoint;
 }
 
 export interface World {
@@ -406,69 +451,303 @@ export interface World {
 	giver: WorldSide;
 	taker: WorldSide;
 	minted: MintedCoin;
+	/** A plan world's parent: its transaction, output, keys by opening role and root. */
+	parent: WorldParent;
+	/** A plan world's candidate funding keys, by opening role. */
+	candidateKeys: ByOpeningRole<Buffer>;
+	/** The splice initiator and acceptor. */
+	initiator: WorldSide;
+	acceptor: WorldSide;
+	/** Both proposals, initiator first, each side asked once. */
+	pair(): Promise<[Buffer, Buffer]>;
 }
+
+/** A plan world's parent funding. */
+export interface WorldParent {
+	tx: proof.MsgTx;
+	index: number;
+	value: bigint;
+	/** Its funding keys by opening role. */
+	keys: ByOpeningRole<Buffer>;
+	/** To bitcoin: the asset parent's funding root. */
+	root?: Buffer;
+}
+
+/** A plan world's plain parent and candidate funding keys, by opening role. */
+const PARENT_KEYS = { opener: pub(61), acceptor: pub(62) };
+const CANDIDATE_KEYS = { opener: pub(63), acceptor: pub(64) };
+/** The opened channel's funding key bytes: the opener's pub(41), the acceptor's pub(42). */
+const OPENED_KEYS = [41, 42];
+/** 100 sats a unit, in units per BTC. */
+const HUNDRED: rfq.FixedPoint = { coefficient: 1_000_000n, scale: 0 };
+
+/**
+ * A plain parent paying the engine's funding script of `PARENT_KEYS`: BIP
+ * 86 of their aggregate, as the engine builds it without a root.
+ */
+const plainParent = (value: bigint): WorldParent => ({
+	tx: coinTx(
+		bip86(
+			normalized(
+				scripts().createTaprootFundingScript(
+					PARENT_KEYS.opener,
+					PARENT_KEYS.acceptor,
+					undefined,
+					Buffer.alloc(32)
+				).internalKey
+			)
+		),
+		value
+	),
+	index: 0,
+	value,
+	keys: PARENT_KEYS
+});
+
+let opened: ReturnType<typeof openingFixture> | undefined;
+/**
+ * SF's single-issuance opening, generation 5 and confirmed, its funding
+ * key the engine's own: made once per process, each world taking two fresh
+ * devices of it. Its exits need the engine's payout revocation keys.
+ */
+export const openedChannel = (): ReturnType<typeof openingFixture> =>
+	(opened ??= openingFixture(
+		{
+			fundingInternalKey: fundingInternal(OPENED_KEYS),
+			fundingValue: 100_000n,
+			payoutRevocationKey: (holder) => pub(53 + holder),
+			delayedPayoutKey: (holder, payoutKey, assetId, channelId, fundingTxid) =>
+				delayedAssetPayout(
+					{
+						channelId,
+						stateNumber: '0',
+						fundingTxid,
+						fundingOutputIndex: 0,
+						revocationPubkey: pub(53 + holder)
+					},
+					assetId,
+					payoutKey
+				).scriptKey
+		},
+		true
+	));
+type OpenedDevice = Awaited<
+	ReturnType<Awaited<ReturnType<typeof openingFixture>>['device']>
+>;
+
+/** A side over an opened device's own store, wallet and ring. */
+const openedSide = (device: OpenedDevice): ConversionSide => {
+	const clock = { now: NOW };
+	const errors: unknown[] = [];
+	const book = new lightning.QuoteBook(device.store, {
+		now: (): bigint => clock.now
+	});
+	const host = new DualConversionHost(
+		device.store,
+		{ feerateMarginPerKw: 250 },
+		(error) => errors.push(error)
+	);
+	const node = {
+		listChannels: (): unknown[] => [],
+		getAuxiliaryChannelInfo: (): undefined => undefined
+	} as unknown as IAssetNode;
+	host.link({ quotes: book, node: () => node, now: () => clock.now });
+	return {
+		backend: undefined as never,
+		store: device.store,
+		book,
+		host,
+		wallet: device.wallet,
+		clock,
+		errors,
+		rows: [],
+		records: [],
+		conversionRows: (): Record<string, string> =>
+			device.store.transaction((tx) =>
+				Object.fromEntries(
+					tx.keys('dual-conversion/').map((key) => [key, tx.get(key)!])
+				)
+			),
+		ledger: (): never => {
+			throw Error('an opened world keeps its own ledger');
+		}
+	};
+};
 
 /** A conversion both hosts verified, ready to propose. */
 export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 	const coin = await mintedCoin();
 	const takerRole = o.takerRole ?? 'opener';
 	const attempt = Buffer.alloc(32, o.attempt ?? 0xa1);
+	const channel = o.plan && !o.toAsset ? await openedChannel() : undefined;
+	const facts = parentFacts({
+		...(channel && {
+			parentValueSats: '100000',
+			balanceMsat: { opener: '60000000', acceptor: '40000000' }
+		}),
+		// An asset candidate holds at most 83 HTLCs a side, which the
+		// engine's record limits check: CF's 483 suit a plain one only.
+		...(o.plan &&
+			o.toAsset && { maxAcceptedHtlcs: { opener: 30, acceptor: 40 } }),
+		...o.facts
+	});
+	const parent: WorldParent = channel
+		? {
+				tx: channel.result.transaction,
+				index: 0,
+				value: 100_000n,
+				keys: { opener: pub(OPENED_KEYS[0]), acceptor: pub(OPENED_KEYS[1]) },
+				root: channel.result.fundingRoot
+			}
+		: plainParent(BigInt(facts.parentValueSats));
+	const parentTxid = Buffer.from(proof.txid(parent.tx))
+		.reverse()
+		.toString('hex');
 	const quote = {
 		toAsset: o.toAsset,
 		feeratePerKw: o.feeratePerKw ?? 1_000,
-		...(o.toAsset && { asset: { assetId: coin.assetId }, rate: DEAR })
+		...(o.toAsset && { asset: { assetId: coin.assetId }, rate: DEAR }),
+		...(channel && {
+			channelId: channel.attempt,
+			asset: { assetId: channel.idA },
+			rate: o.rate ?? HUNDRED
+		})
 	};
+	// The opened channel's devices: the opener's is the opening's initiator,
+	// whose node key is pub(21), the acceptor's pub(22).
+	const nodeKey = (side: 'taker' | 'giver'): Buffer =>
+		channel
+			? pub((side === 'taker') === (takerRole === 'opener') ? 21 : 22)
+			: side === 'taker'
+				? TAKER
+				: GIVER;
+	/** The terms, once the starter built them: the sides read them after. */
+	const agreed = {} as { terms: IAssetConversionTerms };
+	let giverFunding: FakeFunding | undefined;
 	const make = async (
 		side: 'taker' | 'giver',
 		ring: TestKeys
 	): Promise<WorldSide> => {
-		const made = await conversionSide({ attached: false });
+		const opener = (side === 'taker') === (takerRole === 'opener');
+		const device = channel && (await channel.device(opener ? 0 : 1, 5));
+		if (device) await device.importConfirmed();
+		const made = device
+			? openedSide(device)
+			: await conversionSide({ attached: false });
 		const funding = fakeFunding(
 			side === 'giver' ? (o.coins ?? defaultCoins(o.toAsset)) : []
 		);
+		if (side === 'giver') giverFunding = funding;
 		const wallet = made.wallet as unknown as Record<string, unknown>;
-		wallet.keys = ring;
+		if (!device) wallet.keys = ring;
 		wallet.anchor = funding.anchor;
-		wallet.chain = {
-			getTransaction: async (txid: string): Promise<proof.MsgTx> => {
-				const found = funding.coins.find((c) =>
-					c.outpoint.startsWith(txid + ':')
-				);
-				if (!found) throw Error('no such transaction');
-				return funding.transactions.get(txid) ?? found.tx;
-			}
+		const getTransaction = async (txid: string): Promise<proof.MsgTx> => {
+			const found = funding.coins.find((c) =>
+				c.outpoint.startsWith(txid + ':')
+			);
+			if (!found) throw Error('no such transaction');
+			return funding.transactions.get(txid) ?? found.tx;
 		};
-		// The store's own listing, so reservations show in it.
-		delete (made.wallet.stores.assets as { listAssets?: unknown }).listAssets;
+		if (!o.plan) wallet.chain = { getTransaction };
+		else {
+			// What T0 asks of the chain: the parent, the giver's coins and,
+			// to an asset, the minted coin's anchor are unspent.
+			const chain = (device?.wallet.chain ?? {}) as Record<string, unknown>;
+			const before = device?.wallet.chain.isAnchorUnspent.bind(
+				device.wallet.chain
+			);
+			Object.assign(chain, {
+				getTransaction,
+				isAnchorUnspent: async (
+					op: asset.OutPoint,
+					script: Buffer
+				): Promise<boolean> => {
+					const at = point(op);
+					const own = giverFunding?.coins.find((c) => c.outpoint === at);
+					if (own) return own.script.equals(script);
+					if (at === parentTxid + ':' + parent.index)
+						return parent.tx.txOut[parent.index].pkScript.equals(script);
+					return before
+						? before(op, script)
+						: coin.verification.isAnchorUnspent(op, script);
+				}
+			});
+			wallet.chain = chain;
+			if (!device)
+				wallet.freighter = {
+					verifierContext: (): lightning.DualFundingVerification['context'] =>
+						coin.verification.context
+				};
+		}
+		if (!device)
+			// The store's own listing, so reservations show in it.
+			delete (made.wallet.stores.assets as { listAssets?: unknown }).listAssets;
 		const ctx = termsContext({
-			peer: side === 'taker' ? GIVER_HEX : TAKER_HEX,
+			channelId: channel?.attempt ?? termsContext().channelId,
+			peer: hex(nodeKey(side === 'taker' ? 'giver' : 'taker')),
 			attempt: Buffer.from(attempt),
-			isOpener: (side === 'taker') === (takerRole === 'opener'),
+			isOpener: opener,
 			isInitiator: (side === 'giver') === (o.giverInitiates === true),
 			direction: o.toAsset ? 'to-asset' : 'to-plain',
 			parent: {
-				txid: termsContext().parent.txid,
-				outputIndex: 1,
-				stateNumber: '7',
+				txid: o.plan ? parentTxid : termsContext().parent.txid,
+				outputIndex: o.plan ? parent.index : 1,
+				stateNumber: channel ? '0' : '7',
 				type: o.toAsset ? 'plain' : 'asset',
 				channelType: '00'
 			},
-			facts: parentFacts(o.facts)
+			facts
 		});
 		const { facts: _facts, ...engine } = ctx;
+		const copy = (): IAssetConversionContext => ({
+			...engine,
+			attempt: Buffer.from(engine.attempt),
+			parent: { ...engine.parent }
+		});
+		const order = <V>(p: ByOpeningRole<V>): [V, V] =>
+			engine.isInitiator === engine.isOpener
+				? [p.opener, p.acceptor]
+				: [p.acceptor, p.opener];
+		const bitcoin = (): IAssetConversionBitcoin => ({
+			fundingKeys: order(CANDIDATE_KEYS).map((k) => Buffer.from(k)) as [
+				Buffer,
+				Buffer
+			],
+			lockTime: 0,
+			minimumDepth: agreed.terms.lockDepth,
+			feeratePerKw: agreed.terms.fees.feeratePerKw,
+			parent: {
+				type: o.toAsset ? 'plain' : 'asset',
+				channelType: '00',
+				valueSats: parent.value,
+				fundingKeys: order(parent.keys).map((k) => Buffer.from(k)) as [
+					Buffer,
+					Buffer
+				],
+				...(parent.root && { root: Buffer.from(parent.root) })
+			},
+			candidate: {
+				type: o.toAsset ? 'asset' : 'plain',
+				channelType: agreed.terms.targetType,
+				maxAcceptedHtlcs: order(agreed.terms.candidate.maxAcceptedHtlcs),
+				dustLimitSats: order(agreed.terms.candidate.dustLimitSats).map(
+					BigInt
+				) as [bigint, bigint]
+			}
+		});
+		const copies = (pair: AssetOpenPair<Buffer>): [Buffer, Buffer] => [
+			Buffer.from(pair[0]),
+			Buffer.from(pair[1])
+		];
 		const world = Object.assign(made, {
 			ctx: engine,
 			terms: ctx,
-			ring,
+			ring: device ? (device.wallet.keys as unknown as TestKeys) : ring,
 			funding,
 			propose: async (): Promise<Buffer> =>
 				made.host.proposeConversion(
-					{
-						...engine,
-						attempt: Buffer.from(engine.attempt),
-						parent: { ...engine.parent }
-					},
-					JSON.parse(JSON.stringify(terms)) as IAssetConversionTerms
+					copy(),
+					JSON.parse(JSON.stringify(agreed.terms)) as IAssetConversionTerms
 				),
 			reserved: async (): Promise<{ coins: string[]; units: string[] }> => {
 				const tag = conversionReservation(attempt.toString('hex'));
@@ -480,15 +759,34 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 						.filter((r) => r.reservedBy === tag)
 						.map((r) => r.anchorOutPoint)
 				};
-			}
+			},
+			bitcoin,
+			describe: (
+				pair: AssetOpenPair<Buffer>
+			): Promise<IAssetConversionDescription> =>
+				made.host.describeConversion(copy(), copies(pair), bitcoin()),
+			prepare: (
+				pair: AssetOpenPair<Buffer>,
+				layoutDigest: Buffer
+			): Promise<IAssetConversionPlan> =>
+				made.host.prepareConversion(
+					copy(),
+					copies(pair),
+					bitcoin(),
+					Buffer.from(layoutDigest)
+				)
 		}) as WorldSide;
-		await made.host.attach(made.wallet);
+		await made.host.attach(made.wallet, undefined, {
+			fetchProvenance: async (): Promise<never> => {
+				throw Error('History must be supplied by the contributing wallet');
+			}
+		});
 		return world;
 	};
 	const taker = await make('taker', new TestKeys(Buffer.alloc(32, 21)));
 	const giver = await make('giver', new TestKeys(Buffer.from(coin.seed)));
-	taker.book.put(conversionAccepted(GIVER, quote), 'peer');
-	giver.book.put(conversionAccepted(TAKER, quote), 'local');
+	taker.book.put(conversionAccepted(nodeKey('giver'), quote), 'peer');
+	giver.book.put(conversionAccepted(nodeKey('taker'), quote), 'local');
 	if (o.toAsset && !o.noUnits) {
 		await giver.wallet.stores.assets.putAsset({ ...coin.record });
 		await giver.wallet.stores.proofs.putProofFile(
@@ -498,7 +796,7 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			coin.record.anchorOutPoint
 		);
 	}
-	if (!o.toAsset) {
+	if (!o.toAsset && !channel) {
 		taker.ledger(takerRole === 'opener', [
 			{ assetId: ASSET, local: 500_000n, peer: 100_000n }
 		]);
@@ -508,12 +806,13 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 	}
 	const starter = o.giverInitiates ? giver : taker;
 	const { attempt: _attempt, ...start } = starter.terms;
-	const terms = await starter.host.conversionTerms(
+	agreed.terms = await starter.host.conversionTerms(
 		start as Omit<IAssetConversionTermsContext, 'attempt'>,
 		{
 			reference: conversionRequest(quote).id
 		}
 	);
+	const { terms } = agreed;
 	const digest = conversionTermsDigest(JSON.stringify(terms));
 	for (const side of o.giverInitiates ? [giver] : [taker, giver])
 		if (!(await side.host.verifyConversionTerms(side.terms, terms, digest)))
@@ -521,6 +820,34 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 				'the world could not verify its terms: ' +
 					String((side.errors[side.errors.length - 1] as Error)?.message)
 			);
+	if (o.giverInitiates && o.plan) {
+		// The record and terms the taker's verify writes, which it refuses
+		// to write for a start it did not make.
+		const id = attempt.toString('hex');
+		taker.store.transaction((tx) => {
+			tx.put(
+				conversionAttemptKey(id),
+				JSON.stringify({
+					version: 1,
+					attempt: id,
+					channelId: taker.ctx.channelId,
+					peer: taker.ctx.peer,
+					isInitiator: taker.ctx.isInitiator,
+					isOpener: taker.ctx.isOpener,
+					direction: conversionDirection(taker.ctx.direction),
+					parent: taker.ctx.parent,
+					state: 'verified',
+					reference: agreed.terms.agreement.reference,
+					termsDigest: digest.toString('hex'),
+					role: 'taker'
+				})
+			);
+			tx.put(conversionTermsKey(id), JSON.stringify(terms));
+		});
+	}
+	const initiator = giver.ctx.isInitiator ? giver : taker;
+	const acceptor = initiator === giver ? taker : giver;
+	let proposals: Promise<[Buffer, Buffer]> | undefined;
 	return {
 		toAsset: o.toAsset,
 		attempt,
@@ -528,7 +855,16 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 		terms,
 		giver,
 		taker,
-		minted: coin
+		minted: coin,
+		parent,
+		candidateKeys: CANDIDATE_KEYS,
+		initiator,
+		acceptor,
+		pair: (): Promise<[Buffer, Buffer]> =>
+			(proposals ??= (async (): Promise<[Buffer, Buffer]> => [
+				await initiator.propose(),
+				await acceptor.propose()
+			])())
 	};
 };
 

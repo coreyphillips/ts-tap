@@ -9,7 +9,7 @@ import {
 	tapsend
 } from '../../../src';
 import { groupedFundingFixture } from '../../../tests/unit/dual_grouped_funding_fixture';
-import { pub } from '../../../tests/unit/dual_funding_fixtures';
+import { fixture, pub } from '../../../tests/unit/dual_funding_fixtures';
 import { hostLock } from '../../../tests/unit/tapgarden_fixtures';
 import {
 	bytes,
@@ -25,21 +25,33 @@ import {
 } from '../src/lightning-dual-funding-data';
 import type { AssetLightningWallet } from '../src/lightning-service';
 
-export async function openingFixture(exitProfile?: {
-	fundingInternalKey: Buffer;
-	fundingValue?: bigint;
-	delayedPayoutKey?(
-		holder: number,
-		payoutKey: Buffer,
-		assetId: Buffer,
-		channelId: string,
-		fundingTxid: string
-	): Buffer;
-	trees(
-		holder: number,
-		index: number
-	): Pick<tapsend.Allocation, 'internalKey' | 'nonAssetLeaves'>;
-}) {
+/**
+ * A confirmed dual-funded opening of two devices: GFX's two issuances of
+ * one group by default, or with `single` FX's one issuance (410 units the
+ * initiator's, 250 the acceptor's), the form a conversion converts (#2151
+ * T2b). `exitProfile` gives the funding output's key and value and each
+ * exit's trees; with `payoutRevocationKey` each holder's exit keeps that
+ * key, as a generation 5 opening's does.
+ */
+export async function openingFixture(
+	exitProfile?: {
+		fundingInternalKey: Buffer;
+		fundingValue?: bigint;
+		delayedPayoutKey?(
+			holder: number,
+			payoutKey: Buffer,
+			assetId: Buffer,
+			channelId: string,
+			fundingTxid: string
+		): Buffer;
+		payoutRevocationKey?(holder: number): Buffer;
+		trees?(
+			holder: number,
+			index: number
+		): Pick<tapsend.Allocation, 'internalKey' | 'nonAssetLeaves'>;
+	},
+	single = false
+) {
 	const {
 		request: initial,
 		owners,
@@ -49,7 +61,14 @@ export async function openingFixture(exitProfile?: {
 		idA,
 		idB,
 		group
-	} = await groupedFundingFixture(exitProfile?.fundingValue);
+	} = single
+		? // FX's one issuance, ungrouped: no group key (read as absent below).
+			((await (async (): Promise<unknown> => {
+				const fx = await fixture();
+				const id = fx.request.balances[0].assetId;
+				return { ...fx, idA: id, idB: id, group: undefined };
+			})()) as unknown as Awaited<ReturnType<typeof groupedFundingFixture>>)
+		: await groupedFundingFixture(exitProfile?.fundingValue);
 	const descriptors = await Promise.all(
 		owners.map(async (keyring) => ({
 			joint: tapgarden.keyRecord(await keyring.deriveNextKey(212)),
@@ -131,7 +150,7 @@ export async function openingFixture(exitProfile?: {
 			owner,
 			jointKey: hex(ownedScript(descriptors[i].joint).subarray(1)),
 			payoutKey: hex(ownedScript(descriptors[i].payout)),
-			group: hex(group),
+			...(group && { group: hex(group) }),
 			assets: [
 				{ id: hex(i === 0 ? idA : idB), units: i === 0 ? '410' : '250' }
 			],
@@ -188,7 +207,7 @@ export async function openingFixture(exitProfile?: {
 					outputIndex: index,
 					btcAmount: exitProfile ? 550n : 400n,
 					internalKey: pub(50 + index),
-					...exitProfile?.trees(holder, index),
+					...exitProfile?.trees?.(holder, index),
 					sortTaprootKeyBytes: pub(50 + index).subarray(1),
 					genScriptKey: (assetId) => {
 						const payoutKey = ownedScript(descriptors[owner].payout);
@@ -229,6 +248,9 @@ export async function openingFixture(exitProfile?: {
 			const leaf = (l: typeof commitment.auxLeaves.localAuxLeaf) =>
 				l && { script: hex(l.script), leafVersion: l.leafVersion };
 			return {
+				...(exitProfile?.payoutRevocationKey && {
+					payoutRevocationKey: hex(exitProfile.payoutRevocationKey(holder))
+				}),
 				toLocal: leaf(commitment.auxLeaves.localAuxLeaf),
 				toRemote: leaf(commitment.auxLeaves.remoteAuxLeaf),
 				proofs: hex(tapchannelmsg.encodeCommitment(commitment))
@@ -309,7 +331,7 @@ export async function openingFixture(exitProfile?: {
 					type: tip.genesis.type,
 					amount: String(tip.amount),
 					asset: hex(asset.encodeAsset(tip)),
-					groupKey: hex(group),
+					...(group && { groupKey: hex(group) }),
 					watchOnly: funding,
 					...(!funding && {
 						scriptKeyDescriptor: descriptors[i].changeScript,

@@ -1514,10 +1514,17 @@ write. A quote starts one attempt, and only its taker may start it. A
 declined verify writes nothing, and says why to `onError` with
 `ERR_BEIGNET_LN_CONVERSION_REFUSED`; the engine's end of that attempt then
 writes nothing either. It also implements `proposeConversion`, each side's
-half of the funding. The engine converts a channel only for a host with
-every conversion member, so with the option on the node runs as without it.
-It is not for apps yet: payments over a converted channel need a later
-version.
+half of the funding; `describeConversion`, the layout both sides describe
+alike from the two halves, the terms and the engine's facts (to bitcoin
+from this wallet's own ledger at the parent's state, for a channel opened
+at wallet generation 5 only); and `prepareConversion`, the funding plan over
+that layout, which verifies the histories with the start's
+`fetchProvenance` and `groupProofResolver`, signs only what this side
+proposed while the giver's units are still reserved, and gives its consent,
+authorizations and unsigned transaction once each, the same again if asked
+again. The engine converts a channel only for a host with every conversion
+member, so with the option on the node runs as without it. It is not for
+apps yet: payments over a converted channel need a later version.
 
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
