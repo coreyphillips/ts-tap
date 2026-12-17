@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { createHash } from 'crypto';
 import { lightning, TapError } from 'ts-tap';
 import * as native from 'beignet/lightning';
 import * as entry from '../src/lightning';
@@ -456,7 +457,9 @@ describe('the asset Lightning host', () => {
 	const CONVERSION_KEYS = [
 		'abandonConversion',
 		'assetConversionVersion',
-		'conversionFeerateMarginPerKw'
+		'conversionFeerateMarginPerKw',
+		'conversionTerms',
+		'verifyConversionTerms'
 	];
 	const PAYMENTS_KEYS = ['assetSplicePaymentsVersion', 'checkAssetUpdate'];
 	const V1 =
@@ -509,6 +512,40 @@ describe('the asset Lightning host', () => {
 		},
 		direction: 'to-asset'
 	});
+	/** The terms context of `conversionContext`: the parent's facts beside it. */
+	const termsContext = (
+		attempt = CONVERSION_ATTEMPT
+	): ReturnType<typeof conversionContext> & {
+		facts: {
+			targetType: string;
+			dustLimitSats: { opener: string; acceptor: string };
+			maxAcceptedHtlcs: { opener: number; acceptor: number };
+			commitmentFeeratePerKw: number;
+			parentValueSats: string;
+			balanceMsat: { opener: string; acceptor: string };
+		};
+	} => ({
+		...conversionContext(attempt),
+		facts: {
+			targetType: '00',
+			dustLimitSats: { opener: '354', acceptor: '354' },
+			maxAcceptedHtlcs: { opener: 483, acceptor: 483 },
+			commitmentFeeratePerKw: 253,
+			parentValueSats: '1000000',
+			balanceMsat: { opener: '600000000', acceptor: '400000000' }
+		}
+	});
+	/** Terms that name a quote no book holds, with their own digest. */
+	const unquotedTerms = (): { terms: never; digest: Buffer } => {
+		const terms = { agreement: { reference: '31'.repeat(32) } };
+		return {
+			terms: terms as never,
+			digest: createHash('sha256')
+				.update('beignet/asset-conversion/terms/v1\0')
+				.update(JSON.stringify(terms))
+				.digest()
+		};
+	};
 	/** The rows under `dual-conversion/`, by their key in the backend. */
 	const conversionRows = (backend: FakeBackend): Record<string, string> =>
 		Object.fromEntries(
@@ -604,13 +641,15 @@ describe('the asset Lightning host', () => {
 				const backend = fakeBackend();
 				const store = entry.lightningStore(backend, 'tap/ln/');
 				const assetConversion: { feerateMarginPerKw?: number } = { ...asked };
+				const said: unknown[] = [];
 				const host = spliceHost(
 					{
 						assetSpliceRecovery: true,
 						...(payments && { assetSplicePayments: true }),
 						assetConversion
 					},
-					store
+					store,
+					(error) => said.push(error)
 				);
 				expect(memberKeys(host)).to.deep.equal(
 					[
@@ -648,6 +687,29 @@ describe('the asset Lightning host', () => {
 					reason: 'before the start'
 				});
 				expect(conversionRows(backend)[marker]).to.equal('{"version":1}');
+				// The terms members reach the host, and decline before a start:
+				// nothing is linked to a wallet yet.
+				const { attempt: _attempt, ...start } = termsContext();
+				const reference = { reference: Buffer.alloc(32, 0x31) };
+				const unquoted = unquotedTerms();
+				expect(
+					await rejection(hook.conversionTerms!(start, reference))
+				).to.equal('ERR_BEIGNET_LN_NOT_READY');
+				expect(
+					await hook.verifyConversionTerms!(
+						termsContext(Buffer.alloc(32, 0xc3)),
+						unquoted.terms,
+						unquoted.digest
+					)
+				).to.equal(false);
+				expect(
+					said.map((e) => [
+						(e as TapError).code,
+						((e as TapError).cause as TapError | undefined)?.code
+					])
+				).to.deep.equal([
+					['ERR_BEIGNET_LN_CONVERSION_REFUSED', 'ERR_BEIGNET_LN_NOT_READY']
+				]);
 
 				host.attachment.bind(fakeNode());
 				const r = releasing();
@@ -663,6 +725,24 @@ describe('the asset Lightning host', () => {
 					'funding dual-conversion/' + id,
 					'assets dual-conversion/' + id
 				]);
+				expect(Object.keys(conversionRows(backend))).to.deep.equal([record]);
+				// Started, they reach the book: no quote of the peer is named.
+				const noQuote =
+					'Asset conversion names no conversion quote of this peer';
+				expect(
+					await rejection(hook.conversionTerms!(start, reference))
+				).to.equal('ERR_BEIGNET_LN_CONVERSION_REFUSED');
+				expect(
+					await hook.verifyConversionTerms!(
+						termsContext(Buffer.alloc(32, 0xc4)),
+						unquoted.terms,
+						unquoted.digest
+					)
+				).to.equal(false);
+				expect((said[said.length - 1] as Error).message).to.equal(
+					'ERR_BEIGNET_LN_CONVERSION_REFUSED: ' + noQuote
+				);
+				expect(said).to.have.length(2);
 				expect(Object.keys(conversionRows(backend))).to.deep.equal([record]);
 
 				// Closed, an abandon is answered from the store alone again.
@@ -777,7 +857,7 @@ describe('the asset Lightning host', () => {
 		}
 	});
 
-	it('C3: hands the engine abandonConversion and no other of its conversion members', function (this: Mocha.Context): void {
+	it('C3: hands the engine conversionTerms, verifyConversionTerms and abandonConversion, and no other of its conversion members', function (this: Mocha.Context): void {
 		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
 		for (const payments of [false, true]) {
 			const hook = spliceHost({
@@ -786,6 +866,8 @@ describe('the asset Lightning host', () => {
 				assetConversion: {}
 			}).attachment.auxiliaryChannels.dualFunding!;
 			expect(CONVERSION_MEMBERS.filter((name) => name in hook)).to.deep.equal([
+				'conversionTerms',
+				'verifyConversionTerms',
 				'abandonConversion'
 			]);
 		}
