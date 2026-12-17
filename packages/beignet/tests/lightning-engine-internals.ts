@@ -93,6 +93,51 @@ export interface Internals {
 			feeratePerKw: number
 		): string | null;
 	};
+	/**
+	 * The engine's conversion layout: its map of a host's description, its
+	 * checks, digests and frozen-candidate check. Undefined before 0.47.0.
+	 */
+	layout?: {
+		describedConversionLayout(
+			base: Record<string, unknown>,
+			relativeSatoshis: readonly [bigint, bigint],
+			description: unknown
+		): Record<string, unknown>;
+		checkConversionLayout(
+			layout: Record<string, unknown>,
+			expectation: {
+				terms: unknown;
+				isInitiator: boolean;
+				isOpener: boolean;
+				parentValueSats: bigint;
+				relativeSatoshis: readonly [bigint, bigint];
+			}
+		): void;
+		assetConversionLayoutDigest(layout: Record<string, unknown>): Buffer;
+		assetConversionAgreementDigest(
+			layoutDigest: Buffer,
+			planDigest: Buffer
+		): Buffer;
+		verifyConversionCandidate(
+			layout: Record<string, unknown>,
+			acknowledged: {
+				layoutDigest: Buffer;
+				agreement: Buffer;
+				planDigest: Buffer;
+			},
+			isInitiator: boolean,
+			frozen: unknown,
+			funding: Record<string, unknown>,
+			authorizations: readonly [Buffer, Buffer]
+		): { finalDigest: Buffer; proofDigest: Buffer };
+	};
+	/** The engine's splice_init and splice_ack codec: undefined on an engine without it. */
+	spliceMessages?: {
+		encodeSpliceMessage(message: Record<string, unknown>): Buffer;
+		encodeSpliceAckMessage(message: Record<string, unknown>): Buffer;
+	};
+	/** The regtest chain hash a layout names: undefined on an engine without it. */
+	chainHashes?: { REGTEST_CHAIN_HASH: Buffer };
 	check: (this: { request(): unknown }, host: unknown) => void;
 	refused: new (...args: never[]) => Error;
 	/**
@@ -146,6 +191,12 @@ export const internals = (): Internals | undefined => {
 			'script/funding-taproot.js'
 		);
 		const fees = optional<Internals['fees']>('interactive-tx/validation.js');
+		const layout = optional<Internals['layout']>(
+			'channel/asset-conversion-layout.js'
+		);
+		const spliceMessages =
+			optional<Internals['spliceMessages']>('message/splice.js');
+		const chainHashes = optional<Internals['chainHashes']>('chain/hashes.js');
 		const startTexts = (
 			conversion as { ASSET_CONVERSION_START_TEXTS?: Record<string, string> }
 		).ASSET_CONVERSION_START_TEXTS;
@@ -219,6 +270,17 @@ export const internals = (): Internals | undefined => {
 					? fundingScript
 					: undefined,
 			fees: typeof fees?.checkFeeSufficiency === 'function' ? fees : undefined,
+			layout:
+				typeof layout?.verifyConversionCandidate === 'function'
+					? layout
+					: undefined,
+			spliceMessages:
+				typeof spliceMessages?.encodeSpliceAckMessage === 'function'
+					? spliceMessages
+					: undefined,
+			chainHashes: Buffer.isBuffer(chainHashes?.REGTEST_CHAIN_HASH)
+				? chainHashes
+				: undefined,
 			check,
 			refused: batch.AssetUpdateRefused,
 			node: (

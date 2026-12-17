@@ -459,6 +459,8 @@ describe('the asset Lightning host', () => {
 		'assetConversionVersion',
 		'conversionFeerateMarginPerKw',
 		'conversionTerms',
+		'describeConversion',
+		'prepareConversion',
 		'proposeConversion',
 		'verifyConversionTerms'
 	];
@@ -711,11 +713,31 @@ describe('the asset Lightning host', () => {
 				).to.deep.equal([
 					['ERR_BEIGNET_LN_CONVERSION_REFUSED', 'ERR_BEIGNET_LN_NOT_READY']
 				]);
-				// The proposal reaches the host too, and declines NotReady,
-				// unsaid, before a start.
+				// The proposal and the layout members reach the host too, and
+				// decline NotReady, unsaid, before a start.
 				expect(
 					await rejection(
 						hook.proposeConversion!(conversionContext(), unquoted.terms)
+					)
+				).to.equal('ERR_BEIGNET_LN_NOT_READY');
+				const proposals = [Buffer.from('{}'), Buffer.from('{}')] as const;
+				expect(
+					await rejection(
+						hook.describeConversion!(
+							conversionContext(),
+							proposals,
+							{} as never
+						)
+					)
+				).to.equal('ERR_BEIGNET_LN_NOT_READY');
+				expect(
+					await rejection(
+						hook.prepareConversion!(
+							conversionContext(),
+							proposals,
+							{} as never,
+							Buffer.alloc(32)
+						)
 					)
 				).to.equal('ERR_BEIGNET_LN_NOT_READY');
 				expect(said).to.have.length(1);
@@ -766,6 +788,30 @@ describe('the asset Lightning host', () => {
 					'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion context differs from its record'
 				);
 				expect(said).to.have.length(3);
+				// And so are a description and a plan of it.
+				for (const call of [
+					(): Promise<unknown> =>
+						hook.describeConversion!(
+							conversionContext(Buffer.alloc(32, 0xc5)),
+							proposals,
+							{} as never
+						),
+					(): Promise<unknown> =>
+						hook.prepareConversion!(
+							conversionContext(Buffer.alloc(32, 0xc5)),
+							proposals,
+							{} as never,
+							Buffer.alloc(32)
+						)
+				]) {
+					expect(await rejection(call())).to.equal(
+						'ERR_BEIGNET_LN_CONVERSION_REFUSED'
+					);
+					expect((said[said.length - 1] as Error).message).to.equal(
+						'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion context differs from its record'
+					);
+				}
+				expect(said).to.have.length(5);
 				expect(Object.keys(conversionRows(backend))).to.deep.equal([record]);
 
 				// Closed, an abandon is answered from the store alone again.
@@ -880,7 +926,7 @@ describe('the asset Lightning host', () => {
 		}
 	});
 
-	it('C3: hands the engine conversionTerms, verifyConversionTerms, abandonConversion and proposeConversion, and no other of its conversion members', function (this: Mocha.Context): void {
+	it('C3: hands the engine conversionTerms, verifyConversionTerms, abandonConversion, proposeConversion, describeConversion and prepareConversion, and no other of its conversion members', function (this: Mocha.Context): void {
 		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
 		for (const payments of [false, true]) {
 			const hook = spliceHost({
@@ -892,7 +938,9 @@ describe('the asset Lightning host', () => {
 				'conversionTerms',
 				'verifyConversionTerms',
 				'abandonConversion',
-				'proposeConversion'
+				'proposeConversion',
+				'describeConversion',
+				'prepareConversion'
 			]);
 		}
 	});
