@@ -1,13 +1,10 @@
 import { keys, lightning, proof, tapgarden } from 'ts-tap';
-import type { FinalOpeningFunding } from './lightning-dual-funding';
+import { claimEra, openingChannels } from './lightning-asset-era';
 import {
 	hex,
 	ownedScript,
 	point,
-	unbytes,
-	unpack,
-	type LocalPlan,
-	type Proposal
+	unbytes
 } from './lightning-dual-funding-data';
 
 export const dualRecoveryPrefix = 'tap/recovery/v1/dual-opening/';
@@ -61,16 +58,22 @@ export function readDualRecoveryLocator(
 	return record;
 }
 
+/** A record of the opening, refused when this device holds none. */
+function recorded<T>(value: T | undefined): T {
+	if (value === undefined) throw Error('Missing original asset channel record');
+	return value;
+}
+
 export function originalDualRecoveryLocator(
 	tx: lightning.LightningStoreTransaction,
 	channelId: string
 ): DualRecoveryLocator | undefined {
-	const pointer = tx.get(openingPrefix + 'channel/' + channelId);
-	if (pointer === undefined) return undefined;
-	const attempt = hex(unbytes(JSON.parse(pointer)));
-	const local: LocalPlan = JSON.parse(
-		tx.get(openingPrefix + 'local/' + attempt)!
-	);
+	// Read inside this transaction and used only in it. The locator stands
+	// on whole records: a row missing is refused, never read as a value.
+	const era = claimEra((key) => tx.get(key), channelId);
+	if (era === undefined) return undefined;
+	const attempt = era.attempt;
+	const local = recorded(era.local());
 	if (local.walletGeneration !== 4 && local.walletGeneration !== 5)
 		return undefined;
 	if (
@@ -80,19 +83,13 @@ export function originalDualRecoveryLocator(
 		hex(ownedScript(local.payout)) !== local.proposal.payoutKey
 	)
 		throw Error('Incomplete dual funding recovery evidence');
-	const funding = unpack<FinalOpeningFunding>(
-		unbytes(JSON.parse(tx.get(openingPrefix + 'final/' + attempt)!))
-	);
+	const funding = recorded(era.funding());
 	const transaction = proof.decodeTx(unbytes(funding.transaction));
 	if (!transaction.txOut[funding.fundingIndex])
 		throw Error('Missing opening funding output');
 	const { pubKey, family, index } = local.payout;
 	const paired =
-		local.walletGeneration === 5
-			? unpack<[Proposal, Proposal]>(
-					unbytes(JSON.parse(tx.get(openingPrefix + 'paired/' + attempt)!))
-				)
-			: undefined;
+		local.walletGeneration === 5 ? recorded(era.participants()) : undefined;
 	const value = JSON.stringify({
 		version: 1,
 		channelId,
@@ -113,9 +110,7 @@ export function originalDualRecoveryLocator(
 export function dualRecoveryLocators(
 	tx: lightning.LightningStoreTransaction
 ): { key: string; value: string }[] {
-	const prefix = openingPrefix + 'channel/';
-	return tx.keys(prefix).flatMap((key) => {
-		const channelId = key.slice(prefix.length);
+	return openingChannels(tx).flatMap((channelId) => {
 		const locator = originalDualRecoveryLocator(tx, channelId);
 		return locator
 			? [

@@ -42,6 +42,7 @@ import {
 	type LocalPlan
 } from './lightning-dual-funding-data';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
+import { claimEra, openingAttempt, storeRows } from './lightning-asset-era';
 import { createProposal } from './lightning-dual-proposal';
 import {
 	openingExitEvidence,
@@ -824,9 +825,12 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	}
 	async retractFunding(c: IOpeningCandidate): Promise<void> {
 		this.requireFundingLifecycle(c.channelId);
-		const attempt = stored<string>(this.store, 'channel/' + c.channelId);
+		// Retracting is the opening's own step in every era: the candidate
+		// is the opening's funding, so this reads the opening by name, not
+		// the channel's current era.
+		const attempt = openingAttempt(storeRows(this.store), c.channelId);
 		if (!attempt) throw Error('No admitted dual funding for this channel');
-		this.checkedCandidate(hex(unbytes(attempt)), c);
+		this.checkedCandidate(attempt, c);
 		const hash = Transaction.fromHex(c.fundingTxHex).getId();
 		for (const r of await this.wallet.stores.assets.listAssets())
 			if (r.anchorOutPoint.startsWith(hash + ':') && !r.spentExternally)
@@ -923,10 +927,12 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 				throw Error('Ambiguous updated payout holder');
 			const { roundDigest, stateNumber, fundingTxid, fundingOutputIndex } =
 				ctx.update;
+			// The era of the claimed commitment, which a later era need not
+			// share; here both are the opening.
 			const channelId = ctx.candidate.channelId,
-				ptr = stored<string>(this.store, 'channel/' + channelId);
-			if (!ptr) throw Error('Missing original update payout device');
-			const id = hex(unbytes(ptr)),
+				era = claimEra(storeRows(this.store), channelId);
+			if (!era) throw Error('Missing original update payout device');
+			const id = era.attempt,
 				owner = payoutOwner(id);
 			this.checkedCandidate(id, ctx.candidate);
 			if (owner.walletGeneration !== 4 && owner.walletGeneration !== 5)
@@ -995,9 +1001,10 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			)
 				throw Error('Invalid retained splice payout selection');
 			const channelId = ctx.candidate.channelId;
-			const pointer = stored<string>(this.store, 'channel/' + channelId);
-			if (!pointer) throw Error('Missing original splice payout owner');
-			const openingId = hex(unbytes(pointer));
+			// As above: the claimed commitment's era.
+			const era = claimEra(storeRows(this.store), channelId);
+			if (!era) throw Error('Missing original splice payout owner');
+			const openingId = era.attempt;
 			this.checkedCandidate(openingId, ctx.candidate);
 			const owner = payoutOwner(openingId);
 			if (owner.walletGeneration !== 4 && owner.walletGeneration !== 5)

@@ -12,16 +12,13 @@ import {
 	hex,
 	ownedScript,
 	point,
-	stored,
 	unbytes,
-	unhex,
-	unpack,
-	type LocalPlan,
-	type Proposal
+	unhex
 } from './lightning-dual-funding-data';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import type { AssetLightningWallet } from './lightning-service';
 import type { AssetOpenPair, IAssetOpenExit } from './lightning-engine';
+import { assetEra, type EraParticipant } from './lightning-asset-era';
 import { loadSecuredSpliceInventory } from './lightning-dual-splice-proposal';
 import type {
 	LocalSplice,
@@ -38,16 +35,20 @@ import {
 	type ActiveSplice,
 	type SpliceInventory
 } from './lightning-dual-splice-store';
-type Exit = { local: IAssetOpenExit; remote: IAssetOpenExit };
 async function loadConfirmedSpliceFunding(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
 	ctx: WalletSpliceContext
 ) {
-	const id = hex(unbytes(stored<string>(store, 'channel/' + ctx.channelId)!));
-	const opened = <T>(name: string): T =>
-		unpack<T>(unbytes(stored<string>(store, name + '/' + id)!));
-	const original = opened<AssetOpenPair<Proposal>>('paired');
+	// checkCurrent read the era's plan before this, so a row missing here
+	// is a store fault: refused as one, never read as a value.
+	const opened = <T>(value: T | undefined): T => {
+		if (value === undefined)
+			throw Error('Missing original asset channel record');
+		return value;
+	};
+	const era = opened(assetEra(store, ctx.channelId));
+	const original: AssetOpenPair<EraParticipant> = opened(era.participants());
 	if (!spliceEvidence(store, 'active/' + ctx.channelId)) {
 		const origin = await loadOpeningSpliceParent(wallet, store, {
 			...ctx,
@@ -56,8 +57,8 @@ async function loadConfirmedSpliceFunding(
 		return {
 			...origin,
 			participants: original,
-			parentFunding: opened<FinalOpeningFunding>('final'),
-			parentExits: opened<Exit>('exits')
+			parentFunding: opened(era.funding()),
+			parentExits: opened(era.exits())
 		};
 	}
 	const head = readSpliceRecord<ActiveSplice>(store, 'active/' + ctx.channelId);
@@ -75,7 +76,7 @@ async function loadConfirmedSpliceFunding(
 		final = readSpliceRecord<FinalOpeningFunding>(store, prefix + 'final');
 	const role = local.proposal.owner,
 		me = role === 'initiator' ? 0 : 1;
-	const admitted = stored<LocalPlan>(store, 'local/' + id);
+	const admitted = era.local();
 	if (
 		!admitted ||
 		admitted.walletGeneration !== ctx.walletGeneration ||
@@ -262,7 +263,10 @@ async function loadConfirmedSpliceFunding(
 		} as lightning.DualFundingSplice,
 		parentExits,
 		parentFunding: final,
-		participants: [participants[0], participants[1]] as AssetOpenPair<Proposal>
+		participants: [
+			participants[0],
+			participants[1]
+		] as AssetOpenPair<EraParticipant>
 	};
 }
 
@@ -318,7 +322,10 @@ export async function loadWalletSpliceParent(
 	return {
 		...origin,
 		parent: { ...origin.parent, balances: amounts },
-		participants: [participants[0], participants[1]] as AssetOpenPair<Proposal>,
+		participants: [
+			participants[0],
+			participants[1]
+		] as AssetOpenPair<EraParticipant>,
 		secured
 	};
 }

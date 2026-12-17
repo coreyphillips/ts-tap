@@ -6,12 +6,11 @@ import {
 	ownedScript,
 	pack,
 	point,
-	stored,
 	unbytes,
-	unhex,
-	type LocalPlan
+	unhex
 } from './lightning-dual-funding-data';
 import type { AssetLightningWallet } from './lightning-service';
+import { assetEra } from './lightning-asset-era';
 import type {
 	LocalSplice,
 	SpliceProposal
@@ -102,9 +101,7 @@ async function verified(
 	lock(c, 'verify');
 	if (wallet.network !== 'regtest')
 		throw Error('Splice confirmation requires regtest');
-	const opened = stored<string>(store, 'channel/' + c.channelId);
-	const admission =
-		opened && stored<LocalPlan>(store, 'local/' + hex(unbytes(opened)));
+	const admission = assetEra(store, c.channelId)?.local();
 	if (
 		!admission ||
 		(admission.walletGeneration !== 4 && admission.walletGeneration !== 5)

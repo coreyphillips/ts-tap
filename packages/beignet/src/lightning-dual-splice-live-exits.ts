@@ -1,16 +1,13 @@
 import { Transaction } from 'bitcoinjs-lib';
 import { lightning, tapchannelmsg } from 'ts-tap';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
+import { assetEra } from './lightning-asset-era';
 import {
 	bytes,
 	hex,
 	pack,
 	unhex,
-	unbytes,
-	stored,
-	unpack,
-	type LocalPlan,
-	type Proposal
+	unbytes
 } from './lightning-dual-funding-data';
 import {
 	checkCurrent,
@@ -188,13 +185,13 @@ function context(
 		!v.candidate.fundingRoot?.equals(unhex(final.root))
 	)
 		throw Error('Splice holder funding root or secured layout changed');
-	const opening = hex(
-			unbytes(stored<string>(store, 'channel/' + ctx.channelId)!)
-		),
-		old = stored<LocalPlan>(store, 'local/' + opening)!,
-		ps = unpack<[Proposal, Proposal]>(
-			unbytes(stored<string>(store, 'paired/' + opening)!)
-		);
+	// checkCurrent read the era's plan above, so a row missing here is a
+	// store fault: refused as one, never read as a value.
+	const era = assetEra(store, ctx.channelId),
+		old = era?.local(),
+		ps = era?.participants();
+	if (old === undefined || ps === undefined)
+		throw Error('Missing original asset channel record');
 	const me = old.owner === 'initiator' ? 0 : 1,
 		n = loc.proposal.owner === 'initiator' ? 0 : 1;
 	const tx = Transaction.fromBuffer(unbytes(final.transaction)),

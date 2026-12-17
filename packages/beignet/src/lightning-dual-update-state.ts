@@ -5,13 +5,15 @@ import {
 	hex,
 	unhex,
 	unbytes,
-	unpack,
-	stored,
-	ownedScript,
-	type LocalPlan,
-	type Proposal
+	ownedScript
 } from './lightning-dual-funding-data';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
+import {
+	assetEra,
+	type AssetEra,
+	type EraLocal,
+	type EraParticipant
+} from './lightning-asset-era';
 import type { WalletSpliceExitReceipt } from './lightning-dual-splice-exits';
 import {
 	readSpliceRecord,
@@ -72,30 +74,25 @@ export const updateKey = (
 	'/';
 const fundingPoint = (f: FinalOpeningFunding) =>
 	Transaction.fromBuffer(unbytes(f.transaction)).getId() + ':' + f.fundingIndex;
-function opening<T>(s: lightning.LightningStore, field: string): T {
-	const x = stored<string>(s, field);
-	if (!x) throw Error('Missing original asset channel record');
-	return unpack<T>(unbytes(x));
+/** A record of the era, refused when this device holds none. */
+function record<T>(value: T | undefined): T {
+	if (value === undefined) throw Error('Missing original asset channel record');
+	return value;
 }
-/** A channel's original opening on this device: its attempt and this side's plan. */
-export interface UpdateOpening {
-	attempt: string;
-	local: LocalPlan;
+/** A channel's current asset era on this device, with this side's plan of it. */
+export interface EnrolledEra {
+	era: AssetEra;
+	local: EraLocal;
 }
-/** The opening of `channelId` this device enrolled, read from its pointer. */
-export function openingOf(
-	store: lightning.LightningStore,
-	channelId: string
-): UpdateOpening {
-	const pointer = stored<string>(store, 'channel/' + channelId);
-	if (!pointer) throw Error('Missing original opening');
-	const attempt = hex(unbytes(pointer)),
-		local = stored<LocalPlan>(store, 'local/' + attempt);
+/** The era `assetEra` read for a channel, as this device enrolled in it. */
+export function enrolledEra(era: AssetEra | undefined): EnrolledEra {
+	if (!era) throw Error('Missing original opening');
+	const local = era.local();
 	if (!local)
 		throw Error(
 			'Update requires the original enrolled device and channel role'
 		);
-	return { attempt, local };
+	return { era, local };
 }
 /**
  * The fundings a round of `channelId` covers on this device: the root (the
@@ -106,11 +103,11 @@ export function openingOf(
 export function liveFundings(
 	store: lightning.LightningStore,
 	channelId: string,
-	{ attempt, local }: UpdateOpening
+	{ era, local }: EnrolledEra
 ): { live: string[]; candidates: Map<string, FundingInventory> } {
-	const pair = opening<[Proposal, Proposal]>(store, 'paired/' + attempt),
+	const pair = record(era.participants()),
 		mine = local.owner === 'initiator' ? 0 : 1;
-	const totals = (ps: Proposal[]): Balance[] => {
+	const totals = (ps: EraParticipant[]): Balance[] => {
 		const ids = new Set(ps.flatMap((p) => p.assets.map((a) => a.id)));
 		return [...ids].sort().map((id) => ({
 			id,
@@ -118,7 +115,7 @@ export function liveFundings(
 			peer: ps[1].assets.find((a) => a.id === id)?.units ?? '0'
 		}));
 	};
-	const original = opening<FinalOpeningFunding>(store, 'final/' + attempt);
+	const original = record(era.funding());
 	const payouts: [string, string] = [
 		pair[mine].payoutKey,
 		pair[1 - mine].payoutKey
@@ -221,7 +218,7 @@ export function updateFunding(
 	// Split in this order so that every throw keeps its place: the
 	// opening, its plan against the round, then the live fundings, which
 	// the profile's view reads the same way with no round.
-	const enrolled = openingOf(store, r.channelId),
+	const enrolled = enrolledEra(assetEra(store, r.channelId)),
 		local = enrolled.local;
 	if (
 		local.walletGeneration !== (r.walletGeneration ?? 4) ||

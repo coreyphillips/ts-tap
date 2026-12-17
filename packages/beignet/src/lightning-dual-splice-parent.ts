@@ -11,8 +11,8 @@ import {
 	tapsend
 } from 'ts-tap';
 import type { AssetLightningWallet } from './lightning-service';
-import type { FinalOpeningFunding } from './lightning-dual-funding';
-import type { AssetOpenPair, IAssetOpenExit } from './lightning-engine';
+import { assetEra } from './lightning-asset-era';
+import type { IAssetOpenExit } from './lightning-engine';
 import {
 	checkedPair,
 	fundingFiles,
@@ -23,16 +23,17 @@ import {
 	stored,
 	unbytes,
 	unhex,
-	unpack,
-	type LocalPlan,
 	type Proposal,
 	type Side
 } from './lightning-dual-funding-data';
 
 function retained(store: lightning.LightningStore, key: string): Buffer {
-	const value = stored<string>(store, key);
+	return unbytes(admitted(stored<string>(store, key)));
+}
+/** An admitted opening record, refused when this device holds none. */
+function admitted<T>(value: T | undefined): T {
 	if (value === undefined) throw Error('Missing admitted opening evidence');
-	return unbytes(value);
+	return value;
 }
 
 export async function verifyExitShares(
@@ -134,13 +135,14 @@ export async function loadOpeningSpliceParent(
 }> {
 	if (wallet.network !== 'regtest' || query.stateNumber !== 0n)
 		throw Error('Expected the original regtest opening state');
-	const attempt = retained(store, 'channel/' + query.channelId);
-	const id = hex(attempt);
+	const era = admitted(assetEra(store, query.channelId));
+	const id = era.attempt,
+		attempt = unhex(id);
 	const outpoint = {
 		hash: Buffer.from(query.oldOutpoint.hash),
 		index: query.oldOutpoint.index
 	};
-	const local = stored<LocalPlan>(store, 'local/' + id);
+	const local = era.local();
 	if (
 		attempt.length !== 32 ||
 		!local ||
@@ -148,9 +150,7 @@ export async function loadOpeningSpliceParent(
 		stored(store, 'abandoned/' + id)
 	)
 		throw Error('No admitted opening plan');
-	const savedPair = unpack<AssetOpenPair<Proposal>>(
-		retained(store, 'paired/' + id)
-	);
+	const savedPair = admitted(era.participants());
 	if (!Array.isArray(savedPair) || savedPair.length !== 2)
 		throw Error('Expected two agreed opening proposals');
 	const ctx = {
@@ -175,10 +175,8 @@ export async function loadOpeningSpliceParent(
 	)
 		throw Error('Opening consent or key is not held by this wallet');
 
-	const final = unpack<FinalOpeningFunding>(retained(store, 'final/' + id));
-	const exits = unpack<{ local: IAssetOpenExit; remote: IAssetOpenExit }>(
-		retained(store, 'exits/' + id)
-	);
+	const final = admitted(era.funding());
+	const exits = admitted(era.exits());
 	const tx = proof.decodeTx(unbytes(final.transaction));
 	const prev = tx.txOut[final.fundingIndex];
 	if (
