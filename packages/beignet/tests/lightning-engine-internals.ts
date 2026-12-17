@@ -17,6 +17,44 @@ export interface Internals {
 	completeAssetSplicePaymentsHost(host: unknown): boolean;
 	/** Undefined on an engine before the conversion splice (0.47.0). */
 	completeAssetConversionHost?(host: unknown): boolean;
+	/** The engine's conversion terms checks: undefined before 0.47.0. */
+	terms?: {
+		canonicalAssetConversionTerms(terms: unknown): unknown;
+		assetConversionTermsDigest(terms: unknown): Buffer;
+		assetConversionTermsFailure(
+			terms: unknown,
+			expected: unknown,
+			nowMs: number
+		): string | undefined;
+	};
+	/** The engine's final reserve check: undefined on an engine without it. */
+	reserves?: {
+		validateFinalSpliceReserves(
+			capacity: bigint,
+			terms: {
+				localDustLimitSatoshis: number;
+				remoteDustLimitSatoshis: number;
+				commitmentFeeratePerKw: number;
+			},
+			balances: { localBalanceMsat: bigint; remoteBalanceMsat: bigint },
+			htlcs: readonly { amountMsat: bigint }[],
+			localIsOpener: boolean,
+			outputOwners: readonly [boolean, boolean]
+		): void;
+	};
+	/** The engine's carrier check of an asset channel: undefined on an engine without it. */
+	carrier?: {
+		auxiliaryCarrierError(opening: {
+			feeratePerKw: number;
+			fundingSatoshis: bigint;
+			pushMsat: bigint;
+			dustLimitSatoshis: bigint;
+			openerAssetBalance: bigint;
+			acceptorAssetBalance: bigint;
+		}): string | undefined;
+	};
+	/** The texts a start is refused with: undefined before 0.47.0. */
+	startTexts?: Record<string, string>;
 	check: (this: { request(): unknown }, host: unknown) => void;
 	refused: new (...args: never[]) => Error;
 	/**
@@ -45,6 +83,27 @@ export const internals = (): Internals | undefined => {
 				path.join(lib, 'channel/asset-conversion-transport.js')
 			);
 		} catch {}
+		// Each newer module in its own try, as the transport is: an engine
+		// without one still runs every pin of the others.
+		const optional = <T>(file: string): T | undefined => {
+			try {
+				return load(path.join(lib, file)) as T;
+			} catch {
+				return undefined;
+			}
+		};
+		const terms = optional<Internals['terms']>(
+			'channel/asset-conversion-terms.js'
+		);
+		const reserves = optional<Internals['reserves']>(
+			'channel/final-commitment-reserve.js'
+		);
+		const carrier = optional<Internals['carrier']>(
+			'channel/auxiliary-funding.js'
+		);
+		const startTexts = (
+			conversion as { ASSET_CONVERSION_START_TEXTS?: Record<string, string> }
+		).ASSET_CONVERSION_START_TEXTS;
 		const { generateFinalDaemonWallet } = load(
 			path.join(lib, 'storage/final-wallet-generation.js')
 		);
@@ -93,6 +152,19 @@ export const internals = (): Internals | undefined => {
 			completeAssetSplicePaymentsHost:
 				transport.completeAssetSplicePaymentsHost,
 			completeAssetConversionHost: conversion.completeAssetConversionHost,
+			terms:
+				typeof terms?.assetConversionTermsFailure === 'function'
+					? terms
+					: undefined,
+			reserves:
+				typeof reserves?.validateFinalSpliceReserves === 'function'
+					? reserves
+					: undefined,
+			carrier:
+				typeof carrier?.auxiliaryCarrierError === 'function'
+					? carrier
+					: undefined,
+			startTexts,
 			check,
 			refused: batch.AssetUpdateRefused,
 			node: (

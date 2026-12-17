@@ -65,6 +65,13 @@ export const BeignetLightningErrorCode = {
 	/** The peer's rate is too coarse for the amount: an invoice at it could be settled with fewer units. */
 	RateTooCoarse: 'ERR_BEIGNET_LN_RATE_TOO_COARSE',
 	/**
+	 * The wallet declined the terms of an asset conversion (beignet#2151),
+	 * or will not quote a conversion of the channel as it stands. The
+	 * message says which check failed. A declined attempt wrote nothing,
+	 * and its quote stays usable while it lasts.
+	 */
+	ConversionRefused: 'ERR_BEIGNET_LN_CONVERSION_REFUSED',
+	/**
 	 * The node does not send the payment as an asset payment: an invoice
 	 * of this node's own, a payment given up while a part of it is still
 	 * out, one that would mix asset HTLCs with HTLCs that carry no units, a

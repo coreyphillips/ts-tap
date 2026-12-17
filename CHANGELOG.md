@@ -10,6 +10,17 @@ published yet; both packages are at 0.0.1 and marked private.
   `@noble/hashes` even when a transitive dependency accepts a newer patch.
   CI checks the tarballs and the adapter with Beignet 0.47.1 in addition to
   testing the adapter on 0.45.1.
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, a started primary gives conversion
+  quotes at its bid and ask for an asset ID with a flat fee, one live per
+  channel and 24 a day, which no payment can use and every other node
+  refuses (`ERR_BEIGNET_LN_NO_QUOTE`), and the host hands the engine
+  `conversionTerms` and `verifyConversionTerms`, which build a conversion's
+  terms from that quote alike on both sides and confirm only a start its
+  taker makes, a decline said with the new code
+  `ERR_BEIGNET_LN_CONVERSION_REFUSED`. It is not for apps yet: payments over
+  a converted channel need a later version, and the engine still converts
+  nothing for this host.
 - Asset Lightning: the new `dualFunding.assetConversion` option declares the
   conversion surface to an engine that lists `assetConversion:v1`, with a fee
   margin, and answers `abandonConversion` from the store before the service

@@ -36,6 +36,15 @@ export interface ConversionAttemptRecord {
 	state: ConversionState;
 	/** The first reason an abandon gave, at most 256 characters: a peer's text, data only. */
 	reason?: string;
+	/** From `verified` on: the agreement's quote id, 64 hex. */
+	reference?: string;
+	/**
+	 * From `verified` on: the engine's terms digest, 64 hex, as its start
+	 * result names it. Never the layout digest a later step agrees on.
+	 */
+	termsDigest?: string;
+	/** From `verified` on: whether this side gave the quote or took it. */
+	role?: 'giver' | 'taker';
 }
 
 /** The attempt record; its parts live under the same key and a slash. */
@@ -44,6 +53,25 @@ export const conversionAttemptKey = (attempt: string): string =>
 /** The releases owed for an abandoned attempt. */
 export const conversionReleaseKey = (attempt: string): string =>
 	conversionNamespace + 'release/' + attempt;
+/** An attempt's terms as both sides confirmed them: the canonical bytes. */
+export const conversionTermsKey = (attempt: string): string =>
+	conversionAttemptKey(attempt) + '/terms';
+/**
+ * The attempt a conversion quote was used by, kept for good: a quote
+ * starts one attempt only.
+ */
+export const conversionQuoteUseKey = (peer: string, quoteId: string): string =>
+	conversionNamespace + 'quote/' + peer + '/' + quoteId;
+/** How many conversion quotes a giver gave for a channel on one UTC day. */
+export const conversionQuotaKey = (channelId: string): string =>
+	conversionNamespace + 'quota/' + channelId;
+/**
+ * A converted channel's era row, written from #2151 T4a. Read here only
+ * as the guard that keeps a converted channel from converting back before
+ * the era reader knows conversions (T5b).
+ */
+export const conversionEraKey = (channelId: string): string =>
+	conversionNamespace + 'era/' + channelId;
 /**
  * The one tag an attempt's coins and assets are reserved under, as an
  * opening reserves under `dual-open/`.
@@ -76,10 +104,74 @@ export function readConversionAttempt(
 		record.attempt !== attempt ||
 		!id64(record.attempt) ||
 		!id64(record.channelId) ||
-		!CONVERSION_STATES.includes(record.state as ConversionState)
+		!CONVERSION_STATES.includes(record.state as ConversionState) ||
+		(record.reference !== undefined && !id64(record.reference)) ||
+		(record.termsDigest !== undefined && !id64(record.termsDigest)) ||
+		(record.role !== undefined &&
+			record.role !== 'giver' &&
+			record.role !== 'taker')
 	)
 		throw Error('Unreadable asset conversion record');
 	return record as ConversionAttemptRecord;
+}
+
+/** A row of this namespace as JSON, or a throw that names `what`. */
+const readRow = <T>(
+	tx: lightning.LightningStoreTransaction,
+	key: string,
+	what: string,
+	valid: (row: Partial<T>) => boolean
+): T | undefined => {
+	const raw = tx.get(key);
+	if (raw === undefined) return undefined;
+	let row: Partial<T> | null;
+	try {
+		row = JSON.parse(raw) as Partial<T> | null;
+	} catch {
+		row = null;
+	}
+	if (!row || typeof row !== 'object' || !valid(row))
+		throw Error('Unreadable asset conversion ' + what);
+	return row as T;
+};
+
+/**
+ * The attempt a conversion quote started, or undefined while it is
+ * unused. A row that does not read throws, so the quote is never taken
+ * for an unused one.
+ */
+export function readConversionQuoteUse(
+	tx: lightning.LightningStoreTransaction,
+	peer: string,
+	quoteId: string
+): { version: 1; attempt: string } | undefined {
+	return readRow<{ version: 1; attempt: string }>(
+		tx,
+		conversionQuoteUseKey(peer, quoteId),
+		'quote use',
+		(row) => row.version === 1 && id64(row.attempt)
+	);
+}
+
+/**
+ * A channel's count of conversion quotes on `day`, the UTC day number.
+ * A row that does not read throws, so no quote is given over it.
+ */
+export function readConversionQuota(
+	tx: lightning.LightningStoreTransaction,
+	channelId: string
+): { version: 1; day: number; count: number } | undefined {
+	return readRow<{ version: 1; day: number; count: number }>(
+		tx,
+		conversionQuotaKey(channelId),
+		'quota',
+		(row) =>
+			row.version === 1 &&
+			Number.isSafeInteger(row.day) &&
+			(row.day as number) >= 0 &&
+			Number.isSafeInteger(row.count) &&
+			(row.count as number) >= 0
+	);
 }
 
 /**
