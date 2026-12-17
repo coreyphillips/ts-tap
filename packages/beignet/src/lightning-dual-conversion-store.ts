@@ -45,11 +45,25 @@ export interface ConversionAttemptRecord {
 	termsDigest?: string;
 	/** From `verified` on: whether this side gave the quote or took it. */
 	role?: 'giver' | 'taker';
+	/**
+	 * From `verified` on, in a record this version writes: the quote's rate
+	 * in units per BTC, so the trade reads while the terms last, after the
+	 * book let the quote go.
+	 */
+	rate?: { coefficient: string; scale: number };
+	/**
+	 * To bitcoin, in a record this version writes: the units the taker
+	 * sells, from this side's ledger at verify, which later rounds move on.
+	 */
+	takerUnits?: string;
 }
 
 /** The attempt record; its parts live under the same key and a slash. */
 export const conversionAttemptKey = (attempt: string): string =>
 	conversionNamespace + 'attempt/' + attempt;
+/** An attempt's proposal and what this side keeps of it, from `proposed` on. */
+export const conversionLocalKey = (attempt: string): string =>
+	conversionAttemptKey(attempt) + '/local';
 /** The releases owed for an abandoned attempt. */
 export const conversionReleaseKey = (attempt: string): string =>
 	conversionNamespace + 'release/' + attempt;
@@ -81,6 +95,9 @@ export const conversionReservation = (attempt: string): string =>
 
 const id64 = (value: unknown): boolean =>
 	typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const decimal = (value: unknown, positive = false): boolean =>
+	typeof value === 'string' &&
+	(positive ? /^[1-9][0-9]*$/ : /^(0|[1-9][0-9]*)$/).test(value);
 
 /**
  * The attempt's record, or undefined when there is none. A row this build
@@ -109,7 +126,15 @@ export function readConversionAttempt(
 		(record.termsDigest !== undefined && !id64(record.termsDigest)) ||
 		(record.role !== undefined &&
 			record.role !== 'giver' &&
-			record.role !== 'taker')
+			record.role !== 'taker') ||
+		(record.rate !== undefined &&
+			(!record.rate ||
+				typeof record.rate !== 'object' ||
+				!decimal(record.rate.coefficient, true) ||
+				!Number.isSafeInteger(record.rate.scale) ||
+				record.rate.scale < 0 ||
+				record.rate.scale > 255)) ||
+		(record.takerUnits !== undefined && !decimal(record.takerUnits))
 	)
 		throw Error('Unreadable asset conversion record');
 	return record as ConversionAttemptRecord;

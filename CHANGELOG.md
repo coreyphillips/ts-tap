@@ -5,6 +5,20 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, the host hands the engine
+  `proposeConversion`, in which the quote giver reserves its units and
+  native witness coins under the attempt and pays the whole funding fee
+  within the agreed budget while the taker adds nothing; it is not for apps
+  yet, and the engine still converts nothing for this host.
+- Asset Lightning: the first start after the node binds abandons the
+  conversion attempts a process left before their funding signatures and
+  releases their coins and units.
+- Asset Lightning: `quoteConversion` and `startConversion` refuse to
+  bitcoin a channel whose asset histories would make the withdrawal's
+  proofs pass 4 MiB.
+- Asset Lightning: `conversionStatus` keeps showing the trade after the
+  quote expires, from the rate the attempt's record now keeps.
 - `pack:release` now prefers compatible copies of shared dependencies when
   installing its tarballs. This lets Beignet and `ts-tap` share the pinned
   `@noble/hashes` even when a transitive dependency accepts a newer patch.

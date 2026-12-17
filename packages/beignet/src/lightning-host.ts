@@ -364,7 +364,10 @@ export const createAssetLightningHost = <F = unknown>(
 						// an attempt's end before the service starts.
 						abandonConversion: (
 							...args: Parameters<DualConversionHost['abandonConversion']>
-						): Promise<void> => conversions.abandonConversion(...args)
+						): Promise<void> => conversions.abandonConversion(...args),
+						proposeConversion: (
+							...args: Parameters<DualConversionHost['proposeConversion']>
+						): Promise<Buffer> => conversions.proposeConversion(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice
@@ -441,6 +444,9 @@ export const createAssetLightningHost = <F = unknown>(
 			}
 		: undefined;
 	let node: IAssetNode | undefined;
+	// Every node this host was bound to: one bound again after a close is
+	// the same process, so its conversion attempts may still live.
+	const boundNodes = new WeakSet<object>();
 	let service: AssetLightningService | undefined;
 	/** A primary is started, and takes new forwards. */
 	let primary = false;
@@ -560,6 +566,13 @@ export const createAssetLightningHost = <F = unknown>(
 			const checked = requireAssetNode(bound);
 			payments.bind(checked);
 			node = checked;
+			// A new node: the first start after its bind ends the attempts a
+			// process before it left. The node it has (the return above), or
+			// one bound again after a close, is this process: nothing ends.
+			if (!boundNodes.has(checked)) {
+				boundNodes.add(checked);
+				conversions?.bound();
+			}
 		}
 	};
 	return {

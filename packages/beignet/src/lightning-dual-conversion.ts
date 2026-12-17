@@ -1,24 +1,28 @@
-import {
-	rfq,
-	TapError,
-	type asset,
-	type lightning,
-	type tapgarden
-} from 'ts-tap';
+import { lightning, rfq, TapError, tapgarden, type asset } from 'ts-tap';
 import {
 	conversionMarkerOf,
 	CONVERSION_QUOTES_PER_DAY,
 	isConversionQuote
 } from './lightning-conversion-quote';
 import {
+	CONVERSION_PROPOSE_TEXTS,
+	conversionProofsFit,
+	giverCoin,
+	storedConversionProposal,
+	type ConversionLocalPlan,
+	type ConversionProposal
+} from './lightning-conversion-propose';
+import {
+	conversionLedgerAt,
 	conversionTermsDigest,
 	conversionTermsOf,
 	type ConversionLedger
 } from './lightning-conversion-terms';
-import type { Side } from './lightning-dual-funding-data';
+import { ownedScript, pack, type Side } from './lightning-dual-funding-data';
 import {
 	conversionAttemptKey,
 	conversionEraKey,
+	conversionLocalKey,
 	conversionNamespace,
 	conversionQuotaKey,
 	conversionQuoteUseKey,
@@ -28,6 +32,7 @@ import {
 	readConversionAttempt,
 	readConversionQuota,
 	readConversionQuoteUse,
+	requireLiveConversion,
 	type ConversionAttemptRecord
 } from './lightning-dual-conversion-store';
 import { selectAssets } from './lightning-dual-proposal';
@@ -108,6 +113,43 @@ export const conversionInProgress = (
 /** What an abandon keeps of its reason, which may be a peer's text. */
 const MAX_REASON = 256;
 const RELEASES = conversionNamespace + 'release/';
+const ATTEMPTS = conversionNamespace + 'attempt/';
+/** The engine's own text when it ends an attempt at a restart. */
+export const CONVERSION_RESTART_REASON = 'Asset conversion ended by a restart';
+/**
+ * The states the first attach after a bind abandons: an attempt before
+ * its funding signatures, which no member of this bind can be running yet
+ * (T3 adds `retained`). `signed` and `abandoned` are never touched.
+ */
+const RESTART_ENDS: readonly ConversionAttemptRecord['state'][] = [
+	'verified',
+	'proposed',
+	'prepared'
+];
+
+/**
+ * Abandon's write: the record abandoned with `reason`, every part deleted
+ * and the releases owed, in the caller's transaction. The record stays
+ * for good: a part a pending member call would write after this reads it
+ * and is refused.
+ */
+const abandonInTransaction = (
+	tx: lightning.LightningStoreTransaction,
+	record: Omit<ConversionAttemptRecord, 'state'>,
+	reason: string
+): void => {
+	const abandoned: ConversionAttemptRecord = {
+		...record,
+		state: 'abandoned',
+		reason: String(reason).slice(0, MAX_REASON)
+	};
+	tx.put(conversionAttemptKey(record.attempt), JSON.stringify(abandoned));
+	// The candidate was dropped and can never confirm, so nothing the
+	// attempt retained is needed again.
+	for (const key of tx.keys(conversionAttemptKey(record.attempt) + '/'))
+		tx.remove(key);
+	tx.put(conversionReleaseKey(record.attempt), JSON.stringify({ version: 1 }));
+};
 /**
  * How many declined attempts are remembered, so that the tell which
  * follows each writes nothing. A channel runs one attempt at a time and
@@ -178,6 +220,8 @@ export class DualConversionHost {
 	private readonly kept = new Map<string, string>();
 	/** The group of each asset ID the wallet's records carried at the last read, null for none. */
 	private readonly groups = new Map<string, string | null>();
+	/** A node was bound and no attach has run since: the next one ends what a restart left. */
+	private fresh = false;
 
 	constructor(
 		private readonly store: lightning.LightningStore,
@@ -208,9 +252,10 @@ export class DualConversionHost {
 			// tell writes nothing either, so a peer's starts cost no disk.
 			if (!record && this.declined.delete(attempt)) return false;
 			// A repeat keeps the first reason, and any release still owed.
-			if (record?.state !== 'abandoned') {
-				const abandoned: ConversionAttemptRecord = {
-					...(record ?? {
+			if (record?.state !== 'abandoned')
+				abandonInTransaction(
+					tx,
+					record ?? {
 						version: 1,
 						attempt,
 						channelId: ctx.channelId,
@@ -219,19 +264,9 @@ export class DualConversionHost {
 						isOpener: ctx.isOpener,
 						direction: conversionDirection(ctx.direction),
 						parent: ctx.parent
-					}),
-					state: 'abandoned',
-					reason: String(reason).slice(0, MAX_REASON)
-				};
-				// The record stays for good: a part a pending member call
-				// would write after this reads it and is refused.
-				tx.put(conversionAttemptKey(attempt), JSON.stringify(abandoned));
-				// The candidate was dropped and can never confirm, so nothing
-				// the attempt retained is needed again.
-				for (const key of tx.keys(conversionAttemptKey(attempt) + '/'))
-					tx.remove(key);
-				tx.put(conversionReleaseKey(attempt), JSON.stringify({ version: 1 }));
-			}
+					},
+					reason
+				);
 			return tx.get(conversionReleaseKey(attempt)) !== undefined;
 		});
 		const wallet = this.wallet;
@@ -239,13 +274,22 @@ export class DualConversionHost {
 	}
 
 	/**
+	 * The host bound a node: the next attach abandons every attempt a
+	 * process before this bind left short of its funding signatures. Not
+	 * called when the host is handed the node it already has.
+	 */
+	bound(): void {
+		this.fresh = true;
+	}
+
+	/**
 	 * Takes the wallet of a start and makes the releases earlier abandons
 	 * owe, one marker at a time. Resolves when that pass ends, and never
 	 * rejects: a failure goes to `onError` and its marker waits for the next
 	 * attach or abandon. It runs at every start, and a node stays bound
-	 * across a service's close and the next start, so a step that must run
-	 * only at the first attach after a bind of a node (#2151 T2) keys on a
-	 * flag the host sets in `bind`, and goes before the markers.
+	 * across a service's close and the next start, so the step that ends
+	 * what a restart left runs only at the first attach after `bound()`,
+	 * before this returns and before the pass lists its markers.
 	 */
 	attach(
 		wallet: AssetLightningWallet,
@@ -255,6 +299,13 @@ export class DualConversionHost {
 		this.session = session;
 		this.wallet = wallet;
 		const report = (error: unknown): void => (onError ?? this.onError)?.(error);
+		if (this.fresh) {
+			// Cleared first, so a fault leaves no later attach of this bind
+			// able to abandon an attempt it runs: the dead ones wait for the
+			// next bind.
+			this.fresh = false;
+			this.endedByRestart(report);
+		}
 		return (async (): Promise<void> => {
 			try {
 				const owed = this.store.transaction((tx) =>
@@ -377,11 +428,25 @@ export class DualConversionHost {
 			if (!giver && !ctx.isInitiator)
 				refuse(BeignetLightningErrorCode.ConversionRefused, x.takerOnly);
 			check = 5;
+			const ledger = this.ledgerFor(ctx);
 			const built = JSON.stringify(
-				conversionTermsOf(ctx, ctx.facts, named.stored, this.ledgerFor(ctx))
+				conversionTermsOf(ctx, ctx.facts, named.stored, ledger)
 			);
 			if (built !== bytes)
 				refuse(BeignetLightningErrorCode.ConversionRefused, x.differ);
+			// What the trade reads later, kept on the record: the book lets
+			// the quote go within minutes, and to bitcoin the ledger moves on.
+			const rate = lightning.quoteAssetRate(
+				named.request,
+				rfq.decodeAccept(Buffer.from(named.stored.accept, 'hex'))
+			);
+			const takerUnits =
+				ledger &&
+				takenUnits(
+					ledger,
+					terms.units.issuances[0].assetId,
+					terms.giver === (ctx.isOpener ? 'opener' : 'acceptor')
+				);
 			check = 6;
 			if (giver && ctx.direction === 'to-asset') {
 				const issuance = terms.units.issuances[0];
@@ -426,7 +491,14 @@ export class DualConversionHost {
 						state: 'verified',
 						reference: named.stored.id,
 						termsDigest: digest.toString('hex'),
-						role: giver ? 'giver' : 'taker'
+						role: giver ? 'giver' : 'taker',
+						rate: {
+							coefficient: String(rate.coefficient),
+							scale: rate.scale
+						},
+						...(takerUnits !== undefined && {
+							takerUnits: String(takerUnits)
+						})
 					};
 					tx.put(conversionAttemptKey(attempt), JSON.stringify(record));
 					tx.put(conversionTermsKey(attempt), bytes);
@@ -446,6 +518,215 @@ export class DualConversionHost {
 			this.decline(ctx, attempt, error, check !== 3);
 			return false;
 		}
+	}
+
+	/**
+	 * This side's half of a verified conversion (#2151 T2a), asked once per
+	 * attempt by the engine: the giver's units, coins and fee, the taker's
+	 * nothing, each with fresh keys. In order: a sound context, a wallet and
+	 * a node; the record of this attempt, its context and terms, under the
+	 * state rule (`proposed` answers its stored proposal again and reserves
+	 * nothing); to bitcoin the ledger and N1 again; the keys. The giver
+	 * then reads the record under the same rule inside the wallet lock,
+	 * reserves its units and coins under the attempt's tag and writes the
+	 * proposal and the `proposed` record, all in that one lock hold, so an
+	 * abandon or an overlapping call comes wholly before or after it; a
+	 * failure there releases the tag only when this call reserved. The
+	 * taker writes its empty proposal alone. Every refusal but `NotReady`
+	 * is `ConversionRefused`, said to `onError` with its cause.
+	 */
+	async proposeConversion(
+		ctx: IAssetConversionContext,
+		terms: IAssetConversionTerms
+	): Promise<Buffer> {
+		if (!validContext(ctx))
+			return this.refused(Error('Invalid asset conversion context'));
+		const { wallet } = this.ready();
+		const x = CONVERSION_PROPOSE_TEXTS;
+		const code = BeignetLightningErrorCode.ConversionRefused;
+		const attempt = ctx.attempt.toString('hex');
+		try {
+			const owner: Side = ctx.isInitiator ? 'initiator' : 'acceptor';
+			const direction = conversionDirection(ctx.direction);
+			const read = this.store.transaction(
+				(tx): { replay: Buffer } | { record: ConversionAttemptRecord } => {
+					const record = readConversionAttempt(tx, attempt);
+					if (
+						!record ||
+						record.channelId !== ctx.channelId ||
+						record.peer !== ctx.peer ||
+						record.isInitiator !== ctx.isInitiator ||
+						record.isOpener !== ctx.isOpener ||
+						record.direction !== direction ||
+						!sameParent(record.parent, ctx.parent)
+					)
+						refuse(code, x.context);
+					const replay = proposalState(tx, record!);
+					if (replay) return { replay };
+					const sent = JSON.stringify(terms);
+					if (
+						tx.get(conversionTermsKey(attempt)) !== sent ||
+						conversionTermsDigest(sent).toString('hex') !==
+							record!.termsDigest ||
+						(spliceRole(ctx, terms.giver) === owner) !==
+							(record!.role === 'giver')
+					)
+						refuse(code, x.terms);
+					return { record: record! };
+				}
+			);
+			if ('replay' in read) return read.replay;
+			const { record } = read;
+			const giver = record.role === 'giver';
+			const toAsset = direction === 'to-asset';
+			if (!toAsset) {
+				const issuance = Buffer.from(terms.units.issuances[0].assetId, 'hex');
+				conversionLedgerAt(
+					this.conversionLedger(ctx.channelId),
+					ctx.parent.stateNumber,
+					issuance
+				);
+				// N1 at both sides, before any key or reservation.
+				const parent = ctx.parent.txid + ':' + ctx.parent.outputIndex;
+				if (
+					!conversionProofsFit(
+						'to-bitcoin',
+						await this.historyBytesAt(wallet, parent)
+					)
+				)
+					refuse(code, x.proofs);
+			}
+			const next = async (): Promise<tapgarden.KeyRecord> =>
+				tapgarden.keyRecord(await wallet.keys.deriveNextKey(212));
+			const joint = await next();
+			const payout = toAsset ? await next() : undefined;
+			const script = giver ? await next() : undefined;
+			const anchor = giver ? await next() : undefined;
+			const proposal = (
+				half: Pick<ConversionProposal, 'group' | 'inputs' | 'outputs'>
+			): ConversionProposal => ({
+				version: 1,
+				attempt,
+				channelId: ctx.channelId,
+				termsDigest: record.termsDigest!,
+				owner,
+				role: giver ? 'giver' : 'taker',
+				jointKey: ownedScript(joint).subarray(1).toString('hex'),
+				...(payout && { payoutKey: ownedScript(payout).toString('hex') }),
+				...(half.group !== undefined && { group: half.group }),
+				inputs: half.inputs,
+				outputs: half.outputs
+			});
+			const plan = (
+				made: ConversionProposal,
+				rest: Pick<
+					ConversionLocalPlan,
+					'changeKey' | 'selected' | 'psbt' | 'fee'
+				>
+			): ConversionLocalPlan => ({
+				version: 1,
+				attempt,
+				channelId: ctx.channelId,
+				peer: ctx.peer,
+				owner,
+				role: made.role,
+				direction,
+				proposal: made,
+				joint,
+				...(payout && { payout }),
+				...(script &&
+					anchor &&
+					(toAsset
+						? { changeScript: script, changeAnchor: anchor }
+						: { withdrawalScript: script, withdrawalAnchor: anchor })),
+				...(rest.changeKey !== undefined && { changeKey: rest.changeKey }),
+				selected: rest.selected,
+				...(rest.psbt !== undefined && { psbt: rest.psbt }),
+				...(rest.fee !== undefined && { fee: rest.fee })
+			});
+			// The taker adds no coin and no output, and reserves nothing.
+			if (!giver)
+				return this.store.transaction((tx) =>
+					writeProposed(
+						tx,
+						attempt,
+						plan(proposal({ inputs: [], outputs: [] }), { selected: [] })
+					)
+				);
+			return await wallet.lock('wallet', async () => {
+				// The state rule again, inside the hold that reserves: an
+				// overlapping call that proposed first is answered from its
+				// record, and one past the proposal refuses, before either
+				// reserves anything.
+				const again = this.store.transaction((tx) => {
+					const now = readConversionAttempt(tx, attempt);
+					return now ? proposalState(tx, now) : refuse(code, x.context);
+				});
+				if (again) return again;
+				const tag = conversionReservation(attempt);
+				const held = { reserved: false };
+				try {
+					const coin = await giverCoin({
+						wallet,
+						listAssets: () => this.readAssets(wallet),
+						direction,
+						owner,
+						tag,
+						terms,
+						script: script!,
+						anchor: anchor!,
+						held
+					});
+					const made = proposal(coin);
+					return this.store.transaction((tx) =>
+						writeProposed(
+							tx,
+							attempt,
+							plan(made, {
+								changeKey: coin.changeKey,
+								selected: coin.selected,
+								psbt: coin.psbt,
+								fee: String(coin.fee)
+							})
+						)
+					);
+				} catch (error) {
+					// Only what this call reserved: an overlapping call's
+					// reservations under the same tag are that call's. Each
+					// release is tried and this call's own refusal is thrown:
+					// what a failed release leaves held waits for the
+					// attempt's abandon, whose marker releases by the tag.
+					if (held.reserved)
+						for (const release of [
+							(): Promise<void> | undefined =>
+								wallet.anchor.releaseFunding?.(tag),
+							(): Promise<void> | undefined =>
+								wallet.stores.assets.releaseAssets?.(tag)
+						])
+							try {
+								await release();
+							} catch (failure) {
+								try {
+									this.onError?.(failure);
+								} catch {
+									// A reporter that fails changes no answer.
+								}
+							}
+					throw error;
+				}
+			});
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
+	 * The raw lengths of the proof files of every asset record at
+	 * `outpoint` (`txid:index`, display order), as N1 reads them: a record
+	 * without one counts nothing, and fails the parent's own load later.
+	 */
+	async parentHistoryBytes(outpoint: string): Promise<number[]> {
+		return this.historyBytesAt(this.ready().wallet, outpoint);
 	}
 
 	/** Forgets the text kept for `channelId`, before a start of it. */
@@ -562,6 +843,44 @@ export class DualConversionHost {
 		return records;
 	}
 
+	private async historyBytesAt(
+		wallet: AssetLightningWallet,
+		outpoint: string
+	): Promise<number[]> {
+		const sizes: number[] = [];
+		for (const record of await this.readAssets(wallet))
+			if (record.anchorOutPoint === outpoint)
+				sizes.push(
+					(
+						await wallet.stores.proofs.getProofFile(
+							record.assetId,
+							record.scriptKey,
+							record.anchorOutPoint
+						)
+					)?.length ?? 0
+				);
+		return sizes;
+	}
+
+	/** A member's refusal: `ConversionRefused` with its cause, said to `onError`, then thrown. */
+	private refused(error: unknown): never {
+		const refusal =
+			error instanceof TapError &&
+			error.code === BeignetLightningErrorCode.ConversionRefused
+				? error
+				: new TapError(
+						BeignetLightningErrorCode.ConversionRefused,
+						textOf(error),
+						{ cause: error }
+					);
+		try {
+			this.onError?.(refusal);
+		} catch {
+			// A reporter that fails changes no answer.
+		}
+		throw refusal;
+	}
+
 	/** To bitcoin, the ledger the build reads; to an asset, none. */
 	private ledgerFor(
 		ctx: Pick<IAssetConversionContext, 'channelId' | 'direction'>
@@ -634,6 +953,44 @@ export class DualConversionHost {
 	}
 
 	/**
+	 * The first attach's step: in one transaction, every readable record
+	 * in a state `RESTART_ENDS` names takes abandon's write with the
+	 * engine's restart text, so the pass that follows releases each. Its
+	 * reservations were made by a process before this bind, whose engine
+	 * withdraws its own record at the restart. An unreadable record is said
+	 * and left; a fault is said, and the records wait for the next bind.
+	 */
+	private endedByRestart(report: (error: unknown) => void): void {
+		const unreadable: unknown[] = [];
+		try {
+			this.store.transaction((tx) => {
+				for (const key of tx.keys(ATTEMPTS)) {
+					const attempt = key.slice(ATTEMPTS.length);
+					// Records only: their parts live under the same key and a slash.
+					if (!/^[0-9a-f]{64}$/.test(attempt)) continue;
+					let record: ConversionAttemptRecord | undefined;
+					try {
+						record = readConversionAttempt(tx, attempt);
+					} catch (error) {
+						unreadable.push(error);
+						continue;
+					}
+					if (record && RESTART_ENDS.includes(record.state))
+						abandonInTransaction(tx, record, CONVERSION_RESTART_REASON);
+				}
+			});
+		} catch (error) {
+			unreadable.push(error);
+		}
+		for (const error of unreadable)
+			try {
+				report(error);
+			} catch {
+				// A reporter that fails stops no start.
+			}
+	}
+
+	/**
 	 * Both releases, then the marker, under the wallet lock: the lock a
 	 * member that reserves under the tag takes before it reads the
 	 * tombstone, so a reservation comes wholly before these or not at all.
@@ -665,6 +1022,73 @@ const textOf = (error: unknown): string => {
 	return coded && error.message.startsWith(coded)
 		? error.message.slice(coded.length)
 		: error.message;
+};
+
+/** To bitcoin, the units the taker holds in this side's ledger, as verify's build read them. */
+const takenUnits = (
+	ledger: ConversionLedger,
+	assetId: string,
+	giverHere: boolean
+): bigint => {
+	const held = ledger.view?.fundings[0]?.balances.find(
+		(b) => b.assetId.toString('hex') === assetId
+	);
+	return (giverHere ? held?.peer : held?.local) ?? 0n;
+};
+
+const sameParent = (
+	a: IAssetConversionContext['parent'] | undefined,
+	b: IAssetConversionContext['parent']
+): boolean =>
+	!!a &&
+	a.txid === b.txid &&
+	a.outputIndex === b.outputIndex &&
+	a.stateNumber === b.stateNumber &&
+	a.type === b.type &&
+	a.channelType === b.channelType;
+
+/**
+ * The proposal's state rule: an abandoned attempt refuses, a proposed one
+ * gives its stored proposal's bytes (a replay, which reserves nothing),
+ * any other state but `verified` refuses; undefined for `verified`.
+ */
+const proposalState = (
+	tx: lightning.LightningStoreTransaction,
+	record: ConversionAttemptRecord
+): Buffer | undefined => {
+	const x = CONVERSION_PROPOSE_TEXTS;
+	const code = BeignetLightningErrorCode.ConversionRefused;
+	if (record.state === 'abandoned') refuse(code, x.abandoned);
+	if (record.state === 'proposed')
+		return storedConversionProposal(tx, record.attempt);
+	if (record.state !== 'verified') refuse(code, x.past);
+	return undefined;
+};
+
+/**
+ * The proposal's last write: the tombstone rule, the state rule again
+ * (an overlapping taker call that wrote first is answered from its
+ * record), then the plan and the `proposed` record together.
+ */
+const writeProposed = (
+	tx: lightning.LightningStoreTransaction,
+	attempt: string,
+	local: ConversionLocalPlan
+): Buffer => {
+	const record =
+		requireLiveConversion(tx, attempt) ??
+		refuse(
+			BeignetLightningErrorCode.ConversionRefused,
+			CONVERSION_PROPOSE_TEXTS.context
+		);
+	const replay = proposalState(tx, record);
+	if (replay) return replay;
+	tx.put(conversionLocalKey(attempt), pack(local).toString('base64'));
+	tx.put(
+		conversionAttemptKey(attempt),
+		JSON.stringify({ ...record, state: 'proposed' })
+	);
+	return pack(local.proposal);
 };
 
 /** Why an attempt with a record cannot be verified again, or undefined with none. */

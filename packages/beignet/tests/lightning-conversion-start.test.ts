@@ -744,6 +744,73 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			]);
 		});
 
+		it('to bitcoin each call refuses, after the ledger checks and before the node or the ask, proofs past 4 MiB from the histories at the funding outpoint (#2151 T2a)', async () => {
+			const c = track(await converting({ toAsset: false }));
+			c.engine = engineStarts(c, false);
+			const quoteId = keptQuote(c);
+			const PROOFS = `${R} Asset conversion proofs would exceed the 4 MiB limit`;
+			const quote = (): Promise<string> =>
+				outcome(() =>
+					c.made.service.quoteConversion({ channelId: CHANNEL_ID, feeRate: 4 })
+				);
+			const start = (): Promise<string> =>
+				outcome(() =>
+					c.made.service.startConversion({ channelId: CHANNEL_ID, quoteId })
+				);
+			// A record at the listing row's funding outpoint, its history one
+			// byte past what N1 allows.
+			const at = TXID + ':1';
+			const stores = c.made.wallet.stores;
+			const record = {
+				assetId: ASSET.toString('hex'),
+				scriptKey: '02' + '11'.repeat(32),
+				name: 'channel',
+				type: 0,
+				amount: '600000',
+				anchorOutPoint: at,
+				asset: '',
+				watchOnly: true
+			};
+			await stores.assets.putAsset(record);
+			const fits = 4 * 1024 * 1024 - 35 - 41 - 65_536;
+			const history = (bytes: number): Promise<void> =>
+				stores.proofs.putProofFile(
+					record.assetId,
+					record.scriptKey,
+					Buffer.alloc(bytes),
+					at
+				);
+			await history(fits + 1);
+			expect(await start()).to.equal(PROOFS);
+			expect(await quote()).to.equal(PROOFS);
+			// The ledger's refusals come first.
+			c.made.store.transaction((tx) => tx.put(conversionEraKey(CHANNEL), '{}'));
+			expect(await start()).to.equal(CONVERTED);
+			expect(await quote()).to.equal(CONVERTED);
+			c.made.store.transaction((tx) => tx.remove(conversionEraKey(CHANNEL)));
+			// Then this one: before an engine without the call, and before
+			// what no rate makes worth trading.
+			const fake = c.made.node as unknown as Record<string, unknown>;
+			const call = fake.startConversion;
+			delete fake.startConversion;
+			expect(await start()).to.equal(PROOFS);
+			fake.startConversion = call;
+			const read = c.host.conversionLedger.bind(c.host);
+			c.host.conversionLedger = (): ConversionLedger => ({
+				view: ledgerView([{ assetId: ASSET, local: 0n, peer: 100_000n }]),
+				converted: false
+			});
+			expect(await quote()).to.equal(PROOFS);
+			c.host.conversionLedger = read;
+			expect(c.asked).to.deep.equal([]);
+			expect(c.starts).to.deep.equal([]);
+			// A byte less fits: asked, and started.
+			await history(fits);
+			expect(await quote()).to.equal('answered');
+			expect(await start()).to.equal('answered');
+			expect(c.starts).to.have.length(1);
+		});
+
 		it('with every refusal due at once, each call gives the first in the contract order, then the next as each clears', async () => {
 			const c = track(await converting({ toAsset: false, ledger: false }));
 			const quoteId = keptQuote(c);
@@ -848,9 +915,21 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 				expect(terms.agreement.reference).to.equal(
 					quoted.quoteId.toString('hex')
 				);
+				// The record keeps the quote's rate, and to bitcoin the taker's
+				// units, as verify read them (#2151 T2a).
+				const record = JSON.parse(
+					c.made.store.transaction((tx) =>
+						tx.get(conversionAttemptKey(ATTEMPT_HEX))
+					)!
+				);
+				expect(record.rate).to.deep.equal({
+					coefficient: '100000000',
+					scale: 0
+				});
+				expect(record.takerUnits).to.equal(toAsset ? undefined : '500000');
 				if (toAsset) return;
-				// To bitcoin the taker's units are read from this side's ledger
-				// at the parent's state: once it has moved on, no trade.
+				// To bitcoin the taker's units are the record's: once this
+				// side's ledger has moved on, the trade still reads.
 				c.rows[0].conversion = {
 					state: 'pending',
 					attempt: ATTEMPT_HEX,
@@ -867,6 +946,15 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 					view: moved,
 					converted: false
 				});
+				expect(
+					c.made.service.conversionStatus(CHANNEL_ID)?.host?.trade
+				).to.deep.equal(started.trade);
+				// A record an earlier version wrote has no units: it reads the
+				// ledger, and once that has moved on, no trade.
+				const { takerUnits: _units, ...earlier } = record;
+				c.made.store.transaction((tx) =>
+					tx.put(conversionAttemptKey(ATTEMPT_HEX), JSON.stringify(earlier))
+				);
 				expect(c.made.service.conversionStatus(CHANNEL_ID)?.host).to.deep.equal(
 					{ state: 'verified', role: 'taker', quoteId: quoted.quoteId }
 				);
@@ -1042,15 +1130,33 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 				}
 			});
 			expect(started.trade?.units).to.equal(586_096n);
-			// The rate is the quote's: once the book has let the quote go,
-			// the record stands without a trade.
+			// The record keeps the quote's rate: once the book has let the
+			// quote go, the trade still shows while the terms last (#2151 T2a).
 			c.made.clock.now += 200n;
 			expect(c.payments.quotes.prune()).to.equal(1);
 			expect(status()?.host).to.deep.equal({
 				state: 'verified',
 				role: 'taker',
+				quoteId,
+				trade: started.trade
+			});
+			// A record an earlier version wrote, without the rate, reads the
+			// quote's: gone with the quote.
+			const kept = c.made.store.transaction((tx) =>
+				tx.get(conversionAttemptKey(ATTEMPT_HEX))
+			)!;
+			const { rate: _rate, ...earlier } = JSON.parse(kept);
+			c.made.store.transaction((tx) =>
+				tx.put(conversionAttemptKey(ATTEMPT_HEX), JSON.stringify(earlier))
+			);
+			expect(status()?.host).to.deep.equal({
+				state: 'verified',
+				role: 'taker',
 				quoteId
 			});
+			c.made.store.transaction((tx) =>
+				tx.put(conversionAttemptKey(ATTEMPT_HEX), kept)
+			);
 			expect(c.made.errors).to.deep.equal([]);
 			// An abandoned one, with its reason: the peer's text, data only.
 			await c.host.abandonConversion(engineContext(true), 'the peer ended it');

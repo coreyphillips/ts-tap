@@ -1513,10 +1513,29 @@ build, and records the attempt with its terms and its quote used in one
 write. A quote starts one attempt, and only its taker may start it. A
 declined verify writes nothing, and says why to `onError` with
 `ERR_BEIGNET_LN_CONVERSION_REFUSED`; the engine's end of that attempt then
-writes nothing either. The engine converts a channel only for a host with
+writes nothing either. It also implements `proposeConversion`, each side's
+half of the funding. The engine converts a channel only for a host with
 every conversion member, so with the option on the node runs as without it.
 It is not for apps yet: payments over a converted channel need a later
 version.
+
+A conversion's quote giver funds it from its own wallet: always at least one
+native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
+withdrawal's sats, and the whole funding fee at the agreed feerate, within
+the flat fee the taker pays; its change goes to the wallet's own taproot key,
+and a change below the dust floor goes to the fee. When its coins do not fit,
+or the fee would pass that budget, the giver refuses
+(`ERR_BEIGNET_LN_CONVERSION_REFUSED`), as it refuses histories whose proofs
+would pass the engine's 4 MiB; the taker adds nothing. The giver's units and
+coins are reserved under the attempt while it lives, so its conversions
+freeze spendable native witness coins: a primary that must keep claim fee
+coins (`requireFeeCoinsToSettle`) keeps them frozen or apart. Attempts a
+process left before their funding signatures are abandoned, and their coins
+and units released, at the first start after the node binds; a service
+closed and started again, or a host closed and bound again, on the same
+node keeps its attempts. A downgrade to a build without this keeps the
+reservations of an attempt the engine never recorded until this build
+starts again.
 
 With the option on, the service has the calls of the conversion's taker,
 the wallet that asks its primary for a conversion quote and starts it.
@@ -1545,11 +1564,12 @@ in), or without `trade` when an abandon took them first.
 `conversionStatus(channelId)` is undefined while the node lists no
 conversion of the channel, and otherwise the engine's status of its newest
 attempt (`engine`, unchanged) with this wallet's record beside it (`host`:
-its state, role and quote). `host.trade` shows only while both the terms
-this side confirmed and the quote are still kept: the terms carry no rate,
-and the book lets an expired quote go within about a minute, so the trade
-drops from the status one to three minutes after the start, while the
-conversion runs on; the start's own result carries it in full. A `reason`
+its state, role and quote). `host.trade` shows while the terms this side
+confirmed are kept: the record keeps the quote's rate and, to bitcoin, the
+units the taker sells beside them, so the trade stays after the book lets
+the quote go; an abandon deletes the terms and the trade with them. A
+record an earlier version wrote shows it only while the quote is kept too,
+one to three minutes after the start. A `reason`
 in either is the peer's text when the peer ended the attempt: data, never
 to be trusted. Each call refuses first a closed
 service (`ERR_BEIGNET_LN_NOT_READY`) and a host without the option
@@ -1561,7 +1581,9 @@ engine would refuse later: a channel the node does not list
 (`ERR_BEIGNET_LN_QUOTE_EXPIRED`), then with
 `ERR_BEIGNET_LN_CONVERSION_REFUSED` a conversion in progress, an HTLC, a
 pending asset payment change, an asset update not delivered or a round in
-progress, and to bitcoin a ledger the host cannot convert. The engine's
+progress, and to bitcoin a ledger the host cannot convert and histories at
+the channel's funding output whose proofs would pass 4 MiB ("Asset
+conversion proofs would exceed the 4 MiB limit"). The engine's
 own refusal of a start is `ERR_BEIGNET_LN_CONVERSION_REFUSED` with its
 text, and its "Asset conversion host declined the terms" says this
 wallet's reason instead when the decline was this start's. Until the

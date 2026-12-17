@@ -181,6 +181,13 @@ describe('the conversion host of the wallet (#2151 T1a)', () => {
 				expect(readConversionAttempt(tx, ID)).to.deep.equal(
 					record({ reason: 'gone' })
 				);
+				// With the rate and the taker's units verify keeps (#2151 T2a).
+				const kept = record({
+					rate: { coefficient: '100000', scale: 2 },
+					takerUnits: '0'
+				});
+				tx.put(conversionAttemptKey(ID), JSON.stringify(kept));
+				expect(readConversionAttempt(tx, ID)).to.deep.equal(kept);
 				expect(readConversionAttempt(tx, 'ef'.repeat(32))).to.equal(undefined);
 			});
 		});
@@ -196,6 +203,20 @@ describe('the conversion host of the wallet (#2151 T1a)', () => {
 				[ID, JSON.stringify(record({ state: 'done' as 'verified' }))],
 				[ID, JSON.stringify(record({ channelId: 'cd' }))],
 				[ID, JSON.stringify(record({ channelId: 'CD'.repeat(32) }))],
+				// The rate and the taker's units verify keeps (#2151 T2a).
+				...[
+					{ rate: null },
+					{ rate: 'x' },
+					{ rate: { coefficient: '0', scale: 0 } },
+					{ rate: { coefficient: '01', scale: 0 } },
+					{ rate: { coefficient: 5, scale: 0 } },
+					{ rate: { coefficient: '5', scale: -1 } },
+					{ rate: { coefficient: '5', scale: 256 } },
+					{ rate: { coefficient: '5', scale: 1.5 } },
+					{ takerUnits: '-1' },
+					{ takerUnits: '01' },
+					{ takerUnits: 7 }
+				].map((over) => [ID, JSON.stringify(record(over as never))]),
 				[short, JSON.stringify(record({ attempt: short }))]
 			]) {
 				const w = world();

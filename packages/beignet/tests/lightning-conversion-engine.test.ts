@@ -329,6 +329,175 @@ describe('the wallet host and an engine that converts asset channels (#2151 T1a)
 		).to.equal(true);
 	});
 
+	it("W1: the giver's proposal, with the shared input and the funding output, is a candidate the engine's frozen rebuild accepts at the fee it pays, with change and folded, and W is its weight once signed (#2151 T2a)", async function () {
+		const engine = internals();
+		if (
+			!engine?.splice ||
+			!engine.fundingScript ||
+			!engine.fees ||
+			!named('assetConversion:v1')
+		)
+			return this.skip();
+		const { splice, fundingScript, fees } = engine;
+		const { conversionWorld, makeCoin, bip86 } =
+			await import('./lightning-conversion-world');
+		const { conversionWeight } =
+			await import('../src/lightning-conversion-propose');
+		const { Transaction } = await import('bitcoinjs-lib');
+		const { proof } = await import('ts-tap');
+		const point = (n: number): Buffer =>
+			Buffer.from(ecc.pointFromScalar(Buffer.alloc(32, n), true) as Uint8Array);
+		const [o1, o2, n1, n2] = [61, 62, 63, 64].map(point);
+		const root = Buffer.alloc(32, 0x5a);
+		let checked = 0;
+		for (const toAsset of [true, false])
+			for (const giverInitiates of [false, true])
+				for (const F of [253, 1_000, 1_001, 25_000])
+					for (const fold of toAsset ? [false] : [false, true]) {
+						const name = `${toAsset ? 'to an asset' : 'to bitcoin'}, the giver ${giverInitiates ? 'initiating' : 'accepting'}, ${F} sat/kw${fold ? ', folded' : ''}`;
+						// A P2WPKH coin, and as the initiator a P2TR one.
+						const kind = giverInitiates ? 'p2tr' : 'p2wpkh';
+						const w = await conversionWorld({
+							toAsset,
+							giverInitiates,
+							feeratePerKw: F,
+							coins: [{ kind, value: 200_000n }]
+						});
+						const c = BigInt(w.terms.contributions[w.terms.giver]);
+						const B = BigInt(w.terms.fees.budgets[w.terms.giver]);
+						if (fold) {
+							// A coin that leaves a change of 300 sats: folded.
+							const R =
+								(BigInt(F) * BigInt(conversionWeight([kind], [34, 34])) +
+									999n) /
+								1000n;
+							w.giver.funding.coins = [
+								makeCoin({ kind, value: c + 1000n + R + 300n }, 0)
+							];
+						}
+						const proposal = JSON.parse(
+							(await w.giver.propose()).toString('utf8')
+						) as import('../src/lightning-conversion-propose').ConversionProposal;
+						expect(
+							proposal.outputs.some((o) => o.role === 'bitcoin'),
+							name
+						).to.equal(!fold);
+						// The parent: plain to an asset, rooted to bitcoin.
+						const P = 1_000_000n;
+						const parent = new Transaction();
+						parent.version = 2;
+						parent.addInput(Buffer.alloc(32, 9), 0);
+						parent.addOutput(
+							fundingScript.createTaprootFundingScript(
+								o1,
+								o2,
+								undefined,
+								toAsset ? undefined : root
+							).p2trOutput,
+							Number(P)
+						);
+						const fundingOutput = fundingScript.createTaprootFundingScript(
+							n1,
+							n2,
+							undefined,
+							toAsset ? root : undefined
+						).p2trOutput;
+						const kinds: ('p2tr' | 'p2wpkh')[] = [];
+						const txids: Buffer[] = [];
+						let inputSats = 0n;
+						const inputs = [
+							{
+								serialId: 0n,
+								prevTxid: parent.getHash(),
+								prevOutputIndex: 0,
+								sequence: 0xfffffffd,
+								isShared: true
+							},
+							...proposal.inputs.map((i) => {
+								const raw = Buffer.from(i.prevTx, 'base64');
+								const tx = proof.decodeTx(raw);
+								const spent = tx.txOut[i.vout];
+								inputSats += spent.value;
+								kinds.push(spent.pkScript[0] === 0x51 ? 'p2tr' : 'p2wpkh');
+								txids.push(proof.txid(tx));
+								return {
+									serialId: BigInt(i.serial),
+									prevTxid: proof.txid(tx),
+									prevOutputIndex: i.vout,
+									sequence: 0xfffffffd,
+									prevTx: raw
+								};
+							})
+						];
+						const outputs = [
+							{ serialId: 2n, amountSats: P + c, scriptPubkey: fundingOutput },
+							...proposal.outputs.map((o) => ({
+								serialId: BigInt(o.serial),
+								amountSats: BigInt(o.sats),
+								// An asset output's script is its commitment's: any P2TR.
+								scriptPubkey:
+									o.role === 'bitcoin'
+										? Buffer.from(o.script, 'hex')
+										: bip86(Buffer.from(o.key, 'hex'))
+							}))
+						];
+						const fee =
+							inputSats -
+							c -
+							proposal.outputs.reduce((n, o) => n + BigInt(o.sats), 0n);
+						expect(fee <= B, name).to.equal(true);
+						const candidate = splice.buildFinalSpliceCandidate(
+							{
+								parent,
+								parentIndex: 0,
+								oldLocalKey: giverInitiates ? o1 : o2,
+								oldPeerKey: giverInitiates ? o2 : o1,
+								newLocalKey: giverInitiates ? n1 : n2,
+								newPeerKey: giverInitiates ? n2 : n1,
+								localIsSpliceInitiator: giverInitiates,
+								localDelta: c,
+								peerDelta: 0n,
+								localFeeBudget: B,
+								feerate: F,
+								dust: 546n,
+								locktime: 0,
+								conversionRoots: toAsset
+									? { candidate: root }
+									: { parent: root }
+							},
+							inputs,
+							outputs
+						);
+						// Signed: 64-byte Schnorr signatures, and a 72-byte P2WPKH
+						// signature with its key.
+						const signed = candidate.tx.clone();
+						candidate.tx.ins.forEach((input, index) => {
+							const at = txids.findIndex((txid) => txid.equals(input.hash));
+							signed.setWitness(
+								index,
+								at >= 0 && kinds[at] === 'p2wpkh'
+									? [Buffer.alloc(72), Buffer.alloc(33)]
+									: [Buffer.alloc(64)]
+							);
+						});
+						const W = conversionWeight(
+							kinds,
+							proposal.outputs.map(() => 34)
+						);
+						expect(W, name).to.equal(signed.weight());
+						expect(
+							fees.checkFeeSufficiency(fee, signed.weight(), F),
+							name
+						).to.equal(null);
+						if (!fold)
+							expect(fee, name).to.equal(
+								(BigInt(F) * BigInt(W) + 999n) / 1000n
+							);
+						checked++;
+					}
+		expect(checked).to.equal(24);
+	});
+
 	it("E3: each early refusal of a conversion start in the engine's words is a start text of the engine's or a precondition it refuses in those words (#2151 T1b-app)", async function () {
 		const engine = internals();
 		if (!engine?.startTexts || !named('assetConversion:v1')) return this.skip();
