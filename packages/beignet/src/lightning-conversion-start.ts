@@ -502,7 +502,8 @@ export async function quoteConversion(
 	// whatever the peer answers, so it is refused before the ask, which
 	// would spend a quote of the giver's day and hold the channel's one
 	// live quote: to bitcoin no unit of the asset on this side, to an asset
-	// a balance short of this side's keep and the fee. Balances that do not
+	// a balance short of this side's keep, its units' carrier included as
+	// the builder keeps it (#2151 T3a), and the fee. Balances that do not
 	// add up are left to the builder, which refuses them first.
 	const parentSats = BigInt(row.fundingSatoshis);
 	const localMsat = BigInt(row.localBalanceMsat);
@@ -517,7 +518,8 @@ export async function quoteConversion(
 						conversionKeepMsat(
 							row.isOpener === true,
 							parentSats,
-							listingFacts(row)
+							listingFacts(row),
+							true
 						) -
 						1000n * conversionFeeSats(feeratePerKw) <
 					0n

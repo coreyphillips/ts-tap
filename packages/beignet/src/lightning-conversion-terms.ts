@@ -6,6 +6,7 @@ import type {
 	IAssetConversionTermsContext,
 	OpeningRole
 } from './lightning-engine';
+import { payoutFloorSats } from './lightning-dual-funding-data';
 import { BeignetLightningErrorCode } from './lightning-errors';
 import type { AssetProfileChannelView } from './lightning-profile-view';
 
@@ -52,6 +53,14 @@ export const conversionFeeSats = (feeratePerKw: number): bigint =>
  * larger dust limit) and, for the opener, the candidate's commitment fee
  * with no HTLC and its two anchors, as the engine's final reserve check
  * prices a taproot commitment.
+ *
+ * With `assetCarrier`, the side holds units on an asset candidate (#2151
+ * T3a): its reserve is at least what the host's carrier rule asks of the
+ * output that carries them, `payoutFloorSats` at the commitment feerate in
+ * the revoked form, which is never below the delayed one. A smaller carrier
+ * could not pay its own recovery, and the host would refuse to sign the
+ * candidate's exits and every later round over it; the engine's own carrier
+ * check asks only the dust limit.
  */
 export const conversionKeepMsat = (
 	opener: boolean,
@@ -59,7 +68,8 @@ export const conversionKeepMsat = (
 	facts: Pick<
 		IAssetConversionParentFacts,
 		'dustLimitSats' | 'commitmentFeeratePerKw'
-	>
+	>,
+	assetCarrier = false
 ): bigint => {
 	const dust = [facts.dustLimitSats.opener, facts.dustLimitSats.acceptor]
 		.map(BigInt)
@@ -67,6 +77,12 @@ export const conversionKeepMsat = (
 	let reserve = capacitySats / 100n;
 	if (reserve < 546n) reserve = 546n;
 	if (dust > reserve) reserve = dust;
+	if (assetCarrier) {
+		const floor = BigInt(
+			payoutFloorSats(Math.ceil(facts.commitmentFeeratePerKw / 250), true)
+		);
+		if (floor > reserve) reserve = floor;
+	}
 	const cost = opener
 		? BigInt(Math.floor((968 * facts.commitmentFeeratePerKw) / 1000)) + 660n
 		: 0n;
@@ -183,8 +199,9 @@ const byRole = <T>(
  *
  * The giver is this side when the quote is `'local'` (this book issued
  * it) and the peer when it is `'peer'`. To an asset the taker pays its
- * whole balance less what it keeps and the flat fee for the most units
- * that buys, at the quote's rate, and the giver funds the fee from its own
+ * whole balance less what it keeps, its units' carrier included, and the
+ * flat fee for the most units that buys, at the quote's rate, and the
+ * giver funds the fee from its own
  * coin. To bitcoin the taker sells every unit it holds at the rate, less
  * the fee, and the giver brings on chain only what its balance cannot pay
  * of the units' worth and its own reserve; its own units come home
@@ -220,8 +237,12 @@ export function conversionTermsOf(
 		opener: BigInt(facts.balanceMsat.opener),
 		acceptor: BigInt(facts.balanceMsat.acceptor)
 	};
-	const keep = (role: OpeningRole, capacity: bigint): bigint =>
-		conversionKeepMsat(role === 'opener', capacity, facts);
+	const keep = (
+		role: OpeningRole,
+		capacity: bigint,
+		assetCarrier = false
+	): bigint =>
+		conversionKeepMsat(role === 'opener', capacity, facts, assetCarrier);
 	if (balance.opener + balance.acceptor !== 1000n * parent) refuse(x.balances);
 	const toAsset = ctx.direction === 'to-asset';
 	let contributions = { opener: 0n, acceptor: 0n };
@@ -230,8 +251,10 @@ export function conversionTermsOf(
 	let after: { opener: bigint; acceptor: bigint };
 	if (toAsset) {
 		// The most units the taker's balance buys above its keep and the fee.
+		// Its keep holds the carrier of the units it buys; the giver holds
+		// none on the candidate and keeps its plain reserve below.
 		const units = mostUnitsWithin(
-			balance[t] - keep(t, parent) - 1000n * fee,
+			balance[t] - keep(t, parent, true) - 1000n * fee,
 			rate
 		);
 		if (units < 1n) refuse(x.nothing);

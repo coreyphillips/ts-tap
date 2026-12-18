@@ -1526,6 +1526,24 @@ again. The engine converts a channel only for a host with every conversion
 member, so with the option on the node runs as without it. It is not for
 apps yet: payments over a converted channel need a later version.
 
+Over that frozen funding this version also implements
+`signConversionExits` and `verifyConversionExits`, the first of the
+conversion's exits, each checked first against the attempt's own parts (its
+final digest, both fundings, the terms and both holders' views) and each
+answering once, the same again if asked again. To an asset both sides sign
+the candidate's first commitment at the channel's state with the fresh
+joint keys of their proposals and revocable payouts, and verify both
+shares into the leaves and proofs the engine builds the candidate's
+commitments from; to bitcoin nothing new is signed, since the candidate is
+plain and the withdrawal was signed when the funding was authorized, and
+the evidence is the parent's own exits at that state. The shares and the
+evidence stay under the attempt until it ends, and an abandon deletes them,
+since its candidate can never confirm. To an asset the taker keeps enough
+on the candidate for its units' recovery fee: the output that carries them
+must leave 330 sats after that fee at the commitment feerate, so a small
+channel trades fewer units, or is refused before the ask when its balance
+cannot keep that and pay the fee.
+
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
 withdrawal's sats, and the whole funding fee at the agreed feerate, within

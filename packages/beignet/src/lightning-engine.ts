@@ -1072,6 +1072,101 @@ export interface IAssetConversionPlan {
 		authorizations: AssetOpenPair<Buffer>
 	): Promise<IAssetConversionFunding>;
 }
+/**
+ * A funding output as a conversion's exit views name it (#2151 T3a): its
+ * transaction, its index and this side's view of its two keys.
+ */
+export interface IFinalFundingReference {
+	fundingTxHex: string;
+	fundingOutputIndex: number;
+	localFundingPubkey: string;
+	remoteFundingPubkey: string;
+	/** The engine's own key index; the host takes it as given. */
+	localFundingKeyIndex: number;
+}
+/** One side's six channel points, lowercase hex. */
+type FinalOpeningBasepoints = Record<
+	| 'fundingPubkey'
+	| 'revocationBasepoint'
+	| 'paymentBasepoint'
+	| 'delayedPaymentBasepoint'
+	| 'htlcBasepoint'
+	| 'firstPerCommitmentPoint',
+	string
+>;
+/** A channel's commitment terms, as the engine keeps them from its opening. */
+export interface IFinalOpeningTerms {
+	localBasepoints: FinalOpeningBasepoints;
+	remoteBasepoints: FinalOpeningBasepoints;
+	localToSelfDelay: number;
+	remoteToSelfDelay: number;
+	localDustLimitSatoshis: number;
+	remoteDustLimitSatoshis: number;
+	commitmentFeeratePerKw: number;
+}
+/**
+ * One branch of a conversion's exits as a host sees it (#2151 T3a): its
+ * type, funding and both holders' views, built without leaves. The holders
+ * are the update round's own holder view, which takes what the engine
+ * hands. No released engine names a branch's depth; one that does names
+ * the parent's recorded depth and the candidate's lock depth.
+ */
+export type IAssetConversionHostBranch =
+	| {
+			type: 'plain';
+			channelType: string;
+			funding: IFinalFundingReference;
+			local: import('./lightning-dual-update-types').UpdateHolder;
+			remote: import('./lightning-dual-update-types').UpdateHolder;
+			minimumDepth?: number;
+	  }
+	| {
+			type: 'asset';
+			channelType: string;
+			funding: IFinalFundingReference;
+			fundingRoot: Buffer;
+			local: import('./lightning-dual-update-types').UpdateHolder;
+			remote: import('./lightning-dual-update-types').UpdateHolder;
+			minimumDepth?: number;
+	  };
+/** To bitcoin: one withdrawal movement of the layout, at its output in the frozen funding. */
+export interface IAssetConversionWithdrawal {
+	assetId: string;
+	/** The side whose units move. */
+	from: 'initiator' | 'acceptor';
+	outputSerial: bigint;
+	/** The output's index in the frozen funding transaction. */
+	outputIndex: number;
+	units: bigint;
+	/** The output's owner by serial parity: the buyer. */
+	owner: 'local' | 'remote';
+}
+/** What both hosts sign and verify a conversion's exits against (#2151 T3a). */
+export interface IAssetConversionHostExitViews {
+	/** The candidate's commitment terms: the channel's, at the terms' commitment feerate. */
+	terms: IFinalOpeningTerms;
+	originalInitiator: boolean;
+	finalDigest: Buffer;
+	layoutDigest: Buffer;
+	fundingFeeratePerkw: number;
+	/** Initiator first. */
+	paymentBasepoints: AssetOpenPair<Buffer>;
+	/** The current type at N on the live funding. */
+	parent: IAssetConversionHostBranch;
+	/** The target type at N on the candidate's funding. */
+	candidate: IAssetConversionHostBranch;
+	/** To bitcoin: the layout's withdrawal movements. Absent to an asset. */
+	withdrawals?: readonly IAssetConversionWithdrawal[];
+}
+/**
+ * A host's verified exit evidence (#2151 T3a): an asset branch's holder
+ * leaves and proofs, and `null`, written out, for a plain branch.
+ */
+export interface IAssetConversionExitEvidence {
+	parent: Record<'local' | 'remote', IAssetOpenExit> | null;
+	candidate: Record<'local' | 'remote', IAssetOpenExit> | null;
+}
+
 /** A listing row with the conversion an engine from 0.47.0 adds to it. */
 export type ConversionChannelInfo = native.node.IChannelInfo & {
 	conversion?: IConversionStatus;
@@ -1112,6 +1207,10 @@ export interface IAuxiliaryDualFunding {
 	describeConversion?: import('./lightning-dual-conversion').DualConversionHost['describeConversion'];
 	/** The plan over the layout the engine hashed: its calls answer once each (#2151 T2b). */
 	prepareConversion?: import('./lightning-dual-conversion').DualConversionHost['prepareConversion'];
+	/** This side's share of the candidate's exits at the channel's state, once per attempt (#2151 T3a). */
+	signConversionExits?: import('./lightning-dual-conversion').DualConversionHost['signConversionExits'];
+	/** Both shares checked, and the evidence the engine builds the candidate's commitments from (#2151 T3a). */
+	verifyConversionExits?: import('./lightning-dual-conversion').DualConversionHost['verifyConversionExits'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];
@@ -1455,12 +1554,15 @@ export interface IAssetScripts {
 		paymentHash: Buffer,
 		cltvExpiry: number
 	): { success: ITaprootLeafSpend; timeout: ITaprootLeafSpend };
-	/** The funding output whose key commits to the asset root. */
+	/**
+	 * The funding output whose key commits to the asset root; without a
+	 * root, a plain channel's (#2151 T3a), whose key commits to none.
+	 */
 	createTaprootFundingScript(
 		localFundingPubkey: Buffer,
 		remoteFundingPubkey: Buffer,
 		network: undefined,
-		taprootMerkleRoot: Buffer
+		taprootMerkleRoot?: Buffer
 	): { internalKey: Buffer; p2trOutput: Buffer };
 }
 

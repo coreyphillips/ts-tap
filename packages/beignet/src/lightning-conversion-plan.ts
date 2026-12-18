@@ -5,6 +5,7 @@ import {
 	lightning,
 	proof,
 	tapchannel,
+	tapchannelmsg,
 	tapgarden
 } from 'ts-tap';
 import { assetEra } from './lightning-asset-era';
@@ -20,11 +21,14 @@ import {
 import { CONVERSION_TERMS_TEXTS } from './lightning-conversion-terms';
 import {
 	conversionEraKey,
+	conversionJson,
 	conversionPartKey,
 	conversionReservation,
+	readConversionJson,
 	requireLiveConversion,
 	type ConversionAttemptRecord
 } from './lightning-dual-conversion-store';
+import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
 	bytes,
 	encodeFundingEvidence,
@@ -39,8 +43,13 @@ import {
 	type Side
 } from './lightning-dual-funding-data';
 import { htlcRecordLimits } from './lightning-dual-splice';
+import {
+	loadWalletSpliceExits,
+	type WalletSpliceExitReceipt
+} from './lightning-dual-splice-exits';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
 import type { WalletSpliceParentView } from './lightning-dual-splice-proposal';
+import type { UpdateReceipt } from './lightning-dual-update';
 import {
 	scripts,
 	type AssetOpenPair,
@@ -50,7 +59,8 @@ import {
 	type IAssetConversionDescription,
 	type IAssetConversionFunding,
 	type IAssetConversionPlan,
-	type IAssetConversionTerms
+	type IAssetConversionTerms,
+	type IAssetOpenExit
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import { profileUpdateHead } from './lightning-profile-view';
@@ -119,6 +129,31 @@ const fundingKeyOf = (keys: AssetOpenPair<Buffer>): Buffer =>
 		).internalKey
 	);
 
+/** A holder's enrolled exit in its public form: leaves and proofs in hex (#2151 T3a). */
+export interface ConversionPublicExit {
+	toLocal?: { script: string; leafVersion?: number };
+	toRemote?: { script: string; leafVersion?: number };
+	proofs: string;
+}
+/**
+ * The parent's funding as this host recorded it (#2151 T3a): its keys and
+ * key index only where a round's or a splice's receipt holds them, which
+ * an opening at state 0 does not.
+ */
+export interface ConversionParentFunding {
+	fundingTxHex: string;
+	fundingOutputIndex: number;
+	localFundingPubkey?: string;
+	remoteFundingPubkey?: string;
+	localFundingKeyIndex?: number;
+}
+/** A parent holder's point and balances at N, from a round's or a splice's receipt. */
+export interface ConversionParentHolder {
+	point: string;
+	localBalanceMsat: string;
+	remoteBalanceMsat: string;
+}
+
 /** The parent to bitcoin at N, by this attempt's roles. */
 export interface ConversionParent {
 	root: Buffer;
@@ -130,7 +165,95 @@ export interface ConversionParent {
 	groupKey?: Buffer;
 	/** The era's own joint key, which signs this side's share of the parent. */
 	localJointKey: tapgarden.KeyRecord;
+	/**
+	 * What the loader read beside (#2151 T3a), which the exit members read
+	 * from the `parent` part and never load again: the parent funding's
+	 * depth, its funding and proofs, and the exits enrolled at N, with the
+	 * commitments, points and balances a round's or a splice's receipt holds.
+	 */
+	minimumDepth: number;
+	funding: ConversionParentFunding;
+	fundingProofs: Buffer;
+	exits: { local: ConversionPublicExit; remote: ConversionPublicExit };
+	commitments?: { local: string; remote: string };
+	holders?: { local: ConversionParentHolder; remote: ConversionParentHolder };
 }
+
+/** The `parent` part prepare writes to bitcoin (#2151 T3a): plain JSON, hex and decimals. */
+export interface ConversionParentPart {
+	version: 1;
+	minimumDepth: number;
+	funding: ConversionParentFunding;
+	fundingRoot: string;
+	fundingProofs: string;
+	exits: { local: ConversionPublicExit; remote: ConversionPublicExit };
+	commitments?: { local: string; remote: string };
+	holders?: { local: ConversionParentHolder; remote: ConversionParentHolder };
+	/** By this attempt's roles, as the layout's parent units. */
+	units: { assetId: string; initiator: string; acceptor: string }[];
+}
+
+/** The `parent` part of `parent`, as prepare writes it. */
+export const conversionParentPart = (
+	parent: ConversionParent
+): ConversionParentPart => ({
+	version: 1,
+	minimumDepth: parent.minimumDepth,
+	funding: { ...parent.funding },
+	fundingRoot: hex(parent.root),
+	fundingProofs: hex(parent.fundingProofs),
+	exits: {
+		local: { ...parent.exits.local },
+		remote: { ...parent.exits.remote }
+	},
+	...(parent.commitments && { commitments: { ...parent.commitments } }),
+	...(parent.holders && {
+		holders: {
+			local: { ...parent.holders.local },
+			remote: { ...parent.holders.remote }
+		}
+	}),
+	units: parent.units.map((u) => ({
+		assetId: hex(u.assetId),
+		initiator: String(u.initiator),
+		acceptor: String(u.acceptor)
+	}))
+});
+
+/** An exit's public form: its leaves and proofs only, as the engine reads evidence. */
+const publicExit = (e: IAssetOpenExit): ConversionPublicExit => ({
+	...(e.toLocal && { toLocal: { ...e.toLocal } }),
+	...(e.toRemote && { toRemote: { ...e.toRemote } }),
+	proofs: e.proofs
+});
+/** A secured receipt's exit of `side`: its proofs and the commitment's own leaves, as `priorExit` reads them. */
+const securedExit = (
+	r: UpdateReceipt,
+	side: 'local' | 'remote'
+): ConversionPublicExit => {
+	const proofs = side === 'local' ? r.localProofs : r.remoteProofs;
+	const leaves = tapchannelmsg.decodeCommitment(unhex(proofs)).auxLeaves;
+	const leaf = (
+		l: { script: Buffer; leafVersion?: number } | undefined
+	): ConversionPublicExit['toLocal'] =>
+		l && { script: hex(l.script), leafVersion: l.leafVersion };
+	return publicExit({
+		toLocal: leaf(leaves.localAuxLeaf),
+		toRemote: leaf(leaves.remoteAuxLeaf),
+		proofs
+	});
+};
+
+/** What the loader read beside the parent's keys and units (#2151 T3a). */
+type EnrolledParent = Pick<
+	ConversionParent,
+	| 'minimumDepth'
+	| 'funding'
+	| 'fundingProofs'
+	| 'exits'
+	| 'commitments'
+	| 'holders'
+>;
 
 /**
  * The parent the splice's loader read, mapped from the era's roles to
@@ -148,7 +271,7 @@ export function conversionParentOf(
 	owner: Side,
 	issuance: { assetId: string; amount: string },
 	root: Buffer | undefined
-): ConversionParent {
+): Omit<ConversionParent, keyof EnrolledParent> {
 	const parent = origin.parent;
 	const swapped = owner !== origin.localOwner;
 	const balances = parent.balances.map((b) =>
@@ -180,6 +303,80 @@ export function conversionParentOf(
 		localJointKey: origin.localJointKey
 	};
 }
+
+/**
+ * The parent's funding and its exits at N, from the source the loader
+ * took: the secured round's receipt at N, else the adopted splice's
+ * (`adopted`, its receipt), else the opening's at 0.
+ */
+export const enrolledParent = (origin: {
+	minimumDepth: number;
+	parentFunding: FinalOpeningFunding;
+	parentExits: { local: IAssetOpenExit; remote: IAssetOpenExit };
+	secured?: UpdateReceipt;
+	adopted?: WalletSpliceExitReceipt;
+}): EnrolledParent => {
+	const common = {
+		minimumDepth: origin.minimumDepth,
+		fundingProofs: unbytes(origin.parentFunding.proofs)
+	};
+	const r = origin.secured;
+	if (r)
+		return {
+			...common,
+			funding: { ...r.funding },
+			exits: {
+				local: securedExit(r, 'local'),
+				remote: securedExit(r, 'remote')
+			},
+			commitments: { local: r.localCommitment, remote: r.remoteCommitment },
+			holders: {
+				local: {
+					point: r.localPoint,
+					localBalanceMsat: r.localBalanceMsat,
+					remoteBalanceMsat: r.remoteBalanceMsat
+				},
+				remote: {
+					point: r.remotePoint,
+					localBalanceMsat: r.localBalanceMsat,
+					remoteBalanceMsat: r.remoteBalanceMsat
+				}
+			}
+		};
+	const exits = {
+		local: publicExit(origin.parentExits.local),
+		remote: publicExit(origin.parentExits.remote)
+	};
+	const s = origin.adopted?.candidate;
+	if (s) {
+		const holder = (
+			h: WalletSpliceExitReceipt['candidate']['localRecovery']
+		): ConversionParentHolder => ({
+			point: h.point,
+			localBalanceMsat: h.localBalanceMsat,
+			remoteBalanceMsat: h.remoteBalanceMsat
+		});
+		return {
+			...common,
+			funding: { ...s.funding },
+			exits,
+			commitments: { local: s.localCommitment, remote: s.remoteCommitment },
+			holders: {
+				local: holder(s.localRecovery),
+				remote: holder(s.remoteRecovery)
+			}
+		};
+	}
+	// The opening at state 0 recorded no funding keys and no key index.
+	return {
+		...common,
+		funding: {
+			fundingTxHex: hex(unbytes(origin.parentFunding.transaction)),
+			fundingOutputIndex: origin.parentFunding.fundingIndex
+		},
+		exits
+	};
+};
 
 /**
  * To bitcoin, the parent at N through the splice's loader, which verifies
@@ -224,12 +421,26 @@ export async function loadConversionParent(
 		isInitiator: ctx.isInitiator,
 		currentParent: () => view
 	});
-	return conversionParentOf(
-		origin,
-		ctx.isInitiator ? 'initiator' : 'acceptor',
-		issuance,
-		root
-	);
+	// An adopted splice's own receipt, where the loader took that source
+	// and no round secured a later state: its commitments, points and
+	// balances at N (#2151 T3a).
+	const adoptedDigest =
+		'adoptedDigest' in origin ? origin.adoptedDigest : undefined;
+	return {
+		...conversionParentOf(
+			origin,
+			ctx.isInitiator ? 'initiator' : 'acceptor',
+			issuance,
+			root
+		),
+		...enrolledParent({
+			...origin,
+			...(!origin.secured &&
+				adoptedDigest !== undefined && {
+					adopted: loadWalletSpliceExits(store, ctx.channelId, adoptedDigest)
+				})
+		})
+	};
 }
 
 /** What the layout is built from: the record's, the store's and the engine's. */
@@ -741,8 +952,9 @@ export async function conversionLayout(
 }
 
 /** The plan's last part: the frozen funding as both hosts give it. */
-interface FinalPart {
+export interface ConversionFinalPart {
 	version: 1;
+	/** Base64, as every bytes field of the part. */
 	transaction: string;
 	fundingIndex: number;
 	/** To an asset only. */
@@ -751,7 +963,42 @@ interface FinalPart {
 	proofs: string;
 	proofDigest: string;
 	layoutDigest: string;
+	/**
+	 * The sha256 of each authorization, initiator first (#2151 T3a): with
+	 * this side's own, the engine's final digest needs the peer's, which no
+	 * other part keeps. A part T2b's code wrote has none.
+	 */
+	authorizations?: [string, string];
 }
+
+/**
+ * The `final` part in either form (#2151 T3a): plain JSON from T3a's
+ * finalize on, or T2b's `base64(pack(...))`, which never starts with `{`,
+ * so a part an earlier build wrote reads and answers as before. Every
+ * later reader of `final` reads it here, never through `unpack` alone.
+ */
+export const readConversionFinal = (raw: string): ConversionFinalPart =>
+	raw.startsWith('{')
+		? readConversionJson<ConversionFinalPart>(raw)
+		: unpack<ConversionFinalPart>(unbytes(raw));
+
+/** What each of the plan's parts holds. */
+interface PlanParts {
+	consent: Buffer;
+	auth: Buffer;
+	final: ConversionFinalPart;
+}
+/** How each part is kept: the signatures in base64, `final` in plain JSON (#2151 T3a). */
+const PLAN_PART_CODECS: {
+	[P in keyof PlanParts]: [
+		(value: PlanParts[P]) => string,
+		(raw: string) => PlanParts[P]
+	];
+} = {
+	consent: [bytes, unbytes],
+	auth: [bytes, unbytes],
+	final: [conversionJson, readConversionFinal]
+};
 
 /** What the plan's calls read. */
 export interface ConversionPlanInput {
@@ -773,7 +1020,9 @@ export interface ConversionPlanInput {
  * after the tombstone read, a stored part answers byte for byte; else the
  * call's work, then its part, in a transaction that reads the tombstone
  * again. Finalize's answer is always rebuilt from its part, so a replay
- * gives the same object: to bitcoin never a root or proofs.
+ * gives the same object: to bitcoin never a root or proofs. Consent and
+ * authorize keep their bytes in base64; finalize keeps its part in plain
+ * JSON (#2151 T3a), read in either form.
  */
 export function conversionPlan(
 	input: ConversionPlanInput
@@ -784,25 +1033,26 @@ export function conversionPlan(
 		if (!requireLiveConversion(tx, attempt))
 			no('Asset conversion context differs from its record');
 	};
-	const once = (
-		part: 'consent' | 'auth' | 'final',
-		action: () => Promise<Buffer>
-	): Promise<Buffer> =>
+	const once = <P extends keyof PlanParts>(
+		part: P,
+		action: () => Promise<PlanParts[P]>
+	): Promise<PlanParts[P]> =>
 		wallet.lock('wallet', async () => {
+			const [encode, decode] = PLAN_PART_CODECS[part];
 			const key = conversionPartKey(attempt, part);
 			const kept = store.transaction((tx) => {
 				live(tx);
 				return tx.get(key);
 			});
-			if (kept !== undefined) return unbytes(kept);
+			if (kept !== undefined) return decode(kept);
 			const result = await action();
 			const first = store.transaction((tx) => {
 				live(tx);
 				const was = tx.get(key);
-				if (was === undefined) tx.put(key, bytes(result));
+				if (was === undefined) tx.put(key, encode(result));
 				return was;
 			});
-			return first === undefined ? result : unbytes(first);
+			return first === undefined ? result : decode(first);
 		});
 	const acks = (
 		consents: AssetOpenPair<Buffer>
@@ -866,8 +1116,7 @@ export function conversionPlan(
 				no(X.reservation);
 		}
 	};
-	const fundingOf = (raw: Buffer): IAssetConversionFunding => {
-		const part = unpack<FinalPart>(raw);
+	const fundingOf = (part: ConversionFinalPart): IAssetConversionFunding => {
 		return {
 			layoutDigest: unhex(part.layoutDigest, 32),
 			transaction: unbytes(part.transaction),
@@ -931,26 +1180,34 @@ export function conversionPlan(
 						transaction,
 						fundingIndex: complete.fundingIndex
 					};
+					// Both authorizations' digests, as the engine hashes the
+					// same bytes into the final digest the exits sign over.
+					const authorized: [string, string] = [
+						hex(encoding.sha256(Buffer.from(authorizations[0]))),
+						hex(encoding.sha256(Buffer.from(authorizations[1])))
+					];
 					if (toAsset) {
 						// The opening's bundle, without the splice's purpose.
 						const proofs = encodeFundingEvidence(
 							attempt,
 							complete.prove().map((r) => r.provenance)
 						);
-						return pack({
+						return {
 							...common,
 							root: hex(complete.fundingRoot!),
 							proofs: bytes(proofs),
 							proofDigest: hex(encoding.sha256(proofs)),
-							layoutDigest: hex(input.layoutDigest)
-						} satisfies FinalPart);
+							layoutDigest: hex(input.layoutDigest),
+							authorizations: authorized
+						} satisfies ConversionFinalPart;
 					}
-					return pack({
+					return {
 						...common,
 						proofs: bytes(complete.proofs!),
 						proofDigest: hex(complete.proofDigest!),
-						layoutDigest: hex(input.layoutDigest)
-					} satisfies FinalPart);
+						layoutDigest: hex(input.layoutDigest),
+						authorizations: authorized
+					} satisfies ConversionFinalPart;
 				})
 			)
 	};
