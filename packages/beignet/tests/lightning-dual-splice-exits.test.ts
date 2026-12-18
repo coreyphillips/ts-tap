@@ -1232,9 +1232,11 @@ describe('a splice receipt names the balance output of a holder without units (#
 			"each recovery names the device's own balance output from the map, the engine accepting it, when the side without units is " +
 				c.name,
 			async function () {
+				if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
+				// An engine with asset splices has the check: a module the deep
+				// requires no longer find fails the pin here, never skips it.
 				const engine = spliceRecoveryEngine();
-				if (!engine || !('buildTaprootToLocalOutput' in native.script))
-					return this.skip();
+				assert.ok(engine, "The engine's splice recovery check did not load");
 				const trimmed = c.sats < 546;
 				const w = await emptySideSplice(engine, c.empty, c.sats, 0xa1 + 4 * n);
 				for (let i = 0; i < 2; i++) {
@@ -1309,9 +1311,11 @@ describe('a splice receipt names the balance output of a holder without units (#
 			}
 		);
 	it("a holder's units stay all at its balance output: views bound again with the parent's balance outputs swapped are refused with the units text, before any receipt", async function () {
+		if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
+		// An engine with asset splices has the check: a module the deep
+		// requires no longer find fails the pin here, never skips it.
 		const engine = spliceRecoveryEngine();
-		if (!engine || !('buildTaprootToLocalOutput' in native.script))
-			return this.skip();
+		assert.ok(engine, "The engine's splice recovery check did not load");
 		const w = await emptySideSplice(engine, 1, 5000, 0xb1);
 		const i = 0,
 			store = w.devices[i].store;
