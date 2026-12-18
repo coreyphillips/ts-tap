@@ -10,6 +10,7 @@ import {
 	tapchannelmsg,
 	type TapError
 } from 'ts-tap';
+import { readConversionFinal } from '../src/lightning-conversion-plan';
 import type { ConversionProposal } from '../src/lightning-conversion-propose';
 import { conversionTermsDigest } from '../src/lightning-conversion-terms';
 import {
@@ -37,6 +38,7 @@ import {
 import { internals } from './lightning-engine-internals';
 import {
 	conversionWorld,
+	exitViews,
 	openedChannel,
 	type World,
 	type WorldOptions,
@@ -1128,10 +1130,13 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 				expect(tx.txOut[0].value).to.equal(P + c);
 				expect(tx.txIn[0].prevOut.hash).to.deep.equal(proof.txid(w.parent.tx));
 				const id = hex(w.attempt);
-				const part = (s: WorldSide): Record<string, unknown> =>
-					unpack(
-						unbytes(s.conversionRows()[conversionAttemptKey(id) + '/final'])
-					);
+				// Through the one two-form reader (#2151 T3a): the part is plain
+				// JSON from T3a's finalize on.
+				const part = (s: WorldSide): Record<string, unknown> => ({
+					...readConversionFinal(
+						s.conversionRows()[conversionAttemptKey(id) + '/final']
+					)
+				});
 				if (toAsset) {
 					expect(f.fundingRoot).to.have.length(32);
 					const bundle = fundingFiles(f.fundingProofs!);
@@ -1545,6 +1550,129 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 					expect(
 						failure(() => checked(engine, w, w.initiator, base, coinless))
 					).to.equal('Asset conversion exceeds its fee budgets');
+				}
+			});
+
+		for (const [toAsset, giverInitiates, takerRole] of [
+			[true, false, 'opener'],
+			[true, false, 'acceptor'],
+			[true, true, 'opener'],
+			[true, true, 'acceptor'],
+			[false, false, 'opener'],
+			[false, false, 'acceptor'],
+			[false, true, 'opener'],
+			[false, true, 'acceptor']
+		] as const)
+			it(`E2 (#2151 T3a), ${toAsset ? 'to an asset' : 'to bitcoin'}, the giver ${giverInitiates ? 'initiating' : 'accepting'}, the taker the ${takerRole}: each host's final digest over its final part is the engine's assetConversionFinalDigest and verifyConversionCandidate's, and its exits sign over that digest`, async function () {
+				const engine = internals();
+				if (
+					!engine?.layout ||
+					!engine.spliceMessages ||
+					!engine.chainHashes ||
+					!named('assetConversion:v1') ||
+					!revocable()
+				)
+					return this.skip();
+				const w = await world({
+					toAsset,
+					giverInitiates,
+					takerRole,
+					...(!toAsset &&
+						giverInitiates && {
+							facts: takerRole === 'opener' ? BRINGS : BRINGS_OPENER
+						})
+				});
+				const { pair, descriptions } = await describedBoth(w);
+				const base = layoutBase(engine, w, pair);
+				const layouts = sidesOf(w).map((s, i) =>
+					checked(engine, w, s, base, descriptions[i])
+				);
+				const digests = layouts.map((l) =>
+					engine.layout!.assetConversionLayoutDigest(l)
+				);
+				const plans = await preparedBoth(w, digests[0]);
+				const consents: [Buffer, Buffer] = [
+					await plans[0].consent(),
+					await plans[1].consent()
+				];
+				const authorizations: [Buffer, Buffer] = [
+					await plans[0].authorize(consents),
+					await plans[1].authorize(consents)
+				];
+				const funding = [
+					await plans[0].finalize(consents, authorizations),
+					await plans[1].finalize(consents, authorizations)
+				];
+				// A module T3a adds, read here so the file loads on its base.
+				const { conversionFinalDigest } =
+					await import('../src/lightning-conversion-exits');
+				for (const [i, s] of sidesOf(w).entries()) {
+					const verified = engine.layout!.verifyConversionCandidate(
+						layouts[i],
+						{
+							layoutDigest: digests[i],
+							agreement: engine.layout!.assetConversionAgreementDigest(
+								digests[i],
+								plans[i].digest
+							),
+							planDigest: plans[i].digest
+						},
+						s.ctx.isInitiator,
+						Transaction.fromBuffer(funding[i].transaction),
+						funding[i] as unknown as Record<string, unknown>,
+						authorizations
+					);
+					const part = readConversionFinal(
+						s.conversionRows()[conversionAttemptKey(hex(w.attempt)) + '/final']
+					);
+					const digest = conversionFinalDigest({
+						layoutDigest: digests[i],
+						targetType: w.terms.targetType,
+						transaction: unbytes(part.transaction),
+						...(part.root !== undefined && {
+							root: Buffer.from(part.root, 'hex')
+						}),
+						authorizations: [
+							Buffer.from(part.authorizations![0], 'hex'),
+							Buffer.from(part.authorizations![1], 'hex')
+						],
+						proofDigest: Buffer.from(part.proofDigest, 'hex')
+					});
+					expect(digest).to.deep.equal(verified.finalDigest);
+					expect(digest).to.deep.equal(
+						engine.layout!.assetConversionFinalDigest(
+							digests[i],
+							Buffer.from(w.terms.targetType, 'hex'),
+							Transaction.fromBuffer(funding[i].transaction).getHash(),
+							funding[i].fundingRoot,
+							authorizations,
+							funding[i].proofDigest
+						)
+					);
+					// The host's own scope takes the engine's digest.
+					const views = exitViews(w, s, {
+						layoutDigest: digests[i],
+						pair,
+						plans: [plans[0], plans[1]],
+						consents,
+						authorizations,
+						funding: funding[i],
+						description: descriptions[i]
+					});
+					expect(views.finalDigest).to.deep.equal(verified.finalDigest);
+					views.finalDigest = Buffer.from(verified.finalDigest);
+					expect(
+						await outcome(() =>
+							s.host.signConversionExits(
+								{
+									...s.ctx,
+									attempt: Buffer.from(s.ctx.attempt),
+									parent: { ...s.ctx.parent }
+								},
+								views
+							)
+						)
+					).to.equal('answered');
 				}
 			});
 

@@ -118,6 +118,15 @@ export interface Internals {
 			layoutDigest: Buffer,
 			planDigest: Buffer
 		): Buffer;
+		/** The final digest the exits sign over (#2151 T3a, E2). */
+		assetConversionFinalDigest(
+			layoutDigest: Buffer,
+			targetType: Buffer,
+			candidateHash: Buffer,
+			fundingRoot: Buffer | undefined,
+			authorizations: readonly [Buffer, Buffer],
+			proofDigest: Buffer
+		): Buffer;
 		verifyConversionCandidate(
 			layout: Record<string, unknown>,
 			acknowledged: {
@@ -138,6 +147,26 @@ export interface Internals {
 	};
 	/** The regtest chain hash a layout names: undefined on an engine without it. */
 	chainHashes?: { REGTEST_CHAIN_HASH: Buffer };
+	/**
+	 * A conversion's signature round, the commitment builder its views run
+	 * and the store's reader of an asset opening's own branch, which reads
+	 * only its argument (#2151 T3a, E5): undefined before 0.47.0.
+	 */
+	round?: {
+		ConversionSignatureRound: { prototype: object };
+		buildFinalCommitmentView(
+			candidate: unknown,
+			terms: unknown,
+			owner: 'local' | 'remote',
+			point: Buffer,
+			height: bigint,
+			balances: { localBalanceMsat: bigint; remoteBalanceMsat: bigint },
+			htlcs: readonly unknown[],
+			fundingRef?: unknown,
+			as?: { channelType: string; openingRoot?: Buffer }
+		): { tx: { toHex(): string; getId(): string } };
+		openingAssetBranch(opening: unknown): Record<string, unknown>;
+	};
 	check: (this: { request(): unknown }, host: unknown) => void;
 	refused: new (...args: never[]) => Error;
 	/**
@@ -197,6 +226,14 @@ export const internals = (): Internals | undefined => {
 		const spliceMessages =
 			optional<Internals['spliceMessages']>('message/splice.js');
 		const chainHashes = optional<Internals['chainHashes']>('chain/hashes.js');
+		const signatureRound = optional<{
+			ConversionSignatureRound?: { prototype: object };
+		}>('channel/asset-conversion-signature-round.js');
+		const commitment = optional<{
+			buildFinalCommitmentView?: NonNullable<
+				Internals['round']
+			>['buildFinalCommitmentView'];
+		}>('channel/final-opening-commitment.js');
 		const startTexts = (
 			conversion as { ASSET_CONVERSION_START_TEXTS?: Record<string, string> }
 		).ASSET_CONVERSION_START_TEXTS;
@@ -281,6 +318,20 @@ export const internals = (): Internals | undefined => {
 			chainHashes: Buffer.isBuffer(chainHashes?.REGTEST_CHAIN_HASH)
 				? chainHashes
 				: undefined,
+			round:
+				signatureRound?.ConversionSignatureRound &&
+				commitment?.buildFinalCommitmentView &&
+				typeof SqliteStorage.prototype.openingAssetBranch === 'function'
+					? {
+							ConversionSignatureRound: signatureRound.ConversionSignatureRound,
+							buildFinalCommitmentView: commitment.buildFinalCommitmentView,
+							openingAssetBranch: (opening: unknown) =>
+								SqliteStorage.prototype.openingAssetBranch.call(
+									undefined,
+									opening
+								)
+						}
+					: undefined,
 			check,
 			refused: batch.AssetUpdateRefused,
 			node: (
