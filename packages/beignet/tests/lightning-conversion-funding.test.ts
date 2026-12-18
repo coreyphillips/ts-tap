@@ -177,6 +177,8 @@ interface Signing {
 	gate?: Promise<void>;
 	/** While set, changes input `n`'s stack before it is returned. */
 	corrupt?: (n: number, stack: Buffer[]) => Buffer[];
+	/** While set, adds a stack for input `extra`, which was not asked for. */
+	extra?: number;
 	/** The coins, as the world's fake chain lists them. */
 	coins: WorldCoin[];
 }
@@ -494,6 +496,8 @@ const signingWallet = (w: World, specs: readonly CoinSpec[]): Signing => {
 						];
 				witnesses.set(i, signing.corrupt ? signing.corrupt(i, stack) : stack);
 			}
+			if (signing.extra !== undefined)
+				witnesses.set(signing.extra, [Buffer.alloc(64)]);
 			return witnesses;
 		}
 	};
@@ -1140,7 +1144,12 @@ describe('signConversionFunding of the wallet host (#2151 T4a1)', function () {
 						prevouts(g, (p) => (p.values[shared] -= 1n))
 					],
 					['a script short', prevouts(g, (p) => p.scripts.pop())],
-					['a value short', prevouts(g, (p) => p.values.pop())]
+					['a value short', prevouts(g, (p) => p.values.pop())],
+					[
+						'a script too many',
+						prevouts(g, (p) => p.scripts.push(p.scripts[0]))
+					],
+					['a value too many', prevouts(g, (p) => p.values.push(1n))]
 				] as const)
 					await refuses(
 						v,
@@ -1266,20 +1275,100 @@ describe('signConversionFunding of the wallet host (#2151 T4a1)', function () {
 					n === p2tr[0] ? [...s, Buffer.alloc(1)] : s
 				);
 				await corrupt('an empty stack', (n, s) => (n === p2wpkh ? [] : s));
-				// Signed at last, at a second before the expiry.
+				v.signing.extra = shared;
+				await refuses(
+					v,
+					g,
+					'a stack it was not asked for',
+					() => sign(g),
+					T.signature,
+					true
+				);
+				v.signing.extra = undefined;
+				// Any other refusal of the wallet keeps its own text.
+				const parentTx = v.signing.chain.get(g.s.ctx.parent.txid)!;
+				v.signing.chain.delete(g.s.ctx.parent.txid);
+				await refuses(
+					v,
+					g,
+					'the wallet missing the parent',
+					() => sign(g),
+					'PSBT previous output does not match chain',
+					true
+				);
+				v.signing.chain.set(g.s.ctx.parent.txid, parentTx);
+				// A wallet without the coins check: its own signing refuses.
+				const anchor = g.s.wallet.anchor as {
+					checkReservedSpliceBitcoin?: unknown;
+				};
+				const check = anchor.checkReservedSpliceBitcoin;
+				delete anchor.checkReservedSpliceBitcoin;
+				g.s.funding.frozen.delete(coin);
+				await refuses(
+					v,
+					g,
+					'a coin no longer reserved, said by the signing',
+					() => sign(g),
+					T.reservation,
+					true
+				);
+				g.s.funding.frozen.set(coin, w.tag);
+				// Signed at last, at a second before the expiry, by that wallet.
 				expect(g.s.clock.now).to.equal(expiresAt - 1n);
 				const stacks = await sign(g);
 				expect(recordOf(g.s, w)).to.include({ state: 'signed' });
+				anchor.checkReservedSpliceBitcoin = check;
 				// A replay naming another digest, candidate or indices.
 				const part = g.s.conversionRows()[partKey(w, 'funding')];
-				const stored = JSON.parse(part) as Record<string, unknown>;
+				const stored = JSON.parse(part) as {
+					indices: number[];
+					stacks: string[][];
+				};
 				for (const [name, value] of [
 					['other indices', { ...stored, indices: [...own].reverse() }],
+					[
+						'fewer indices',
+						{
+							...stored,
+							indices: own.slice(0, -1),
+							stacks: stored.stacks.slice(0, -1)
+						}
+					],
 					['another digest', { ...stored, finalDigest: 'dd'.repeat(32) }],
 					['another candidate', { ...stored, txid: 'dd'.repeat(32) }]
 				] as const)
 					await withRow(g, partKey(w, 'funding'), JSON.stringify(value), () =>
 						refuses(v, g, `a replay of ${name}`, () => sign(g), T.frozen)
+					);
+				// A part that does not read is no answer.
+				for (const [name, value] of [
+					['another version', { ...stored, version: 2 }],
+					['a digest not 64 hex', { ...stored, finalDigest: 'dd' }],
+					['a txid not 64 hex', { ...stored, txid: 'DD'.repeat(32) }],
+					['indices not a list', { ...stored, indices: 1 }],
+					[
+						'an index not an integer',
+						{ ...stored, indices: [0.5, ...own.slice(1)] }
+					],
+					['stacks not a list', { ...stored, stacks: {} }],
+					['a stack short', { ...stored, stacks: stored.stacks.slice(1) }],
+					[
+						'a stack not a list',
+						{ ...stored, stacks: ['00', ...stored.stacks.slice(1)] }
+					],
+					[
+						'an item not hex',
+						{ ...stored, stacks: [['0g'], ...stored.stacks.slice(1)] }
+					]
+				] as const)
+					await withRow(g, partKey(w, 'funding'), JSON.stringify(value), () =>
+						refuses(
+							v,
+							g,
+							`a funding part of ${name}`,
+							() => sign(g),
+							T.retained
+						)
 					);
 				expect(await sign(g)).to.deep.equal(stacks);
 				// A replay answers before the expiry is read.
@@ -1292,6 +1381,84 @@ describe('signConversionFunding of the wallet host (#2151 T4a1)', function () {
 	});
 
 	describe('FS4: the abandon race', () => {
+		interface Tx {
+			get(key: string): string | undefined;
+			put(key: string, value: string): void;
+			remove(key: string): void;
+			keys(prefix: string): string[];
+		}
+		/**
+		 * `land` runs as its own transaction right before the first
+		 * transaction after one that read `key` (AR's helper): for the
+		 * taker, which reads and writes with no await between, it lands
+		 * while it computes.
+		 */
+		const between = (s: WorldSide, key: string, land: () => void): void => {
+			const store = s.store as unknown as {
+				transaction<V>(run: (tx: Tx) => V): V;
+			};
+			const original = store.transaction;
+			let armed = false;
+			store.transaction = <V>(run: (tx: Tx) => V): V => {
+				if (armed) {
+					store.transaction = original;
+					land();
+					return original.call(store, run) as V;
+				}
+				return original.call(store, (tx: Tx) =>
+					run({
+						get: (k: string): string | undefined => {
+							if (k === key) armed = true;
+							return tx.get(k);
+						},
+						put: (k: string, value: string): void => tx.put(k, value),
+						remove: (k: string): void => tx.remove(k),
+						keys: (prefix: string): string[] => tx.keys(prefix)
+					})
+				) as V;
+			};
+		};
+
+		it("the taker's write reads the tombstone: an abandon that lands while it computes refuses it, and a signed answer another call wrote first stands", async function () {
+			if (!revocable()) return this.skip();
+			const v = await retained({ toAsset: false, attempt: 0xf5 });
+			const { w } = v;
+			const t = v.taker;
+			const key = conversionAttemptKey(hex(w.attempt));
+			const before = t.s.conversionRows();
+			// Another call's answer lands first: the record signed, its part.
+			const first = JSON.stringify({
+				...partFor(t.args, []),
+				txid: 'ee'.repeat(32)
+			});
+			const signed = JSON.stringify({ ...recordOf(t.s, w), state: 'signed' });
+			between(t.s, partKey(w, 'exits'), () =>
+				t.s.store.transaction((tx) => {
+					tx.put(key, signed);
+					tx.put(partKey(w, 'funding'), first);
+				})
+			);
+			expect(await outcome(() => sign(t))).to.equal(refused(T.retained));
+			expect(t.s.conversionRows()[key]).to.equal(signed);
+			expect(t.s.conversionRows()[partKey(w, 'funding')]).to.equal(first);
+			// Back to retained; then an abandon lands while it computes.
+			t.s.store.transaction((tx) => {
+				tx.put(key, before[key]);
+				tx.remove(partKey(w, 'funding'));
+			});
+			let told: Promise<void> | undefined;
+			between(t.s, partKey(w, 'exits'), () => {
+				told = t.s.host.abandonConversion(ctxOf(t.s), 'while answering');
+			});
+			expect(await outcome(() => sign(t))).to.equal(refused(T.abandoned));
+			await told;
+			expect(recordOf(t.s, w)).to.include({
+				state: 'abandoned',
+				reason: 'while answering'
+			});
+			expect(partsOf(t.s, w)).to.deep.equal([]);
+		});
+
 		it('an abandon while the wallet signs: its tombstone lands at once, the write refuses, nothing is answered or kept, and the release follows the lock', async function () {
 			if (!revocable()) return this.skip();
 			const v = await retained({ toAsset: true, attempt: 0xf1 });
@@ -1301,7 +1468,8 @@ describe('signConversionFunding of the wallet host (#2151 T4a1)', function () {
 			v.signing.gate = new Promise<void>((resolve) => (open = resolve));
 			let answer: unknown;
 			const pending = outcome(async () => (answer = await sign(g)));
-			while (!v.signing.signed.length) await tick();
+			for (let i = 0; i < 1000 && !v.signing.signed.length; i++) await tick();
+			expect(v.signing.signed).to.have.length(1);
 			const told = g.s.host.abandonConversion(ctxOf(g.s), 'while signing');
 			// Written before its first await: the tombstone and the marker.
 			expect(recordOf(g.s, w)).to.include({
