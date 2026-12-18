@@ -1301,6 +1301,8 @@ export interface IAuxiliaryDualFunding {
 	verifyConversionExits?: import('./lightning-dual-conversion').DualConversionHost['verifyConversionExits'];
 	/** Both branches of the exits as the engine retains them, and to bitcoin the buyer's withdrawal receipts (#2151 T3b). */
 	retainConversionExits?: import('./lightning-dual-conversion').DualConversionHost['retainConversionExits'];
+	/** This side's witnesses of the candidate funding, `[]` at the taker, kept before they are answered (#2151 T4a1). */
+	signConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['signConversionFunding'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

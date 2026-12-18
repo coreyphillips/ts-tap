@@ -5,6 +5,12 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, the host hands the engine
+  `signConversionFunding`, in which the quote giver signs its own coins and,
+  to an asset, its anchors of the frozen funding while they are still
+  reserved and the taker answers `[]`, each recording the attempt signed
+  before it answers; it is not for apps yet.
 - Asset Lightning: an asset splice's exit receipts name a device's balance
   output from the commitment's map whether or not it holds units, so the
   engine keeps a splice in which one side holds none but has a balance

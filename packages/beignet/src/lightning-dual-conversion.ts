@@ -1,4 +1,14 @@
-import { lightning, proof, rfq, TapError, tapgarden, type asset } from 'ts-tap';
+import type { Transaction } from 'bitcoinjs-lib';
+import {
+	isTapError,
+	lightning,
+	proof,
+	rfq,
+	TapError,
+	tapgarden,
+	WalletErrorCode,
+	type asset
+} from 'ts-tap';
 import {
 	CONVERSION_EXIT_TEXTS,
 	EXIT_STATES,
@@ -14,6 +24,15 @@ import {
 	type ExitEvidencePart
 } from './lightning-conversion-exits';
 import {
+	answeredFunding,
+	checkedStacks,
+	CONVERSION_FUNDING_TEXTS,
+	frozenFunding,
+	fundingPart,
+	fundingPsbt,
+	fundingScope
+} from './lightning-conversion-funding';
+import {
 	conversionMarkerOf,
 	CONVERSION_QUOTES_PER_DAY,
 	isConversionQuote
@@ -23,6 +42,7 @@ import {
 	conversionLayout,
 	conversionParentPart,
 	conversionPlan,
+	conversionUnitsHeld,
 	loadConversionParent,
 	type ConversionLayout
 } from './lightning-conversion-plan';
@@ -161,6 +181,13 @@ export const CONVERSION_RESTART_REASON = 'Asset conversion ended by a restart';
  * The states the first attach after a bind abandons: an attempt before
  * its funding signatures, which no member of this bind can be running yet.
  * `signed` and `abandoned` are never touched.
+ *
+ * `signed` means answered (#2151 T4a1): sign writes it before it answers
+ * anything, and the engine may hold that answer, the giver's witnesses or
+ * the taker's `[]`, and sends its `tx_signatures` only after it. A signed
+ * attempt whose candidate was never released gets its abandon from the
+ * engine's told pass, which repeats until answered; one released can
+ * confirm, so nothing here may release its coins or delete its parts.
  *
  * `retained` is among them (#2151 T3b, section 7). A record a crash left
  * there, after retain's write and before the engine's own exits write,
@@ -1125,6 +1152,56 @@ export class DualConversionHost {
 	}
 
 	/**
+	 * This side's witnesses of the conversion's candidate funding (#2151
+	 * T4a1, contract v1.1 section 3), once per attempt: the giver's for its
+	 * own coins and anchors, the taker's `[]`. The giver runs inside the
+	 * wallet lock, its tombstone read in the scope there; the taker takes
+	 * none (S3). In order: the scope (the record `retained`, or `signed`
+	 * for a replay, and the final digest its own); the frozen funding; a
+	 * replay answers the stored part; the agreement unexpired; at the giver
+	 * its coins and units still reserved and its inputs unspent, one
+	 * signing of its own inputs over a PSBT built from the frozen candidate
+	 * and every stack checked; then one transaction writes the record
+	 * `signed` with the part, and only then does it answer. Every refusal
+	 * but `NotReady` is `ConversionRefused`, said to `onError`.
+	 */
+	async signConversionFunding(
+		ctx: IAssetConversionContext,
+		finalDigest: Buffer,
+		unsigned: Transaction,
+		indices: number[],
+		prevouts: { scripts: Buffer[]; values: bigint[] }
+	): Promise<Buffer[][]> {
+		if (!validContext(ctx))
+			return this.refused(Error('Invalid asset conversion context'));
+		const { wallet } = this.ready();
+		try {
+			const attempt = ctx.attempt.toString('hex');
+			// The taker's lockless path (S3): it signs and reserves nothing,
+			// and is asked only after the giver's tx_signatures, within the
+			// engine's 15 s, so a wallet lock held elsewhere would fail it.
+			// Its one write is atomic against abandon's, whichever lands first.
+			const role = this.store.transaction(
+				(tx) => readConversionAttempt(tx, attempt)?.role
+			);
+			const answer = (): Promise<Buffer[][]> =>
+				this.fundingAnswer(
+					wallet,
+					ctx,
+					finalDigest,
+					unsigned,
+					indices,
+					prevouts
+				);
+			return role === 'taker'
+				? await answer()
+				: await wallet.lock('wallet', answer);
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
 	 * The raw lengths of the proof files of every asset record at
 	 * `outpoint` (`txid:index`, display order), as N1 reads them: a record
 	 * without one counts nothing, and fails the parent's own load later.
@@ -1283,6 +1360,81 @@ export class DualConversionHost {
 			// A reporter that fails changes no answer.
 		}
 		throw refusal;
+	}
+
+	/** Sign's steps 1 to 8, the giver's inside the wallet lock. */
+	private async fundingAnswer(
+		wallet: AssetLightningWallet,
+		ctx: IAssetConversionContext,
+		finalDigest: Buffer,
+		unsigned: Transaction,
+		indices: number[],
+		prevouts: { scripts: Buffer[]; values: bigint[] }
+	): Promise<Buffer[][]> {
+		const F = CONVERSION_FUNDING_TEXTS;
+		const code = BeignetLightningErrorCode.ConversionRefused;
+		const s = fundingScope(this.store, ctx, finalDigest);
+		const f = frozenFunding(
+			s,
+			ctx,
+			parentOutPoint(ctx),
+			unsigned,
+			indices,
+			prevouts
+		);
+		// Before the expiry (N4): an answer given is given again.
+		if (s.answered) return answeredFunding(s.answered, f, finalDigest);
+		if (BigInt(s.terms.agreement.expiresAt) <= this.now())
+			refuse(code, CONVERSION_VERIFY_TEXTS.expired);
+		let stacks: Buffer[][] = [];
+		if (s.giver) {
+			// A wallet that can never sign this PSBT says FundingLost.
+			const lost = (error: unknown): never => {
+				if (isTapError(error, WalletErrorCode.FundingLost))
+					refuse(code, F.reservation);
+				throw error;
+			};
+			try {
+				await wallet.anchor.checkReservedSpliceBitcoin?.(s.local.psbt!);
+			} catch (error) {
+				lost(error);
+			}
+			await conversionUnitsHeld(
+				wallet,
+				s.attempt,
+				s.local.selected,
+				F.reservation
+			);
+			for (const n of f.own)
+				if (!(await wallet.chain.isAnchorUnspent(f.tx.ins[n], f.scripts[n])))
+					refuse(code, F.reservation);
+			const psbt = fundingPsbt(s, f).toBase64();
+			let signed: Map<number, Buffer[]>;
+			try {
+				signed = await wallet.anchor.signTransferInputs!(psbt, f.own);
+			} catch (error) {
+				return lost(error);
+			}
+			stacks = checkedStacks(f, signed);
+		}
+		const part = fundingPart(finalDigest, f, stacks);
+		// T3's M1: `signed` is written before any answer, the taker's `[]`
+		// included, in the transaction that reads the tombstone. The engine
+		// signs the shared input only after every side's host answered, and
+		// sends no tx_signatures before that, so a record still `retained`
+		// at a restart has no funding signature out and the step may end it.
+		this.store.transaction((tx) => {
+			const record =
+				requireLiveConversion(tx, s.attempt) ??
+				refuse(code, CONVERSION_PROPOSE_TEXTS.context);
+			if (record.state !== 'retained') refuse(code, F.retained);
+			tx.put(
+				conversionAttemptKey(s.attempt),
+				JSON.stringify({ ...record, state: 'signed' })
+			);
+			tx.put(conversionPartKey(s.attempt, 'funding'), conversionJson(part));
+		});
+		return stacks;
 	}
 
 	/**

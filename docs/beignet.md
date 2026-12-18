@@ -1552,6 +1552,24 @@ the output that carries them must leave 330 sats after that fee at the
 commitment feerate, so a small channel trades fewer units, or is refused
 before the ask when its balance cannot keep that and pay the fee.
 
+Over the retained exits this version also implements the conversion's
+funding signature, `signConversionFunding`, still not for apps. It checks
+the engine's candidate against the attempt's own parts first: the frozen
+transaction byte for byte, this side's inputs in their order, every input's
+previous output (the shared input's from the parent funding the exits
+kept) and the agreement's expiry. The quote giver then signs only its own
+inputs of the candidate, inside the wallet lock and while its coins and
+units are still reserved and its inputs unspent: to an asset its asset
+anchors and its wallet coins, to bitcoin its wallet coins, never the shared
+input, which the engine signs; it checks every witness before it answers.
+The taker brings no input and answers `[]`, without the wallet lock. Each
+side records the attempt `signed`, with what it answered, before it
+answers, so `signed` means answered, `[]` included. An answer asked for
+again is given again; an abandon deletes it with every other part and
+releases the giver's coins and units; and the first start after the node
+binds leaves a `signed` attempt as it is, since the engine may already hold
+its answer.
+
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
 withdrawal's sats, and the whole funding fee at the agreed feerate, within

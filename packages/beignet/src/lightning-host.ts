@@ -387,7 +387,11 @@ export const createAssetLightningHost = <F = unknown>(
 						retainConversionExits: (
 							...args: Parameters<DualConversionHost['retainConversionExits']>
 						): ReturnType<DualConversionHost['retainConversionExits']> =>
-							conversions.retainConversionExits(...args)
+							conversions.retainConversionExits(...args),
+						signConversionFunding: (
+							...args: Parameters<DualConversionHost['signConversionFunding']>
+						): ReturnType<DualConversionHost['signConversionFunding']> =>
+							conversions.signConversionFunding(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice

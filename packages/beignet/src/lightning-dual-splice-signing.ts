@@ -35,12 +35,20 @@ export interface SplicePrevouts {
 	scripts: readonly Buffer[];
 	values: readonly bigint[];
 }
-function verifyWitness(
+/**
+ * Throws unless `stack` spends input `index` of `tx`: a 64-byte key-path
+ * Schnorr signature for a P2TR prevout, or a P2WPKH signature with its key
+ * at `SIGHASH_ALL`. `lowS` (#2151 T4a1, the conversion's funding) also
+ * refuses a high-S P2WPKH signature, as the engine's own funding witness
+ * check does; the splice passes none.
+ */
+export function verifyWitness(
 	tx: Transaction,
 	scripts: Buffer[],
 	values: number[],
 	index: number,
-	stack: Buffer[]
+	stack: Buffer[],
+	options: { lowS?: boolean } = {}
 ): void {
 	const prev = scripts[index];
 	if (prev.length === 34 && prev[0] === 0x51 && prev[1] === 32) {
@@ -70,7 +78,8 @@ function verifyWitness(
 			ecc.verify(
 				tx.hashForWitnessV0(index, p2pkh, values[index], sig.hashType),
 				key,
-				sig.signature
+				sig.signature,
+				options.lowS
 			)
 		)
 			return;
