@@ -167,6 +167,11 @@ export interface Internals {
 		): { tx: { toHex(): string; getId(): string } };
 		openingAssetBranch(opening: unknown): Record<string, unknown>;
 	};
+	/**
+	 * The engine's canonical form of a retained conversion branch, which
+	 * its exits write runs (#2151 T3b, E4): undefined before 0.47.0.
+	 */
+	exits?: { canonicalFinalExitBranch(branch: unknown): unknown };
 	check: (this: { request(): unknown }, host: unknown) => void;
 	refused: new (...args: never[]) => Error;
 	/**
@@ -234,6 +239,9 @@ export const internals = (): Internals | undefined => {
 				Internals['round']
 			>['buildFinalCommitmentView'];
 		}>('channel/final-opening-commitment.js');
+		const exits = optional<Internals['exits']>(
+			'storage/final-conversion-exits.js'
+		);
 		const startTexts = (
 			conversion as { ASSET_CONVERSION_START_TEXTS?: Record<string, string> }
 		).ASSET_CONVERSION_START_TEXTS;
@@ -331,6 +339,10 @@ export const internals = (): Internals | undefined => {
 									opening
 								)
 						}
+					: undefined,
+			exits:
+				typeof exits?.canonicalFinalExitBranch === 'function'
+					? exits
 					: undefined,
 			check,
 			refused: batch.AssetUpdateRefused,

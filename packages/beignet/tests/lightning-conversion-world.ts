@@ -1,3 +1,4 @@
+import * as ecc from '@bitcoinerlab/secp256k1';
 import { channel as engineChannel } from 'beignet/lightning';
 import { Psbt, Transaction } from 'bitcoinjs-lib';
 import { createHash } from 'crypto';
@@ -6,6 +7,7 @@ import {
 	lightning,
 	proof,
 	TapError,
+	tapchannelmsg,
 	tapgarden,
 	WalletErrorCode,
 	type rfq,
@@ -38,6 +40,7 @@ import {
 	type IAssetConversionBitcoin,
 	type IAssetConversionContext,
 	type IAssetConversionDescription,
+	type IAssetConversionExitEvidence,
 	type IAssetConversionFunding,
 	type IAssetConversionHostExitViews,
 	type IAssetConversionParentFacts,
@@ -65,7 +68,10 @@ import {
 	type ConversionSide
 } from './lightning-conversion-fixture';
 import { openingFixture } from './lightning-dual-splice-fixture';
-import { fundingInternal } from './lightning-dual-splice-test-keys';
+import {
+	fundingInternal,
+	fundingPrivateKey
+} from './lightning-dual-splice-test-keys';
 import {
 	base,
 	bp,
@@ -463,6 +469,15 @@ export interface WorldOptions {
 	 * conversion's N is 1 and its parent the round's receipt.
 	 */
 	secured?: boolean;
+	/** The parent's channel type in the engine's context, `00` when left out (#2151 T3b). */
+	parentChannelType?: string;
+	/**
+	 * To bitcoin in a plan world (#2151 T3b, S3): the parent an asset
+	 * splice of the opened channel that moved no unit, adopted in process
+	 * at state 0, so the conversion's parent is the splice candidate and its
+	 * enrolled exits the splice's own receipt.
+	 */
+	spliced?: boolean;
 }
 
 export interface World {
@@ -484,6 +499,15 @@ export interface World {
 	pair(): Promise<[Buffer, Buffer]>;
 	/** To bitcoin with `secured`: the round each side ran at state 1, by opening role. */
 	rounds?: ByOpeningRole<UpdateRound>;
+	/**
+	 * To bitcoin with `spliced`: each device's views of the splice
+	 * candidate's two commitments, and its key index, by opening role
+	 * (the opener's first): the parent at N the exits read.
+	 */
+	spliced?: {
+		holders: [UpdateHolder, UpdateHolder][];
+		keyIndex: [number, number];
+	};
 }
 
 /** A plan world's parent funding. */
@@ -604,10 +628,20 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 	const takerRole = o.takerRole ?? 'opener';
 	const attempt = Buffer.alloc(32, o.attempt ?? 0xa1);
 	const channel = o.plan && !o.toAsset ? await openedChannel() : undefined;
+	const spliced =
+		channel && o.spliced ? await adoptedSplice(channel) : undefined;
 	const facts = parentFacts({
 		...(channel && {
 			parentValueSats: '100000',
 			balanceMsat: { opener: '60000000', acceptor: '40000000' }
+		}),
+		// The splice took its fee from the opener's side.
+		...(spliced && {
+			parentValueSats: String(spliced.parent.value),
+			balanceMsat: {
+				opener: String(spliced.parent.value * 1000n - 40_000_000n),
+				acceptor: '40000000'
+			}
 		}),
 		// An asset candidate holds at most 83 HTLCs a side, which the
 		// engine's record limits check: CF's 483 suit a plain one only.
@@ -615,15 +649,17 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			o.toAsset && { maxAcceptedHtlcs: { opener: 30, acceptor: 40 } }),
 		...o.facts
 	});
-	const parent: WorldParent = channel
-		? {
-				tx: channel.result.transaction,
-				index: 0,
-				value: 100_000n,
-				keys: { opener: pub(OPENED_KEYS[0]), acceptor: pub(OPENED_KEYS[1]) },
-				root: channel.result.fundingRoot
-			}
-		: plainParent(BigInt(facts.parentValueSats));
+	const parent: WorldParent = spliced
+		? spliced.parent
+		: channel
+			? {
+					tx: channel.result.transaction,
+					index: 0,
+					value: 100_000n,
+					keys: { opener: pub(OPENED_KEYS[0]), acceptor: pub(OPENED_KEYS[1]) },
+					root: channel.result.fundingRoot
+				}
+			: plainParent(BigInt(facts.parentValueSats));
 	const parentTxid = Buffer.from(proof.txid(parent.tx))
 		.reverse()
 		.toString('hex');
@@ -655,9 +691,11 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 		ring: TestKeys
 	): Promise<WorldSide> => {
 		const opener = (side === 'taker') === (takerRole === 'opener');
-		const device = channel && (await channel.device(opener ? 0 : 1, 5));
+		const device = spliced
+			? spliced.devices[opener ? 0 : 1]
+			: channel && (await channel.device(opener ? 0 : 1, 5));
 		if (device) {
-			await device.importConfirmed();
+			if (!spliced) await device.importConfirmed();
 			devices[opener ? 0 : 1] = device;
 		}
 		const made = device
@@ -723,7 +761,7 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 				outputIndex: o.plan ? parent.index : 1,
 				stateNumber: channel ? (o.secured ? '1' : '0') : '7',
 				type: o.toAsset ? 'plain' : 'asset',
-				channelType: '00'
+				channelType: o.parentChannelType ?? '00'
 			},
 			facts
 		});
@@ -747,7 +785,7 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			feeratePerKw: agreed.terms.fees.feeratePerKw,
 			parent: {
 				type: o.toAsset ? 'plain' : 'asset',
-				channelType: '00',
+				channelType: o.parentChannelType ?? '00',
 				valueSats: parent.value,
 				fundingKeys: order(parent.keys).map((k) => Buffer.from(k)) as [
 					Buffer,
@@ -896,7 +934,10 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 				await initiator.propose(),
 				await acceptor.propose()
 			])()),
-		...(rounds && { rounds })
+		...(rounds && { rounds }),
+		...(spliced && {
+			spliced: { holders: spliced.holders, keyIndex: spliced.keyIndex }
+		})
 	};
 };
 
@@ -943,6 +984,300 @@ const securedRound = async (
 		}
 	);
 	return { opener: rounds[0], acceptor: rounds[1] };
+};
+
+/** The splice's exit trees of holder `i`, as the splice exits test builds them. */
+const spliceTrees = (
+	i: number
+): {
+	local: { output: Buffer };
+	remote: { output: Buffer };
+	keys: { revocationPubkey: Buffer; localDelayedPubkey: Buffer };
+} => {
+	const port = openingScripts();
+	return {
+		local: port.buildTaprootToLocalOutput(
+			pub(53 + i),
+			pub(51 + i),
+			12,
+			undefined,
+			'final'
+		),
+		remote: port.buildTaprootToRemoteOutput(
+			[pub(35), pub(36)][1 - i],
+			undefined,
+			'final'
+		),
+		keys: { revocationPubkey: pub(53 + i), localDelayedPubkey: pub(51 + i) }
+	};
+};
+
+/**
+ * A bitcoin-only splice of the opened channel on two fresh generation 5
+ * devices (#2151 T3b, S3), as the splice exits test runs its `bitcoin`
+ * mode: proposed, prepared, its exits signed, verified and retained over
+ * views of 525-sat outputs, then the candidate confirmed and adopted at
+ * state 0. Its candidate is the parent a spliced world converts. It spends
+ * the opened channel's funding on the shared chain, so a process stages it
+ * once.
+ */
+const adoptedSplice = async (
+	channel: Awaited<ReturnType<typeof openingFixture>>
+): Promise<{
+	devices: OpenedDevice[];
+	parent: WorldParent;
+	holders: [UpdateHolder, UpdateHolder][];
+	keyIndex: [number, number];
+}> => {
+	const devices = [await channel.device(0, 5), await channel.device(1, 5)];
+	await Promise.all(devices.map((d) => d.importConfirmed(true)));
+	for (const device of devices)
+		device.wallet.anchor = {
+			protectAnchor: async (): Promise<undefined> => undefined,
+			reserveSpliceBitcoin: async (
+				_id: string,
+				inputs: { hash: Buffer; index: number; script: Buffer; value: bigint }[]
+			): Promise<string> => {
+				const p = new Psbt();
+				for (const input of inputs)
+					p.addInput({
+						hash: input.hash,
+						index: input.index,
+						witnessUtxo: { script: input.script, value: Number(input.value) }
+					});
+				return p.toBase64();
+			},
+			checkReservedSpliceBitcoin: (): undefined => undefined,
+			signTransferInputs: async (): Promise<Map<number, Buffer[]>> => new Map()
+		} as unknown as typeof device.wallet.anchor;
+	const ctx = devices.map((d) => ({
+		...d.query,
+		attempt: Buffer.alloc(32, 0x5a),
+		walletGeneration: 5 as const,
+		currentParent: (): typeof d.query & { walletGeneration: 5 } => ({
+			...d.query,
+			walletGeneration: 5 as const
+		})
+	}));
+	const wallets = devices.map(
+		(d, i) =>
+			new DualFundingWallet(
+				d.wallet,
+				d.store,
+				{
+					assetSpliceRecovery: true,
+					contribution: (): undefined => undefined,
+					selectContribution: async (): Promise<never> => {
+						throw Error('Unexpected opening');
+					},
+					selectSplice: async (): Promise<{
+						assets: [];
+						relativeSatoshis: bigint;
+						maximumFeeSats: bigint;
+					}> => ({
+						assets: [],
+						relativeSatoshis: i === 0 ? -50n : 0n,
+						maximumFeeSats: 50n
+					})
+				},
+				{
+					fetchProvenance: async (): Promise<never> => {
+						throw Error('Unexpected external history');
+					}
+				}
+			)
+	);
+	const pair = <T>(v: T[]): [T, T] => [v[0], v[1]];
+	const raw = pair(
+		await Promise.all(wallets.map((w, i) => w.proposeSplice(ctx[i])))
+	);
+	const finalDigest = Buffer.alloc(32, 0x55);
+	const plans = await Promise.all(
+		wallets.map((w, i) =>
+			w.prepareSplice(
+				ctx[i],
+				raw,
+				{ fundingKeys: [pub(45), pub(46)], lockTime: 0, minimumDepth: 2 },
+				Buffer.alloc(32, 0x54)
+			)
+		)
+	);
+	const consent = pair(await Promise.all(plans.map((p) => p.consent())));
+	const auth = pair(await Promise.all(plans.map((p) => p.authorize(consent))));
+	const funded = await Promise.all(plans.map((p) => p.finalize(consent, auth)));
+	const old = Transaction.fromBuffer(
+		proof.encodeTx(channel.result.transaction)
+	);
+	const candidate = Transaction.fromBuffer(funded[0].transaction);
+	/** Device `me`'s view of holder `holder`'s commitment on `tx`, as the splice exits test's. */
+	const holderOf = (
+		holder: number,
+		tx: Transaction,
+		amount: number,
+		balance: number
+	): UpdateHolder => {
+		const t = spliceTrees(holder);
+		const commitment = new Transaction();
+		commitment.version = 2;
+		commitment.locktime = 0x2000000a;
+		commitment.addInput(tx.getHash(), 0, 0x80000000);
+		commitment.addOutput(t.local.output, amount);
+		commitment.addOutput(t.remote.output, amount);
+		return {
+			tx: commitment,
+			point: pub(61 + holder),
+			localBalanceMsat: BigInt(balance) * 1000n,
+			remoteBalanceMsat: BigInt(balance) * 1000n,
+			htlcs: [],
+			htlcOutputs: [],
+			outputMap: {
+				toLocal: 0,
+				toRemote: 1,
+				htlcs: [],
+				htlcOriginalIndices: []
+			},
+			keys: t.keys as UpdateHolder['keys'],
+			toSelfDelay: 12
+		};
+	};
+	const views = devices.map((_, i) => {
+		const branch = (
+			tx: Transaction,
+			keys: number[],
+			amount: number,
+			balance: number
+		): {
+			funding: {
+				fundingTxHex: string;
+				fundingOutputIndex: number;
+				localFundingPubkey: string;
+				remoteFundingPubkey: string;
+				localFundingKeyIndex: number;
+			};
+			local: UpdateHolder;
+			remote: UpdateHolder;
+		} => ({
+			funding: {
+				fundingTxHex: tx.toHex(),
+				fundingOutputIndex: 0,
+				localFundingPubkey: hex(pub(keys[i])),
+				remoteFundingPubkey: hex(pub(keys[1 - i])),
+				localFundingKeyIndex: 11 + i
+			},
+			local: holderOf(i, tx, amount, balance),
+			remote: holderOf(1 - i, tx, amount, balance)
+		});
+		return {
+			layoutDigest: Buffer.alloc(32, 0x54),
+			finalDigest,
+			paymentBasepoints: [pub(35), pub(36)] as [Buffer, Buffer],
+			fundingFeeratePerkw: 250,
+			parent: branch(old, OPENED_KEYS, 550, 600),
+			candidate: branch(candidate, [45, 46], 525, 575)
+		};
+	});
+	const signatures = pair(
+		await Promise.all(
+			wallets.map((w, i) => w.signSpliceExits(ctx[i], views[i]))
+		)
+	);
+	const verified = await Promise.all(
+		wallets.map((w, i) => w.verifySpliceExits(ctx[i], views[i], signatures))
+	);
+	for (const [i, w] of wallets.entries()) {
+		const exact = (
+			b: 'parent' | 'candidate',
+			side: 'local' | 'remote'
+		): Transaction => {
+			const funding = b === 'parent' ? old : candidate;
+			const tx = Transaction.fromHex(views[i][b][side].tx.toHex());
+			const c = tapchannelmsg.decodeCommitment(
+				Buffer.from(verified[i][b][side].proofs, 'hex')
+			);
+			tx.outs = (
+				c.localAssets[0] ?? c.remoteAssets[0]
+			).proof.anchorTx.txOut.map((o) => ({
+				value: Number(o.value),
+				script: Buffer.from(o.pkScript)
+			}));
+			if (side === 'local') {
+				const prev = funding.outs[0];
+				const key =
+					b === 'parent'
+						? fundingPrivateKey(OPENED_KEYS, channel.result.fundingRoot)
+						: fundingPrivateKey([45, 46], funded[i].fundingRoot);
+				tx.setWitness(0, [
+					Buffer.from(
+						ecc.signSchnorr(
+							tx.hashForWitnessV1(0, [prev.script], [prev.value], 0),
+							key
+						)
+					)
+				]);
+			}
+			return tx;
+		};
+		await w.retainSpliceExits(ctx[i], views[i], {
+			parent: {
+				local: exact('parent', 'local'),
+				remote: exact('parent', 'remote')
+			},
+			candidate: {
+				local: exact('candidate', 'local'),
+				remote: exact('candidate', 'remote')
+			}
+		});
+	}
+	const msg = proof.decodeTx(candidate.toBuffer());
+	await channel.env.wallet.broadcast(msg);
+	const block = await channel.env.chain.waitForConfirmation(msg, 2);
+	const blockHash = Buffer.from(proof.blockHash(block.header))
+		.reverse()
+		.toString('hex');
+	for (const [i, w] of wallets.entries()) {
+		const anchor = {
+			channelId: ctx[i].channelId,
+			finalDigest: hex(finalDigest),
+			fundingTxid: candidate.getId(),
+			fundingOutputIndex: 0,
+			blockHash,
+			blockHeight: block.height
+		};
+		const state = {
+			...anchor,
+			localBlockHash: blockHash,
+			peerFundingTxid: candidate.getId(),
+			adopted: true,
+			needsReconciliation: false
+		};
+		const chain = devices[i].wallet.chain;
+		const before = chain.isAnchorUnspent.bind(chain);
+		chain.isAnchorUnspent = async (op, script): Promise<boolean> =>
+			op.hash.equals(candidate.getHash())
+				? !!candidate.outs[op.index]?.script.equals(script)
+				: before(op, script);
+		const observation = {
+			...anchor,
+			currentLock: (): typeof state => state
+		};
+		await w.verifySpliceFunding(observation);
+		await w.confirmSpliceFunding(observation);
+	}
+	return {
+		devices,
+		parent: {
+			tx: msg,
+			index: 0,
+			value: BigInt(candidate.outs[0].value),
+			keys: { opener: pub(45), acceptor: pub(46) },
+			root: Buffer.from(funded[0].fundingRoot)
+		},
+		holders: views.map((v): [UpdateHolder, UpdateHolder] => [
+			v.candidate.local,
+			v.candidate.remote
+		]),
+		keyIndex: [11, 12]
+	};
 };
 
 /** The layout digest the plan worlds hand prepare, as T2b's cases do. */
@@ -1035,8 +1370,10 @@ export const holderView = (o: {
 	index: number;
 	values: [number, number];
 	balances: { local: bigint; remote: bigint };
+	/** The holder's point, UW's at `n` when left out. */
+	point?: Buffer;
 }): UpdateHolder => {
-	const p = updatePoint(o.holder, o.n);
+	const p = o.point ?? updatePoint(o.holder, o.n);
 	const k = engineChannel.deriveCommitmentKeys(
 		bp(o.me),
 		bp(1 - o.me),
@@ -1131,8 +1468,19 @@ export const exitViews = (
 		commitmentFeeratePerKw: F
 	} as IAssetConversionHostExitViews['terms'];
 	const parentTx = Transaction.fromBuffer(proof.encodeTx(w.parent.tx));
+	// To bitcoin at state 0 the parent's commitments are the opening's, whose
+	// exits SF builds with two 550-sat outputs (#2151 T3b reads them).
 	const parentHolder = (holder: number): UpdateHolder =>
-		view(me, holder, n, parentTx, []);
+		w.spliced
+			? w.spliced.holders[me][holder === me ? 0 : 1]
+			: view(
+					me,
+					holder,
+					n,
+					parentTx,
+					[],
+					!w.toAsset && n === 0 ? 550 : undefined
+				);
 	const candidateTx = Transaction.fromBuffer(f.funding.transaction);
 	const index = f.description.outputs.findIndex((x) => x.kind === 'funding');
 	const balance = {
@@ -1152,7 +1500,9 @@ export const exitViews = (
 			funding: candidateTx,
 			index,
 			values: [carrier(own), carrier(other)],
-			balances: { local: balance[mine], remote: balance[theirs] }
+			balances: { local: balance[mine], remote: balance[theirs] },
+			// The candidate's points are the parent's at N.
+			...(w.spliced && { point: parentHolder(holder).point })
 		});
 	};
 	const keys = (k: ByOpeningRole<Buffer>): [string, string] => [
@@ -1168,7 +1518,7 @@ export const exitViews = (
 			fundingOutputIndex: w.parent.index,
 			localFundingPubkey: parentLocal,
 			remoteFundingPubkey: parentRemote,
-			localFundingKeyIndex: OPENED_KEY_INDEX
+			localFundingKeyIndex: w.spliced?.keyIndex[me] ?? OPENED_KEY_INDEX
 		},
 		local: parentHolder(me),
 		remote: parentHolder(1 - me)
@@ -1227,6 +1577,83 @@ export const exitViews = (
 							'local' | 'remote'
 					}))
 				})
+	};
+};
+
+/** The four exact commitments of a branch pair, by branch and holder. */
+export type ExactCommitments = Record<
+	'parent' | 'candidate',
+	Record<'local' | 'remote', Transaction>
+>;
+
+/**
+ * The exact commitments the engine hands `s`'s retain (#2151 T3b), as UW's
+ * `exactCommitment` builds a round's: each holder view of `views`, an asset
+ * branch's with the outputs its evidence's proofs anchor, the local one
+ * signed by `fundingPrivateKey` over its funding output: the candidate's
+ * keys with `final`'s root (none to bitcoin), the parent's with its root
+ * (none for a plain parent).
+ */
+export const exactOf = (
+	w: World,
+	s: WorldSide,
+	f: Finalized,
+	evidence: IAssetConversionExitEvidence,
+	views: IAssetConversionHostExitViews = exitViews(w, s, f)
+): ExactCommitments => {
+	const ids = (k: ByOpeningRole<Buffer>): number[] =>
+		[k.opener, k.acceptor].map((key) => {
+			for (let n = 1; n < 256; n++) if (pub(n).equals(key)) return n;
+			throw Error('a world key of no fixture byte');
+		});
+	const keys = {
+		parent: fundingPrivateKey(
+			ids(w.parent.keys),
+			w.toAsset ? Buffer.alloc(0) : w.parent.root!
+		),
+		candidate: fundingPrivateKey(
+			ids(w.candidateKeys),
+			w.toAsset ? f.funding.fundingRoot! : Buffer.alloc(0)
+		)
+	};
+	const build = (
+		b: 'parent' | 'candidate',
+		side: 'local' | 'remote'
+	): Transaction => {
+		const v = views[b];
+		const tx = Transaction.fromBuffer(v[side].tx.toBuffer());
+		const exit = evidence[b]?.[side];
+		if (exit) {
+			const c = tapchannelmsg.decodeCommitment(Buffer.from(exit.proofs, 'hex'));
+			const anchor = (c.localAssets[0] ?? c.remoteAssets[0]).proof.anchorTx;
+			tx.outs = anchor.txOut.map((o) => ({
+				script: Buffer.from(o.pkScript),
+				value: Number(o.value)
+			}));
+		}
+		if (side === 'local') {
+			const funding = Transaction.fromHex(v.funding.fundingTxHex);
+			const prev = funding.outs[v.funding.fundingOutputIndex];
+			tx.setWitness(0, [
+				Buffer.from(
+					ecc.signSchnorr(
+						tx.hashForWitnessV1(0, [prev.script], [prev.value], 0),
+						keys[b]
+					)
+				)
+			]);
+		}
+		return tx;
+	};
+	return {
+		parent: {
+			local: build('parent', 'local'),
+			remote: build('parent', 'remote')
+		},
+		candidate: {
+			local: build('candidate', 'local'),
+			remote: build('candidate', 'remote')
+		}
 	};
 };
 
