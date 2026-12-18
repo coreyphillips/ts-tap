@@ -814,6 +814,40 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 				expect(await scoped(e, s, change), name).to.equal(refused(T.funding));
 			for (const [name, change] of terms)
 				expect(await scoped(e, s, change), name).to.equal(refused(T.terms));
+			// The parent at another outpoint whose output the same keys open,
+			// its holders spending it: only the context's outpoint tells.
+			expect(
+				await scoped(e, s, (v): void => {
+					const other = Transaction.fromHex(v.parent.funding.fundingTxHex);
+					other.locktime += 1;
+					v.parent.funding.fundingTxHex = other.toHex();
+					for (const side of ['local', 'remote'] as const)
+						v.parent[side].tx.ins[0].hash = other.getHash();
+				}),
+				'parent at another outpoint'
+			).to.equal(refused(T.funding));
+			// Candidate keys that do not open its output, the binding's and the
+			// views' alike: only the opening check tells.
+			const bindingKey = partKey(e, 'binding');
+			const binding = s.store.transaction((tx) => tx.get(bindingKey))!;
+			const keys = [hex(pub(97)), hex(pub(98))];
+			s.store.transaction((tx) =>
+				tx.put(
+					bindingKey,
+					bytes(
+						pack({ ...unpack<object>(unbytes(binding)), fundingKeys: keys })
+					)
+				)
+			);
+			const me = s.ctx.isInitiator ? 0 : 1;
+			expect(
+				await scoped(e, s, (v): void => {
+					v.candidate.funding.localFundingPubkey = keys[me];
+					v.candidate.funding.remoteFundingPubkey = keys[1 - me];
+				}),
+				'candidate keys that do not open its output'
+			).to.equal(refused(T.funding));
+			s.store.transaction((tx) => tx.put(bindingKey, binding));
 			expect(partOf(s, e, 'exit-share')).to.equal(undefined);
 			// Verify runs the same scope first.
 			expect(
