@@ -1166,6 +1166,94 @@ export interface IAssetConversionExitEvidence {
 	parent: Record<'local' | 'remote', IAssetOpenExit> | null;
 	candidate: Record<'local' | 'remote', IAssetOpenExit> | null;
 }
+/** A retained exit's leaf, in hex (#2151 T3b). */
+export interface IStoredSpliceLeaf {
+	script: string;
+	leafVersion?: number;
+}
+/** An HTLC of a retained asset holder: a conversion's holders have none. */
+export interface IStoredSpliceHtlc {
+	id: string;
+	offeredBy: 'local' | 'peer';
+	amountMsat: string;
+	paymentHash: string;
+	cltvExpiry: number;
+	outputIndex: number | null;
+	outputLeaf: IStoredSpliceLeaf | null;
+	secondLevelLeaf: IStoredSpliceLeaf | null;
+}
+/** One holder of a retained asset branch, as the engine stores it (#2151 T3b). */
+export interface IAssetSpliceHolderRecovery {
+	point: string;
+	localBalanceMsat: string;
+	remoteBalanceMsat: string;
+	/** The holder's own balance output: its `to_local`, or its `to_remote` in the peer's commitment, units or none. */
+	ownedOutputIndex: number | null;
+	toLocal: IStoredSpliceLeaf | null;
+	toRemote: IStoredSpliceLeaf | null;
+	htlcs: IStoredSpliceHtlc[];
+}
+/** One holder of a retained plain branch (#2151 T3b). */
+export interface IPlainHolderRecovery {
+	point: string;
+	localBalanceMsat: string;
+	remoteBalanceMsat: string;
+	feeratePerKw: number;
+	htlcs: [];
+}
+/** A conversion's plain branch as the engine retains it (#2151 T3b). */
+export interface IPlainExitBranch {
+	type: 'plain';
+	channelType: string;
+	minimumDepth: number;
+	funding: IFinalFundingReference;
+	fundingTxid: string;
+	outputIndex: number;
+	localCommitment: string;
+	remoteCommitment: string;
+	localRecovery: IPlainHolderRecovery;
+	remoteRecovery: IPlainHolderRecovery;
+}
+/** A conversion's asset branch as the engine retains it (#2151 T3b). */
+export interface IAssetExitBranch {
+	type: 'asset';
+	feeratePerKw: number;
+	minimumDepth: number;
+	funding: IFinalFundingReference;
+	localRecovery: IAssetSpliceHolderRecovery;
+	remoteRecovery: IAssetSpliceHolderRecovery;
+	fundingTxid: string;
+	outputIndex: number;
+	fundingRoot: string;
+	fundingProofs: string;
+	localCommitment: string;
+	localProofs: string;
+	remoteCommitment: string;
+	remoteProofs: string;
+}
+export type IFinalExitBranch = IAssetExitBranch | IPlainExitBranch;
+/** To bitcoin, at the buyer: one owned withdrawal movement and the proof file of its output and issuance (#2151 T3b). */
+export interface IAssetConversionWithdrawalReceipt {
+	outputIndex: number;
+	assetId: string;
+	/** Decimal. */
+	units: string;
+	/** The proof file, hex: two movements into one output and issuance carry the same one. */
+	proof: string;
+}
+/**
+ * What a host retains of a conversion's exits (#2151 T3b): both branches
+ * as the engine retains them and, to bitcoin at the buyer, one withdrawal
+ * receipt per owned movement.
+ */
+export interface IAssetConversionExitReceipt {
+	channelId: string;
+	finalDigest: string;
+	stateNumber: string;
+	parent: IFinalExitBranch;
+	candidate: IFinalExitBranch;
+	withdrawals: readonly IAssetConversionWithdrawalReceipt[];
+}
 
 /** A listing row with the conversion an engine from 0.47.0 adds to it. */
 export type ConversionChannelInfo = native.node.IChannelInfo & {
@@ -1211,6 +1299,8 @@ export interface IAuxiliaryDualFunding {
 	signConversionExits?: import('./lightning-dual-conversion').DualConversionHost['signConversionExits'];
 	/** Both shares checked, and the evidence the engine builds the candidate's commitments from (#2151 T3a). */
 	verifyConversionExits?: import('./lightning-dual-conversion').DualConversionHost['verifyConversionExits'];
+	/** Both branches of the exits as the engine retains them, and to bitcoin the buyer's withdrawal receipts (#2151 T3b). */
+	retainConversionExits?: import('./lightning-dual-conversion').DualConversionHost['retainConversionExits'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

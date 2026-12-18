@@ -1241,7 +1241,7 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 		};
 		const tagOf = (n: number): string => conversionReservation(ID(n));
 
-		it('abandons verified, proposed and prepared attempts with the restart text before attach returns, and the pass releases each; abandoned, retained and signed are untouched, and an unreadable record is said and left', async () => {
+		it('abandons verified, proposed, prepared and retained attempts with the restart text before attach returns, and the pass releases each; abandoned and signed are untouched, and an unreadable record is said and left', async () => {
 			const s = seeded();
 			const said: unknown[] = [];
 			const host = new DualConversionHost(
@@ -1255,7 +1255,8 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 			const pass = host.attach(r.wallet, (error) => said.push(error));
 			// Synchronous: written before attach returned.
 			const after = s.rows();
-			for (const n of [0xd0, 0xd1, 0xd2]) {
+			// Retained joins the step at #2151 T3b (t3/contract.md v1.2 section 7).
+			for (const n of [0xd0, 0xd1, 0xd2, 0xd3]) {
 				expect(JSON.parse(after[conversionAttemptKey(ID(n))])).to.include({
 					state: 'abandoned',
 					reason: CONVERSION_RESTART_REASON
@@ -1264,19 +1265,19 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 				expect(after).not.to.have.property(conversionLocalKey(ID(n)));
 				expect(after[conversionReleaseKey(ID(n))]).to.equal('{"version":1}');
 			}
-			for (const n of [0xd3, 0xd4, 0xd5, 0xdf]) {
+			for (const n of [0xd4, 0xd5, 0xdf]) {
 				expect(after[conversionAttemptKey(ID(n))]).to.equal(
 					before[conversionAttemptKey(ID(n))]
 				);
 				expect(after).not.to.have.property(conversionReleaseKey(ID(n)));
 			}
-			expect(after[conversionTermsKey(ID(0xd3))]).to.equal('{}');
+			expect(after[conversionTermsKey(ID(0xd4))]).to.equal('{}');
 			expect(said.map((e) => (e as Error).message)).to.deep.equal([
 				'Unreadable asset conversion record'
 			]);
 			await pass;
 			expect(r.calls).to.deep.equal(
-				[0xd0, 0xd1, 0xd2].flatMap((n) => [
+				[0xd0, 0xd1, 0xd2, 0xd3].flatMap((n) => [
 					'funding ' + tagOf(n),
 					'assets ' + tagOf(n)
 				])
@@ -1378,8 +1379,9 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 			const r = releasing();
 			let service = host.start(r.wallet, { fetchProvenance });
 			expect(JSON.parse(s.rows()[verified]).state).to.equal('abandoned');
-			for (let i = 0; i < 50 && r.calls.length < 6; i++) await tick();
-			expect(r.calls).to.have.length(6);
+			// Verified, proposed, prepared and retained (#2151 T3b), two releases each.
+			for (let i = 0; i < 50 && r.calls.length < 8; i++) await tick();
+			expect(r.calls).to.have.length(8);
 			service.close();
 			// A proposed attempt of this bind keeps its coins across a close
 			// and a start on the same node.
@@ -1396,7 +1398,7 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 			expect(JSON.parse(s.rows()[conversionAttemptKey(live)]).state).to.equal(
 				'proposed'
 			);
-			expect(r.calls).to.have.length(6);
+			expect(r.calls).to.have.length(8);
 			service.close();
 			// Closed and bound to a second node: the next start ends it.
 			host.close();
@@ -1406,8 +1408,8 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 				state: 'abandoned',
 				reason: CONVERSION_RESTART_REASON
 			});
-			for (let i = 0; i < 50 && r.calls.length < 8; i++) await tick();
-			expect(r.calls.slice(6)).to.deep.equal([
+			for (let i = 0; i < 50 && r.calls.length < 10; i++) await tick();
+			expect(r.calls.slice(8)).to.deep.equal([
 				'funding ' + conversionReservation(live),
 				'assets ' + conversionReservation(live)
 			]);
@@ -1439,8 +1441,9 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 			host.attachment.bind(node);
 			const r = releasing();
 			let service = host.start(r.wallet, { fetchProvenance });
-			for (let i = 0; i < 50 && r.calls.length < 6; i++) await tick();
-			expect(r.calls).to.have.length(6);
+			// Verified, proposed, prepared and retained (#2151 T3b), two releases each.
+			for (let i = 0; i < 50 && r.calls.length < 8; i++) await tick();
+			expect(r.calls).to.have.length(8);
 			service.close();
 			host.close();
 			// A proposed attempt of that node's engine, which still runs.
@@ -1456,7 +1459,7 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 			expect(JSON.parse(s.rows()[conversionAttemptKey(live)]).state).to.equal(
 				'proposed'
 			);
-			expect(r.calls).to.have.length(6);
+			expect(r.calls).to.have.length(8);
 			service.close();
 		});
 	});

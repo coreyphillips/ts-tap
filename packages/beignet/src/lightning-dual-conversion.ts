@@ -2,10 +2,15 @@ import { lightning, proof, rfq, TapError, tapgarden, type asset } from 'ts-tap';
 import {
 	CONVERSION_EXIT_TEXTS,
 	EXIT_STATES,
+	exactCommitments,
+	exactHex,
 	exitEvidence,
+	exitReceipt,
 	exitScope,
 	exitShare,
 	shareDigests,
+	withdrawalReceipts,
+	type ConversionExactCommitments,
 	type ExitEvidencePart
 } from './lightning-conversion-exits';
 import {
@@ -58,6 +63,7 @@ import {
 	conversionReservation,
 	conversionTermsKey,
 	readConversionAttempt,
+	readConversionJson,
 	readConversionQuota,
 	readConversionQuoteUse,
 	requireLiveConversion,
@@ -71,6 +77,7 @@ import type {
 	IAssetConversionContext,
 	IAssetConversionDescription,
 	IAssetConversionExitEvidence,
+	IAssetConversionExitReceipt,
 	IAssetConversionHostExitViews,
 	IAssetConversionPlan,
 	IAssetConversionTerms,
@@ -152,13 +159,27 @@ const ATTEMPTS = conversionNamespace + 'attempt/';
 export const CONVERSION_RESTART_REASON = 'Asset conversion ended by a restart';
 /**
  * The states the first attach after a bind abandons: an attempt before
- * its funding signatures, which no member of this bind can be running yet
- * (T3 adds `retained`). `signed` and `abandoned` are never touched.
+ * its funding signatures, which no member of this bind can be running yet.
+ * `signed` and `abandoned` are never touched.
+ *
+ * `retained` is among them (#2151 T3b, section 7). A record a crash left
+ * there, after retain's write and before the engine's own exits write,
+ * has no drop in the engine, so only the sweep's one tell reaches it, and
+ * a lost tell would keep the giver's coins and units reserved for good.
+ * Ending it is safe under the condition T4a carries: its
+ * `signConversionFunding` writes `signed`, in its tombstone-checking
+ * transaction, before it answers anything, the taker's `[]` included, and
+ * the engine asks every side's host before it signs the shared input and
+ * sends no `tx_signatures` before that answer. So no `retained` record at
+ * the first attach belongs to an attempt any of whose funding signatures
+ * left: the step never releases a coin, nor deletes a part, of a
+ * candidate that can confirm.
  */
 const RESTART_ENDS: readonly ConversionAttemptRecord['state'][] = [
 	'verified',
 	'proposed',
-	'prepared'
+	'prepared',
+	'retained'
 ];
 
 /**
@@ -1013,6 +1034,89 @@ export class DualConversionHost {
 				const was = tx.get(key);
 				if (was === undefined) tx.put(key, raw);
 				return was;
+			});
+			return answer(first ?? raw);
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
+	 * Both branches of the conversion's exits as the engine retains them,
+	 * and to bitcoin the buyer's withdrawal receipts (#2151 T3b, contract
+	 * v1.2 sections 5 and 6). No wallet lock: it uses no key and reserves
+	 * nothing. The exit scope; the `exit-evidence` part, without which no
+	 * share was verified (N3); a stored `exits` part answers only an
+	 * `exact` with its commitments; else `exact` checked, then the receipt
+	 * built from the views, `exact`, the evidence and the parts, never from
+	 * the engine's store; then in one transaction the tombstone read and,
+	 * from `prepared`, the part put with the record `retained` and its final
+	 * digest, while a later state answers the part already there. The
+	 * answer is always the part's parse, so a replay is byte for byte.
+	 */
+	async retainConversionExits(
+		ctx: IAssetConversionContext,
+		views: IAssetConversionHostExitViews,
+		exact: ConversionExactCommitments
+	): Promise<IAssetConversionExitReceipt> {
+		if (!validContext(ctx))
+			return this.refused(Error('Invalid asset conversion context'));
+		this.ready();
+		const x = CONVERSION_EXIT_TEXTS;
+		const code = BeignetLightningErrorCode.ConversionRefused;
+		try {
+			const scope = exitScope(this.store, ctx, views);
+			const key = conversionPartKey(scope.attempt, 'exits');
+			const read = this.store.transaction((tx) => ({
+				evidence: tx.get(conversionPartKey(scope.attempt, 'exit-evidence')),
+				kept: tx.get(key)
+			}));
+			// Nothing is retained before both shares were verified (N3).
+			if (read.evidence === undefined) refuse(code, x.frozen);
+			const given = exactHex(exact);
+			// A stored receipt answers only the commitments it was made from.
+			const answer = (raw: string): IAssetConversionExitReceipt => {
+				const receipt = readConversionJson<IAssetConversionExitReceipt>(raw);
+				for (const b of ['parent', 'candidate'] as const)
+					if (
+						receipt[b].localCommitment !== given[b].local ||
+						receipt[b].remoteCommitment !== given[b].remote
+					)
+						refuse(code, x.exact);
+				return receipt;
+			};
+			if (read.kept !== undefined) return answer(read.kept);
+			const evidence = unpack<ExitEvidencePart>(
+				unbytes(read.evidence!)
+			).evidence;
+			const commitments = exactCommitments(scope, exact, evidence);
+			const raw = conversionJson(
+				exitReceipt(
+					scope,
+					ctx,
+					commitments,
+					evidence,
+					scope.toAsset ? [] : withdrawalReceipts(scope, ctx)
+				)
+			);
+			const first = this.store.transaction((tx) => {
+				const record =
+					requireLiveConversion(tx, scope.attempt) ??
+					refuse(code, CONVERSION_PROPOSE_TEXTS.context);
+				const was = tx.get(key);
+				// A retain that wrote first stands, and is answered.
+				if (was !== undefined && EXIT_STATES.includes(record.state)) return was;
+				if (record.state !== 'prepared') refuse(code, x.frozen);
+				tx.put(key, raw);
+				tx.put(
+					conversionAttemptKey(scope.attempt),
+					JSON.stringify({
+						...record,
+						state: 'retained',
+						finalDigest: hex(scope.views.finalDigest)
+					})
+				);
+				return undefined;
 			});
 			return answer(first ?? raw);
 		} catch (error) {

@@ -7,6 +7,15 @@ published yet; both packages are at 0.0.1 and marked private.
 
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, the host hands the engine
+  `retainConversionExits`, which keeps both branches of the exits as the
+  engine retains them and, to bitcoin, the buyer's receipt for each
+  movement of units into its withdrawal; it assumes a depth of 3 for a
+  plain parent whose engine names none, and is not for apps yet.
+- Asset Lightning: the first start after the node binds also abandons a
+  conversion attempt left retained, before its funding signature, and
+  releases its coins and units.
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, the host hands the engine
   `signConversionExits` and `verifyConversionExits`, which sign and check
   the candidate's exits at the channel's state over the frozen funding; it
   is not for apps yet, and the engine still converts nothing for this host.
