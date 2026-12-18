@@ -1536,22 +1536,21 @@ joint keys of their proposals and revocable payouts, and verify both
 shares into the leaves and proofs the engine builds the candidate's
 commitments from; to bitcoin nothing new is signed, since the candidate is
 plain and the withdrawal was signed when the funding was authorized, and
-the evidence is the parent's own exits at that state. Retain checks the
-four commitments the engine signed against those views and keeps both
-branches as the engine retains them; to bitcoin the buyer also keeps a
-receipt for each movement of units into its withdrawal, from the frozen
-funding's proofs and at the withdrawal keys of its own proposal, and the
-seller keeps none.
-On an engine that does not name the plain parent's minimum depth in its
-views (Beignet 0.47 does not), the host assumes 3, the depth every released
+the evidence is the parent's own exits at that state. Retain checks the four
+commitments the engine signed against those views and keeps both branches as
+the engine retains them; to bitcoin the buyer also keeps a receipt for each
+movement of units into its withdrawal, from the frozen funding's proofs and
+at the withdrawal keys of its own proposal, and the seller keeps none. On an
+engine that does not name the plain parent's minimum depth in its views
+(Beignet 0.47 does not), the host assumes 3, the depth every released
 Beignet accepted with; another depth makes the engine refuse the receipt
 before any funding signature, and the attempt ends. The shares, the
 evidence, the exits and the receipts stay under the attempt until it ends,
-and an abandon deletes them, since its candidate can never confirm. To an asset the taker keeps enough
-on the candidate for its units' recovery fee: the output that carries them
-must leave 330 sats after that fee at the commitment feerate, so a small
-channel trades fewer units, or is refused before the ask when its balance
-cannot keep that and pay the fee.
+and an abandon deletes them, since its candidate can never confirm. To an
+asset the taker keeps enough on the candidate for its units' recovery fee:
+the output that carries them must leave 330 sats after that fee at the
+commitment feerate, so a small channel trades fewer units, or is refused
+before the ask when its balance cannot keep that and pay the fee.
 
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the

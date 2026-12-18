@@ -374,6 +374,29 @@ const changed = (
 	change(t);
 	return t;
 };
+/** The fixture key bytes of a world key pair, opener first, as `exactOf` finds them. */
+const ids = (k: { opener: Buffer; acceptor: Buffer }): number[] =>
+	[k.opener, k.acceptor].map((key) => {
+		for (let n = 1; n < 256; n++) if (pub(n).equals(key)) return n;
+		throw Error('a world key of no fixture byte');
+	});
+/**
+ * `t` signed again over `f`'s output by `key`, as the engine's aggregate
+ * would sign it: the signature is valid, so only another check can refuse.
+ */
+const resign = (
+	t: Transaction,
+	f: IFinalFundingReference,
+	key: Buffer
+): void => {
+	const prev = Transaction.fromHex(f.fundingTxHex).outs[f.fundingOutputIndex];
+	const digest = t.hashForWitnessV1(0, [prev.script], [prev.value], 0);
+	const sig = Buffer.from(ecc.signSchnorr(digest, key));
+	expect(ecc.verifySchnorr(digest, prev.script.subarray(2), sig)).to.equal(
+		true
+	);
+	t.setWitness(0, [sig]);
+};
 /** `x` with one commitment replaced. */
 const withOne = (
 	x: ExactCommitments,
@@ -599,15 +622,33 @@ describe('retainConversionExits of the wallet host (#2151 T3b)', function () {
 				]);
 			}
 			// Re-signed after the change, the local outputs still differ from the view's.
-			const resigned = withOne(
-				x.exact,
-				'candidate',
-				'local',
-				changed(x.exact.candidate.local, (t) => {
-					t.outs[0].value -= 1;
-				})
+			const candidateKey = fundingPrivateKey(
+				ids(v.w.candidateKeys),
+				v.f.funding.fundingRoot!
 			);
-			cases.push(['candidate local outputs changed and re-signed', resigned]);
+			for (const [name, change] of [
+				[
+					'an output changed',
+					(t: Transaction): unknown => (t.outs[0].value -= 1)
+				],
+				[
+					'a script changed',
+					(t: Transaction): unknown =>
+						(t.outs[0].script = x.exact.candidate.local.outs[1].script)
+				]
+			] as const)
+				cases.push([
+					`candidate local ${name} and re-signed`,
+					withOne(
+						x.exact,
+						'candidate',
+						'local',
+						changed(x.exact.candidate.local, (t) => {
+							change(t);
+							resign(t, x.views.candidate.funding, candidateKey);
+						})
+					)
+				]);
 			cases.push([
 				'not a transaction',
 				{
@@ -836,6 +877,16 @@ describe('retainConversionExits of the wallet host (#2151 T3b)', function () {
 					}),
 					withdrawals: expectedWithdrawals(v, x)
 				});
+				// The engine's parent here is its adopted member: the splice
+				// receipt's candidate as this host answered it, at the terms'
+				// commitment feerate (SQL:3658-3690), field for field.
+				expect(receipt.parent).to.deep.equal(
+					copyJson({
+						type: 'asset',
+						feeratePerKw: w.terms.firstCommitment.commitmentFeeratePerKw,
+						...splice
+					})
+				);
 				expect(receipt.parent.localCommitment).to.equal(splice.localCommitment);
 				expect(receipt.parent.remoteCommitment).to.equal(
 					splice.remoteCommitment
@@ -863,6 +914,60 @@ describe('retainConversionExits of the wallet host (#2151 T3b)', function () {
 			const receipt = await retain(x);
 			expect(receipt.parent.minimumDepth).to.equal(5);
 			expect(receipt.candidate.minimumDepth).to.equal(v.w.terms.lockDepth);
+		});
+
+		it("at N = 0 the asset parent's outputs are those its enrolled proofs anchor: an output or a script changed is refused, its local signed again too", async function () {
+			if (!revocable()) return this.skip();
+			const v = await verified({ toAsset: false, attempt: 0xbb });
+			const key = fundingPrivateKey(ids(v.w.parent.keys), v.w.parent.root!);
+			for (const x of v.sides) {
+				// The opening's exits: no enrolled commitments to compare with.
+				expect(
+					readConversionJson<ConversionParentPart>(partOf(x.s, v.w, 'parent')!)
+						.commitments
+				).to.equal(undefined);
+				const rows = x.s.conversionRows();
+				for (const [name, change] of [
+					[
+						'an output changed',
+						(t: Transaction): unknown => (t.outs[0].value -= 1)
+					],
+					[
+						'a script changed',
+						(t: Transaction): unknown =>
+							(t.outs[0].script = x.exact.parent.remote.outs[1].script)
+					]
+				] as const) {
+					const remote = withOne(
+						x.exact,
+						'parent',
+						'remote',
+						changed(x.exact.parent.remote, (t) => change(t))
+					);
+					const local = withOne(
+						x.exact,
+						'parent',
+						'local',
+						changed(x.exact.parent.local, (t) => {
+							change(t);
+							resign(t, x.views.parent.funding, key);
+						})
+					);
+					for (const [side, exact] of [
+						['remote', remote],
+						['local re-signed', local]
+					] as const)
+						expect(
+							await outcome(() => retain(x, { exact })),
+							`parent ${side} ${name}`
+						).to.equal(refused(T.exact));
+				}
+				expect(x.s.conversionRows()).to.deep.equal(rows);
+				// And the commitments as handed are retained.
+				expect((await retain(x)).parent.remoteCommitment).to.equal(
+					x.exact.parent.remote.toHex()
+				);
+			}
 		});
 
 		it('refuses each withdrawal that differs from the frozen funding, writing nothing', async function () {
@@ -1190,6 +1295,51 @@ describe('retainConversionExits of the wallet host (#2151 T3b)', function () {
 				state: 'abandoned',
 				reason: 'while retaining'
 			});
+		});
+
+		it('a part another retain wrote between its read and its write stands: answered with its own commitments, refused with others', async function () {
+			if (!revocable()) return this.skip();
+			const v = await verified({ toAsset: false, attempt: 0xc5 });
+			const x = v.giver;
+			const key = conversionAttemptKey(hex(v.w.attempt));
+			const exits = partKey(v.w, 'exits');
+			const before = x.s.conversionRows();
+			const first = await retain(x);
+			const after = x.s.conversionRows();
+			// The other's receipt, told apart from this call's by a depth.
+			const same = { ...first, parent: { ...first.parent, minimumDepth: 5 } };
+			const other = {
+				...first,
+				candidate: {
+					...first.candidate,
+					localCommitment: first.candidate.remoteCommitment
+				}
+			};
+			for (const [name, landed, answer] of [
+				['its own commitments', same, 'answered'],
+				['other commitments', other, refused(T.exact)]
+			] as const) {
+				// Back to before the write, then the other's write lands.
+				x.s.store.transaction((tx) => {
+					tx.put(key, before[key]);
+					tx.remove(exits);
+				});
+				const raw = conversionJson(landed);
+				between(x.s, partKey(v.w, 'exit-evidence'), () =>
+					x.s.store.transaction((tx) => {
+						tx.put(exits, raw);
+						tx.put(key, after[key]);
+					})
+				);
+				let got: IAssetConversionExitReceipt | undefined;
+				expect(
+					await outcome(async () => (got = await retain(x))),
+					name
+				).to.equal(answer);
+				if (got) expect(got, name).to.deep.equal(same);
+				expect(partOf(x.s, v.w, 'exits'), name).to.equal(raw);
+				expect(x.s.conversionRows()[key], name).to.equal(after[key]);
+			}
 		});
 
 		it('after sign, verify or retain wrote: abandon deletes every part, the receipts with them, and releases', async function () {
