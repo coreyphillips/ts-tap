@@ -72,13 +72,37 @@ export const conversionTermsKey = (attempt: string): string =>
 	conversionAttemptKey(attempt) + '/terms';
 /**
  * A part an attempt's later steps write once, from `prepared` on (#2151
- * T2b): `paired` and `binding` with the state, then the plan's `consent`,
- * `auth` and `final`. An abandon deletes them with every other part.
+ * T2b): `paired` and `binding` with the state, to bitcoin the enrolled
+ * `parent` (T3a), then the plan's `consent`, `auth` and `final`, then the
+ * exits' `exit-share` and `exit-evidence` (T3a). An abandon deletes them
+ * with every other part.
  */
 export const conversionPartKey = (
 	attempt: string,
-	part: 'paired' | 'binding' | 'consent' | 'auth' | 'final'
+	part:
+		| 'paired'
+		| 'binding'
+		| 'parent'
+		| 'consent'
+		| 'auth'
+		| 'final'
+		| 'exit-share'
+		| 'exit-evidence'
 ): string => conversionAttemptKey(attempt) + '/' + part;
+/**
+ * A part that holds proofs (`final`, `parent`), as written (#2151 T3a):
+ * plain JSON, read back by `readConversionJson`. Never `pack`'s form, whose
+ * 4 MiB bound a parent bundle as hex or the codec bytes as base64 would
+ * pass, though the engine admits 4 MiB of either's bytes.
+ */
+export const conversionJson = (value: unknown): string => JSON.stringify(value);
+/** A part `conversionJson` wrote, with the canonical check `unpack` makes. */
+export function readConversionJson<T>(raw: string): T {
+	const value = JSON.parse(raw) as T;
+	if (JSON.stringify(value) !== raw)
+		throw Error('Noncanonical asset conversion part');
+	return value;
+}
 /**
  * The attempt a conversion quote was used by, kept for good: a quote
  * starts one attempt only.

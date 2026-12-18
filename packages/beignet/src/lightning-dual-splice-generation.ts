@@ -246,6 +246,8 @@ async function loadConfirmedSpliceFunding(
 		localJointKey: local.joint,
 		groupKey: inv.groupKey ? unhex(inv.groupKey, 33) : undefined,
 		minimumDepth: final.minimumDepth,
+		/** The adopted splice this parent is, by its final digest: its receipt's key (#2151 T3a). */
+		adoptedDigest: head.finalDigest,
 		parent: {
 			oldOutpoint: ctx.oldOutpoint,
 			oldFundingRoot: root,

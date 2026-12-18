@@ -375,7 +375,15 @@ export const createAssetLightningHost = <F = unknown>(
 						prepareConversion: (
 							...args: Parameters<DualConversionHost['prepareConversion']>
 						): ReturnType<DualConversionHost['prepareConversion']> =>
-							conversions.prepareConversion(...args)
+							conversions.prepareConversion(...args),
+						signConversionExits: (
+							...args: Parameters<DualConversionHost['signConversionExits']>
+						): ReturnType<DualConversionHost['signConversionExits']> =>
+							conversions.signConversionExits(...args),
+						verifyConversionExits: (
+							...args: Parameters<DualConversionHost['verifyConversionExits']>
+						): ReturnType<DualConversionHost['verifyConversionExits']> =>
+							conversions.verifyConversionExits(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice

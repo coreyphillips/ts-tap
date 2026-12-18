@@ -491,13 +491,16 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				undefined
 			);
 			// A giver that opened and holds nothing, at a commitment feerate
-			// whose fee its balance after the trade cannot keep.
+			// whose fee its balance after the trade cannot keep. At 620,000
+			// sat/kw the taker still buys one unit above its keep, its units'
+			// carrier included (#2151 T3a); at 1,000,000 that keep leaves it
+			// nothing to buy (CR1, lightning-conversion-exits.test.ts).
 			const giverOpens = (fill?: bigint): string | undefined =>
 				refusalOf(() =>
 					conversionTermsOf(
 						sideContext('acceptor', 'taker'),
 						facts({
-							commitmentFeeratePerKw: 1_000_000,
+							commitmentFeeratePerKw: 620_000,
 							balanceMsat: { opener: '0', acceptor: '1000000000' }
 						}),
 						storedQuote('peer', {

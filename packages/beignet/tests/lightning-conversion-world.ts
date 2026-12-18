@@ -1,4 +1,5 @@
-import { Psbt } from 'bitcoinjs-lib';
+import { channel as engineChannel } from 'beignet/lightning';
+import { Psbt, Transaction } from 'bitcoinjs-lib';
 import { createHash } from 'crypto';
 import {
 	asset,
@@ -21,6 +22,7 @@ import {
 	conversionDirection,
 	DualConversionHost
 } from '../src/lightning-dual-conversion';
+import { DualFundingWallet } from '../src/lightning-dual-funding';
 import {
 	conversionAttemptKey,
 	conversionReservation,
@@ -29,18 +31,25 @@ import {
 import { hex, normalized, point } from '../src/lightning-dual-funding-data';
 import { delayedAssetPayout } from '../src/lightning-dual-revocation';
 import {
+	openingScripts,
 	scripts,
 	type AssetOpenPair,
 	type ByOpeningRole,
 	type IAssetConversionBitcoin,
 	type IAssetConversionContext,
 	type IAssetConversionDescription,
+	type IAssetConversionFunding,
+	type IAssetConversionHostExitViews,
 	type IAssetConversionParentFacts,
 	type IAssetConversionPlan,
 	type IAssetConversionTerms,
 	type IAssetConversionTermsContext,
 	type IAssetNode
 } from '../src/lightning-engine';
+import type {
+	UpdateHolder,
+	UpdateRound
+} from '../src/lightning-dual-update-types';
 import { BeignetLightningErrorCode } from '../src/lightning-errors';
 import type { AssetLightningWallet } from '../src/lightning-service';
 import {
@@ -57,6 +66,13 @@ import {
 } from './lightning-conversion-fixture';
 import { openingFixture } from './lightning-dual-splice-fixture';
 import { fundingInternal } from './lightning-dual-splice-test-keys';
+import {
+	base,
+	bp,
+	point as updatePoint,
+	view
+} from './lightning-dual-update-fixture';
+import { runRound } from './lightning-dual-update-world';
 
 /*
  * Two hosts of one conversion over two stores (#2151 T2), as the engine
@@ -441,6 +457,12 @@ export interface WorldOptions {
 	plan?: boolean;
 	/** To bitcoin in a plan world: the quote's rate, 100 sats a unit when left out. */
 	rate?: rfq.FixedPoint;
+	/**
+	 * To bitcoin in a plan world (#2151 T3a): the parent secured by one
+	 * update round at state 1, as UW runs it, before the terms, so the
+	 * conversion's N is 1 and its parent the round's receipt.
+	 */
+	secured?: boolean;
 }
 
 export interface World {
@@ -460,6 +482,8 @@ export interface World {
 	acceptor: WorldSide;
 	/** Both proposals, initiator first, each side asked once. */
 	pair(): Promise<[Buffer, Buffer]>;
+	/** To bitcoin with `secured`: the round each side ran at state 1, by opening role. */
+	rounds?: ByOpeningRole<UpdateRound>;
 }
 
 /** A plan world's parent funding. */
@@ -624,13 +648,18 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 	/** The terms, once the starter built them: the sides read them after. */
 	const agreed = {} as { terms: IAssetConversionTerms };
 	let giverFunding: FakeFunding | undefined;
+	/** The opened channel's devices, by opening role: the opener's is index 0. */
+	const devices: OpenedDevice[] = [];
 	const make = async (
 		side: 'taker' | 'giver',
 		ring: TestKeys
 	): Promise<WorldSide> => {
 		const opener = (side === 'taker') === (takerRole === 'opener');
 		const device = channel && (await channel.device(opener ? 0 : 1, 5));
-		if (device) await device.importConfirmed();
+		if (device) {
+			await device.importConfirmed();
+			devices[opener ? 0 : 1] = device;
+		}
 		const made = device
 			? openedSide(device)
 			: await conversionSide({ attached: false });
@@ -692,7 +721,7 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			parent: {
 				txid: o.plan ? parentTxid : termsContext().parent.txid,
 				outputIndex: o.plan ? parent.index : 1,
-				stateNumber: channel ? '0' : '7',
+				stateNumber: channel ? (o.secured ? '1' : '0') : '7',
 				type: o.toAsset ? 'plain' : 'asset',
 				channelType: '00'
 			},
@@ -785,6 +814,8 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 	};
 	const taker = await make('taker', new TestKeys(Buffer.alloc(32, 21)));
 	const giver = await make('giver', new TestKeys(Buffer.from(coin.seed)));
+	const rounds =
+		channel && o.secured ? await securedRound(channel, devices) : undefined;
 	taker.book.put(conversionAccepted(nodeKey('giver'), quote), 'peer');
 	giver.book.put(conversionAccepted(nodeKey('taker'), quote), 'local');
 	if (o.toAsset && !o.noUnits) {
@@ -864,7 +895,338 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			(proposals ??= (async (): Promise<[Buffer, Buffer]> => [
 				await initiator.propose(),
 				await acceptor.propose()
-			])())
+			])()),
+		...(rounds && { rounds })
+	};
+};
+
+/** The digest of the opened channel's secured round at state 1. */
+export const SECURED_DIGEST = Buffer.alloc(32, 0x5e);
+
+/**
+ * One update round at state 1 over the opened channel's devices, as UW runs
+ * it (a fee change, no HTLC, generation 5), each device's view of it secured
+ * in its store: the parent a to-bitcoin conversion at N = 1 reads (#2151
+ * T3a, closing T2b's NOTE 5).
+ */
+const securedRound = async (
+	channel: Awaited<ReturnType<typeof openingFixture>>,
+	ds: OpenedDevice[]
+): Promise<ByOpeningRole<UpdateRound>> => {
+	const wallets = ds.map(
+		(d) =>
+			new DualFundingWallet(
+				d.wallet,
+				d.store,
+				{
+					contribution: (): undefined => undefined,
+					selectContribution: async (): Promise<never> => {
+						throw Error('Unexpected opening');
+					}
+				},
+				{
+					fetchProvenance: async (): Promise<never> => {
+						throw Error('Unexpected external history');
+					}
+				}
+			)
+	);
+	const tx = Transaction.fromBuffer(proof.encodeTx(channel.result.transaction));
+	const rounds = await runRound(
+		{ opened: channel, devices: ds, wallets, tx, outpoint: tx.getId() + ':0' },
+		{
+			state: 1,
+			digest: SECURED_DIGEST,
+			changes: () => [{ kind: 'fee', feeratePerKw: 250 }],
+			htlcs: () => [],
+			walletGeneration: 5
+		}
+	);
+	return { opener: rounds[0], acceptor: rounds[1] };
+};
+
+/** The layout digest the plan worlds hand prepare, as T2b's cases do. */
+export const LAYOUT_DIGEST = createHash('sha256')
+	.update(Buffer.from('the engine layout digest'))
+	.digest();
+
+/** Both plans of a world through finalize, as the engine drives them. */
+export interface Finalized {
+	layoutDigest: Buffer;
+	pair: [Buffer, Buffer];
+	plans: [IAssetConversionPlan, IAssetConversionPlan];
+	consents: [Buffer, Buffer];
+	authorizations: [Buffer, Buffer];
+	/** Equal at both hosts. */
+	funding: IAssetConversionFunding;
+	/** The layout, as either host describes it. */
+	description: IAssetConversionDescription;
+}
+
+/** A world's two plans through finalize, initiator first (as PT's P2). */
+export const finalized = async (
+	w: World,
+	layoutDigest: Buffer = LAYOUT_DIGEST
+): Promise<Finalized> => {
+	const pair = await w.pair();
+	const description = await w.initiator.describe(pair);
+	const plans: [IAssetConversionPlan, IAssetConversionPlan] = [
+		await w.initiator.prepare(pair, layoutDigest),
+		await w.acceptor.prepare(pair, layoutDigest)
+	];
+	const consents: [Buffer, Buffer] = [
+		await plans[0].consent(),
+		await plans[1].consent()
+	];
+	const authorizations: [Buffer, Buffer] = [
+		await plans[0].authorize(consents),
+		await plans[1].authorize(consents)
+	];
+	const funding = await plans[0].finalize(consents, authorizations);
+	await plans[1].finalize(consents, authorizations);
+	return {
+		layoutDigest: Buffer.from(layoutDigest),
+		pair,
+		plans,
+		consents,
+		authorizations,
+		funding,
+		description
+	};
+};
+
+/**
+ * The engine's final digest of a finalized world, written out here from
+ * LAY:824-850 rather than through the host's helper, which E2 pins
+ * against the engine's own.
+ */
+export const finalDigestOf = (w: World, f: Finalized): Buffer => {
+	const sha = (b: Buffer): Buffer => createHash('sha256').update(b).digest();
+	return sha(
+		Buffer.concat([
+			Buffer.from('beignet/asset-conversion/final/v1\0', 'ascii'),
+			f.layoutDigest,
+			sha(Buffer.from(w.terms.targetType, 'hex')),
+			Transaction.fromBuffer(f.funding.transaction).getHash(),
+			f.funding.fundingRoot ?? Buffer.alloc(32),
+			sha(f.authorizations[0]),
+			sha(f.authorizations[1]),
+			f.funding.proofDigest
+		])
+	);
+};
+
+/** The commitment fee and two anchors the opener pays, as the keep prices them. */
+export const openerCostSats = (feeratePerKw: number): number =>
+	Math.floor((968 * feeratePerKw) / 1000) + 660;
+
+/**
+ * A holder's view of a commitment at state `n` over `funding`'s output
+ * `index`, as an engine's view gives it: device `me`'s view of holder
+ * `holder`'s commitment, keys from UW's basepoints and points, its own
+ * output `values[0]` and its peer's `values[1]` in sats (an output of 0
+ * left out), two anchors, and `balances` in msat.
+ */
+export const holderView = (o: {
+	me: number;
+	holder: number;
+	n: number;
+	funding: Transaction;
+	index: number;
+	values: [number, number];
+	balances: { local: bigint; remote: bigint };
+}): UpdateHolder => {
+	const p = updatePoint(o.holder, o.n);
+	const k = engineChannel.deriveCommitmentKeys(
+		bp(o.me),
+		bp(1 - o.me),
+		p,
+		o.me === o.holder
+	);
+	const s = openingScripts();
+	const tx = new Transaction();
+	tx.version = 2;
+	tx.locktime = 0x20000000 + o.n;
+	tx.addInput(o.funding.getHash(), o.index, 0x80000000);
+	const remotePayment = bp(1 - o.holder).paymentBasepoint;
+	const outputs: { script: Buffer; value: number; name: string }[] = [
+		{
+			script: s.buildTaprootToLocalOutput(
+				k.revocationPubkey,
+				k.localDelayedPubkey,
+				12,
+				undefined,
+				'final'
+			).output,
+			value: o.values[0],
+			name: 'toLocal'
+		},
+		{
+			script: s.buildTaprootToRemoteOutput(remotePayment, undefined, 'final')
+				.output,
+			value: o.values[1],
+			name: 'toRemote'
+		},
+		{
+			script: s.buildTaprootAnchorOutput(k.localDelayedPubkey).output,
+			value: 330,
+			name: 'anchorLocal'
+		},
+		{
+			script: s.buildTaprootAnchorOutput(remotePayment).output,
+			value: 330,
+			name: 'anchorRemote'
+		}
+	].filter((out) => out.value > 0);
+	const outputMap: Record<string, number> = {};
+	for (const out of outputs)
+		outputMap[out.name] = tx.addOutput(out.script, out.value);
+	return {
+		point: p,
+		keys: k,
+		toSelfDelay: 12,
+		localBalanceMsat: o.balances.local,
+		remoteBalanceMsat: o.balances.remote,
+		tx,
+		outputMap: { ...outputMap, htlcs: [], htlcOriginalIndices: [] },
+		htlcs: [],
+		htlcOutputs: []
+	};
+};
+
+/** The opened channel's funding key index, as UW's rounds name it. */
+const OPENED_KEY_INDEX = 1;
+
+/**
+ * The views both hosts sign and verify a finalized world's exits against,
+ * as the engine's `hostViews` builds them for `s` (fact 2): the channel's
+ * terms in UW's basepoints at the terms' commitment feerate, the parent's
+ * holders at N on its funding (a secured world's the round's own views),
+ * the candidate's at the same points on `final`'s funding with the terms'
+ * balances and carriers, and to bitcoin the layout's withdrawals.
+ */
+export const exitViews = (
+	w: World,
+	s: WorldSide,
+	f: Finalized
+): IAssetConversionHostExitViews => {
+	const t = w.terms;
+	const me = s.ctx.isOpener ? 0 : 1;
+	const mine: 'opener' | 'acceptor' = s.ctx.isOpener ? 'opener' : 'acceptor';
+	const theirs: 'opener' | 'acceptor' = s.ctx.isOpener ? 'acceptor' : 'opener';
+	const n = Number(s.ctx.parent.stateNumber);
+	const F = t.firstCommitment.commitmentFeeratePerKw;
+	const points = (i: number, funding: Buffer): Record<string, string> => ({
+		fundingPubkey: hex(funding),
+		...base(i),
+		firstPerCommitmentPoint: hex(updatePoint(i, 0))
+	});
+	const terms = {
+		localBasepoints: points(me, w.parent.keys[mine]),
+		remoteBasepoints: points(1 - me, w.parent.keys[theirs]),
+		localToSelfDelay: 12,
+		remoteToSelfDelay: 12,
+		localDustLimitSatoshis: Number(t.candidate.dustLimitSats[mine]),
+		remoteDustLimitSatoshis: Number(t.candidate.dustLimitSats[theirs]),
+		commitmentFeeratePerKw: F
+	} as IAssetConversionHostExitViews['terms'];
+	const parentTx = Transaction.fromBuffer(proof.encodeTx(w.parent.tx));
+	const parentHolder = (holder: number): UpdateHolder =>
+		view(me, holder, n, parentTx, []);
+	const candidateTx = Transaction.fromBuffer(f.funding.transaction);
+	const index = f.description.outputs.findIndex((x) => x.kind === 'funding');
+	const balance = {
+		opener: BigInt(t.firstCommitment.balanceMsat.opener),
+		acceptor: BigInt(t.firstCommitment.balanceMsat.acceptor)
+	};
+	/** A role's output in every commitment: the opener pays the fee and anchors. */
+	const carrier = (role: 'opener' | 'acceptor'): number =>
+		Number(balance[role] / 1000n) - (role === 'opener' ? openerCostSats(F) : 0);
+	const candidateHolder = (holder: number): UpdateHolder => {
+		const own = holder === 0 ? 'opener' : 'acceptor';
+		const other = holder === 0 ? 'acceptor' : 'opener';
+		return holderView({
+			me,
+			holder,
+			n,
+			funding: candidateTx,
+			index,
+			values: [carrier(own), carrier(other)],
+			balances: { local: balance[mine], remote: balance[theirs] }
+		});
+	};
+	const keys = (k: ByOpeningRole<Buffer>): [string, string] => [
+		hex(k[mine]),
+		hex(k[theirs])
+	];
+	const [parentLocal, parentRemote] = keys(w.parent.keys);
+	const [candidateLocal, candidateRemote] = keys(w.candidateKeys);
+	const parent = {
+		channelType: s.ctx.parent.channelType,
+		funding: {
+			fundingTxHex: parentTx.toHex(),
+			fundingOutputIndex: w.parent.index,
+			localFundingPubkey: parentLocal,
+			remoteFundingPubkey: parentRemote,
+			localFundingKeyIndex: OPENED_KEY_INDEX
+		},
+		local: parentHolder(me),
+		remote: parentHolder(1 - me)
+	};
+	const candidate = {
+		channelType: t.targetType,
+		funding: {
+			fundingTxHex: candidateTx.toHex(),
+			fundingOutputIndex: index,
+			localFundingPubkey: candidateLocal,
+			remoteFundingPubkey: candidateRemote,
+			localFundingKeyIndex: 9
+		},
+		local: candidateHolder(me),
+		remote: candidateHolder(1 - me)
+	};
+	const own = s.ctx.isInitiator ? 0n : 1n;
+	const payments = [bp(me).paymentBasepoint, bp(1 - me).paymentBasepoint] as [
+		Buffer,
+		Buffer
+	];
+	return {
+		terms,
+		originalInitiator: s.ctx.isOpener,
+		finalDigest: finalDigestOf(w, f),
+		layoutDigest: Buffer.from(f.layoutDigest),
+		fundingFeeratePerkw: t.fees.feeratePerKw,
+		paymentBasepoints: s.ctx.isInitiator
+			? payments
+			: [payments[1], payments[0]],
+		...(w.toAsset
+			? {
+					parent: { type: 'plain', ...parent },
+					candidate: {
+						type: 'asset',
+						...candidate,
+						fundingRoot: Buffer.from(f.funding.fundingRoot!)
+					}
+				}
+			: {
+					parent: {
+						type: 'asset',
+						...parent,
+						fundingRoot: Buffer.from(w.parent.root!)
+					},
+					candidate: { type: 'plain', ...candidate },
+					withdrawals: f.description.movements.map((m) => ({
+						assetId: m.assetId,
+						from: m.from,
+						outputSerial: m.outputSerial,
+						outputIndex: f.description.outputs.findIndex(
+							(o) => o.serialId === m.outputSerial
+						),
+						units: m.units,
+						owner: ((m.outputSerial & 1n) === own ? 'local' : 'remote') as
+							'local' | 'remote'
+					}))
+				})
 	};
 };
 

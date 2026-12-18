@@ -7,6 +7,15 @@ published yet; both packages are at 0.0.1 and marked private.
 
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, the host hands the engine
+  `signConversionExits` and `verifyConversionExits`, which sign and check
+  the candidate's exits at the channel's state over the frozen funding; it
+  is not for apps yet, and the engine still converts nothing for this host.
+- Asset Lightning: to an asset, a conversion's taker keeps enough on the
+  candidate for its units' recovery fee, so the terms and `quoteConversion`'s
+  estimate of a small channel trade fewer units, and a balance that cannot
+  keep it is refused before the ask.
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, the host hands the engine
   `describeConversion`, the layout both sides describe alike, and
   `prepareConversion`, the funding plan over it, which consents, authorizes
   and gives the unsigned transaction once each; it is not for apps yet, and

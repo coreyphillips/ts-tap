@@ -1,5 +1,14 @@
 import { lightning, proof, rfq, TapError, tapgarden, type asset } from 'ts-tap';
 import {
+	CONVERSION_EXIT_TEXTS,
+	EXIT_STATES,
+	exitEvidence,
+	exitScope,
+	exitShare,
+	shareDigests,
+	type ExitEvidencePart
+} from './lightning-conversion-exits';
+import {
 	conversionMarkerOf,
 	CONVERSION_QUOTES_PER_DAY,
 	isConversionQuote
@@ -7,6 +16,7 @@ import {
 import {
 	CONVERSION_PLAN_TEXTS,
 	conversionLayout,
+	conversionParentPart,
 	conversionPlan,
 	loadConversionParent,
 	type ConversionLayout
@@ -31,11 +41,14 @@ import {
 	hex,
 	ownedScript,
 	pack,
+	unbytes,
+	unpack,
 	type Side
 } from './lightning-dual-funding-data';
 import {
 	conversionAttemptKey,
 	conversionEraKey,
+	conversionJson,
 	conversionLocalKey,
 	conversionNamespace,
 	conversionPartKey,
@@ -57,6 +70,8 @@ import type {
 	IAssetConversionBitcoin,
 	IAssetConversionContext,
 	IAssetConversionDescription,
+	IAssetConversionExitEvidence,
+	IAssetConversionHostExitViews,
 	IAssetConversionPlan,
 	IAssetConversionTerms,
 	IAssetConversionTermsContext,
@@ -856,6 +871,13 @@ export class DualConversionHost {
 						})
 					)
 				);
+				// To bitcoin, the parent this host enrolled at N, which the exit
+				// members read as a part and never load again (#2151 T3a).
+				if (layout.parent)
+					tx.put(
+						conversionPartKey(attempt, 'parent'),
+						conversionJson(conversionParentPart(layout.parent))
+					);
 				tx.put(
 					conversionAttemptKey(attempt),
 					JSON.stringify({ ...record, state: 'prepared' })
@@ -883,6 +905,116 @@ export class DualConversionHost {
 				finalize: (consents, authorizations) =>
 					guarded(() => made.finalize(consents, authorizations))
 			};
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
+	 * This side's share of the conversion's exits (#2151 T3a), once per
+	 * attempt, inside the wallet lock since it signs with the attempt's fresh
+	 * joint key: the exit scope, then a stored `exit-share` answers byte for
+	 * byte; else the share (to an asset both candidate holders' joint
+	 * commitment digests at N, to bitcoin an acknowledgment that signs
+	 * nothing), then in one transaction the tombstone read, the state still
+	 * an exit state and the part put unless one is there, the first then
+	 * standing and answered. Every refusal but `NotReady` is
+	 * `ConversionRefused`, said to `onError` with its cause.
+	 */
+	async signConversionExits(
+		ctx: IAssetConversionContext,
+		views: IAssetConversionHostExitViews
+	): Promise<Buffer> {
+		if (!validContext(ctx))
+			return this.refused(Error('Invalid asset conversion context'));
+		const { wallet } = this.ready();
+		try {
+			return await wallet.lock('wallet', async () => {
+				const scope = exitScope(this.store, ctx, views);
+				const key = conversionPartKey(scope.attempt, 'exit-share');
+				const kept = this.store.transaction((tx) => tx.get(key));
+				if (kept !== undefined) return unbytes(kept);
+				const share = await exitShare(scope, ctx, (sigHash) =>
+					wallet.keys.signVirtualTx({
+						key: tapgarden.keyFromRecord(scope.local.joint),
+						sigHash
+					})
+				);
+				const first = this.store.transaction((tx) => {
+					exitWritable(tx, scope.attempt);
+					const was = tx.get(key);
+					if (was === undefined) tx.put(key, base64(share));
+					return was;
+				});
+				return first === undefined ? share : unbytes(first);
+			});
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
+	 * Both exit shares checked, and the evidence the engine builds the
+	 * candidate's commitments from (#2151 T3a). No wallet lock: it uses no
+	 * key and reserves nothing. The exit scope; two shares, ours byte-equal
+	 * to the `exit-share` part; a stored `exit-evidence` answers only a call
+	 * whose two shares hash to the digests it keeps (N3); else the evidence,
+	 * then in one transaction as sign's the part, where a part already there
+	 * answers only the same two shares (N10). The answer is always the
+	 * part's evidence as unpacked, so a replay is the same object.
+	 */
+	async verifyConversionExits(
+		ctx: IAssetConversionContext,
+		views: IAssetConversionHostExitViews,
+		shares: AssetOpenPair<Buffer>
+	): Promise<IAssetConversionExitEvidence> {
+		if (!validContext(ctx))
+			return this.refused(Error('Invalid asset conversion context'));
+		this.ready();
+		const x = CONVERSION_EXIT_TEXTS;
+		const code = BeignetLightningErrorCode.ConversionRefused;
+		try {
+			const scope = exitScope(this.store, ctx, views);
+			if (
+				!Array.isArray(shares) ||
+				shares.length !== 2 ||
+				!shares.every((share) => Buffer.isBuffer(share))
+			)
+				refuse(code, x.share);
+			const pair: [Buffer, Buffer] = [
+				Buffer.from(shares[0]),
+				Buffer.from(shares[1])
+			];
+			const digests = shareDigests(pair);
+			const shareKey = conversionPartKey(scope.attempt, 'exit-share');
+			const key = conversionPartKey(scope.attempt, 'exit-evidence');
+			const read = this.store.transaction((tx) => ({
+				own: tx.get(shareKey),
+				kept: tx.get(key)
+			}));
+			const own = read.own === undefined ? undefined : unbytes(read.own);
+			if (!own?.equals(pair[ctx.isInitiator ? 0 : 1])) refuse(code, x.local);
+			// A stored part is bound to the two shares it was made from.
+			const answer = (raw: string): IAssetConversionExitEvidence => {
+				const part = unpack<ExitEvidencePart>(unbytes(raw));
+				if (part.shares[0] !== digests[0] || part.shares[1] !== digests[1])
+					refuse(code, x.share);
+				return part.evidence;
+			};
+			if (read.kept !== undefined) return answer(read.kept);
+			const raw = base64(
+				pack({
+					shares: digests,
+					evidence: exitEvidence(scope, ctx, pair, own!)
+				} satisfies ExitEvidencePart)
+			);
+			const first = this.store.transaction((tx) => {
+				exitWritable(tx, scope.attempt);
+				const was = tx.get(key);
+				if (was === undefined) tx.put(key, raw);
+				return was;
+			});
+			return answer(first ?? raw);
 		} catch (error) {
 			return this.refused(error);
 		}
@@ -1326,6 +1458,23 @@ const writeProposed = (
 		JSON.stringify({ ...record, state: 'proposed' })
 	);
 	return pack(local.proposal);
+};
+
+/**
+ * An exit part's write (#2151 T3a): the tombstone read in the writing
+ * transaction, and the attempt still in an exit state, so no part lands
+ * after an abandon.
+ */
+const exitWritable = (
+	tx: lightning.LightningStoreTransaction,
+	attempt: string
+): void => {
+	const code = BeignetLightningErrorCode.ConversionRefused;
+	const record =
+		requireLiveConversion(tx, attempt) ??
+		refuse(code, CONVERSION_PROPOSE_TEXTS.context);
+	if (!EXIT_STATES.includes(record.state))
+		refuse(code, CONVERSION_EXIT_TEXTS.frozen);
 };
 
 /** Why an attempt with a record cannot be verified again, or undefined with none. */
