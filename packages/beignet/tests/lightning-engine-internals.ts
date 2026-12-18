@@ -138,7 +138,29 @@ export interface Internals {
 			frozen: unknown,
 			funding: Record<string, unknown>,
 			authorizations: readonly [Buffer, Buffer]
-		): { finalDigest: Buffer; proofDigest: Buffer };
+		): {
+			finalDigest: Buffer;
+			proofDigest: Buffer;
+			/** The frozen candidate the transport signs (#2151 T4a1, E6), in the engine's own bitcoinjs-lib. */
+			candidate: {
+				tx: {
+					toBuffer(): Buffer;
+					constructor: { fromBuffer(raw: Buffer): never };
+				};
+				localInputs: number[];
+				scripts: Buffer[];
+				values: number[];
+			};
+		};
+	};
+	/** The engine's check of a funding input's witness (#2151 T4a1, E6): undefined on an engine without it. */
+	funding?: {
+		validateFundingWitness(
+			tx: unknown,
+			index: number,
+			stack: Buffer[],
+			prevouts: { scripts: Buffer[]; values: bigint[] }
+		): string | null;
 	};
 	/** The engine's splice_init and splice_ack codec: undefined on an engine without it. */
 	spliceMessages?: {
@@ -242,6 +264,9 @@ export const internals = (): Internals | undefined => {
 		const exits = optional<Internals['exits']>(
 			'storage/final-conversion-exits.js'
 		);
+		const funding = optional<Internals['funding']>(
+			'interactive-tx/funding-witness.js'
+		);
 		const startTexts = (
 			conversion as { ASSET_CONVERSION_START_TEXTS?: Record<string, string> }
 		).ASSET_CONVERSION_START_TEXTS;
@@ -343,6 +368,10 @@ export const internals = (): Internals | undefined => {
 			exits:
 				typeof exits?.canonicalFinalExitBranch === 'function'
 					? exits
+					: undefined,
+			funding:
+				typeof funding?.validateFundingWitness === 'function'
+					? funding
 					: undefined,
 			check,
 			refused: batch.AssetUpdateRefused,
