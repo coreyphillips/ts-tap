@@ -5,6 +5,10 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: an asset splice's exit receipts name a device's balance
+  output from the commitment's map whether or not it holds units, so the
+  engine keeps a splice in which one side holds none but has a balance
+  above dust, where it refused it before (#211).
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, the host hands the engine
   `retainConversionExits`, which keeps both branches of the exits as the

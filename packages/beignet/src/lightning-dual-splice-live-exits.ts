@@ -358,6 +358,8 @@ export async function verifyLiveSpliceExits(
 function recovery(v: UpdateHolder, e: SerializedExit, side: Side): Recovery {
 	const c = tapchannelmsg.decodeCommitment(unhex(e.proofs)),
 		p = side === 'local' ? c.localAssets : c.remoteAssets;
+	// This device's own balance output on the holder's commitment, and
+	// every unit it holds there at that output.
 	const i = side === 'local' ? v.outputMap.toLocal : v.outputMap.toRemote;
 	if (p.some((a) => a.proof.inclusionProof.outputIndex !== i))
 		throw Error('Unmatched updated payout coordinates');
@@ -365,7 +367,10 @@ function recovery(v: UpdateHolder, e: SerializedExit, side: Side): Recovery {
 		point: hex(v.point),
 		localBalanceMsat: String(v.localBalanceMsat),
 		remoteBalanceMsat: String(v.remoteBalanceMsat),
-		ownedOutputIndex: p.length ? i! : null,
+		// From the map whether or not this device holds units (#211), as the
+		// engine fills it in its own update batch and compares it at retain;
+		// null only when the map has no such output, its balance trimmed.
+		ownedOutputIndex: i ?? null,
 		toLocal: e.toLocal ?? null,
 		toRemote: e.toRemote ?? null,
 		htlcs: v.htlcs.map((h) => {
