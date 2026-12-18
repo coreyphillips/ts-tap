@@ -1538,9 +1538,10 @@ commitments from; to bitcoin nothing new is signed, since the candidate is
 plain and the withdrawal was signed when the funding was authorized, and
 the evidence is the parent's own exits at that state. Retain checks the
 four commitments the engine signed against those views and keeps both
-branches as the engine retains them; to bitcoin the buyer also keeps one
-receipt per withdrawal of its units, from the frozen funding's proofs, each
-paying the withdrawal keys of its own proposal, and the seller keeps none.
+branches as the engine retains them; to bitcoin the buyer also keeps a
+receipt for each movement of units into its withdrawal, from the frozen
+funding's proofs and at the withdrawal keys of its own proposal, and the
+seller keeps none.
 On an engine that does not name the plain parent's minimum depth in its
 views (Beignet 0.47 does not), the host assumes 3, the depth every released
 Beignet accepted with; another depth makes the engine refuse the receipt

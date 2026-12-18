@@ -9,8 +9,8 @@ published yet; both packages are at 0.0.1 and marked private.
   `dualFunding.assetConversion` on, the host hands the engine
   `retainConversionExits`, which keeps both branches of the exits as the
   engine retains them and, to bitcoin, the buyer's receipt for each
-  withdrawal of its units; it assumes a depth of 3 for a plain parent whose
-  engine names none, and is not for apps yet.
+  movement of units into its withdrawal; it assumes a depth of 3 for a
+  plain parent whose engine names none, and is not for apps yet.
 - Asset Lightning: the first start after the node binds also abandons a
   conversion attempt left retained, before its funding signature, and
   releases its coins and units.
