@@ -48,6 +48,7 @@ import {
 	loadWalletSpliceExits,
 	type WalletSpliceExitViews
 } from '../src/lightning-dual-splice-exits';
+import type { SelectWalletSplice } from '../src/lightning-dual-splice-proposal';
 import {
 	fundingInternal,
 	fundingPrivateKey
@@ -226,28 +227,44 @@ export interface UpdateWorld {
 }
 
 /**
+ * The world's channel, when not GFX's two issuances: FX's one issuance
+ * with `single` (410 units the initiator's, 250 the acceptor's), whose
+ * funding transaction the engine's opening checks take; and the splice
+ * `selectSplice` makes of it in place of the world's.
+ */
+export interface UpdateWorldChannel {
+	single?: boolean;
+	selectSplice?(opened: UpdateWorld['opened']): SelectWalletSplice;
+}
+
+/**
  * Opens the world's channel on two devices of `generation`: the initiator
  * at index 0. A splice withdraws 10 of the first asset from the splice's
  * initiator, none with `bitcoinOnly`. Both wallets take `optIn` into
- * their policy. Close its wallets when done.
+ * their policy, and `channel` changes the channel and its splice. Close
+ * its wallets when done.
  */
 export async function openUpdateWorld(
 	bitcoinOnly: boolean,
 	generation: 4 | 5,
-	optIn: Partial<typeof PAYMENTS_OPT_IN> = {}
+	optIn: Partial<typeof PAYMENTS_OPT_IN> = {},
+	channel: UpdateWorldChannel = {}
 ): Promise<UpdateWorld> {
 	const debitSats = bitcoinOnly ? 250n : 1250n;
-	const opened = await openingFixture({
-		fundingInternalKey: fundingInternal(ids),
-		fundingValue: 50000n,
-		trees: (holder, i) => {
-			const leaf = trees(holder)[i];
-			return {
-				internalKey: normalized(leaf.controlBlock.subarray(1, 33)),
-				nonAssetLeaves: [leaf]
-			};
-		}
-	});
+	const opened = await openingFixture(
+		{
+			fundingInternalKey: fundingInternal(ids),
+			fundingValue: 50000n,
+			trees: (holder, i) => {
+				const leaf = trees(holder)[i];
+				return {
+					internalKey: normalized(leaf.controlBlock.subarray(1, 33)),
+					nonAssetLeaves: [leaf]
+				};
+			}
+		},
+		channel.single
+	);
 	const ds = await Promise.all([
 		opened.device(0, generation),
 		opened.device(1, generation)
@@ -273,7 +290,10 @@ export async function openUpdateWorld(
 									relativeSatoshis: -debitSats,
 									maximumFeeSats: 250n
 								}
-							: { assets: [], relativeSatoshis: 0n, maximumFeeSats: 0n }
+							: { assets: [], relativeSatoshis: 0n, maximumFeeSats: 0n },
+					...(channel.selectSplice && {
+						selectSplice: channel.selectSplice(opened)
+					})
 				},
 				{
 					fetchProvenance: async () => {
@@ -291,7 +311,8 @@ export async function openUpdateWorld(
 /**
  * Side `i`'s round at `state` over the opening's funding: `changes` and,
  * after them, `htlcs`, in that side's terms. `terms` replaces those of the
- * world's channel it names.
+ * world's channel it names; `payoutValue`, each balance output's value and
+ * each side's balance, the fixture's view's.
  */
 export function buildRound(
 	world: UpdateWorld,
@@ -304,6 +325,7 @@ export function buildRound(
 		htlcs: UpdateHtlc[];
 		walletGeneration?: 5;
 		terms?: Partial<UpdateRound['terms']>;
+		payoutValue?: number;
 	}
 ): UpdateRound {
 	const { opened, devices: ds, tx, outpoint } = world;
@@ -341,8 +363,8 @@ export function buildRound(
 				},
 				fundingRoot: opened.result.fundingRoot,
 				fundingProofs: unbytes(raw.proofs),
-				local: view(i, i, state, tx, htlcs),
-				remote: view(i, 1 - i, state, tx, htlcs)
+				local: view(i, i, state, tx, htlcs, round.payoutValue),
+				remote: view(i, 1 - i, state, tx, htlcs, round.payoutValue)
 			}
 		]
 	};
@@ -405,7 +427,7 @@ export function exactCommitment(
  * signatures, HTLC signatures and verification, then for side 0 and then
  * side 1 its peer's view retained and its own secured. `afterRetain` runs
  * once a side has secured the round, before the other side retains.
- * `walletGeneration` and `terms` are `buildRound`'s.
+ * `walletGeneration`, `terms` and `payoutValue` are `buildRound`'s.
  */
 export async function runRound(
 	world: UpdateWorld,
@@ -417,6 +439,7 @@ export async function runRound(
 		htlcs: (i: number) => UpdateHtlc[];
 		walletGeneration?: 5;
 		terms?: Partial<UpdateRound['terms']>;
+		payoutValue?: number;
 	},
 	afterRetain?: (i: number) => void
 ): Promise<UpdateRound[]> {
