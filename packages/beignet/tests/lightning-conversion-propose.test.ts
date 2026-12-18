@@ -1241,7 +1241,7 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 		};
 		const tagOf = (n: number): string => conversionReservation(ID(n));
 
-		it('abandons verified, proposed and prepared attempts with the restart text before attach returns, and the pass releases each; abandoned, retained and signed are untouched, and an unreadable record is said and left', async () => {
+		it('abandons verified, proposed, prepared and retained attempts with the restart text before attach returns, and the pass releases each; abandoned and signed are untouched, and an unreadable record is said and left', async () => {
 			const s = seeded();
 			const said: unknown[] = [];
 			const host = new DualConversionHost(
@@ -1255,7 +1255,8 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 			const pass = host.attach(r.wallet, (error) => said.push(error));
 			// Synchronous: written before attach returned.
 			const after = s.rows();
-			for (const n of [0xd0, 0xd1, 0xd2]) {
+			// Retained joins the step at #2151 T3b (t3/contract.md v1.2 section 7).
+			for (const n of [0xd0, 0xd1, 0xd2, 0xd3]) {
 				expect(JSON.parse(after[conversionAttemptKey(ID(n))])).to.include({
 					state: 'abandoned',
 					reason: CONVERSION_RESTART_REASON
@@ -1264,19 +1265,19 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 				expect(after).not.to.have.property(conversionLocalKey(ID(n)));
 				expect(after[conversionReleaseKey(ID(n))]).to.equal('{"version":1}');
 			}
-			for (const n of [0xd3, 0xd4, 0xd5, 0xdf]) {
+			for (const n of [0xd4, 0xd5, 0xdf]) {
 				expect(after[conversionAttemptKey(ID(n))]).to.equal(
 					before[conversionAttemptKey(ID(n))]
 				);
 				expect(after).not.to.have.property(conversionReleaseKey(ID(n)));
 			}
-			expect(after[conversionTermsKey(ID(0xd3))]).to.equal('{}');
+			expect(after[conversionTermsKey(ID(0xd4))]).to.equal('{}');
 			expect(said.map((e) => (e as Error).message)).to.deep.equal([
 				'Unreadable asset conversion record'
 			]);
 			await pass;
 			expect(r.calls).to.deep.equal(
-				[0xd0, 0xd1, 0xd2].flatMap((n) => [
+				[0xd0, 0xd1, 0xd2, 0xd3].flatMap((n) => [
 					'funding ' + tagOf(n),
 					'assets ' + tagOf(n)
 				])
