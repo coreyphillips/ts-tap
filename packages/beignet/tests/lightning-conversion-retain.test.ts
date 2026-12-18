@@ -874,33 +874,74 @@ describe('retainConversionExits of the wallet host (#2151 T3b)', function () {
 				IAssetConversionHostExitViews['withdrawals']
 			>[number];
 			const views = (
+				y: Side,
 				change: (w: Withdrawal[]) => unknown
 			): IAssetConversionHostExitViews => {
-				const c = copyViews(x.views);
+				const c = copyViews(y.views);
 				change(c.withdrawals as Withdrawal[]);
 				return c;
 			};
-			const each: [string, IAssetConversionHostExitViews][] = [
-				['units off by one', views((w) => (w[0].units += 1n))],
-				['another asset', views((w) => (w[1].assetId = 'ee'.repeat(32)))],
-				['another index', views((w) => (w[0].outputIndex += 1))],
-				['another serial', views((w) => (w[0].outputSerial += 2n))],
-				['one missing', views((w) => w.pop())],
-				['one extra', views((w) => w.push({ ...w[0] }))],
-				['another owner', views((w) => w.forEach((m) => (m.owner = 'remote')))],
+			const each: [string, (w: Withdrawal[]) => unknown][] = [
+				['units off by one', (w): unknown => (w[0].units += 1n)],
+				['another asset', (w): unknown => (w[1].assetId = 'ee'.repeat(32))],
+				['another index', (w): unknown => (w[0].outputIndex += 1)],
+				['another serial', (w): unknown => (w[0].outputSerial += 2n)],
+				['one missing', (w): unknown => w.pop()],
+				['one extra', (w): unknown => w.push({ ...w[0] })],
+				[
+					'another owner',
+					(w): unknown =>
+						w.forEach(
+							(m): string =>
+								(m.owner = m.owner === 'local' ? 'remote' : 'local')
+						)
+				],
 				[
 					'from the other side',
-					views((w) => {
+					(w): void => {
 						w[0].from = w[0].from === 'initiator' ? 'acceptor' : 'initiator';
-					})
+					}
 				]
 			];
-			for (const [name, changedViews] of each)
-				expect(
-					await outcome(() => retain(x, { views: changedViews })),
-					name
-				).to.equal(refused(T.withdrawals));
-			expect(x.s.conversionRows()).to.deep.equal(rows);
+			// At the giver, and at the taker, which owns none but checks each too.
+			for (const y of [x, v.taker]) {
+				const kept = y.s.conversionRows();
+				for (const [name, change] of each)
+					expect(
+						await outcome(() => retain(y, { views: views(y, change) })),
+						`${y === x ? 'giver' : 'taker'}: ${name}`
+					).to.equal(refused(T.withdrawals));
+				expect(y.s.conversionRows()).to.deep.equal(kept);
+			}
+			// Entries that agree with the parent part's units, both one unit
+			// more, but not with what the file holds at the output.
+			const parentKey = partKey(v.w, 'parent');
+			const part = readConversionJson<ConversionParentPart>(rows[parentKey]);
+			x.s.store.transaction((tx) =>
+				tx.put(
+					parentKey,
+					conversionJson({
+						...part,
+						units: part.units.map((u) => ({
+							...u,
+							initiator: String(BigInt(u.initiator) + 1n)
+						}))
+					})
+				)
+			);
+			expect(
+				await outcome(() =>
+					retain(x, {
+						views: views(x, (w) =>
+							w.forEach((m) => {
+								if (m.from === 'initiator') m.units += 1n;
+							})
+						)
+					})
+				),
+				'more units than the file holds'
+			).to.equal(refused(T.withdrawals));
+			x.s.store.transaction((tx) => tx.put(parentKey, rows[parentKey]));
 			// A file at another script key, or at another anchor key, than this side's withdrawal's.
 			const localKey = conversionLocalKey(hex(v.w.attempt));
 			const local = unpack<ConversionLocalPlan>(unbytes(rows[localKey]));
@@ -940,22 +981,6 @@ describe('retainConversionExits of the wallet host (#2151 T3b)', function () {
 			}
 			x.s.store.transaction((tx) => tx.put(finalKey, rows[finalKey]));
 			expect(x.s.conversionRows()).to.deep.equal(rows);
-			// The taker checks the entries too, though it owns none.
-			expect(
-				await outcome(() =>
-					retain(v.taker, {
-						views: ((): IAssetConversionHostExitViews => {
-							const c = copyViews(v.taker.views);
-							(
-								c.withdrawals as NonNullable<
-									IAssetConversionHostExitViews['withdrawals']
-								>[number][]
-							)[0].units -= 1n;
-							return c;
-						})()
-					})
-				)
-			).to.equal(refused(T.withdrawals));
 			// And then each retains.
 			expect((await retain(x)).withdrawals).to.have.length(2);
 			expect((await retain(v.taker)).withdrawals).to.deep.equal([]);
