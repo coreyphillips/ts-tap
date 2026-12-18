@@ -639,6 +639,27 @@ describe('retainConversionExits of the wallet host (#2151 T3b)', function () {
 			expect(partOf(x.s, v.w, 'exits')).to.equal(kept);
 		});
 
+		it('only a prepared attempt is written retained: a later state without its part refuses and stays as it is', async function () {
+			if (!revocable()) return this.skip();
+			const v = await verified({ toAsset: true, attempt: 0xba });
+			const x = v.taker;
+			const key = conversionAttemptKey(hex(v.w.attempt));
+			const prepared = recordOf(x.s, v.w);
+			for (const state of ['retained', 'signed']) {
+				const later = JSON.stringify({
+					...prepared,
+					state,
+					finalDigest: hex(x.views.finalDigest)
+				});
+				x.s.store.transaction((tx) => tx.put(key, later));
+				expect(await outcome(() => retain(x)), state).to.equal(
+					refused(T.frozen)
+				);
+				expect(partOf(x.s, v.w, 'exits')).to.equal(undefined);
+				expect(x.s.store.transaction((tx) => tx.get(key))).to.equal(later);
+			}
+		});
+
 		it('a replay answers the stored part and never the work again', async function () {
 			if (!revocable()) return this.skip();
 			const v = await verified({ toAsset: true, attempt: 0xb4 });
