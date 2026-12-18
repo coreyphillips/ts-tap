@@ -1526,19 +1526,27 @@ again. The engine converts a channel only for a host with every conversion
 member, so with the option on the node runs as without it. It is not for
 apps yet: payments over a converted channel need a later version.
 
-Over that frozen funding this version also implements
-`signConversionExits` and `verifyConversionExits`, the first of the
-conversion's exits, each checked first against the attempt's own parts (its
-final digest, both fundings, the terms and both holders' views) and each
-answering once, the same again if asked again. To an asset both sides sign
-the candidate's first commitment at the channel's state with the fresh
+Over that frozen funding this version also implements the conversion's
+exits: `signConversionExits`, `verifyConversionExits` and
+`retainConversionExits`, each checked first against the attempt's own parts
+(its final digest, both fundings, the terms and both holders' views) and
+each answering once, the same again if asked again. To an asset both sides
+sign the candidate's first commitment at the channel's state with the fresh
 joint keys of their proposals and revocable payouts, and verify both
 shares into the leaves and proofs the engine builds the candidate's
 commitments from; to bitcoin nothing new is signed, since the candidate is
 plain and the withdrawal was signed when the funding was authorized, and
-the evidence is the parent's own exits at that state. The shares and the
-evidence stay under the attempt until it ends, and an abandon deletes them,
-since its candidate can never confirm. To an asset the taker keeps enough
+the evidence is the parent's own exits at that state. Retain checks the
+four commitments the engine signed against those views and keeps both
+branches as the engine retains them; to bitcoin the buyer also keeps one
+receipt per withdrawal of its units, from the frozen funding's proofs, each
+paying the withdrawal keys of its own proposal, and the seller keeps none.
+On an engine that does not name the plain parent's minimum depth in its
+views (Beignet 0.47 does not), the host assumes 3, the depth every released
+Beignet accepted with; another depth makes the engine refuse the receipt
+before any funding signature, and the attempt ends. The shares, the
+evidence, the exits and the receipts stay under the attempt until it ends,
+and an abandon deletes them, since its candidate can never confirm. To an asset the taker keeps enough
 on the candidate for its units' recovery fee: the output that carries them
 must leave 330 sats after that fee at the commitment feerate, so a small
 channel trades fewer units, or is refused before the ask when its balance
@@ -1560,7 +1568,8 @@ and units released, at the first start after the node binds; a service
 closed and started again, or a host closed and bound again, on the same
 node keeps its attempts. A downgrade to a build without this keeps the
 reservations of an attempt the engine never recorded until this build
-starts again.
+starts again, and a downgrade to a build before `retainConversionExits`
+keeps those of an attempt it retained the same way.
 
 With the option on, the service has the calls of the conversion's taker,
 the wallet that asks its primary for a conversion quote and starts it.

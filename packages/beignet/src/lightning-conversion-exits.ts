@@ -1,6 +1,13 @@
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { Transaction } from 'bitcoinjs-lib';
-import { encoding, lightning, tapchannel } from 'ts-tap';
+import {
+	encoding,
+	lightning,
+	proof,
+	tapchannel,
+	tapchannelmsg,
+	tapgarden
+} from 'ts-tap';
 import {
 	readConversionFinal,
 	type ConversionFinalPart,
@@ -24,6 +31,7 @@ import {
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
 	hex,
+	ownedScript,
 	pack,
 	unbytes,
 	unhex,
@@ -42,21 +50,29 @@ import {
 	type AssetOpenPair,
 	type IAssetConversionContext,
 	type IAssetConversionExitEvidence,
+	type IAssetConversionExitReceipt,
 	type IAssetConversionHostBranch,
 	type IAssetConversionHostExitViews,
 	type IAssetConversionTerms,
+	type IAssetConversionWithdrawalReceipt,
+	type IAssetExitBranch,
 	type IAssetOpenExit,
+	type IAssetSpliceHolderRecovery,
+	type IFinalFundingReference,
+	type IPlainExitBranch,
+	type IPlainHolderRecovery,
 	type OpeningRole
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 
 /*
- * The conversion's exits, their first half (#2151 T3a): the scope every
- * exit member checks its views against, the share each host signs and the
- * evidence each verifies. To an asset both hosts co-sign the candidate's
- * first commitment at the channel's state N with the fresh joint keys and
- * revocable payouts; to bitcoin nothing new is signed, since the candidate
- * is plain and the withdrawal transfer was signed at authorize.
+ * The conversion's exits (#2151 T3): the scope every exit member checks its
+ * views against, the share each host signs and the evidence each verifies
+ * (T3a), and the receipt retain keeps (T3b). To an asset both hosts co-sign
+ * the candidate's first commitment at the channel's state N with the fresh
+ * joint keys and revocable payouts; to bitcoin nothing new is signed, since
+ * the candidate is plain and the withdrawal transfer was signed at
+ * authorize, and the buyer keeps one receipt per withdrawal movement.
  */
 
 /** What the exit members refuse with, beside T2's texts. */
@@ -65,7 +81,9 @@ export const CONVERSION_EXIT_TEXTS = {
 	funding: 'Asset conversion exit views differ from the frozen funding',
 	terms: 'Asset conversion exit views differ from the terms',
 	share: 'Unexpected asset conversion exit share',
-	local: 'Asset conversion exit shares differ from the local share'
+	local: 'Asset conversion exit shares differ from the local share',
+	exact: 'Asset conversion exit commitments differ from the signed views',
+	withdrawals: 'Asset conversion withdrawals differ from the frozen funding'
 } as const;
 
 const X = CONVERSION_EXIT_TEXTS;
@@ -680,3 +698,445 @@ export const shareDigests = (
 	hex(encoding.sha256(shares[0])),
 	hex(encoding.sha256(shares[1]))
 ];
+
+/** The four commitments the engine hands retain: each branch's local, signed, and remote. */
+export type ConversionExactCommitments = Record<
+	'parent' | 'candidate',
+	Record<'local' | 'remote', Transaction>
+>;
+
+/**
+ * The plain parent's minimum depth where the engine's views name none
+ * (#2151 T3b, section 14): the depth every released Beignet accepted
+ * with. A foreign acceptor's other depth makes the engine refuse the
+ * receipt before any funding signature, and the abandon releases.
+ */
+const ASSUMED_PLAIN_DEPTH = 3;
+
+/** A funding reference by its five fields, as the engine keeps one. */
+const fundingReference = (
+	f: IFinalFundingReference
+): IFinalFundingReference => ({
+	fundingTxHex: f.fundingTxHex,
+	fundingOutputIndex: f.fundingOutputIndex,
+	localFundingPubkey: f.localFundingPubkey,
+	remoteFundingPubkey: f.remoteFundingPubkey,
+	localFundingKeyIndex: f.localFundingKeyIndex
+});
+
+/**
+ * A holder view with the outputs its exit's proofs anchor (as DSX:476-490
+ * reads them): the proofs' one anchor spends the branch's funding output
+ * and has the view's outputs, values unmoved; their scripts replace the
+ * view's leafless ones.
+ */
+const anchoredView = (
+	view: UpdateHolder,
+	exit: IAssetOpenExit,
+	funding: Transaction,
+	index: number
+): Transaction => {
+	const c = tapchannelmsg.decodeCommitment(unhex(exit.proofs));
+	const assets = [...c.localAssets, ...c.remoteAssets];
+	const template = assets[0]?.proof.anchorTx;
+	const prev = template?.txIn[0]?.prevOut;
+	const expected = Transaction.fromBuffer(view.tx.toBuffer());
+	if (
+		!template ||
+		template.txIn.length !== 1 ||
+		!prev?.hash.equals(funding.getHash()) ||
+		prev.index !== index ||
+		template.txOut.length !== expected.outs.length ||
+		!assets.every((a) =>
+			proof.encodeTx(a.proof.anchorTx).equals(proof.encodeTx(template))
+		)
+	)
+		throw Error('anchor');
+	template.txOut.forEach((out, i) => {
+		if (BigInt(expected.outs[i].value) !== out.value) throw Error('value');
+		expected.outs[i].script = Buffer.from(out.pkScript);
+	});
+	return expected;
+};
+
+/** `exact` as hex, copied: what a stored receipt's commitments are compared with. */
+export const exactHex = (
+	exact: ConversionExactCommitments
+): Record<'parent' | 'candidate', Record<'local' | 'remote', string>> =>
+	within(X.exact, () => {
+		const copy = copyUpdateData(exact);
+		const hexOf = (tx: unknown): string => {
+			if (!(tx instanceof Transaction)) throw Error('transaction');
+			return tx.toHex();
+		};
+		return {
+			parent: {
+				local: hexOf(copy.parent.local),
+				remote: hexOf(copy.parent.remote)
+			},
+			candidate: {
+				local: hexOf(copy.candidate.local),
+				remote: hexOf(copy.candidate.remote)
+			}
+		};
+	});
+
+/**
+ * `exact`, copied and checked (#2151 T3b, section 5 with N6): each of the
+ * four spends its branch's funding outpoint; a remote one has no witness;
+ * a local one, of either type, one 64-byte Schnorr signature its funding
+ * output's key verifies (the parent's on the views' funding, the
+ * candidate's on `final`'s); an asset branch's are its holder views with
+ * the outputs its evidence's proofs anchor, which to an asset are
+ * `updateOutputs`' own, since verify made those proofs from them; and to
+ * bitcoin the parent's are the enrolled receipt's commitments where the
+ * part has them. Else the commitments text.
+ */
+export function exactCommitments(
+	s: ExitScope,
+	exact: ConversionExactCommitments,
+	evidence: IAssetConversionExitEvidence
+): ConversionExactCommitments {
+	return within(X.exact, () => {
+		const copy = copyUpdateData(exact);
+		const holders = ['local', 'remote'] as const;
+		const branches = ['parent', 'candidate'] as const;
+		const fundings = {
+			parent: Transaction.fromHex(s.views.parent.funding.fundingTxHex),
+			candidate: Transaction.fromBuffer(unbytes(s.final.transaction))
+		};
+		const indices = {
+			parent: s.views.parent.funding.fundingOutputIndex,
+			candidate: s.final.fundingIndex
+		};
+		const result = {} as ConversionExactCommitments;
+		for (const b of branches) {
+			const funding = fundings[b];
+			const index = indices[b];
+			const prevout = funding.outs[index];
+			const pair = {} as Record<'local' | 'remote', Transaction>;
+			for (const side of holders) {
+				const tx = copy[b][side];
+				if (!(tx instanceof Transaction)) throw Error('transaction');
+				const input = tx.ins[0];
+				if (
+					tx.ins.length !== 1 ||
+					!input.hash.equals(funding.getHash()) ||
+					input.index !== index
+				)
+					throw Error('outpoint');
+				if (side === 'remote') {
+					if (tx.hasWitnesses()) throw Error('remote witness');
+				} else {
+					const w = input.witness;
+					if (
+						w.length !== 1 ||
+						w[0].length !== 64 ||
+						!ecc.verifySchnorr(
+							tx.hashForWitnessV1(0, [prevout.script], [prevout.value], 0),
+							prevout.script.subarray(2),
+							w[0]
+						)
+					)
+						throw Error('local signature');
+				}
+				const exit = evidence[b]?.[side];
+				if (s.views[b].type === 'asset') {
+					const bare = Transaction.fromBuffer(tx.toBuffer());
+					bare.setWitness(0, []);
+					if (
+						!exit ||
+						!bare
+							.toBuffer()
+							.equals(
+								anchoredView(s.views[b][side], exit, funding, index).toBuffer()
+							)
+					)
+						throw Error('outputs');
+				}
+				pair[side] = tx;
+			}
+			result[b] = pair;
+		}
+		const held = s.parent?.commitments;
+		if (
+			held &&
+			(result.parent.local.toHex() !== held.local ||
+				result.parent.remote.toHex() !== held.remote)
+		)
+			throw Error('enrolled commitments');
+		return result;
+	});
+}
+
+/** A branch's commitments, its funding outpoint and its reference, as the views and `exact` give them. */
+const branchBase = (
+	s: ExitScope,
+	b: 'parent' | 'candidate',
+	exact: ConversionExactCommitments
+): Pick<
+	IPlainExitBranch,
+	| 'funding'
+	| 'fundingTxid'
+	| 'outputIndex'
+	| 'localCommitment'
+	| 'remoteCommitment'
+> => {
+	const f = s.views[b].funding;
+	return {
+		funding: fundingReference(f),
+		fundingTxid: Transaction.fromHex(f.fundingTxHex).getId(),
+		outputIndex: f.fundingOutputIndex,
+		localCommitment: exact[b].local.toHex(),
+		remoteCommitment: exact[b].remote.toHex()
+	};
+};
+
+/**
+ * A plain branch in the engine's form (SIG:294-338, :717-794): each
+ * holder's point and balances from its view, at the terms' commitment
+ * feerate, with no HTLC.
+ */
+const plainBranch = (
+	s: ExitScope,
+	b: 'parent' | 'candidate',
+	exact: ConversionExactCommitments,
+	minimumDepth: number
+): IPlainExitBranch => {
+	const v = s.views[b];
+	const recovery = (h: UpdateHolder): IPlainHolderRecovery => ({
+		point: hex(h.point),
+		localBalanceMsat: String(h.localBalanceMsat),
+		remoteBalanceMsat: String(h.remoteBalanceMsat),
+		feeratePerKw: s.views.terms.commitmentFeeratePerKw,
+		htlcs: []
+	});
+	const {
+		funding,
+		fundingTxid,
+		outputIndex,
+		localCommitment,
+		remoteCommitment
+	} = branchBase(s, b, exact);
+	return {
+		type: 'plain',
+		channelType: v.channelType,
+		minimumDepth,
+		funding,
+		fundingTxid,
+		outputIndex,
+		localCommitment,
+		remoteCommitment,
+		localRecovery: recovery(v.local),
+		remoteRecovery: recovery(v.remote)
+	};
+};
+
+/**
+ * An asset branch in the engine's form (SIG:766-768, SQL:3692-3777): each
+ * holder's point and balances from its view, its leaves from the
+ * evidence, and its own balance output from the view's map whether or not
+ * it holds units, as the engine names it on every asset branch it stores
+ * (a giver with no unit on the candidate still names its `to_local`).
+ */
+const assetBranch = (
+	s: ExitScope,
+	b: 'parent' | 'candidate',
+	exact: ConversionExactCommitments,
+	o: {
+		minimumDepth: number;
+		fundingRoot: string;
+		fundingProofs: string;
+		exits: Record<'local' | 'remote', IAssetOpenExit>;
+	}
+): IAssetExitBranch => {
+	const v = s.views[b];
+	const leaf = (
+		l: IAssetOpenExit['toLocal']
+	): IAssetSpliceHolderRecovery['toLocal'] => (l ? { ...l } : null);
+	const recovery = (side: 'local' | 'remote'): IAssetSpliceHolderRecovery => {
+		const h = v[side];
+		return {
+			point: hex(h.point),
+			localBalanceMsat: String(h.localBalanceMsat),
+			remoteBalanceMsat: String(h.remoteBalanceMsat),
+			ownedOutputIndex:
+				(side === 'local' ? h.outputMap.toLocal : h.outputMap.toRemote) ?? null,
+			toLocal: leaf(o.exits[side].toLocal),
+			toRemote: leaf(o.exits[side].toRemote),
+			htlcs: []
+		};
+	};
+	const {
+		funding,
+		fundingTxid,
+		outputIndex,
+		localCommitment,
+		remoteCommitment
+	} = branchBase(s, b, exact);
+	return {
+		type: 'asset',
+		feeratePerKw: s.views.terms.commitmentFeeratePerKw,
+		minimumDepth: o.minimumDepth,
+		funding,
+		fundingTxid,
+		outputIndex,
+		fundingRoot: o.fundingRoot,
+		fundingProofs: o.fundingProofs,
+		localCommitment,
+		localProofs: o.exits.local.proofs,
+		remoteCommitment,
+		remoteProofs: o.exits.remote.proofs,
+		localRecovery: recovery('local'),
+		remoteRecovery: recovery('remote')
+	};
+};
+
+/**
+ * To bitcoin, the buyer's withdrawal receipts (#2151 T3b, section 6 with
+ * N4), checked before any write. The codec bytes are `final`'s, the ones
+ * the proof digest binds, and name this attempt. Every withdrawal of the
+ * views names the giver's one withdrawal (its serial and that serial's
+ * place in the frozen funding), its owner by that serial, and one side's
+ * whole units at N in the `parent` part, one entry per side that holds
+ * any, so the entries add up to both sides' units. Each owned movement's
+ * output and issuance has a codec file whose last proof sits in the
+ * frozen funding at that output, holds the owned movements' units there,
+ * and pays the asset script key and anchor internal key of this side's
+ * withdrawal, which its import will claim with. One receipt per owned
+ * movement, two into one output and issuance carrying the same file; the
+ * taker owns none and answers `[]`. Else the withdrawals text.
+ */
+export function withdrawalReceipts(
+	s: ExitScope,
+	ctx: IAssetConversionContext
+): IAssetConversionWithdrawalReceipt[] {
+	return within(X.withdrawals, () => {
+		const { views: v, final, pair, parent, local } = s;
+		const transaction = proof.decodeTx(unbytes(final.transaction));
+		const raw = unbytes(final.proofs);
+		if (hex(encoding.sha256(raw)) !== final.proofDigest) throw Error('digest');
+		const codec = lightning.decodeConversionProofs(raw);
+		if (!codec.attemptId.equals(ctx.attempt)) throw Error('attempt');
+		const g = pair.findIndex((p) => p.role === 'giver');
+		const given = pair[g];
+		const outs = given.outputs.filter((o) => o.role === 'withdrawal');
+		if (outs.length !== 1) throw Error('withdrawal');
+		const serial = BigInt(outs[0].serial);
+		const serials = [2n, ...given.outputs.map((o) => BigInt(o.serial))].sort(
+			(a, b) => (a < b ? -1 : a > b ? 1 : 0)
+		);
+		const index = serials.indexOf(serial);
+		if (serials.length !== transaction.txOut.length) throw Error('outputs');
+		const owner = (g === 0) === ctx.isInitiator ? 'local' : 'remote';
+		const units = parent!.units;
+		const entries = v.withdrawals ?? [];
+		const sides = new Set<string>();
+		for (const w of entries) {
+			const row = units.find((u) => u.assetId === w.assetId);
+			if (
+				!row ||
+				(w.from !== 'initiator' && w.from !== 'acceptor') ||
+				w.outputSerial !== serial ||
+				w.outputIndex !== index ||
+				w.owner !== owner ||
+				typeof w.units !== 'bigint' ||
+				w.units <= 0n ||
+				w.units !== BigInt(row[w.from]) ||
+				sides.has(w.assetId + '/' + w.from)
+			)
+				throw Error('entry');
+			sides.add(w.assetId + '/' + w.from);
+		}
+		// Every side's units at N leave, each in one movement.
+		if (
+			units.some((u) =>
+				(['initiator', 'acceptor'] as const).some(
+					(from) => BigInt(u[from]) > 0n && !sides.has(u.assetId + '/' + from)
+				)
+			)
+		)
+			throw Error('units');
+		const owned = entries.filter((w) => w.owner === 'local');
+		const files = new Map<string, Buffer>();
+		for (const w of owned) {
+			const key = w.outputIndex + '/' + w.assetId;
+			if (files.has(key)) continue;
+			const r = codec.receipts.find(
+				(x) => x.outputIndex === w.outputIndex && hex(x.assetId) === w.assetId
+			);
+			const tip = r?.proof;
+			const held = owned
+				.filter(
+					(m) => m.outputIndex === w.outputIndex && m.assetId === w.assetId
+				)
+				.reduce((n, m) => n + m.units, 0n);
+			if (
+				!r ||
+				!tip ||
+				tip.asset.amount !== held ||
+				tip.inclusionProof.outputIndex !== w.outputIndex ||
+				!proof
+					.encodeTx(tip.anchorTx, false)
+					.equals(proof.encodeTx(transaction, false)) ||
+				!tip.asset.scriptKey.equals(ownedScript(local.withdrawalScript!)) ||
+				!tip.inclusionProof.internalKey.equals(
+					tapgarden.keyFromRecord(local.withdrawalAnchor!).pubKey
+				)
+			)
+				throw Error('file');
+			files.set(key, proof.encodeFile(r.provenance));
+		}
+		return owned.map((w) => ({
+			outputIndex: w.outputIndex,
+			assetId: w.assetId,
+			units: String(w.units),
+			proof: hex(files.get(w.outputIndex + '/' + w.assetId)!)
+		}));
+	});
+}
+
+/**
+ * The receipt retain keeps and answers (#2151 T3b, section 5): both
+ * branches built to the engine's forms from the views, `exact`, the
+ * evidence and the parts, never from the engine's store, at the terms'
+ * commitment feerate, which the engine takes for both candidates and the
+ * asset parent; the candidate at the lock depth, an asset parent at the
+ * `parent` part's, a plain parent at the depth the views name, else 3.
+ */
+export function exitReceipt(
+	s: ExitScope,
+	ctx: IAssetConversionContext,
+	exact: ConversionExactCommitments,
+	evidence: IAssetConversionExitEvidence,
+	withdrawals: IAssetConversionWithdrawalReceipt[]
+): IAssetConversionExitReceipt {
+	const depth = s.binding.minimumDepth;
+	return within(X.frozen, () => ({
+		channelId: ctx.channelId,
+		finalDigest: hex(s.views.finalDigest),
+		stateNumber: ctx.parent.stateNumber,
+		parent: s.toAsset
+			? plainBranch(
+					s,
+					'parent',
+					exact,
+					s.views.parent.minimumDepth ?? ASSUMED_PLAIN_DEPTH
+				)
+			: assetBranch(s, 'parent', exact, {
+					minimumDepth: s.parent!.minimumDepth,
+					fundingRoot: s.parent!.fundingRoot,
+					fundingProofs: s.parent!.fundingProofs,
+					exits: evidence.parent!
+				}),
+		candidate: s.toAsset
+			? assetBranch(s, 'candidate', exact, {
+					minimumDepth: depth,
+					fundingRoot: s.final.root!,
+					fundingProofs: hex(unbytes(s.final.proofs)),
+					exits: evidence.candidate!
+				})
+			: plainBranch(s, 'candidate', exact, depth),
+		withdrawals
+	}));
+}

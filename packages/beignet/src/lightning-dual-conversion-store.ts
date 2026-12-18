@@ -56,6 +56,11 @@ export interface ConversionAttemptRecord {
 	 * sells, from this side's ledger at verify, which later rounds move on.
 	 */
 	takerUnits?: string;
+	/**
+	 * From `retained` on (#2151 T3b): the engine's final digest, 64 hex,
+	 * which the exits were retained under and the funding signature binds.
+	 */
+	finalDigest?: string;
 }
 
 /** The attempt record; its parts live under the same key and a slash. */
@@ -74,7 +79,8 @@ export const conversionTermsKey = (attempt: string): string =>
  * A part an attempt's later steps write once, from `prepared` on (#2151
  * T2b): `paired` and `binding` with the state, to bitcoin the enrolled
  * `parent` (T3a), then the plan's `consent`, `auth` and `final`, then the
- * exits' `exit-share` and `exit-evidence` (T3a). An abandon deletes them
+ * exits' `exit-share` and `exit-evidence` (T3a), then `exits`, the receipt
+ * retain keeps with the record `retained` (T3b). An abandon deletes them
  * with every other part.
  */
 export const conversionPartKey = (
@@ -88,9 +94,10 @@ export const conversionPartKey = (
 		| 'final'
 		| 'exit-share'
 		| 'exit-evidence'
+		| 'exits'
 ): string => conversionAttemptKey(attempt) + '/' + part;
 /**
- * A part that holds proofs (`final`, `parent`), as written (#2151 T3a):
+ * A part that holds proofs (`final`, `parent`, `exits`), as written (#2151 T3a):
  * plain JSON, read back by `readConversionJson`. Never `pack`'s form, whose
  * 4 MiB bound a parent bundle as hex or the codec bytes as base64 would
  * pass, though the engine admits 4 MiB of either's bytes.
@@ -167,7 +174,8 @@ export function readConversionAttempt(
 				!Number.isSafeInteger(record.rate.scale) ||
 				record.rate.scale < 0 ||
 				record.rate.scale > 255)) ||
-		(record.takerUnits !== undefined && !decimal(record.takerUnits))
+		(record.takerUnits !== undefined && !decimal(record.takerUnits)) ||
+		(record.finalDigest !== undefined && !id64(record.finalDigest))
 	)
 		throw Error('Unreadable asset conversion record');
 	return record as ConversionAttemptRecord;
