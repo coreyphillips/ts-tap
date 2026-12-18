@@ -364,6 +364,36 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 				await gate;
 				return signVirtualTx(request);
 			};
+			// A signature the joint key does not verify is refused, and kept nowhere.
+			const wrong = keys.signVirtualTx;
+			keys.signVirtualTx = async (): Promise<Buffer> => Buffer.alloc(64, 1);
+			expect(await outcome(() => sign(e, g))).to.equal(
+				refused('Local joint authorization does not verify')
+			);
+			expect(partOf(g, e, 'exit-share')).to.equal(undefined);
+			keys.signVirtualTx = wrong;
+			// A record no longer in an exit state at the write is refused there too.
+			const record = conversionAttemptKey(hex(e.w.attempt));
+			const prepared = g.store.transaction((tx) => tx.get(record))!;
+			let back!: () => void;
+			const later = new Promise<void>((resolve) => (back = resolve));
+			keys.signVirtualTx = async (request): Promise<Buffer> => {
+				await later;
+				return signVirtualTx(request);
+			};
+			const stale = outcome(() => sign(e, g));
+			await tick();
+			g.store.transaction((tx) =>
+				tx.put(
+					record,
+					JSON.stringify({ ...JSON.parse(prepared), state: 'proposed' })
+				)
+			);
+			back();
+			expect(await stale).to.equal(refused(T.frozen));
+			expect(partOf(g, e, 'exit-share')).to.equal(undefined);
+			g.store.transaction((tx) => tx.put(record, prepared));
+			keys.signVirtualTx = wrong;
 			const giving = outcome(() => sign(e, g));
 			await tick();
 			const abandoning = g.host.abandonConversion(ctxOf(g), 'gone');
@@ -438,6 +468,20 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 				const before = e.w.initiator.conversionRows();
 				expect(await verify(e, e.w.initiator, shares)).to.deep.equal(a);
 				expect(e.w.initiator.conversionRows()).to.deep.equal(before);
+				// It answers the stored part, never the work again: with the
+				// peer's payout key unreadable the work would now refuse.
+				const paired = partKey(e, 'paired');
+				const kept = before[paired];
+				const raws = unpack<string[]>(unbytes(kept));
+				const peer = e.w.initiator.ctx.isInitiator ? 1 : 0;
+				const proposal = JSON.parse(unbytes(raws[peer]).toString('utf8'));
+				raws[peer] = bytes(
+					Buffer.from(JSON.stringify({ ...proposal, payoutKey: 'no key' }))
+				);
+				e.w.initiator.store.transaction((tx) =>
+					tx.put(paired, bytes(pack(raws)))
+				);
+				expect(await verify(e, e.w.initiator, shares)).to.deep.equal(a);
 			});
 
 		it('refuses our share altered, a peer signature altered, one missing and another digest, then binds a replay to the peer share', async function () {
@@ -1341,6 +1385,25 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 					}
 			// The carrier raised the keep in rows of every feerate.
 			expect(floored).to.be.greaterThan(6);
+		});
+
+		it('the giver, which holds no unit on the candidate, keeps its plain reserve: a giver past it and short of a carrier still trades', () => {
+			// 2,000,000 sats at 1,000,000 sat/kw: the acceptor giver keeps
+			// 20,000 sats, a carrier would need 612,330; the opener taker buys
+			// one unit of 10,000 sats above its own keep and the fee.
+			const f = parentFacts({
+				commitmentFeeratePerKw: 1_000_000,
+				parentValueSats: '2000000',
+				balanceMsat: { opener: '1591749000', acceptor: '408251000' }
+			});
+			const terms = termsOver('opener', f, { coefficient: 10_000n, scale: 0 });
+			expect(terms.units.issuances[0].amount).to.equal('1');
+			const giver = BigInt(terms.firstCommitment.balanceMsat.acceptor);
+			expect(giver).to.equal(419_010_000n);
+			expect(giver >= conversionKeepMsat(false, 2_000_000n, f)).to.equal(true);
+			expect(giver < conversionKeepMsat(false, 2_000_000n, f, true)).to.equal(
+				true
+			);
 		});
 
 		it("B3's old world at 1,000,000 sat/kw has nothing to trade: the taker's carrier there is 612,330 sats", () => {
