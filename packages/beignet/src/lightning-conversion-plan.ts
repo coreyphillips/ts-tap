@@ -1000,6 +1000,39 @@ const PLAN_PART_CODECS: {
 	final: [conversionJson, readConversionFinal]
 };
 
+/**
+ * The giver's units are still its own and reserved by the attempt's tag,
+ * else `text`: authorize's check (#2151 T2b), which sign repeats with its
+ * own text (T4a1).
+ */
+export const conversionUnitsHeld = async (
+	wallet: AssetLightningWallet,
+	attempt: string,
+	selected: readonly tapgarden.OwnedAssetRecord[],
+	text: string
+): Promise<void> => {
+	if (!selected.length) return;
+	const tag = conversionReservation(attempt);
+	const records = await wallet.stores.assets.listAssets();
+	for (const r of selected) {
+		const now = records.find(
+			(c) =>
+				c.assetId === r.assetId &&
+				c.scriptKey === r.scriptKey &&
+				c.anchorOutPoint === r.anchorOutPoint
+		);
+		if (
+			!now ||
+			now.spent ||
+			now.spentExternally ||
+			now.watchOnly ||
+			now.asset !== r.asset ||
+			now.reservedBy !== tag
+		)
+			no(text);
+	}
+};
+
 /** What the plan's calls read. */
 export interface ConversionPlanInput {
 	wallet: AssetLightningWallet;
@@ -1094,28 +1127,8 @@ export function conversionPlan(
 		});
 	};
 	/** The giver's units are still its own and reserved by the attempt's tag. */
-	const held = async (): Promise<void> => {
-		if (!local.selected.length) return;
-		const tag = conversionReservation(attempt);
-		const records = await wallet.stores.assets.listAssets();
-		for (const r of local.selected) {
-			const now = records.find(
-				(c) =>
-					c.assetId === r.assetId &&
-					c.scriptKey === r.scriptKey &&
-					c.anchorOutPoint === r.anchorOutPoint
-			);
-			if (
-				!now ||
-				now.spent ||
-				now.spentExternally ||
-				now.watchOnly ||
-				now.asset !== r.asset ||
-				now.reservedBy !== tag
-			)
-				no(X.reservation);
-		}
-	};
+	const held = (): Promise<void> =>
+		conversionUnitsHeld(wallet, attempt, local.selected, X.reservation);
 	const fundingOf = (part: ConversionFinalPart): IAssetConversionFunding => {
 		return {
 			layoutDigest: unhex(part.layoutDigest, 32),

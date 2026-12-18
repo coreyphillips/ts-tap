@@ -148,8 +148,12 @@ export function conversionFinalDigest(input: {
 	);
 }
 
-/** What the scope read and checked: the attempt's parts and the views, copied. */
-export interface ExitScope {
+/**
+ * What the shared part reader gives (#2151 T4a1): the attempt's record and
+ * the parts every member reads, decoded, with `exits` and `funding` as
+ * stored, which only the member that reads one decodes.
+ */
+export interface ConversionParts {
 	attempt: string;
 	toAsset: boolean;
 	/** This side's splice role. */
@@ -163,25 +167,27 @@ export interface ExitScope {
 	final: ConversionFinalPart;
 	/** To bitcoin: the enrolled parent at N. */
 	parent?: ConversionParentPart;
+	/** The receipt retain kept (T3b), as stored. */
+	exits?: string;
+	/** What sign answered (T4a1), as stored. */
+	funding?: string;
+}
+
+/** What the scope read and checked: the attempt's parts and the views, copied. */
+export interface ExitScope extends ConversionParts {
 	/** The views as checked, copied from the call's. */
 	views: IAssetConversionHostExitViews;
 }
 
 /**
- * The attempt's parts, read in one transaction: the record this context's,
- * live and in an exit state, and every part the members read readable,
- * `final` with both authorizations' digests (a part T2b's code wrote has
- * none) and, to bitcoin, the `parent` part.
+ * The context check of the shared part reader (#2151 T4a1, T3a's scope
+ * check): the record is this context's in every field it keeps, else the
+ * context text, also when there is none.
  */
-const readParts = (
-	store: lightning.LightningStore,
-	ctx: IAssetConversionContext
-): Omit<ExitScope, 'views'> => {
-	const code = BeignetLightningErrorCode.ConversionRefused;
-	const attempt = ctx.attempt.toString('hex');
-	const direction = ctx.direction === 'to-asset' ? 'to-asset' : 'to-bitcoin';
-	return store.transaction((tx) => {
-		const record = readConversionAttempt(tx, attempt);
+export const conversionContextRecord =
+	(ctx: IAssetConversionContext) =>
+	(record: ConversionAttemptRecord | undefined): ConversionAttemptRecord => {
+		const direction = ctx.direction === 'to-asset' ? 'to-asset' : 'to-bitcoin';
 		if (
 			!record ||
 			record.channelId !== ctx.channelId ||
@@ -195,17 +201,48 @@ const readParts = (
 			record.parent.type !== ctx.parent.type ||
 			record.parent.channelType !== ctx.parent.channelType
 		)
-			return refuse(code, CONVERSION_PROPOSE_TEXTS.context);
+			return refuse(
+				BeignetLightningErrorCode.ConversionRefused,
+				CONVERSION_PROPOSE_TEXTS.context
+			);
+		return record;
+	};
+
+/**
+ * The shared part reader (#2151 T4a1, factored from T3a's scope): in one
+ * transaction the record, which `named` checks first (the context check, or
+ * T4a2's by attempt id), then live and in one of `states`, else `text`;
+ * then every part the members read, any missing or unreadable one `text`
+ * too: the terms by their digest, the pair, `final` through the one
+ * two-form reader with both authorizations' digests (a part T2b's code
+ * wrote has none), the local plan, the binding and, to bitcoin, the
+ * `parent` part. `exits` and `funding` come back as stored; `exit-share`
+ * and `exit-evidence` are not read.
+ */
+export const readConversionParts = (
+	store: lightning.LightningStore,
+	attempt: string,
+	named: (
+		record: ConversionAttemptRecord | undefined
+	) => ConversionAttemptRecord,
+	states: readonly ConversionState[],
+	text: string
+): ConversionParts => {
+	const code = BeignetLightningErrorCode.ConversionRefused;
+	return store.transaction((tx) => {
+		const record = named(readConversionAttempt(tx, attempt));
 		if (record.state === 'abandoned')
 			refuse(code, CONVERSION_PROPOSE_TEXTS.abandoned);
-		if (!EXIT_STATES.includes(record.state)) no(X.frozen);
-		const toAsset = direction === 'to-asset';
+		if (!states.includes(record.state)) no(text);
+		const toAsset = record.direction === 'to-asset';
 		const part = (name: Parameters<typeof conversionPartKey>[1]): string => {
 			const raw = tx.get(conversionPartKey(attempt, name));
 			if (raw === undefined) throw Error('missing');
 			return raw;
 		};
-		return within(X.frozen, () => {
+		const exits = tx.get(conversionPartKey(attempt, 'exits'));
+		const funding = tx.get(conversionPartKey(attempt, 'funding'));
+		return within(text, () => {
 			const raw = tx.get(conversionTermsKey(attempt));
 			if (
 				raw === undefined ||
@@ -228,7 +265,7 @@ const readParts = (
 			return {
 				attempt,
 				toAsset,
-				owner: ctx.isInitiator ? 'initiator' : 'acceptor',
+				owner: record.isInitiator ? 'initiator' : 'acceptor',
 				record,
 				terms: JSON.parse(raw) as IAssetConversionTerms,
 				local: storedConversionLocal(tx, attempt),
@@ -237,7 +274,9 @@ const readParts = (
 				final,
 				...(!toAsset && {
 					parent: readConversionJson<ConversionParentPart>(part('parent'))
-				})
+				}),
+				...(exits !== undefined && { exits }),
+				...(funding !== undefined && { funding })
 			};
 		});
 	});
@@ -331,7 +370,13 @@ export function exitScope(
 	ctx: IAssetConversionContext,
 	views: IAssetConversionHostExitViews
 ): ExitScope {
-	const read = readParts(store, ctx);
+	const read = readConversionParts(
+		store,
+		ctx.attempt.toString('hex'),
+		conversionContextRecord(ctx),
+		EXIT_STATES,
+		X.frozen
+	);
 	const { toAsset, terms, binding, final, parent } = read;
 	const v = within(X.funding, () => {
 		const copy = copyUpdateData(views);

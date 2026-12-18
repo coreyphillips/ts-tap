@@ -11,7 +11,11 @@ export const conversionNamespace = 'dual-conversion/v1/';
 /**
  * An attempt's states, each from the one before, and `abandoned` from any
  * of them or from none. Later members advance an attempt along this list;
- * the pass at a start finds the records it settles by it.
+ * the pass at a start finds the records it settles by it. `signed` means
+ * answered (#2151 T4a1): sign writes it before it answers the engine,
+ * whether with the giver's witnesses or with the taker's `[]`, and it stays
+ * the last attempt state, since a build that reads one it does not know
+ * refuses the row.
  */
 export const CONVERSION_STATES = [
 	'verified',
@@ -80,7 +84,8 @@ export const conversionTermsKey = (attempt: string): string =>
  * T2b): `paired` and `binding` with the state, to bitcoin the enrolled
  * `parent` (T3a), then the plan's `consent`, `auth` and `final`, then the
  * exits' `exit-share` and `exit-evidence` (T3a), then `exits`, the receipt
- * retain keeps with the record `retained` (T3b). An abandon deletes them
+ * retain keeps with the record `retained` (T3b), then `funding`, what sign
+ * answered, kept with the record `signed` (T4a1). An abandon deletes them
  * with every other part.
  */
 export const conversionPartKey = (
@@ -95,6 +100,7 @@ export const conversionPartKey = (
 		| 'exit-share'
 		| 'exit-evidence'
 		| 'exits'
+		| 'funding'
 ): string => conversionAttemptKey(attempt) + '/' + part;
 /**
  * A part that holds proofs (`final`, `parent`, `exits`), as written (#2151 T3a):
