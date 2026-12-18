@@ -21,18 +21,34 @@ import {
 	loadWalletSpliceExits,
 	loadWalletSpliceDepth,
 	type SpliceHolderView,
+	type WalletSpliceAuxiliaryExits,
+	type WalletSpliceExactCommitments,
+	type WalletSpliceExitReceipt,
 	type WalletSpliceExitViews
 } from '../src/lightning-dual-splice-exits';
+import type { WalletSpliceContext } from '../src/lightning-dual-splice';
+import type { SelectWalletSplice } from '../src/lightning-dual-splice-proposal';
 import {
 	fundingInternal,
 	fundingPrivateKey
 } from './lightning-dual-splice-test-keys';
-import { base, view } from './lightning-dual-update-fixture';
+import { base, bp, point, view } from './lightning-dual-update-fixture';
 import type { UpdateRound } from '../src/lightning-dual-update-types';
 import { loadWalletUpdateReceipt } from '../src/lightning-dual-update';
 import { openingFixture } from './lightning-dual-splice-fixture';
 import { assetLightningBackup } from '../src/lightning-backup';
 import { recoverFromSpliceBackups } from './lightning-dual-backup-fixture';
+import type { FinalOpeningFunding } from '../src/lightning-dual-funding';
+import {
+	readSpliceRecord,
+	spliceKey,
+	spliceNamespace
+} from '../src/lightning-dual-splice-store';
+import {
+	engineChannel,
+	spliceRecoveryEngine,
+	type SpliceRecoveryEngine
+} from './lightning-splice-recovery-engine';
 
 const tuple = <T>(v: T[]): AssetOpenPair<T> => [v[0], v[1]];
 const payments: AssetOpenPair<Buffer> = [pub(35), pub(36)];
@@ -953,4 +969,384 @@ describe('splice commitment proof retention', function () {
 				}
 			}
 		);
+});
+
+/** The opened channel's exit trees, as the scenarios above give the fixture. */
+const openedTrees = (
+	holder: number,
+	index: number
+): {
+	internalKey: Buffer;
+	nonAssetLeaves: { script: Buffer; leafVersion: number }[];
+} => {
+	const t = trees(holder);
+	const leaves =
+		index === 0 ? [t.local.delay, t.local.revoke] : [t.remote.spend];
+	return {
+		internalKey: normalized(leaves[0].controlBlock.subarray(1, 33)),
+		nonAssetLeaves: leaves.map((l) => ({
+			script: l.script,
+			leafVersion: l.leafVersion
+		}))
+	};
+};
+const copyJson = <V>(v: V): V => JSON.parse(JSON.stringify(v)) as V;
+/** The engine's text for a receipt whose balance output is not its rebuilt commitment's. */
+const BALANCE_OUTPUT =
+	'Asset recovery balance output differs from the reconstructed commitment';
+interface EmptySideSplice {
+	opened: Awaited<ReturnType<typeof openingFixture>>;
+	devices: Awaited<
+		ReturnType<Awaited<ReturnType<typeof openingFixture>>['device']>
+	>[];
+	wallet: DualFundingWallet[];
+	ctx: WalletSpliceContext[];
+	views: WalletSpliceExitViews[];
+	verified: WalletSpliceAuxiliaryExits[];
+	txs: WalletSpliceExactCommitments[];
+	receipts: WalletSpliceExitReceipt[];
+	channels: ReturnType<typeof engineChannel>[];
+}
+/**
+ * A splice at state 0 of FX's one-issuance opening (410 units the
+ * initiator's, 250 the acceptor's), whose funding transaction the engine's
+ * opening checks take (GFX's change outputs are below its dust floor), in
+ * which side `empty` (0 the initiator) withdraws all its units, its
+ * candidate balance `sats` and the rest the other side's. The candidate's
+ * views are the engine's own, from the builder its splice round gives the
+ * host its views by; the parent's are the scenarios' above, both sides
+ * holding units. Both devices sign, verify and retain their four
+ * commitments.
+ */
+async function emptySideSplice(
+	engine: SpliceRecoveryEngine,
+	empty: 0 | 1,
+	sats: number,
+	tag: number
+): Promise<EmptySideSplice> {
+	const opened = await openingFixture(
+		{
+			fundingInternalKey: fundingInternal(oldKeys),
+			fundingValue: 20_000n,
+			trees: openedTrees
+		},
+		true
+	);
+	const devices = await Promise.all([opened.device(0, 4), opened.device(1, 4)]);
+	await Promise.all(devices.map((d) => d.importConfirmed(true)));
+	const units = [410n, 250n],
+		ids = [opened.idA, opened.idB];
+	const ctx = devices.map((d): WalletSpliceContext => {
+		const parent = { ...d.query, walletGeneration: 4 as const };
+		return {
+			...parent,
+			attempt: Buffer.alloc(32, tag),
+			currentParent: (): typeof parent => ({ ...parent })
+		};
+	});
+	const wallet = devices.map(
+		(d, i) =>
+			new DualFundingWallet(
+				d.wallet,
+				d.store,
+				{
+					contribution: (): undefined => undefined,
+					selectContribution: async (): Promise<never> => {
+						throw Error('unexpected opening');
+					},
+					selectSplice: async (): ReturnType<SelectWalletSplice> =>
+						i === empty
+							? {
+									assets: [{ assetId: ids[i], delta: -units[i] }],
+									relativeSatoshis: -1250n,
+									maximumFeeSats: 250n
+								}
+							: { assets: [], relativeSatoshis: 0n, maximumFeeSats: 250n }
+				},
+				{
+					fetchProvenance: async (): Promise<never> => {
+						throw Error('Unexpected external history');
+					}
+				}
+			)
+	);
+	const raw = tuple(
+		await Promise.all(wallet.map((w, i) => w.proposeSplice(ctx[i])))
+	);
+	const layout = Buffer.alloc(32, tag + 1),
+		finalDigest = Buffer.alloc(32, tag + 2);
+	const plans = await Promise.all(
+		wallet.map((w, i) =>
+			w.prepareSplice(
+				ctx[i],
+				raw,
+				{
+					fundingKeys: tuple(newKeys.map(pub)),
+					lockTime: 0,
+					minimumDepth: 2
+				},
+				layout
+			)
+		)
+	);
+	const consent = tuple(await Promise.all(plans.map((p) => p.consent())));
+	const auth = tuple(await Promise.all(plans.map((p) => p.authorize(consent))));
+	const funded = await Promise.all(plans.map((p) => p.finalize(consent, auth)));
+	const old = Transaction.fromBuffer(proof.encodeTx(opened.result.transaction)),
+		candidate = Transaction.fromBuffer(funded[0].transaction);
+	// The host's own funding index of the candidate.
+	const index = readSpliceRecord<FinalOpeningFunding>(
+		devices[0].store,
+		spliceKey(ctx[0].attempt) + 'final'
+	).fundingIndex;
+	const capacity = candidate.outs[index].value;
+	const balance = [0, 1].map((i) =>
+		BigInt(i === empty ? sats : capacity - sats)
+	);
+	const channels = [0, 1].map((i) =>
+		engineChannel(engine, opened, i, [oldKeys[0], oldKeys[1]])
+	);
+	const views = devices.map((_, i): WalletSpliceExitViews => {
+		const funding = (
+			tx: Transaction,
+			nums: number[],
+			at: number
+		): WalletSpliceExitViews['parent']['funding'] => ({
+			fundingTxHex: tx.toHex(),
+			fundingOutputIndex: at,
+			localFundingPubkey: hex(pub(nums[i])),
+			remoteFundingPubkey: hex(pub(nums[1 - i])),
+			localFundingKeyIndex: 11 + i
+		});
+		const ref = funding(candidate, newKeys, index);
+		const balances = {
+			localBalanceMsat: balance[i] * 1000n,
+			remoteBalanceMsat: balance[1 - i] * 1000n
+		};
+		const engineView = (holder: 'local' | 'remote'): SpliceHolderView => {
+			const at = point(holder === 'local' ? i : 1 - i, 0);
+			const v = engine.buildAssetSpliceCommitment(
+				channels[i].opening,
+				channels[i].terms,
+				holder,
+				at,
+				0n,
+				balances,
+				[],
+				ref,
+				Buffer.from(opened.result.fundingRoot),
+				{ fundingRoot: Buffer.from(funded[i].fundingRoot) }
+			);
+			return {
+				tx: v.tx,
+				outputMap: v.outputMap,
+				keys: v.keys,
+				toSelfDelay: v.toSelfDelay,
+				point: at,
+				...balances,
+				htlcs: []
+			};
+		};
+		return {
+			layoutDigest: layout,
+			finalDigest,
+			// The engine's payment basepoints, in splice order.
+			paymentBasepoints: [bp(0).paymentBasepoint, bp(1).paymentBasepoint],
+			fundingFeeratePerkw: 250,
+			parent: {
+				funding: funding(old, oldKeys, 0),
+				local: holderView(i, old, 0, 550, 600),
+				remote: holderView(1 - i, old, 0, 550, 600)
+			},
+			candidate: {
+				funding: ref,
+				local: engineView('local'),
+				remote: engineView('remote')
+			}
+		};
+	});
+	const signatures = tuple(
+		await Promise.all(wallet.map((w, i) => w.signSpliceExits(ctx[i], views[i])))
+	);
+	const verified = await Promise.all(
+		wallet.map((w, i) => w.verifySpliceExits(ctx[i], views[i], signatures))
+	);
+	const txs = devices.map((_, i): WalletSpliceExactCommitments => {
+		const keys = {
+			parent: fundingPrivateKey(oldKeys, opened.result.fundingRoot),
+			candidate: fundingPrivateKey(newKeys, funded[i].fundingRoot)
+		};
+		const branch = (
+			b: 'parent' | 'candidate'
+		): WalletSpliceExactCommitments['parent'] => {
+			const tx = b === 'parent' ? old : candidate,
+				at = b === 'parent' ? 0 : index;
+			return {
+				local: exact(
+					views[i][b].local,
+					verified[i][b].local,
+					tx,
+					at,
+					keys[b],
+					true
+				),
+				remote: exact(
+					views[i][b].remote,
+					verified[i][b].remote,
+					tx,
+					at,
+					keys[b],
+					false
+				)
+			};
+		};
+		return { parent: branch('parent'), candidate: branch('candidate') };
+	});
+	const receipts = await Promise.all(
+		wallet.map((w, i) => w.retainSpliceExits(ctx[i], views[i], txs[i]))
+	);
+	return {
+		opened,
+		devices,
+		wallet,
+		ctx,
+		views,
+		verified,
+		txs,
+		receipts,
+		channels
+	};
+}
+
+describe('a splice receipt names the balance output of a holder without units (#211)', function () {
+	this.timeout(120000);
+	const holders = ['local', 'remote'] as const;
+	for (const [n, c] of (
+		[
+			{ name: 'the initiator, its balance above dust', empty: 0, sats: 5000 },
+			{ name: 'the acceptor, its balance above dust', empty: 1, sats: 5000 },
+			{ name: 'the acceptor, its balance trimmed', empty: 1, sats: 100 }
+		] as const
+	).entries())
+		it(
+			"each recovery names the device's own balance output from the map, the engine accepting it, when the side without units is " +
+				c.name,
+			async function () {
+				if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
+				// An engine with asset splices has the check: a module the deep
+				// requires no longer find fails the pin here, never skips it.
+				const engine = spliceRecoveryEngine();
+				assert.ok(engine, "The engine's splice recovery check did not load");
+				const trimmed = c.sats < 546;
+				const w = await emptySideSplice(engine, c.empty, c.sats, 0xa1 + 4 * n);
+				for (let i = 0; i < 2; i++) {
+					const receipt = w.receipts[i],
+						v = w.views[i].candidate;
+					const recovery = (
+						h: 'local' | 'remote'
+					): 'localRecovery' | 'remoteRecovery' =>
+						h === 'local' ? 'localRecovery' : 'remoteRecovery';
+					// This device's own balance output on each holder's commitment:
+					// its to_local on its own, its to_remote on its peer's.
+					const own = {
+						local: v.local.outputMap.toLocal,
+						remote: v.remote.outputMap.toRemote
+					};
+					for (const h of holders) {
+						// The side without units holds none on either holder's
+						// commitment: the holder's own units are its proofs' local.
+						const owner = h === 'local' ? i : 1 - i;
+						const proofs = tapchannelmsg.decodeCommitment(
+							unhex(w.verified[i].candidate[h].proofs)
+						);
+						assert.equal(
+							(owner === c.empty ? proofs.localAssets : proofs.remoteAssets)
+								.length,
+							0
+						);
+						assert.equal(
+							receipt.candidate[recovery(h)].ownedOutputIndex,
+							own[h] ?? null,
+							'device ' + i + ' ' + h
+						);
+						// The side without units: its outputs named above dust and
+						// none when trimmed; the other side's both named.
+						assert.equal(
+							own[h] === undefined,
+							i === c.empty && trimmed,
+							'device ' + i + ' ' + h + ' output'
+						);
+					}
+					// The parent, both sides holding units, as the scenarios above.
+					assert.equal(receipt.parent.localRecovery.ownedOutputIndex, 0);
+					assert.equal(receipt.parent.remoteRecovery.ownedOutputIndex, 1);
+					// The engine's own check of each holder, at state 0, accepts it.
+					const { opening, terms } = w.channels[i];
+					const root = hex(w.opened.result.fundingRoot);
+					for (const h of holders)
+						engine.spliceRecoveryView(
+							opening,
+							terms,
+							root,
+							copyJson(receipt.candidate),
+							h,
+							'0'
+						);
+					if (i !== c.empty) continue;
+					// On the side without units it refuses the other rule's answer.
+					for (const h of holders) {
+						const other = copyJson(receipt.candidate);
+						other[recovery(h)] = {
+							...other[recovery(h)],
+							ownedOutputIndex: trimmed ? 0 : null
+						};
+						assert.throws(
+							() =>
+								engine.spliceRecoveryView(opening, terms, root, other, h, '0'),
+							{ message: BALANCE_OUTPUT },
+							'device ' + i + ' ' + h + ' other rule'
+						);
+					}
+				}
+			}
+		);
+	it("a holder's units stay all at its balance output: views bound again with the parent's balance outputs swapped are refused with the units text, before any receipt", async function () {
+		if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
+		// An engine with asset splices has the check: a module the deep
+		// requires no longer find fails the pin here, never skips it.
+		const engine = spliceRecoveryEngine();
+		assert.ok(engine, "The engine's splice recovery check did not load");
+		const w = await emptySideSplice(engine, 1, 5000, 0xb1);
+		const i = 0,
+			store = w.devices[i].store;
+		// The views' binding gone, as a corrupted store would lose it.
+		store.transaction((tx) =>
+			tx.remove(spliceNamespace + spliceKey(w.ctx[i].attempt) + 'exit-binding')
+		);
+		const parent = w.views[i].parent;
+		const swapped: WalletSpliceExitViews = {
+			...w.views[i],
+			parent: {
+				...parent,
+				local: {
+					...parent.local,
+					outputMap: { ...parent.local.outputMap, toLocal: 1, toRemote: 0 }
+				}
+			}
+		};
+		await assert.rejects(
+			w.wallet[i].retainSpliceExits(w.ctx[i], swapped, w.txs[i]),
+			{
+				message: 'Commitment payout ownership differs from the retained proofs'
+			}
+		);
+		assert.deepEqual(
+			loadWalletSpliceExits(
+				store,
+				w.ctx[i].channelId,
+				hex(w.views[i].finalDigest)
+			),
+			w.receipts[i]
+		);
+	});
 });

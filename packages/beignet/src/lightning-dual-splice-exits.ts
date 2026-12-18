@@ -508,7 +508,8 @@ function checkedCommitment(
 			: witness.length !== 0
 	)
 		throw Error('Incorrect Bitcoin commitment witness');
-	const owned = side === 'local' ? c.localAssets : c.remoteAssets;
+	// This device's own balance output on the holder's commitment: its
+	// to_local on its own, its to_remote on its peer's.
 	const ownedIndex =
 		side === 'local' ? v.outputMap.toLocal : v.outputMap.toRemote;
 	const checkedLeaves = (
@@ -538,7 +539,12 @@ function checkedCommitment(
 		remoteBalanceMsat: String(v.remoteBalanceMsat),
 		toLocal: exit.toLocal ?? null,
 		toRemote: exit.toRemote ?? null,
-		ownedOutputIndex: owned.length ? ownedIndex! : null,
+		// From the map whether or not this device holds units (#211): the
+		// engine's retain compares the field with the map of the commitment
+		// it rebuilds for every holder, and fills it so in its own update
+		// batch. Null only when the map has no such output, its balance
+		// trimmed. Units this device holds are all at it, by the check above.
+		ownedOutputIndex: ownedIndex ?? null,
 		htlcs: []
 	};
 }
