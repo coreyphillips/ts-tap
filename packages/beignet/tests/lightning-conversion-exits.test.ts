@@ -540,6 +540,67 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 			);
 			expect(partOf(s, e, 'exit-evidence')).to.equal(kept);
 		});
+
+		it('N10: a part written between its read and its write answers only the two shares it was made from', async function () {
+			if (!revocable()) return this.skip();
+			const e = await exited({ toAsset: true, attempt: 0xa6 });
+			const shares = await signedBoth(e);
+			const s = e.w.acceptor;
+			const key = partKey(e, 'exit-evidence');
+			const marker: IAssetConversionExitEvidence = {
+				parent: null,
+				candidate: null
+			};
+			const part = (bound: [Buffer, Buffer]): string =>
+				bytes(
+					pack({
+						shares: [hex(sha(bound[0])), hex(sha(bound[1]))],
+						evidence: marker
+					})
+				);
+			interface Tx {
+				get(key: string): string | undefined;
+				put(key: string, value: string): void;
+				remove(key: string): void;
+				keys(prefix: string): string[];
+			}
+			const store = s.store as unknown as {
+				transaction<R>(run: (tx: Tx) => R): R;
+			};
+			/** `planted` lands as another host's verify would: after this call's read, before its write. */
+			const between = (planted: string): void => {
+				const original = store.transaction;
+				let reads = 0;
+				store.transaction = <R>(run: (tx: Tx) => R): R =>
+					original.call(store, (tx: Tx) =>
+						run({
+							get: (k: string): string | undefined => {
+								if (k === key && ++reads === 2) {
+									tx.put(key, planted);
+									store.transaction = original;
+								}
+								return tx.get(k);
+							},
+							put: (k: string, v: string): void => tx.put(k, v),
+							remove: (k: string): void => tx.remove(k),
+							keys: (prefix: string): string[] => tx.keys(prefix)
+						})
+					) as R;
+			};
+			// Bound to another peer share: refused, and the part stays.
+			const other = part([Buffer.from('another peer share'), shares[1]]);
+			between(other);
+			expect(await outcome(() => verify(e, s, shares))).to.equal(
+				refused(T.share)
+			);
+			expect(partOf(s, e, 'exit-evidence')).to.equal(other);
+			// Bound to this call's own shares: the first stays and is answered.
+			store.transaction((tx) => tx.remove(key));
+			const same = part(shares);
+			between(same);
+			expect(await verify(e, s, shares)).to.deep.equal(marker);
+			expect(partOf(s, e, 'exit-evidence')).to.equal(same);
+		});
 	});
 
 	describe('V2: verify to bitcoin', () => {
@@ -988,6 +1049,84 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 			expect(await scoped(e, s, (): undefined => undefined)).to.equal(
 				refused(T.abandoned)
 			);
+		});
+
+		it('the record and its parts before any view, on every engine: another context, no final, a T2b-form final, an earlier state, and abandoned', async () => {
+			// The scope reads the record and its parts before it reads a view,
+			// so these refusals need no view the engine's scripts build.
+			const e = await exited({ toAsset: true, attempt: 0xa7 });
+			const s = e.w.taker;
+			const none = {} as IAssetConversionHostExitViews;
+			const both = async (
+				ctx: IAssetConversionContext = ctxOf(s)
+			): Promise<string[]> => [
+				await outcome(() => s.host.signConversionExits(ctx, none)),
+				await outcome(() =>
+					s.host.verifyConversionExits(ctx, none, [
+						Buffer.alloc(1),
+						Buffer.alloc(1)
+					])
+				)
+			];
+			const put = (key: string, value: string | undefined): void =>
+				s.store.transaction((tx) =>
+					value === undefined ? tx.remove(key) : tx.put(key, value)
+				);
+			const read = (key: string): string =>
+				s.store.transaction((tx) => tx.get(key))!;
+			// One row per field of the record the context must match.
+			for (const ctx of [
+				{ ...ctxOf(s), channelId: 'ee'.repeat(32) },
+				{ ...ctxOf(s), peer: hex(pub(99)) },
+				{ ...ctxOf(s), isInitiator: !s.ctx.isInitiator },
+				{ ...ctxOf(s), isOpener: !s.ctx.isOpener },
+				{ ...ctxOf(s), direction: 'to-plain' },
+				{ ...ctxOf(s), parent: { ...s.ctx.parent, txid: 'ee'.repeat(32) } },
+				{ ...ctxOf(s), parent: { ...s.ctx.parent, outputIndex: 9 } },
+				{ ...ctxOf(s), parent: { ...s.ctx.parent, stateNumber: '8' } },
+				{ ...ctxOf(s), parent: { ...s.ctx.parent, type: 'asset' } },
+				{ ...ctxOf(s), parent: { ...s.ctx.parent, channelType: '01' } }
+			] as IAssetConversionContext[])
+				expect(await both(ctx)).to.deep.equal([
+					refused(T.context),
+					refused(T.context)
+				]);
+			const finalKey = partKey(e, 'final');
+			const final = read(finalKey);
+			put(finalKey, undefined);
+			expect(await both()).to.deep.equal([
+				refused(T.frozen),
+				refused(T.frozen)
+			]);
+			const { authorizations: _gone, ...old } = readConversionFinal(final);
+			put(finalKey, bytes(pack(old)));
+			expect(await both()).to.deep.equal([
+				refused(T.frozen),
+				refused(T.frozen)
+			]);
+			put(finalKey, final);
+			const record = conversionAttemptKey(hex(e.w.attempt));
+			const prepared = read(record);
+			put(
+				record,
+				JSON.stringify({ ...JSON.parse(prepared), state: 'proposed' })
+			);
+			expect(await both()).to.deep.equal([
+				refused(T.frozen),
+				refused(T.frozen)
+			]);
+			put(record, prepared);
+			// Past the record, a view that is none is refused, never read as one.
+			expect(await both()).to.deep.equal([
+				refused(T.funding),
+				refused(T.funding)
+			]);
+			await s.host.abandonConversion(ctxOf(s), 'gone');
+			expect(await both()).to.deep.equal([
+				refused(T.abandoned),
+				refused(T.abandoned)
+			]);
+			expect(partOf(s, e, 'exit-share')).to.equal(undefined);
 		});
 	});
 
