@@ -1378,6 +1378,26 @@ describe('signConversionFunding of the wallet host (#2151 T4a1)', function () {
 				await t.s.host.abandonConversion(ctxOf(t.s), 'gone');
 				await refuses(v, t, 'abandoned', () => sign(t), T.abandoned);
 			});
+
+		it("a record whose role is not its side's proposals: the giver's read as the taker's, the taker's as the giver's, each the frozen-funding text", async function () {
+			if (!revocable()) return this.skip();
+			const v = await retained({ toAsset: false, attempt: 0xe3 });
+			const { w } = v;
+			const key = conversionAttemptKey(hex(w.attempt));
+			for (const [x, role] of [
+				[v.giver, 'taker'],
+				[v.taker, 'giver']
+			] as const)
+				await withRow(
+					x,
+					key,
+					JSON.stringify({ ...recordOf(x.s, w), role }),
+					() => refuses(v, x, `read as the ${role}`, () => sign(x), T.frozen)
+				);
+			// Read as their own again, both answer.
+			expect(await sign(v.giver)).to.have.length(v.giver.args.indices.length);
+			expect(await sign(v.taker)).to.deep.equal([]);
+		});
 	});
 
 	describe('FS4: the abandon race', () => {

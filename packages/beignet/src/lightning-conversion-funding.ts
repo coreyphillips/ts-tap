@@ -217,8 +217,8 @@ export function frozenFunding(
  * The giver's PSBT (section 3 step 6), as the opening's `signFunding`
  * builds one: the frozen candidate, the funded PSBT's global keys (its
  * reservation), each own input with that PSBT's input data, and every
- * other input with its checked prevout as `witnessUtxo`, which the wallet
- * checks against the chain and a taproot signature commits to.
+ * input, own or not, with its checked prevout as `witnessUtxo`, which the
+ * wallet checks against the chain and a taproot signature commits to.
  */
 export function fundingPsbt(s: FundingScope, f: FrozenFunding): Psbt {
 	return within(F.frozen, () => {
@@ -236,14 +236,8 @@ export function fundingPsbt(s: FundingScope, f: FrozenFunding): Psbt {
 				hash: input.hash,
 				index: input.index,
 				sequence: input.sequence,
-				...(i === undefined
-					? {
-							witnessUtxo: {
-								script: f.scripts[n],
-								value: Number(f.values[n])
-							}
-						}
-					: source.data.inputs[i])
+				...(i === undefined ? {} : source.data.inputs[i]),
+				witnessUtxo: { script: f.scripts[n], value: Number(f.values[n]) }
 			});
 		}
 		for (const out of f.tx.outs)
