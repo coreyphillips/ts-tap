@@ -1597,8 +1597,10 @@ as its own, and the taker imports the funding watch-only; to bitcoin both
 mark the parent's joint records spent, and the giver imports its withdrawal
 as its own. Every file it imports is the one moved to the block. A repeat at
 the same block answers at once, and one after a crash at any step finishes
-the same rows. Confirm keeps the giver's coin freeze: nothing is released,
-since a reorganised candidate is broadcast again and needs its inputs.
+the same rows. Confirm keeps the giver's coin freeze, since a reorganised
+candidate is broadcast again and needs its inputs; only the coins a cancel
+added (below) are released, after its commit, since the candidate at its
+lock depth spends every reserved coin a cancel would.
 
 Retract comes when the adopted candidate leaves the chain, and again at
 every start. It quarantines what confirm imported at that block, marks the
@@ -1626,9 +1628,9 @@ bump child's, and the engine's target. When the reserved coins fall short,
 in either direction, it adds confirmed, unspent native witness coins of the
 wallet (P2WPKH or P2TR), largest first and at most eight, never an asset
 anchor or a frozen coin, and freezes them before it signs; they stay frozen
-until the conversion's revert or confirm releases them, which a later
-version adds. A giver should keep a confirmed native witness coin apart
-from its conversions and its claim fee coins: without one, a cancel its
+until the conversion's confirm or its revert (below) releases them. A
+giver should keep a confirmed native witness coin apart from its
+conversions and its claim fee coins: without one, a cancel its
 reserved coins cannot pay is refused, and the channel stays released until
 the candidate confirms or a force close. The cancel does not beat a wallet
 spend of the candidate's own bitcoin change, which the engine does not
@@ -1643,6 +1645,56 @@ answer it did not record. Before `start()` only a kept answer is given: a
 timeout cancel asked then with none is `NotReady`, which ends the engine's
 automatic cancel for the process, while the operator's cancel works after
 the start. An abandon releases the cancel's coins with the attempt's.
+
+This version also builds the conversion's revert, `revertConversionFunding`,
+and does not hand it to the engine yet: the engine converts only for a host
+with all fifteen members, so bit 463 stays off until the change that hands
+it. The engine tells a revert when a released conversion ends without
+adopting, by a conflict of one of its inputs, a close of its parent, or a
+stuck verdict after a reconcile, and tells it again at every start until an
+answer resolves, before `start()` too. The host answers from its store alone
+and at once: a `revert/` row of what the engine told, with a `reverted/`
+marker, in one transaction, or nothing for a record of another channel,
+peer, direction or final digest, an answer that is final. The wallet's part
+follows under the wallet lock, one marker at a time: at the start, at each
+`resume()` (so at each block) and right after the answer. Every chain read
+there answers at once; it never waits for a confirmation.
+
+The asset store is given back by the conversion's `digest/` state, whatever
+the cause. With no row, or one retracted before anything was staged, nothing
+is due there. A staged, confirmed or retracted row has what retract
+quarantines quarantined (all that confirm imported, or what of a staged row
+the store holds) and, to bitcoin at both sides, the parent's joint records
+written back as they were before the transition while the parent output
+reads unspent; a parent spent, or one the chain cannot prove unspent, keeps
+them spent, since that close is the engine's to recover. After a confirm the
+`era/` head is marked `ended: 'stuck'`. To an asset, the quote giver's
+selected anchors that a confirm's transition spent cannot come back in this
+version, since the store never clears `spent`: they are listed in the revert
+row and said once to `onError` (`ERR_BEIGNET_LN_CONVERSION_REFUSED`, "Asset
+conversion revert left asset inputs spent by an undone confirmation"), and
+their units stay on chain under the giver's keys with their proof files
+kept, out of every balance, until a core un-spend (#218). A reverted attempt
+keeps every part, its withdrawal receipts above all, for the settle of a late
+confirmation that follows.
+
+The giver's units come back at the first pass, and its coins at once unless
+a cancel it signed may still confirm. When another conflict ended the
+conversion, the stored cancel is broadcast at each pass, at its stored fee,
+which is at least the candidate's whole fee, until it, or a spend of one of
+its inputs, is buried at the larger of the conversion's lock depth and six
+blocks; then the coins of both tags come back. Nothing is sent over a spend
+of one of its inputs by another of the wallet's transactions, and the coins
+stay frozen until that spend is buried at that depth. After a confirm, the
+cancel's added coins were already released at the confirm. Once a revert row
+is on disk the attempt's funding signature, verify, confirm and cancel
+refuse ("Asset conversion attempt was reverted"), and an abandon of it writes
+nothing.
+
+One end is never told: an adopted, reconciled conversion whose parent output
+a commitment spends six deep with no input conflict writes neither of the
+engine's end rows (beignet#2278), so its reservations stay held: the giver's
+coins and, without a confirm, its units and the cancel's coins.
 
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the

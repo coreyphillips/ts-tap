@@ -2776,6 +2776,11 @@ export class AssetLightningService {
 	 */
 	async resume(): Promise<void> {
 		this.active();
+		// The conversion reverts' wallet half (#2151 T4b2), with the opt-in
+		// only: a kept cancel is broadcast again and its freeze ended at its
+		// depth here, at each block. Not awaited, and it never rejects: it
+		// takes the wallet lock per marker, which this pass must not wait on.
+		void this.options.conversions?.revertPass();
 		this.seedRecovery();
 		this.payments.reconcileReservations();
 		try {

@@ -12,10 +12,14 @@ import {
 	RESTORED_FUNDING_TEXT
 } from './lightning-dual-backup';
 import {
+	conversionCancelReleaseKey,
+	conversionCancelReservation,
 	conversionDigestKey,
 	conversionEraKey,
 	conversionJson,
 	conversionReservation,
+	conversionReverted,
+	CONVERSION_REVERT_TEXTS,
 	readConversionAttempt,
 	readConversionDigest,
 	readConversionEra,
@@ -592,8 +596,24 @@ export async function verifyConversionLock(
 ): Promise<void> {
 	const c = conversionConfirmation(source);
 	const s = lockScope(wallet, store, c, 'verify');
+	afterRevert(store, c);
 	await conversionFundingChecks(wallet, s, c, 'verify');
 }
+
+/**
+ * Section 5 of #2151 T4b2: once a revert row is on disk for the digest,
+ * verify and confirm refuse after their scope and before any chain read or
+ * write. The engine never asks them after a revert: a defence, since a
+ * confirm after a stuck revert would import what the revert's pass
+ * quarantines.
+ */
+const afterRevert = (
+	store: lightning.LightningStore,
+	c: IAssetConversionFundingConfirmation
+): void => {
+	if (store.transaction((tx) => conversionReverted(tx, c.finalDigest)))
+		no(CONVERSION_REVERT_TEXTS.reverted);
+};
 
 /** A row names the context's block: its hash and its height. */
 const atBlock = (
@@ -621,14 +641,38 @@ const sameRecords = (
 /**
  * Quarantines `records`, else the quarantine text. An empty set is no
  * quarantine: both stores answer `suspendAssetOutputs([])` with false (S9).
+ * Idempotent, so the revert's asset half (#2151 T4b2) calls it too.
  */
-const quarantine = async (
+export const quarantine = async (
 	wallet: AssetLightningWallet,
 	records: readonly tapgarden.OwnedAssetRecord[]
 ): Promise<void> => {
 	if (!records.length) return;
 	if (!wallet.stores.suspendAssetOutputs) no(L.storage);
 	if (!(await wallet.stores.suspendAssetOutputs!(records))) no(L.quarantine);
+};
+
+/**
+ * What a staged row's quarantine takes (section 6 step 3), retract's and the
+ * revert's (#2151 T4b2) alike: only the records step 4 wrote, which a crash
+ * may have stopped. The giver's and the to-bitcoin taker's step 4 is one
+ * transition, so it wrote all or none, and a part of the set refuses; the
+ * to-asset taker writes record by record. `oneWrite` is false for a record
+ * this host cannot find, whose row is taken as the taker's, quarantining
+ * what is there.
+ */
+export const stagedPresent = async (
+	wallet: AssetLightningWallet,
+	row: ConversionDigestRow,
+	oneWrite: boolean
+): Promise<tapgarden.OwnedAssetRecord[]> => {
+	const held = await wallet.stores.assets.listAssets();
+	const present = row.imports.filter((e) =>
+		held.some((r) => key(r) === key(e) && r.asset === e.asset)
+	);
+	if (oneWrite && present.length && present.length !== row.imports.length)
+		no(L.quarantine);
+	return present;
 };
 
 /**
@@ -665,25 +709,30 @@ const takerImport = async (
  * block: a staged row is run again with its own imports, a confirmed one
  * answers at once.
  *
- * Nothing is released (Q1): the giver's coin freeze is kept for good once
- * confirmed. Its coins are the candidate's inputs, which the engine
- * broadcasts again after a reorganisation, so a wallet send that took one
- * would conflict the candidate out. Keeping it costs nothing a wallet
- * reads: Beignet keeps a freeze entry after its coin's spend, only an
- * unfreeze removes one, and its balance counts only live coins. The bound
- * is one frozen entry per giver coin input per conversion, in the Beignet
- * wallet's data, which nothing prunes. T4b's revert releases on a revert.
+ * The conversion's own freeze is never released here (Q1): the giver's
+ * coin freeze is kept for good once confirmed. Its coins are the
+ * candidate's inputs, which the engine broadcasts again after a
+ * reorganisation, so a wallet send that took one would conflict the
+ * candidate out. Keeping it costs nothing a wallet reads: Beignet keeps a
+ * freeze entry after its coin's spend, only an unfreeze removes one, and
+ * its balance counts only live coins. The bound is one frozen entry per
+ * giver coin input per conversion, in the Beignet wallet's data, which
+ * nothing prunes. Only the giver's cancel tag is released, after step 6
+ * (#2151 T4b2, section 6); the revert releases the rest on a revert.
  */
 export async function confirmConversionLock(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
-	source: IAssetConversionFundingConfirmation
+	source: IAssetConversionFundingConfirmation,
+	report: (error: unknown) => void = (): void => undefined
 ): Promise<void> {
 	const c = conversionConfirmation(source);
 	const attempt = hex(c.attempt);
 	await wallet.lock('wallet', async () => {
 		// 1. The scope, then the per-block rule before any chain read (N6).
+		// A revert row refuses between them (#2151 T4b2, section 5).
 		const s = lockScope(wallet, store, c, 'adopt');
+		afterRevert(store, c);
 		const row = store.transaction((tx) =>
 			readConversionDigest(tx, c.finalDigest)
 		);
@@ -787,7 +836,36 @@ export async function confirmConversionLock(
 				conversionJson({ ...staged, status: 'confirmed' })
 			);
 			tx.put(conversionEraKey(c.channelId), conversionJson(era));
+			// The giver's cancel tag is owed its release from this commit on
+			// (#2151 T4b2, section 6), so a release lost to a crash or a
+			// failure below is the revert pass's to make. The taker never
+			// holds a cancel tag: the engine asks no cancel of it.
+			if (s.giver)
+				tx.put(
+					conversionCancelReleaseKey(attempt),
+					JSON.stringify({ version: 1 })
+				);
 		});
+		// 7. The giver's cancel tag released, after the commit and still in
+		// the lock. The candidate at its lock depth spends every reserved
+		// coin a cancel would spend, so its added coins, unspent wallet
+		// coins, come back, and the engine stops its own cancel rebroadcast
+		// at our lock. Only the cancel tag: the conversion's own freeze is
+		// kept for good (Q1). A wallet without releaseFunding froze nothing
+		// under the tag (T4b1's capability check), so its marker goes alone.
+		// A release that fails is said, and the pass makes it: the answer
+		// stands, since the commit above is the confirm.
+		if (s.giver)
+			try {
+				await wallet.anchor.releaseFunding?.(
+					conversionCancelReservation(attempt)
+				);
+				store.transaction((tx) =>
+					tx.remove(conversionCancelReleaseKey(attempt))
+				);
+			} catch (error) {
+				report(error);
+			}
 	});
 }
 
@@ -859,19 +937,16 @@ export async function retractConversionLock(
 			return;
 		}
 		if (row?.status === 'staged') {
-			// Only the records step 4 wrote: a crash may have stopped it.
-			const held = await wallet.stores.assets.listAssets();
-			const present = row.imports.filter((e) =>
-				held.some((r) => key(r) === key(e) && r.asset === e.asset)
+			// Only the records step 4 wrote: a crash may have stopped it. A
+			// record this host cannot find gives no role.
+			await quarantine(
+				wallet,
+				await stagedPresent(
+					wallet,
+					row,
+					c.direction === 'to-bitcoin' || record?.role === 'giver'
+				)
 			);
-			// The giver's and the to-bitcoin taker's step 4 is one transition,
-			// so it wrote all or none; the to-asset taker writes record by
-			// record. A record this host cannot find gives no role, and the
-			// row is taken as the taker's, quarantining what is there.
-			const oneWrite = c.direction === 'to-bitcoin' || record?.role === 'giver';
-			if (oneWrite && present.length && present.length !== row.imports.length)
-				no(L.quarantine);
-			await quarantine(wallet, present);
 			mark({ ...row, status: 'retracted', from: 'staged' });
 			return;
 		}

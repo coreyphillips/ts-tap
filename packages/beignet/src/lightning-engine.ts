@@ -932,6 +932,32 @@ export interface IAssetConversionCancelSigned {
 	prevouts: { scripts: Buffer[]; values: bigint[] };
 }
 /**
+ * The context of `revertConversionFunding` (#2151 T4b2), as the engine's
+ * Step 6a declares it: a released conversion ended without adopting, by a
+ * conflict of one of its inputs, a close of its parent, or a stuck verdict
+ * after its reconcile. The engine rebuilds it from its own rows at each
+ * tell, and tells again at every start until an answer resolves.
+ */
+export interface IAssetConversionRevert {
+	channelId: string;
+	peer: string;
+	/** The released attempt's 32-byte id. */
+	attempt: Buffer;
+	cause: 'conflict' | 'parent-close' | 'stuck';
+	direction: 'to-asset' | 'to-bitcoin';
+	/** Lowercase hex. */
+	finalDigest: string;
+	/** The candidate's txid, display order, and its funding output. */
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	/** The transaction that ended the conversion, display order, and its height. */
+	conflictTxid: string;
+	conflictHeight: number;
+	/** The candidate's input it conflicted, and whether that input was this side's. */
+	inputIndex: number;
+	localInput: boolean;
+}
+/**
  * The terms of a conversion both hosts confirm by digest (#2151). Every
  * side is named by its opening role, so both build the same bytes; the
  * canonical form is JSON in this key order, the two optional keys left out
@@ -1365,6 +1391,13 @@ export interface IAuxiliaryDualFunding {
 	retractConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['retractConversionFunding'];
 	/** The giver's bitcoin-only cancel of a released candidate, kept before it is answered, and never broadcast (#2151 T4b1). */
 	signConversionCancel?: import('./lightning-dual-conversion').DualConversionHost['signConversionCancel'];
+	/**
+	 * A released conversion ended without adopting, answered from the store
+	 * alone, its wallet half run after it under the wallet lock (#2151 T4b2).
+	 * Declared and built, but not handed yet: the hook still carries 14 of
+	 * the engine's 15 members, so bit 463 stays off.
+	 */
+	revertConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['revertConversionFunding'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

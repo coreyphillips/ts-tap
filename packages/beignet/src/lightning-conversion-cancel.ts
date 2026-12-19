@@ -9,6 +9,8 @@ import {
 	conversionCancelReservation,
 	conversionJson,
 	conversionPartKey,
+	conversionReverted,
+	CONVERSION_REVERT_TEXTS,
 	readConversionDigest,
 	readConversionJson,
 	requireLiveConversion,
@@ -322,6 +324,12 @@ export function cancelScope(
 	// candidate confirmed here. T4a2's strict reader throws its own text.
 	if (store.transaction((tx) => readConversionDigest(tx, c.finalDigest)))
 		no(X.confirmed);
+	// After step 4, so a row of each says the digest's text first (#2151
+	// T4b2, section 5): the engine asks no cancel after a revert, and the
+	// revert's pass owns the stored cancel from its row on. Before start()
+	// this refusal makes the store's answer NotReady too.
+	if (store.transaction((tx) => conversionReverted(tx, c.finalDigest)))
+		no(CONVERSION_REVERT_TEXTS.reverted);
 	// Step 5: the frozen funding.
 	return within(X.differs, (): CancelScope => {
 		const bytes = unbytes(parts.final.transaction);
