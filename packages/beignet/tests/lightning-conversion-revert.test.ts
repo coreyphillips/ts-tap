@@ -1231,6 +1231,82 @@ describe('revertConversionFunding of the wallet host (#2151 T4b2)', function () 
 			for (const r of preimage) expect(now.get(key(r))).to.deep.equal(r);
 		});
 
+		it("a record the member could not find or read (N7): to bitcoin the joint records come back from the parent part's own funding output, and to an asset a staged row is taken as the taker's, its present set quarantined", async function () {
+			if (!revocable()) return this.skip();
+			for (const [n, kind] of (['missing', 'unreadable'] as const).entries()) {
+				const lose = (x: Staged, p: Party): void =>
+					putRow(p, recordKey(x), kind === 'missing' ? undefined : 'not json');
+				// To bitcoin, at each side after a confirm.
+				const x = await staged({ toAsset: false, attempt: 0xa0 + n });
+				for (const p of [x.giver, x.taker]) {
+					await confirm(x, p);
+					const digest = jsonOf<{
+						imports: tapgarden.OwnedAssetRecord[];
+						spends: tapgarden.OwnedAssetRecord[];
+					}>(p, digestKey(x.digest))!;
+					expect(digest.spends, kind).to.have.length.above(0);
+					lose(x, p);
+					watch(p);
+					await revert(x, p, { cause: 'stuck' });
+					await settled(p);
+					const parent = p.s.ctx.parent.txid + ':' + p.s.ctx.parent.outputIndex;
+					const row = revertOf(x, p)!;
+					expect(row.record, kind).to.equal(kind);
+					expect(row.assets, kind).to.deep.equal({
+						at: row.assets!.at,
+						digest: 'confirmed',
+						unsuspended: [parent],
+						quarantined: [
+							...new Set(digest.imports.map((r) => r.anchorOutPoint))
+						],
+						stranded: []
+					});
+					const now = new Map(
+						(await p.s.wallet.stores.assets.listAssets()).map((r) => [
+							key(r),
+							r
+						])
+					);
+					for (const r of digest.spends)
+						expect(now.get(key(r)), kind).to.deep.equal(
+							JSON.parse(JSON.stringify(r))
+						);
+					expect(row.done, kind).not.to.equal(undefined);
+				}
+				// To an asset, the taker's partial import: the present set
+				// quarantined by retract's rule for an unknown role, not refused.
+				const y = await staged({
+					toAsset: true,
+					change: true,
+					attempt: 0xa2 + n
+				});
+				const t = y.taker;
+				await stage(y, t, 'staged-partial');
+				const digest = jsonOf<{ imports: tapgarden.OwnedAssetRecord[] }>(
+					t,
+					digestKey(y.digest)
+				)!;
+				const present = digest.imports.slice(0, -1);
+				lose(y, t);
+				watch(t);
+				await revert(y, t, { cause: 'stuck' });
+				await settled(t);
+				const row = revertOf(y, t)!;
+				expect(row.record, kind).to.equal(kind);
+				expect(row.assets, kind).to.deep.include({
+					digest: 'staged',
+					quarantined: [...new Set(present.map((r) => r.anchorOutPoint))],
+					stranded: []
+				});
+				const now = new Map(
+					(await t.s.wallet.stores.assets.listAssets()).map((r) => [key(r), r])
+				);
+				for (const r of present)
+					expect(now.get(key(r))!.spentExternally, kind).to.equal(true);
+				expect(row.done, kind).not.to.equal(undefined);
+			}
+		});
+
 		it("a step 1 failure (an unreadable digest/ row, an unreadable era head after a confirm, a partial set at the giver, a wallet without suspendAssetOutputs) is said once and leaves step 2's releases made; step 1 runs at the next pass, and an era head this build cannot read is never read for a row that is not confirmed", async function () {
 			if (!revocable()) return this.skip();
 			const cases = [
@@ -1329,6 +1405,34 @@ describe('revertConversionFunding of the wallet host (#2151 T4b2)', function () 
 			expect(revertOf(y, g)!.done).not.to.equal(undefined);
 			expect(rowOf(g, eraKey(g.s.ctx.channelId))).to.equal('{"version":2}');
 			expect(textsSince(g.s.errors, said)).to.deep.equal([T.stranded]);
+		});
+
+		it('a selected anchor step 4 never spent is never stranded: not when step 1 runs only after step 2 released it and a wallet send spent it', async function () {
+			if (!revocable()) return this.skip();
+			const x = await staged({ toAsset: true, change: true, attempt: 0xa4 });
+			const g = x.giver;
+			await stage(x, g, 'staged-nothing');
+			const digestRow = rowOf(g, digestKey(x.digest))!;
+			// Step 1 cannot read the row at the first pass; step 2 releases the units.
+			putRow(g, digestKey(x.digest), '{"version":2}');
+			const w = watch(g);
+			const said = g.s.errors.length;
+			await revert(x, g, { cause: 'stuck' });
+			await settled(g);
+			expect(await unitsHeld(x)).to.deep.equal([]);
+			expect(revertOf(x, g)!.assets).to.equal(undefined);
+			// An ordinary send of the wallet spends the released anchor.
+			const assets = g.s.wallet.stores.assets;
+			const anchor = (await assets.listAssets()).find(
+				(r) => key(r) === key(x.w.minted.record)
+			)!;
+			await assets.putAsset({ ...anchor, spent: true });
+			// Mended: step 1 runs, and finds nothing confirm's transition spent.
+			putRow(g, digestKey(x.digest), digestRow);
+			await pass(g, w);
+			const row = revertOf(x, g)!;
+			expect(row.assets).to.deep.include({ digest: 'staged', stranded: [] });
+			expect(textsSince(g.s.errors, said)).to.deep.equal([T.digest]);
 		});
 	});
 

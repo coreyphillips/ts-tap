@@ -1600,7 +1600,7 @@ the same block answers at once, and one after a crash at any step finishes
 the same rows. Confirm keeps the giver's coin freeze, since a reorganised
 candidate is broadcast again and needs its inputs; only the coins a cancel
 added (below) are released, after its commit, since the candidate at its
-lock depth spends every coin a cancel would.
+lock depth spends every reserved coin a cancel would.
 
 Retract comes when the adopted candidate leaves the chain, and again at
 every start. It quarantines what confirm imported at that block, marks the
@@ -1628,8 +1628,9 @@ bump child's, and the engine's target. When the reserved coins fall short,
 in either direction, it adds confirmed, unspent native witness coins of the
 wallet (P2WPKH or P2TR), largest first and at most eight, never an asset
 anchor or a frozen coin, and freezes them before it signs; they stay frozen
-until the conversion's confirm or its revert (below) releases them. A giver should keep a confirmed native witness coin apart
-from its conversions and its claim fee coins: without one, a cancel its
+until the conversion's confirm or its revert (below) releases them. A
+giver should keep a confirmed native witness coin apart from its
+conversions and its claim fee coins: without one, a cancel its
 reserved coins cannot pay is refused, and the channel stays released until
 the candidate confirms or a force close. The cancel does not beat a wallet
 spend of the candidate's own bitcoin change, which the engine does not

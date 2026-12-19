@@ -387,7 +387,10 @@ export async function revertAssets(
 				unsuspended.push(...outpointsOf(back));
 			}
 		}
-		if (row.direction === 'to-asset') {
+		if (
+			row.direction === 'to-asset' &&
+			(fromConfirmed || quarantined.length > 0)
+		) {
 			// The stranded case (Q2, ts-tap #218): a `selected` anchor that
 			// confirm's transition spent cannot come back in this version, as
 			// the core never clears `spent`. It is listed and said once, and
@@ -395,7 +398,10 @@ export async function revertAssets(
 			// stay on chain under the giver's keys with their proof files,
 			// out of every balance (FRT:992-1008, WAL:1100-1104): a core
 			// un-spend is comfort, not safety. One still reserved and unspent
-			// is left to step 2's release by the tag.
+			// is left to step 2's release by the tag. Only a row whose step 4
+			// wrote can have one, since the transition writes its outputs and
+			// spends its inputs in one write: an anchor that step 2 released
+			// at an earlier pass, and an ordinary send spent since, is not.
 			const held = new Map(
 				(await wallet.stores.assets.listAssets()).map((r) => [
 					tapgarden.transitionAssetKey(r),

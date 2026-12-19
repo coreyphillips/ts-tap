@@ -489,7 +489,9 @@ export interface ConversionRevertRow {
 	/**
 	 * The coin half and the end: the tip then, the tags released, the stored
 	 * cancel's inputs that its rules kept frozen until this end, and that
-	 * cancel's txid, which those rules broadcast while they kept it.
+	 * cancel's txid whenever its rules ended the freeze. Its presence says
+	 * the rules ran, not that a pass sent it: a spend of one of its inputs
+	 * buried at the depth ends the freeze with no send at all.
 	 */
 	done?: { at: number; released: string[]; kept: string[]; broadcast?: string };
 }
