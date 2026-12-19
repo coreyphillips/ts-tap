@@ -5,6 +5,18 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): the conversion host
+  builds `revertConversionFunding`, which answers the engine's revert of a
+  released conversion from the store alone, and then, under the wallet lock
+  at each start, each `resume()` and after the answer, gives the asset store
+  back by the `digest/` state, releases the quote giver's coins and units,
+  and keeps the coins of a cancel that may still confirm frozen, sending it
+  at each pass until it or a spend of its inputs is buried. It is not handed
+  to the engine yet, so bit 463 stays off. `confirmConversionFunding` now
+  releases the quote giver's cancel tag after its commit. A build before this
+  one never reads the `revert/`, `reverted/` or `cancel-release/` rows, and
+  owes nothing it can see, so a reverted attempt's coins stay frozen until
+  this build or a later one runs its pass.
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, the host hands the engine
   `signConversionCancel`, in which the quote giver signs a bitcoin-only

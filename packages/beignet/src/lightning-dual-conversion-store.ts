@@ -148,6 +148,31 @@ export const conversionEraKey = (channelId: string): string =>
 export const conversionDigestKey = (finalDigest: string): string =>
 	conversionNamespace + 'digest/' + finalDigest;
 /**
+ * A conversion's revert (#2151 T4b2, contract v1.2 section 2), keyed by the
+ * final digest: what the engine told, written once by
+ * `revertConversionFunding`, then the pass's asset half and its end, each
+ * once. Never deleted, and its parts are never deleted either: the late
+ * settle (T4b3) reads both, the withdrawal receipts above all.
+ */
+export const conversionRevertKey = (finalDigest: string): string =>
+	conversionNamespace + 'revert/' + finalDigest;
+/**
+ * A revert's wallet half is owed (#2151 T4b2): the coins, the units and the
+ * asset store's quarantine. Written with the revert row, and deleted only
+ * in the transaction that writes the row's end. Its key differs from the
+ * row's at its seventh character, so neither prefix lists the other.
+ */
+export const conversionRevertedKey = (finalDigest: string): string =>
+	conversionNamespace + 'reverted/' + finalDigest;
+/**
+ * The giver's cancel tag is owed a release (#2151 T4b2, section 6), written
+ * by confirm with its `digest/` and `era/` rows and taken by the release
+ * after its commit, or by the revert pass when that release did not land.
+ * `release/` is not a prefix of it.
+ */
+export const conversionCancelReleaseKey = (attempt: string): string =>
+	conversionNamespace + 'cancel-release/' + attempt;
+/**
  * The one tag an attempt's coins and assets are reserved under, as an
  * opening reserves under `dual-open/`.
  */
@@ -308,6 +333,13 @@ export interface ConversionEraRow {
 	previous?: { index: number; attempt: string; finalDigest: string };
 	/** A retraction of this conversion left it held on a funding off the chain. */
 	reconciling?: true;
+	/**
+	 * The engine reverted this conversion after its confirm (#2151 T4b2, Q8):
+	 * only a stuck revert meets a head that names its attempt. The reader
+	 * does not check it, as a T4a2 build does not, so a later build's own
+	 * mark reads here too.
+	 */
+	ended?: 'stuck';
 }
 
 const height = (value: unknown): boolean =>
@@ -388,6 +420,149 @@ export function readConversionEra(
 		readConversionJson
 	);
 }
+
+/** What the revert says and refuses with (#2151 T4b2, contract v1.2 section 7), all `ConversionRefused` where thrown. */
+export const CONVERSION_REVERT_TEXTS = {
+	/** The members of section 5, thrown. */
+	reverted: 'Asset conversion attempt was reverted',
+	/** Reported only: a record of another context, over which nothing is written. */
+	differs: 'Asset conversion revert differs from the attempt',
+	/** Reported only: a repeat whose stored row does not read, or differs in a field it tells. */
+	telling: 'Asset conversion revert differs from its first telling',
+	/** Reported only: records an undone confirmation spent, which the core cannot give back. */
+	stranded:
+		'Asset conversion revert left asset inputs spent by an undone confirmation',
+	/** The strict reader, in the pass only. */
+	unreadable: 'Unreadable asset conversion revert'
+} as const;
+
+/** The `digest/` state the revert's asset half found (#2151 T4b2). */
+export type ConversionRevertDigest =
+	| 'none'
+	| 'staged'
+	| 'confirmed'
+	| 'retracted-from-none'
+	| 'retracted-from-staged'
+	| 'retracted-from-confirmed';
+const REVERT_DIGESTS: readonly ConversionRevertDigest[] = [
+	'none',
+	'staged',
+	'confirmed',
+	'retracted-from-none',
+	'retracted-from-staged',
+	'retracted-from-confirmed'
+];
+
+/**
+ * The `revert/<finalDigest>` row (#2151 T4b2, contract v1.2 section 2), in
+ * plain JSON with the canonical check: the context the engine told, and the
+ * class the attempt's record had then. The pass adds `assets` once, when
+ * its asset half completes, and `done` once, at the end.
+ */
+export interface ConversionRevertRow {
+	version: 1;
+	finalDigest: string;
+	/** The attempt's id, hex. */
+	attempt: string;
+	channelId: string;
+	peer: string;
+	cause: 'conflict' | 'parent-close' | 'stuck';
+	direction: lightning.ConversionDirection;
+	/** The candidate, display order. */
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	/** The transaction that ended the conversion, display order. */
+	conflictTxid: string;
+	conflictHeight: number;
+	inputIndex: number;
+	localInput: boolean;
+	/** What the member found under the attempt's id (N1). */
+	record: 'present' | 'missing' | 'unreadable' | 'abandoned';
+	/** The asset half (S2), written once: the tip then, the `digest/` state found, and outpoints. */
+	assets?: {
+		at: number;
+		digest: ConversionRevertDigest;
+		unsuspended: string[];
+		quarantined: string[];
+		stranded: string[];
+	};
+	/**
+	 * The coin half and the end: the tip then, the tags released, the stored
+	 * cancel's inputs that its rules kept frozen until this end, and that
+	 * cancel's txid, which those rules broadcast while they kept it.
+	 */
+	done?: { at: number; released: string[]; kept: string[]; broadcast?: string };
+}
+
+const outpoints = (value: unknown): boolean =>
+	Array.isArray(value) &&
+	value.every((v) => typeof v === 'string' && /^[0-9a-f]{64}:\d+$/.test(v));
+const index = (value: unknown): boolean =>
+	Number.isSafeInteger(value) && (value as number) >= 0;
+
+/**
+ * A final digest's revert row, or undefined when there is none (#2151 T4b2).
+ * Strict in the fields it knows, and blind to others as `readRow` is, so a
+ * later build's own field (T4b3's settle) reads here. A row that does not
+ * read throws, and the pass writes nothing over it. The member never uses
+ * this reader: its repeat compares the raw row (M3).
+ */
+export function readConversionRevert(
+	tx: lightning.LightningStoreTransaction,
+	finalDigest: string
+): ConversionRevertRow | undefined {
+	return readRow<ConversionRevertRow>(
+		tx,
+		conversionRevertKey(finalDigest),
+		'revert',
+		(row) =>
+			row.version === 1 &&
+			row.finalDigest === finalDigest &&
+			id64(row.finalDigest) &&
+			id64(row.attempt) &&
+			id64(row.channelId) &&
+			typeof row.peer === 'string' &&
+			/^[0-9a-f]{66}$/.test(row.peer) &&
+			(row.cause === 'conflict' ||
+				row.cause === 'parent-close' ||
+				row.cause === 'stuck') &&
+			(row.direction === 'to-asset' || row.direction === 'to-bitcoin') &&
+			id64(row.fundingTxid) &&
+			index(row.fundingOutputIndex) &&
+			id64(row.conflictTxid) &&
+			index(row.conflictHeight) &&
+			index(row.inputIndex) &&
+			typeof row.localInput === 'boolean' &&
+			(row.record === 'present' ||
+				row.record === 'missing' ||
+				row.record === 'unreadable' ||
+				row.record === 'abandoned') &&
+			(row.assets === undefined ||
+				(!!row.assets &&
+					index(row.assets.at) &&
+					REVERT_DIGESTS.includes(row.assets.digest) &&
+					outpoints(row.assets.unsuspended) &&
+					outpoints(row.assets.quarantined) &&
+					outpoints(row.assets.stranded))) &&
+			(row.done === undefined ||
+				(!!row.done &&
+					index(row.done.at) &&
+					Array.isArray(row.done.released) &&
+					row.done.released.every((tag) => typeof tag === 'string') &&
+					outpoints(row.done.kept) &&
+					(row.done.broadcast === undefined || id64(row.done.broadcast)))),
+		readConversionJson
+	);
+}
+
+/**
+ * Whether a revert row is on disk for `finalDigest` (#2151 T4b2, section 5):
+ * the members that follow a revert refuse once one exists, readable or not.
+ */
+export const conversionReverted = (
+	tx: lightning.LightningStoreTransaction,
+	finalDigest: string
+): boolean => tx.get(conversionRevertKey(finalDigest)) !== undefined;
 
 /**
  * The tombstone rule: every member that writes a part calls this inside

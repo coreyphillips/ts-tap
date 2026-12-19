@@ -43,6 +43,16 @@ import {
 	verifyConversionLock
 } from './lightning-conversion-lock';
 import {
+	cancelReleaseMarker,
+	CANCEL_RELEASES,
+	conversionRevertContext,
+	REVERTED,
+	revertMarker,
+	tellRevert,
+	type ConversionRevertContext,
+	type RevertPass
+} from './lightning-conversion-revert';
+import {
 	conversionMarkerOf,
 	CONVERSION_QUOTES_PER_DAY,
 	isConversionQuote
@@ -92,6 +102,8 @@ import {
 	conversionQuoteUseKey,
 	conversionReleaseKey,
 	conversionReservation,
+	conversionReverted,
+	CONVERSION_REVERT_TEXTS,
 	conversionTermsKey,
 	readConversionAttempt,
 	readConversionJson,
@@ -114,6 +126,7 @@ import type {
 	IAssetConversionFundingConfirmation,
 	IAssetConversionHostExitViews,
 	IAssetConversionPlan,
+	IAssetConversionRevert,
 	IAssetConversionTerms,
 	IAssetConversionTermsContext,
 	IAssetNode,
@@ -336,6 +349,13 @@ export class DualConversionHost {
 	 * the stored answer a store-only answer would hand out.
 	 */
 	private readonly cancelling = new Map<string, number>();
+	/** The attached start's reporter, which the revert's pass says to (#2151 T4b2). */
+	private passReport: ((error: unknown) => void) | undefined;
+	/**
+	 * What the revert's pass said in this process, by marker and kind (S1):
+	 * a pass runs at every block, and a failure or a refusal is said once.
+	 */
+	private readonly revertSaid = new Set<string>();
 
 	constructor(
 		private readonly store: lightning.LightningStore,
@@ -365,6 +385,15 @@ export class DualConversionHost {
 			// A verify that declined wrote nothing, and owes nothing: its
 			// tell writes nothing either, so a peer's starts cost no disk.
 			if (!record && this.declined.delete(attempt)) return false;
+			// After a revert (#2151 T4b2, N8) the engine never names the id
+			// (EXT:698), and abandon's write would delete `exits`, the
+			// withdrawal receipts the late settle reads: nothing is written.
+			if (
+				record?.state === 'signed' &&
+				record.finalDigest !== undefined &&
+				conversionReverted(tx, record.finalDigest)
+			)
+				return false;
 			// A repeat keeps the first reason, and any release still owed.
 			if (record?.state !== 'abandoned')
 				abandonInTransaction(
@@ -416,6 +445,7 @@ export class DualConversionHost {
 		this.wallet = wallet;
 		this.verification = verification;
 		const report = (error: unknown): void => (onError ?? this.onError)?.(error);
+		this.passReport = report;
 		if (this.fresh) {
 			// Cleared first, so a fault leaves no later attach of this bind
 			// able to abandon an attempt it runs: the dead ones wait for the
@@ -424,10 +454,12 @@ export class DualConversionHost {
 			this.endedByRestart(report);
 		}
 		return (async (): Promise<void> => {
+			let listed = false;
 			try {
 				const owed = this.store.transaction((tx) =>
 					tx.keys(RELEASES).map((key) => key.slice(RELEASES.length))
 				);
+				listed = true;
 				for (const attempt of owed) {
 					// A detach lets the marker in hand finish and takes no new one.
 					if (this.session !== session) return;
@@ -440,6 +472,10 @@ export class DualConversionHost {
 			} catch (error) {
 				report(error);
 			}
+			// Then the reverts' wallet half (#2151 T4b2, section 4), after the
+			// abandons' releases. A store this pass could not list was said
+			// once: the reverts wait for the next attach or resume().
+			if (listed) await this.reverts(wallet, session);
 		})();
 	}
 
@@ -448,6 +484,7 @@ export class DualConversionHost {
 		this.session = undefined;
 		this.wallet = undefined;
 		this.verification = undefined;
+		this.passReport = undefined;
 	}
 
 	/**
@@ -1254,14 +1291,18 @@ export class DualConversionHost {
 	 * selected units and imports the funding watch-only and its change; the
 	 * taker imports the funding watch-only. To bitcoin both mark the
 	 * parent's joint records spent and the giver imports its withdrawal.
-	 * The record stays `signed`, and nothing is released.
+	 * The record stays `signed`, and only the giver's cancel tag is released,
+	 * after the commit (#2151 T4b2, section 6): a release that fails is said,
+	 * and the revert's pass makes it.
 	 */
 	async confirmConversionFunding(
 		ctx: IAssetConversionFundingConfirmation
 	): Promise<void> {
 		const { wallet } = this.ready();
 		try {
-			await confirmConversionLock(wallet, this.store, ctx);
+			await confirmConversionLock(wallet, this.store, ctx, (error) =>
+				this.say(error)
+			);
 		} catch (error) {
 			return this.refused(error);
 		}
@@ -1330,6 +1371,42 @@ export class DualConversionHost {
 			if (left > 0) this.cancelling.set(attempt, left);
 			else this.cancelling.delete(attempt);
 		}
+	}
+
+	/**
+	 * A released conversion ended without adopting (#2151 T4b2, contract
+	 * v1.2 section 3), told by the engine for a conflict, a parent close or
+	 * a stuck verdict, and again at every start until an answer resolves,
+	 * before `start()` too. Store only: no wallet call, no lock and no await
+	 * before its one transaction, which writes the `revert/` row with the
+	 * record's class and the `reverted/` marker, or nothing for a repeat or
+	 * a record of another context. Each report comes after the commit. With
+	 * a wallet attached and the marker owed, it starts the wallet's half and
+	 * does not await it. Not handed to the engine yet (T4b4).
+	 */
+	async revertConversionFunding(ctx: IAssetConversionRevert): Promise<void> {
+		let c: ConversionRevertContext;
+		try {
+			c = conversionRevertContext(ctx);
+		} catch (error) {
+			return this.refused(error);
+		}
+		const told = tellRevert(this.store, c);
+		for (const report of told.reports) this.say(report);
+		const wallet = this.wallet;
+		if (told.owed && wallet)
+			void this.reverts(wallet, this.session, c.finalDigest);
+	}
+
+	/**
+	 * The reverts' wallet half for every marker still owed (#2151 T4b2,
+	 * section 4), as `resume()` asks it at each block: never rejects, does
+	 * nothing with no wallet attached, and takes the wallet lock only when a
+	 * marker is listed, once per marker.
+	 */
+	revertPass(): Promise<void> {
+		const wallet = this.wallet;
+		return wallet ? this.reverts(wallet, this.session) : Promise.resolve();
 	}
 
 	/**
@@ -1496,6 +1573,93 @@ export class DualConversionHost {
 		);
 	}
 
+	/** Says `error` to `onError`: a reporter that fails changes no answer. */
+	private say(error: unknown): void {
+		try {
+			this.onError?.(error);
+		} catch {
+			// A reporter that fails changes no answer.
+		}
+	}
+
+	/**
+	 * The revert's pass (#2151 T4b2, section 4): one wallet lock per marker,
+	 * each `reverted/` marker (or only `only`'s), then each `cancel-release/`
+	 * marker, listed first and read again inside its lock. The member's pass
+	 * and attach's can overlap: the lock orders them, and the second finds
+	 * the marker gone or takes its next step. A detach stops it between
+	 * markers, as abandon's pass. A marker's failure is said once per
+	 * process, and the marker waits. Never rejects.
+	 */
+	private async reverts(
+		wallet: AssetLightningWallet,
+		session: object | undefined,
+		only?: string
+	): Promise<void> {
+		const report = this.passReport ?? this.onError;
+		const once = (key: string, error: unknown): void => {
+			if (this.revertSaid.has(key)) return;
+			this.revertSaid.add(key);
+			try {
+				report?.(
+					error instanceof TapError
+						? error
+						: new TapError(
+								BeignetLightningErrorCode.ConversionRefused,
+								textOf(error),
+								{ cause: error }
+							)
+				);
+			} catch {
+				// A reporter that fails changes no answer.
+			}
+		};
+		const io: RevertPass = {
+			wallet,
+			store: this.store,
+			once,
+			say: (error) => {
+				try {
+					report?.(error);
+				} catch {
+					// A reporter that fails changes no answer.
+				}
+			}
+		};
+		try {
+			const listed = this.store.transaction((tx) => ({
+				reverted:
+					only === undefined
+						? tx.keys(REVERTED).map((key) => key.slice(REVERTED.length))
+						: [only],
+				releases:
+					only === undefined
+						? tx
+								.keys(CANCEL_RELEASES)
+								.map((key) => key.slice(CANCEL_RELEASES.length))
+						: []
+			}));
+			for (const digest of listed.reverted) {
+				if (this.session !== session) return;
+				try {
+					await wallet.lock('wallet', () => revertMarker(io, digest));
+				} catch (error) {
+					once(digest, error);
+				}
+			}
+			for (const attempt of listed.releases) {
+				if (this.session !== session) return;
+				try {
+					await wallet.lock('wallet', () => cancelReleaseMarker(io, attempt));
+				} catch (error) {
+					once('cancel-release/' + attempt, error);
+				}
+			}
+		} catch (error) {
+			once('pass', error);
+		}
+	}
+
 	/** A member's refusal: `ConversionRefused` with its cause, said to `onError`, then thrown. */
 	private refused(error: unknown): never {
 		const refusal =
@@ -1535,6 +1699,12 @@ export class DualConversionHost {
 			indices,
 			prevouts
 		);
+		// After the scope and before the replay (#2151 T4b2, section 5): the
+		// engine never asks once a revert row is on disk, a defence.
+		if (
+			this.store.transaction((tx) => conversionReverted(tx, hex(finalDigest)))
+		)
+			refuse(code, CONVERSION_REVERT_TEXTS.reverted);
 		// Before the expiry (N4): an answer given is given again.
 		if (s.answered) return answeredFunding(s.answered, f, finalDigest);
 		if (BigInt(s.terms.agreement.expiresAt) <= this.now())
