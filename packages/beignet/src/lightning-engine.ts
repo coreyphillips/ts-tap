@@ -891,6 +891,47 @@ export interface IAssetConversionFundingConfirmation extends WalletSpliceObserva
 	direction: 'to-asset' | 'to-bitcoin';
 }
 /**
+ * The context of `signConversionCancel` (#2151 T4b1), as the engine's
+ * Step 6c1 declares it: the released candidate unsigned, this side's
+ * inputs of it (its anchors and coins alike) and the fee and target the
+ * cancel must beat. Asked only of a side with inputs, so never of the
+ * taker. The transactions are the engine's own bitcoinjs-lib objects.
+ */
+export interface IAssetConversionCancel {
+	channelId: string;
+	peer: string;
+	/** The released attempt's 32-byte id. */
+	attempt: Buffer;
+	direction: 'to-asset' | 'to-bitcoin';
+	/** Lowercase hex. */
+	finalDigest: string;
+	/** The candidate's txid, display order. */
+	candidateTxid: string;
+	/** The candidate, with no witnesses. */
+	unsigned: bitcoin.Transaction;
+	/** This side's inputs of the candidate: their outpoints (txid in display order), scripts and values. */
+	inputs: {
+		inputIndex: number;
+		txid: string;
+		vout: number;
+		script: Buffer;
+		value: bigint;
+	}[];
+	/** The candidate's whole fee, with this side's recorded bump child's fee. */
+	candidateFeeSats: bigint;
+	/** The target feerate: `min(ceil(rate), 250,000)` of the operator's rate or the estimate. */
+	feeratePerKw: number;
+	/** The operator asked, or the giver's taker never answered. */
+	cause: 'operator' | 'timeout';
+	/** This side's recorded bump child, fully signed, which the cancel evicts. */
+	child?: bitcoin.Transaction;
+}
+/** What `signConversionCancel` answers (#2151 T4b1): the cancel, fully signed, and one prevout per input. */
+export interface IAssetConversionCancelSigned {
+	transaction: bitcoin.Transaction;
+	prevouts: { scripts: Buffer[]; values: bigint[] };
+}
+/**
  * The terms of a conversion both hosts confirm by digest (#2151). Every
  * side is named by its opening role, so both build the same bytes; the
  * canonical form is JSON in this key order, the two optional keys left out
@@ -1322,6 +1363,8 @@ export interface IAuxiliaryDualFunding {
 	confirmConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['confirmConversionFunding'];
 	/** The adopted candidate left the chain: what confirm imported is quarantined, and nothing is deleted (#2151 T4a2). */
 	retractConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['retractConversionFunding'];
+	/** The giver's bitcoin-only cancel of a released candidate, kept before it is answered, and never broadcast (#2151 T4b1). */
+	signConversionCancel?: import('./lightning-dual-conversion').DualConversionHost['signConversionCancel'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

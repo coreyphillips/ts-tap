@@ -85,8 +85,11 @@ export const conversionTermsKey = (attempt: string): string =>
  * `parent` (T3a), then the plan's `consent`, `auth` and `final`, then the
  * exits' `exit-share` and `exit-evidence` (T3a), then `exits`, the receipt
  * retain keeps with the record `retained` (T3b), then `funding`, what sign
- * answered, kept with the record `signed` (T4a1). An abandon deletes them
- * with every other part.
+ * answered, kept with the record `signed` (T4a1). The one exception is
+ * `cancel` (T4b1), the giver's last cancel answer with the record still
+ * `signed`: a re-ask proves the engine never recorded it, so a re-sign
+ * removes it before it writes the next. An abandon deletes them with every
+ * other part.
  */
 export const conversionPartKey = (
 	attempt: string,
@@ -101,6 +104,7 @@ export const conversionPartKey = (
 		| 'exit-evidence'
 		| 'exits'
 		| 'funding'
+		| 'cancel'
 ): string => conversionAttemptKey(attempt) + '/' + part;
 /**
  * A part that holds proofs (`final`, `parent`, `exits`), as written (#2151 T3a):
@@ -149,6 +153,14 @@ export const conversionDigestKey = (finalDigest: string): string =>
  */
 export const conversionReservation = (attempt: string): string =>
 	'dual-conversion/' + attempt;
+/**
+ * The tag a conversion cancel's added wallet coins are reserved under
+ * (#2151 T4b1), beside the attempt's own, which keeps only its proposal's
+ * coins. Its prefix is not `dual-conversion/`, so a prefix scan of the
+ * conversion's tag never takes it.
+ */
+export const conversionCancelReservation = (attempt: string): string =>
+	'dual-conversion-cancel/' + attempt;
 
 const id64 = (value: unknown): boolean =>
 	typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);

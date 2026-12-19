@@ -24,6 +24,11 @@ import {
 	type ExitEvidencePart
 } from './lightning-conversion-exits';
 import {
+	cancelFromStore,
+	conversionCancel,
+	conversionCancelContext
+} from './lightning-conversion-cancel';
+import {
 	answeredFunding,
 	checkedStacks,
 	CONVERSION_FUNDING_TEXTS,
@@ -77,6 +82,7 @@ import {
 } from './lightning-dual-funding-data';
 import {
 	conversionAttemptKey,
+	conversionCancelReservation,
 	conversionEraKey,
 	conversionJson,
 	conversionLocalKey,
@@ -99,6 +105,8 @@ import type {
 	AssetOpenPair,
 	ConversionChannelInfo,
 	IAssetConversionBitcoin,
+	IAssetConversionCancel,
+	IAssetConversionCancelSigned,
 	IAssetConversionContext,
 	IAssetConversionDescription,
 	IAssetConversionExitEvidence,
@@ -321,6 +329,13 @@ export class DualConversionHost {
 	private fresh = false;
 	/** The verification options of the attached start: prepare needs them. */
 	private verification: ConversionVerification | undefined;
+	/**
+	 * By attempt, how many cancel calls with a wallet are in flight
+	 * (#2151 T4b1, section 5 rule 4): a call whose engine flight timed out
+	 * at 15 s can still hold the wallet lock, about to replace or release
+	 * the stored answer a store-only answer would hand out.
+	 */
+	private readonly cancelling = new Map<string, number>();
 
 	constructor(
 		private readonly store: lightning.LightningStore,
@@ -1272,6 +1287,52 @@ export class DualConversionHost {
 	}
 
 	/**
+	 * The giver's cancel of its released candidate (#2151 T4b1, contract
+	 * v1.2): a bitcoin-only transaction spending its reserved coins, and
+	 * confirmed wallet coins only when they fall short, back to its own
+	 * wallet, signed and kept as the attempt's `cancel` part before it
+	 * answers, never broadcast. Inside the wallet lock, since it freezes and
+	 * signs. A re-ask replays the stored answer while it still meets the
+	 * context, and otherwise signs again. Before a start it answers only a
+	 * stored cancel, from the store, while no call of the attempt is in
+	 * flight, and is `NotReady` otherwise. Every refusal but `NotReady` is
+	 * `ConversionRefused`, said to `onError`.
+	 */
+	async signConversionCancel(
+		ctx: IAssetConversionCancel
+	): Promise<IAssetConversionCancelSigned> {
+		const wallet = this.linked?.node() ? this.wallet : undefined;
+		if (!wallet) return this.cancelBeforeStart(ctx);
+		let c: ReturnType<typeof conversionCancelContext>;
+		try {
+			c = conversionCancelContext(ctx);
+		} catch (error) {
+			return this.refused(error);
+		}
+		// Marked before the wallet lock is awaited, so a store-only answer
+		// never hands out a part this call may still replace or release.
+		const attempt = c.attempt;
+		this.cancelling.set(attempt, (this.cancelling.get(attempt) ?? 0) + 1);
+		try {
+			return await wallet.lock('wallet', () =>
+				conversionCancel(wallet, this.store, c, (error) => {
+					try {
+						this.onError?.(error);
+					} catch {
+						// A reporter that fails changes no answer.
+					}
+				})
+			);
+		} catch (error) {
+			return this.refused(error);
+		} finally {
+			const left = (this.cancelling.get(attempt) ?? 1) - 1;
+			if (left > 0) this.cancelling.set(attempt, left);
+			else this.cancelling.delete(attempt);
+		}
+	}
+
+	/**
 	 * The raw lengths of the proof files of every asset record at
 	 * `outpoint` (`txid:index`, display order), as N1 reads them: a record
 	 * without one counts nothing, and fails the parent's own load later.
@@ -1411,6 +1472,28 @@ export class DualConversionHost {
 					)?.length ?? 0
 				);
 		return sizes;
+	}
+
+	/**
+	 * Section 5 rule 4, before `start()` (F27): a stored cancel that meets
+	 * this context, from the store alone, with no wallet read and so no
+	 * change-spend check; else `NotReady`. Synchronous from the in-flight
+	 * check to its return, so no call of the attempt can begin between.
+	 */
+	private cancelBeforeStart(
+		ctx: IAssetConversionCancel
+	): IAssetConversionCancelSigned {
+		try {
+			const c = conversionCancelContext(ctx);
+			if (!this.cancelling.has(c.attempt))
+				return cancelFromStore(this.store, c);
+		} catch {
+			// Any step that does not pass is the start's to answer.
+		}
+		return refuse(
+			BeignetLightningErrorCode.NotReady,
+			'asset channels have not started on this wallet'
+		);
 	}
 
 	/** A member's refusal: `ConversionRefused` with its cause, said to `onError`, then thrown. */
@@ -1686,9 +1769,10 @@ export class DualConversionHost {
 	}
 
 	/**
-	 * Both releases, then the marker, under the wallet lock: the lock a
-	 * member that reserves under the tag takes before it reads the
-	 * tombstone, so a reservation comes wholly before these or not at all.
+	 * The releases (the attempt's coins, its cancel's added coins and its
+	 * units), then the marker, under the wallet lock: the lock a member
+	 * that reserves under either tag takes before it reads the tombstone,
+	 * so a reservation comes wholly before these or not at all.
 	 */
 	private release(
 		wallet: AssetLightningWallet,
@@ -1704,6 +1788,13 @@ export class DualConversionHost {
 			)
 				return;
 			await wallet.anchor.releaseFunding?.(tag);
+			// The cancel's added coins (#2151 T4b1): a defence, since the
+			// engine never abandons a released attempt and the first attach
+			// ends none with a cancel part, but a cancel tag must never
+			// outlive its record's parts, which an abandon deletes.
+			await wallet.anchor.releaseFunding?.(
+				conversionCancelReservation(attempt)
+			);
 			await wallet.stores.assets.releaseAssets?.(tag);
 			this.store.transaction((tx) => tx.remove(conversionReleaseKey(attempt)));
 		});
