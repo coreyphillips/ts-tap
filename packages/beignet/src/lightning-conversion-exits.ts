@@ -150,8 +150,8 @@ export function conversionFinalDigest(input: {
 
 /**
  * What the shared part reader gives (#2151 T4a1): the attempt's record and
- * the parts every member reads, decoded, with `exits` and `funding` as
- * stored, which only the member that reads one decodes.
+ * the parts every member reads, decoded, with `exits`, `funding` and
+ * `cancel` as stored, which only the member that reads one decodes.
  */
 export interface ConversionParts {
 	attempt: string;
@@ -171,6 +171,8 @@ export interface ConversionParts {
 	exits?: string;
 	/** What sign answered (T4a1), as stored. */
 	funding?: string;
+	/** The giver's last cancel answer (T4b1), as stored. */
+	cancel?: string;
 }
 
 /** What the scope read and checked: the attempt's parts and the views, copied. */
@@ -216,8 +218,8 @@ export const conversionContextRecord =
  * too: the terms by their digest, the pair, `final` through the one
  * two-form reader with both authorizations' digests (a part T2b's code
  * wrote has none), the local plan, the binding and, to bitcoin, the
- * `parent` part. `exits` and `funding` come back as stored; `exit-share`
- * and `exit-evidence` are not read.
+ * `parent` part. `exits`, `funding` and `cancel` come back as stored;
+ * `exit-share` and `exit-evidence` are not read.
  */
 export const readConversionParts = (
 	store: lightning.LightningStore,
@@ -242,6 +244,7 @@ export const readConversionParts = (
 		};
 		const exits = tx.get(conversionPartKey(attempt, 'exits'));
 		const funding = tx.get(conversionPartKey(attempt, 'funding'));
+		const cancel = tx.get(conversionPartKey(attempt, 'cancel'));
 		return within(text, () => {
 			const raw = tx.get(conversionTermsKey(attempt));
 			if (
@@ -276,7 +279,8 @@ export const readConversionParts = (
 					parent: readConversionJson<ConversionParentPart>(part('parent'))
 				}),
 				...(exits !== undefined && { exits }),
-				...(funding !== undefined && { funding })
+				...(funding !== undefined && { funding }),
+				...(cancel !== undefined && { cancel })
 			};
 		});
 	});

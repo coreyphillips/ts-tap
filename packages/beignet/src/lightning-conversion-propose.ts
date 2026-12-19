@@ -232,8 +232,8 @@ export const storedConversionProposal = (
 	attempt: string
 ): Buffer => pack(storedConversionLocal(tx, attempt).proposal);
 
-/** A BIP 86 output script of `key`. */
-const bip86Script = (key: Buffer): Buffer =>
+/** A BIP 86 output script of `key`: the giver's change, and its cancel's output (#2151 T4b1). */
+export const bip86Script = (key: Buffer): Buffer =>
 	Buffer.concat([
 		Buffer.of(0x51, 32),
 		proof.taprootOutputKey(key, Buffer.alloc(0)).subarray(-32)

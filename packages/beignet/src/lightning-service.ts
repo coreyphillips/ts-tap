@@ -92,6 +92,21 @@ export interface AssetLightningWallet {
 	keys: keychain.KeyRing & tapgarden.AssetSigner;
 	anchor: tapfreighter.TransferWallet & {
 		checkReservedSpliceBitcoin?(base64: string): void;
+		/**
+		 * Every coin of the Bitcoin wallet's last scan, with its height (0
+		 * while unconfirmed) and `frozen`, the reservation id that holds it
+		 * or `'other'` (#2151 T4b1). Without it a conversion cancel refuses.
+		 */
+		walletCoins?(): Promise<
+			{
+				txid: string;
+				vout: number;
+				script: Buffer;
+				value: bigint;
+				height: number;
+				frozen?: string;
+			}[]
+		>;
 		reserveSpliceBitcoin?(
 			reservationId: string,
 			inputs: readonly {

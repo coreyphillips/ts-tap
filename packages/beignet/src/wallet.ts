@@ -783,6 +783,52 @@ export class BeignetWallet implements AnchorWallet {
 		for (const index of inputIndices) psbt.finalizeInput(index);
 		return psbt;
 	}
+	/**
+	 * Every coin of the Bitcoin wallet's last scan, frozen or not (#2151
+	 * T4b1): its outpoint (display order), output script, value and height,
+	 * 0 while unconfirmed. `frozen` is the reservation id when every frozen
+	 * entry of the coin carries one funding tag, as `ownsFeeCoin` reads a
+	 * reservation's coin, and `'other'` for any other frozen entry: an
+	 * anchor's protection, another freezer's tag, or two reservations. A
+	 * conversion cancel chooses the coins it adds from this, so it reads
+	 * the heights and freezes no other member lists. The scan is the last
+	 * one: a coin spent since may still be listed, which the caller checks
+	 * on the chain before it spends one.
+	 */
+	async walletCoins(): Promise<
+		{
+			txid: string;
+			vout: number;
+			script: Buffer;
+			value: bigint;
+			height: number;
+			frozen?: string;
+		}[]
+	> {
+		const frozen = this.wallet.listFrozenUtxos();
+		return this.wallet.listUtxos().map((u) => {
+			const rows = frozen.filter(
+				(f) => f.tx_hash === u.tx_hash && f.tx_pos === u.tx_pos
+			);
+			const tag = rows[0]?.freezeTag;
+			const owner = !rows.length
+				? undefined
+				: typeof tag === 'string' &&
+					  tag.length > FEE_TAG.length &&
+					  tag.startsWith(FEE_TAG) &&
+					  rows.every((f) => f.freezeTag === tag)
+					? tag.slice(FEE_TAG.length)
+					: 'other';
+			return {
+				txid: u.tx_hash,
+				vout: u.tx_pos,
+				script: address.toOutputScript(u.address, this.network),
+				value: BigInt(u.value),
+				height: u.height,
+				...(owner !== undefined && { frozen: owner })
+			};
+		});
+	}
 	/** Reserve exact local Bitcoin inputs and retain their wallet derivations for a splice PSBT. */
 	checkReservedSpliceBitcoin(base64: string): void {
 		this.checkFunding(Psbt.fromBase64(base64, { network: this.network }));

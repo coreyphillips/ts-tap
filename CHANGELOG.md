@@ -7,6 +7,17 @@ published yet; both packages are at 0.0.1 and marked private.
 
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, the host hands the engine
+  `signConversionCancel`, in which the quote giver signs a bitcoin-only
+  cancel of a released candidate that spends its reserved coins, and
+  confirmed wallet coins only when those fall short, back to its own wallet,
+  kept before it answers and never broadcast; `BeignetWallet` gains
+  `walletCoins`, which lists the wallet's coins with their heights and
+  freezes. Neither is for apps yet. A build before this one never reads the
+  `cancel` part, and nothing it runs releases the cancel tag. A downgrade
+  keeps the cancel's added coins frozen until a build with T4b1 or later
+  releases them.
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, the host hands the engine
   `verifyConversionFunding`, which checks the released candidate at its lock
   depth and its proofs and writes nothing, `confirmConversionFunding`, which
   imports the conversion's outcome at its adoption block into the asset

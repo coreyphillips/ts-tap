@@ -405,7 +405,13 @@ export const createAssetLightningHost = <F = unknown>(
 							...args: Parameters<
 								DualConversionHost['retractConversionFunding']
 							>
-						): Promise<void> => conversions.retractConversionFunding(...args)
+						): Promise<void> => conversions.retractConversionFunding(...args),
+						// The cancel (#2151 T4b1): 14 of the engine's 15. Before a
+						// start it answers only a stored cancel, from the store.
+						signConversionCancel: (
+							...args: Parameters<DualConversionHost['signConversionCancel']>
+						): ReturnType<DualConversionHost['signConversionCancel']> =>
+							conversions.signConversionCancel(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice

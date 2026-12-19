@@ -1609,6 +1609,41 @@ attempt it cannot find, nor in restored mode or off regtest: a row its final
 digest already has at that block still takes that row's step, and with no
 row it writes the mark alone.
 
+Over the signed attempt this version also implements the conversion's
+cancel, `signConversionCancel`, still not for apps, and the wallet member it
+chooses coins through, `walletCoins` on `BeignetWallet`: every coin of the
+wallet's last scan with its script, value and height, and the reservation
+that freezes it (`'other'` for any other freeze). Only the quote giver is
+asked, by the operator's cancel or its timeout at a block, while the
+candidate is released and not confirmed. The giver signs a cancel that
+spends all of its reserved coins back to the wallet in one output to its
+own taproot key, with version 2, locktime 0 and no BIP 68 lock. It never
+spends an asset anchor, whose units a bitcoin-only spend would burn, nor
+the shared input, and it never broadcasts: the engine records the answer
+and then broadcasts it. Its fee, priced at the largest weight the signed
+cancel can have, beats the candidate's whole fee and feerate, a recorded
+bump child's, and the engine's target. When the reserved coins fall short,
+in either direction, it adds confirmed, unspent native witness coins of the
+wallet (P2WPKH or P2TR), largest first and at most eight, never an asset
+anchor or a frozen coin, and freezes them before it signs; they stay frozen
+until the conversion's revert or confirm releases them, which a later
+version adds. A giver should keep a confirmed native witness coin apart
+from its conversions and its claim fee coins: without one, a cancel its
+reserved coins cannot pay is refused, and the channel stays released until
+the candidate confirms or a force close. The cancel does not beat a wallet
+spend of the candidate's own bitcoin change, which the engine does not
+count, so the host refuses the cancel while one exists, except an answer
+replayed from the store before `start()`: spend nothing of the candidate
+until the conversion ends. The adapter's `FeeLimits` do not bound the
+cancel; the engine caps its target, and the candidate's fee must be paid to
+get out. The answer is kept before it is returned, and given again while it
+still meets the engine's ask and its added coins are still frozen and
+unspent; otherwise it is signed again, since the engine never broadcasts an
+answer it did not record. Before `start()` only a kept answer is given: a
+timeout cancel asked then with none is `NotReady`, which ends the engine's
+automatic cancel for the process, while the operator's cancel works after
+the start. An abandon releases the cancel's coins with the attempt's.
+
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
 withdrawal's sats, and the whole funding fee at the agreed feerate, within
