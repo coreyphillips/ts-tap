@@ -873,7 +873,8 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 			],
 			[
 				'lightning-dual-funding.ts',
-				['era = claimEra(', 'const era = claimEra(']
+				// And the HTLC claim's (#2151 T5b3), in its own form below.
+				['? claimEra(', 'era = claimEra(', 'const era = claimEra(']
 			]
 		] as const) {
 			assert.equal(
@@ -895,6 +896,12 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 				/claimEra\(\s*storeRows\(this\.store\),\s*storeKeys\(this\.store\),\s*channelId,\s*fundingPoint\s*\)/g
 			)?.length,
 			2
+		);
+		assert.equal(
+			source('lightning-dual-funding.ts').match(
+				/claimEra\(\s*storeRows\(this\.store\),\s*storeKeys\(this\.store\),\s*ctx\.candidate\.channelId,\s*scope\.fundingTxid \+ ':' \+ scope\.fundingOutputIndex\s*\)/g
+			)?.length,
+			1
 		);
 	});
 });

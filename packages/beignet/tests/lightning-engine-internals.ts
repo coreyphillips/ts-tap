@@ -241,6 +241,57 @@ export interface Internals {
 		}[];
 		assetSpliceRecoveryType: string;
 	};
+	/**
+	 * The engine's seed rules (#2151 T5b3, E12 to E14a): the record writer's
+	 * asset seed digest and its verify (`storage/final-channel-type.js`),
+	 * the asset update history's seed state, its seed height and a splice's
+	 * prior (`storage/asset-update-history.js`), the ledger's add check
+	 * (`channel/asset-splice-update-ledger.js`), and the revoke_and_ack
+	 * codec a seed's revocations are (`message/channel-commitment.js`):
+	 * undefined on an engine without them.
+	 */
+	seed?: {
+		finalAssetSeedDigest(
+			channelId: string,
+			isInitiator: boolean,
+			input: unknown
+		): string;
+		verifyFinalChannelTypeSeed(
+			channelId: string,
+			input: unknown,
+			ctx: unknown
+		): void;
+		assetUpdateHistory(
+			store: object,
+			id: string
+		): {
+			states: Map<
+				bigint,
+				{
+					height: string;
+					digest: string;
+					nextLocalId: string;
+					nextPeerId: string;
+				}
+			>;
+			seedHeight?: bigint;
+		};
+		spliceBoundDigest(
+			seedHeight: bigint | undefined,
+			state: { height: string; digest: string } | undefined
+		): string | undefined;
+		currentAssetSeedHeight(store: object, id: string): bigint | undefined;
+		applyAssetChanges(
+			changes: readonly unknown[],
+			previous: unknown,
+			sources: unknown[],
+			candidate: unknown,
+			terms: unknown,
+			limits: unknown,
+			block: number
+		): { next: { local: bigint; peer: bigint } };
+		encodeRevokeAndAckMessage(message: Record<string, unknown>): Buffer;
+	};
 	/** The engine's splice_init and splice_ack codec: undefined on an engine without it. */
 	spliceMessages?: {
 		encodeSpliceMessage(message: Record<string, unknown>): Buffer;
@@ -382,6 +433,25 @@ export const internals = (): Internals | undefined => {
 		const assetOpening = optional<{ ASSET_SPLICE_RECOVERY_TYPE_HEX?: string }>(
 			'features/asset-opening.js'
 		);
+		// Each in its own try, as above (#2151 T5b3, E12 to E14a).
+		const channelType = optional<
+			Pick<
+				NonNullable<Internals['seed']>,
+				'finalAssetSeedDigest' | 'verifyFinalChannelTypeSeed'
+			>
+		>('storage/final-channel-type.js');
+		const history = optional<
+			Pick<
+				NonNullable<Internals['seed']>,
+				'assetUpdateHistory' | 'spliceBoundDigest' | 'currentAssetSeedHeight'
+			>
+		>('storage/asset-update-history.js');
+		const ledger = optional<
+			Pick<NonNullable<Internals['seed']>, 'applyAssetChanges'>
+		>('channel/asset-splice-update-ledger.js');
+		const commitmentMessages = optional<
+			Pick<NonNullable<Internals['seed']>, 'encodeRevokeAndAckMessage'>
+		>('message/channel-commitment.js');
 		const branchReaders = optional<{
 			registerFinalBranchReaders?: NonNullable<
 				Internals['cancel']
@@ -505,6 +575,26 @@ export const internals = (): Internals | undefined => {
 							matchedAssetPayoutViews: views.matchedAssetPayoutViews,
 							assetSpliceRecoveryType:
 								assetOpening.ASSET_SPLICE_RECOVERY_TYPE_HEX
+						}
+					: undefined,
+			seed:
+				typeof channelType?.finalAssetSeedDigest === 'function' &&
+				typeof channelType.verifyFinalChannelTypeSeed === 'function' &&
+				typeof history?.assetUpdateHistory === 'function' &&
+				typeof history.spliceBoundDigest === 'function' &&
+				typeof history.currentAssetSeedHeight === 'function' &&
+				typeof ledger?.applyAssetChanges === 'function' &&
+				typeof commitmentMessages?.encodeRevokeAndAckMessage === 'function'
+					? {
+							finalAssetSeedDigest: channelType.finalAssetSeedDigest,
+							verifyFinalChannelTypeSeed:
+								channelType.verifyFinalChannelTypeSeed,
+							assetUpdateHistory: history.assetUpdateHistory,
+							spliceBoundDigest: history.spliceBoundDigest,
+							currentAssetSeedHeight: history.currentAssetSeedHeight,
+							applyAssetChanges: ledger.applyAssetChanges,
+							encodeRevokeAndAckMessage:
+								commitmentMessages.encodeRevokeAndAckMessage
 						}
 					: undefined,
 			cancel:
