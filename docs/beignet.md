@@ -1323,7 +1323,10 @@ funded them, the record of each close seen, and what rebuilds the asset
 change of a signed funding transaction. It leaves out funding flows,
 quotes, invoices and payment records.
 `restoreAssetLightningBackup(store, backup)` writes them into a store that
-holds no Lightning rows, and refuses any other. A wallet restored this way
+holds no Lightning rows but those an abandon or a revert the engine told
+before the service started writes (an abandoned attempt, its release, a
+revert and its marker), which it keeps as they are, and refuses any other.
+A wallet restored this way
 knows its channels and lists them as not held by the engine. It can finish
 bringing home the assets of a cooperative close that was on record when the
 backup was made. It cannot run, close or sign for a channel, and it cannot
@@ -1523,8 +1526,10 @@ that layout, which verifies the histories with the start's
 proposed while the giver's units are still reserved, and gives its consent,
 authorizations and unsigned transaction once each, the same again if asked
 again. The engine converts a channel only for a host with every conversion
-member, so with the option on the node runs as without it. It is not for
-apps yet: payments over a converted channel need a later version.
+member, and with the option on this version hands it all fifteen, so the
+engine converts for it (what that turns on is below). The option is regtest
+only, and not for apps yet: payments and claims over a converted channel
+need a later version.
 
 Over that frozen funding this version also implements the conversion's
 exits: `signConversionExits`, `verifyConversionExits` and
@@ -1646,10 +1651,11 @@ timeout cancel asked then with none is `NotReady`, which ends the engine's
 automatic cancel for the process, while the operator's cancel works after
 the start. An abandon releases the cancel's coins with the attempt's.
 
-This version also builds the conversion's revert, `revertConversionFunding`,
-and does not hand it to the engine yet: the engine converts only for a host
-with all fifteen members, so bit 463 stays off until the change that hands
-it. The engine tells a revert when a released conversion ends without
+This version also implements the conversion's revert,
+`revertConversionFunding`, the fifteenth member, and hands it to the engine
+with the option on, answered before `start()` too, as abandon is. With it the
+host is complete, and the engine converts for it and advertises bit 463
+(below). The engine tells a revert when a released conversion ends without
 adopting, by a conflict of one of its inputs, a close of its parent, or a
 stuck verdict after a reconcile, and tells it again at every start until an
 answer resolves, before `start()` too. The host answers from its store alone
@@ -1728,6 +1734,39 @@ a commitment spends six deep with no input conflict writes neither of the
 engine's end rows (beignet#2278), so its reservations stay held: the giver's
 coins and, without a confirm, its units and the cancel's coins.
 
+With the option on, the host hands the engine all fifteen of its conversion
+members, and the engine converts channels for it. A node whose wallet is of
+generation 6, which the engine allows on regtest only, advertises bit 463,
+the conversion's optional feature bit, in its init; a node of generation 5
+advertises nothing new and converts nothing. Such a node opens and accepts
+plain final channels with a peer of generation 6 that advertises the bit
+too, offers `startConversion` and answers a peer's conversion terms. Its
+`cancelConversion` works, while `bumpConversion` refuses ("Asset conversion
+host cannot bump a conversion"). It calls the lock members, and the quote
+giver's timeout cancels a released candidate at each block; a timeout cancel
+asked before `start()` with no kept answer is `NotReady`, which ends the
+engine's automatic cancel for the rest of the process, so a daemon that sees
+a block before the service starts runs without it. Every start tells the
+abandons, the dropped attempts and the reverts the engine recorded, and the
+engine broadcasts a released candidate again until it confirms, and sends
+`splice_conflict` to its peers.
+
+What an app then sees: the service's `quoteConversion`, `startConversion`
+and `conversionStatus` reach real conversions; a channel's conversion is
+listed in states beyond `pending` and `withdrawn`; the engine's
+`CHANNEL_ERROR` texts come, and a channel it holds is listed `ERRORED`;
+payments, splices and the cooperative close of a channel are refused while
+its conversion holds it quiet or its candidate is released; and the init
+carries bit 463. After an adoption the host does not follow the channel's
+new type: payments over the converted channel, and the claims of its asset
+outputs after a close, need a later version. The restore also takes a store
+holding only the conversion rows an abandon or a revert wrote before the
+service started (above). The option is regtest only, and not for apps yet:
+payments and claims over a converted channel need a later version. Not
+covered yet either is how an app's Bitcoin wallet reaches a convertible
+channel: a plain final channel opened just in time, a migration of existing
+wallets, and final wallets on mainnet.
+
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
 withdrawal's sats, and the whole funding fee at the agreed feerate, within
@@ -1796,10 +1835,11 @@ the channel's funding output whose proofs would pass 4 MiB ("Asset
 conversion proofs would exceed the 4 MiB limit"). The engine's
 own refusal of a start is `ERR_BEIGNET_LN_CONVERSION_REFUSED` with its
 text, and its "Asset conversion host declined the terms" says this
-wallet's reason instead when the decline was this start's. Until the
-engine converts for this host it refuses every start ("Asset conversion is
-not offered by this node"). It is not for apps yet: payments over a
-converted channel need a later version.
+wallet's reason instead when the decline was this start's. A node whose
+wallet is not of generation 6 converts nothing, and the engine refuses every
+start there ("Asset conversion is not offered by this node"). It is regtest
+only, and not for apps yet: payments and claims over a converted channel
+need a later version.
 
 ### An invoice paid in parts
 
@@ -2294,9 +2334,10 @@ if (selectedId) {
   pays its own way, a smaller one only where it pays nearly a unit more
   than its units are worth.
 - With `dualFunding.assetConversion` on (regtest only, and not for apps
-  yet: payments over a converted channel need a later version), a started
-  primary also gives conversion quotes (beignet#2151): an RFQ quote whose
-  request carries the odd TLV 65,537 with the channel and the funding's
+  yet: payments and claims over a converted channel need a later
+  version), a started primary also gives conversion quotes (beignet#2151):
+  an RFQ quote whose request carries the odd TLV 65,537 with the channel
+  and the funding's
   feerate, for an asset ID of a policy entry by its ID or its group. To an
   asset (a buy quote) it is priced at the bid and fills the most units the
   channel's capacity buys; to bitcoin (a sell quote) at the ask and fills

@@ -5,6 +5,19 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, on regtest only, the host hands the
+  engine its fifteenth member, `revertConversionFunding`, so a generation 6
+  node advertises bit 463 and converts channels with a peer that does; it is
+  not for apps yet: payments and claims over a converted channel need a
+  later version; the restore also takes a store holding only the conversion
+  rows answered before a start. A build before this one hands fourteen
+  members and advertises no bit 463, so it starts no conversion. One
+  released when it starts gets no lock, cancel or revert answer from it: it
+  is never adopted there, an end the engine records is told to the host only
+  when this build or a later one starts again, and until then the quote
+  giver's coins and units stay reserved. The rows this one wrote stay for
+  that build.
 - Asset Lightning, conversion splice (beignet#2151): the conversion host
   settles a conflict revert whose candidate confirms after it, past the
   larger of its lock depth and six blocks: from `resume()`, cued by the

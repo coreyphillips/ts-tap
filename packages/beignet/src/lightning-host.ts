@@ -345,8 +345,9 @@ export const createAssetLightningHost = <F = unknown>(
 							round: Parameters<DualFundingWallet['checkAssetUpdate']>[0]
 						): void => running().checkAssetUpdate(round)
 					}),
-					// Only the members this version implements: with every one
-					// the engine would convert and advertise bit 463.
+					// All fifteen of the engine's conversion members (#2151 T4b4,
+					// contract v1.2): with them it converts, and sets bit 463
+					// itself at generation 6, whose wallets are regtest only.
 					...(conversions && {
 						assetConversionVersion: 1 as const,
 						conversionFeerateMarginPerKw: conversions.policy.feerateMarginPerKw,
@@ -411,7 +412,17 @@ export const createAssetLightningHost = <F = unknown>(
 						signConversionCancel: (
 							...args: Parameters<DualConversionHost['signConversionCancel']>
 						): ReturnType<DualConversionHost['signConversionCancel']> =>
-							conversions.signConversionCancel(...args)
+							conversions.signConversionCancel(...args),
+						// The revert (#2151 T4b4): the fifteenth. Not through
+						// running(), as abandon is not: the engine tells a revert
+						// from its told pass, which runs before start() in a
+						// daemon, and asks again only at the next process's pass,
+						// which does too. A NotReady would leave the revert untold
+						// for good, and the giver's coins and units reserved. It
+						// answers from the store alone until a wallet is attached.
+						revertConversionFunding: (
+							...args: Parameters<DualConversionHost['revertConversionFunding']>
+						): Promise<void> => conversions.revertConversionFunding(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice
