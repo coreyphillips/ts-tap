@@ -2290,7 +2290,6 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 			'lightning-dual-conversion-store.ts',
 			'lightning-dual-conversion.ts'
 		]);
-		// The gate is every current-era site's entry.
 		// The gate is every current-era splice site's entry; the update state
 		// reads the payment era (#2151 T5b3).
 		expect(callers(/\bassetEra\(/)).to.deep.equal([

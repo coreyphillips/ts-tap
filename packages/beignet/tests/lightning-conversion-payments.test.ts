@@ -2823,7 +2823,7 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 			expect(claims).to.equal(24);
 		});
 
-		it("a claim names another era's funding or a state below the seed: refused, below the seed before any receipt is read", async () => {
+		it("a claim names another era's funding or a state below the seed: refused, below the seed before any receipt is read; above the seed the era's candidate rule stands", async () => {
 			for (const w of await claimsOf())
 				for (const s of w.pair) {
 					const rows = rowsAt(w, s);
@@ -2880,6 +2880,27 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 						}),
 						`${w.name} ${s.name}`
 					).to.deep.equal(throws(T.round));
+					// Above the seed the era's candidate rule stands, as at the seed:
+					// this side's opener role, and where this device holds an
+					// opening, the opening's own funding.
+					expect(
+						await claimed(s, {
+							...ctx,
+							candidate: {
+								...ctx.candidate,
+								isInitiator: !ctx.candidate.isInitiator
+							}
+						}),
+						`${w.name} ${s.name} another role`
+					).to.deep.equal(throws(T.candidate));
+					if (opened)
+						expect(
+							await claimed(s, {
+								...ctx,
+								candidate: { ...ctx.candidate, fundingTxHex: PLAIN_OPENING }
+							}),
+							`${w.name} ${s.name} another opening`
+						).to.deep.equal(throws(T.candidate));
 				}
 		});
 
@@ -3006,18 +3027,88 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 			expect(ran, 'the world never reached its child').to.equal(true);
 		});
 
-		it("a real claim above the seed on a channel opened plain: holder local and remote each signed, published through the engine's receipt gate and imported by its receipt against the era's locator", async function () {
+		it("a real claim above the seed in both role worlds and on asset, plain, asset: holder local and remote on the secured receipt, holder remote on the peer copy in flight, and a penalty on the peer's commitment, each signed, published through the engine's receipt gate and imported by its receipt against the era's locator", async function () {
 			const engine = enginePayouts();
 			if (!engine) return this.skip();
-			const w = (await claimsOf())[0];
+			const claimSeats = (await claimsOf()).flatMap((w) =>
+				w.pair.map((s) => ({ w, s }))
+			);
 			let signed = 0;
-			for (const s of w.pair) {
+			for (const { w, s } of claimSeats) {
 				const rows = rowsAt(w, s);
 				const x = partsOf(rows, s.attempt);
 				const round = w.s3.rounds[s.me];
 				const secured = securedOf(s, round);
-				for (const holder of ['local', 'remote'] as const) {
-					const ctx = roundClaim(s, rows, secured, round, holder);
+				// The peer's commitment of s4, which this device kept before
+				// signing it and has not secured: the peer can publish it first.
+				const inFlight = w.s4.rounds[s.me];
+				const copy = peerCopyOf(s, inFlight);
+				// The penalty's remedy key, from the update world's own secrets:
+				// this side's revocation basepoint and the peer's point at the
+				// round's state (BOLT 3), tweaked per funding, state and issuance.
+				const peer = round.members[0].remote;
+				const at = 70 + (1 - s.me) + 2 * Number(round.stateNumber);
+				expect(pub(at), s.name).to.deep.equal(peer.point);
+				const order = BigInt(
+					'0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141'
+				);
+				const scalar = (raw: Buffer): bigint => BigInt('0x' + hex(raw));
+				const basepoint = pub(55 + s.me);
+				const revocation = Buffer.from(
+					(
+						(scalar(secret(55 + s.me)) *
+							scalar(encoding.sha256(Buffer.concat([basepoint, peer.point]))) +
+							scalar(secret(at)) *
+								scalar(
+									encoding.sha256(Buffer.concat([peer.point, basepoint]))
+								)) %
+						order
+					)
+						.toString(16)
+						.padStart(64, '0'),
+					'hex'
+				);
+				expect(
+					Buffer.from(ecc.pointFromScalar(revocation, true)!),
+					s.name
+				).to.deep.equal(peer.keys.revocationPubkey);
+				const [fundingTxid, fundingIndex] = x.outpoint.split(':');
+				const remedy = (assetId: string): Buffer => {
+					const index = Buffer.alloc(4),
+						height = Buffer.alloc(8);
+					index.writeUInt32BE(Number(fundingIndex));
+					height.writeBigUInt64BE(round.stateNumber);
+					return Buffer.from(
+						ecc.privateAdd(
+							revocation,
+							encoding.taggedHash(
+								'Beignet/AssetPayoutRevocation/v1',
+								Buffer.concat([
+									peer.keys.revocationPubkey,
+									unhex(s.channelId),
+									unhex(fundingTxid),
+									index,
+									height,
+									unhex(assetId)
+								])
+							)
+						)!
+					);
+				};
+				for (const [holder, ctx] of [
+					['local', roundClaim(s, rows, secured, round, 'local')],
+					['remote', roundClaim(s, rows, secured, round, 'remote')],
+					['remote in flight', roundClaim(s, rows, copy, inFlight, 'remote')],
+					[
+						'a penalty',
+						roundClaim(s, rows, secured, round, 'remote', true, {
+							revocation: {
+								signVirtual: (assetId: string, digest: Buffer): Buffer =>
+									Buffer.from(ecc.signSchnorr(digest, remedy(assetId)))
+							}
+						})
+					]
+				] as const) {
 					const env = s.x.env;
 					await env.wallet.broadcast(proof.decodeTx(ctx.parent.toBuffer()));
 					const chain = s.p.s.wallet.chain as unknown as {
@@ -3131,7 +3222,7 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 					}
 				}
 			}
-			expect(signed).to.equal(4);
+			expect(signed).to.equal(24);
 		});
 
 		it("an HTLC over the era is claimed end to end on a channel opened plain: the taker's offered HTLC through its presigned second-level timeout and its received one through the second-level success, each then the child's delayed output, published through the engine's receipt gate, its proof verified to the minted issuance and imported by its receipt", async function () {

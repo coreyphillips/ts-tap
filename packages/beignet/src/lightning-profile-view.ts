@@ -297,10 +297,13 @@ const conversionFundings = (
  * Undefined when the store holds no asset era of the channel. A read that
  * fails (a reorganisation being reconciled, a funding with no receipt at
  * the head, a store fault) gives `unreadable`, with the fundings read so
- * far, and the fault goes to `onError`. The era is the channel's current
- * one, a conversion's included (#2151 T5b1), unless `era` names another:
- * only the conversion's own ledger names the opening's (`openingEra`),
- * called inside this read so a fault of it reads unreadable too.
+ * far, and the fault goes to `onError`. A conversion era whose seed
+ * mismatch row stands (#2151 T5b3) reads `unreadable` with no report,
+ * which the round that found the mismatch made once. The era is the
+ * channel's current one, a conversion's included (#2151 T5b1), unless
+ * `era` names another: only the conversion's own ledger names the
+ * opening's (`openingEra`), called inside this read so a fault of it reads
+ * unreadable too.
  */
 export const readProfileChannel = (
 	store: lightning.LightningStore,

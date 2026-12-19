@@ -472,8 +472,8 @@ export interface AssetChannelView {
 	/**
 	 * A channel of the profile converted to an asset (`AssetProfileChannelView`'s
 	 * `converted`): its funding, group, decimals and assets are its current
-	 * era's, and its payment balances are 0, since no payment takes its
-	 * units before a later version.
+	 * era's, and payments take its units as any channel's (#2151 T5b3), so
+	 * its payment balances are its view's, and 0 only while it is `held`.
 	 */
 	converted?: true;
 	/**
