@@ -235,7 +235,10 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 		minimumDepth: 3,
 		inputs: []
 	});
-	/** A claim on an updated or a spliced commitment of the channel. */
+	/**
+	 * A claim on an updated or a spliced commitment of the channel, on the
+	 * opening's own funding: a claim's era is its funding's (#2151 T5b2).
+	 */
 	const payout = (branch: 'update' | 'splice'): IAssetOpeningPayout =>
 		({
 			walletGeneration: 4,
@@ -246,7 +249,10 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 						update: {
 							roundDigest: 'aa'.repeat(32),
 							stateNumber: '1',
-							fundingTxid: 'bb'.repeat(32),
+							fundingTxid: proof
+								.txid(opened.result.transaction)
+								.reverse()
+								.toString('hex'),
 							fundingOutputIndex: 0
 						}
 					}
@@ -255,7 +261,10 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 							finalDigest: 'cc'.repeat(32),
 							stateNumber: '0',
 							generation: 'candidate',
-							fundingTxid: 'bb'.repeat(32),
+							fundingTxid: proof
+								.txid(opened.result.transaction)
+								.reverse()
+								.toString('hex'),
 							fundingOutputIndex: 0
 						}
 					})
@@ -426,13 +435,14 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 			assert.equal(era.issuanceFiles(), undefined);
 		});
 
-		it("E5: the era over a transaction is the store's, the claim era is the era, and the opening and its channels are read by name", async () => {
+		it("E5: the era over a transaction is the store's, the claim era of the opening's funding is the era (#2151 T5b2), and the opening and its channels are read by name", async () => {
 			const {
 				assetEra,
 				claimEra,
 				openingAttempt,
 				openingChannels,
 				readAssetEra,
+				storeKeys,
 				storeRows
 			} = await reader();
 			const d = await device();
@@ -444,11 +454,16 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 				),
 				full
 			);
+			const own = point(opened.oldOutpoint);
+			const claim = (channelId: string, at: string): AssetEra | undefined =>
+				claimEra(storeRows(d.store), storeKeys(d.store), channelId, at);
 			assert.deepEqual(
-				members(claimEra(storeRows(d.store), opened.attempt)),
+				members(claim(opened.attempt, own)),
 				members(readAssetEra(storeRows(d.store), opened.attempt))
 			);
-			assert.equal(claimEra(storeRows(d.store), 'cd'.repeat(32)), undefined);
+			// A funding of no era, and a channel of none, give none.
+			assert.equal(claim(opened.attempt, 'bb'.repeat(32) + ':0'), undefined);
+			assert.equal(claim('cd'.repeat(32), own), undefined);
 			assert.equal(
 				openingAttempt(storeRows(d.store), opened.attempt),
 				opened.attempt
@@ -702,9 +717,14 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 			for (const generation of [4, 5] as const) {
 				const d = await device(generation);
 				const expected = locator(d, generation);
+				// A claim's locator, by the opening's own funding (#2151 T5b2).
 				assert.deepEqual(
 					d.store.transaction((tx) =>
-						originalDualRecoveryLocator(tx, opened.attempt)
+						originalDualRecoveryLocator(
+							tx,
+							opened.attempt,
+							point(opened.oldOutpoint)
+						)
 					),
 					expected
 				);
@@ -723,7 +743,11 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 			const none = await device(5, 'pointer');
 			assert.equal(
 				none.store.transaction((tx) =>
-					originalDualRecoveryLocator(tx, opened.attempt)
+					originalDualRecoveryLocator(
+						tx,
+						opened.attempt,
+						point(opened.oldOutpoint)
+					)
 				),
 				undefined
 			);
@@ -839,16 +863,38 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 				.map((line) => line.trim()),
 			["keep(this.store, 'channel/' + ctx.candidate.channelId, unhex(id, 32));"]
 		);
+		// The claim era by each claim's funding (#2151 T5b2): the update and
+		// splice branches with the claimed commitment's, the locator with the
+		// one its member names.
 		for (const [file, claims] of [
-			['lightning-dual-backup.ts', 1],
-			['lightning-dual-funding.ts', 2]
+			[
+				'lightning-dual-backup.ts',
+				[': claimEra(rows, (prefix) => tx.keys(prefix), channelId, claimed);']
+			],
+			[
+				'lightning-dual-funding.ts',
+				['era = claimEra(', 'const era = claimEra(']
+			]
 		] as const) {
 			assert.equal(
 				source(file).match(/\b(?:assetEra|readAssetEra)\(/g),
 				null,
 				file
 			);
-			assert.equal(source(file).match(/\bclaimEra\(/g)?.length, claims, file);
+			assert.deepEqual(
+				source(file)
+					.split('\n')
+					.filter((line) => /\bclaimEra\(/.test(line))
+					.map((line) => line.trim()),
+				claims,
+				file
+			);
 		}
+		assert.equal(
+			source('lightning-dual-funding.ts').match(
+				/claimEra\(\s*storeRows\(this\.store\),\s*storeKeys\(this\.store\),\s*channelId,\s*fundingPoint\s*\)/g
+			)?.length,
+			2
+		);
 	});
 });
