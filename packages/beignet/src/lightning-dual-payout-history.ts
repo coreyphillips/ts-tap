@@ -58,6 +58,21 @@ export function canonicalFundingPath(
 	);
 }
 
+/**
+ * The funding a payout was built for, by its funding lineage (#2151
+ * T5b2): the last edge's funding outpoint, or undefined with no edge. Each
+ * claim refuses a lineage that does not end at the funding it claims, so a
+ * record's or a receipt's tail is its claim's funding, which names its era.
+ */
+export const lineageFunding = (
+	lineage: readonly WalletFundingHop[] | undefined
+): string | undefined => {
+	if (lineage === undefined) return undefined;
+	if (!Array.isArray(lineage)) throw Error('Invalid recovery funding path');
+	const tail = lineage[lineage.length - 1];
+	return tail && tail.fundingTxid + ':' + tail.fundingOutputIndex;
+};
+
 /** Verify only the exact splice path authorized by the original engine's receipt journal. */
 export async function fundingDescendsFrom(
 	wallet: AssetLightningWallet,

@@ -871,8 +871,18 @@ const claims = async (
 	try {
 		return {
 			recover: await outcome(() => wallet.recoverOutput(updatePayout(d, rows))),
+			// A claim's locator by the opening's own funding (#2151 T5b2), none
+			// on a channel opened plain.
 			locator: syncOutcome(() =>
-				store.transaction((tx) => originalDualRecoveryLocator(tx, d.channelId))
+				store.transaction((tx) =>
+					originalDualRecoveryLocator(
+						tx,
+						d.channelId,
+						rows[POINTER + d.channelId] === undefined
+							? undefined
+							: openingOutpoint(rows, d.channelId)
+					)
+				)
 			),
 			backup: syncOutcome(() => assetLightningBackup(store).rows)
 		};

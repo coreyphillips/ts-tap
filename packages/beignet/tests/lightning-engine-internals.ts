@@ -211,6 +211,36 @@ export interface Internals {
 			readers: Record<string, unknown>
 		): void;
 	};
+	/**
+	 * The engine's match of an observed commitment to its asset claim views
+	 * (`chain/asset-splice-output-view.js`), by its branch, and the asset
+	 * splice recovery type an asset branch's commitments run (#2151 T5b2,
+	 * E15): undefined on an engine without them.
+	 */
+	claims?: {
+		matchedAssetPayoutViews(
+			storage: object,
+			id: string,
+			parent: unknown,
+			branch?: Record<string, unknown>
+		): {
+			revoked?: Buffer;
+			view: {
+				outputMap: { toLocal?: number; toRemote?: number };
+				keys: { revocationPubkey: Buffer };
+				toSelfDelay: number;
+			};
+			holder: 'local' | 'remote';
+			state: bigint;
+			fundingProofs: string;
+			exitProofs: string;
+			splice?: Record<string, unknown>;
+			update?: Record<string, unknown>;
+			lineage?: Record<string, unknown>[];
+			conversion?: true;
+		}[];
+		assetSpliceRecoveryType: string;
+	};
 	/** The engine's splice_init and splice_ack codec: undefined on an engine without it. */
 	spliceMessages?: {
 		encodeSpliceMessage(message: Record<string, unknown>): Buffer;
@@ -343,6 +373,15 @@ export const internals = (): Internals | undefined => {
 				Internals['cancel']
 			>['AssetConversionTransport'];
 		}>('channel/asset-conversion-transport.js');
+		// Each in its own try, as above (#2151 T5b2, E15).
+		const views = optional<{
+			matchedAssetPayoutViews?: NonNullable<
+				Internals['claims']
+			>['matchedAssetPayoutViews'];
+		}>('chain/asset-splice-output-view.js');
+		const assetOpening = optional<{ ASSET_SPLICE_RECOVERY_TYPE_HEX?: string }>(
+			'features/asset-opening.js'
+		);
 		const branchReaders = optional<{
 			registerFinalBranchReaders?: NonNullable<
 				Internals['cancel']
@@ -457,6 +496,15 @@ export const internals = (): Internals | undefined => {
 					? {
 							ConversionLockCoordinator: coordinator.ConversionLockCoordinator,
 							AssetSpliceLock: spliceLock.AssetSpliceLock
+						}
+					: undefined,
+			claims:
+				typeof views?.matchedAssetPayoutViews === 'function' &&
+				typeof assetOpening?.ASSET_SPLICE_RECOVERY_TYPE_HEX === 'string'
+					? {
+							matchedAssetPayoutViews: views.matchedAssetPayoutViews,
+							assetSpliceRecoveryType:
+								assetOpening.ASSET_SPLICE_RECOVERY_TYPE_HEX
 						}
 					: undefined,
 			cancel:

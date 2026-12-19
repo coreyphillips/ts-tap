@@ -21,7 +21,10 @@ import {
 	readPayoutReceipt,
 	verifyPayoutReceipt
 } from './lightning-dual-payout-receipt';
-import { confirmedPayoutHistories } from './lightning-dual-payout-history';
+import {
+	confirmedPayoutHistories,
+	lineageFunding
+} from './lightning-dual-payout-history';
 import { delayedAssetPayout } from './lightning-dual-revocation';
 import type { DualRecoveryLocator } from './lightning-dual-backup';
 import { recoverHtlcPayout } from './lightning-dual-htlc-payout';
@@ -42,7 +45,7 @@ export interface WalletPayoutFunding {
 	minimumDepth: number;
 	proofAttempt: string;
 }
-type PayoutOwner = Pick<
+export type PayoutOwner = Pick<
 	LocalPlan,
 	'channelId' | 'payout' | 'walletGeneration'
 > & {
@@ -183,6 +186,37 @@ export class PayoutWallet {
 			return await task;
 		} finally {
 			if (this.signing.get(key) === task) this.signing.delete(key);
+		}
+	}
+
+	/**
+	 * The funding the record `outputRecoveryReceipt` answers for was built
+	 * for (#2151 T5b2), read before its receipt gate, at the key that
+	 * member reads: its lineage's tail, or undefined with no record, no
+	 * lineage, or a payout or record that member itself refuses after the
+	 * gate. Undefined is the opening's funding, so such a member keeps its
+	 * answer and its text. A storage error is thrown.
+	 */
+	recordFunding(
+		channelId: string,
+		parentTxid: string,
+		outputIndex: number,
+		payout: Transaction
+	): string | undefined {
+		let base: string;
+		try {
+			base = payoutReceiptKey(channelId, parentTxid, outputIndex, payout);
+		} catch {
+			return undefined;
+		}
+		const raw = this.store.transaction((tx) =>
+			tx.get(recordKey(tx, base, payout))
+		);
+		if (raw === undefined) return undefined;
+		try {
+			return lineageFunding(decode(raw).fundingLineage);
+		} catch {
+			return undefined;
 		}
 	}
 

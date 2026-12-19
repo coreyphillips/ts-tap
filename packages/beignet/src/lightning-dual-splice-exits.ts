@@ -8,6 +8,7 @@ import {
 	type IOpeningView
 } from './lightning-engine';
 import type { AssetLightningWallet } from './lightning-service';
+import { storeRows } from './lightning-asset-era';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
 	bytes,
@@ -26,6 +27,7 @@ import {
 	type WalletExitInputs
 } from './lightning-dual-exits';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
+import { spliceExitsAt } from './lightning-dual-splice-store';
 import {
 	checkCurrent,
 	localSplice,
@@ -623,33 +625,17 @@ export async function retainWalletSpliceExits(
 	);
 	return receipt;
 }
+/**
+ * A retained splice receipt by its final digest, over the store, a row a
+ * transaction: `spliceExitsAt`'s parse (#2151 T5b2), so this loader and
+ * the claim era's scan of a channel's receipts read a receipt alike.
+ */
 export function loadWalletSpliceExits(
 	store: lightning.LightningStore,
 	channelId: string,
 	finalDigest: string
 ): WalletSpliceExitReceipt {
-	unhex(channelId, 32);
-	unhex(finalDigest, 32);
-	const pointer = spliceEvidence(
-		store,
-		'exits/' + channelId + '/' + finalDigest
-	);
-	if (!pointer) throw Error('No retained splice commitments');
-	const source = spliceEvidence(store, spliceKey(unbytes(pointer)) + 'exits');
-	if (!source) throw Error('Missing retained splice commitments');
-	const result = JSON.parse(
-		unbytes(source).toString('utf8')
-	) as WalletSpliceExitReceipt;
-	if (
-		result.channelId !== channelId ||
-		result.finalDigest !== finalDigest ||
-		!Number.isSafeInteger(result.minimumDepth) ||
-		result.minimumDepth < 1 ||
-		result.minimumDepth > 6 ||
-		result.minimumDepth !== result.candidate.minimumDepth
-	)
-		throw Error('Retained splice exit identity differs');
-	return result;
+	return spliceExitsAt(storeRows(store), channelId, finalDigest);
 }
 
 /** Rebuild the four retained Bitcoin commitments from the original verified virtual shares before funding release. */
