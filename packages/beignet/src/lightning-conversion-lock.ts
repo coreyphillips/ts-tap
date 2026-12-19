@@ -542,9 +542,10 @@ const importedFiles = (
  * The checks verify and confirm share (section 4 steps 2 to 5): the
  * candidate buried at the binding's depth in the context's block, with its
  * merkle proof; to bitcoin the parent's joint records; the files; then the
- * lock in `mode` again. Confirm runs them under `'adopt'` only (M1).
- * Nothing awaits between their last lock check and what the caller does
- * next, so for confirm it is the check right before the stage commit.
+ * lock in `mode` again, which for verify is its step 6. Confirm runs them
+ * under `'adopt'` only (M1), and checks the lock once more before its stage
+ * commit: the turn in which its `await` of this function resumes may run
+ * another observation first.
  */
 export async function conversionFundingChecks(
 	wallet: AssetLightningWallet,
@@ -694,11 +695,13 @@ export async function confirmConversionLock(
 			!wallet.stores.suspendAssetOutputs
 		)
 			no(L.storage);
-		// 2. The shared checks, ending with the lock check right before 3.
+		// 2. The shared checks, ending with a lock check.
 		const checked = await conversionFundingChecks(wallet, s, c, 'adopt');
 		const made = checked.imports.map((i) => i.record);
 		// 3. Staged once, and kept on a repeat, which must have made the same
-		// records: step 4 writes the staged ones.
+		// records: step 4 writes the staged ones. The lock right before the
+		// commit, with no turn between them.
+		conversionLock(c, 'adopt');
 		const staged = store.transaction((tx): ConversionDigestRow => {
 			const record = requireLiveConversion(tx, attempt);
 			if (record?.state !== 'signed') no(L.differs);
@@ -833,8 +836,14 @@ export async function retractConversionLock(
 		const mark = (next: ConversionDigestRow): void =>
 			store.transaction((tx) => {
 				tx.put(conversionDigestKey(c.finalDigest), conversionJson(next));
-				const head = readConversionEra(tx, c.channelId);
-				if (next.from === 'confirmed' && head?.attempt === attempt)
+				// Only a confirmed row's step marks the era head, so only it
+				// reads one: a head this build cannot read never makes a
+				// mark-only or staged retraction throw, asked again for good.
+				const head =
+					next.from === 'confirmed'
+						? readConversionEra(tx, c.channelId)
+						: undefined;
+				if (head?.attempt === attempt)
 					tx.put(
 						conversionEraKey(c.channelId),
 						conversionJson({ ...head, reconciling: true })

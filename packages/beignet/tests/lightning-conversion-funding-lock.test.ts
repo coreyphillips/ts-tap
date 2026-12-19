@@ -1191,6 +1191,26 @@ describe('verifyConversionFunding, confirmConversionFunding and retractConversio
 			t.tip = x.block.height + x.depth - 2;
 			await refuses(t, 'one short', () => verify(x, t), T.depth);
 			t.tip = undefined;
+			// The block's merkle proof is the taker's only proof of inclusion
+			// here: a chain that names the context's block with the branch of
+			// another tree is refused.
+			const chain = t.s.wallet.chain;
+			const wait = chain.waitForConfirmation;
+			chain.waitForConfirmation = async (
+				candidate,
+				depth
+			): ReturnType<typeof wait> => {
+				const b = await wait(candidate, depth);
+				return {
+					header: b.header,
+					height: b.height,
+					transactions: [w.parent.tx, candidate],
+					txIndex: 1
+				};
+			};
+			await refuses(t, 'another merkle tree', () => verify(x, t), T.depth);
+			chain.waitForConfirmation = wait;
+			await verify(x, t);
 			const final = finalOf(x, t);
 			await withRow(
 				t,
@@ -1948,6 +1968,25 @@ describe('verifyConversionFunding, confirmConversionFunding and retractConversio
 				expect(p.suspended).to.deep.equal([]);
 				expect(p.reads).to.equal(0);
 			}
+			// An era head this build cannot read leaves a mark-only retraction
+			// as it is: only a confirmed row's step marks, and reads, the head.
+			const g = x.giver;
+			const era = eraKey(g.s.ctx.channelId);
+			g.s.store.transaction((tx) => tx.put(era, '{"version":2}'));
+			await retract(x, g, {
+				attempt: Buffer.alloc(32, 0x67),
+				finalDigest: '67'.repeat(32)
+			});
+			expect(JSON.parse(rowOf(g, digestKey('67'.repeat(32))))).to.deep.equal({
+				version: 1,
+				status: 'retracted',
+				from: 'none',
+				blockHash: x.block.hash,
+				blockHeight: x.block.height,
+				imports: [],
+				spends: []
+			});
+			expect(rowOf(g, era)).to.equal('{"version":2}');
 		});
 	});
 

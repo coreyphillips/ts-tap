@@ -1605,7 +1605,9 @@ every start. It quarantines what confirm imported at that block, marks the
 `digest/` row retracted (keeping whether confirm came) and the `era/` head
 `reconciling`, and never deletes a part, a row or a record; the parent's
 joint records and the giver's inputs stay spent. It refuses nothing for an
-attempt it cannot find, and writes the mark alone.
+attempt it cannot find, nor in restored mode or off regtest: a row its final
+digest already has at that block still takes that row's step, and with no
+row it writes the mark alone.
 
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
