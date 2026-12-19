@@ -78,20 +78,20 @@ const PROFILE_UNREADABLE =
 
 /**
  * Whether a payment may take a channel of the profile by `view`: one that
- * reads, of no conversion era and not held (#2151 T5b1, contract v1.2 M3
- * and R1). The view of a converted channel reads, with its era's funding,
- * group and seed units, but no round over a conversion era is checked yet,
- * so a payment that took its units would reach the engine only to fail
- * there: until payments over a converted channel come, its view counts as
- * one that cannot be read, as it did before the view read the era, and a
- * held era's never pays, since the engine holds the channel on its funding.
- * Every reader of the view in the payments and the service asks this, but
- * the listing row, which shows it, and `profileChannel`, which returns it.
+ * reads and is not held (#2151 T5b1, contract v1.2 M3 and R1). A converted
+ * channel's view pays as any other's (#2151 T5b3): its rounds are checked
+ * over its era's funding and seed. A held era's never pays, since the
+ * engine holds the channel on its funding, a hold no `era/` head names
+ * included, and neither does a conversion era whose seed was found to
+ * differ, which reads unreadable. Every reader of the view in the payments
+ * and the service asks this, but the listing row, which shows it, and
+ * `profileChannel`, which returns it.
  */
 export const payableView = (
 	view: AssetProfileChannelView | undefined
 ): view is AssetProfileChannelView =>
-	!!view && !view.unreadable && !view.converted && !view.held;
+	// A converted view is payable, and a held one never (#2151 T5b3).
+	!!view && !view.unreadable && !view.held;
 
 /**
  * The asset records an HTLC of the profile stands for: its allocations
@@ -3365,8 +3365,8 @@ export class AssetPayments {
 		// A channel of the profile carries an asset ID when that is its one
 		// issuance, and a group when its proposals named it: as the overlay
 		// reads its funded assets. One whose ledger cannot be read has no
-		// issuances, and no planner picks it; nor one of a conversion era or
-		// held (`payableView`), whose issuances no payment takes yet.
+		// issuances, and no planner picks it; nor one held (`payableView`),
+		// whose issuances no payment takes.
 		if (info.kind === 'profile') {
 			const view = this.profileReadOf(info)?.view;
 			if (!payableView(view) || !view.issuances.length) return false;
@@ -3434,8 +3434,7 @@ export class AssetPayments {
 	 * `localAssetBalance` is the sum of its free units and
 	 * `remoteAssetBalance` of the peer's. One whose ledger cannot be read,
 	 * or whose opening the store does not hold, has both at 0, as has one
-	 * whose view is of a conversion era or held (`payableView`). Undefined
-	 * for any other channel.
+	 * whose view is held (`payableView`). Undefined for any other channel.
 	 */
 	paymentInfo(channelId: Buffer): Info | undefined {
 		const info = this.requireNode().getAuxiliaryChannelInfo(channelId);
@@ -3481,8 +3480,8 @@ export class AssetPayments {
 	/**
 	 * Refuses a call that names a channel of the profile whose ledger
 	 * cannot be read, or whose opening the store does not hold, with
-	 * `ERR_BEIGNET_LN_PAYMENT`, as one whose view is of a conversion era
-	 * or held (`payableView`). Any other channel passes.
+	 * `ERR_BEIGNET_LN_PAYMENT`, as one whose view is held (`payableView`).
+	 * Any other channel passes.
 	 */
 	requireReadableChannel(channelId: Buffer): void {
 		const info = this.paymentInfo(channelId);

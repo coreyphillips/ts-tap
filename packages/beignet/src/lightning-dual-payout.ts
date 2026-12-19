@@ -156,9 +156,16 @@ export class PayoutWallet {
 		clearInterval(this.timer);
 	}
 
+	/**
+	 * `conversion` (#2151 T5b3): the claim is on a conversion era's funding,
+	 * whose locator names that funding, not the channel's opening, so the
+	 * HTLC payout skips its check of the engine's candidate against the
+	 * locator; the funding wallet has checked the candidate by the era.
+	 */
 	async recoverHtlc(
 		source: IAssetOpeningHtlcPayout,
-		owner: DualRecoveryLocator
+		owner: DualRecoveryLocator,
+		conversion = false
 	): Promise<Transaction | null> {
 		if (this.closed) throw Error('Asset payout wallet stopped');
 		const ctx = copyUpdateData(source);
@@ -175,7 +182,8 @@ export class PayoutWallet {
 				this.store,
 				ctx,
 				owner,
-				() => !this.closed
+				() => !this.closed,
+				conversion
 			);
 		// The on-chain outpoint can earn one durable payout. Each caller still validates
 		// its own evidence and retries after an earlier failed attempt.

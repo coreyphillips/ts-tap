@@ -22,7 +22,16 @@ import {
 	readSpliceRecord
 } from './lightning-dual-splice-store';
 import {
+	conversionSeedDigest,
+	recordSeedMismatch,
+	seedMismatched,
+	SEED_MISMATCH,
+	storeRows,
+	type ConversionEra
+} from './lightning-asset-era';
+import {
 	advanceLedger,
+	updateEra,
 	updateFunding,
 	updateKey,
 	type FundingInventory,
@@ -117,16 +126,64 @@ const agreementKey = (r: UpdateRound, scope?: SpliceUpdateScope) =>
 	scope
 		? scope.prefix + 'agreement'
 		: 'update/' + r.channelId + '/' + r.stateNumber + '/agreement';
+/** A prior digest a round can bind: 32 bytes. */
+const isDigest = (d: unknown): d is Buffer =>
+	Buffer.isBuffer(d) && d.length === 32;
+/**
+ * A conversion era's seed digest checked against what its first round
+ * bound, once both sides' ids are known (#2151 T5b3, contract v1.2
+ * section 3): one hash, every round, so a mismatch found by any call is
+ * found again by every later one until its row stands. A receipt that does
+ * not read refuses the round and never skips the check. A mismatch keeps
+ * its row before it throws, in whichever call finds it, the check included:
+ * a refused round is never secured, so no ledger could keep it, and a
+ * later round of one side alone, or a replay with no check before it,
+ * would otherwise pass over a seed the host computed as another. It is
+ * reported once, by the call that wrote the row, with the era's final
+ * digest and both digests.
+ */
+function checkSeed(
+	store: lightning.LightningStore,
+	era: ConversionEra,
+	ledger: UpdateLedger,
+	report?: (error: unknown) => void
+): void {
+	const seed = ledger.seed;
+	if (!seed || seed.ids.local === undefined || seed.ids.peer === undefined)
+		return;
+	const host = conversionSeedDigest(era, {
+		local: seed.ids.local,
+		peer: seed.ids.peer
+	});
+	if (host === undefined) throw Error('Missing original asset channel record');
+	if (host === seed.digest) return;
+	if (recordSeedMismatch(store, era, seed.digest, host))
+		try {
+			report?.(
+				Object.assign(Error(SEED_MISMATCH), {
+					channelId: era.channelId,
+					finalDigest: era.finalDigest,
+					engineDigest: seed.digest,
+					hostDigest: host
+				})
+			);
+		} catch {
+			// The refusal below stands.
+		}
+	throw Error(SEED_MISMATCH);
+}
 /**
  * Each member's views of a round. `sponsored`, the host's payments opt-in,
  * lets an HTLC output keep dust only, its claim paid by a wallet coin
  * (`updateRequest`); every member reads the round as the check did.
+ * `report` hears a conversion era's seed mismatch once (`checkSeed`).
  */
 function contexts(
 	store: lightning.LightningStore,
 	r: UpdateRound,
 	scope?: SpliceUpdateScope,
-	sponsored = false
+	sponsored = false,
+	report?: (error: unknown) => void
 ) {
 	if (scope) {
 		scope.current();
@@ -147,32 +204,58 @@ function contexts(
 			}
 		];
 	}
-	const all = updateFunding(store, r);
+	const { era, fundings: all } = updateEra(store, r);
+	// A conversion era whose seed was found to differ refuses every round,
+	// at any height, before its ledger is read: one point read by its final
+	// digest, in every call, the members' included.
+	if (era.kind === 'conversion' && seedMismatched(storeRows(store), era))
+		throw Error(SEED_MISMATCH);
+	// The engine binds the seed's digest as the prior of the first round
+	// above it at every seed N, 0 included (ASB:200, :664), so a
+	// conversion era's first round needs one, where an opening's state 1
+	// has none. No round of an era is at or below its seed.
+	const first =
+		era.kind === 'conversion' && r.stateNumber === era.seed.stateNumber + 1n;
 	if (
-		r.stateNumber === 1n
-			? r.priorDigest !== undefined
-			: !Buffer.isBuffer(r.priorDigest) || r.priorDigest.length !== 32
+		era.kind === 'conversion'
+			? r.stateNumber <= era.seed.stateNumber || !isDigest(r.priorDigest)
+			: r.stateNumber === 1n
+				? r.priorDigest !== undefined
+				: !isDigest(r.priorDigest)
 	)
 		throw Error('Missing or unexpected predecessor state digest');
 	return all.map((f, i) => {
 		const m = r.members[i];
-		const secured = r.priorDigest
-			? loadWalletUpdateReceipt(
-					store,
-					r.channelId,
-					hex(r.priorDigest),
-					String(r.stateNumber - 1n),
-					m.outpoint
-				)
-			: undefined;
+		// The first round's prior is the seed's ledger, which no receipt
+		// keeps: the seed's units, no HTLC, and each side's id unlearned,
+		// its `next` a placeholder. The digest it bound is the engine's seed
+		// digest, kept with the ids each side's first add sets.
+		const secured =
+			!first && r.priorDigest
+				? loadWalletUpdateReceipt(
+						store,
+						r.channelId,
+						hex(r.priorDigest),
+						String(r.stateNumber - 1n),
+						m.outpoint
+					)
+				: undefined;
 		if (
 			secured &&
 			(secured.fundingRoot !== f.final.root ||
 				secured.fundingProofs !== f.final.proofs)
 		)
 			throw Error('Secured predecessor belongs to another funding generation');
-		const prior = secured?.ledger;
+		const prior: UpdateLedger | undefined = first
+			? {
+					balances: f.balances.map((b) => ({ ...b })),
+					htlcs: [],
+					next: { local: '0', peer: '0' },
+					seed: { digest: hex(r.priorDigest!), ids: {} }
+				}
+			: secured?.ledger;
 		const ledger = advanceLedger(r, f, prior);
+		if (era.kind === 'conversion') checkSeed(store, era, ledger, report);
 		const views = {
 			local: updateRequest(r, m, 'local', f, ledger, sponsored),
 			remote: updateRequest(r, m, 'remote', f, ledger, sponsored)
@@ -203,6 +286,8 @@ export const CHECK_TEXTS: ReadonlySet<string> = new Set([
 	'Missing durable splice record',
 	'Wrong replacement update funding',
 	'Missing updated holder recovery evidence',
+	// A conversion era's seed (#2151 T5b3).
+	"Asset conversion seed differs from the engine's first round",
 	// The ledger.
 	'Invalid update fee',
 	'Invalid asset update HTLC',
@@ -235,7 +320,9 @@ export const CHECK_TEXTS: ReadonlySet<string> = new Set([
  * Judges a round before either side records it: every read and check
  * `signWalletUpdate` makes before it takes a key, so a round this passes
  * fails at the members only by a key, the lock or the store, never by its
- * content. Synchronous, with no wallet lock: it writes nothing. A throw
+ * content. Synchronous, with no wallet lock: it writes nothing but a
+ * conversion era's seed mismatch row, once, when it is the call that finds
+ * the mismatch (#2151 T5b3), which `onError` then hears once. A throw
  * refuses the round, and the engine sends its text to the peer, so a fault
  * of the store goes to `onError` and is refused as one text of the host's
  * own. `sponsored` is the host's payments opt-in, as every member reads it.
@@ -253,7 +340,7 @@ export function checkWalletUpdate(
 		const agreed = spliceEvidence(store, agreementKey(r));
 		if (agreed !== undefined && agreed !== bytes(r.digest))
 			throw Error('Asset update height was agreed with another round');
-		contexts(store, r, undefined, sponsored);
+		contexts(store, r, undefined, sponsored, onError);
 	} catch (error) {
 		if (error instanceof Error && CHECK_TEXTS.has(error.message)) throw error;
 		// The engine sends the refusal's text to the peer, so a report that
@@ -291,13 +378,14 @@ export async function signWalletUpdate(
 	store: lightning.LightningStore,
 	source: UpdateRound,
 	scope?: SpliceUpdateScope,
-	sponsored = false
+	sponsored = false,
+	onError?: (error: unknown) => void
 ): Promise<Buffer> {
 	const r = copyUpdateData(source);
 	return wallet.lock('wallet', async () => {
 		if (wallet.network !== 'regtest')
 			throw Error('Joint asset updates require an enrolled regtest wallet');
-		const group = contexts(store, r, scope, sponsored);
+		const group = contexts(store, r, scope, sponsored, onError);
 		slot(store, r, scope);
 		const prior = spliceEvidence(store, scopeKey(r, scope) + 'local');
 		if (prior) return unbytes(prior);
@@ -345,10 +433,11 @@ function jointResults(
 	r: UpdateRound,
 	pieces: AssetOpenPair<Buffer>,
 	scope?: SpliceUpdateScope,
-	sponsored = false
+	sponsored = false,
+	onError?: (error: unknown) => void
 ) {
 	checkBinding(store, r, scope);
-	const group = contexts(store, r, scope, sponsored),
+	const group = contexts(store, r, scope, sponsored, onError),
 		mine = r.localIsInitiator ? 0 : 1;
 	if (
 		spliceEvidence(store, scopeKey(r, scope) + 'local') !== bytes(pieces[mine])
@@ -398,12 +487,13 @@ export async function signWalletUpdateHtlcs(
 	pieces: AssetOpenPair<Buffer>,
 	signer: UpdateHtlcSigner,
 	scope?: SpliceUpdateScope,
-	sponsored = false
+	sponsored = false,
+	onError?: (error: unknown) => void
 ): Promise<Buffer> {
 	const r = copyUpdateData(source),
 		pair = copyUpdateData(pieces);
 	return wallet.lock('wallet', async () => {
-		const group = jointResults(store, r, pair, scope, sponsored);
+		const group = jointResults(store, r, pair, scope, sponsored, onError);
 		retainSplice(store, scopeKey(r, scope) + 'joints', pack(pair.map(bytes)));
 		const past = spliceEvidence(store, scopeKey(r, scope) + 'local-htlcs');
 		if (past) return unbytes(past);
@@ -452,9 +542,10 @@ function verify(
 	joints: AssetOpenPair<Buffer>,
 	htlcs: AssetOpenPair<Buffer>,
 	scope?: SpliceUpdateScope,
-	sponsored = false
+	sponsored = false,
+	onError?: (error: unknown) => void
 ) {
-	const group = jointResults(store, r, joints, scope, sponsored),
+	const group = jointResults(store, r, joints, scope, sponsored, onError),
 		mine = r.localIsInitiator ? 0 : 1;
 	if (
 		spliceEvidence(store, scopeKey(r, scope) + 'joints') !==
@@ -509,12 +600,13 @@ export async function verifyWalletUpdate(
 	input: AssetOpenPair<Buffer>,
 	htlcs: AssetOpenPair<Buffer>,
 	scope?: SpliceUpdateScope,
-	sponsored = false
+	sponsored = false,
+	onError?: (error: unknown) => void
 ): Promise<MemberEvidence[]> {
 	const r = copyUpdateData(source),
 		s = copyUpdateData(input);
 	const partials = copyUpdateData(htlcs);
-	const full = verify(store, r, s, partials, scope, sponsored);
+	const full = verify(store, r, s, partials, scope, sponsored, onError);
 	retainSplice(
 		store,
 		scopeKey(r, scope) + 'partials',
@@ -531,7 +623,8 @@ export async function retainWalletUpdate(
 	source: UpdateRound,
 	input: readonly SignedMember[],
 	scope?: SpliceUpdateScope,
-	sponsored = false
+	sponsored = false,
+	onError?: (error: unknown) => void
 ): Promise<void> {
 	const r = copyUpdateData(source),
 		signed = copyUpdateData(input),
@@ -549,7 +642,8 @@ export async function retainWalletUpdate(
 		[unbytes(saved[0]), unbytes(saved[1])],
 		[unbytes(partials[0]), unbytes(partials[1])],
 		scope,
-		sponsored
+		sponsored,
+		onError
 	);
 	if (signed.length !== group.length)
 		throw Error('Missing cross-signed funding member');
@@ -650,7 +744,8 @@ export async function retainWalletPeerUpdate(
 	source: UpdateRound,
 	input: readonly PeerMember[],
 	scope?: SpliceUpdateScope,
-	sponsored = false
+	sponsored = false,
+	onError?: (error: unknown) => void
 ): Promise<void> {
 	const r = copyUpdateData(source),
 		supplied = copyUpdateData(input),
@@ -668,7 +763,8 @@ export async function retainWalletPeerUpdate(
 		[unbytes(saved[0]), unbytes(saved[1])],
 		[unbytes(partials[0]), unbytes(partials[1])],
 		scope,
-		sponsored
+		sponsored,
+		onError
 	);
 	if (supplied.length !== group.length)
 		throw Error('Missing peer commitment member');

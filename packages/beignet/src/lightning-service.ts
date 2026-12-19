@@ -3788,7 +3788,8 @@ export class AssetLightningService {
 	 * whose ledger cannot be read shows no assets and no units. Its decimal
 	 * display is the issuance's meta's where the current era's proposals
 	 * hold it, else 0. A converted channel's row is its current era's, with
-	 * the view's `converted` and `held`, and its payment balances 0.
+	 * the view's `converted` and `held`; a held one's payment balances are
+	 * 0.
 	 */
 	private profileRow(
 		info: PaymentProfileInfo,
@@ -3836,8 +3837,9 @@ export class AssetLightningService {
 			decimalDisplay: view?.issuances.length
 				? this.profileDecimals(info.channelId, view.issuances[0])
 				: 0,
-			// The current era's, a conversion's included, with its flags: its
-			// units are listed, and its payment balances are 0 (`payableView`).
+			// The current era's, a conversion's included, with its flags: a
+			// held era's units are listed, and its payment balances are 0
+			// (`payableView`).
 			...(read?.view.converted ? { converted: true as const } : {}),
 			...(read?.view.held ? { held: true as const } : {}),
 			localAssetBalance: info.localAssetBalance,

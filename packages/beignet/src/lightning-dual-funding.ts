@@ -178,7 +178,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			this.store,
 			round,
 			undefined,
-			this.sponsored
+			this.sponsored,
+			this.options.onError
 		);
 	}
 	signAssetUpdateHtlcs(
@@ -193,7 +194,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			joints,
 			signer,
 			undefined,
-			this.sponsored
+			this.sponsored,
+			this.options.onError
 		);
 	}
 	verifyAssetUpdateViews(
@@ -207,7 +209,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			joints,
 			htlcs,
 			undefined,
-			this.sponsored
+			this.sponsored,
+			this.options.onError
 		);
 	}
 	retainAssetUpdateViews(
@@ -219,7 +222,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			round,
 			members,
 			undefined,
-			this.sponsored
+			this.sponsored,
+			this.options.onError
 		);
 	}
 	retainAssetUpdatePeerViews(
@@ -231,7 +235,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			round,
 			members,
 			undefined,
-			this.sponsored
+			this.sponsored,
+			this.options.onError
 		);
 	}
 	private recoveryOnly(): boolean {
@@ -927,8 +932,14 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	/**
 	 * An HTLC claim's era is its commitment's funding, `virtualPayout`'s,
 	 * which the claim holds equal to the commitment's input. A conversion
-	 * era holds no HTLC yet, so its locator's own funding as
-	 * `openingOutpoint` refuses such a claim before anything is built.
+	 * era's HTLCs come with its rounds (#2151 T5b3): its locator names the
+	 * era's own funding as `openingOutpoint`, which the engine's candidate,
+	 * the channel's opening, never is, so the HTLC payout's check of the
+	 * candidate against the locator is skipped for that era alone, and the
+	 * era's own candidate rule takes its place: the opening's candidate
+	 * where this device holds one, the channel and this side's opener role
+	 * on either shape. An opening's claim, and a restored device's, which
+	 * holds only the backup's locator, keep that check.
 	 */
 	async recoverHtlc(ctx: IAssetOpeningHtlcPayout): Promise<Transaction | null> {
 		const scope = ctx.virtualPayout;
@@ -936,7 +947,23 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			ctx.candidate.channelId,
 			scope && scope.fundingTxid + ':' + scope.fundingOutputIndex
 		);
-		return this.payouts.recoverHtlc(ctx, owner);
+		const restored = this.store.transaction(
+			(tx) =>
+				tx.get('tap/channel/v1/restored') !== undefined &&
+				tx.get(dualRecoveryPrefix + ctx.candidate.channelId) !== undefined
+		);
+		const era =
+			scope && !restored
+				? claimEra(
+						storeRows(this.store),
+						storeKeys(this.store),
+						ctx.candidate.channelId,
+						scope.fundingTxid + ':' + scope.fundingOutputIndex
+					)
+				: undefined;
+		if (era?.kind === 'conversion')
+			this.conversionCandidate(ctx.candidate, era);
+		return this.payouts.recoverHtlc(ctx, owner, era?.kind === 'conversion');
 	}
 	/**
 	 * The engine's coin for an HTLC claim is gone: the outpoint's kept payout
@@ -990,15 +1017,20 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			throw Error('Unexpected dual funding candidate');
 	}
 	/**
-	 * (ii) A commitment on a conversion era's funding at its seed (#2151
-	 * T5b2, contract v1.2 section 2, row 11): the update branch's checks
-	 * over the conversion's `exits` receipt, whose candidate is the seed's
-	 * one member. Only the seed's commitments are the era's yet, since no
-	 * round passes a conversion's seed while the update sites refuse its
-	 * era; any other state, or a receipt that does not read, refuses before
-	 * any round receipt is read. State N and the receipt's commitment name
-	 * one commitment, so the round digest the engine names is not read. The
-	 * depth is the binding's, which the receipt's candidate carries.
+	 * (ii) A commitment on a conversion era's funding (#2151 T5b2, contract
+	 * v1.2 section 2, row 11), with the era's owner and candidate rule:
+	 * - above the seed (#2151 T5b3, contract v1.2 section 6): a round's, read
+	 *   as era 0's update branch reads one (`roundPayout`), the secured
+	 *   receipt for holder local, and for holder remote the secured receipt
+	 *   or else the peer's copy kept before this device signed it, which the
+	 *   peer can publish first. Every payment a round makes is claimable;
+	 * - at the seed: the update branch's checks over the conversion's
+	 *   `exits` receipt, whose candidate is the seed's one member. State N
+	 *   and the receipt's commitment name one commitment, so the round
+	 *   digest the engine names is not read. The depth is the binding's,
+	 *   which the receipt's candidate carries;
+	 * - below the seed, or a state that does not read: no commitment of the
+	 *   era, refused before any receipt is read.
 	 */
 	private recoverSeed(
 		ctx: IAssetOpeningPayout,
@@ -1011,6 +1043,18 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			'Missing original update payout device'
 		);
 		this.conversionCandidate(ctx.candidate, era);
+		const height = /^(0|[1-9][0-9]*)$/.test(stateNumber)
+			? BigInt(stateNumber)
+			: undefined;
+		if (height === undefined || height < era.seed.stateNumber)
+			throw Error('Missing updated holder recovery evidence');
+		if (height > era.seed.stateNumber)
+			return this.roundPayout(
+				ctx,
+				owner,
+				era.channelId,
+				fundingTxid + ':' + fundingOutputIndex
+			);
 		const exits = era.receipt();
 		if (!exits || stateNumber !== String(era.seed.stateNumber))
 			throw Error('Missing updated holder recovery evidence');
@@ -1104,6 +1148,73 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		});
 	}
 
+	/**
+	 * A commitment of a round over `fundingPoint`: era 0's update branch,
+	 * and a conversion era's above its seed (#2151 T5b3), with the era's
+	 * owner. The peer can publish its commitment once it has our signature,
+	 * before this device secures the round, so holder remote's side may come
+	 * from the pending copy. The receipt names this holder's proofs and
+	 * commitment, and the funding's proofs in base64 and depth as the
+	 * round's funding kept them.
+	 */
+	private roundPayout(
+		ctx: IAssetOpeningPayout,
+		owner: PayoutOwner,
+		channelId: string,
+		fundingPoint: string
+	): Promise<Transaction | null> {
+		const { roundDigest, stateNumber, fundingTxid, fundingOutputIndex } =
+			ctx.update!;
+		const mine = ctx.holder === 'local';
+		// The peer can publish its commitment once it has our signature, before
+		// this device secures the round, so its side may come from the pending copy.
+		const m = mine
+			? loadWalletUpdateReceipt(
+					this.store,
+					channelId,
+					roundDigest,
+					stateNumber,
+					fundingPoint
+				)
+			: undefined;
+		const peer = mine
+			? undefined
+			: loadWalletPeerUpdateReceipt(
+					this.store,
+					channelId,
+					roundDigest,
+					stateNumber,
+					fundingPoint
+				);
+		const exitProofs = m ? m.localProofs : peer!.remoteProofs,
+			commitment = m ? m.localCommitment : peer!.remoteCommitment,
+			receipt = m ?? peer!;
+		if (
+			!ctx.exitProofs.equals(unhex(exitProofs)) ||
+			!ctx.fundingProofs.equals(unbytes(receipt.fundingProofs)) ||
+			ctx.parent.getId() !== Transaction.fromHex(commitment).getId()
+		)
+			throw Error('Observed updated payout differs from the retained holder');
+		const c = tapchannelmsg.decodeCommitment(ctx.exitProofs),
+			payouts = mine || ctx.revocation ? c.localAssets : c.remoteAssets;
+		if (
+			!payouts.length ||
+			payouts.some(
+				(p) =>
+					p.proof.inclusionProof.outputIndex !== ctx.outputIndex ||
+					(owner.walletGeneration !== 5 &&
+						!p.proof.asset.scriptKey.equals(ownedScript(owner.payout)))
+			)
+		)
+			throw Error('Updated output has no matching local payout');
+		return this.payouts.recover(ctx, owner, {
+			fundingTxid,
+			fundingOutputIndex,
+			minimumDepth: receipt.minimumDepth,
+			proofAttempt: fundingFiles(ctx.fundingProofs).id
+		});
+	}
+
 	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null> {
 		const restored = this.store.transaction((tx) =>
 			tx.get('tap/channel/v1/restored') === undefined
@@ -1149,11 +1260,11 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		if (ctx.update) {
 			if (ctx.splice || (ctx.holder !== 'local' && ctx.holder !== 'remote'))
 				throw Error('Ambiguous updated payout holder');
-			const { roundDigest, stateNumber, fundingTxid, fundingOutputIndex } =
-				ctx.update;
+			const { fundingTxid, fundingOutputIndex } = ctx.update;
 			const fundingPoint = fundingTxid + ':' + fundingOutputIndex;
 			// The era of the claimed commitment's funding, which a later era
-			// need not share: the opening, or a conversion's at its seed.
+			// need not share: the opening, or a conversion's, at its seed or
+			// above it.
 			const channelId = ctx.candidate.channelId,
 				era = claimEra(
 					storeRows(this.store),
@@ -1169,54 +1280,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			this.checkedCandidate(id, ctx.candidate);
 			if (owner.walletGeneration !== 4 && owner.walletGeneration !== 5)
 				throw Error('Updated payout requires the enrolled original wallet');
-			const mine = ctx.holder === 'local';
-			// The peer can publish its commitment once it has our signature, before
-			// this device secures the round, so its side may come from the pending copy.
-			const m = mine
-				? loadWalletUpdateReceipt(
-						this.store,
-						channelId,
-						roundDigest,
-						stateNumber,
-						fundingPoint
-					)
-				: undefined;
-			const peer = mine
-				? undefined
-				: loadWalletPeerUpdateReceipt(
-						this.store,
-						channelId,
-						roundDigest,
-						stateNumber,
-						fundingPoint
-					);
-			const exitProofs = m ? m.localProofs : peer!.remoteProofs,
-				commitment = m ? m.localCommitment : peer!.remoteCommitment,
-				receipt = m ?? peer!;
-			if (
-				!ctx.exitProofs.equals(unhex(exitProofs)) ||
-				!ctx.fundingProofs.equals(unbytes(receipt.fundingProofs)) ||
-				ctx.parent.getId() !== Transaction.fromHex(commitment).getId()
-			)
-				throw Error('Observed updated payout differs from the retained holder');
-			const c = tapchannelmsg.decodeCommitment(ctx.exitProofs),
-				payouts = mine || ctx.revocation ? c.localAssets : c.remoteAssets;
-			if (
-				!payouts.length ||
-				payouts.some(
-					(p) =>
-						p.proof.inclusionProof.outputIndex !== ctx.outputIndex ||
-						(owner.walletGeneration !== 5 &&
-							!p.proof.asset.scriptKey.equals(ownedScript(owner.payout)))
-				)
-			)
-				throw Error('Updated output has no matching local payout');
-			return this.payouts.recover(ctx, owner, {
-				fundingTxid,
-				fundingOutputIndex,
-				minimumDepth: receipt.minimumDepth,
-				proofAttempt: fundingFiles(ctx.fundingProofs).id
-			});
+			return this.roundPayout(ctx, owner, channelId, fundingPoint);
 		}
 		if (ctx.splice) {
 			const {

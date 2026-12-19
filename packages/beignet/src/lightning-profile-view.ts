@@ -2,7 +2,10 @@ import { Transaction } from 'bitcoinjs-lib';
 import { asset, type lightning, proof, tapgarden } from 'ts-tap';
 import { hex, unbytes } from './lightning-dual-funding-data';
 import {
+	headlessHold,
 	readAssetEra,
+	seedMismatched,
+	storeKeys,
 	storeRows,
 	type AssetEra,
 	type ConversionEra,
@@ -74,14 +77,15 @@ export interface AssetProfileChannelView {
 	unreadable?: true;
 	/**
 	 * The channel's current era is a conversion's: its funding, group and
-	 * units are that conversion's. They are listed, and no payment takes
-	 * them before a later version.
+	 * units are that conversion's, and payments take them as any channel's
+	 * (#2151 T5b3).
 	 */
 	converted?: true;
 	/**
 	 * The engine holds the channel on this era's funding: a retraction of
-	 * its conversion waits for reconciliation, or a later conversion over it
-	 * is stuck. No payment takes its units.
+	 * its conversion waits for reconciliation, a later conversion over it is
+	 * stuck, or a conversion it started from holds it with no head that
+	 * names it (#2151 T5b3). No payment takes its units.
 	 */
 	held?: true;
 }
@@ -100,15 +104,20 @@ const agreementKey = (channelId: string, height: bigint): string =>
  * and never a height below `from` (#2151 T5b1): heights continue across
  * eras, so the rows below an era's seed are an earlier era's rounds, whose
  * receipts name another funding. A conversion era's search starts at its
- * seed plus 1, and the opening's at 1.
+ * seed plus 1, and the opening's at 1. With `ceiling` (#2151 T5b3), the
+ * seed of a stuck conversion over the era, no height above it is read as
+ * agreed: those rounds would be the stuck era's. A defence only, since no
+ * real flow writes a round above it (`readAssetEra`'s stuck era).
  */
 export const profileUpdateHead = (
 	store: lightning.LightningStore,
 	channelId: string,
-	from: bigint
+	from: bigint,
+	ceiling?: bigint
 ): { stateNumber: bigint; digest: string } | undefined => {
 	const agreed = new Map<bigint, string | undefined>();
 	const agreement = (height: bigint): string | undefined => {
+		if (ceiling !== undefined && height > ceiling) return undefined;
 		if (!agreed.has(height))
 			agreed.set(
 				height,
@@ -316,13 +325,36 @@ export const readProfileChannel = (
 		const current = era ? era() : readAssetEra(storeRows(store), id);
 		if (current === undefined) return undefined;
 		// The flags first, so a view that fails after them still says them.
+		// The current era's hold is its head's, or one no head names, which
+		// the scan finds (#2151 T5b3): until the settle pass writes a late
+		// settle, and at a mempool sighting, only the engine's hold refuses.
+		// An era a reader names is read as it names it.
 		if (current.kind === 'conversion') view.converted = true;
-		if (current.hold !== undefined) view.held = true;
+		if (
+			current.hold !== undefined ||
+			(!era && headlessHold(storeRows(store), storeKeys(store), id))
+		)
+			view.held = true;
+		// A conversion era whose seed was found to differ pays nothing for
+		// good: the view reads unreadable, so no planner offers it, with no
+		// report, which the round that found it made once.
+		if (
+			current.kind === 'conversion' &&
+			seedMismatched(storeRows(store), current)
+		) {
+			view.unreadable = true;
+			return { view };
+		}
 		const fundings =
 			current.kind === 'opening'
 				? openingFundings(store, id, current, view)
 				: conversionFundings(current, view);
-		const head = profileUpdateHead(store, id, current.seed.stateNumber + 1n);
+		const head = profileUpdateHead(
+			store,
+			id,
+			current.seed.stateNumber + 1n,
+			current.ceiling
+		);
 		if (head)
 			view.head = {
 				stateNumber: head.stateNumber,
@@ -333,8 +365,9 @@ export const readProfileChannel = (
 			const outpoint = funding.outpoint;
 			// With no round past the era's seed, its first state's units. A
 			// conversion's seed continues the old ledger's HTLC ids, which no
-			// host context gives yet (beignet#2279): `next` reads 0 there,
-			// unknown until payments over a converted channel come.
+			// host context gives (beignet#2279): a side's first add in the
+			// era sets its `next`, which reads 0 until then, so every offered
+			// HTLC the engine lists for a side that has not added is pending.
 			const ledger: UpdateLedger = head
 				? loadWalletUpdateReceipt(
 						store,

@@ -1450,25 +1450,48 @@ confirmed, the conversion's, with `converted: true` on
 `AssetProfileChannelView` and on the row. Its funding is the conversion's
 candidate, with that output's satoshis, its group the quote giver's, its
 decimal display from the giver's proofs, and its units by issuance those of
-the conversion's first state, with no round after it read yet. Its units are
-listed but not payable before a later version: every payment reader takes
-it as a channel whose ledger cannot be read, so its payment balances are 0,
-an HTLC over it is refused (`ERR_BEIGNET_LN_PAYMENT`), no planner, quote or
-part bound counts it, and the payment limits leave it out. A channel
-converted to bitcoin has no view. `held: true` (not the row's
-`engine: 'held'`) marks the view and row of an era the engine holds the
-channel on: a conversion whose adoption a reorganisation retracted, or the
-era a stuck conversion started from, which is current again; no payment
-takes it either. Three holds leave no `era/` head to read, so their view is
-the era before them with no `held`: a retraction before this host's
-confirm, a stuck revert before it, and a late settle. The engine's own hold
-refuses this side's updates, splices and the cooperative close over such a
-channel first. Splices and update rounds over a converted channel refuse as
-over a channel with no opening, and over an opening a stuck conversion left
-current with "Funding reorganization is awaiting reconciliation"; claims
-read the era their funding belongs to; the backup still carries the
-opening's locator only, so a wallet restored from it does not claim a
-converted channel's outputs.
+the conversion's first state, then of the last round this device secured
+over it. Payments run over a converted channel as over any channel of the
+profile: its update rounds are checked over the conversion's funding, the
+first above the conversion's state binding the engine's digest of that
+state, and every payment reader takes it. The engine carries the channel's
+next HTLC ids across the conversion, but names them to no host
+(beignet#2279), so each side's id is learned from its first add in the era,
+whose id the engine has already checked: the view's `next` reads 0 for a
+side that has not added in the era. Once both sides have added, every round
+checks the engine's digest of the conversion's state against the one the
+host computes from its own rows. A mismatch refuses that round, and every
+later round over that era, for good ("Asset conversion seed differs from
+the engine's first round", said once to `onError` with both digests), and
+the view reads `unreadable`: payments over the channel stop, and a force
+close is the way out. The rounds accepted before it stay accepted, since
+they moved only units the engine checked. A channel converted to bitcoin
+has no view. `held: true` (not the row's `engine: 'held'`) marks the view
+and row of an era the engine holds the channel on: a conversion whose
+adoption a reorganisation retracted, the era a stuck conversion started
+from, which is current again, and the three holds that leave no `era/`
+head to read, which the host finds among the channel's conversion records:
+a retraction before this host's confirm, a stuck revert before it, and a
+late settle. No payment takes a held channel, and its payment balances are
+0. Until the settle pass writes a late settle, and while a late
+confirmation is only in the mempool, only the engine's own hold refuses
+this side's updates, splices and the cooperative close over such a
+channel. Splices over a converted channel need a later version: they
+refuse as over a channel with no opening, and over an opening a hold left
+current, with or without a head, with "Funding reorganization is awaiting
+reconciliation"; claims read the era their funding belongs to; the backup
+still carries the opening's locator only, so a wallet restored from it does
+not claim a converted channel's outputs. Payments over a converted channel
+revoke the parent's state. If a reorganisation deeper than the conversion's
+lock depth later undoes its adoption, and an input of its candidate is
+double-spent, the engine opens no exit (its stuck case), and the host shows
+the channel with no asset view.
+
+Once a payment passes a converted channel's first state, a build before
+this one cannot claim that channel's force-close outputs above it: do not
+downgrade past this version while such a channel is open. The update
+ledger's new `seed` field is optional, and an older build's view reads the
+receipts as before.
 
 A converted channel's force-close outputs, and those of its conversion's
 candidate before the lock or never adopted, are claimed by the era their
@@ -1481,7 +1504,13 @@ channel's current era. Each claim then takes that era's payout keys, its
 retained exits and its lock depth, and the receipt the engine asks for before
 it publishes a claim is answered by the funding the claim was built for. A
 claim whose funding lineage does not end at the funding it claims is
-refused. HTLC claims over a converted channel come with its payments.
+refused. Above the conversion's first state, a commitment's outputs are
+claimed by that round's receipt, as the opening's rounds are: this side's
+own commitment by the round it secured, and the peer's also by the copy
+this device kept before signing it, which the peer can publish first. Its
+HTLCs are claimed by the conversion's payout keys, and the engine's
+opening candidate is checked against the conversion's channel and this
+side's role as the channel's opener in place of the opening's funding.
 
 A payment past the primary over those channels, and what this version leaves
 as it is:
@@ -1568,7 +1597,7 @@ authorizations and unsigned transaction once each, the same again if asked
 again. The engine converts a channel only for a host with every conversion
 member, and with the option on this version hands it all fifteen, so the
 engine converts for it (what that turns on is below). The option is regtest
-only, and not for apps yet: payments over a converted channel need a later
+only, and not for apps yet: splices over a converted channel need a later
 version.
 
 Over that frozen funding this version also implements the conversion's
@@ -1798,12 +1827,13 @@ listed in states beyond `pending` and `withdrawn`; the engine's
 payments, splices and the cooperative close of a channel are refused while
 its conversion holds it quiet or its candidate is released; and the init
 carries bit 463. After an adoption the host's view and listing of the
-channel follow its new type (see the private splice profile above), but
-payments over the converted channel need a later version. The restore also
+channel follow its new type, and payments run over it (see the private
+splice profile above), but splices over the converted channel need a later
+version. The restore also
 takes a store
 holding only the conversion rows an abandon or a revert wrote before the
 service started (above). The option is regtest only, and not for apps yet:
-payments over a converted channel need a later version. Not
+splices over a converted channel need a later version. Not
 covered yet either is how an app's Bitcoin wallet reaches a convertible
 channel: a plain final channel opened just in time, a migration of existing
 wallets, and final wallets on mainnet.
@@ -1879,7 +1909,7 @@ text, and its "Asset conversion host declined the terms" says this
 wallet's reason instead when the decline was this start's. A node whose
 wallet is not of generation 6 converts nothing, and the engine refuses every
 start there ("Asset conversion is not offered by this node"). It is regtest
-only, and not for apps yet: payments over a converted channel need a later
+only, and not for apps yet: splices over a converted channel need a later
 version.
 
 ### An invoice paid in parts
@@ -2375,7 +2405,7 @@ if (selectedId) {
   pays its own way, a smaller one only where it pays nearly a unit more
   than its units are worth.
 - With `dualFunding.assetConversion` on (regtest only, and not for apps
-  yet: payments over a converted channel need a later version), a started
+  yet: splices over a converted channel need a later version), a started
   primary also gives conversion quotes (beignet#2151):
   an RFQ quote whose request carries the odd TLV 65,537 with the channel
   and the funding's
