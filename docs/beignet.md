@@ -1487,11 +1487,11 @@ lock depth later undoes its adoption, and an input of its candidate is
 double-spent, the engine opens no exit (its stuck case), and the host shows
 the channel with no asset view.
 
-Once a payment passes a converted channel's first state, a build before
-this one cannot claim that channel's force-close outputs above it: do not
-downgrade past this version while such a channel is open. The update
-ledger's new `seed` field is optional, and an older build's view reads the
-receipts as before.
+The first state of a converted channel is the conversion's seed. Once a
+payment passes a converted channel's seed, a build before this one cannot
+claim that channel's force-close outputs above the seed: do not downgrade
+past this version while such a channel is open. The ledger's new `seed`
+field is optional, and an older build's view reads the receipts as before.
 
 A converted channel's force-close outputs, and those of its conversion's
 candidate before the lock or never adopted, are claimed by the era their
