@@ -1387,7 +1387,8 @@ export class DualConversionHost {
 	 * record's class and the `reverted/` marker, or nothing for a repeat or
 	 * a record of another context. Each report comes after the commit. With
 	 * a wallet attached and the marker owed, it starts the wallet's half and
-	 * does not await it. Not handed to the engine yet (T4b4).
+	 * does not await it. Handed to the engine with the opt-in (T4b4), as
+	 * abandon is: not behind the service's start.
 	 */
 	async revertConversionFunding(ctx: IAssetConversionRevert): Promise<void> {
 		let c: ConversionRevertContext;

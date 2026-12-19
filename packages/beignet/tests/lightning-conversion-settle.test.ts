@@ -1707,7 +1707,7 @@ describe('the late settle of a reverted conversion of the wallet host (#2151 T4b
 	});
 
 	describe('ET: built and not handed', () => {
-		it('the host class has settlePass, which is no member: the hook a host hands the engine lacks it, so C1 and C3 stay at 14 and the host is not complete', function () {
+		it('the host class has settlePass, which is no member: the hook a host hands the engine lacks it, and with the revert handed (#2151 T4b4) carries all fifteen members, so the host is complete', function () {
 			expect(typeof DualConversionHost.prototype.settlePass).to.equal(
 				'function'
 			);
@@ -1740,17 +1740,15 @@ describe('the late settle of a reverted conversion of the wallet host (#2151 T4b
 					}
 				}).attachment.auxiliaryChannels.dualFunding!;
 				expect('settlePass' in hook).to.equal(false);
-				expect('revertConversionFunding' in hook).to.equal(false);
+				expect(typeof hook.revertConversionFunding).to.equal('function');
 				const members = Object.keys(hook).filter(
 					(k) =>
 						/onversion/.test(k) &&
 						typeof (hook as unknown as Record<string, unknown>)[k] ===
 							'function'
 				);
-				expect(members).to.have.length(14);
-				expect(internals()?.completeAssetConversionHost?.(hook)).to.equal(
-					false
-				);
+				expect(members).to.have.length(15);
+				expect(internals()?.completeAssetConversionHost?.(hook)).to.equal(true);
 			} finally {
 				restore();
 			}

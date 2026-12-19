@@ -17,7 +17,10 @@ import {
 	decodeAssetFunding,
 	encodeAssetFunding
 } from '../src/lightning-channel';
-import type { IAuxiliaryChannelConfig } from '../src/lightning-engine';
+import type {
+	IAssetConversionRevert,
+	IAuxiliaryChannelConfig
+} from '../src/lightning-engine';
 
 /** The generator point: a key every curve check accepts. */
 export const KEY = Buffer.from(
@@ -1872,6 +1875,85 @@ export const fakeWallet = (): AssetLightningWallet => {
 		lock: tapgarden.storesLock(stores)
 	} as unknown as AssetLightningWallet;
 };
+
+/**
+ * A wallet for the conversion's passes (#2151 T4b4), on regtest: its chain
+ * answers the tip `tip` and has the status and height reads the late
+ * settle needs before its scope checks, and it lists in order each release
+ * of a conversion's tags it is asked for (`dual-conversion/` and
+ * `dual-conversion-cancel/` alike) and each status or height read.
+ */
+export const conversionWallet = (
+	tip = 120
+): { wallet: AssetLightningWallet; calls: string[] } => {
+	const wallet = fakeWallet();
+	const calls: string[] = [];
+	(wallet as { chain: unknown }).chain = {
+		currentHeight: async (): Promise<number> => tip,
+		transactionStatus: async (): Promise<'absent'> => {
+			calls.push('transactionStatus');
+			return 'absent';
+		},
+		txBlockHeight: async (): Promise<number> => {
+			calls.push('txBlockHeight');
+			return 0;
+		}
+	};
+	(
+		wallet.anchor as { releaseFunding?(tag: string): Promise<void> }
+	).releaseFunding = async (tag): Promise<void> => {
+		if (tag.startsWith('dual-conversion')) calls.push('funding ' + tag);
+	};
+	const assets = wallet.stores.assets;
+	const release = assets.releaseAssets!.bind(assets);
+	assets.releaseAssets = async (tag): Promise<void> => {
+		if (tag.startsWith('dual-conversion')) calls.push('assets ' + tag);
+		await release(tag);
+	};
+	return { wallet, calls };
+};
+
+/**
+ * The engine's revert of a released conversion (#2151 T4b4), as it tells
+ * one before a start too: a conflict of this side's input 0 by default.
+ */
+export const conversionRevert = (
+	o: Partial<IAssetConversionRevert> &
+		Pick<IAssetConversionRevert, 'attempt' | 'finalDigest'>
+): IAssetConversionRevert => ({
+	channelId: 'cd'.repeat(32),
+	peer: KEY.toString('hex'),
+	cause: 'conflict',
+	direction: 'to-asset',
+	fundingTxid: 'ce'.repeat(32),
+	fundingOutputIndex: 0,
+	conflictTxid: 'cf'.repeat(32),
+	conflictHeight: 110,
+	inputIndex: 0,
+	localInput: true,
+	...o
+});
+
+/** The `revert/` row the member writes for `ctx` before a start, with the record it found. */
+export const conversionRevertRow = (
+	ctx: IAssetConversionRevert,
+	record: 'present' | 'missing' | 'unreadable' | 'abandoned'
+): Record<string, unknown> => ({
+	version: 1,
+	finalDigest: ctx.finalDigest,
+	attempt: ctx.attempt.toString('hex'),
+	channelId: ctx.channelId,
+	peer: ctx.peer,
+	cause: ctx.cause,
+	direction: ctx.direction,
+	fundingTxid: ctx.fundingTxid,
+	fundingOutputIndex: ctx.fundingOutputIndex,
+	conflictTxid: ctx.conflictTxid,
+	conflictHeight: ctx.conflictHeight,
+	inputIndex: ctx.inputIndex,
+	localInput: ctx.localInput,
+	record
+});
 
 /** A bound host with its service running over fakes, and what the tests watch. */
 export interface Started {

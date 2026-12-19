@@ -9,6 +9,9 @@ import { DualFundingWallet } from '../src/lightning-dual-funding';
 import { REQUIRED_SURFACES } from '../src/lightning-engine';
 import {
 	codeOf,
+	conversionRevert,
+	conversionRevertRow,
+	conversionWallet,
 	fakeBackend,
 	fakeChannel,
 	fakeNode,
@@ -436,8 +439,9 @@ describe('the asset Lightning host', () => {
 	/**
 	 * The engine's conversion members (`HOST_MEMBERS` of its
 	 * asset-conversion-transport.ts at 0.47.0). It converts only for a host
-	 * with all fifteen, so each joins the hook in the PR that implements it,
-	 * and this list of those the hook has grows with them (#2151).
+	 * with all fifteen. Each joined the hook in the PR that implemented it,
+	 * and with the fifteenth, `revertConversionFunding`, the hook hands them
+	 * all with the opt-in (#2151 T4b4).
 	 */
 	const CONVERSION_MEMBERS = [
 		'conversionTerms',
@@ -467,6 +471,7 @@ describe('the asset Lightning host', () => {
 		'proposeConversion',
 		'retainConversionExits',
 		'retractConversionFunding',
+		'revertConversionFunding',
 		'signConversionCancel',
 		'signConversionExits',
 		'signConversionFunding',
@@ -1128,7 +1133,7 @@ describe('the asset Lightning host', () => {
 		}
 	});
 
-	it('C3: hands the engine conversionTerms, verifyConversionTerms, abandonConversion, proposeConversion, describeConversion, prepareConversion, signConversionExits, verifyConversionExits, retainConversionExits, signConversionFunding, verifyConversionFunding, confirmConversionFunding, retractConversionFunding and signConversionCancel, and no other of its conversion members', function (this: Mocha.Context): void {
+	it('C3: hands the engine all fifteen of its conversion members, each a function: conversionTerms, verifyConversionTerms, abandonConversion, proposeConversion, describeConversion, prepareConversion, signConversionExits, verifyConversionExits, retainConversionExits, signConversionFunding, verifyConversionFunding, confirmConversionFunding, retractConversionFunding, revertConversionFunding and signConversionCancel', function (this: Mocha.Context): void {
 		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
 		for (const payments of [false, true]) {
 			const hook = spliceHost({
@@ -1136,6 +1141,11 @@ describe('the asset Lightning host', () => {
 				...(payments && { assetSplicePayments: true }),
 				assetConversion: {}
 			}).attachment.auxiliaryChannels.dualFunding!;
+			for (const name of CONVERSION_MEMBERS)
+				expect(
+					typeof (hook as unknown as Record<string, unknown>)[name],
+					name
+				).to.equal('function');
 			expect(CONVERSION_MEMBERS.filter((name) => name in hook)).to.deep.equal([
 				'conversionTerms',
 				'verifyConversionTerms',
@@ -1150,6 +1160,7 @@ describe('the asset Lightning host', () => {
 				'verifyConversionFunding',
 				'confirmConversionFunding',
 				'retractConversionFunding',
+				'revertConversionFunding',
 				'signConversionCancel'
 			]);
 		}
@@ -1191,6 +1202,96 @@ describe('the asset Lightning host', () => {
 			(handed[0] as { groupProofResolver?: unknown }).groupProofResolver
 		).to.equal(groupProofResolver);
 		expect(handed[1]).to.deep.equal({ fetchProvenance });
+	});
+
+	it('C5: with the conversion opt-in, answers revertConversionFunding from the store before a start, and runs its wallet half at the start', async function (this: Mocha.Context): Promise<void> {
+		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
+		// A released attempt this store never recorded, as after a restore or
+		// a lost record: the engine tells its revert from its told pass,
+		// which comes before start() in a daemon (S1).
+		const attempt = Buffer.alloc(32, 0xd5);
+		const id = attempt.toString('hex');
+		const told = conversionRevert({ attempt, finalDigest: 'd6'.repeat(32) });
+		const row = 'tap/ln/dual-conversion/v1/revert/' + told.finalDigest;
+		const marker = 'tap/ln/dual-conversion/v1/reverted/' + told.finalDigest;
+		const written = conversionRevertRow(told, 'missing');
+		for (const payments of [false, true]) {
+			const backend = fakeBackend();
+			const store = entry.lightningStore(backend, 'tap/ln/');
+			const said: unknown[] = [];
+			const host = spliceHost(
+				{
+					assetSpliceRecovery: true,
+					...(payments && { assetSplicePayments: true }),
+					assetConversion: {}
+				},
+				store,
+				(error) => said.push(error)
+			);
+			const hook = host.attachment.auxiliaryChannels.dualFunding!;
+			expect(hook.revertConversionFunding, 'handed').to.be.a('function');
+
+			// Before the node is bound and the service started.
+			await hook.revertConversionFunding!(told);
+			expect(Object.keys(conversionRows(backend)).sort()).to.deep.equal([
+				row,
+				marker
+			]);
+			expect(JSON.parse(conversionRows(backend)[row])).to.deep.equal(written);
+			expect(conversionRows(backend)[marker]).to.equal('{"version":1}');
+			expect(said).to.deep.equal([]);
+
+			host.attachment.bind(fakeNode());
+			const r = conversionWallet(120);
+			const service = host.start(r.wallet, { fetchProvenance });
+			try {
+				// start() does not wait for the pass: the marker says when it ended.
+				for (let i = 0; i < 200 && marker in conversionRows(backend); i++)
+					await tick();
+				expect(Object.keys(conversionRows(backend))).to.deep.equal([row]);
+				expect(r.calls).to.deep.equal([
+					'assets dual-conversion/' + id,
+					'funding dual-conversion/' + id,
+					'funding dual-conversion-cancel/' + id
+				]);
+				expect(JSON.parse(conversionRows(backend)[row])).to.deep.equal({
+					...written,
+					assets: {
+						at: 120,
+						digest: 'none',
+						unsuspended: [],
+						quarantined: [],
+						stranded: []
+					},
+					done: {
+						at: 120,
+						released: ['dual-conversion/' + id, 'dual-conversion-cancel/' + id],
+						kept: []
+					}
+				});
+				// No record and no cancel part: the release is said, once.
+				expect(
+					said.map((error) => [
+						(error as TapError).code,
+						(error as Error).message,
+						(error as TapError).details
+					])
+				).to.deep.equal([
+					[
+						'ERR_BEIGNET_LN_CONVERSION_REFUSED',
+						'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion revert differs from the attempt',
+						{
+							finalDigest: told.finalDigest,
+							attempt: id,
+							part: 'cancel',
+							record: 'missing'
+						}
+					]
+				]);
+			} finally {
+				service.close();
+			}
+		}
 	});
 
 	it('only attaches dual funding when the wallet requests it on a capable engine and has a running service', async function () {

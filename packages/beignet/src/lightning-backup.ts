@@ -4,6 +4,10 @@ import {
 	readDualRecoveryLocator
 } from './lightning-dual-backup';
 import type { lightning } from 'ts-tap';
+import {
+	conversionNamespace,
+	readConversionAttempt
+} from './lightning-dual-conversion-store';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 
 /** The rows of a Lightning store that a backup may carry, as the store names them. */
@@ -35,6 +39,40 @@ const CARRIED: readonly string[] = [
 const RESTORED = 'tap/channel/v1/restored';
 const MAX_ROWS = 100_000;
 
+/** The kinds of conversion row a pre-start answer writes, each by one 64-hex id. */
+const ANSWERED = /^(attempt|release|revert|reverted)\/([0-9a-f]{64})$/;
+/**
+ * Whether `key` is a row an abandon or a revert the engine told before the
+ * service started writes (#2151 T4b4, contract v1.2 section 2), which stays
+ * after their passes ran: an attempt's record in state `abandoned`, its
+ * `release/` marker, and a `revert/` row with its `reverted/` marker. With
+ * bit 463 on, the engine tells both from its constructor, so a store can
+ * hold them before a restore runs into it. Keeping them is no worse than
+ * without them: they name attempts of this process's engine, and their
+ * passes release only those attempts' tags. Clearing them, or refusing the
+ * restore, would lose releases the engine never asks for again.
+ *
+ * Every other key is a store in use, not one being restored: a part, a
+ * `quote/`, `quota/`, `digest/`, `era/` or `cancel-release/` row, or a
+ * record in another state or one that does not read come only from a
+ * process that ran a conversion with a wallet attached. A backup of
+ * version 2 (T7) replaces this rule.
+ */
+const answeredBeforeStart = (
+	tx: lightning.LightningStoreTransaction,
+	key: string
+): boolean => {
+	if (!key.startsWith(conversionNamespace)) return false;
+	const kind = ANSWERED.exec(key.slice(conversionNamespace.length));
+	if (!kind) return false;
+	if (kind[1] !== 'attempt') return true;
+	try {
+		return readConversionAttempt(tx, kind[2])?.state === 'abandoned';
+	} catch {
+		return false;
+	}
+};
+
 /** Exactly the rows of `store` that are safe to carry in a backup. */
 export const assetLightningBackup = (
 	store: lightning.LightningStore
@@ -56,8 +94,10 @@ export const assetLightningBackup = (
 
 /**
  * Writes the rows of a backup into `store`, which must hold no Lightning
- * rows at all, and resolves to how many it wrote. All of them are written,
- * or none.
+ * rows but the conversion rows an abandon or a revert the engine told
+ * before the service started writes, and resolves to how many it wrote.
+ * All of them are written, or none, and those conversion rows stay as
+ * they are.
  *
  * The store is then one to bring assets home with, and nothing more: it
  * knows the channels and holds no state to run one. Each channel is listed
@@ -106,7 +146,7 @@ export const restoreAssetLightningBackup = (
 		options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)))
 	)();
 	return store.transaction((tx) => {
-		if (tx.keys('').length)
+		if (tx.keys('').some((key) => !answeredBeforeStart(tx, key)))
 			invalid(
 				'the store already holds Lightning rows: a backup goes into an empty one'
 			);
