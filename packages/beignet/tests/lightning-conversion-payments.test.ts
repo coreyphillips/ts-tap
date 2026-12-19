@@ -1436,7 +1436,7 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 	];
 
 	describe('PY1: the holds and the payment era', () => {
-		it('the gate for an opening era is unchanged, a conversion era is answered, a held era refuses, and no era answers none', () => {
+		it("the gate for an opening era is unchanged, a conversion era is answered, a held era refuses, by its head's own hold where no other row names one, and no era answers none", () => {
 			for (const [n, d] of b().b1.devices.entries()) {
 				const rows = without(b().b1.confirmed[n], eraKey(d.channelId));
 				const { store } = storeOf(rows);
@@ -1475,6 +1475,40 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 					syncOutcome(() => eras.paymentEra(storeOf(rows).store, d.channelId)),
 					d.name
 				).to.deep.equal(throws(T.held));
+			// The head's own hold refuses where no other row names one: a
+			// retraction's digest/ row read as confirmed, a stuck revert's row
+			// read as a conflict, so the scan finds nothing.
+			for (const [rows, d] of [
+				...b().w1.reconciling.map(
+					(r, n) =>
+						[
+							edited(r, NS + 'digest/' + b().w1.devices[n].x.digest, (x) => {
+								const { from: _from, ...rest } = x;
+								return { ...rest, status: 'confirmed' };
+							}),
+							b().w1.devices[n]
+						] as const
+				),
+				...b().b1.stuck.map(
+					(r, n) =>
+						[
+							edited(r, NS + 'revert/' + b().b1.devices[n].x.digest, (x) => ({
+								...x,
+								cause: 'conflict'
+							})),
+							b().b1.devices[n]
+						] as const
+				)
+			]) {
+				expect(
+					eras.headlessHold(rowsFn(rows), keysFn(rows), d.channelId),
+					d.name + ' no headless hold'
+				).to.equal(false);
+				expect(
+					syncOutcome(() => eras.paymentEra(storeOf(rows).store, d.channelId)),
+					d.name + " the head's own hold"
+				).to.deep.equal(throws(T.held));
+			}
 		});
 
 		it('each hold no head names refuses at the payment era, at a splice entry point and its gate, at the update funding and the conversion parent, and holds the view', async () => {
