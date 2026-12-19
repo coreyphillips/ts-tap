@@ -33,6 +33,11 @@ import {
 	fundingScope
 } from './lightning-conversion-funding';
 import {
+	confirmConversionLock,
+	retractConversionLock,
+	verifyConversionLock
+} from './lightning-conversion-lock';
+import {
 	conversionMarkerOf,
 	CONVERSION_QUOTES_PER_DAY,
 	isConversionQuote
@@ -98,6 +103,7 @@ import type {
 	IAssetConversionDescription,
 	IAssetConversionExitEvidence,
 	IAssetConversionExitReceipt,
+	IAssetConversionFundingConfirmation,
 	IAssetConversionHostExitViews,
 	IAssetConversionPlan,
 	IAssetConversionTerms,
@@ -1196,6 +1202,70 @@ export class DualConversionHost {
 			return role === 'taker'
 				? await answer()
 				: await wallet.lock('wallet', answer);
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
+	 * The released candidate at the lock depth (#2151 T4a2, contract v1.2
+	 * section 4), asked before this side's own lock and again after every
+	 * restart: the lock before the adoption, regtest, not restored, the
+	 * attempt `signed` and the context its, the candidate buried in the
+	 * context's block, then its proofs. To an asset, at both sides, the
+	 * funding bundle against the funding output and the giver's change;
+	 * to bitcoin the parent's joint records, and at the giver its
+	 * withdrawal receipts. It writes nothing, and refuses only a fault: a
+	 * refusal of a confirmed candidate strands the channel. Every refusal
+	 * but `NotReady` is `ConversionRefused`, said to `onError`.
+	 */
+	async verifyConversionFunding(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void> {
+		const { wallet } = this.ready();
+		try {
+			await verifyConversionLock(wallet, this.store, ctx);
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
+	 * The conversion's outcome at the adoption block (#2151 T4a2, section
+	 * 5), asked until `conversion-confirmed` is on disk, inside the wallet
+	 * lock: verify's checks under the adopted lock, then `digest/` staged,
+	 * the asset store written, the block checked again, and `digest/`
+	 * confirmed with the `era/` head. To an asset the giver spends its
+	 * selected units and imports the funding watch-only and its change; the
+	 * taker imports the funding watch-only. To bitcoin both mark the
+	 * parent's joint records spent and the giver imports its withdrawal.
+	 * The record stays `signed`, and nothing is released.
+	 */
+	async confirmConversionFunding(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void> {
+		const { wallet } = this.ready();
+		try {
+			await confirmConversionLock(wallet, this.store, ctx);
+		} catch (error) {
+			return this.refused(error);
+		}
+	}
+
+	/**
+	 * The adopted candidate left the chain (#2151 T4a2, section 6), asked at
+	 * every start and observation for good, inside the wallet lock: what
+	 * confirm imported at that block is quarantined and `digest/` marked
+	 * retracted (and the `era/` head `reconciling`), keeping whether confirm
+	 * came. Nothing is deleted or undone. A record it cannot find gets the
+	 * mark only.
+	 */
+	async retractConversionFunding(
+		ctx: IAssetConversionFundingConfirmation
+	): Promise<void> {
+		const { wallet } = this.ready();
+		try {
+			await retractConversionLock(wallet, this.store, ctx);
 		} catch (error) {
 			return this.refused(error);
 		}

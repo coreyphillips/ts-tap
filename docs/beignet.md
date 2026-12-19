@@ -1570,6 +1570,43 @@ releases the giver's coins and units; and the first start after the node
 binds leaves a `signed` attempt as it is, since the engine may already hold
 its answer.
 
+Over the signed attempt this version also implements the conversion's three
+lock members, `verifyConversionFunding`, `confirmConversionFunding` and
+`retractConversionFunding`, still not for apps. Verify is asked at each
+observation of the released candidate at its lock depth, before this side
+locks it. It checks that the lock is before the adoption, the wallet is on
+regtest and not restored from a backup, and the attempt is `signed` with
+this context's channel, peer, direction, final digest and candidate output;
+then that the candidate is buried at the binding's depth in the context's
+block, with its merkle proof; then the proofs. To an asset, at both sides,
+every file of the funding bundle, moved to that block, must match exactly
+one expected output: the funding output under both sides' joint keys with
+the first commitment's units and, when the quote giver's proposal has one,
+the giver's asset change. To bitcoin both sides check the parent's joint
+records, and the giver its withdrawal receipts at its own keys; the taker
+checks no file, since it imports none. Verify writes nothing, and refuses
+only a real fault: the engine cannot revert a confirmed candidate.
+
+Confirm comes at the adoption block, inside the wallet lock at both sides.
+Under the adopted lock it runs verify's checks, stages a `digest/` row for
+the final digest, writes the asset store, checks the block and the lock
+again, and then confirms the row with the channel's `era/` head (its index,
+the attempt, the type and the candidate funding). To an asset the giver
+spends its selected units and imports the funding watch-only and its change
+as its own, and the taker imports the funding watch-only; to bitcoin both
+mark the parent's joint records spent, and the giver imports its withdrawal
+as its own. Every file it imports is the one moved to the block. A repeat at
+the same block answers at once, and one after a crash at any step finishes
+the same rows. Confirm keeps the giver's coin freeze: nothing is released,
+since a reorganised candidate is broadcast again and needs its inputs.
+
+Retract comes when the adopted candidate leaves the chain, and again at
+every start. It quarantines what confirm imported at that block, marks the
+`digest/` row retracted (keeping whether confirm came) and the `era/` head
+`reconciling`, and never deletes a part, a row or a record; the parent's
+joint records and the giver's inputs stay spent. It refuses nothing for an
+attempt it cannot find, and writes the mark alone.
+
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
 withdrawal's sats, and the whole funding fee at the agreed feerate, within

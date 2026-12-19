@@ -9,6 +9,25 @@ import {
 
 export const dualRecoveryPrefix = 'tap/recovery/v1/dual-opening/';
 const openingPrefix = 'dual-opening/v1/';
+
+/** What a channel funding member refuses with in restored mode. */
+export const RESTORED_FUNDING_TEXT =
+	'A restored payout locator cannot confirm or adopt channel funding';
+/**
+ * Restored mode for `channelId`: a restored wallet that holds the
+ * channel's payout locator from a backup, and confirms or adopts no
+ * channel funding (the splice members, and the conversion's verify and
+ * confirm from #2151 T4a2).
+ */
+export const restoredFundingLocator = (
+	store: lightning.LightningStore,
+	channelId: string
+): boolean =>
+	store.transaction(
+		(tx) =>
+			tx.get('tap/channel/v1/restored') !== undefined &&
+			tx.get(dualRecoveryPrefix + channelId) !== undefined
+	);
 export interface DualRecoveryLocator {
 	version: 1;
 	channelId: string;

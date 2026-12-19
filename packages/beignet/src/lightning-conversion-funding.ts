@@ -74,6 +74,26 @@ const hexes = (value: unknown): boolean =>
 	typeof value === 'string' && /^([0-9a-f]{2})*$/.test(value);
 
 /**
+ * The `funding` part as sign wrote it, or a throw when it does not read:
+ * sign's replay reads it, and the lock members (#2151 T4a2) require it.
+ */
+export function readConversionFundingPart(raw: string): ConversionFundingPart {
+	const answered = readConversionJson<ConversionFundingPart>(raw);
+	if (
+		answered?.version !== 1 ||
+		!id64(answered.finalDigest) ||
+		!id64(answered.txid) ||
+		!Array.isArray(answered.indices) ||
+		!answered.indices.every((i) => Number.isSafeInteger(i)) ||
+		!Array.isArray(answered.stacks) ||
+		answered.stacks.length !== answered.indices.length ||
+		!answered.stacks.every((s) => Array.isArray(s) && s.every(hexes))
+	)
+		throw Error('funding');
+	return answered;
+}
+
+/**
  * Sign's scope (section 3 step 1): the shared part reader with the context
  * check, the record `retained` or `signed`, the `exits` part readable, a
  * `signed` record's `funding` part readable, else the retained-exits text;
@@ -98,23 +118,11 @@ export function fundingScope(
 		if (!receipt?.parent?.funding) throw Error('exits');
 		if (parts.record.state !== 'signed')
 			return { ...parts, giver: parts.record.role === 'giver', receipt };
-		const answered = readConversionJson<ConversionFundingPart>(parts.funding!);
-		if (
-			answered?.version !== 1 ||
-			!id64(answered.finalDigest) ||
-			!id64(answered.txid) ||
-			!Array.isArray(answered.indices) ||
-			!answered.indices.every((i) => Number.isSafeInteger(i)) ||
-			!Array.isArray(answered.stacks) ||
-			answered.stacks.length !== answered.indices.length ||
-			!answered.stacks.every((s) => Array.isArray(s) && s.every(hexes))
-		)
-			throw Error('funding');
 		return {
 			...parts,
 			giver: parts.record.role === 'giver',
 			receipt,
-			answered
+			answered: readConversionFundingPart(parts.funding!)
 		};
 	});
 	if (

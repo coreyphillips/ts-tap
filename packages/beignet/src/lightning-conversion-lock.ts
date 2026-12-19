@@ -1,0 +1,879 @@
+import { asset, proof, tapchannel, tapgarden, type lightning } from 'ts-tap';
+import {
+	readConversionParts,
+	type ConversionParts
+} from './lightning-conversion-exits';
+import {
+	readConversionFundingPart,
+	type ConversionFundingPart
+} from './lightning-conversion-funding';
+import {
+	restoredFundingLocator,
+	RESTORED_FUNDING_TEXT
+} from './lightning-dual-backup';
+import {
+	conversionDigestKey,
+	conversionEraKey,
+	conversionJson,
+	conversionReservation,
+	readConversionAttempt,
+	readConversionDigest,
+	readConversionEra,
+	readConversionJson,
+	requireLiveConversion,
+	type ConversionDigestRow,
+	type ConversionEraRow,
+	type ConversionState
+} from './lightning-dual-conversion-store';
+import {
+	fundingFiles,
+	hex,
+	ownedScript,
+	point,
+	unbytes,
+	unhex
+} from './lightning-dual-funding-data';
+import {
+	context,
+	type WalletSpliceLock
+} from './lightning-dual-splice-adoption';
+import type {
+	IAssetConversionExitReceipt,
+	IAssetConversionFundingConfirmation
+} from './lightning-engine';
+import { BeignetLightningErrorCode, refuse } from './lightning-errors';
+import type { AssetLightningWallet } from './lightning-service';
+
+/*
+ * The conversion's lock members (#2151 T4a2, contract v1.2): the funding
+ * at a block as the engine's lock coordinator hands it, the attempt's own
+ * parts read by attempt id, the conversion's three lock modes beside the
+ * splice's, the checks verify and confirm share, and confirm's and
+ * retract's `digest/` and `era/` rows. The record stays `signed`: what
+ * follows it lives in those two rows, never in a new attempt state.
+ */
+
+/** What the lock members refuse with, beside the splice's lock text and the restored-mode text. */
+export const CONVERSION_LOCK_TEXTS = {
+	differs: 'Asset conversion funding confirmation differs from the attempt',
+	regtest: 'Asset conversion funding confirmation requires regtest',
+	depth: 'Asset conversion funding is not confirmed at its depth',
+	proofs: 'Asset conversion funding proofs differ from the frozen funding',
+	otherBlock: 'Asset conversion funding was confirmed at another block',
+	retracted: 'Asset conversion funding was retracted',
+	conflicts: 'Asset conversion funding receipt conflicts with wallet inventory',
+	quarantine: 'Asset conversion funding receipt quarantine failed',
+	storage: 'Wallet needs atomic conversion receipt storage'
+} as const;
+/** The splice adoption's lock text, which every conversion lock mode refuses with too. */
+export const CONVERSION_LOCK_DISAGREES =
+	'Original device lock disagrees with the candidate or chain';
+
+const L = CONVERSION_LOCK_TEXTS;
+const no = (text: string): never =>
+	refuse(BeignetLightningErrorCode.ConversionRefused, text);
+/** `check`, or `text` for any throw inside it. */
+const within = <T>(text: string, check: () => T): T => {
+	try {
+		return check();
+	} catch {
+		return no(text);
+	}
+};
+/** `check`, or `text` for any throw or rejection inside it. */
+const withinAsync = async <T>(
+	text: string,
+	check: () => Promise<T>
+): Promise<T> => {
+	try {
+		return await check();
+	} catch {
+		return no(text);
+	}
+};
+const display = (hash: Buffer): string => hex(Buffer.from(hash).reverse());
+const key = tapgarden.transitionAssetKey;
+
+/**
+ * The context copy (contract section 2): the splice's checks of the ids,
+ * the outpoint and the height, with `currentLock` bound, and the
+ * attempt's id copied, its peer's node key and the direction checked.
+ */
+export function conversionConfirmation(
+	src: IAssetConversionFundingConfirmation
+): IAssetConversionFundingConfirmation {
+	const c = context(src);
+	if (
+		!Buffer.isBuffer(src.attempt) ||
+		src.attempt.length !== 32 ||
+		typeof src.peer !== 'string' ||
+		!/^[0-9a-f]{66}$/.test(src.peer) ||
+		(src.direction !== 'to-asset' && src.direction !== 'to-bitcoin')
+	)
+		throw Error('Invalid asset conversion context');
+	return {
+		...c,
+		peer: src.peer,
+		attempt: Buffer.from(src.attempt),
+		direction: src.direction
+	};
+}
+
+/** The conversion's lock modes (contract section 3, M1). */
+export type ConversionLockMode = 'verify' | 'adopt' | 'reconcile';
+
+/**
+ * Whether `l` is this candidate's lock in `mode`. The splice's `lock` is
+ * left as it is: its confirm checks `'verify'` while adopted, so its
+ * `'verify'` refuses only a reconciliation. The conversion's modes are
+ * exact, each refusing the others:
+ * - `'verify'`: before the adoption, and not reconciled. It reads neither
+ *   `localBlockHash` nor `peerFundingTxid`: verify is asked before this
+ *   side's own lock, so its usual locks have neither (journals `[]` and
+ *   `[peer]`).
+ * - `'adopt'`: adopted on this block with the peer's lock on this
+ *   candidate, and not reconciled: confirm imports only then.
+ * - `'reconcile'`: adopted and reconciled, which is for good.
+ */
+export function conversionLockAgrees(
+	c: IAssetConversionFundingConfirmation,
+	l: WalletSpliceLock | undefined,
+	mode: ConversionLockMode
+): boolean {
+	if (
+		!l ||
+		l.channelId !== c.channelId ||
+		l.finalDigest !== c.finalDigest ||
+		l.fundingTxid !== c.fundingTxid ||
+		l.fundingOutputIndex !== c.fundingOutputIndex
+	)
+		return false;
+	if (mode === 'verify') return !l.adopted && !l.needsReconciliation;
+	if (mode === 'adopt')
+		return (
+			l.adopted &&
+			!l.needsReconciliation &&
+			l.peerFundingTxid === c.fundingTxid &&
+			l.localBlockHash === c.blockHash
+		);
+	return l.adopted && l.needsReconciliation;
+}
+
+/**
+ * The lock now, in `mode`, else the splice's lock text. An `undefined`
+ * lock (a later observation, a peer lock or a stale sample moved on)
+ * refuses, so the engine asks again.
+ */
+export function conversionLock(
+	c: IAssetConversionFundingConfirmation,
+	mode: ConversionLockMode
+): void {
+	if (!conversionLockAgrees(c, c.currentLock(), mode))
+		no(CONVERSION_LOCK_DISAGREES);
+}
+
+/** The attempt as the lock members read it (contract section 2). */
+export interface ConversionLockScope extends ConversionParts {
+	/** The record's role. */
+	giver: boolean;
+	/** The candidate, as `final` keeps it. */
+	tx: proof.MsgTx;
+	/** The exits retain kept (T3b). */
+	receipt: IAssetConversionExitReceipt;
+	/** What sign answered (T4a1). */
+	answered: ConversionFundingPart;
+}
+
+/** The only state the lock members read: an attempt that answered its funding signature. */
+const LOCK_STATES: readonly ConversionState[] = ['signed'];
+
+/**
+ * The third entry over the shared part reader: the record by `c.attempt`,
+ * its channel, peer and direction the context's, `signed`, its final
+ * digest and `final`'s candidate output the context's, and `exits` and
+ * `funding` present and readable; any of these the differs text, an
+ * abandoned record the existing abandoned text. The confirmation context
+ * has no roles and no parent, so nothing else of the record is compared.
+ */
+export function readConversionByAttempt(
+	store: lightning.LightningStore,
+	c: IAssetConversionFundingConfirmation
+): ConversionLockScope {
+	const parts = readConversionParts(
+		store,
+		hex(c.attempt),
+		(record) => {
+			if (
+				!record ||
+				record.channelId !== c.channelId ||
+				record.peer !== c.peer ||
+				record.direction !== c.direction
+			)
+				return no(L.differs);
+			return record;
+		},
+		LOCK_STATES,
+		L.differs
+	);
+	return within(L.differs, () => {
+		const receipt = readConversionJson<IAssetConversionExitReceipt>(
+			parts.exits!
+		);
+		const answered = readConversionFundingPart(parts.funding!);
+		const tx = proof.decodeTx(unbytes(parts.final.transaction));
+		if (
+			!receipt?.candidate ||
+			!Array.isArray(receipt.withdrawals) ||
+			parts.record.finalDigest !== c.finalDigest ||
+			display(proof.txid(tx)) !== c.fundingTxid ||
+			parts.final.fundingIndex !== c.fundingOutputIndex
+		)
+			throw Error('attempt');
+		return {
+			...parts,
+			giver: parts.record.role === 'giver',
+			tx,
+			receipt,
+			answered
+		};
+	});
+}
+
+/**
+ * Verify's and confirm's scope (sections 4 and 5, step 1): the lock in
+ * `mode`, regtest, not DF's restored mode, then the reader.
+ */
+const lockScope = (
+	wallet: AssetLightningWallet,
+	store: lightning.LightningStore,
+	c: IAssetConversionFundingConfirmation,
+	mode: ConversionLockMode
+): ConversionLockScope => {
+	conversionLock(c, mode);
+	if (wallet.network !== 'regtest') no(L.regtest);
+	if (restoredFundingLocator(store, c.channelId)) no(RESTORED_FUNDING_TEXT);
+	return readConversionByAttempt(store, c);
+};
+
+/** One file the checks expect, by output index and asset ID. */
+interface Expected {
+	amount: bigint;
+	/** The asset script key, 33 bytes in hex. */
+	script: string;
+	/** The anchor's internal key, when the funding names it. */
+	internal?: string;
+	/** The funding output's tapscript root. */
+	root?: string;
+	/** The issuance's group key, or none. */
+	group?: string;
+	/** What this side imports of it: none, the joint funding, or an owned output. */
+	import?: 'joint' | 'change' | 'withdrawal';
+}
+
+/** What the shared checks give confirm: the records it imports, the joint records it spends, and the block check. */
+export interface ConversionFundingChecked {
+	/** Each record with its file re-anchored and verified at the context's block, and its `spentExternally`. */
+	imports: { record: tapgarden.OwnedAssetRecord; file: Buffer }[];
+	/** To bitcoin: the parent's joint records at its outpoint, as read. */
+	spends: tapgarden.OwnedAssetRecord[];
+	/** The candidate at the context's block at the binding's depth, else the depth text. */
+	block(): Promise<void>;
+}
+
+/** The bundle's or the parent's last proofs, as `fundingFiles` reads a bundle. */
+const lastProofs = (raw: Buffer): proof.Proof[] =>
+	fundingFiles(raw).files.map(proof.fileLastProof);
+const groupOf = (a: asset.Asset): string | undefined =>
+	a.groupKey ? hex(a.groupKey.groupPubKey) : undefined;
+
+/**
+ * To bitcoin, at both sides: the parent's joint records present and
+ * watch-only at the parent outpoint, one for each of the parent's
+ * funding proofs there (as DSA:409-431), else the proofs text.
+ */
+const jointRecords = async (
+	wallet: AssetLightningWallet,
+	s: ConversionLockScope
+): Promise<tapgarden.OwnedAssetRecord[]> => {
+	const parent = s.record.parent;
+	const at = parent.txid + ':' + parent.outputIndex;
+	const held = (await wallet.stores.assets.listAssets()).filter(
+		(r) => r.anchorOutPoint === at
+	);
+	return within(L.proofs, () => {
+		const tips = lastProofs(unhex(s.parent!.fundingProofs)).filter(
+			(p) => p.inclusionProof.outputIndex === parent.outputIndex
+		);
+		if (
+			held.length !== tips.length ||
+			tips.some(
+				(p) =>
+					!held.some(
+						(r) =>
+							r.watchOnly &&
+							r.asset === hex(asset.encodeAsset(p.asset)) &&
+							r.assetId === hex(asset.assetId(p.asset))
+					)
+			)
+		)
+			throw Error('joint');
+		return held;
+	});
+};
+
+/**
+ * Every file the candidate carries this side checks (section 4 steps 3
+ * and 4), keyed `index/assetId`, and those files. To an asset, at both
+ * sides, the bundle `final` keeps: the funding output under the joint
+ * script of both proposals' joint keys, initiator first (the plan's
+ * order), with `final`'s root and each issuance's first-commitment units;
+ * and, only when the giver's proposal has an asset change, one entry per
+ * issuance whose remainder over the trade is positive, at that output with
+ * its own keys. Only the giver checks those keys as its own: the taker has
+ * none of them. To bitcoin, at the giver only, the withdrawal receipts
+ * retain kept, one entry per output and issuance with their units summed,
+ * at this side's withdrawal keys. The to-bitcoin taker checks no file: it
+ * imports none, and a refusal would strand a confirmed candidate (Q6).
+ */
+const expectedFiles = async (
+	wallet: AssetLightningWallet,
+	s: ConversionLockScope
+): Promise<{ expected: Map<string, Expected>; files: proof.File[] }> => {
+	const expected = new Map<string, Expected>();
+	const ours = async (
+		records: readonly tapgarden.KeyRecord[]
+	): Promise<boolean> => {
+		for (const r of records)
+			if (!(await wallet.keys.isLocalKey(tapgarden.keyFromRecord(r))))
+				return false;
+		return true;
+	};
+	if (!s.toAsset) {
+		const { withdrawalScript, withdrawalAnchor } = s.local;
+		const script = hex(ownedScript(withdrawalScript!));
+		const internal = hex(tapgarden.keyFromRecord(withdrawalAnchor!).pubKey);
+		if (!(await ours([withdrawalScript!, withdrawalAnchor!])))
+			throw Error('withdrawal keys');
+		const groups = new Map(
+			lastProofs(unhex(s.parent!.fundingProofs)).map((p) => [
+				hex(asset.assetId(p.asset)),
+				groupOf(p.asset)
+			])
+		);
+		const files = new Map<string, proof.File>();
+		for (const r of s.receipt.withdrawals) {
+			const at = r.outputIndex + '/' + r.assetId;
+			const was = expected.get(at);
+			if (was) was.amount += BigInt(r.units);
+			else
+				expected.set(at, {
+					amount: BigInt(r.units),
+					script,
+					internal,
+					group: groups.get(r.assetId),
+					import: 'withdrawal'
+				});
+			// Two movements into one output and issuance carry one file.
+			files.set(r.proof, proof.decodeFile(unhex(r.proof)));
+		}
+		return { expected, files: [...files.values()] };
+	}
+	const by = (owner: 'initiator' | 'acceptor'): string =>
+		s.pair.find((p) => p.owner === owner)!.jointKey;
+	const joint = tapchannel.jointFundingScript(
+		unhex(by('initiator'), 32),
+		unhex(by('acceptor'), 32)
+	).scriptKey;
+	const given = s.pair.find((p) => p.role === 'giver')!;
+	// The candidate's outputs in serial order: the funding at serial 2, then
+	// the proposals' outputs (the giver's only: the taker adds none).
+	const serials = [
+		2n,
+		...s.pair.flatMap((p) => p.outputs.map((o) => BigInt(o.serial)))
+	].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+	if (
+		serials.length !== s.tx.txOut.length ||
+		serials.indexOf(2n) !== s.final.fundingIndex
+	)
+		throw Error('outputs');
+	const funded = new Map<string, bigint>();
+	for (const u of s.terms.firstCommitment.units ?? [])
+		funded.set(
+			u.assetId,
+			(funded.get(u.assetId) ?? 0n) + BigInt(u.opener) + BigInt(u.acceptor)
+		);
+	for (const [id, amount] of funded)
+		expected.set(s.final.fundingIndex + '/' + id, {
+			amount,
+			script: hex(joint),
+			root: s.final.root,
+			group: given.group,
+			import: 'joint'
+		});
+	const change = given.outputs.find((o) => o.role === 'asset-change');
+	if (change) {
+		const at = serials.indexOf(BigInt(change.serial));
+		const { changeScript, changeAnchor } = s.local;
+		if (
+			s.giver &&
+			(hex(ownedScript(changeScript!)) !== change.script ||
+				hex(tapgarden.keyFromRecord(changeAnchor!).pubKey) !== change.key ||
+				!(await ours([changeScript!, changeAnchor!])))
+		)
+			throw Error('change keys');
+		const held = new Map<string, bigint>();
+		for (const input of given.inputs)
+			for (const a of input.assets) {
+				const coin = proof.decodeProof(unbytes(a.proof)).asset;
+				const id = hex(asset.assetId(coin));
+				held.set(id, (held.get(id) ?? 0n) + coin.amount);
+			}
+		for (const [id, units] of held) {
+			const left = units - (funded.get(id) ?? 0n);
+			if (left > 0n)
+				expected.set(at + '/' + id, {
+					amount: left,
+					script: change.script,
+					internal: change.key,
+					group: given.group,
+					...(s.giver && { import: 'change' as const })
+				});
+		}
+	}
+	const bundle = fundingFiles(unbytes(s.final.proofs));
+	if (bundle.id !== s.attempt) throw Error('bundle');
+	return { expected, files: bundle.files };
+};
+
+/**
+ * Section 4 steps 3 to 5: the files re-anchored at the binding's depth,
+ * each verified and matched to exactly one expected entry, with none left
+ * over; each last proof spends the candidate (its outpoint and its
+ * witness-less anchor transaction `final`'s) at the context's height and
+ * block, with no sibling, the issuance's group or none, its amount and
+ * keys, and the funding's root. The records this side imports carry
+ * `spentExternally` read here, before anything is staged (N12). Any
+ * difference is the proofs text.
+ */
+const importedFiles = (
+	wallet: AssetLightningWallet,
+	s: ConversionLockScope,
+	c: IAssetConversionFundingConfirmation
+): Promise<ConversionFundingChecked['imports']> =>
+	withinAsync(L.proofs, async () => {
+		const { expected, files } = await expectedFiles(wallet, s);
+		await tapgarden.refreshChainInclusion(
+			wallet.chain,
+			{ files },
+			s.binding.minimumDepth
+		);
+		const out: ConversionFundingChecked['imports'] = [];
+		for (const file of files) {
+			const snap = await proof.verifyFile(
+				file,
+				wallet.freighter.verifierContext()
+			);
+			const tip = proof.fileLastProof(file),
+				a = snap.asset,
+				id = hex(asset.assetId(a)),
+				index = snap.outPoint.index,
+				at = index + '/' + id;
+			const match = expected.get(at);
+			if (
+				!match ||
+				!snap.outPoint.hash.equals(proof.txid(s.tx)) ||
+				!proof
+					.encodeTx(tip.anchorTx, false)
+					.equals(proof.encodeTx(s.tx, false)) ||
+				tip.blockHeight !== c.blockHeight ||
+				display(proof.blockHash(tip.blockHeader)) !== c.blockHash ||
+				match.amount !== a.amount ||
+				match.script !== hex(a.scriptKey) ||
+				groupOf(a) !== match.group ||
+				snap.tapscriptSibling ||
+				(match.internal !== undefined &&
+					hex(snap.internalKey) !== match.internal) ||
+				(match.root !== undefined &&
+					hex(snap.scriptRoot.tapscriptRoot()) !== match.root)
+			)
+				throw Error('file');
+			expected.delete(at);
+			if (!match.import) continue;
+			const owned =
+				match.import === 'change'
+					? {
+							scriptKeyDescriptor: s.local.changeScript!,
+							anchorKeyDescriptor: s.local.changeAnchor!
+						}
+					: match.import === 'withdrawal'
+						? {
+								scriptKeyDescriptor: s.local.withdrawalScript!,
+								anchorKeyDescriptor: s.local.withdrawalAnchor!
+							}
+						: undefined;
+			const unspent = await wallet.chain.isAnchorUnspent(
+				snap.outPoint,
+				s.tx.txOut[index].pkScript
+			);
+			out.push({
+				// The file as re-anchored and verified here, never the stored
+				// bytes, which name T0's placeholder block (S1).
+				file: proof.encodeFile(file),
+				record: {
+					assetId: id,
+					scriptKey: hex(a.scriptKey),
+					anchorOutPoint: point(snap.outPoint),
+					name: a.genesis.tag,
+					type: a.genesis.type,
+					amount: String(a.amount),
+					asset: hex(asset.encodeAsset(a)),
+					...(a.groupKey && { groupKey: hex(a.groupKey.groupPubKey) }),
+					watchOnly: !owned,
+					spentExternally: !unspent,
+					...owned
+				}
+			});
+		}
+		if (expected.size) throw Error('missing');
+		return out;
+	});
+
+/**
+ * The checks verify and confirm share (section 4 steps 2 to 5): the
+ * candidate buried at the binding's depth in the context's block, with its
+ * merkle proof; to bitcoin the parent's joint records; the files; then the
+ * lock in `mode` again. Confirm runs them under `'adopt'` only (M1).
+ * Nothing awaits between their last lock check and what the caller does
+ * next, so for confirm it is the check right before the stage commit.
+ */
+export async function conversionFundingChecks(
+	wallet: AssetLightningWallet,
+	s: ConversionLockScope,
+	c: IAssetConversionFundingConfirmation,
+	mode: ConversionLockMode
+): Promise<ConversionFundingChecked> {
+	const block = async (): Promise<void> => {
+		let buried = false;
+		try {
+			const b = await tapgarden.buriedBlock(
+				wallet.chain,
+				s.tx,
+				s.binding.minimumDepth
+			);
+			buried =
+				b.height === c.blockHeight &&
+				display(proof.blockHash(b.header)) === c.blockHash &&
+				proof.verifyTxMerkleProof(
+					tapgarden.anchorMerkleProof(b),
+					s.tx,
+					b.header.merkleRoot
+				);
+		} catch {
+			buried = false;
+		}
+		if (!buried) no(L.depth);
+	};
+	await block();
+	const spends = s.toAsset ? [] : await jointRecords(wallet, s);
+	const imports = s.toAsset || s.giver ? await importedFiles(wallet, s, c) : [];
+	conversionLock(c, mode);
+	return { imports, spends, block };
+}
+
+/**
+ * verifyConversionFunding (section 4): the scope, then the shared checks,
+ * whose last lock check is step 6. It writes nothing.
+ */
+export async function verifyConversionLock(
+	wallet: AssetLightningWallet,
+	store: lightning.LightningStore,
+	source: IAssetConversionFundingConfirmation
+): Promise<void> {
+	const c = conversionConfirmation(source);
+	const s = lockScope(wallet, store, c, 'verify');
+	await conversionFundingChecks(wallet, s, c, 'verify');
+}
+
+/** A row names the context's block: its hash and its height. */
+const atBlock = (
+	row: Pick<ConversionDigestRow, 'blockHash' | 'blockHeight'>,
+	c: IAssetConversionFundingConfirmation
+): boolean =>
+	row.blockHash === c.blockHash && row.blockHeight === c.blockHeight;
+
+/** Two record sets the same by identity, asset bytes, amount and watch-only. */
+const sameRecords = (
+	stored: readonly tapgarden.OwnedAssetRecord[],
+	made: readonly tapgarden.OwnedAssetRecord[]
+): boolean =>
+	stored.length === made.length &&
+	made.every((m) =>
+		stored.some(
+			(r) =>
+				key(r) === key(m) &&
+				r.asset === m.asset &&
+				r.amount === m.amount &&
+				r.watchOnly === m.watchOnly
+		)
+	);
+
+/**
+ * Quarantines `records`, else the quarantine text. An empty set is no
+ * quarantine: both stores answer `suspendAssetOutputs([])` with false (S9).
+ */
+const quarantine = async (
+	wallet: AssetLightningWallet,
+	records: readonly tapgarden.OwnedAssetRecord[]
+): Promise<void> => {
+	if (!records.length) return;
+	if (!wallet.stores.suspendAssetOutputs) no(L.storage);
+	if (!(await wallet.stores.suspendAssetOutputs!(records))) no(L.quarantine);
+};
+
+/**
+ * The to-asset taker's import (fact 8): it has no input, which a
+ * transition refuses, so each funding record is written as its file, then
+ * the whole record, on every run. A present record with other asset bytes
+ * refuses before anything is written; `putAsset`'s upsert keeps `spent`.
+ */
+const takerImport = async (
+	wallet: AssetLightningWallet,
+	outputs: readonly { record: tapgarden.OwnedAssetRecord; file: Buffer }[]
+): Promise<void> => {
+	const held = await wallet.stores.assets.listAssets();
+	for (const { record } of outputs)
+		if (held.some((r) => key(r) === key(record) && r.asset !== record.asset))
+			no(L.proofs);
+	for (const { record, file } of outputs) {
+		await wallet.stores.proofs.putProofFile(
+			record.assetId,
+			record.scriptKey,
+			file,
+			record.anchorOutPoint
+		);
+		await wallet.stores.assets.putAsset({ ...record });
+	}
+};
+
+/**
+ * confirmConversionFunding (section 5), inside the wallet lock at both
+ * sides, since both write the asset store. The write order is the
+ * splice's: the `digest/` row staged, then the asset store, then the block
+ * and the lock checked again, then the row confirmed with the `era/` head.
+ * A crash between any two is repaired by the engine's repeat at the same
+ * block: a staged row is run again with its own imports, a confirmed one
+ * answers at once.
+ *
+ * Nothing is released (Q1): the giver's coin freeze is kept for good once
+ * confirmed. Its coins are the candidate's inputs, which the engine
+ * broadcasts again after a reorganisation, so a wallet send that took one
+ * would conflict the candidate out. Keeping it costs nothing a wallet
+ * reads: Beignet keeps a freeze entry after its coin's spend, only an
+ * unfreeze removes one, and its balance counts only live coins. The bound
+ * is one frozen entry per giver coin input per conversion, in the Beignet
+ * wallet's data, which nothing prunes. T4b's revert releases on a revert.
+ */
+export async function confirmConversionLock(
+	wallet: AssetLightningWallet,
+	store: lightning.LightningStore,
+	source: IAssetConversionFundingConfirmation
+): Promise<void> {
+	const c = conversionConfirmation(source);
+	const attempt = hex(c.attempt);
+	await wallet.lock('wallet', async () => {
+		// 1. The scope, then the per-block rule before any chain read (N6).
+		const s = lockScope(wallet, store, c, 'adopt');
+		const row = store.transaction((tx) =>
+			readConversionDigest(tx, c.finalDigest)
+		);
+		if (row && !atBlock(row, c)) no(L.otherBlock);
+		if (row?.status === 'retracted') no(L.retracted);
+		if (row?.status === 'confirmed') return;
+		if (
+			!wallet.stores.commitAssetTransition ||
+			!wallet.stores.suspendAssetOutputs
+		)
+			no(L.storage);
+		// 2. The shared checks, ending with the lock check right before 3.
+		const checked = await conversionFundingChecks(wallet, s, c, 'adopt');
+		const made = checked.imports.map((i) => i.record);
+		// 3. Staged once, and kept on a repeat, which must have made the same
+		// records: step 4 writes the staged ones.
+		const staged = store.transaction((tx): ConversionDigestRow => {
+			const record = requireLiveConversion(tx, attempt);
+			if (record?.state !== 'signed') no(L.differs);
+			const was = readConversionDigest(tx, c.finalDigest);
+			if (was) return was;
+			const next: ConversionDigestRow = {
+				version: 1,
+				status: 'staged',
+				blockHash: c.blockHash,
+				blockHeight: c.blockHeight,
+				imports: made,
+				spends: checked.spends
+			};
+			tx.put(conversionDigestKey(c.finalDigest), conversionJson(next));
+			return next;
+		});
+		if (
+			staged.status !== 'staged' ||
+			!atBlock(staged, c) ||
+			!sameRecords(staged.imports, made)
+		)
+			no(L.conflicts);
+		// 4. The asset store: the staged records with this run's re-anchored
+		// files, under the attempt's own reservation in every transition (S8).
+		const files = new Map(checked.imports.map((i) => [key(i.record), i.file]));
+		const outputs = staged.imports.map((record) => ({
+			record,
+			file: files.get(key(record))!
+		}));
+		for (const at of new Set(outputs.map((o) => o.record.anchorOutPoint)))
+			await wallet.anchor.protectAnchor?.(at);
+		if (s.toAsset && !s.giver) await takerImport(wallet, outputs);
+		else if (
+			!(await wallet.stores.commitAssetTransition!({
+				reservationId: conversionReservation(attempt),
+				inputs: s.local.selected,
+				jointInputs: staged.spends,
+				outputs
+			}))
+		)
+			no(L.conflicts);
+		// 5. The block and the lock again. A failure quarantines what step 4
+		// wrote; the repeat's records carry `spentExternally` as staged, so
+		// they overwrite the quarantine and come back live. Nothing awaits
+		// between this lock check and step 6's commit.
+		try {
+			await checked.block();
+			conversionLock(c, 'adopt');
+		} catch {
+			await quarantine(wallet, staged.imports);
+			no(CONVERSION_LOCK_DISAGREES);
+		}
+		// 6. Confirmed, with the era head, last: an era names only a
+		// conversion whose outcome the asset store holds.
+		store.transaction((tx) => {
+			requireLiveConversion(tx, attempt);
+			const head = readConversionEra(tx, c.channelId);
+			const era: ConversionEraRow = {
+				version: 1,
+				index: head ? head.index + 1 : 1,
+				attempt,
+				finalDigest: c.finalDigest,
+				direction: c.direction,
+				type: s.toAsset ? 'asset' : 'plain',
+				// The engine record's channel type (SQL:5766-5770): to an asset
+				// its asset type, to bitcoin the plain candidate's, each the
+				// terms' target type.
+				channelType: s.terms.targetType,
+				funding: { txid: c.fundingTxid, outputIndex: c.fundingOutputIndex },
+				stateNumber: s.record.parent.stateNumber,
+				blockHash: c.blockHash,
+				blockHeight: c.blockHeight,
+				...(head && {
+					previous: {
+						index: head.index,
+						attempt: head.attempt,
+						finalDigest: head.finalDigest
+					}
+				})
+			};
+			tx.put(
+				conversionDigestKey(c.finalDigest),
+				conversionJson({ ...staged, status: 'confirmed' })
+			);
+			tx.put(conversionEraKey(c.channelId), conversionJson(era));
+		});
+	});
+}
+
+/**
+ * retractConversionFunding (section 6), inside the wallet lock with the
+ * `digest/` row read inside it. It quarantines and marks, and never
+ * deletes: the record and every part, the era head and the row stay, the
+ * parent's joint records stay spent and the giver's inputs stay spent
+ * (T4b's). The reader is skipped for a record it cannot find (missing or
+ * abandoned), in restored mode and off regtest, but the row never is: a
+ * retraction is asked again forever, so it refuses nothing for a record it
+ * cannot find, and a row a restored host holds still takes its own step.
+ */
+export async function retractConversionLock(
+	wallet: AssetLightningWallet,
+	store: lightning.LightningStore,
+	source: IAssetConversionFundingConfirmation
+): Promise<void> {
+	const c = conversionConfirmation(source);
+	const attempt = hex(c.attempt);
+	await wallet.lock('wallet', async () => {
+		// The lock, read once. Defined, it must be reconciled. Undefined, the
+		// retraction goes on (M2): once the sample that wrote `reconcile` is
+		// past its tip, the engine answers undefined for every later retract
+		// context of the entry in the process. That is safe: a `reconcile`
+		// is permanent, retract is asked only for an adopted and reconciled
+		// entry, such an entry never retires, and its block is the adoption
+		// block, which the row's per-block rule still binds. So no lock check
+		// comes before the commits either.
+		const l = c.currentLock();
+		if (l !== undefined && !conversionLockAgrees(c, l, 'reconcile'))
+			no(CONVERSION_LOCK_DISAGREES);
+		const row = store.transaction((tx) =>
+			readConversionDigest(tx, c.finalDigest)
+		);
+		const record = store.transaction((tx) =>
+			readConversionAttempt(tx, attempt)
+		);
+		if (
+			record &&
+			record.state !== 'abandoned' &&
+			wallet.network === 'regtest' &&
+			!restoredFundingLocator(store, c.channelId)
+		)
+			readConversionByAttempt(store, c);
+		const mark = (next: ConversionDigestRow): void =>
+			store.transaction((tx) => {
+				tx.put(conversionDigestKey(c.finalDigest), conversionJson(next));
+				const head = readConversionEra(tx, c.channelId);
+				if (next.from === 'confirmed' && head?.attempt === attempt)
+					tx.put(
+						conversionEraKey(c.channelId),
+						conversionJson({ ...head, reconciling: true })
+					);
+			});
+		if (row && !atBlock(row, c)) no(L.otherBlock);
+		if (row?.status === 'retracted') return;
+		// Suspend first, then mark: a crash between them leaves a row whose
+		// repeat suspends again, never a mark over live records.
+		if (row?.status === 'confirmed') {
+			await quarantine(wallet, row.imports);
+			mark({ ...row, status: 'retracted', from: 'confirmed' });
+			return;
+		}
+		if (row?.status === 'staged') {
+			// Only the records step 4 wrote: a crash may have stopped it.
+			const held = await wallet.stores.assets.listAssets();
+			const present = row.imports.filter((e) =>
+				held.some((r) => key(r) === key(e) && r.asset === e.asset)
+			);
+			// The giver's and the to-bitcoin taker's step 4 is one transition,
+			// so it wrote all or none; the to-asset taker writes record by
+			// record. A record this host cannot find gives no role, and the
+			// row is taken as the taker's, quarantining what is there.
+			const oneWrite = c.direction === 'to-bitcoin' || record?.role === 'giver';
+			if (oneWrite && present.length && present.length !== row.imports.length)
+				no(L.quarantine);
+			await quarantine(wallet, present);
+			mark({ ...row, status: 'retracted', from: 'staged' });
+			return;
+		}
+		mark({
+			version: 1,
+			status: 'retracted',
+			from: 'none',
+			blockHash: c.blockHash,
+			blockHeight: c.blockHeight,
+			imports: [],
+			spends: []
+		});
+	});
+}

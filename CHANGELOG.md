@@ -7,6 +7,16 @@ published yet; both packages are at 0.0.1 and marked private.
 
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, the host hands the engine
+  `verifyConversionFunding`, which checks the released candidate at its lock
+  depth and its proofs and writes nothing, `confirmConversionFunding`, which
+  imports the conversion's outcome at its adoption block into the asset
+  store and records it in new `digest/` and `era/` rows while the quote
+  giver's coins stay frozen, and `retractConversionFunding`, which
+  quarantines what confirm imported and deletes nothing; they are not for
+  apps yet. A build before this one ignores `digest/` and reads `era/` only
+  as the guard that refuses a to-bitcoin conversion of a converted channel.
+- Asset Lightning, conversion splice (beignet#2151): with
+  `dualFunding.assetConversion` on, the host hands the engine
   `signConversionFunding`, in which the quote giver signs its own coins and,
   to an asset, its anchors of the frozen funding while they are still
   reserved and the taker answers `[]`, each recording the attempt signed
