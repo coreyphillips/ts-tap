@@ -1704,9 +1704,11 @@ record a wallet send spent after the release is said once with its
 outpoint, and the freighter finds that send's outputs spent. The channel
 stays held, with no balance coming back to it, and the units the conversion
 moved to the taker's side stay in the held channel. No `era/` head is
-written, and no coin is released or frozen. The settle is said once to
-`onError` ("Asset conversion candidate confirmed after its revert, and its
-outcome is imported").
+written, and no coin is released or frozen but by the anchor protection
+every import takes (an imported anchor the Bitcoin wallet lists is frozen
+under its tag, as at a confirm). The settle is said once to `onError`
+("Asset conversion candidate confirmed after its revert, and its outcome is
+imported").
 
 The settle runs from `resume()`, with the option on, after the revert's
 pass: the listing's hold is its cue (each channel the engine lists with its

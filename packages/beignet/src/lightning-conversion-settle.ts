@@ -169,9 +169,13 @@ const settleRow = async (
 	let depth: number;
 	try {
 		s = readConversionByAttempt(store, contextOf(row));
-		// The depth the revert itself counted as final (Q5).
-		depth = Math.max(s.binding.minimumDepth, REVERT_DEPTH);
-		if (!Number.isSafeInteger(depth)) throw Error('Unreadable binding depth');
+		// The depth the revert itself counted as final (Q5), over a lock depth
+		// that is a whole number of at least 1, which the core's file moves
+		// wait for too.
+		const lock = s.binding.minimumDepth;
+		if (!Number.isSafeInteger(lock) || lock < 1)
+			throw Error('Unreadable binding depth');
+		depth = Math.max(lock, REVERT_DEPTH);
 	} catch (error) {
 		return skip('record', error);
 	}

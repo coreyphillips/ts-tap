@@ -948,6 +948,35 @@ describe('the late settle of a reverted conversion of the wallet host (#2151 T4b
 					await resume([row(id(0xa), 'ERRORED')]);
 					expect(handed.splice(0)).to.deep.equal([[id(0xa)]]);
 					DualConversionHost.prototype.settlePass = forward;
+					// Chained after the revert pass's promise (N5): a revert pass
+					// that ends late is still the first to end.
+					const revertPass = DualConversionHost.prototype.revertPass;
+					const order: string[] = [];
+					DualConversionHost.prototype.revertPass = function (
+						this: DualConversionHost
+					): Promise<void> {
+						return revertPass
+							.call(this)
+							.then(() => sleep(50))
+							.then(() => {
+								order.push('revert');
+							});
+					};
+					DualConversionHost.prototype.settlePass = function (
+						this: DualConversionHost,
+						held: readonly string[]
+					): Promise<void> {
+						order.push('settle');
+						return forward.call(this, held);
+					};
+					try {
+						await resume([row(id(0xa), 'ERRORED')]);
+					} finally {
+						DualConversionHost.prototype.revertPass = revertPass;
+						DualConversionHost.prototype.settlePass = forward;
+					}
+					expect(order).to.deep.equal(['revert', 'settle']);
+					expect(handed.splice(0)).to.deep.equal([[id(0xa)]]);
 					// A live attempt listed with neither: never read.
 					const reads = g.reads;
 					const before = await snapshot(g);
@@ -1085,7 +1114,7 @@ describe('the late settle of a reverted conversion of the wallet host (#2151 T4b
 			}
 		});
 
-		it("the waiting reads come outside the wallet lock (N8): with the lock held, the pass makes its status, waitForConfirmation and the files' header reads within a bounded wait and writes nothing; once the lock is free it settles", async function () {
+		it("the waiting reads come outside the wallet lock (N8): with the lock held, the pass makes its status, waitForConfirmation and the files' header reads within a bounded wait and writes nothing; once the lock is free it settles, with no chain read while it holds the lock", async function () {
 			if (!revocable()) return this.skip();
 			const x = await staged({ toAsset: true, change: true, attempt: 0xd1 });
 			await reverted(x);
@@ -1104,6 +1133,22 @@ describe('the late settle of a reverted conversion of the wallet host (#2151 T4b
 				await gate;
 			});
 			await inside;
+			// Every chain read made while the settle holds the wallet lock
+			// (section 4 reads no chain): none may be made there.
+			const lock = g.s.wallet.lock;
+			const underLock: string[] = [];
+			(g.s.wallet as { lock: typeof lock }).lock = <V>(
+				scope: string,
+				fn: () => Promise<V>
+			): Promise<V> =>
+				lock(scope, async () => {
+					const from = g.log.length;
+					try {
+						return await fn();
+					} finally {
+						if (scope === 'wallet') underLock.push(...g.log.slice(from));
+					}
+				});
 			let run: Promise<void> | undefined;
 			const count = (name: string): number =>
 				g.log.slice(log).filter((r) => r === name).length;
@@ -1137,8 +1182,10 @@ describe('the late settle of a reverted conversion of the wallet host (#2151 T4b
 			}
 			await holding;
 			await run;
+			(g.s.wallet as { lock: typeof lock }).lock = lock;
 			expect(settleOf(x, g)?.status).to.equal('settled');
 			expect(revertOf(x, g)!.later).to.deep.equal({ version: 1 });
+			expect(underLock, 'a chain read under the wallet lock').to.deep.equal([]);
 		});
 
 		it('a height or merkle mismatch is refused with the depth text, said once, with nothing written', async function () {
@@ -1478,6 +1525,16 @@ describe('the late settle of a reverted conversion of the wallet host (#2151 T4b
 				const binding = rowOf(p, partKey(x.w, 'binding'));
 				const rows: [string, string, string | undefined][] = [
 					['no binding', partKey(x.w, 'binding'), undefined],
+					[
+						'a lock depth that is not a whole number',
+						partKey(x.w, 'binding'),
+						bytes(
+							pack({
+								...unpack<Record<string, unknown>>(unbytes(binding!)),
+								minimumDepth: 2.5
+							})
+						)
+					],
 					['no record', recordAt, undefined],
 					['an unreadable record', recordAt, '{"version":7}'],
 					[
