@@ -166,8 +166,9 @@ export const conversionLedgerAt = (
 		(view.head?.stateNumber ?? 0n) !== BigInt(stateNumber)
 	)
 		return refuse(x.ledger);
-	// Until the era reader knows conversions (T5b), a converted
-	// channel's ledger is not the one its units are now in.
+	// The ledger is the opening's until the sites that convert read the
+	// era (#2151 T5b4): a converted channel's is not the one its units
+	// are now in.
 	if (ledger!.converted) refuse(x.converted);
 	if (view.issuances.length > 1) refuse(x.several);
 	if (view.issuances.length !== 1 || !view.issuances[0].equals(assetId))

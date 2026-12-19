@@ -382,7 +382,7 @@ export const enrolledParent = (origin: {
 /**
  * To bitcoin, the parent at N through the splice's loader, which verifies
  * every history and the era's exits: an era row refuses (a converted
- * channel's ledger is not this one, T5b), the opening must be generation
+ * channel's ledger is not this one, T5b4), the opening must be generation
  * 5, and this host's ledger head must be at N, its digest the loader's.
  */
 export async function loadConversionParent(

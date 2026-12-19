@@ -643,7 +643,13 @@ const outPointOf = (at: string): { hash: Buffer; index: number } => {
  * Asset, plain, asset on the opened channel at the `n`th device: the asset
  * opening and b1's head 1 to bitcoin, as its real confirm wrote them, then
  * world 1's era of the same roles as head 2, the head its confirm would
- * write after head 1.
+ * write after head 1. A stand-in for a path this version reaches: a
+ * channel the engine does not list as an asset channel converts to an
+ * asset, and nothing on that side reads the `era/` head, so a channel
+ * converted to bitcoin can convert back. The staging converts a channel
+ * once, so head 2 is written here as confirm writes it, key for key. Era
+ * 2's record parent and its candidate's input name world 1's plain
+ * funding, not era 1's, and no case here reads either.
  */
 const apa = (b: Built, n: number, extra: Rows = {}): Rows => {
 	const d = b.b1.devices[n];
@@ -1091,10 +1097,45 @@ describe('a channel conversion era, read by the profile view through one reader 
 					),
 					d.name + ' other parent'
 				).to.deep.equal(throws(UNREADABLE));
+				// The stuck record is the head's own before its parent decides.
+				for (const [what, change] of [
+					['abandoned', { state: 'abandoned' }],
+					['of another channel', { channelId: 'ee'.repeat(32) }],
+					['of another digest', { finalDigest: 'ef'.repeat(32) }],
+					['of another direction', { direction: 'to-asset' }]
+				] as const)
+					expect(
+						syncOutcome(() =>
+							eras.readAssetEra(
+								rowsFn(edited(rows, record, (r) => ({ ...r, ...change }))),
+								d.channelId
+							)
+						),
+						d.name + ' a stuck record ' + what
+					).to.deep.equal(throws(UNREADABLE));
+				expect(
+					syncOutcome(() =>
+						eras.readAssetEra(
+							rowsFn(
+								edited(rows, eraKey(d.channelId), (h) => ({
+									...h,
+									stateNumber: '8'
+								}))
+							),
+							d.channelId
+						)
+					),
+					d.name + ' a stuck record of another state'
+				).to.deep.equal(throws(UNREADABLE));
 			}
 			// To bitcoin of world 1's era (head 2, previous head 1): world 1's
 			// era, held, read from its own parts, once the record's parent
-			// names its funding.
+			// names its funding. A constructed fixture: no path of this version
+			// reaches it, since the start, the builder, the giver's quote and
+			// the conversion parent each refuse a converted channel's conversion
+			// to bitcoin. It pins the resolution only, never a refusal, and the
+			// rows it reads are those a real one would hold once the guards
+			// lift: rerun it over a real second conversion then.
 			const one = b().w1.devices;
 			for (const [n, d] of b().b2.devices.entries()) {
 				const rows = b().b2.parented[n];
@@ -1651,6 +1692,36 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
+		it('ER2: a closed channel held or converted is not recovered while this side holds units its row lists, though its payment balance is 0', () => {
+			for (const [what, d, rows] of [
+				['held', b().b1.devices[0], b().b1.stuck[0]],
+				['converted', b().w1.devices[1], b().w1.confirmed[1]]
+			] as const) {
+				const made = startedService();
+				const id = Buffer.from(d.channelId, 'hex');
+				const channel = fakeProfileChannel(0x77, KEY.toString('hex'));
+				made.node.channels.unshift({
+					...channel,
+					info: {
+						...channel.info,
+						channelId: id,
+						temporaryChannelId: id,
+						state: 'FORCE_CLOSED'
+					}
+				});
+				made.store.transaction((tx) => {
+					for (const [key, value] of Object.entries(rows)) tx.put(key, value);
+				});
+				const row = made.service.channels()[0];
+				expect(row.localAssetBalance, what).to.equal(0n);
+				expect(
+					row.assets.some((item) => (item.local ?? 0n) > 0n),
+					what
+				).to.equal(true);
+				expect(row.recovery, what).to.equal('pending');
+			}
+		});
+
 		it('ER3: payments over a channel opened plain and converted to an asset, and over a reconciling one, take nothing, as before: the incoming HTLC, the info, the planners, the quote, the part bound, the HTLC and the limits', async () => {
 			const d = b().w1.devices[0];
 			const issuance = Buffer.from(
@@ -1702,6 +1773,22 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
+		it('a conversion era held reconciling: each entry point refuses with its no-opening text, as one not held, so the gate passes no held conversion era either', async () => {
+			for (const [n, d] of b().w1.devices.entries()) {
+				const rows = b().w1.reconciling[n];
+				const x = partsOf(rows, d.attempt);
+				expect(
+					await entries(d, rows, x.outpoint, roundAt(d, rows)),
+					d.name
+				).to.deep.equal({
+					checkCurrent: throws(NO_OPENING),
+					verified: throws(NO_ADMISSION),
+					openingParent: throws(NO_EVIDENCE),
+					updateFunding: throws(NO_UPDATE)
+				});
+			}
+		});
+
 		it('converted to bitcoin: each entry point refuses with its no-opening text, where the opening read before; the claims and backup are as without the head', async () => {
 			for (const [n, d] of b().b1.devices.entries()) {
 				const rows = b().b1.confirmed[n];
@@ -1746,6 +1833,51 @@ describe('a channel conversion era, read by the profile view through one reader 
 				expect(await claims(d, rows), d.name).to.deep.equal(
 					await claims(d, without(rows, eraKey(d.channelId)))
 				);
+			}
+		});
+
+		it('an asset opening under a head that does not read, or of an end this build does not know: each entry point refuses Unreadable asset conversion era and the view reads unreadable, neither falling back to the opening', async () => {
+			for (const [n, d] of b().b1.devices.entries()) {
+				const confirmed = b().b1.confirmed[n];
+				const head = eraKey(d.channelId);
+				for (const [what, rows] of [
+					['a head that does not read', { ...confirmed, [head]: '"era"' }],
+					[
+						'an unknown end',
+						edited(confirmed, head, (h) => ({ ...h, ended: 'later' }))
+					]
+				] as const) {
+					expect(
+						await entries(
+							d,
+							rows,
+							openingOutpoint(rows, d.channelId),
+							roundAt(d, rows)
+						),
+						d.name + ' ' + what
+					).to.deep.equal(refusedEach(UNREADABLE));
+					const errors: string[] = [];
+					expect(
+						readProfileChannel(
+							storeOf(rows).store,
+							Buffer.from(d.channelId, 'hex'),
+							[],
+							(error) => errors.push((error as Error).message)
+						),
+						d.name + ' ' + what
+					).to.deep.equal({
+						view: {
+							channelId: Buffer.from(d.channelId, 'hex'),
+							initiator: false,
+							fundings: [],
+							issuances: [],
+							free: [],
+							peer: [],
+							unreadable: true
+						}
+					});
+					expect(errors, d.name + ' ' + what).to.deep.equal([UNREADABLE]);
+				}
 			}
 		});
 

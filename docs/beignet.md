@@ -1455,17 +1455,18 @@ listed but not payable before a later version: every payment reader takes
 it as a channel whose ledger cannot be read, so its payment balances are 0,
 an HTLC over it is refused (`ERR_BEIGNET_LN_PAYMENT`), no planner, quote or
 part bound counts it, and the payment limits leave it out. A channel
-converted to bitcoin has no view. `held: true` marks the view and row of an
-era the engine holds the channel on: a conversion whose adoption a
-reorganisation retracted, or the era a stuck conversion started from, which
-is current again; no payment takes it either. Three holds leave no `era/`
-head to read, so their view is the era before them with no `held`: a
-retraction before this host's confirm, a stuck revert before it, and a late
-settle. The engine's own hold refuses this side's updates, splices and the
-cooperative close over such a channel first. Splices and update rounds over a converted channel
-refuse as over a channel with no opening, and over an opening a stuck
-conversion left current with "Funding reorganization is awaiting
-reconciliation"; claims and the backup still read the channel's opening.
+converted to bitcoin has no view. `held: true` (not the row's
+`engine: 'held'`) marks the view and row of an era the engine holds the
+channel on: a conversion whose adoption a reorganisation retracted, or the
+era a stuck conversion started from, which is current again; no payment
+takes it either. Three holds leave no `era/` head to read, so their view is
+the era before them with no `held`: a retraction before this host's
+confirm, a stuck revert before it, and a late settle. The engine's own hold
+refuses this side's updates, splices and the cooperative close over such a
+channel first. Splices and update rounds over a converted channel refuse as
+over a channel with no opening, and over an opening a stuck conversion left
+current with "Funding reorganization is awaiting reconciliation"; claims
+and the backup still read the channel's opening.
 
 A payment past the primary over those channels, and what this version leaves
 as it is:

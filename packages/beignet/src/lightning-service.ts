@@ -478,7 +478,9 @@ export interface AssetChannelView {
 	converted?: true;
 	/**
 	 * A channel of the profile the engine holds on its current era's funding
-	 * (`AssetProfileChannelView`'s `held`): its payment balances are 0.
+	 * (`AssetProfileChannelView`'s `held`): its payment balances are 0. Not
+	 * `engine: 'held'`, which says only that the engine node holds the
+	 * channel at all.
 	 */
 	held?: true;
 }
@@ -3846,10 +3848,16 @@ export class AssetLightningService {
 			info.undeliveredOutcomes > 0
 				? { undeliveredOutcomes: info.undeliveredOutcomes }
 				: {}),
+			// A converted or held channel's payment balance is 0, but the units
+			// its row lists are this side's: a close of it is over only once
+			// they are back (#2151 T5b1). Any other view's free units are its
+			// payment balance.
 			recovery: this.recoveryOf(
 				status,
 				String(info.state),
-				info.localAssetBalance,
+				view
+					? view.free.reduce((total, item) => total + item.units, 0n)
+					: info.localAssetBalance,
 				info.channelId
 			),
 			...waiting,
