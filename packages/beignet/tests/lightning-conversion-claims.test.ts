@@ -36,6 +36,7 @@ import {
 	type Proposal
 } from '../src/lightning-dual-funding-data';
 import { PayoutWallet, type PendingPayout } from '../src/lightning-dual-payout';
+import { retainSplice } from '../src/lightning-dual-splice-store';
 import {
 	payoutReceiptBytes,
 	readPayoutReceipt,
@@ -1503,20 +1504,57 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 			}
 		});
 
-		it('a state above the seed refuses with the update text, before any round receipt is read', async () => {
+		it('a state above the seed is answered by its round receipt when one exists, as an era 0 round is (#2151 T5b3), and refused "Missing durable splice record" without one', async () => {
 			for (const { seat, rows } of [
 				toAssets()[1],
 				toAssets()[3],
 				apa(b(), 1)
 			]) {
 				const ctx = conversionClaim(seat, rows, 'seed', 'local');
+				const above = BigInt(ctx.update!.stateNumber) + 1n;
+				const digest = 'cd'.repeat(32);
 				ctx.update = {
 					...ctx.update!,
-					stateNumber: String(BigInt(ctx.update!.stateNumber) + 1n)
+					roundDigest: digest,
+					stateNumber: String(above)
 				};
 				expect(await claimed(seat, rows, ctx), seat.name).to.deep.equal(
-					throws(T.noHolder)
+					throws(T.round)
 				);
+				// A round's secured receipt over the era's funding at that state,
+				// holding the commitment the claim names, its proofs in base64
+				// and the binding's depth, as the round's own retain keeps them.
+				const x = partsOf(rows, seat.attempt);
+				expect(x.b.minimumDepth, seat.name).to.equal(x.depth);
+				const { store } = storeOf(rows);
+				retainSplice(
+					store,
+					`update/${seat.channelId}/${above}/${digest}/retained`,
+					pack({
+						channelId: seat.channelId,
+						digest,
+						stateNumber: String(above),
+						members: [
+							{
+								outpoint: x.outpoint,
+								minimumDepth: x.depth,
+								fundingRoot: x.b.fundingRoot,
+								fundingProofs: bytes(unhex(x.b.fundingProofs)),
+								localProofs: x.b.localProofs,
+								localCommitment: x.b.localCommitment,
+								remoteProofs: x.b.remoteProofs,
+								remoteCommitment: x.b.remoteCommitment
+							}
+						]
+					})
+				);
+				expect(
+					await claimed(seat, rowsOf(store), ctx),
+					seat.name
+				).to.deep.equal({
+					owner: conversionOwner(rows, seat.attempt),
+					funding: conversionFunding(rows, seat.attempt, 'seed')
+				});
 			}
 		});
 
@@ -2408,8 +2446,10 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 								...other.update,
 								stateNumber: String(BigInt(N) + 1n)
 							};
+						// Past the seed a round's receipt is read (#2151 T5b3), and
+						// the stub keeps none.
 						expect(await claimed(seat, rows, other)).to.deep.equal(
-							throws(shape === 'candidate' ? T.splice : T.noHolder)
+							throws(shape === 'candidate' ? T.splice : T.round)
 						);
 					}
 					// The engine gives no view of another conversion's digest.
@@ -2430,7 +2470,7 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 			expect(views).to.equal(9);
 		});
 
-		it("recoverHtlc on era 0 after a conversion: the opening's locator answers, a lineage that ends elsewhere and the conversion candidate's funding are refused with the HTLC claim's text, and a funding that names no era at the gate", async function () {
+		it("recoverHtlc on era 0 after a conversion: the opening's locator answers, a lineage that ends elsewhere is refused with the HTLC claim's text, the conversion candidate's funding by its era's candidate rule and then the HTLC claim's text, and a funding that names no era at the gate", async function () {
 			let ran = false;
 			await exerciseUpdate.call(
 				this,
@@ -2471,6 +2511,21 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 								fundingOutputIndex: Number(index)
 							}
 						};
+						// The candidate's funding names the conversion's era
+						// (#2151 T5b3): its candidate rule runs first, this side's
+						// opener role, then the claim's commitment, which spends the
+						// opening's funding and not the era's, is refused.
+						expect(
+							await outcome(() =>
+								w.service.recoverHtlc({
+									...converted,
+									candidate: {
+										...converted.candidate,
+										isInitiator: !converted.candidate.isInitiator
+									}
+								})
+							)
+						).to.deep.equal(throws(T.candidate));
 						expect(
 							await outcome(() => w.service.recoverHtlc(converted))
 						).to.deep.equal(throws(T.htlc));
@@ -2921,8 +2976,10 @@ describe('the claim rules that read no world (#2151 T5b2)', () => {
 				.split('\n')
 				.filter((line) => pattern.test(line))
 				.map((line) => line.trim());
-		// The claim era by funding at the update and splice branches and the locator.
+		// The claim era by funding at the update and splice branches and the
+		// locator, and at the HTLC claim (#2151 T5b3), its own form.
 		expect(lines('lightning-dual-funding.ts', /\bclaimEra\(/)).to.deep.equal([
+			'? claimEra(',
 			'era = claimEra(',
 			'const era = claimEra('
 		]);
@@ -2931,6 +2988,11 @@ describe('the claim rules that read no world (#2151 T5b2)', () => {
 				/claimEra\(\s*storeRows\(this\.store\),\s*storeKeys\(this\.store\),\s*channelId,\s*fundingPoint\s*\)/g
 			)
 		).to.have.length(2);
+		expect(
+			source('lightning-dual-funding.ts').match(
+				/claimEra\(\s*storeRows\(this\.store\),\s*storeKeys\(this\.store\),\s*ctx\.candidate\.channelId,\s*scope\.fundingTxid \+ ':' \+ scope\.fundingOutputIndex\s*\)/g
+			)
+		).to.have.length(1);
 		expect(lines('lightning-dual-backup.ts', /\bclaimEra\(/)).to.deep.equal([
 			': claimEra(rows, (prefix) => tx.keys(prefix), channelId, claimed);'
 		]);

@@ -5,6 +5,27 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): payments and HTLC
+  claims run over a converted asset channel. Its update rounds are checked
+  over the conversion's funding, the first above the conversion's state
+  binding the engine's digest of that state; each side's next HTLC id is
+  learned from its first add in the era, which the engine has checked
+  (beignet#2279), and once both sides have added the digest is checked
+  against the host's own, a mismatch stopping payments over that era for
+  good ("Asset conversion seed differs from the engine's first round"); the
+  view's `next` reads 0 for a side that has not added in the era. A channel
+  the engine holds with no `era/` head naming the hold (a retraction or a
+  stuck revert before this host's confirm, or a late settle) now reads
+  `held` and pays nothing, and its opening refuses splices with the held
+  text. The force-close outputs and HTLCs of every round above the
+  conversion's state are claimed by that era. Splices over a converted
+  channel still need a later version, so the opt-in stays regtest only and
+  not for apps yet. Once a payment passes a converted channel's seed, a
+  build before this one cannot claim that channel's force-close outputs
+  above the seed: do not downgrade past this version while such a channel
+  is open. The ledger's new `seed` field is optional, and an older build's
+  view reads the receipts as before. A mismatch writes one new kind of row,
+  `dual-conversion/v1/seed-mismatch/<finalDigest>`.
 - Asset Lightning, conversion splice (beignet#2151): a converted channel's
   force-close outputs, and those of its conversion's candidate before the
   lock or never adopted, are claimed by the era their funding belongs to,

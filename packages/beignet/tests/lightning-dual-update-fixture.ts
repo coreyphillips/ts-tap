@@ -47,13 +47,20 @@ type HtlcPort = {
 	): UpdateHolder['htlcOutputs'][number]['tree'];
 	buildTaprootSecondLevelOutput(...args: unknown[]): { output: Buffer };
 };
+/**
+ * Device `me`'s view of holder `holder`'s commitment at `state` over
+ * `tx`'s output `index` (the opening's 0 when left out; a conversion era's
+ * candidate output, #2151 T5b3), with `logical`'s HTLCs and both balance
+ * outputs at `payoutValue`.
+ */
 export function view(
 	me: number,
 	holder: number,
 	state: number,
 	tx: Transaction,
 	logical: UpdateHtlc[],
-	payoutValue = 15000
+	payoutValue = 15000,
+	index = 0
 ): UpdateHolder {
 	const p = point(holder, state),
 		k = native.channel.deriveCommitmentKeys(
@@ -66,7 +73,7 @@ export function view(
 		port = native.script as unknown as HtlcPort;
 	bare.version = 2;
 	bare.locktime = 0x20000000 + state;
-	bare.addInput(tx.getHash(), 0, 0x80000000);
+	bare.addInput(tx.getHash(), index, 0x80000000);
 	const local = openingScripts().buildTaprootToLocalOutput(
 		k.revocationPubkey,
 		k.localDelayedPubkey,

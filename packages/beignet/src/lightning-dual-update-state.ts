@@ -9,7 +9,9 @@ import {
 } from './lightning-dual-funding-data';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
-	assetEra,
+	paymentEra,
+	type AssetEra,
+	type ConversionEra,
 	type EraLocal,
 	type EraParticipant,
 	type OpeningEra
@@ -57,10 +59,35 @@ export interface StoredHtlc {
 	cltvExpiry: number;
 	allocations: { assetId: string; units: string }[];
 }
+/**
+ * A conversion era's seed as its rounds learn it (#2151 T5b3, contract
+ * v1.2 section 3): the digest its first round bound as its prior, and each
+ * side's first HTLC id in the era. The seed continues the old ledger's
+ * HTLC ids, which no host context carries (beignet#2279), and the engine
+ * checks every add's id against the seed's before any host call sees the
+ * round, so each side's first add the engine passed names that side's
+ * seed id. Once both are known the digest is checked against them.
+ */
+export interface SeedLedger {
+	/** The first round's prior digest, hex: the engine's seed digest. */
+	digest: string;
+	/** Each side's first HTLC id in the era, decimal; absent until it adds. */
+	ids: { local?: string; peer?: string };
+}
 export interface UpdateLedger {
 	balances: Balance[];
 	htlcs: StoredHtlc[];
+	/**
+	 * Each side's next HTLC id, decimal. A conversion era's side that has
+	 * not added in the era reads `'0'`, a placeholder never compared.
+	 */
 	next: { local: string; peer: string };
+	/**
+	 * A conversion era's only, from its seed plus 1 on, carried round to
+	 * round: an opening's ledger never has it, so its receipts keep their
+	 * bytes, and a reader of `next` alone reads it as before.
+	 */
+	seed?: SeedLedger;
 }
 export const updateKey = (
 	r: Pick<UpdateRound, 'channelId' | 'stateNumber' | 'digest'>
@@ -81,15 +108,15 @@ function record<T>(value: T | undefined): T {
 }
 /**
  * A channel's current asset era on this device, with this side's plan of
- * it: an opening's, which is all `assetEra` gives the sites until a later
- * version widens it for a conversion's (#2151 T5b1).
+ * it: an opening's, or a conversion's (#2151 T5b3), whose `local` is the
+ * channel opener's role at generation 5.
  */
 export interface EnrolledEra {
-	era: OpeningEra;
+	era: OpeningEra | ConversionEra;
 	local: EraLocal;
 }
-/** The era `assetEra` read for a channel, as this device enrolled in it. */
-export function enrolledEra(era: OpeningEra | undefined): EnrolledEra {
+/** The era `paymentEra` read for a channel, as this device enrolled in it. */
+export function enrolledEra(era: AssetEra | undefined): EnrolledEra {
 	if (!era) throw Error('Missing original opening');
 	const local = era.local();
 	if (!local)
@@ -113,16 +140,63 @@ export const participantBalances = (
 	}));
 };
 /**
+ * A conversion era's one funding as a round covers it (#2151 T5b3,
+ * contract v1.2 section 2): the era's own, with its `final` built as the
+ * conversion's candidate round built its own (CEX:552-559), so each
+ * receipt carries what a claim above the seed compares: the part's output
+ * index, proofs (base64) and digest (hex) as it keeps them, the binding's
+ * lock depth, the candidate with no witnesses, and the era's root. Keys
+ * and payouts are the pair's in this side's order, from `participants()`
+ * in the channel opener's order, and the balances are the seed's units.
+ * It reads no `active/` head and no splice pointer: a conversion era
+ * splices only in a later version, and an earlier era's splice rows must
+ * never become its root. A member that does not read refuses as a missing
+ * record.
+ */
+function conversionFunding(
+	era: ConversionEra,
+	local: EraLocal
+): FundingInventory {
+	const pair = record(era.participants()),
+		mine = local.owner === 'initiator' ? 0 : 1;
+	const funding = record(era.funding()),
+		part = record(era.finalProofs()),
+		depth = record(era.depth());
+	return {
+		outpoint: funding.outpoint,
+		final: {
+			fundingIndex: part.fundingIndex,
+			minimumDepth: depth,
+			transaction: funding.stripped,
+			root: funding.eraRoot,
+			proofs: part.proofs,
+			proofDigest: part.proofDigest
+		},
+		keys: [pair[mine].jointKey, pair[1 - mine].jointKey],
+		localKey: local.joint,
+		payouts: [pair[mine].payoutKey, pair[1 - mine].payoutKey],
+		balances: participantBalances([pair[mine], pair[1 - mine]])
+	};
+}
+/**
  * The fundings a round of `channelId` covers on this device: the root (the
  * active splice's head or the opening) and each pending candidate of it
  * whose Bitcoin witnesses are kept, root first. A splice not yet witnessed
- * is not among them. This side is the plan's owner.
+ * is not among them. This side is the plan's owner. A conversion era's is
+ * its one funding (`conversionFunding`).
  */
 export function liveFundings(
 	store: lightning.LightningStore,
 	channelId: string,
 	{ era, local }: EnrolledEra
 ): { live: string[]; candidates: Map<string, FundingInventory> } {
+	if (era.kind === 'conversion') {
+		const base = conversionFunding(era, local);
+		return {
+			live: [base.outpoint],
+			candidates: new Map([[base.outpoint, base]])
+		};
+	}
 	const pair = record(era.participants()),
 		mine = local.owner === 'initiator' ? 0 : 1;
 	const original = record(era.funding());
@@ -216,6 +290,16 @@ export function updateFunding(
 	store: lightning.LightningStore,
 	r: UpdateRound
 ): FundingInventory[] {
+	return updateEra(store, r).fundings;
+}
+/**
+ * `updateFunding` with the era it read (#2151 T5b3): a round's own checks
+ * read the era's kind and seed for its first round and its seed's ids.
+ */
+export function updateEra(
+	store: lightning.LightningStore,
+	r: UpdateRound
+): { era: AssetEra; fundings: FundingInventory[] } {
 	unhex(r.channelId, 32);
 	if (
 		!Buffer.isBuffer(r.digest) ||
@@ -225,10 +309,11 @@ export function updateFunding(
 		r.stateNumber >= 1n << 48n
 	)
 		throw Error('Invalid state update identity');
-	// Split in this order so that every throw keeps its place: the
-	// opening, its plan against the round, then the live fundings, which
-	// the profile's view reads the same way with no round.
-	const enrolled = enrolledEra(assetEra(store, r.channelId)),
+	// Split in this order so that every throw keeps its place: the era,
+	// its plan against the round, then the live fundings, which the
+	// profile's view reads the same way with no round. A conversion era's
+	// plan is the opener's role at generation 5, so its round must be too.
+	const enrolled = enrolledEra(paymentEra(store, r.channelId)),
 		local = enrolled.local;
 	if (
 		local.walletGeneration !== (r.walletGeneration ?? 4) ||
@@ -249,7 +334,10 @@ export function updateFunding(
 		new Set(r.members.map((x) => x.outpoint)).size !== live.size
 	)
 		throw Error('Update must cover every enforceable funding output');
-	return r.members.map((m) => {
+	// One encoding for every era: the proofs as base64, as both the
+	// opening's `final` and a conversion's `final` part keep them. Only a
+	// conversion's `exits` receipt keeps hex proofs, and no member reads it.
+	const members = r.members.map((m) => {
 		const f = candidates.get(m.outpoint);
 		if (
 			!f ||
@@ -264,6 +352,7 @@ export function updateFunding(
 			throw Error('Update funding differs from the approved wallet generation');
 		return f;
 	});
+	return { era: enrolled.era, fundings: members };
 }
 const other = (s: Device): Device => (s === 'local' ? 'peer' : 'local');
 export function htlcRow(h: UpdateHtlc): StoredHtlc {
@@ -333,7 +422,17 @@ export function advanceLedger(
 			)
 				throw Error('Invalid asset update host record');
 			const h = htlcRow(c.htlc);
-			if (l.next[h.offeredBy] !== h.id)
+			// A conversion era's side that has not added in the era yet takes
+			// this add's id as its seed's next id (beignet#2279): the engine
+			// checked it against the seed (ASB:261-277) before any host call
+			// saw the round, and every member signs from the batch's own next
+			// ids (ASB:708-725), so it is the engine's checked id. Its `next`
+			// of '0' is a placeholder and is never compared. Only an add
+			// learns, and only once; every later add of the side is checked.
+			const seed = l.seed;
+			if (seed && seed.ids[h.offeredBy] === undefined)
+				seed.ids[h.offeredBy] = h.id;
+			else if (l.next[h.offeredBy] !== h.id)
 				throw Error('Unexpected HTLC id for offerer');
 			for (const a of h.allocations) {
 				const b = l.balances.find((balance) => balance.id === a.assetId);

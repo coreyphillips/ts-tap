@@ -1,5 +1,5 @@
 import { Transaction } from 'bitcoinjs-lib';
-import type { lightning } from 'ts-tap';
+import { encoding, type lightning } from 'ts-tap';
 import type {
 	ConversionBinding,
 	ExitEvidencePart
@@ -14,9 +14,11 @@ import {
 	conversionPartKey,
 	conversionTermsKey,
 	readConversionAttempt,
+	readConversionDigest,
 	readConversionEra,
 	readConversionFinal,
 	readConversionJson,
+	readConversionRevert,
 	type ConversionAttemptRecord,
 	type ConversionEraRow
 } from './lightning-dual-conversion-store';
@@ -65,9 +67,21 @@ const ACTIVE = 'dual-splice/v1/active/';
 const UNREADABLE = 'Unreadable asset conversion era';
 /** The current-era sites' refusal of a held era (US:135, SP:210). */
 const HELD = 'Funding reorganization is awaiting reconciliation';
+/**
+ * Every round's refusal of a conversion era whose seed digest differs from
+ * the one the engine's first round bound (#2151 T5b3), one of the round's
+ * own check texts: it says nothing of balances, keys or paths.
+ */
+export const SEED_MISMATCH =
+	"Asset conversion seed differs from the engine's first round";
 
 /** The conversion attempts' records and parts, every channel's. */
 const ATTEMPTS = conversionNamespace + 'attempt/';
+/**
+ * A conversion era's seed mismatch, by the era's final digest (#2151
+ * T5b3): written once, by the round that finds it, and never deleted.
+ */
+const MISMATCHED = conversionNamespace + 'seed-mismatch/';
 
 /** One row of the Lightning store by its whole key; undefined when absent. */
 export type EraRows = (key: string) => string | undefined;
@@ -113,6 +127,11 @@ export interface OpeningEra {
 	 * opening is current again, and the engine holds the channel on it.
 	 */
 	readonly hold?: 'stuck';
+	/**
+	 * With `hold: 'stuck'`, the stuck conversion's seed (#2151 T5b3): no
+	 * round of this era is above it, so its head search stops there.
+	 */
+	readonly ceiling?: bigint;
 	/** This side's plan: `local/<attempt>`. */
 	local(): LocalPlan | undefined;
 	/** Both proposals, initiator first: `paired/<attempt>`. */
@@ -146,6 +165,22 @@ export interface ConversionEraFunding {
 	readonly stripped: string;
 	/** The funding output's value. */
 	readonly valueSats: bigint;
+}
+
+/**
+ * The rest of a conversion era's `final` part (#2151 T5b3): what a round's
+ * members carry of the funding beside `ConversionEraFunding`, each as the
+ * part keeps it, so the era's ledger builds its funding as the
+ * conversion's own candidate round built it, and its receipts carry what
+ * a claim compares.
+ */
+export interface ConversionEraProofs {
+	/** The funding's proof bundle, base64, as the part keeps it. */
+	readonly proofs: string;
+	/** The bundle's digest, hex, as the part keeps it. */
+	readonly proofDigest: string;
+	/** The funding output of the candidate. */
+	readonly fundingIndex: number;
 }
 
 /**
@@ -188,12 +223,19 @@ export interface ConversionEra {
 	 * this era is stuck and this era is current again.
 	 */
 	readonly hold?: 'reconciling' | 'stuck';
+	/**
+	 * With `hold: 'stuck'`, the stuck conversion's seed (#2151 T5b3): no
+	 * round of this era is above it, so its head search stops there.
+	 */
+	readonly ceiling?: bigint;
 	/** This side, with `owner` its role as the channel's opener or acceptor. */
 	local(): EraLocal | undefined;
 	/** Both sides, opener first: their keys, seed units and the giver's group. */
 	participants(): AssetOpenPair<EraParticipant> | undefined;
 	/** The era's funding: the conversion's candidate. */
 	funding(): ConversionEraFunding | undefined;
+	/** The `final` part's proofs, digest and output (#2151 T5b3). */
+	finalProofs(): ConversionEraProofs | undefined;
 	/** The seed's exits, this side's and its peer's, from `exit-evidence`. */
 	exits(): EraExits | undefined;
 	/** The quote giver's input histories, for the issuance's decimals. */
@@ -484,6 +526,25 @@ export function conversionEraOf(
 			})
 		),
 		funding: (): ConversionEraFunding | undefined => funding,
+		// The proofs and their digest as the part keeps them, base64 and hex,
+		// never re-encoded: the round's members compare the proofs as base64
+		// (US:259), and the receipts carry them so into the claims.
+		finalProofs: once(() =>
+			readable((): ConversionEraProofs | undefined => {
+				const raw = tx.get(conversionPartKey(attempt, 'final'));
+				if (raw === undefined) return undefined;
+				const final = readConversionFinal(raw);
+				return typeof final.proofs === 'string' &&
+					/^[0-9a-f]{64}$/.test(final.proofDigest) &&
+					Number.isSafeInteger(final.fundingIndex)
+					? {
+							proofs: final.proofs,
+							proofDigest: final.proofDigest,
+							fundingIndex: final.fundingIndex
+						}
+					: undefined;
+			})
+		),
 		exits: once(() =>
 			readable((): EraExits | undefined => {
 				const raw = tx.get(conversionPartKey(attempt, 'exit-evidence'));
@@ -585,6 +646,12 @@ const stuckEra = (
 	if (parent.type === 'plain') return undefined;
 	if (parent.type !== 'asset') return no();
 	const at = parent.txid + ':' + parent.outputIndex;
+	// The era current again ends at the stuck conversion's seed: a round
+	// above it would be one over the stuck era. A defence only (#2151
+	// T5b3): conversions alternate types, and only a stuck conversion to
+	// bitcoin leaves an asset era current, which writes no round of its
+	// own, so no real flow reaches a height above it.
+	const ceiling = BigInt(parent.stateNumber);
 	if (head.previous)
 		return {
 			...conversionEraOf(
@@ -594,7 +661,8 @@ const stuckEra = (
 				head.previous.index,
 				{ finalDigest: head.previous.finalDigest, type: 'asset', funding: at }
 			),
-			hold: 'stuck'
+			hold: 'stuck',
+			ceiling
 		};
 	const opening = openingEra(rows, channelId);
 	if (!opening) return no();
@@ -605,7 +673,7 @@ const stuckEra = (
 		return funding && outpointOf(funding.transaction, funding.fundingIndex);
 	});
 	if (live !== at) return no();
-	return { ...opening, hold: 'stuck' };
+	return { ...opening, hold: 'stuck', ceiling };
 };
 
 /**
@@ -614,15 +682,17 @@ const stuckEra = (
  * 2). The `era/` head comes first:
  * - none: the opening's era, or undefined without an opening. A retraction
  *   or a stuck revert before this host's confirm, and a late settle, hold
- *   the channel with no head that names their attempt: the engine's hold
- *   refuses them before any site here;
+ *   the channel with no head that names their attempt: the era reads here
+ *   with no `hold`, and `headlessHold` finds them for every site that
+ *   would move units (#2151 T5b3);
  * - a head that does not read throws, which is the reading site's refusal;
  * - a head of a conversion to bitcoin: undefined, the channel has no asset
  *   era;
  * - a head of a conversion to an asset: its era, held `reconciling` when a
  *   retraction marked it;
  * - a stuck head: the era its conversion started from, held (`stuckEra`).
- * Only the profile view reads it; every current-era site reads `assetEra`.
+ * Only the profile view reads it, beside the gates: the update sites read
+ * `paymentEra`, and every splice site `assetEra`.
  * An era made over a transaction's `get` is used only inside that
  * transaction: a member read after it ends would find the transaction
  * gone.
@@ -650,16 +720,118 @@ export const storeRows =
 	(key: string): string | undefined =>
 		store.transaction((tx) => tx.get(key));
 
+/** The keys of `store` under a prefix, one transaction a call, as `storeRows` reads rows. */
+export const storeKeys =
+	(store: lightning.LightningStore): EraKeys =>
+	(prefix: string): string[] =>
+		store.transaction((tx) => tx.keys(prefix));
+
 /**
- * The one entry of every current-era site (#2151 T5b1, contract v1.2
- * section 4): the channel's current era in `store` when it is a live
+ * Whether the engine holds `channelId` by a hold no `era/` head names
+ * (#2151 T5b3, contract v1.2 section 1): a retraction before this host's
+ * confirm, a stuck revert before it, and a late settle. Each leaves the
+ * channel's current era reading as the era before it, live, so every site
+ * that would move units over that era asks this. For each record of the
+ * channel that reads, is not abandoned and has a final digest, it reads
+ * two rows:
+ * - its `revert/` row: a `'stuck'` cause, or any `settle`, is a hold for
+ *   good; a `'conflict'` revert without a settle, or a `'parent-close'`
+ *   one, is not;
+ * - its `digest/` row: `retracted` is a hold.
+ * A row of such a record that does not read is a hold: what this build
+ * cannot read may be a hold, and a site that read it as live would move
+ * units the engine holds. A record that does not read is skipped, as the
+ * claim scan skips it, since it names no channel this build can trust. A
+ * storage error throws: it is no row's content.
+ *
+ * Its cost, per call: one key listing of every channel's attempts, a point
+ * read of each record, and two point reads for each record of the channel
+ * with a final digest. The update sites call it through `paymentEra`
+ * about eight times a round on each side, and the view once a read.
+ */
+export const headlessHold = (
+	rows: EraRows,
+	keys: EraKeys,
+	channelId: string
+): boolean => {
+	let failed: { error: unknown } | undefined;
+	const read: EraRows = (key) => {
+		try {
+			return rows(key);
+		} catch (error) {
+			failed = { error };
+			throw error;
+		}
+	};
+	const tx = getOnly(read);
+	for (const key of keys(ATTEMPTS)) {
+		const attempt = key.slice(ATTEMPTS.length);
+		// An attempt's parts live under its record's key and a slash.
+		if (attempt.includes('/')) continue;
+		let record: ConversionAttemptRecord | undefined;
+		try {
+			record = readConversionAttempt(tx, attempt);
+		} catch (error) {
+			if (failed) throw failed.error;
+			continue;
+		}
+		if (
+			!record ||
+			record.channelId !== channelId ||
+			record.state === 'abandoned' ||
+			record.finalDigest === undefined
+		)
+			continue;
+		try {
+			const revert = readConversionRevert(tx, record.finalDigest);
+			if (revert && (revert.cause === 'stuck' || revert.settle !== undefined))
+				return true;
+			if (readConversionDigest(tx, record.finalDigest)?.status === 'retracted')
+				return true;
+		} catch (error) {
+			if (failed) throw failed.error;
+			return true;
+		}
+	}
+	return false;
+};
+
+/**
+ * The channel's current era for a payment (#2151 T5b3, contract v1.2
+ * section 1): the era a round's members and the view's units are built
+ * over, an opening's or a conversion's, or undefined when the channel has
+ * none on this device. A held era throws the held text, whether its head
+ * records the hold or no head names it (`headlessHold`): the engine holds
+ * the channel on that funding, so a round over it would bind units a
+ * reorganisation may yet take back. Only the update state reads it; the
+ * splice sites read `assetEra`, which still answers no era for a
+ * conversion's.
+ */
+export const paymentEra = (
+	store: lightning.LightningStore,
+	channelId: string
+): AssetEra | undefined => {
+	const era = readAssetEra(storeRows(store), channelId);
+	if (era === undefined) return undefined;
+	if (
+		era.hold !== undefined ||
+		headlessHold(storeRows(store), storeKeys(store), channelId)
+	)
+		throw Error(HELD);
+	return era;
+};
+
+/**
+ * The one entry of every current-era splice site (#2151 T5b1, contract
+ * v1.2 section 4): the channel's current era in `store` when it is a live
  * opening, else undefined. A conversion era answers undefined, so each
  * site takes its no-era path with its own text until a later version
- * widens this gate for that site: before then no site may splice, update
- * or recover over a funding it was not built for. A held opening throws
- * the held text before any site reads it, since the engine holds the
- * channel on that funding, and a site that read it as live would act on
- * a funding a reorganisation may yet take back.
+ * widens this gate for that site: before then no site may splice or
+ * convert over a funding it was not built for. A held opening throws the
+ * held text before any site reads it, a hold no head names included
+ * (`headlessHold`, #2151 T5b3), since the engine holds the channel on that
+ * funding, and a site that read it as live would act on a funding a
+ * reorganisation may yet take back. The update sites read `paymentEra`.
  */
 export const assetEra = (
 	store: lightning.LightningStore,
@@ -667,15 +839,94 @@ export const assetEra = (
 ): OpeningEra | undefined => {
 	const era = readAssetEra(storeRows(store), channelId);
 	if (era === undefined || era.kind === 'conversion') return undefined;
-	if (era.hold !== undefined) throw Error(HELD);
+	if (
+		era.hold !== undefined ||
+		headlessHold(storeRows(store), storeKeys(store), channelId)
+	)
+		throw Error(HELD);
 	return era;
 };
 
-/** The keys of `store` under a prefix, one transaction a call, as `storeRows` reads rows. */
-export const storeKeys =
-	(store: lightning.LightningStore): EraKeys =>
-	(prefix: string): string[] =>
-		store.transaction((tx) => tx.keys(prefix));
+/**
+ * The seed digest of a conversion era once both sides' next HTLC ids are
+ * known (#2151 T5b3, contract v1.2 section 3), as the engine hashes it
+ * (`finalAssetSeedDigest`): the channel, the seed's state, the funding,
+ * its root, the balances, the feerate, the next ids and the commitment
+ * txids, each pair in the channel opener's order, and no HTLC, from the
+ * head's era and its `exits` receipt. Undefined when the receipt does not
+ * read. No host context carries the ids (beignet#2279): the rounds learn
+ * them from each side's first add the engine passed.
+ */
+export const conversionSeedDigest = (
+	era: ConversionEra,
+	ids: { local: string; peer: string }
+): string | undefined => {
+	const exits = era.receipt();
+	if (!exits) return undefined;
+	const b = exits.candidate;
+	const opener = <T>(local: T, peer: T): [T, T] =>
+		era.isOpener ? [local, peer] : [peer, local];
+	const txid = (raw: string): string => Transaction.fromHex(raw).getId();
+	return hex(
+		encoding.taggedHash(
+			'beignet/channel-type-seed/v1',
+			Buffer.from(
+				JSON.stringify([
+					era.channelId,
+					exits.stateNumber,
+					txid(b.funding.fundingTxHex),
+					b.funding.fundingOutputIndex,
+					b.fundingRoot,
+					opener(
+						b.localRecovery.localBalanceMsat,
+						b.localRecovery.remoteBalanceMsat
+					),
+					b.feeratePerKw,
+					opener(ids.local, ids.peer),
+					[],
+					opener(txid(b.localCommitment), txid(b.remoteCommitment))
+				])
+			)
+		)
+	);
+};
+
+/**
+ * Whether a conversion era's seed mismatch row stands (#2151 T5b3): one
+ * point read by the era's final digest. A row that does not read stands
+ * as well: only a mismatch writes one.
+ */
+export const seedMismatched = (rows: EraRows, era: ConversionEra): boolean =>
+	rows(MISMATCHED + era.finalDigest) !== undefined;
+
+/**
+ * Keeps a conversion era's seed mismatch (#2151 T5b3), keyed by the era's
+ * final digest and holding the engine's digest and the host's: a refused
+ * round is never secured, so no ledger keeps it, and every later round of
+ * the era reads this row first. Written once: true when this call wrote
+ * it, so the mismatch is reported once.
+ */
+export const recordSeedMismatch = (
+	store: lightning.LightningStore,
+	era: ConversionEra,
+	engine: string,
+	host: string
+): boolean =>
+	store.transaction((tx) => {
+		const key = MISMATCHED + era.finalDigest;
+		if (tx.get(key) !== undefined) return false;
+		tx.put(
+			key,
+			JSON.stringify({
+				version: 1,
+				channelId: era.channelId,
+				finalDigest: era.finalDigest,
+				engine,
+				host
+			})
+		);
+		return true;
+	});
 
 /** A conversion's candidate output as its `final` part keeps it. */
 const finalOutpoint = (raw: string): string => {

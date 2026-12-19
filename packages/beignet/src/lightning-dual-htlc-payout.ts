@@ -139,9 +139,19 @@ function witnessSignature(
 	return tapchannel.signatureWitness(req, signature);
 }
 
+/**
+ * The claim's coordinates, each checked against the commitment, the
+ * locator and the template. `conversion` (#2151 T5b3): the commitment
+ * spends a conversion era's funding, which that era's locator names as its
+ * `openingOutpoint`, so the engine's candidate, the channel's opening, is
+ * not checked against it here; the funding wallet checked the candidate
+ * by the era. Every other check stands, and an opening's claim keeps this
+ * one.
+ */
 function coordinates(
 	ctx: Context,
-	owner: DualRecoveryLocator
+	owner: DualRecoveryLocator,
+	conversion = false
 ): {
 	offered: boolean;
 	child: boolean;
@@ -173,8 +183,9 @@ function coordinates(
 		owner.walletGeneration !== 5 ||
 		ctx.candidate.channelId !== owner.channelId ||
 		ctx.virtualPayout.channelId !== owner.channelId ||
-		opening.getId() + ':' + ctx.candidate.fundingOutputIndex !==
-			owner.openingOutpoint ||
+		(!conversion &&
+			opening.getId() + ':' + ctx.candidate.fundingOutputIndex !==
+				owner.openingOutpoint) ||
 		!opening.outs[ctx.candidate.fundingOutputIndex] ||
 		commitment.ins.length !== 1 ||
 		point(funding) !==
@@ -339,9 +350,10 @@ export async function recoverHtlcPayout(
 	store: lightning.LightningStore,
 	ctx: Context,
 	owner: DualRecoveryLocator,
-	active: () => boolean
+	active: () => boolean,
+	conversion = false
 ): Promise<Transaction> {
-	const c = coordinates(ctx, owner);
+	const c = coordinates(ctx, owner, conversion);
 	if (
 		wallet.network !== 'regtest' ||
 		!(await wallet.keys.isLocalKey(tapgarden.keyFromRecord(owner.payout)))

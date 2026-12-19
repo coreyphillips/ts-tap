@@ -137,6 +137,8 @@ const NO_OPENING =
 const NO_ADMISSION = 'Missing original generation four wallet admission';
 const NO_EVIDENCE = 'Missing admitted opening evidence';
 const NO_UPDATE = 'Missing original opening';
+/** A round's member check (US:252-266), over a converted channel's era since #2151 T5b3. */
+const MEMBER = 'Update funding differs from the approved wallet generation';
 const NO_DEVICE = 'Missing original update payout device';
 const R = 'ERR_BEIGNET_LN_CONVERSION_REFUSED';
 const CONVERTED = `${R} Asset conversion of a converted channel to bitcoin needs a later version`;
@@ -203,10 +205,11 @@ const rowsFn =
 	(key: string): string | undefined =>
 		rows[key];
 
-/** A store over a fake backend holding `rows`, which records every key read. */
+/** A store over a fake backend holding `rows`, which records every key read and, since #2151 T5b3, every key listing. */
 interface Counted {
 	store: lightning.LightningStore;
 	keys: string[];
+	lists: string[];
 	reset(): void;
 }
 const storeOf = (rows: Rows): Counted => {
@@ -216,16 +219,24 @@ const storeOf = (rows: Rows): Counted => {
 		for (const [key, value] of Object.entries(rows)) tx.put(key, value);
 	});
 	const keys: string[] = [];
+	const lists: string[] = [];
 	const get = backend.get;
+	const list = backend.list;
 	backend.get = (key: string): string | null => {
 		keys.push(key.slice('ln/'.length));
 		return get(key);
 	};
+	backend.list = (start: string): { key: string; value: string }[] => {
+		lists.push(start.slice('ln/'.length));
+		return list(start);
+	};
 	return {
 		store,
 		keys,
+		lists,
 		reset: (): void => {
 			keys.length = 0;
+			lists.length = 0;
 		}
 	};
 };
@@ -1632,8 +1643,68 @@ describe('a channel conversion era, read by the profile view through one reader 
 			forward: false,
 			boundWithout: 1n
 		});
+		/** `pins`' answers as values: what a function, a quote or an HTLC gives, and each limit's units (#2151 T5b3). */
+		const payableOf = (
+			out: Record<string, unknown>
+		): Record<string, unknown> => {
+			const shape = (o: unknown): unknown =>
+				'throws' in (o as Outcome)
+					? o
+					: {
+							value:
+								typeof (o as { value: unknown }).value === 'function'
+									? 'function'
+									: (o as { value: unknown }).value === undefined
+										? undefined
+										: 'given'
+						};
+			return {
+				...out,
+				legGroup: shape(out.legGroup),
+				price: shape(out.price),
+				htlc: shape(out.htlc),
+				limits: (
+					out.limits as {
+						assetId: Buffer;
+						maxSend: bigint;
+						maxReceive: bigint;
+					}[]
+				).map((l) => [hex(l.assetId), l.maxSend, l.maxReceive])
+			};
+		};
+		/** What every reader gives over a channel whose view reads and is not held (#2151 T5b3), by this side's free units and the peer's. */
+		const payable = (
+			channelId: string,
+			assetId: string,
+			local: bigint,
+			remote: bigint
+		): Record<string, unknown> => ({
+			incoming: { value: 25_000n },
+			info: { local, remote },
+			offered: [[channelId, local, remote]],
+			legGroup: { value: 'function' },
+			readable: { value: undefined },
+			matches: true,
+			// A side that holds too few units is refused for its units, never
+			// for its ledger.
+			price:
+				local >= 25n
+					? { value: 'given' }
+					: throws(
+							'ERR_LIGHTNING_INVALID_AMOUNT the channel holds fewer units than the peer asks to be paid'
+						),
+			bound: 28n,
+			htlc: local
+				? { value: 'given' }
+				: throws(
+						'ERR_BEIGNET_LN_INSUFFICIENT_OUTBOUND the channel holds fewer asset units than the payment takes'
+					),
+			limits: [[assetId, local, remote]],
+			forward: true,
+			boundWithout: 1n
+		});
 
-		it('ER2: the listing row of a converted channel shows its era, its funding, satoshis, group, decimals and assets, with both payment balances 0 and both flags; the decimals are kept by channel and issuance', () => {
+		it('ER2: the listing row of a converted channel shows its era, its funding, satoshis, group, decimals and assets, and both flags; the decimals are kept by channel and issuance', () => {
 			const d = b().w1.devices[0];
 			for (const rows of [b().w1.confirmed[0], b().w1.reconciling[0]]) {
 				const made = startedService();
@@ -1676,20 +1747,23 @@ describe('a channel conversion era, read by the profile view through one reader 
 				expect(decimals).not.to.equal(2);
 				const held = rows === b().w1.reconciling[0];
 				const row = made.service.channels()[0];
+				const mine = d.opener ? 'opener' : 'acceptor';
+				const theirs = d.opener ? 'acceptor' : 'opener';
+				// A converted channel's payment balances are its view's free
+				// units and the peer's (#2151 T5b3): the seed's units by opener
+				// role; a held one's are 0.
 				expect(row, held ? 'held' : 'converted').to.deep.include({
 					channelId: id,
 					initiator: d.opener,
 					fundingTxid: x.outpoint.split(':')[0],
 					fundingSatoshis: x.value,
 					decimalDisplay: decimals,
-					localAssetBalance: 0n,
-					remoteAssetBalance: 0n,
+					localAssetBalance: held ? 0n : BigInt(units[0][mine]),
+					remoteAssetBalance: held ? 0n : BigInt(units[0][theirs]),
 					converted: true,
 					kind: 'profile'
 				});
 				expect(row.held).to.equal(held ? true : undefined);
-				const mine = d.opener ? 'opener' : 'acceptor';
-				const theirs = d.opener ? 'acceptor' : 'opener';
 				expect(row.assets).to.deep.equal([
 					{
 						assetId,
@@ -1702,7 +1776,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it('ER2: a closed channel held or converted is not recovered while this side holds units its row lists, though its payment balance is 0', () => {
+		it("ER2: a closed channel held or converted is not recovered while this side holds units its row lists, the held one's payment balance 0 and the converted one's its seed units", () => {
 			for (const [what, d, rows] of [
 				['held', b().b1.devices[0], b().b1.stuck[0]],
 				['converted', b().w1.devices[1], b().w1.confirmed[1]]
@@ -1723,7 +1797,17 @@ describe('a channel conversion era, read by the profile view through one reader 
 					for (const [key, value] of Object.entries(rows)) tx.put(key, value);
 				});
 				const row = made.service.channels()[0];
-				expect(row.localAssetBalance, what).to.equal(0n);
+				// The converted row's payment balance is this side's seed units
+				// (#2151 T5b3); the held one's stays 0.
+				expect(row.localAssetBalance, what).to.equal(
+					what === 'held'
+						? 0n
+						: BigInt(
+								partsOf(rows, d.attempt).terms.firstCommitment.units![0][
+									d.opener ? 'opener' : 'acceptor'
+								]
+							)
+				);
 				expect(
 					row.assets.some((item) => (item.local ?? 0n) > 0n),
 					what
@@ -1732,17 +1816,19 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it('ER3: payments over a channel opened plain and converted to an asset, and over a reconciling one, take nothing, as before: the incoming HTLC, the info, the planners, the quote, the part bound, the HTLC and the limits', async () => {
+		it('ER3: payments over a channel opened plain and converted to an asset take it as any channel (#2151 T5b3), and over a reconciling one take nothing, as before: the incoming HTLC, the info, the planners, the quote, the part bound, the HTLC and the limits', async () => {
 			const d = b().w1.devices[0];
-			const issuance = Buffer.from(
-				partsOf(b().w1.confirmed[0], d.attempt).terms.firstCommitment.units![0]
-					.assetId,
-				'hex'
-			);
-			for (const rows of [b().w1.confirmed[0], b().w1.reconciling[0]])
-				expect(await pins(d.channelId, rows, issuance)).to.deep.equal(
-					unpayable(d.channelId)
-				);
+			const units = partsOf(b().w1.confirmed[0], d.attempt).terms
+				.firstCommitment.units![0];
+			const issuance = Buffer.from(units.assetId, 'hex');
+			const mine = BigInt(units[d.opener ? 'opener' : 'acceptor']);
+			const theirs = BigInt(units[d.opener ? 'acceptor' : 'opener']);
+			expect(
+				payableOf(await pins(d.channelId, b().w1.confirmed[0], issuance))
+			).to.deep.equal(payable(d.channelId, units.assetId, mine, theirs));
+			expect(
+				await pins(d.channelId, b().w1.reconciling[0], issuance)
+			).to.deep.equal(unpayable(d.channelId));
 		});
 
 		it('ER3: payments over a stuck conversion to bitcoin of an asset opening, the opening current and held, take nothing', async () => {
@@ -1763,9 +1849,11 @@ describe('a channel conversion era, read by the profile view through one reader 
 	});
 
 	describe('ER3: failing closed', () => {
-		it('opened plain, converted to an asset: each entry point refuses with its no-opening text, and the claims and backup find nothing, as before', async () => {
+		it("opened plain, converted to an asset: each splice entry point refuses with its no-opening text, the update funding with the round's own member check, and the claims and backup find nothing, as before", async () => {
 			for (const { device: d, rows } of toAssets()) {
 				const x = partsOf(rows, d.attempt);
+				// The round reads the era's funding (#2151 T5b3), whose proofs
+				// `roundAt`'s empty ones are not.
 				expect(
 					await entries(d, rows, x.outpoint, roundAt(d, rows)),
 					d.name
@@ -1773,7 +1861,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 					checkCurrent: throws(NO_OPENING),
 					verified: throws(NO_ADMISSION),
 					openingParent: throws(NO_EVIDENCE),
-					updateFunding: throws(NO_UPDATE)
+					updateFunding: throws(MEMBER)
 				});
 				expect(await claims(d, rows), d.name).to.deep.equal({
 					recover: throws(NO_DEVICE),
@@ -1783,7 +1871,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it('a conversion era held reconciling: each entry point refuses with its no-opening text, as one not held, so the gate passes no held conversion era either', async () => {
+		it('a conversion era held reconciling: each splice entry point refuses with its no-opening text, as one not held, so the gate passes no held conversion era either, and the update funding with the held text', async () => {
 			for (const [n, d] of b().w1.devices.entries()) {
 				const rows = b().w1.reconciling[n];
 				const x = partsOf(rows, d.attempt);
@@ -1794,7 +1882,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 					checkCurrent: throws(NO_OPENING),
 					verified: throws(NO_ADMISSION),
 					openingParent: throws(NO_EVIDENCE),
-					updateFunding: throws(NO_UPDATE)
+					updateFunding: throws(HELD)
 				});
 			}
 		});
@@ -1822,7 +1910,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it('asset, plain, asset: each entry point refuses with its no-opening text, where the opening read before; the claims and backup are as without the head', async () => {
+		it("asset, plain, asset: each splice entry point refuses with its no-opening text, where the opening read before, and the update funding with the round's own member check; the claims and backup are as without the head", async () => {
 			for (const [n, d] of b().b1.devices.entries()) {
 				const rows = apa(b(), n);
 				const two = { ...b().w1.devices[n], channelId: d.channelId, p: d.p };
@@ -1838,7 +1926,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 					checkCurrent: throws(NO_OPENING),
 					verified: throws(NO_ADMISSION),
 					openingParent: throws(NO_EVIDENCE),
-					updateFunding: throws(NO_UPDATE)
+					updateFunding: throws(MEMBER)
 				});
 				expect(await claims(d, rows), d.name).to.deep.equal(
 					await claims(d, without(rows, eraKey(d.channelId)))
@@ -2105,14 +2193,25 @@ describe('a channel conversion era, read by the profile view through one reader 
 	});
 
 	describe('ER4: what a conversion era view reads', () => {
-		it('the rows a ConversionEra view reads: the head, the record, final, the plan, the pair, the terms and one agreement, nothing of the opening or the splices', () => {
+		it("the rows a ConversionEra view reads: the head, the record, final, the hold scan's record and its two rows, the seed mismatch row, the plan, the pair, the terms and one agreement, nothing of the opening or the splices", () => {
 			const d = b().w1.devices[0];
 			const counted = storeOf(b().w1.confirmed[0]);
+			const digest = (
+				JSON.parse(b().w1.confirmed[0][attemptKey(d.attempt)]) as {
+					finalDigest: string;
+				}
+			).finalDigest;
 			readProfileChannel(counted.store, Buffer.from(d.channelId, 'hex'), []);
+			// The scan of the holds no head names, and the mismatch row's
+			// point read (#2151 T5b3), between the era and its members.
 			expect(counted.keys).to.deep.equal([
 				eraKey(d.channelId),
 				attemptKey(d.attempt),
 				partOf(d.attempt, 'final'),
+				attemptKey(d.attempt),
+				NS + 'revert/' + digest,
+				NS + 'digest/' + digest,
+				NS + 'seed-mismatch/' + digest,
 				partOf(d.attempt, 'local'),
 				partOf(d.attempt, 'paired'),
 				partOf(d.attempt, 'terms'),
@@ -2191,15 +2290,15 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 			'lightning-dual-conversion-store.ts',
 			'lightning-dual-conversion.ts'
 		]);
-		// The gate is every current-era site's entry.
+		// The gate is every current-era splice site's entry; the update state
+		// reads the payment era (#2151 T5b3).
 		expect(callers(/\bassetEra\(/)).to.deep.equal([
 			'lightning-conversion-plan.ts',
 			'lightning-dual-splice-adoption.ts',
 			'lightning-dual-splice-generation.ts',
 			'lightning-dual-splice-live-exits.ts',
 			'lightning-dual-splice-parent.ts',
-			'lightning-dual-splice-proposal.ts',
-			'lightning-dual-update-state.ts'
+			'lightning-dual-splice-proposal.ts'
 		]);
 		const reads = (file: string): string[] =>
 			source(file)
@@ -2207,7 +2306,7 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 				.filter((line) => line.includes('.unreadable'))
 				.map((line) => line.trim());
 		expect(reads('lightning-payments.ts')).to.deep.equal([
-			'!!view && !view.unreadable && !view.converted && !view.held;',
+			'!!view && !view.unreadable && !view.held;',
 			'if (view && !view.unreadable)',
 			'if (!view || view.unreadable)'
 		]);
@@ -2216,7 +2315,7 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 		]);
 	});
 
-	it('ER4: the one era head read each hot path adds, beside the opening rows it read before: readProfileChannel, updateFunding, and checkCurrent once a call, which signSpliceFunding makes twice', async () => {
+	it("ER4: the one era head read each hot path adds, beside the opening rows it read before and the hold scan's one listing: readProfileChannel, updateFunding, and checkCurrent once a call, which signSpliceFunding makes twice", async () => {
 		const id = Buffer.alloc(32, 0x37);
 		const counted = storeOf({});
 		profileStore(counted.store, {
@@ -2231,6 +2330,10 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 				if (kind) out[kind] = (out[kind] ?? 0) + 1;
 				if (key.startsWith(NS + 'era/')) out.era = (out.era ?? 0) + 1;
 			}
+			// The scan of the holds no head names (#2151 T5b3): one key listing
+			// of the attempts a call, whose rows this opening has none of.
+			for (const prefix of counted.lists)
+				if (prefix === NS + 'attempt/') out.attempts = (out.attempts ?? 0) + 1;
 			return out;
 		};
 		counted.reset();
@@ -2240,7 +2343,8 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 			channel: 1,
 			local: 1,
 			paired: 1,
-			final: 1
+			final: 1,
+			attempts: 1
 		});
 		counted.reset();
 		expect(
@@ -2261,7 +2365,8 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 			channel: 1,
 			local: 1,
 			paired: 1,
-			final: 1
+			final: 1,
+			attempts: 1
 		});
 		const opened = await openingFixture();
 		const device = await opened.device(0, 4);

@@ -531,6 +531,11 @@ export interface WorldOptions {
 	 * enrolled exits the splice's own receipt.
 	 */
 	spliced?: boolean;
+	/**
+	 * The parent's state number N of a world over no opened channel (#2151
+	 * T5b3), decimal: 7 when left out.
+	 */
+	parentState?: string;
 }
 
 export interface World {
@@ -813,7 +818,7 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			parent: {
 				txid: o.plan ? parentTxid : termsContext().parent.txid,
 				outputIndex: o.plan ? parent.index : 1,
-				stateNumber: channel ? (o.secured ? '1' : '0') : '7',
+				stateNumber: channel ? (o.secured ? '1' : '0') : (o.parentState ?? '7'),
 				type: o.toAsset ? 'plain' : 'asset',
 				channelType: o.parentChannelType ?? '00'
 			},
