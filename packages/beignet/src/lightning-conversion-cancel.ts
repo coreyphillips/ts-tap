@@ -576,7 +576,11 @@ const lost = (error: unknown): never => {
  * block holds, and `spender` fetches the candidate itself, which throws for
  * one its Electrum does not know, as every timeout cancel's is. The
  * recorded child is no wallet send: the fee counts it and the cancel
- * evicts it. A throw from either read refuses with its own text.
+ * evicts it. A throw from either read refuses with its own text. A wallet
+ * send that spends an output of the recorded child is not looked for,
+ * and the fee does not count it either. No child is recorded while the
+ * host has no `signConversionBump`; the change that adds that member
+ * looks for such a send as this looks for a spend of the change.
  */
 const changeUnspent = async (
 	wallet: AssetLightningWallet,

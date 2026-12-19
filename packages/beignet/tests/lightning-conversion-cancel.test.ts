@@ -806,6 +806,9 @@ describe('signConversionCancel of the wallet host (#2151 T4b1)', function () {
 			expect(snapshot(v)).to.deep.equal(before);
 			expect(v.signing.asked).to.equal(asked);
 			expect(v.signing.calls).to.have.length(calls);
+			// A larger coin the wallet holds since, which largest first would
+			// take: a re-sign takes the removed part's coin first (rule 3).
+			v.signing.addCoin({ kind: 'p2wpkh', value: 500_000n });
 			// A higher target: signed again over the same coins, to the same script.
 			for (const o of [
 				{ feeratePerKw: 20_000 },
@@ -1222,7 +1225,7 @@ describe('signConversionCancel of the wallet host (#2151 T4b1)', function () {
 			await refuses(v, () => cancel(v), T.noCoin, 'no reserved coin');
 		});
 
-		it('short with no coin to add: an unconfirmed coin, one frozen under another reservation or by anything else, an asset anchor, a P2PKH coin and one the chain reads spent are listed and never taken; an invalid stack on a reserved or an added coin, and a reservation the wallet refuses', async function () {
+		it("short with no coin to add: an unconfirmed coin, one frozen under another reservation or by anything else, an asset anchor, a P2PKH coin, one the chain reads spent and the candidate's own change listed confirmed are never taken; an invalid stack on a reserved or an added coin, and a reservation the wallet refuses", async function () {
 			if (!revocable()) return this.skip();
 			const v = await signedAttempt(
 				{
@@ -1249,6 +1252,19 @@ describe('signConversionCancel of the wallet host (#2151 T4b1)', function () {
 				anchorOutPoint: anchored.outpoint
 			});
 			f.spent.add(spent.outpoint);
+			// The candidate's own bitcoin change, listed as a confirmed coin of
+			// the wallet (a scan from before its block left the chain): the
+			// engine refuses an input of the candidate, so it is never read or
+			// taken.
+			const change = changeOf(v);
+			f.coins.push({
+				outpoint: v.giver.args.unsigned.getId() + ':' + change.index,
+				tx: proof.decodeTx(v.giver.args.unsigned.toBuffer()),
+				vout: change.index,
+				script: change.script,
+				value: BigInt(v.giver.args.unsigned.outs[change.index].value),
+				height: 1
+			});
 			const unspent: string[] = [];
 			const chain = v.giver.s.wallet.chain;
 			const isAnchorUnspent = chain.isAnchorUnspent.bind(chain);
@@ -1288,6 +1304,38 @@ describe('signConversionCancel of the wallet host (#2151 T4b1)', function () {
 				[added],
 				before
 			);
+		});
+
+		it('short with nine eligible coins, none of which pays for its own input: the eight largest are read, the cap, and the cancel refuses with nothing reserved', async function () {
+			if (!revocable()) return this.skip();
+			// At 20,000 sat/kw a P2WPKH input's 272 weight units cost 5,440 sats.
+			const v = await signedAttempt(
+				{
+					toAsset: true,
+					attempt: 0x55,
+					facts: { balanceMsat: ALL_UNITS.opener }
+				},
+				[{ kind: 'p2wpkh', value: 1_200n }],
+				Array.from({ length: 9 }, (_, n): CoinSpec => ({
+					kind: 'p2wpkh',
+					value: 5_000n + BigInt(n)
+				}))
+			);
+			const unspent: string[] = [];
+			const chain = v.giver.s.wallet.chain;
+			const isAnchorUnspent = chain.isAnchorUnspent.bind(chain);
+			chain.isAnchorUnspent = async (op, script): Promise<boolean> => {
+				unspent.push(point(op));
+				return isAnchorUnspent(op, script);
+			};
+			await refuses(v, () => cancel(v, { feeratePerKw: 20_000 }), T.fee);
+			expect(unspent).to.deep.equal(
+				[...v.spares]
+					.reverse()
+					.slice(0, 8)
+					.map((c) => c.outpoint)
+			);
+			expect(v.signing.calls).not.to.include('reserveSpliceBitcoin');
 		});
 
 		it("a wallet send of the candidate's change found by spender refuses; an absent candidate whose spender would throw signs, and so does a spender that is the recorded child; a throw from either read refuses with its text", async function () {

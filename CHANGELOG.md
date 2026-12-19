@@ -14,8 +14,8 @@ published yet; both packages are at 0.0.1 and marked private.
   `walletCoins`, which lists the wallet's coins with their heights and
   freezes. Neither is for apps yet. A build before this one never reads the
   `cancel` part, and nothing it runs releases the cancel tag. A downgrade
-  keeps the cancel's added coins frozen until a build with T4b1 or later
-  releases them.
+  keeps the cancel's added coins frozen until a build with this change, or a
+  later one, releases them.
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, the host hands the engine
   `verifyConversionFunding`, which checks the released candidate at its lock
