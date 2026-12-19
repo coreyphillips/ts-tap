@@ -9,6 +9,7 @@ import {
 	WalletErrorCode,
 	type asset
 } from 'ts-tap';
+import { openingEra, storeRows } from './lightning-asset-era';
 import {
 	CONVERSION_EXIT_TEXTS,
 	EXIT_STATES,
@@ -1477,7 +1478,16 @@ export class DualConversionHost {
 		);
 	}
 
-	/** This side's ledger of `channelId` and whether it was converted, for a to-bitcoin build. */
+	/**
+	 * This side's ledger of `channelId` and whether it was converted, for a
+	 * to-bitcoin build. The ledger is the opening's (`openingEra`), never
+	 * the `era/` head's (#2151 T5b1, contract v1.2 M4): every reader of it
+	 * is a to-bitcoin path, which refuses a converted channel by
+	 * `converted` once the view reads, so the current era's ledger would
+	 * gain nothing yet. A head that does not read would make the view
+	 * unreadable, and a converted channel's view would read, and both would
+	 * change the refusal its guards give before `converted`.
+	 */
 	conversionLedger(channelId: string): ConversionLedger {
 		const id = Buffer.from(channelId, 'hex');
 		const info = this.linked?.node()?.getAuxiliaryChannelInfo(id);
@@ -1486,7 +1496,8 @@ export class DualConversionHost {
 				this.store,
 				id,
 				info?.kind === 'profile' ? info.htlcs : [],
-				this.onError
+				this.onError,
+				() => openingEra(storeRows(this.store), channelId)
 			),
 			converted: this.store.transaction(
 				(tx) => tx.get(conversionEraKey(channelId)) !== undefined

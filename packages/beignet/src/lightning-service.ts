@@ -42,6 +42,7 @@ import {
 } from './lightning-channel';
 import {
 	PARTS_QUOTE_MARGIN_SECONDS,
+	payableView,
 	type AssetForwardEnd,
 	type AssetForwardingTerms,
 	type PrimaryPricePolicy,
@@ -468,6 +469,18 @@ export interface AssetChannelView {
 	 * channel.
 	 */
 	kind?: 'profile';
+	/**
+	 * A channel of the profile converted to an asset (`AssetProfileChannelView`'s
+	 * `converted`): its funding, group, decimals and assets are its current
+	 * era's, and its payment balances are 0, since no payment takes its
+	 * units before a later version.
+	 */
+	converted?: true;
+	/**
+	 * A channel of the profile the engine holds on its current era's funding
+	 * (`AssetProfileChannelView`'s `held`): its payment balances are 0.
+	 */
+	held?: true;
 }
 
 export interface AssetFundingQuote {
@@ -1006,7 +1019,7 @@ export class AssetLightningService {
 	private readonly releasing = new Map<string, Promise<unknown>>();
 	/** Channels a close was asked for here, until the engine says so itself. */
 	private readonly closing = new Set<string>();
-	/** The decimal display of each channel of the profile, once read from its issuance's meta. */
+	/** The decimal display of each channel of the profile and issuance, once read from its meta. */
 	private readonly decimals = new Map<string, number>();
 	private readonly noted = new Set<string>();
 	private recoveryKnown?: Map<string, AssetChannelView['recovery']>;
@@ -3752,7 +3765,7 @@ export class AssetLightningService {
 	): { groupKey?: Buffer; assetId?: Buffer } | undefined {
 		if (info.kind === 'profile') {
 			const view = this.payments.profileReadOf(info)?.view;
-			if (!view || view.unreadable || !view.issuances.length) return undefined;
+			if (!payableView(view) || !view.issuances.length) return undefined;
 			return view.groupKey
 				? { groupKey: view.groupKey }
 				: { assetId: view.issuances[0] };
@@ -3771,7 +3784,9 @@ export class AssetLightningService {
 	 * this side's free units and the peer's. The dual opening keeps no flow
 	 * of the overlay's, so it has no open phase or funding records. One
 	 * whose ledger cannot be read shows no assets and no units. Its decimal
-	 * display is the issuance's meta's where the opening holds it, else 0.
+	 * display is the issuance's meta's where the current era's proposals
+	 * hold it, else 0. A converted channel's row is its current era's, with
+	 * the view's `converted` and `held`, and its payment balances 0.
 	 */
 	private profileRow(
 		info: PaymentProfileInfo,
@@ -3819,6 +3834,10 @@ export class AssetLightningService {
 			decimalDisplay: view?.issuances.length
 				? this.profileDecimals(info.channelId, view.issuances[0])
 				: 0,
+			// The current era's, a conversion's included, with its flags: its
+			// units are listed, and its payment balances are 0 (`payableView`).
+			...(read?.view.converted ? { converted: true as const } : {}),
+			...(read?.view.held ? { held: true as const } : {}),
 			localAssetBalance: info.localAssetBalance,
 			remoteAssetBalance: info.remoteAssetBalance,
 			reserved: view && info.state === NORMAL ? this.reserved(info) : 0n,
@@ -3840,7 +3859,9 @@ export class AssetLightningService {
 
 	/** The decimal display of a channel's issuance, from its meta, kept once found. */
 	private profileDecimals(channelId: Buffer, issuance: Buffer): number {
-		const key = hex(channelId);
+		// Keyed by the issuance too (#2151 T5b1): a channel converted to bitcoin
+		// and back to an asset holds another issuance, whose meta is another's.
+		const key = hex(channelId) + ':' + hex(issuance);
 		let found = this.decimals.get(key);
 		if (found === undefined) {
 			found = profileDecimalDisplay(this.store, channelId, issuance);

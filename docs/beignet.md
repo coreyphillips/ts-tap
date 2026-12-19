@@ -1435,13 +1435,37 @@ with `kind: 'profile'` and their units from the ledger the wallet signed
 such channel, none when this side holds less bitcoin than one carrier. Such an
 HTLC carries only a carrier of a few hundred satoshis, so its claim on the
 chain takes a wallet coin (the engine's sponsor coins). Such a row shows the
-asset's decimal display only when the opening carries the issuance's meta (0
-otherwise), reads `CHANNEL_READY` while the channel takes no add, never
+asset's decimal display only when the opening, or on a converted channel the
+quote giver's proofs, carries the issuance's meta (0 otherwise), reads
+`CHANNEL_READY` while the channel takes no add, never
 `AWAITING_REESTABLISH`, and leaves the list once the engine stops answering
 for the channel. A channel whose peer is away adds nothing to
 `pendingSend` or `pendingReceive`. This version also forwards over those
 channels as a primary, by its quotes, mixed with the overlay both ways, prices
 its quotes over them, and states its forwarding terms to its wallets.
+
+A converted channel's view (`profileChannel`) and listing row read the
+channel's current era: after a conversion to an asset that this host
+confirmed, the conversion's, with `converted: true` on
+`AssetProfileChannelView` and on the row. Its funding is the conversion's
+candidate, with that output's satoshis, its group the quote giver's, its
+decimal display from the giver's proofs, and its units by issuance those of
+the conversion's first state, with no round after it read yet. Its units are
+listed but not payable before a later version: every payment reader takes
+it as a channel whose ledger cannot be read, so its payment balances are 0,
+an HTLC over it is refused (`ERR_BEIGNET_LN_PAYMENT`), no planner, quote or
+part bound counts it, and the payment limits leave it out. A channel
+converted to bitcoin has no view. `held: true` marks the view and row of an
+era the engine holds the channel on: a conversion whose adoption a
+reorganisation retracted, or the era a stuck conversion started from, which
+is current again; no payment takes it either. Three holds leave no `era/`
+head to read, so their view is the era before them with no `held`: a
+retraction before this host's confirm, a stuck revert before it, and a late
+settle. The engine's own hold refuses this side's updates, splices and the
+cooperative close over such a channel first. Splices and update rounds over a converted channel
+refuse as over a channel with no opening, and over an opening a stuck
+conversion left current with "Funding reorganization is awaiting
+reconciliation"; claims and the backup still read the channel's opening.
 
 A payment past the primary over those channels, and what this version leaves
 as it is:
@@ -1757,9 +1781,10 @@ listed in states beyond `pending` and `withdrawn`; the engine's
 `CHANNEL_ERROR` texts come, and a channel it holds is listed `ERRORED`;
 payments, splices and the cooperative close of a channel are refused while
 its conversion holds it quiet or its candidate is released; and the init
-carries bit 463. After an adoption the host does not follow the channel's
-new type: payments over the converted channel, and the claims of its asset
-outputs after a close, need a later version. The restore also takes a store
+carries bit 463. After an adoption the host's view and listing of the
+channel follow its new type (see the private splice profile above), but
+payments over the converted channel, and the claims of its asset outputs
+after a close, need a later version. The restore also takes a store
 holding only the conversion rows an abandon or a revert wrote before the
 service started (above). The option is regtest only, and not for apps yet:
 payments and claims over a converted channel need a later version. Not

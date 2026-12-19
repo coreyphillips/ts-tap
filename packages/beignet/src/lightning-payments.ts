@@ -31,6 +31,7 @@ import { AssetChannelProvider, decodeAssetFunding } from './lightning-channel';
 import { SentPayments } from './lightning-sent';
 import {
 	readProfileChannel,
+	type AssetProfileChannelView,
 	type ProfileChannelRead
 } from './lightning-profile-view';
 import {
@@ -74,6 +75,23 @@ const ROUTE_MAX_CLTV_EXPIRY = 2016;
 /** The refusal of a channel of the profile whose ledger cannot be read. */
 const PROFILE_UNREADABLE =
 	'the asset ledger of this channel cannot be read, so nothing is sent or taken over it';
+
+/**
+ * Whether a payment may take a channel of the profile by `view`: one that
+ * reads, of no conversion era and not held (#2151 T5b1, contract v1.2 M3
+ * and R1). The view of a converted channel reads, with its era's funding,
+ * group and seed units, but no round over a conversion era is checked yet,
+ * so a payment that took its units would reach the engine only to fail
+ * there: until payments over a converted channel come, its view counts as
+ * one that cannot be read, as it did before the view read the era, and a
+ * held era's never pays, since the engine holds the channel on its funding.
+ * Every reader of the view in the payments and the service asks this, but
+ * the listing row, which shows it, and `profileChannel`, which returns it.
+ */
+export const payableView = (
+	view: AssetProfileChannelView | undefined
+): view is AssetProfileChannelView =>
+	!!view && !view.unreadable && !view.converted && !view.held;
 
 /**
  * The asset records an HTLC of the profile stands for: its allocations
@@ -1965,7 +1983,7 @@ export class AssetPayments {
 			[],
 			(error) => this.options.onError?.(error)
 		)?.view;
-		if (!view || view.unreadable)
+		if (!payableView(view))
 			return refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
 		const issuance = (id: string): boolean =>
 			view.issuances.some((held) => held.toString('hex') === id);
@@ -2327,7 +2345,7 @@ export class AssetPayments {
 		if (info?.kind !== 'profile')
 			return fail('the incoming HTLC came in on no asset channel');
 		const view = this.profileReadOf(info)?.view;
-		if (!view || view.unreadable)
+		if (!payableView(view))
 			return refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
 		if (
 			balances.some(
@@ -2795,8 +2813,7 @@ export class AssetPayments {
 				const view = info && this.profileReadOf(info)?.view;
 				return (
 					info?.kind === 'profile' &&
-					!!view &&
-					!view.unreadable &&
+					payableView(view) &&
 					info.state === native.channel.ChannelState.NORMAL &&
 					!info.outbox &&
 					!info.undelivered &&
@@ -3348,10 +3365,11 @@ export class AssetPayments {
 		// A channel of the profile carries an asset ID when that is its one
 		// issuance, and a group when its proposals named it: as the overlay
 		// reads its funded assets. One whose ledger cannot be read has no
-		// issuances, and no planner picks it.
+		// issuances, and no planner picks it; nor one of a conversion era or
+		// held (`payableView`), whose issuances no payment takes yet.
 		if (info.kind === 'profile') {
 			const view = this.profileReadOf(info)?.view;
-			if (!view || view.unreadable || !view.issuances.length) return false;
+			if (!payableView(view) || !view.issuances.length) return false;
 			return specifier.assetId
 				? view.issuances.length === 1 &&
 						view.issuances[0].equals(specifier.assetId)
@@ -3415,7 +3433,8 @@ export class AssetPayments {
 	 * its view, so that the overlay's planners take it unchanged:
 	 * `localAssetBalance` is the sum of its free units and
 	 * `remoteAssetBalance` of the peer's. One whose ledger cannot be read,
-	 * or whose opening the store does not hold, has both at 0. Undefined
+	 * or whose opening the store does not hold, has both at 0, as has one
+	 * whose view is of a conversion era or held (`payableView`). Undefined
 	 * for any other channel.
 	 */
 	paymentInfo(channelId: Buffer): Info | undefined {
@@ -3423,7 +3442,7 @@ export class AssetPayments {
 		if (info?.kind === undefined) return info;
 		if ((info.kind as string) !== 'profile') return undefined;
 		const read = this.readProfile(info);
-		const readable = read && !read.view.unreadable ? read.view : undefined;
+		const readable = read && payableView(read.view) ? read.view : undefined;
 		const sum = (rows: readonly { units: bigint }[] = []): bigint =>
 			rows.reduce((total, row) => total + row.units, 0n);
 		const completed: PaymentProfileInfo = {
@@ -3462,18 +3481,18 @@ export class AssetPayments {
 	/**
 	 * Refuses a call that names a channel of the profile whose ledger
 	 * cannot be read, or whose opening the store does not hold, with
-	 * `ERR_BEIGNET_LN_PAYMENT`. Any other channel passes.
+	 * `ERR_BEIGNET_LN_PAYMENT`, as one whose view is of a conversion era
+	 * or held (`payableView`). Any other channel passes.
 	 */
 	requireReadableChannel(channelId: Buffer): void {
 		const info = this.paymentInfo(channelId);
 		if (info) this.requireReadable(info);
 	}
 
-	/** Refuses a channel of the profile whose ledger cannot be read, before anything is reserved. */
+	/** Refuses a channel of the profile no payment may take (`payableView`), before anything is reserved. */
 	private requireReadable(info: Info): void {
 		if (info.kind !== 'profile') return;
-		const read = this.profileReadOf(info);
-		if (!read || read.view.unreadable)
+		if (!payableView(this.profileReadOf(info)?.view))
 			refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
 	}
 
@@ -3865,7 +3884,7 @@ export class AssetPayments {
 		hostRecord: Buffer;
 	} {
 		const view = this.profileReadOf(info)?.view;
-		if (!view || view.unreadable)
+		if (!payableView(view))
 			return refuse(BeignetLightningErrorCode.Payment, PROFILE_UNREADABLE);
 		let held = this.heldUnits(info);
 		let remaining = units;
