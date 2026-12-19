@@ -126,7 +126,8 @@ const recording = (store: World['store']): Recording => {
 		kind: 'funding' | 'assets',
 		tag: string
 	): Promise<void> => {
-		const attempt = tag.slice('dual-conversion/'.length);
+		// The attempt of either tag: the conversion's or its cancel's (#2151 T4b1).
+		const attempt = tag.slice(tag.indexOf('/') + 1);
 		const marker = store.transaction(
 			(tx) => tx.get(conversionReleaseKey(attempt)) !== undefined
 		);
@@ -147,9 +148,14 @@ const recording = (store: World['store']): Recording => {
 	};
 	return r;
 };
-/** What a release of `attempt` records, made under the lock with its marker on disk. */
+/**
+ * What a release of `attempt` records, made under the lock with its marker
+ * on disk: the attempt's coins, its cancel's added coins (#2151 T4b1), then
+ * its units.
+ */
 const released = (attempt = ID): string[] => [
 	`funding dual-conversion/${attempt} locked marked`,
+	`funding dual-conversion-cancel/${attempt} locked marked`,
 	`assets dual-conversion/${attempt} locked marked`
 ];
 const failure = async (call: Promise<unknown>): Promise<string | undefined> => {

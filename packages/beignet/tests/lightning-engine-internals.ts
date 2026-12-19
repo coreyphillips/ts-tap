@@ -199,6 +199,18 @@ export interface Internals {
 			};
 		};
 	};
+	/**
+	 * The engine's conversion transport and the store's branch reader
+	 * registry, whose `cancelContext` and `checkedCancel` run on an
+	 * `Object.create` transport (#2151 T4b1, E10): undefined before 0.47.0.
+	 */
+	cancel?: {
+		AssetConversionTransport: { prototype: object };
+		registerFinalBranchReaders(
+			storage: object,
+			readers: Record<string, unknown>
+		): void;
+	};
 	/** The engine's splice_init and splice_ack codec: undefined on an engine without it. */
 	spliceMessages?: {
 		encodeSpliceMessage(message: Record<string, unknown>): Buffer;
@@ -315,6 +327,16 @@ export const internals = (): Internals | undefined => {
 		const startTexts = (
 			conversion as { ASSET_CONVERSION_START_TEXTS?: Record<string, string> }
 		).ASSET_CONVERSION_START_TEXTS;
+		const transportModule = optional<{
+			AssetConversionTransport?: NonNullable<
+				Internals['cancel']
+			>['AssetConversionTransport'];
+		}>('channel/asset-conversion-transport.js');
+		const branchReaders = optional<{
+			registerFinalBranchReaders?: NonNullable<
+				Internals['cancel']
+			>['registerFinalBranchReaders'];
+		}>('storage/final-branch-readers.js');
 		const { generateFinalDaemonWallet } = load(
 			path.join(lib, 'storage/final-wallet-generation.js')
 		);
@@ -424,6 +446,16 @@ export const internals = (): Internals | undefined => {
 					? {
 							ConversionLockCoordinator: coordinator.ConversionLockCoordinator,
 							AssetSpliceLock: spliceLock.AssetSpliceLock
+						}
+					: undefined,
+			cancel:
+				typeof transportModule?.AssetConversionTransport === 'function' &&
+				typeof branchReaders?.registerFinalBranchReaders === 'function'
+					? {
+							AssetConversionTransport:
+								transportModule.AssetConversionTransport,
+							registerFinalBranchReaders:
+								branchReaders.registerFinalBranchReaders
 						}
 					: undefined,
 			check,

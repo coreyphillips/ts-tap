@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { Transaction } from 'bitcoinjs-lib';
 import { createHash } from 'crypto';
 import { lightning, TapError } from 'ts-tap';
 import * as native from 'beignet/lightning';
@@ -466,6 +467,7 @@ describe('the asset Lightning host', () => {
 		'proposeConversion',
 		'retainConversionExits',
 		'retractConversionFunding',
+		'signConversionCancel',
 		'signConversionExits',
 		'signConversionFunding',
 		'verifyConversionExits',
@@ -553,6 +555,42 @@ describe('the asset Lightning host', () => {
 				adopted: mode !== 'verify',
 				needsReconciliation: mode === 'reconcile'
 			})
+		};
+	};
+	/**
+	 * The cancel's context of `conversionContext`'s attempt (#2151 T4b1):
+	 * a one-input candidate, its input this side's, at a 1 sat/vB target.
+	 */
+	const cancelContext = (
+		attempt = CONVERSION_ATTEMPT
+	): Parameters<DualConversionHost['signConversionCancel']>[0] => {
+		const unsigned = new Transaction();
+		unsigned.version = 2;
+		unsigned.addInput(Buffer.alloc(32, 0x41), 0, 0xfffffffd);
+		unsigned.addOutput(
+			Buffer.concat([Buffer.of(0x51, 32), KEY.subarray(1)]),
+			10_000
+		);
+		return {
+			channelId: 'cd'.repeat(32),
+			peer: PEER,
+			attempt,
+			direction: 'to-asset',
+			finalDigest: 'ab'.repeat(32),
+			candidateTxid: unsigned.getId(),
+			unsigned,
+			inputs: [
+				{
+					inputIndex: 0,
+					txid: '41'.repeat(32),
+					vout: 0,
+					script: Buffer.concat([Buffer.of(0, 20), Buffer.alloc(20, 0x42)]),
+					value: 11_000n
+				}
+			],
+			candidateFeeSats: 1_000n,
+			feeratePerKw: 250,
+			cause: 'timeout'
 		};
 	};
 	/** The terms context of `conversionContext`: the parent's facts beside it. */
@@ -828,6 +866,10 @@ describe('the asset Lightning host', () => {
 						await rejection(hook[member]!(fundingConfirmation(mode))),
 						member
 					).to.equal('ERR_BEIGNET_LN_NOT_READY');
+				// And the cancel (#2151 T4b1): no stored answer, so NotReady.
+				expect(
+					await rejection(hook.signConversionCancel!(cancelContext()))
+				).to.equal('ERR_BEIGNET_LN_NOT_READY');
 				expect(said).to.have.length(1);
 
 				host.attachment.bind(fakeNode());
@@ -942,7 +984,16 @@ describe('the asset Lightning host', () => {
 						'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion funding confirmation differs from the attempt'
 					);
 				}
-				expect(said).to.have.length(11);
+				// And its cancel (#2151 T4b1), by attempt id.
+				expect(
+					await rejection(
+						hook.signConversionCancel!(cancelContext(Buffer.alloc(32, 0xc5)))
+					)
+				).to.equal('ERR_BEIGNET_LN_CONVERSION_REFUSED');
+				expect((said[said.length - 1] as Error).message).to.equal(
+					'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion cancel differs from the attempt'
+				);
+				expect(said).to.have.length(12);
 				expect(Object.keys(conversionRows(backend))).to.deep.equal([record]);
 				// Its retraction refuses nothing for an attempt it cannot find, and
 				// writes the mark only (#2151 T4a2).
@@ -963,7 +1014,7 @@ describe('the asset Lightning host', () => {
 					imports: [],
 					spends: []
 				});
-				expect(said).to.have.length(11);
+				expect(said).to.have.length(12);
 
 				// Closed, an abandon is answered from the store alone again.
 				service.close();
@@ -1077,7 +1128,7 @@ describe('the asset Lightning host', () => {
 		}
 	});
 
-	it('C3: hands the engine conversionTerms, verifyConversionTerms, abandonConversion, proposeConversion, describeConversion, prepareConversion, signConversionExits, verifyConversionExits, retainConversionExits, signConversionFunding, verifyConversionFunding, confirmConversionFunding and retractConversionFunding, and no other of its conversion members', function (this: Mocha.Context): void {
+	it('C3: hands the engine conversionTerms, verifyConversionTerms, abandonConversion, proposeConversion, describeConversion, prepareConversion, signConversionExits, verifyConversionExits, retainConversionExits, signConversionFunding, verifyConversionFunding, confirmConversionFunding, retractConversionFunding and signConversionCancel, and no other of its conversion members', function (this: Mocha.Context): void {
 		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
 		for (const payments of [false, true]) {
 			const hook = spliceHost({
@@ -1098,7 +1149,8 @@ describe('the asset Lightning host', () => {
 				'signConversionFunding',
 				'verifyConversionFunding',
 				'confirmConversionFunding',
-				'retractConversionFunding'
+				'retractConversionFunding',
+				'signConversionCancel'
 			]);
 		}
 	});

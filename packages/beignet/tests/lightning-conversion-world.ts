@@ -101,11 +101,15 @@ export interface WorldCoin {
 	value: bigint;
 	/** A P2TR coin's internal key, 33 bytes, which the funded PSBT carries. */
 	internalKey?: Buffer;
+	/** Its height as the wallet lists it, 0 while unconfirmed; 1 when left out (#2151 T4b1). */
+	height?: number;
 }
 
 export interface CoinSpec {
-	kind: 'p2wpkh' | 'p2tr' | 'p2sh' | 'p2wsh';
+	kind: 'p2wpkh' | 'p2tr' | 'p2sh' | 'p2wsh' | 'p2pkh';
 	value: bigint;
+	/** Its height, 0 while unconfirmed; 1 when left out (#2151 T4b1). */
+	height?: number;
 	/** Pads the coin's transaction with an output of about this many bytes. */
 	pad?: number;
 	/** A P2TR coin whose PSBT input carries no internal key. */
@@ -117,6 +121,10 @@ export interface FakeFunding {
 	coins: WorldCoin[];
 	/** The tag each frozen coin is held under, by outpoint. */
 	frozen: Map<string, string>;
+	/** Coins frozen by something other than a reservation, as an anchor's protection (#2151 T4b1). */
+	other: Set<string>;
+	/** Coins the chain reads spent though the wallet still lists them (#2151 T4b1). */
+	spent: Set<string>;
 	calls: { feeRate: number; tag: string; limits: tapfreighter.FundingLimits }[];
 	/** While set, `fundTransfer` waits for it before it selects. */
 	gate?: Promise<void>;
@@ -182,11 +190,17 @@ export const makeCoin = (spec: CoinSpec, n: number): WorldCoin => {
 				? bip86(internalKey!)
 				: spec.kind === 'p2wsh'
 					? Buffer.concat([Buffer.of(0, 32), Buffer.alloc(32, n + 1)])
-					: Buffer.concat([
-							Buffer.of(0xa9, 20),
-							Buffer.alloc(20, n + 1),
-							Buffer.of(0x87)
-						]);
+					: spec.kind === 'p2pkh'
+						? Buffer.concat([
+								Buffer.of(0x76, 0xa9, 20),
+								Buffer.alloc(20, n + 1),
+								Buffer.of(0x88, 0xac)
+							])
+						: Buffer.concat([
+								Buffer.of(0xa9, 20),
+								Buffer.alloc(20, n + 1),
+								Buffer.of(0x87)
+							]);
 	const tx = coinTx(script, spec.value, spec.pad);
 	return {
 		outpoint: point({ hash: proof.txid(tx), index: 0 }),
@@ -194,7 +208,8 @@ export const makeCoin = (spec: CoinSpec, n: number): WorldCoin => {
 		vout: 0,
 		script,
 		value: spec.value,
-		...(internalKey && !spec.noKey && { internalKey })
+		...(internalKey && !spec.noKey && { internalKey }),
+		...(spec.height !== undefined && { height: spec.height })
 	};
 };
 
@@ -222,6 +237,8 @@ export const fakeFunding = (
 	const f: FakeFunding = {
 		coins: specs.map(makeCoin),
 		frozen: new Map(),
+		other: new Set(),
+		spent: new Set(),
 		calls: [],
 		key,
 		transactions: new Map()
@@ -242,7 +259,9 @@ export const fakeFunding = (
 			const mine = f.coins.filter((c) => f.frozen.get(c.outpoint) === tag);
 			const pool = mine.length
 				? mine
-				: f.coins.filter((c) => !f.frozen.has(c.outpoint));
+				: f.coins.filter(
+						(c) => !f.frozen.has(c.outpoint) && !f.other.has(c.outpoint)
+					);
 			const native = (c: WorldCoin): boolean =>
 				(c.script.length === 22 && c.script[0] === 0) ||
 				(c.script.length === 34 && c.script[0] === 0x51);
@@ -335,6 +354,31 @@ export const fakeFunding = (
 	const anchor = {
 		fundTransfer,
 		releaseFunding: release,
+		/**
+		 * Beignet's walletCoins (#2151 T4b1): every listed coin with its
+		 * script, value and height, `frozen` the reservation id that holds
+		 * it, or `'other'` for any other freeze.
+		 */
+		walletCoins: async (): Promise<
+			{
+				txid: string;
+				vout: number;
+				script: Buffer;
+				value: bigint;
+				height: number;
+				frozen?: string;
+			}[]
+		> =>
+			f.coins.map((c) => ({
+				txid: c.outpoint.slice(0, 64),
+				vout: c.vout,
+				script: Buffer.from(c.script),
+				value: c.value,
+				height: c.height ?? 1,
+				...(f.other.has(c.outpoint)
+					? { frozen: 'other' }
+					: f.frozen.has(c.outpoint) && { frozen: f.frozen.get(c.outpoint)! })
+			})),
 		signTransferInputs: async (): Promise<Map<number, Buffer[]>> => new Map(),
 		taprootInternalKey: async (): Promise<Buffer> => {
 			if (f.noTaproot)
@@ -740,7 +784,8 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 				): Promise<boolean> => {
 					const at = point(op);
 					const own = giverFunding?.coins.find((c) => c.outpoint === at);
-					if (own) return own.script.equals(script);
+					if (own)
+						return !giverFunding!.spent.has(at) && own.script.equals(script);
 					if (at === parentTxid + ':' + parent.index)
 						return parent.tx.txOut[parent.index].pkScript.equals(script);
 					return before
