@@ -247,12 +247,23 @@ export interface Internals {
 	refused: new (...args: never[]) => Error;
 	/**
 	 * A node of `generation`, 5 by default, over `auxiliaryChannels`: its
-	 * features and its action log.
+	 * features and its action log, both read as soon as it is built. With
+	 * `use` (#2151 T4b4), `used` is what `use` returns when called on the
+	 * node after those reads and before the node is destroyed: a call whose
+	 * answer is settled by then, as a refusal before its first await is.
 	 */
 	node(
 		auxiliaryChannels: unknown,
-		generation?: 5 | 6
-	): { features: Features; log: unknown[] };
+		generation?: 5 | 6,
+		use?: (node: ConversionNode) => unknown
+	): { features: Features; log: unknown[]; used?: unknown };
+}
+/** What a node's `use` may call (#2151 T4b4). */
+export interface ConversionNode {
+	startConversion(
+		channelId: Buffer,
+		request: { reference: Buffer }
+	): Promise<unknown>;
 }
 export const internals = (): Internals | undefined => {
 	try {
@@ -462,8 +473,9 @@ export const internals = (): Internals | undefined => {
 			refused: batch.AssetUpdateRefused,
 			node: (
 				auxiliaryChannels,
-				generation = 5
-			): { features: Features; log: unknown[] } => {
+				generation = 5,
+				use
+			): { features: Features; log: unknown[]; used?: unknown } => {
 				const dir = mkdtempSync(path.join(tmpdir(), 'ts-tap-profile-'));
 				try {
 					const fresh =
@@ -493,9 +505,11 @@ export const internals = (): Internals | undefined => {
 							auxiliaryChannels
 						});
 						const features = node.getLocalFeatures() as Features;
-						const log = (node.getActionLog?.() ?? []) as unknown[];
+						// A copy: what `use` makes the node log is not captured.
+						const log = [...((node.getActionLog?.() ?? []) as unknown[])];
+						const used = use?.(node);
 						node.destroy?.();
-						return { features, log };
+						return { features, log, ...(use && { used }) };
 					} finally {
 						db.close();
 					}

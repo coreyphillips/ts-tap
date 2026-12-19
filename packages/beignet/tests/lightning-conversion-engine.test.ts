@@ -7,7 +7,11 @@ import { createRequire } from 'module';
 import path from 'path';
 import { lightning } from 'ts-tap';
 import { createAssetLightningHost } from '../src/lightning';
-import { internals, type Features } from './lightning-engine-internals';
+import {
+	internals,
+	type ConversionNode,
+	type Features
+} from './lightning-engine-internals';
 
 // As in lightning-profile-engine.test.ts: run alone on an engine resolved
 // outside the checkout, nothing else gives this bitcoinjs-lib its curve.
@@ -81,11 +85,22 @@ const builderCases = async (): Promise<
 describe('the wallet host and an engine that converts asset channels (#2151 T1a)', function () {
 	this.timeout(60000);
 
-	for (const payments of [false, true])
-		it(`I1: over the real attachment, with payments ${payments ? 'on' : 'off'}, the conversion opt-in declares the version and changes nothing the engine does`, function () {
-			const engine = internals();
-			if (!engine?.completeAssetConversionHost || !named('assetConversion:v1'))
-				return this.skip();
+	it('I1/E11: over the real attachment, with payments on or off, the conversion opt-in completes the host and adds exactly bit 463 at generation 6', async function () {
+		const engine = internals();
+		if (!engine?.completeAssetConversionHost || !named('assetConversion:v1'))
+			return this.skip();
+		// A start under an empty reference, asked of the node before it is
+		// destroyed (N8): the engine says first whether it offers conversion
+		// at all, then refuses the reference (CM:2478-2486, ACT:4162-4169).
+		const starting = (node: ConversionNode): Promise<string> =>
+			node
+				.startConversion(Buffer.alloc(32, 0xe1), { reference: Buffer.alloc(0) })
+				.then(
+					() => 'started',
+					(error: Error) => error.message
+				);
+		for (const payments of [false, true]) {
+			const label = `payments ${payments ? 'on' : 'off'}`;
 			const channels = (
 				optIn: boolean
 			): ReturnType<
@@ -102,12 +117,34 @@ describe('the wallet host and an engine that converts asset channels (#2151 T1a)
 				}).attachment.auxiliaryChannels;
 			const off = channels(false);
 			const on = channels(true);
-			expect(on.dualFunding?.assetConversionVersion).to.equal(1);
-			expect(off.dualFunding).not.to.have.property('assetConversionVersion');
-			for (const hook of [off.dualFunding, on.dualFunding]) {
-				expect(engine.completeAssetConversionHost(hook)).to.equal(false);
-				expect(engine.completeAssetSpliceRecoveryHost(hook)).to.equal(true);
+			expect(on.dualFunding?.assetConversionVersion, label).to.equal(1);
+			expect(off.dualFunding, label).not.to.have.property(
+				'assetConversionVersion'
+			);
+			// The opt-in hands all fifteen members (#2151 T4b4); each of the
+			// last two alone keeps the host incomplete (the survey's P1).
+			expect(
+				engine.completeAssetConversionHost(on.dualFunding),
+				label
+			).to.equal(true);
+			expect(
+				engine.completeAssetConversionHost(off.dualFunding),
+				label
+			).to.equal(false);
+			for (const member of [
+				'revertConversionFunding',
+				'signConversionCancel'
+			] as const) {
+				const { [member]: _gone, ...without } = on.dualFunding!;
+				expect(
+					engine.completeAssetConversionHost(without),
+					`${label}, without ${member}`
+				).to.equal(false);
 			}
+			for (const hook of [off.dualFunding, on.dualFunding])
+				expect(engine.completeAssetSpliceRecoveryHost(hook), label).to.equal(
+					true
+				);
 
 			// The capture's positive control: a host that declares payments
 			// without their check is logged, so an empty capture means
@@ -124,21 +161,56 @@ describe('the wallet host and an engine that converts asset channels (#2151 T1a)
 				6
 			);
 			expect(
-				naming(control.log, /asset_payments_not_advertised/)
+				naming(control.log, /asset_payments_not_advertised/),
+				label
 			).to.have.length(1);
 
-			const [gen6Off, gen6On] = [off, on].map((c) => engine.node(c, 6));
-			const [gen5Off, gen5On] = [off, on].map((c) => engine.node(c, 5));
-			expect(bits(gen6On.features)).to.deep.equal(bits(gen6Off.features));
+			const [gen6Off, gen6On] = [off, on].map((c) =>
+				engine.node(c, 6, starting)
+			);
+			const [gen5Off, gen5On] = [off, on].map((c) =>
+				engine.node(c, 5, starting)
+			);
+			// Exactly one bit more at generation 6: 463, the pair's optional
+			// bit, which the engine sets for a complete host (F23).
+			expect(bits(gen6On.features), label).to.deep.equal(
+				[...bits(gen6Off.features), 463].sort((a, b) => a - b)
+			);
 			for (const node of [gen6Off, gen6On]) {
-				expect(node.features.hasBit(461), 'bit 461').to.equal(true);
-				expect(node.features.hasBit(462), 'bit 462').to.equal(false);
-				expect(node.features.hasBit(463), 'bit 463').to.equal(false);
+				expect(node.features.hasBit(461), `${label}, bit 461`).to.equal(true);
+				expect(node.features.hasBit(462), `${label}, bit 462`).to.equal(false);
 			}
-			expect(bits(gen5On.features)).to.deep.equal(bits(gen5Off.features));
-			for (const node of [gen6Off, gen6On, gen5Off, gen5On])
-				expect(naming(node.log, /conversion/i)).to.deep.equal([]);
-		});
+			expect(gen6On.features.hasBit(463), `${label}, bit 463`).to.equal(true);
+			expect(gen6Off.features.hasBit(463), `${label}, bit 463`).to.equal(false);
+			// Generation 5 cannot convert, with the opt-in or without it.
+			expect(bits(gen5On.features), label).to.deep.equal(
+				bits(gen5Off.features)
+			);
+			for (const node of [gen5Off, gen5On])
+				expect(node.features.hasBit(463), `${label}, bit 463`).to.equal(false);
+			// The engine offers conversion at the opted-in generation 6 node
+			// only (CM:1858-1861, :1904-1905).
+			expect(await gen6On.used, label).to.equal(
+				'Invalid asset conversion agreement reference'
+			);
+			for (const node of [gen6Off, gen5Off, gen5On])
+				expect(await node.used, label).to.equal(
+					'Asset conversion is not offered by this node'
+				);
+			// None of the four logs a word of conversion at its construction
+			// (M1), the opted-in generation 6 node included.
+			for (const [name, node] of [
+				['generation 6 without', gen6Off],
+				['generation 6 with', gen6On],
+				['generation 5 without', gen5Off],
+				['generation 5 with', gen5On]
+			] as const)
+				expect(
+					naming(node.log, /conversion/i),
+					`${label}, ${name} the opt-in`
+				).to.deep.equal([]);
+		}
+	});
 
 	it("E1: the host's terms are the engine's canonical terms byte for byte, pass its checks, and digest as its digest does", async function () {
 		const engine = internals();

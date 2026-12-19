@@ -49,7 +49,8 @@ import {
 
 /*
  * revertConversionFunding of #2151 T4b2 (contract v1.2), built on the host
- * class and called directly: it is not handed to the engine yet (ET). Over
+ * class and called directly; the hook hands it to the engine with the
+ * opt-in since #2151 T4b4 (ET). Over
  * T4a2's chain staging (two hosts signed, the candidate mined at its lock
  * depth) and each `digest/` state confirm and retract leave: the member's
  * store-only answer (RV1); the pass's asset half by the `digest/` state
@@ -2720,8 +2721,8 @@ describe('revertConversionFunding of the wallet host (#2151 T4b2)', function () 
 		});
 	});
 
-	describe('ET: built and not handed', () => {
-		it('the host class has the member; the hook a host hands the engine lacks it, so C1 and C3 stay at 14 and the host is not complete', function () {
+	describe('ET: built and handed (#2151 T4b4)', () => {
+		it('the host class has the member, and the hook a host hands the engine with the opt-in carries it: all fifteen members, so the host is complete', function () {
 			expect(
 				typeof DualConversionHost.prototype.revertConversionFunding
 			).to.equal('function');
@@ -2753,17 +2754,15 @@ describe('revertConversionFunding of the wallet host (#2151 T4b2)', function () 
 						assetConversion: {}
 					}
 				}).attachment.auxiliaryChannels.dualFunding!;
-				expect('revertConversionFunding' in hook).to.equal(false);
+				expect(typeof hook.revertConversionFunding).to.equal('function');
 				const members = Object.keys(hook).filter(
 					(k) =>
 						/onversion/.test(k) &&
 						typeof (hook as unknown as Record<string, unknown>)[k] ===
 							'function'
 				);
-				expect(members).to.have.length(14);
-				expect(internals()?.completeAssetConversionHost?.(hook)).to.equal(
-					false
-				);
+				expect(members).to.have.length(15);
+				expect(internals()?.completeAssetConversionHost?.(hook)).to.equal(true);
 			} finally {
 				restore();
 			}

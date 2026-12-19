@@ -1,11 +1,16 @@
 import { expect } from 'chai';
 import { readFileSync } from 'fs';
 import { join } from 'path';
-import { asset, proof } from 'ts-tap';
+import * as native from 'beignet/lightning';
+import { asset, type lightning, proof, TapError } from 'ts-tap';
 import * as entry from '../src/lightning';
 import { encodeAssetFunding } from '../src/lightning-channel';
 import {
 	codeOf,
+	conversionRevert,
+	conversionRevertRow,
+	conversionWallet,
+	engineStatesItsOwnContract,
 	fakeBackend,
 	fakeChannel,
 	fakeNode,
@@ -15,6 +20,7 @@ import {
 	startedService,
 	tick,
 	withAssetEngine,
+	type FakeBackend,
 	type Started
 } from './lightning-fakes';
 
@@ -246,6 +252,357 @@ describe('what the host of the Lightning entry can rely on', () => {
 			expect(
 				codeOf(() => entry.restoreAssetLightningBackup(target, backup))
 			).to.equal('ERR_BEIGNET_LN_INVALID');
+		});
+
+		/*
+		 * #2151 T4b4 (contract v1.2 section 2): with bit 463 on, the engine
+		 * tells an abandon and a revert before start(), so a store can hold
+		 * what those answers write before a restore runs into it. X is the
+		 * channel whose payout locator the backup carries, Y a plain parent.
+		 */
+		const X = Buffer.alloc(32, 1).toString('hex');
+		const Y = 'cd'.repeat(32);
+		const ABANDONED = Buffer.alloc(32, 0xa1);
+		const A = ABANDONED.toString('hex');
+		const PARENT = {
+			txid: 'ef'.repeat(32),
+			outputIndex: 0,
+			stateNumber: '3',
+			type: 'plain' as const,
+			channelType: '00'
+		};
+		const REVERTS = [
+			conversionRevert({
+				channelId: X,
+				attempt: Buffer.alloc(32, 0xb1),
+				finalDigest: 'd1'.repeat(32),
+				direction: 'to-bitcoin'
+			}),
+			conversionRevert({
+				channelId: Y,
+				attempt: Buffer.alloc(32, 0xb2),
+				finalDigest: 'd2'.repeat(32)
+			})
+		];
+		const NS = 'tap/ln/dual-conversion/v1/';
+		const EMPTY_ONLY =
+			'ERR_BEIGNET_LN_INVALID ERR_BEIGNET_LN_INVALID: the store already holds Lightning rows: a backup goes into an empty one';
+		const DIFFERS =
+			'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion revert differs from the attempt';
+		const converts = (): boolean =>
+			engineStatesItsOwnContract() &&
+			(
+				native.channel as {
+					AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
+				}
+			).AUXILIARY_CHANNELS_API?.surfaces.includes('assetConversion:v1') ===
+				true;
+		const conversionRows = (backend: FakeBackend): Record<string, string> =>
+			Object.fromEntries(
+				[...backend.rows].filter(([key]) => key.startsWith(NS))
+			);
+		/**
+		 * A host with the conversion opt-in over a new store, and that store
+		 * holding only what the handed members wrote before any bind or start:
+		 * abandon's tombstone of an attempt and its `release/` marker, and two
+		 * reverts of attempts it never recorded, each with its marker.
+		 */
+		const answered = async (
+			onError?: (error: unknown) => void
+		): Promise<{
+			backend: FakeBackend;
+			store: lightning.LightningStore;
+			host: entry.AssetLightningHost<unknown>;
+		}> => {
+			const backend = fakeBackend();
+			const store = entry.lightningStore(backend, 'tap/ln/');
+			const host = entry.createAssetLightningHost({
+				store,
+				hrp: 'taprt',
+				onError,
+				dualFunding: {
+					contribution: (): bigint => 50_000n,
+					selectContribution: async (): Promise<{
+						assets: [];
+						maximumFeeSats: bigint;
+					}> => ({ assets: [], maximumFeeSats: 700n }),
+					selectSplice: async (): Promise<never> => {
+						throw Error('No fixture spend');
+					},
+					assetSpliceRecovery: true,
+					assetConversion: {}
+				}
+			});
+			const hook = host.attachment.auxiliaryChannels.dualFunding!;
+			await hook.abandonConversion!(
+				{
+					channelId: Y,
+					peer: PEER,
+					attempt: ABANDONED,
+					isInitiator: false,
+					isOpener: true,
+					parent: PARENT,
+					direction: 'to-asset'
+				},
+				'before the start'
+			);
+			for (const told of REVERTS) await hook.revertConversionFunding!(told);
+			return { backend, store, host };
+		};
+		/** A backup of a channel and of X's payout locator, as an enrolled opening carries it. */
+		const locatorBackup = async (): Promise<entry.AssetLightningBackup> => {
+			const first = start();
+			first.node.channels.push(fakeChannel(1, PEER, 'NORMAL', 5n));
+			await first.service.resume();
+			first.store.transaction((tx) =>
+				tx.put(
+					'tap/recovery/v1/dual-opening/' + X,
+					JSON.stringify({
+						version: 1,
+						channelId: X,
+						openingOutpoint: 'ee'.repeat(32) + ':0',
+						payout: { pubKey: PEER, family: 212, index: 0 }
+					})
+				)
+			);
+			const backup = entry.assetLightningBackup(first.store);
+			first.service.close();
+			return backup;
+		};
+
+		it('R1: takes a store holding only the rows an abandon and a revert the engine told before the start wrote, and keeps them byte for byte for their passes, while the settle skips', async function (this: Mocha.Context): Promise<void> {
+			if (!converts()) this.skip();
+			const said: unknown[] = [];
+			const { backend, store, host } = await answered((error) =>
+				said.push(error)
+			);
+			const tombstone = NS + 'attempt/' + A;
+			const revertAt = (told: (typeof REVERTS)[number]): string =>
+				NS + 'revert/' + told.finalDigest;
+			// The members' rows, and nothing else in the store.
+			expect([...backend.rows.keys()].sort()).to.deep.equal(
+				[
+					tombstone,
+					NS + 'release/' + A,
+					...REVERTS.flatMap((told) => [
+						revertAt(told),
+						NS + 'reverted/' + told.finalDigest
+					])
+				].sort()
+			);
+			expect(JSON.parse(backend.rows.get(tombstone)!)).to.deep.include({
+				attempt: A,
+				state: 'abandoned',
+				reason: 'before the start'
+			});
+			for (const told of REVERTS)
+				expect(JSON.parse(backend.rows.get(revertAt(told))!)).to.deep.equal(
+					conversionRevertRow(told, 'missing')
+				);
+			const answers = conversionRows(backend);
+
+			const backup = await locatorBackup();
+			expect(backup.rows.map((row) => row.key)).to.include(
+				'tap/recovery/v1/dual-opening/' + X
+			);
+			expect(entry.restoreAssetLightningBackup(store, backup)).to.equal(
+				backup.rows.length
+			);
+			// Kept as they are, beside the backup's rows and the restored mark.
+			expect(conversionRows(backend)).to.deep.equal(answers);
+			for (const row of backup.rows)
+				expect(backend.rows.get('tap/ln/' + row.key), row.key).to.equal(
+					row.value
+				);
+			expect(backend.rows.has('tap/ln/tap/channel/v1/restored')).to.equal(true);
+			expect(said).to.deep.equal([]);
+
+			// A node that lists both channels ERRORED, the settle's cue (RC2).
+			const node = fakeNode([]);
+			(node as unknown as { listChannels(): unknown[] }).listChannels =
+				(): unknown[] =>
+					[X, Y].map((channelId) => ({
+						channelId: Buffer.from(channelId, 'hex'),
+						peerPubkey: PEER,
+						state: 'ERRORED'
+					}));
+			host.attachment.bind(node);
+			const r = conversionWallet(130);
+			const service = host.start(r.wallet, {
+				fetchProvenance,
+				onError: (error) => said.push(error)
+			});
+			try {
+				// start() does not wait for the passes: the markers say when they ended.
+				const owed = (): boolean =>
+					Object.keys(conversionRows(backend)).some((key) =>
+						/\/v1\/(release|reverted)\//.test(key)
+					);
+				for (let i = 0; i < 400 && owed(); i++) await tick();
+				// The abandon's pass, then each revert's, by its digest.
+				expect(r.calls).to.deep.equal([
+					'funding dual-conversion/' + A,
+					'funding dual-conversion-cancel/' + A,
+					'assets dual-conversion/' + A,
+					...REVERTS.flatMap((told) => {
+						const id = told.attempt.toString('hex');
+						return [
+							'assets dual-conversion/' + id,
+							'funding dual-conversion/' + id,
+							'funding dual-conversion-cancel/' + id
+						];
+					})
+				]);
+				expect(Object.keys(conversionRows(backend)).sort()).to.deep.equal(
+					[tombstone, ...REVERTS.map(revertAt)].sort()
+				);
+				expect(conversionRows(backend)[tombstone]).to.equal(answers[tombstone]);
+				for (const told of REVERTS) {
+					const id = told.attempt.toString('hex');
+					expect(
+						JSON.parse(conversionRows(backend)[revertAt(told)])
+					).to.deep.equal({
+						...conversionRevertRow(told, 'missing'),
+						assets: {
+							at: 130,
+							digest: 'none',
+							unsuspended: [],
+							quarantined: [],
+							stranded: []
+						},
+						done: {
+							at: 130,
+							released: [
+								'dual-conversion/' + id,
+								'dual-conversion-cancel/' + id
+							],
+							kept: []
+						}
+					});
+				}
+				const reported = (from: number): unknown[] =>
+					said
+						.slice(from)
+						.map((error) => [
+							(error as Error).message,
+							(error as TapError).details
+						]);
+				// No record and no cancel part: each release is said, once.
+				expect(reported(0)).to.deep.equal(
+					REVERTS.map((told) => [
+						DIFFERS,
+						{
+							finalDigest: told.finalDigest,
+							attempt: told.attempt.toString('hex'),
+							part: 'cancel',
+							record: 'missing'
+						}
+					])
+				);
+
+				// The settle over the cued conflict rows skips: X is restored,
+				// and Y's attempt has no record. Neither imports or writes.
+				const before = Object.fromEntries(backend.rows);
+				const calls = r.calls.length;
+				await service.resume();
+				for (let i = 0; i < 400 && said.length < 4; i++) await tick();
+				expect(reported(2)).to.deep.equal(
+					REVERTS.map((told, n) => [
+						DIFFERS,
+						{
+							finalDigest: told.finalDigest,
+							attempt: told.attempt.toString('hex'),
+							part: n === 0 ? 'restored' : 'record'
+						}
+					])
+				);
+				expect(Object.fromEntries(backend.rows)).to.deep.equal(before);
+				expect(r.calls.slice(calls)).to.deep.equal([]);
+				expect(await r.wallet.stores.assets.listAssets()).to.deep.equal([]);
+				// Said once in the process.
+				await service.resume();
+				for (let i = 0; i < 20; i++) await tick();
+				expect(said).to.have.length(4);
+				expect(Object.fromEntries(backend.rows)).to.deep.equal(before);
+			} finally {
+				service.close();
+			}
+		});
+
+		it('R1: refuses, with the text it always gave and writing nothing, a store that holds beside those rows any one row more, under the conversion namespace or outside it', async function (this: Mocha.Context): Promise<void> {
+			if (!converts()) this.skip();
+			const ns = 'dual-conversion/v1/';
+			const signed = {
+				version: 1,
+				attempt: 'c1'.repeat(32),
+				channelId: Y,
+				peer: PEER,
+				isInitiator: false,
+				isOpener: true,
+				direction: 'to-asset',
+				parent: PARENT,
+				state: 'signed'
+			};
+			const others: [string, string, string][] = [
+				[
+					'a dual-opening/v1/ row',
+					'dual-opening/v1/local/' + 'e1'.repeat(32),
+					'{}'
+				],
+				[
+					'a dual-splice/v1/ row',
+					'dual-splice/v1/local/' + 'e2'.repeat(32),
+					'{}'
+				],
+				[
+					'a dual-conversion/v2/ row',
+					'dual-conversion/v2/release/' + 'e3'.repeat(32),
+					'{"version":1}'
+				],
+				[
+					'a tap/channel/v1/ row',
+					'tap/channel/v1/last/' + 'e4'.repeat(32),
+					'{}'
+				],
+				[
+					'a signed record',
+					ns + 'attempt/' + signed.attempt,
+					JSON.stringify(signed)
+				],
+				[
+					'a record that does not read',
+					ns + 'attempt/' + 'c2'.repeat(32),
+					'{}'
+				],
+				[
+					'a part under the abandoned tombstone',
+					ns + 'attempt/' + A + '/final',
+					'{}'
+				],
+				[
+					'a quote/ row',
+					ns + 'quote/' + PEER + '/' + 'e5'.repeat(32),
+					JSON.stringify(signed.attempt)
+				],
+				['a digest/ row', ns + 'digest/' + 'd1'.repeat(32), '{"version":1}'],
+				['an era/ row', ns + 'era/' + Y, '{"version":1}'],
+				['a cancel-release/ row', ns + 'cancel-release/' + A, '{"version":1}'],
+				['a quota/ row', ns + 'quota/' + Y, '{"version":1}']
+			];
+			const backup = await locatorBackup();
+			for (const [name, key, value] of others) {
+				const { backend, store } = await answered();
+				store.transaction((tx) => tx.put(key, value));
+				const before = Object.fromEntries(backend.rows);
+				let refusal: string | undefined;
+				try {
+					entry.restoreAssetLightningBackup(store, backup);
+				} catch (error) {
+					refusal = `${(error as TapError).code} ${(error as Error).message}`;
+				}
+				expect(refusal, name).to.equal(EMPTY_ONLY);
+				expect(Object.fromEntries(backend.rows), name).to.deep.equal(before);
+			}
 		});
 
 		it('lists a restored channel as one the engine does not hold', async () => {
