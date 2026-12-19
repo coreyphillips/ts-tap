@@ -27,13 +27,14 @@ import {
 } from './lightning-conversion-world';
 
 /*
- * T4a2's chain staging, shared by the lock members' tests (#2151 T4a2) and
- * the revert's (T4b2): moved here from
- * lightning-conversion-funding-lock.test.ts unchanged but for `export`. Two
- * hosts whose attempt is signed (T4a1) and whose candidate is mined at its
- * lock depth on the chain its proofs' histories are on, each side's chain
- * and wallet watched, and the contexts the engine's lock hands the three
- * lock members.
+ * T4a2's chain staging, shared by the lock members' tests (#2151 T4a2), the
+ * revert's (T4b2) and the late settle's (T4b3): moved here from
+ * lightning-conversion-funding-lock.test.ts unchanged but for `export`, and
+ * since given each read's name and the party's status and height reads
+ * (T4b3). Two hosts whose attempt is signed (T4a1) and whose candidate is
+ * mined at its lock depth on the chain its proofs' histories are on, each
+ * side's chain and wallet watched, and the contexts the engine's lock hands
+ * the three lock members.
  */
 
 export const display = (hash: Buffer): string =>
@@ -51,8 +52,17 @@ export interface Party {
 	s: WorldSide;
 	/** The depth of every chain wait, in order. */
 	depths: number[];
-	/** Chain reads: waits, header checks, tip and unspent reads. */
+	/** Chain reads: waits, header checks, tip, unspent, status and height reads. */
 	reads: number;
+	/**
+	 * Each chain read by its name, in order (#2151 T4b3): `wait`, `header`,
+	 * `tip`, `unspent`, `status` or `height`.
+	 */
+	log: string[];
+	/** What `transactionStatus` answers for the candidate, when set; the chain's own otherwise. */
+	status?: 'confirmed' | 'unconfirmed' | 'absent';
+	/** What `txBlockHeight` answers for the candidate, when set; the chain's own otherwise. */
+	height?: number;
 	/** The watched wallet calls, in order: store writes, protections and releases. */
 	calls: string[];
 	/** Every transition handed to the asset store. */
@@ -142,17 +152,24 @@ export type Chain = World['minted']['env'];
  * Watches `s`'s chain and wallet: the chain's waits, header checks and tip
  * go to the shared chain, the candidate's outputs read unspent unless the
  * party says, and the store's writes and the wallet's protections and
- * releases are recorded, each write with the party's hook around it.
+ * releases are recorded, each write with the party's hook around it. A
+ * transaction's status and height (#2151 T4b3) are the shared chain's, a
+ * height once it is mined there, unless the party says for the candidate.
  */
 export const party = (s: WorldSide, env: Chain, tx: proof.MsgTx): Party => {
 	const p: Party = {
 		s,
 		depths: [],
 		reads: 0,
+		log: [],
 		calls: [],
 		transitions: [],
 		suspended: [],
 		unspent: true
+	};
+	const read = (name: string): void => {
+		p.reads++;
+		p.log.push(name);
 	};
 	const chain = s.wallet.chain as unknown as Record<string, unknown>;
 	const before = s.wallet.chain.isAnchorUnspent.bind(s.wallet.chain);
@@ -162,7 +179,7 @@ export const party = (s: WorldSide, env: Chain, tx: proof.MsgTx): Party => {
 			t: proof.MsgTx,
 			depth: number
 		): ReturnType<typeof env.chain.waitForConfirmation> => {
-			p.reads++;
+			read('wait');
 			p.depths.push(depth);
 			return env.chain.waitForConfirmation(t, depth);
 		},
@@ -170,21 +187,44 @@ export const party = (s: WorldSide, env: Chain, tx: proof.MsgTx): Party => {
 			header: proof.BlockHeader,
 			height: number
 		): Promise<void> => {
-			p.reads++;
+			read('header');
 			return env.chain.verifyHeader(header, height);
 		},
 		currentHeight: async (): Promise<number> => {
-			p.reads++;
+			read('tip');
 			return p.tip ?? env.chain.currentHeight();
 		},
 		isAnchorUnspent: async (
 			op: { hash: Buffer; index: number },
 			script: Buffer
 		): Promise<boolean> => {
-			p.reads++;
+			read('unspent');
 			return op.hash.equals(id)
 				? p.unspent && !!tx.txOut[op.index]?.pkScript.equals(script)
 				: before(op, script);
+		},
+		transactionStatus: async (
+			txid: Buffer,
+			script: Buffer
+		): Promise<'confirmed' | 'unconfirmed' | 'absent'> => {
+			read('status');
+			if (txid.equals(id)) {
+				if (!tx.txOut.some((o) => o.pkScript.equals(script))) return 'absent';
+				if (p.status) return p.status;
+			}
+			try {
+				await env.chain.txBlockHeight(txid);
+				return 'confirmed';
+			} catch {
+				return env.wallet.broadcasts.some((t) => proof.txid(t).equals(txid))
+					? 'unconfirmed'
+					: 'absent';
+			}
+		},
+		txBlockHeight: async (txid: Buffer): Promise<number> => {
+			read('height');
+			if (txid.equals(id) && p.height !== undefined) return p.height;
+			return env.chain.txBlockHeight(txid);
 		}
 	});
 	const anchor = s.wallet.anchor as unknown as Record<
