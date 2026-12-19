@@ -19,6 +19,7 @@ import {
 	native,
 	refusedUnsent,
 	scripts,
+	type ConversionChannelInfo,
 	type IAssetChannel,
 	type IAssetNode,
 	type IAuxiliaryChannelConfig,
@@ -2780,7 +2781,14 @@ export class AssetLightningService {
 		// only: a kept cancel is broadcast again and its freeze ended at its
 		// depth here, at each block. Not awaited, and it never rejects: it
 		// takes the wallet lock per marker, which this pass must not wait on.
-		void this.options.conversions?.revertPass();
+		// The late settle (T4b3) is chained after it, over the channels the
+		// listing holds, and is not awaited either: its chain reads can wait.
+		const conversions = this.options.conversions;
+		if (conversions) {
+			const reverting = conversions.revertPass();
+			const held = this.conversionHolds();
+			void reverting.then(() => conversions.settlePass(held));
+		}
 		this.seedRecovery();
 		this.payments.reconcileReservations();
 		try {
@@ -5034,6 +5042,36 @@ export class AssetLightningService {
 	 */
 	conversionStatus(channelId: Buffer): AssetConversionStatusView | undefined {
 		return conversionStatus(this.converting(), channelId);
+	}
+
+	/**
+	 * The late settle's cue (#2151 T4b3, S1): each channel the engine lists
+	 * with its conversion `held`, or as `ERRORED`. The `ERRORED` arm is not
+	 * a duplicate: the row's `conversion` is the newest attempt's, and a
+	 * live attempt or this side's start that withdrew before its record (a
+	 * memory end, kept for the rest of the process) is listed before the
+	 * store's fold, with no `held`, while the row's `state` comes from the
+	 * manager's own hold, set at the candidate's first sighting. A channel
+	 * listed `ERRORED` for another reason costs one read of its revert rows,
+	 * none of which passes the depth read unless its candidate confirmed.
+	 * The listing is a cue only: the settle proves each row on the chain.
+	 */
+	private conversionHolds(): string[] {
+		try {
+			return (this.node.listChannels() as ConversionChannelInfo[])
+				.filter(
+					(row) =>
+						row.conversion?.held === true || String(row.state) === ERRORED
+				)
+				.map((row) => hex(row.channelId));
+		} catch (error) {
+			try {
+				this.options.onError?.(error);
+			} catch {
+				// A reporter that fails changes no answer.
+			}
+			return [];
+		}
 	}
 
 	/** What the conversion API reads, or its refusal. */
