@@ -1,4 +1,4 @@
-import type { lightning } from 'ts-tap';
+import type { lightning, tapgarden } from 'ts-tap';
 import type { IAssetConversionContext } from './lightning-engine';
 
 /**
@@ -126,12 +126,23 @@ export const conversionQuoteUseKey = (peer: string, quoteId: string): string =>
 export const conversionQuotaKey = (channelId: string): string =>
 	conversionNamespace + 'quota/' + channelId;
 /**
- * A converted channel's era row, written from #2151 T4a. Read here only
- * as the guard that keeps a converted channel from converting back before
- * the era reader knows conversions (T5b).
+ * A converted channel's era head (#2151 T4a2): the newest conversion this
+ * host confirmed on the channel, which `confirmConversionFunding` writes in
+ * both directions and a retraction of that conversion marks `reconciling`.
+ * The terms and start read only whether it exists, as the guard that keeps
+ * a converted channel from converting back before the era reader knows
+ * conversions (T5b). Never deleted.
  */
 export const conversionEraKey = (channelId: string): string =>
 	conversionNamespace + 'era/' + channelId;
+/**
+ * A conversion's funding at its confirming block (#2151 T4a2), keyed by the
+ * final digest: what confirm staged, imported and confirmed there, and a
+ * retraction's mark, which keeps whether confirm came. Written for one
+ * block only and never deleted.
+ */
+export const conversionDigestKey = (finalDigest: string): string =>
+	conversionNamespace + 'digest/' + finalDigest;
 /**
  * The one tag an attempt's coins and assets are reserved under, as an
  * opening reserves under `dual-open/`.
@@ -187,18 +198,19 @@ export function readConversionAttempt(
 	return record as ConversionAttemptRecord;
 }
 
-/** A row of this namespace as JSON, or a throw that names `what`. */
+/** A row of this namespace as JSON (`parse` reads it), or a throw that names `what`. */
 const readRow = <T>(
 	tx: lightning.LightningStoreTransaction,
 	key: string,
 	what: string,
-	valid: (row: Partial<T>) => boolean
+	valid: (row: Partial<T>) => boolean,
+	parse: (raw: string) => unknown = JSON.parse
 ): T | undefined => {
 	const raw = tx.get(key);
 	if (raw === undefined) return undefined;
 	let row: Partial<T> | null;
 	try {
-		row = JSON.parse(raw) as Partial<T> | null;
+		row = parse(raw) as Partial<T> | null;
 	} catch {
 		row = null;
 	}
@@ -243,6 +255,125 @@ export function readConversionQuota(
 			(row.day as number) >= 0 &&
 			Number.isSafeInteger(row.count) &&
 			(row.count as number) >= 0
+	);
+}
+
+/**
+ * The `digest/<finalDigest>` row (#2151 T4a2), in plain JSON with the
+ * canonical check: `staged` before confirm's asset-store write, `confirmed`
+ * with the era head, `retracted` by a retraction, which keeps `from`.
+ */
+export interface ConversionDigestRow {
+	version: 1;
+	status: 'staged' | 'confirmed' | 'retracted';
+	/** A retracted row only: its status before, `none` for a block nothing was staged at. */
+	from?: 'confirmed' | 'staged' | 'none';
+	/** The confirming block, display order. */
+	blockHash: string;
+	blockHeight: number;
+	/** Each record confirm imports, exactly as it hands it to the asset store. */
+	imports: tapgarden.OwnedAssetRecord[];
+	/** To bitcoin: the parent's joint records, as read before the transition. */
+	spends: tapgarden.OwnedAssetRecord[];
+}
+/** The `era/<channelId>` head (#2151 T4a2), in plain JSON with the canonical check. */
+export interface ConversionEraRow {
+	version: 1;
+	/** 1 for a channel's first conversion this host confirmed, then the previous head's plus 1. */
+	index: number;
+	attempt: string;
+	finalDigest: string;
+	direction: lightning.ConversionDirection;
+	/** The engine record's type and channel type. */
+	type: 'asset' | 'plain';
+	channelType: string;
+	/** The candidate funding: the record's. */
+	funding: { txid: string; outputIndex: number };
+	/** The parent's state number N, the era's seed. */
+	stateNumber: string;
+	blockHash: string;
+	blockHeight: number;
+	previous?: { index: number; attempt: string; finalDigest: string };
+	/** A retraction of this conversion left it held on a funding off the chain. */
+	reconciling?: true;
+}
+
+const height = (value: unknown): boolean =>
+	Number.isSafeInteger(value) && (value as number) >= 1;
+const records = (value: unknown): boolean =>
+	Array.isArray(value) &&
+	value.every(
+		(r) =>
+			!!r &&
+			typeof r === 'object' &&
+			['assetId', 'scriptKey', 'anchorOutPoint', 'amount', 'asset'].every(
+				(k) => typeof (r as Record<string, unknown>)[k] === 'string'
+			)
+	);
+
+/**
+ * A final digest's `digest/` row, or undefined when there is none. Strict:
+ * a row this build cannot read (another version, an unknown status or
+ * `from`) throws, so nothing is imported, quarantined or marked over it.
+ */
+export function readConversionDigest(
+	tx: lightning.LightningStoreTransaction,
+	finalDigest: string
+): ConversionDigestRow | undefined {
+	return readRow<ConversionDigestRow>(
+		tx,
+		conversionDigestKey(finalDigest),
+		'digest',
+		(row) =>
+			row.version === 1 &&
+			(row.status === 'staged' ||
+				row.status === 'confirmed' ||
+				row.status === 'retracted') &&
+			(row.status === 'retracted'
+				? row.from === 'confirmed' ||
+					row.from === 'staged' ||
+					row.from === 'none'
+				: row.from === undefined) &&
+			id64(row.blockHash) &&
+			height(row.blockHeight) &&
+			records(row.imports) &&
+			records(row.spends),
+		readConversionJson
+	);
+}
+
+/** A channel's `era/` head, or undefined when there is none; a row that does not read throws. */
+export function readConversionEra(
+	tx: lightning.LightningStoreTransaction,
+	channelId: string
+): ConversionEraRow | undefined {
+	return readRow<ConversionEraRow>(
+		tx,
+		conversionEraKey(channelId),
+		'era',
+		(row) =>
+			row.version === 1 &&
+			height(row.index) &&
+			id64(row.attempt) &&
+			id64(row.finalDigest) &&
+			(row.direction === 'to-asset' || row.direction === 'to-bitcoin') &&
+			(row.type === 'asset' || row.type === 'plain') &&
+			typeof row.channelType === 'string' &&
+			/^([0-9a-f]{2})*$/.test(row.channelType) &&
+			!!row.funding &&
+			id64(row.funding.txid) &&
+			Number.isSafeInteger(row.funding.outputIndex) &&
+			row.funding.outputIndex >= 0 &&
+			decimal(row.stateNumber) &&
+			id64(row.blockHash) &&
+			height(row.blockHeight) &&
+			(row.previous === undefined ||
+				(!!row.previous &&
+					height(row.previous.index) &&
+					id64(row.previous.attempt) &&
+					id64(row.previous.finalDigest))) &&
+			(row.reconciling === undefined || row.reconciling === true),
+		readConversionJson
 	);
 }
 

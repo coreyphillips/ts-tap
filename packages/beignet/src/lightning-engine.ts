@@ -12,6 +12,7 @@
 import * as native from 'beignet/lightning';
 import type * as bitcoin from 'bitcoinjs-lib';
 import { lightning, TapError } from 'ts-tap';
+import type { WalletSpliceObservation } from './lightning-dual-splice-adoption';
 import { BeignetLightningErrorCode } from './lightning-errors';
 
 export { native };
@@ -878,6 +879,18 @@ export interface IAssetConversionTermsContext extends IAssetConversionContext {
 	facts: IAssetConversionParentFacts;
 }
 /**
+ * The released candidate at a block, as the engine's lock hands it to the
+ * three funding members (#2151 T4a2): the splice's observation (the
+ * channel, the final digest in hex, the candidate's txid in display order
+ * and output, the block and its height, and `currentLock()`) with the
+ * attempt's peer, id and direction. It has no roles and no parent.
+ */
+export interface IAssetConversionFundingConfirmation extends WalletSpliceObservation {
+	peer: string;
+	attempt: Buffer;
+	direction: 'to-asset' | 'to-bitcoin';
+}
+/**
  * The terms of a conversion both hosts confirm by digest (#2151). Every
  * side is named by its opening role, so both build the same bytes; the
  * canonical form is JSON in this key order, the two optional keys left out
@@ -1303,6 +1316,12 @@ export interface IAuxiliaryDualFunding {
 	retainConversionExits?: import('./lightning-dual-conversion').DualConversionHost['retainConversionExits'];
 	/** This side's witnesses of the candidate funding, `[]` at the taker, kept before they are answered (#2151 T4a1). */
 	signConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['signConversionFunding'];
+	/** The released candidate and its proofs at the lock depth, before this side's lock; writes nothing (#2151 T4a2). */
+	verifyConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['verifyConversionFunding'];
+	/** The conversion's outcome imported at the adoption block, with the `digest/` and `era/` rows (#2151 T4a2). */
+	confirmConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['confirmConversionFunding'];
+	/** The adopted candidate left the chain: what confirm imported is quarantined, and nothing is deleted (#2151 T4a2). */
+	retractConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['retractConversionFunding'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];

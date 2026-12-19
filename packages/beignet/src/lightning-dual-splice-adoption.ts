@@ -47,7 +47,12 @@ interface Adoption extends ActiveSplice {
 	previousDigest?: string;
 	owned: tapgarden.OwnedAssetRecord[];
 }
-function context(src: WalletSpliceObservation): WalletSpliceObservation {
+/**
+ * A fresh copy of an observation with its lock reader bound, its ids and
+ * outpoint checked. Exported for the conversion's lock members (#2151
+ * T4a2), which extend these checks.
+ */
+export function context(src: WalletSpliceObservation): WalletSpliceObservation {
 	const c = { ...src, currentLock: src.currentLock.bind(src) };
 	for (const field of [c.channelId, c.finalDigest, c.fundingTxid, c.blockHash])
 		unhex(field, 32);
@@ -61,7 +66,12 @@ function context(src: WalletSpliceObservation): WalletSpliceObservation {
 		throw Error('Invalid candidate outpoint or inclusion height');
 	return c;
 }
-function lock(
+/**
+ * The splice's lock rule. Exported unchanged (#2151 T4a2): the splice's
+ * confirm runs `verified()` while adopted, so its `'verify'` refuses only
+ * a reconciliation; the conversion checks its own exact modes beside it.
+ */
+export function lock(
 	c: WalletSpliceObservation,
 	mode: 'verify' | 'adopt' | 'retract'
 ): void {

@@ -54,7 +54,9 @@ import {
 	dualRecoveryPrefix,
 	originalDualRecoveryLocator,
 	type DualRecoveryLocator,
-	readDualRecoveryLocator
+	readDualRecoveryLocator,
+	restoredFundingLocator,
+	RESTORED_FUNDING_TEXT
 } from './lightning-dual-backup';
 import {
 	checkCurrent,
@@ -322,16 +324,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		);
 	}
 	private requireFundingLifecycle(channelId: string): void {
-		const restored = this.store.transaction(
-			(tx) =>
-				tx.get('tap/channel/v1/restored') !== undefined &&
-				tx.get(dualRecoveryPrefix + channelId) !== undefined
-		);
-		if (restored)
-			refuse(
-				BeignetLightningErrorCode.Recovery,
-				'A restored payout locator cannot confirm or adopt channel funding'
-			);
+		if (restoredFundingLocator(this.store, channelId))
+			refuse(BeignetLightningErrorCode.Recovery, RESTORED_FUNDING_TEXT);
 	}
 	async verifySpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
 		this.requireFundingLifecycle(ctx.channelId);

@@ -391,7 +391,21 @@ export const createAssetLightningHost = <F = unknown>(
 						signConversionFunding: (
 							...args: Parameters<DualConversionHost['signConversionFunding']>
 						): ReturnType<DualConversionHost['signConversionFunding']> =>
-							conversions.signConversionFunding(...args)
+							conversions.signConversionFunding(...args),
+						// The lock members (#2151 T4a2): 13 of the engine's 15.
+						verifyConversionFunding: (
+							...args: Parameters<DualConversionHost['verifyConversionFunding']>
+						): Promise<void> => conversions.verifyConversionFunding(...args),
+						confirmConversionFunding: (
+							...args: Parameters<
+								DualConversionHost['confirmConversionFunding']
+							>
+						): Promise<void> => conversions.confirmConversionFunding(...args),
+						retractConversionFunding: (
+							...args: Parameters<
+								DualConversionHost['retractConversionFunding']
+							>
+						): Promise<void> => conversions.retractConversionFunding(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice

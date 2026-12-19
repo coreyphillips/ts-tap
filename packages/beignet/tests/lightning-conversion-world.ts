@@ -366,6 +366,14 @@ export interface MintedCoin {
 		lightning.DualFundingVerification,
 		'context' | 'isAnchorUnspent'
 	>;
+	/**
+	 * FX's chain and wallet, where the coin's history confirmed: a candidate
+	 * that spends the coin is mined there too (#2151 T4a2).
+	 */
+	env: Pick<
+		Awaited<ReturnType<typeof fundingFixture>>['env'],
+		'chain' | 'wallet'
+	>;
 }
 
 let minted: Promise<MintedCoin> | undefined;
@@ -410,7 +418,8 @@ export const mintedCoin = (): Promise<MintedCoin> =>
 			file,
 			anchorTx: tip.anchorTx,
 			seed,
-			verification: fx.verification as unknown as MintedCoin['verification']
+			verification: fx.verification as unknown as MintedCoin['verification'],
+			env: fx.env
 		};
 	})());
 
