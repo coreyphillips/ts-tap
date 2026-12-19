@@ -192,16 +192,39 @@ export interface ConversionLockScope extends ConversionParts {
 const LOCK_STATES: readonly ConversionState[] = ['signed'];
 
 /**
+ * What the reader below takes of a context: a confirmation's ids, or the
+ * same fields rebuilt from a revert row (#2151 T4b3, S3). Widened by type
+ * only: the reader reads nothing else.
+ */
+export type ConversionAttemptContext = Pick<
+	IAssetConversionFundingConfirmation,
+	| 'channelId'
+	| 'peer'
+	| 'attempt'
+	| 'direction'
+	| 'finalDigest'
+	| 'fundingTxid'
+	| 'fundingOutputIndex'
+>;
+/** The block the core checks a candidate in: its hash, display order, and its height. */
+export type ConversionAnchorBlock = Pick<
+	IAssetConversionFundingConfirmation,
+	'blockHash' | 'blockHeight'
+>;
+
+/**
  * The third entry over the shared part reader: the record by `c.attempt`,
  * its channel, peer and direction the context's, `signed`, its final
  * digest and `final`'s candidate output the context's, and `exits` and
  * `funding` present and readable; any of these the differs text, an
  * abandoned record the existing abandoned text. The confirmation context
  * has no roles and no parent, so nothing else of the record is compared.
+ * It takes no lock and reads no chain, so the late settle (#2151 T4b3)
+ * scopes a revert row by it too.
  */
 export function readConversionByAttempt(
 	store: lightning.LightningStore,
-	c: IAssetConversionFundingConfirmation
+	c: ConversionAttemptContext
 ): ConversionLockScope {
 	const parts = readConversionParts(
 		store,
@@ -462,7 +485,7 @@ const expectedFiles = async (
 const importedFiles = (
 	wallet: AssetLightningWallet,
 	s: ConversionLockScope,
-	c: IAssetConversionFundingConfirmation
+	c: ConversionAnchorBlock
 ): Promise<ConversionFundingChecked['imports']> =>
 	withinAsync(L.proofs, async () => {
 		const { expected, files } = await expectedFiles(wallet, s);
@@ -543,13 +566,63 @@ const importedFiles = (
 	});
 
 /**
+ * The core's inclusion check (#2151 T4b3, section 3): `b` is the context's
+ * block, at its height and hash, and holds the candidate by its merkle
+ * proof. It can throw, as `anchorMerkleProof` does for a block with
+ * neither a merkle proof nor its transactions: each caller takes any throw
+ * as the depth text, as T4a2's block check always has.
+ */
+const included = (
+	s: ConversionLockScope,
+	c: ConversionAnchorBlock,
+	b: proof.AnchorBlock
+): boolean =>
+	b.height === c.blockHeight &&
+	display(proof.blockHash(b.header)) === c.blockHash &&
+	proof.verifyTxMerkleProof(
+		tapgarden.anchorMerkleProof(b),
+		s.tx,
+		b.header.merkleRoot
+	);
+
+/** The core's two reads: to bitcoin the parent's joint records, then, to an asset or at the giver, the files. */
+const fundingReads = async (
+	wallet: AssetLightningWallet,
+	s: ConversionLockScope,
+	c: ConversionAnchorBlock
+): Promise<Pick<ConversionFundingChecked, 'imports' | 'spends'>> => {
+	const spends = s.toAsset ? [] : await jointRecords(wallet, s);
+	const imports = s.toAsset || s.giver ? await importedFiles(wallet, s, c) : [];
+	return { imports, spends };
+};
+
+/**
+ * The lock-free core of the shared checks (#2151 T4b3, section 3): the
+ * inclusion check of `b` as the block `c` names, any throw the depth text,
+ * then the core's two reads at that block. It reads no lock: the late
+ * settle has none to read, since the engine holds no lock for a reverted
+ * candidate, and verify and confirm check theirs around it. It waits for
+ * nothing but what the files' moves read; the caller owns the block.
+ */
+export async function conversionFundingCore(
+	wallet: AssetLightningWallet,
+	s: ConversionLockScope,
+	c: ConversionAnchorBlock,
+	b: proof.AnchorBlock
+): Promise<Pick<ConversionFundingChecked, 'imports' | 'spends'>> {
+	if (!within(L.depth, () => included(s, c, b))) no(L.depth);
+	return fundingReads(wallet, s, c);
+}
+
+/**
  * The checks verify and confirm share (section 4 steps 2 to 5): the
  * candidate buried at the binding's depth in the context's block, with its
  * merkle proof; to bitcoin the parent's joint records; the files; then the
  * lock in `mode` again, which for verify is its step 6. Confirm runs them
  * under `'adopt'` only (M1), and checks the lock once more before its stage
  * commit: the turn in which its `await` of this function resumes may run
- * another observation first.
+ * another observation first. Its block check is `buriedBlock` then the
+ * core's inclusion check under one `catch` (#2151 T4b3, section 3).
  */
 export async function conversionFundingChecks(
 	wallet: AssetLightningWallet,
@@ -560,27 +633,18 @@ export async function conversionFundingChecks(
 	const block = async (): Promise<void> => {
 		let buried = false;
 		try {
-			const b = await tapgarden.buriedBlock(
-				wallet.chain,
-				s.tx,
-				s.binding.minimumDepth
+			buried = included(
+				s,
+				c,
+				await tapgarden.buriedBlock(wallet.chain, s.tx, s.binding.minimumDepth)
 			);
-			buried =
-				b.height === c.blockHeight &&
-				display(proof.blockHash(b.header)) === c.blockHash &&
-				proof.verifyTxMerkleProof(
-					tapgarden.anchorMerkleProof(b),
-					s.tx,
-					b.header.merkleRoot
-				);
 		} catch {
 			buried = false;
 		}
 		if (!buried) no(L.depth);
 	};
 	await block();
-	const spends = s.toAsset ? [] : await jointRecords(wallet, s);
-	const imports = s.toAsset || s.giver ? await importedFiles(wallet, s, c) : [];
+	const { imports, spends } = await fundingReads(wallet, s, c);
 	conversionLock(c, mode);
 	return { imports, spends, block };
 }
@@ -622,8 +686,12 @@ const atBlock = (
 ): boolean =>
 	row.blockHash === c.blockHash && row.blockHeight === c.blockHeight;
 
-/** Two record sets the same by identity, asset bytes, amount and watch-only. */
-const sameRecords = (
+/**
+ * Two record sets the same by identity, asset bytes, amount and watch-only:
+ * confirm's repeat compare, and the late settle's (#2151 T4b3). It never
+ * reads `spentExternally`, which the chain sets.
+ */
+export const sameRecords = (
 	stored: readonly tapgarden.OwnedAssetRecord[],
 	made: readonly tapgarden.OwnedAssetRecord[]
 ): boolean =>
@@ -680,8 +748,10 @@ export const stagedPresent = async (
  * transition refuses, so each funding record is written as its file, then
  * the whole record, on every run. A present record with other asset bytes
  * refuses before anything is written; `putAsset`'s upsert keeps `spent`.
+ * The late settle (#2151 T4b3) imports the to-asset giver's records this
+ * way too: its released inputs cannot be a transition's.
  */
-const takerImport = async (
+export const takerImport = async (
 	wallet: AssetLightningWallet,
 	outputs: readonly { record: tapgarden.OwnedAssetRecord; file: Buffer }[]
 ): Promise<void> => {

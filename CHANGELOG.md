@@ -6,6 +6,17 @@ published yet; both packages are at 0.0.1 and marked private.
 ## Unreleased
 
 - Asset Lightning, conversion splice (beignet#2151): the conversion host
+  settles a conflict revert whose candidate confirms after it, past the
+  larger of its lock depth and six blocks: from `resume()`, cued by the
+  channels the engine lists held or `ERRORED` and proven by the host's own
+  chain reads outside the wallet lock, it imports what the conversion moved
+  and takes the quote giver's spent asset inputs out of the balance, while
+  the channel stays held. A build before this one settles nothing and never
+  reads the revert row's `settle` field: a late confirm stays unsettled
+  there, what a settle imported or quarantined stays as it is, and this
+  build or a later one carries a staged settle on and never runs a settled
+  one again.
+- Asset Lightning, conversion splice (beignet#2151): the conversion host
   builds `revertConversionFunding`, which answers the engine's revert of a
   released conversion from the store alone, and then, under the wallet lock
   at each start, each `resume()` and after the answer, gives the asset store

@@ -1691,6 +1691,38 @@ is on disk the attempt's funding signature, verify, confirm and cancel
 refuse ("Asset conversion attempt was reverted"), and an abandon of it writes
 nothing.
 
+A conflict revert's candidate can still confirm: a reorganisation deeper
+than the six blocks the revert counted can bring it back. The engine then
+holds the channel and never adopts the candidate, so the host settles it
+itself, past the larger of the conversion's lock depth and six blocks. To
+bitcoin the quote giver's withdrawals are imported; to an asset the funding
+and the giver's change; and the giver's spent asset inputs leave the
+balance: to bitcoin the parent's joint records at both sides, and to an
+asset every record at the giver's selected anchors, which the revert had
+released, is quarantined, as the freighter marks a spent anchor. A selected
+record a wallet send spent after the release is said once with its
+outpoint, and the freighter finds that send's outputs spent. The channel
+stays held, with no balance coming back to it, and the units the conversion
+moved to the taker's side stay in the held channel. No `era/` head is
+written, and no coin is released or frozen but by the anchor protection
+every import takes (an imported anchor the Bitcoin wallet lists is frozen
+under its tag, as at a confirm). The settle is said once to `onError`
+("Asset conversion candidate confirmed after its revert, and its outcome is
+imported").
+
+The settle runs from `resume()`, with the option on, after the revert's
+pass: the listing's hold is its cue (each channel the engine lists with its
+conversion held, or as `ERRORED`, since a newer attempt can hide the hold),
+and the host's own chain reads are its proof. An app's start runs
+`resume()`, so no other trigger is needed. Unlike the revert's, these chain
+reads can wait for a confirmation; they run outside the wallet lock, and
+`resume()` does not wait for them. A settle staged at a block that a later
+reorganisation removes is followed to the candidate's new block when the
+records it makes there are the same, and its files are written again there;
+otherwise it is said once and left. A candidate whose parent closed, or a
+stuck one, that confirms after a reorganisation deeper than six blocks is
+not settled in this version.
+
 One end is never told: an adopted, reconciled conversion whose parent output
 a commitment spends six deep with no input conflict writes neither of the
 engine's end rows (beignet#2278), so its reservations stay held: the giver's

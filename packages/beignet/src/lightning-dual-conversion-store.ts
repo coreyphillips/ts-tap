@@ -151,8 +151,9 @@ export const conversionDigestKey = (finalDigest: string): string =>
  * A conversion's revert (#2151 T4b2, contract v1.2 section 2), keyed by the
  * final digest: what the engine told, written once by
  * `revertConversionFunding`, then the pass's asset half and its end, each
- * once. Never deleted, and its parts are never deleted either: the late
- * settle (T4b3) reads both, the withdrawal receipts above all.
+ * once, and a late confirm's settle (T4b3). Never deleted, and its parts
+ * are never deleted either: the settle reads both, the withdrawal receipts
+ * above all.
  */
 export const conversionRevertKey = (finalDigest: string): string =>
 	conversionNamespace + 'revert/' + finalDigest;
@@ -494,6 +495,64 @@ export interface ConversionRevertRow {
 	 * buried at the depth ends the freeze with no send at all.
 	 */
 	done?: { at: number; released: string[]; kept: string[]; broadcast?: string };
+	/**
+	 * The late settle (#2151 T4b3), read only by `readConversionSettle`:
+	 * `readConversionRevert` does not check it, so a T4b2 build reads the
+	 * row, and its later writes keep it by their spread.
+	 */
+	settle?: ConversionSettle;
+}
+
+/**
+ * A late confirm's settle on its revert row (#2151 T4b3, contract v1.1
+ * section 5): `staged` before the asset store's writes, `settled` after
+ * them, each written once with the rest of the row as read again.
+ */
+export interface ConversionSettle {
+	status: 'staged' | 'settled';
+	/** The block the candidate was buried in, display order. */
+	blockHash: string;
+	blockHeight: number;
+	/** Each record the settle imports, exactly as it hands it to the asset store. */
+	imports: tapgarden.OwnedAssetRecord[];
+	/** To bitcoin: the parent's joint records, as read before the transition. */
+	spends: tapgarden.OwnedAssetRecord[];
+	/** To an asset at the giver: the records at its selected anchors it quarantines. */
+	quarantined: tapgarden.OwnedAssetRecord[];
+}
+
+/** What the late settle says (#2151 T4b3, contract v1.1 section 7), all `ConversionRefused`. */
+export const CONVERSION_SETTLE_TEXTS = {
+	/** The settle's own reader, in the pass only. */
+	unreadable: 'Unreadable asset conversion settle',
+	/** Reported only, once, after the settle's last commit. */
+	settled:
+		'Asset conversion candidate confirmed after its revert, and its outcome is imported'
+} as const;
+
+/**
+ * A revert row's `settle`, or undefined when it has none (#2151 T4b3,
+ * section 5). Strict when present: a settle this build cannot read throws,
+ * and the pass imports and quarantines nothing over it. Its records read
+ * as a `digest/` row's do.
+ */
+export function readConversionSettle(
+	row: Pick<ConversionRevertRow, 'settle'>
+): ConversionSettle | undefined {
+	const s = row.settle as Partial<ConversionSettle> | null | undefined;
+	if (s === undefined) return undefined;
+	if (
+		!s ||
+		typeof s !== 'object' ||
+		(s.status !== 'staged' && s.status !== 'settled') ||
+		!id64(s.blockHash) ||
+		!height(s.blockHeight) ||
+		!records(s.imports) ||
+		!records(s.spends) ||
+		!records(s.quarantined)
+	)
+		throw Error(CONVERSION_SETTLE_TEXTS.unreadable);
+	return s as ConversionSettle;
 }
 
 const outpoints = (value: unknown): boolean =>

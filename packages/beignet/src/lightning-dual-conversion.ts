@@ -52,6 +52,7 @@ import {
 	type ConversionRevertContext,
 	type RevertPass
 } from './lightning-conversion-revert';
+import { settleConversions } from './lightning-conversion-settle';
 import {
 	conversionMarkerOf,
 	CONVERSION_QUOTES_PER_DAY,
@@ -356,6 +357,10 @@ export class DualConversionHost {
 	 * a pass runs at every block, and a failure or a refusal is said once.
 	 */
 	private readonly revertSaid = new Set<string>();
+	/** The settle pass running (#2151 T4b3, N5): one at a time in the process. */
+	private settling: Promise<void> | undefined;
+	/** What the settle pass said in this process, by row and kind. */
+	private readonly settleSaid = new Set<string>();
 
 	constructor(
 		private readonly store: lightning.LightningStore,
@@ -1410,6 +1415,31 @@ export class DualConversionHost {
 	}
 
 	/**
+	 * The late settle (#2151 T4b3, contract v1.1) of a conflict revert whose
+	 * candidate confirmed past the larger of its lock depth and six blocks,
+	 * over the channels `held` names (hex ids), as `resume()` cues them from
+	 * the listing: each `revert/` row of theirs, proven by this host's own
+	 * chain reads and settled under the wallet lock, one row at a time. One
+	 * pass at a time in the process (N5): a call while one runs starts none
+	 * and returns that one. Never rejects, and does nothing with no wallet
+	 * attached or no channel named. A detach stops it between rows.
+	 */
+	settlePass(held: readonly string[]): Promise<void> {
+		if (this.settling) return this.settling;
+		const wallet = this.wallet;
+		if (!wallet || !held.length) return Promise.resolve();
+		const session = this.session;
+		const io = this.passIo(wallet, this.settleSaid);
+		const run = settleConversions(io, held, () => this.session === session)
+			.catch((error: unknown) => io.once('settle', error))
+			.finally(() => {
+				this.settling = undefined;
+			});
+		this.settling = run;
+		return run;
+	}
+
+	/**
 	 * The raw lengths of the proof files of every asset record at
 	 * `outpoint` (`txid:index`, display order), as N1 reads them: a record
 	 * without one counts nothing, and fails the parent's own load later.
@@ -1596,36 +1626,8 @@ export class DualConversionHost {
 		session: object | undefined,
 		only?: string
 	): Promise<void> {
-		const report = this.passReport ?? this.onError;
-		const once = (key: string, error: unknown): void => {
-			if (this.revertSaid.has(key)) return;
-			this.revertSaid.add(key);
-			try {
-				report?.(
-					error instanceof TapError
-						? error
-						: new TapError(
-								BeignetLightningErrorCode.ConversionRefused,
-								textOf(error),
-								{ cause: error }
-							)
-				);
-			} catch {
-				// A reporter that fails changes no answer.
-			}
-		};
-		const io: RevertPass = {
-			wallet,
-			store: this.store,
-			once,
-			say: (error) => {
-				try {
-					report?.(error);
-				} catch {
-					// A reporter that fails changes no answer.
-				}
-			}
-		};
+		const io = this.passIo(wallet, this.revertSaid);
+		const once = io.once;
 		try {
 			const listed = this.store.transaction((tx) => ({
 				reverted:
@@ -1658,6 +1660,44 @@ export class DualConversionHost {
 		} catch (error) {
 			once('pass', error);
 		}
+	}
+
+	/**
+	 * What a pass gives its steps (#2151 T4b2, and the settle's of T4b3):
+	 * the wallet, the store, and the attached start's reporter, which says a
+	 * key once per process by `said`, each failure as `ConversionRefused`,
+	 * and never lets a reporter that fails change an answer.
+	 */
+	private passIo(wallet: AssetLightningWallet, said: Set<string>): RevertPass {
+		const report = this.passReport ?? this.onError;
+		return {
+			wallet,
+			store: this.store,
+			once: (key, error): void => {
+				if (said.has(key)) return;
+				said.add(key);
+				try {
+					report?.(
+						error instanceof TapError
+							? error
+							: new TapError(
+									BeignetLightningErrorCode.ConversionRefused,
+									textOf(error),
+									{ cause: error }
+								)
+					);
+				} catch {
+					// A reporter that fails changes no answer.
+				}
+			},
+			say: (error): void => {
+				try {
+					report?.(error);
+				} catch {
+					// A reporter that fails changes no answer.
+				}
+			}
+		};
 	}
 
 	/** A member's refusal: `ConversionRefused` with its cause, said to `onError`, then thrown. */
