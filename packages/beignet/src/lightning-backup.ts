@@ -47,16 +47,16 @@ const ANSWERED = /^(attempt|release|revert|reverted)\/([0-9a-f]{64})$/;
  * after their passes ran: an attempt's record in state `abandoned`, its
  * `release/` marker, and a `revert/` row with its `reverted/` marker. With
  * bit 463 on, the engine tells both from its constructor, so a store can
- * hold them before a restore runs into it.
+ * hold them before a restore runs into it. Keeping them is no worse than
+ * without them: they name attempts of this process's engine, and their
+ * passes release only those attempts' tags. Clearing them, or refusing the
+ * restore, would lose releases the engine never asks for again.
  *
  * Every other key is a store in use, not one being restored: a part, a
  * `quote/`, `quota/`, `digest/`, `era/` or `cancel-release/` row, or a
  * record in another state or one that does not read come only from a
- * process that ran a conversion with a wallet attached. Keeping these rows
- * is no worse than without them: they name attempts of this process's
- * engine, and their passes release only those attempts' tags. Clearing them,
- * or refusing the restore, would lose releases the engine never asks for
- * again. A backup of version 2 (T7) replaces this rule.
+ * process that ran a conversion with a wallet attached. A backup of
+ * version 2 (T7) replaces this rule.
  */
 const answeredBeforeStart = (
 	tx: lightning.LightningStoreTransaction,

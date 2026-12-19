@@ -569,6 +569,18 @@ describe('what the host of the Lightning entry can rely on', () => {
 					ns + 'attempt/' + signed.attempt,
 					JSON.stringify(signed)
 				],
+				// And each of the other states alone, so that a rule taking any
+				// one of them fails here, not only one taking every state.
+				...(['verified', 'proposed', 'prepared', 'retained'] as const).map(
+					(state, n): [string, string, string] => {
+						const attempt = (0xc3 + n).toString(16).repeat(32);
+						return [
+							`a ${state} record`,
+							ns + 'attempt/' + attempt,
+							JSON.stringify({ ...signed, attempt, state })
+						];
+					}
+				),
 				[
 					'a record that does not read',
 					ns + 'attempt/' + 'c2'.repeat(32),

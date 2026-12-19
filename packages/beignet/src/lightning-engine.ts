@@ -1396,7 +1396,8 @@ export interface IAuxiliaryDualFunding {
 	 * alone, its wallet half run after it under the wallet lock (#2151 T4b2).
 	 * Called before a start too, as abandon is: the engine tells a revert
 	 * from its told pass. The fifteenth member, handed with the opt-in since
-	 * #2151 T4b4: with it the host is complete, and bit 463 is on.
+	 * #2151 T4b4: with it the host is complete, and a generation 6 node
+	 * sets bit 463.
 	 */
 	revertConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['revertConversionFunding'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
