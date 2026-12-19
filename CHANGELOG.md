@@ -6,6 +6,12 @@ published yet; both packages are at 0.0.1 and marked private.
 ## Unreleased
 
 - Asset Lightning, conversion splice (beignet#2151): a converted channel's
+  force-close outputs, and those of its conversion's candidate before the
+  lock or never adopted, are claimed by the era their funding belongs to,
+  also while the engine holds the channel; payments and HTLC claims over a
+  converted channel still need a later version. It writes no new kind of
+  row.
+- Asset Lightning, conversion splice (beignet#2151): a converted channel's
   profile view and listing read the channel's current era, with `converted`
   and `held` on `AssetProfileChannelView` and the listing row; the units are
   listed but not payable before a later version.

@@ -42,14 +42,23 @@ import {
 	type LocalPlan
 } from './lightning-dual-funding-data';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
-import { claimEra, openingAttempt, storeRows } from './lightning-asset-era';
+import {
+	claimEra,
+	openingAttempt,
+	storeKeys,
+	storeRows,
+	type AssetEra,
+	type ConversionEra
+} from './lightning-asset-era';
 import { createProposal } from './lightning-dual-proposal';
 import {
 	openingExitEvidence,
 	signViews,
 	verifyViews
 } from './lightning-dual-exits';
-import { PayoutWallet } from './lightning-dual-payout';
+import { PayoutWallet, type PayoutOwner } from './lightning-dual-payout';
+import { lineageFunding } from './lightning-dual-payout-history';
+import { readPayoutReceipt } from './lightning-dual-payout-receipt';
 import {
 	dualRecoveryPrefix,
 	originalDualRecoveryLocator,
@@ -833,26 +842,45 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 					spentExternally: true
 				});
 	}
-	private recoveryOwner(channelId: string): DualRecoveryLocator {
+	/**
+	 * The locator of the era a claim on `funding` belongs to (#2151 T5b2),
+	 * or with no funding the opening's, which is today's for a payout that
+	 * names none. A restored device holds the backup's locator only.
+	 */
+	private recoveryOwner(
+		channelId: string,
+		funding?: string
+	): DualRecoveryLocator {
 		const owner = this.store.transaction((tx) => {
 			const restored =
 				tx.get('tap/channel/v1/restored') !== undefined &&
 				tx.get(dualRecoveryPrefix + channelId);
 			return restored
 				? readDualRecoveryLocator(channelId, restored)
-				: originalDualRecoveryLocator(tx, channelId);
+				: originalDualRecoveryLocator(tx, channelId, funding);
 		});
 		if (!owner || owner.walletGeneration !== 5)
 			throw Error('Missing an enrolled terminal payout locator');
 		return owner;
 	}
+	/**
+	 * The engine asks this before it publishes any generation 5 claim, and
+	 * names no funding. The payout record it answers for does: its lineage
+	 * ends at the funding the claim was built for (#2151 T5b2), so the gate
+	 * is that era's locator, a conversion era's included, which a channel
+	 * opened plain has no opening for. A record with no lineage is the
+	 * opening's own, and none at all keeps today's answer and text.
+	 */
 	outputRecoveryReceipt(
 		channelId: string,
 		parentTxid: string,
 		outputIndex: number,
 		payout: Transaction
 	): Buffer | undefined {
-		this.recoveryOwner(channelId);
+		this.recoveryOwner(
+			channelId,
+			this.payouts.recordFunding(channelId, parentTxid, outputIndex, payout)
+		);
 		return this.payouts.outputRecoveryReceipt(
 			channelId,
 			parentTxid,
@@ -860,6 +888,13 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			payout
 		);
 	}
+	/**
+	 * A restore's receipt names its funding as a record does, by its
+	 * lineage's tail, read as the restore parses it (which reads only the
+	 * channel of a locator) before anything verifies it. A receipt that
+	 * does not parse takes the opening's locator here, and the restore
+	 * refuses it as before.
+	 */
 	async restoreOutputReceipt(
 		channelId: string,
 		parentTxid: string,
@@ -867,16 +902,40 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		payout: Transaction,
 		receipt: Buffer
 	): Promise<void> {
+		let funding: string | undefined;
+		try {
+			funding = lineageFunding(
+				readPayoutReceipt(
+					{ channelId } as DualRecoveryLocator,
+					parentTxid,
+					outputIndex,
+					payout,
+					receipt
+				).fundingLineage
+			);
+		} catch {
+			funding = undefined;
+		}
 		return this.payouts.restoreOutputReceipt(
-			this.recoveryOwner(channelId),
+			this.recoveryOwner(channelId, funding),
 			parentTxid,
 			outputIndex,
 			payout,
 			receipt
 		);
 	}
+	/**
+	 * An HTLC claim's era is its commitment's funding, `virtualPayout`'s,
+	 * which the claim holds equal to the commitment's input. A conversion
+	 * era holds no HTLC yet, so its locator's own funding as
+	 * `openingOutpoint` refuses such a claim before anything is built.
+	 */
 	async recoverHtlc(ctx: IAssetOpeningHtlcPayout): Promise<Transaction | null> {
-		const owner = this.recoveryOwner(ctx.candidate.channelId);
+		const scope = ctx.virtualPayout;
+		const owner = this.recoveryOwner(
+			ctx.candidate.channelId,
+			scope && scope.fundingTxid + ':' + scope.fundingOutputIndex
+		);
 		return this.payouts.recoverHtlc(ctx, owner);
 	}
 	/**
@@ -890,6 +949,159 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		outputIndex: number
 	): Promise<void> {
 		return this.payouts.retireHtlcPayout(channelId, parentTxid, outputIndex);
+	}
+
+	/**
+	 * A conversion era's owner of its claims (#2151 T5b2): this side's
+	 * payout from the conversion's plan, generation 5, its peer's payout key
+	 * by the channel opener's order, as the era gives the pair, and the
+	 * conversion's attempt. `missing` is the branch's text for an era whose
+	 * plan or pair does not read.
+	 */
+	private conversionOwner(
+		ctx: IAssetOpeningPayout,
+		era: ConversionEra,
+		missing: string
+	): PayoutOwner {
+		const local = era.local(),
+			pair = era.participants();
+		if (!local || !pair) throw Error(missing);
+		if (ctx.walletGeneration !== 5)
+			throw Error('Payout profile differs from the admitted channel');
+		return {
+			channelId: local.channelId,
+			payout: local.payout,
+			walletGeneration: 5,
+			proposal: { attempt: era.attempt },
+			peerPayoutKey: pair[local.owner === 'initiator' ? 1 : 0].payoutKey
+		};
+	}
+	/**
+	 * The engine names the channel's opening candidate in every era's claim
+	 * (#2151 T5b2): it is checked against the opening when this device has
+	 * one, never against the conversion's attempt, whose rows are not an
+	 * opening's, and on either shape it must name the conversion's channel
+	 * and this side's role as the channel's opener.
+	 */
+	private conversionCandidate(c: IOpeningCandidate, era: ConversionEra): void {
+		const opening = openingAttempt(storeRows(this.store), c.channelId);
+		if (opening !== undefined) this.checkedCandidate(opening, c);
+		if (c.channelId !== era.channelId || c.isInitiator !== era.isOpener)
+			throw Error('Unexpected dual funding candidate');
+	}
+	/**
+	 * (ii) A commitment on a conversion era's funding at its seed (#2151
+	 * T5b2, contract v1.2 section 2, row 11): the update branch's checks
+	 * over the conversion's `exits` receipt, whose candidate is the seed's
+	 * one member. Only the seed's commitments are the era's yet, since no
+	 * round passes a conversion's seed while the update sites refuse its
+	 * era; any other state, or a receipt that does not read, refuses before
+	 * any round receipt is read. State N and the receipt's commitment name
+	 * one commitment, so the round digest the engine names is not read. The
+	 * depth is the binding's, which the receipt's candidate carries.
+	 */
+	private recoverSeed(
+		ctx: IAssetOpeningPayout,
+		era: ConversionEra
+	): Promise<Transaction | null> {
+		const { stateNumber, fundingTxid, fundingOutputIndex } = ctx.update!;
+		const owner = this.conversionOwner(
+			ctx,
+			era,
+			'Missing original update payout device'
+		);
+		this.conversionCandidate(ctx.candidate, era);
+		const exits = era.receipt();
+		if (!exits || stateNumber !== String(era.seed.stateNumber))
+			throw Error('Missing updated holder recovery evidence');
+		const b = exits.candidate,
+			mine = ctx.holder === 'local';
+		// The funding, this holder's proofs and commitment, and the funding
+		// proofs, which the conversion's receipt keeps in hex, never in the
+		// update receipt's base64.
+		if (
+			b.fundingTxid !== fundingTxid ||
+			b.outputIndex !== fundingOutputIndex ||
+			!ctx.exitProofs.equals(unhex(mine ? b.localProofs : b.remoteProofs)) ||
+			!ctx.fundingProofs.equals(unhex(b.fundingProofs)) ||
+			ctx.parent.getId() !==
+				Transaction.fromHex(
+					mine ? b.localCommitment : b.remoteCommitment
+				).getId()
+		)
+			throw Error('Observed updated payout differs from the retained holder');
+		const c = tapchannelmsg.decodeCommitment(ctx.exitProofs),
+			payouts = mine || ctx.revocation ? c.localAssets : c.remoteAssets;
+		if (
+			!payouts.length ||
+			payouts.some(
+				(p) => p.proof.inclusionProof.outputIndex !== ctx.outputIndex
+			)
+		)
+			throw Error('Updated output has no matching local payout');
+		return this.payouts.recover(ctx, owner, {
+			fundingTxid,
+			fundingOutputIndex,
+			minimumDepth: b.minimumDepth,
+			proofAttempt: fundingFiles(ctx.fundingProofs).id
+		});
+	}
+	/**
+	 * (i) A commitment on a conversion's candidate before its lock, or
+	 * never adopted (#2151 T5b2, contract v1.2 section 2, row 12): the
+	 * splice branch's checks over the conversion's `exits` receipt and its
+	 * `binding` depth, never SX's splice loaders, which serve current-era
+	 * splices by digest. Only the candidate generation is a conversion's
+	 * (its parent is the plain branch, or the asset era's own), at the
+	 * conversion's own digest and state.
+	 */
+	private recoverCandidate(
+		ctx: IAssetOpeningPayout,
+		era: ConversionEra
+	): Promise<Transaction | null> {
+		const {
+			generation,
+			finalDigest,
+			stateNumber,
+			fundingTxid,
+			fundingOutputIndex
+		} = ctx.splice!;
+		this.conversionCandidate(ctx.candidate, era);
+		const owner = this.conversionOwner(
+			ctx,
+			era,
+			'Missing original splice payout owner'
+		);
+		const exits = era.receipt(),
+			depth = era.depth();
+		if (!exits || depth === undefined)
+			throw Error('No retained splice commitments');
+		const b = exits.candidate,
+			local = ctx.holder === 'local';
+		if (
+			generation !== 'candidate' ||
+			finalDigest !== era.finalDigest ||
+			stateNumber !== exits.stateNumber ||
+			b.fundingTxid !== fundingTxid ||
+			b.outputIndex !== fundingOutputIndex ||
+			(!ctx.revocation &&
+				(local ? b.localRecovery : b.remoteRecovery).ownedOutputIndex !==
+					ctx.outputIndex) ||
+			(local ? b.localProofs : b.remoteProofs) !== hex(ctx.exitProofs) ||
+			Transaction.fromHex(
+				local ? b.localCommitment : b.remoteCommitment
+			).getId() !== ctx.parent.getId() ||
+			b.fundingProofs !== hex(ctx.fundingProofs)
+		)
+			throw Error(
+				'Observed splice payout differs from its retained funding and holder proofs'
+			);
+		return this.payouts.recover(ctx, owner, {
+			fundingTxid,
+			fundingOutputIndex,
+			minimumDepth: depth,
+			proofAttempt: fundingFiles(ctx.fundingProofs).id
+		});
 	}
 
 	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null> {
@@ -916,23 +1128,48 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 				peerPayoutKey: pair[owner.owner === 'initiator' ? 1 : 0].payoutKey
 			};
 		};
+		// The payout record's lineage tail names the era its receipt gate
+		// reads (#2151 T5b2), so a claim whose lineage ends anywhere but at
+		// the funding it claims is refused, and on a conversion era, whose
+		// lineage starts at the conversion's parent, one with none. It sits
+		// after the restored branch, which claims by the backup's locator,
+		// and after the era is found, so a funding that names no era keeps
+		// its own text.
+		const lineageEnds = (era: AssetEra['kind'], funding: string): void => {
+			if (ctx.walletGeneration !== 5) return;
+			let tail: string | undefined;
+			try {
+				tail = lineageFunding(ctx.fundingLineage);
+			} catch {
+				tail = '';
+			}
+			if (tail === undefined ? era === 'conversion' : tail !== funding)
+				throw Error('Invalid virtual payout authorization or funding scope');
+		};
 		if (ctx.update) {
 			if (ctx.splice || (ctx.holder !== 'local' && ctx.holder !== 'remote'))
 				throw Error('Ambiguous updated payout holder');
 			const { roundDigest, stateNumber, fundingTxid, fundingOutputIndex } =
 				ctx.update;
-			// The era of the claimed commitment, which a later era need not
-			// share; here both are the opening.
+			const fundingPoint = fundingTxid + ':' + fundingOutputIndex;
+			// The era of the claimed commitment's funding, which a later era
+			// need not share: the opening, or a conversion's at its seed.
 			const channelId = ctx.candidate.channelId,
-				era = claimEra(storeRows(this.store), channelId);
+				era = claimEra(
+					storeRows(this.store),
+					storeKeys(this.store),
+					channelId,
+					fundingPoint
+				);
 			if (!era) throw Error('Missing original update payout device');
+			lineageEnds(era.kind, fundingPoint);
+			if (era.kind === 'conversion') return this.recoverSeed(ctx, era);
 			const id = era.attempt,
 				owner = payoutOwner(id);
 			this.checkedCandidate(id, ctx.candidate);
 			if (owner.walletGeneration !== 4 && owner.walletGeneration !== 5)
 				throw Error('Updated payout requires the enrolled original wallet');
 			const mine = ctx.holder === 'local';
-			const fundingPoint = fundingTxid + ':' + fundingOutputIndex;
 			// The peer can publish its commitment once it has our signature, before
 			// this device secures the round, so its side may come from the pending copy.
 			const m = mine
@@ -995,9 +1232,19 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			)
 				throw Error('Invalid retained splice payout selection');
 			const channelId = ctx.candidate.channelId;
-			// As above: the claimed commitment's era.
-			const era = claimEra(storeRows(this.store), channelId);
+			const fundingPoint = fundingTxid + ':' + fundingOutputIndex;
+			// As above: the claimed commitment's era, the opening's for an era
+			// 0 splice's candidate or parent, a conversion's for its candidate
+			// before the lock or never adopted.
+			const era = claimEra(
+				storeRows(this.store),
+				storeKeys(this.store),
+				channelId,
+				fundingPoint
+			);
 			if (!era) throw Error('Missing original splice payout owner');
+			lineageEnds(era.kind, fundingPoint);
+			if (era.kind === 'conversion') return this.recoverCandidate(ctx, era);
 			const openingId = era.attempt;
 			this.checkedCandidate(openingId, ctx.candidate);
 			const owner = payoutOwner(openingId);
@@ -1045,6 +1292,15 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			].proofs !== hex(ctx.exitProofs)
 		)
 			throw Error('Unexpected payout commitment');
+		// The opening's own commitment at state 0 spends the opening's
+		// funding, with no lineage: one that ends elsewhere is refused as
+		// above, so every record a claim writes ends at its funding.
+		lineageEnds(
+			'opening',
+			Transaction.fromHex(ctx.candidate.fundingTxHex).getId() +
+				':' +
+				ctx.candidate.fundingOutputIndex
+		);
 		return this.payouts.recover(ctx, payoutOwner(id));
 	}
 	close(): void {

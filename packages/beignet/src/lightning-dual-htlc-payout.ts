@@ -20,7 +20,10 @@ import {
 	ownedScript,
 	point
 } from './lightning-dual-funding-data';
-import { confirmedPayoutHistories } from './lightning-dual-payout-history';
+import {
+	confirmedPayoutHistories,
+	lineageFunding
+} from './lightning-dual-payout-history';
 import { type DualRecoveryLocator } from './lightning-dual-backup';
 import { type AssetLightningWallet } from './lightning-service';
 import { type PendingPayout } from './lightning-dual-payout';
@@ -404,6 +407,17 @@ export async function recoverHtlcPayout(
 		)
 	)
 		throw Error('HTLC recovery differs from its signed asset allocations');
+	// A payout record's lineage tail names the era its receipt gate reads
+	// (#2151 T5b2), so a lineage that ends anywhere but at the funding the
+	// commitment spends is refused before the record is written.
+	let tail: string | undefined;
+	try {
+		tail = lineageFunding(ctx.fundingLineage);
+	} catch {
+		tail = '';
+	}
+	if (tail !== undefined && tail !== point(commitment.ins[0]))
+		throw Error('Invalid HTLC recovery funding, input or output');
 	const histories = await confirmedPayoutHistories(
 		wallet,
 		fundingFiles(ctx.fundingProofs).files,

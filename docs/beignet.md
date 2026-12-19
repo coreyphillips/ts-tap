@@ -1466,7 +1466,22 @@ refuses this side's updates, splices and the cooperative close over such a
 channel first. Splices and update rounds over a converted channel refuse as
 over a channel with no opening, and over an opening a stuck conversion left
 current with "Funding reorganization is awaiting reconciliation"; claims
-and the backup still read the channel's opening.
+read the era their funding belongs to; the backup still carries the
+opening's locator only, so a wallet restored from it does not claim a
+converted channel's outputs.
+
+A converted channel's force-close outputs, and those of its conversion's
+candidate before the lock or never adopted, are claimed by the era their
+funding belongs to, including while the channel is held. The engine names
+the funding a commitment spends in every claim, and the host finds the era
+by it: the opening for the opening's own funding or an era 0 splice's
+candidate, and otherwise the conversion whose candidate output it is, among
+the channel's conversion records in whatever end they reached, never by the
+channel's current era. Each claim then takes that era's payout keys, its
+retained exits and its lock depth, and the receipt the engine asks for before
+it publishes a claim is answered by the funding the claim was built for. A
+claim whose funding lineage does not end at the funding it claims is
+refused. HTLC claims over a converted channel come with its payments.
 
 A payment past the primary over those channels, and what this version leaves
 as it is:
@@ -1553,8 +1568,8 @@ authorizations and unsigned transaction once each, the same again if asked
 again. The engine converts a channel only for a host with every conversion
 member, and with the option on this version hands it all fifteen, so the
 engine converts for it (what that turns on is below). The option is regtest
-only, and not for apps yet: payments and claims over a converted channel
-need a later version.
+only, and not for apps yet: payments over a converted channel need a later
+version.
 
 Over that frozen funding this version also implements the conversion's
 exits: `signConversionExits`, `verifyConversionExits` and
@@ -1784,11 +1799,11 @@ payments, splices and the cooperative close of a channel are refused while
 its conversion holds it quiet or its candidate is released; and the init
 carries bit 463. After an adoption the host's view and listing of the
 channel follow its new type (see the private splice profile above), but
-payments over the converted channel, and the claims of its asset outputs
-after a close, need a later version. The restore also takes a store
+payments over the converted channel need a later version. The restore also
+takes a store
 holding only the conversion rows an abandon or a revert wrote before the
 service started (above). The option is regtest only, and not for apps yet:
-payments and claims over a converted channel need a later version. Not
+payments over a converted channel need a later version. Not
 covered yet either is how an app's Bitcoin wallet reaches a convertible
 channel: a plain final channel opened just in time, a migration of existing
 wallets, and final wallets on mainnet.
@@ -1864,8 +1879,8 @@ text, and its "Asset conversion host declined the terms" says this
 wallet's reason instead when the decline was this start's. A node whose
 wallet is not of generation 6 converts nothing, and the engine refuses every
 start there ("Asset conversion is not offered by this node"). It is regtest
-only, and not for apps yet: payments and claims over a converted channel
-need a later version.
+only, and not for apps yet: payments over a converted channel need a later
+version.
 
 ### An invoice paid in parts
 
@@ -2360,8 +2375,8 @@ if (selectedId) {
   pays its own way, a smaller one only where it pays nearly a unit more
   than its units are worth.
 - With `dualFunding.assetConversion` on (regtest only, and not for apps
-  yet: payments and claims over a converted channel need a later
-  version), a started primary also gives conversion quotes (beignet#2151):
+  yet: payments over a converted channel need a later version), a started
+  primary also gives conversion quotes (beignet#2151):
   an RFQ quote whose request carries the odd TLV 65,537 with the channel
   and the funding's
   feerate, for an asset ID of a policy entry by its ID or its group. To an

@@ -1,5 +1,10 @@
 import { keys, lightning, proof, tapgarden } from 'ts-tap';
-import { claimEra, openingChannels } from './lightning-asset-era';
+import {
+	backupEra,
+	claimEra,
+	openingChannels,
+	type ConversionEra
+} from './lightning-asset-era';
 import {
 	hex,
 	ownedScript,
@@ -83,14 +88,62 @@ function recorded<T>(value: T | undefined): T {
 	return value;
 }
 
+/**
+ * A conversion era's locator (#2151 T5b2), in the opening locator's form:
+ * this side's payout and its peer's payout key, in the channel opener's
+ * order, and as `openingOutpoint` the era's own funding, not the
+ * channel's opening. Every payout file of the era holds a proof at that
+ * outpoint, since its funding history ends there, so a restored receipt
+ * descends from it with no walk across the conversion's plain parent,
+ * which a channel opened plain never showed this host. A part that does
+ * not read gives no locator, so the claim's gate keeps its text.
+ */
+function conversionLocator(
+	era: ConversionEra,
+	channelId: string
+): DualRecoveryLocator | undefined {
+	const local = era.local(),
+		paired = era.participants(),
+		funding = era.funding();
+	if (!local || !paired || !funding) return undefined;
+	const mine = local.owner === 'initiator' ? 0 : 1;
+	// This side's own payout key as its proposal named it, as for the opening.
+	if (paired[mine].payoutKey !== hex(ownedScript(local.payout)))
+		throw Error('Incomplete dual funding recovery evidence');
+	const { pubKey, family, index } = local.payout;
+	return readDualRecoveryLocator(
+		channelId,
+		JSON.stringify({
+			version: 1,
+			channelId,
+			walletGeneration: 5,
+			peerPayoutKey: paired[1 - mine].payoutKey,
+			openingOutpoint: funding.outpoint,
+			payout: { pubKey, family, index }
+		})
+	);
+}
+
+/**
+ * The channel's recovery locator. With `claimed`, the locator of the era
+ * a claim on that funding belongs to (#2151 T5b2), which the receipt
+ * members and an HTLC claim read; without one, which is the backup's
+ * call, the opening's, as before claims found their era by funding.
+ */
 export function originalDualRecoveryLocator(
 	tx: lightning.LightningStoreTransaction,
-	channelId: string
+	channelId: string,
+	claimed?: string
 ): DualRecoveryLocator | undefined {
 	// Read inside this transaction and used only in it. The locator stands
 	// on whole records: a row missing is refused, never read as a value.
-	const era = claimEra((key) => tx.get(key), channelId);
+	const rows = (key: string): string | undefined => tx.get(key);
+	const era =
+		claimed === undefined
+			? backupEra(rows, channelId)
+			: claimEra(rows, (prefix) => tx.keys(prefix), channelId, claimed);
 	if (era === undefined) return undefined;
+	if (era.kind === 'conversion') return conversionLocator(era, channelId);
 	const attempt = era.attempt;
 	const local = recorded(era.local());
 	if (local.walletGeneration !== 4 && local.walletGeneration !== 5)
