@@ -10,9 +10,9 @@ import {
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
 	assetEra,
-	type AssetEra,
 	type EraLocal,
-	type EraParticipant
+	type EraParticipant,
+	type OpeningEra
 } from './lightning-asset-era';
 import type { WalletSpliceExitReceipt } from './lightning-dual-splice-exits';
 import {
@@ -79,13 +79,17 @@ function record<T>(value: T | undefined): T {
 	if (value === undefined) throw Error('Missing original asset channel record');
 	return value;
 }
-/** A channel's current asset era on this device, with this side's plan of it. */
+/**
+ * A channel's current asset era on this device, with this side's plan of
+ * it: an opening's, which is all `assetEra` gives the sites until a later
+ * version widens it for a conversion's (#2151 T5b1).
+ */
 export interface EnrolledEra {
-	era: AssetEra;
+	era: OpeningEra;
 	local: EraLocal;
 }
 /** The era `assetEra` read for a channel, as this device enrolled in it. */
-export function enrolledEra(era: AssetEra | undefined): EnrolledEra {
+export function enrolledEra(era: OpeningEra | undefined): EnrolledEra {
 	if (!era) throw Error('Missing original opening');
 	const local = era.local();
 	if (!local)
@@ -94,6 +98,20 @@ export function enrolledEra(era: AssetEra | undefined): EnrolledEra {
 		);
 	return { era, local };
 }
+/**
+ * Each issuance's units of a pair at an era's first state, this side's
+ * first, by issuance ID: what the base of the era's ledger starts from.
+ */
+export const participantBalances = (
+	ps: readonly [EraParticipant, EraParticipant]
+): Balance[] => {
+	const ids = new Set(ps.flatMap((p) => p.assets.map((a) => a.id)));
+	return [...ids].sort().map((id) => ({
+		id,
+		local: ps[0].assets.find((a) => a.id === id)?.units ?? '0',
+		peer: ps[1].assets.find((a) => a.id === id)?.units ?? '0'
+	}));
+};
 /**
  * The fundings a round of `channelId` covers on this device: the root (the
  * active splice's head or the opening) and each pending candidate of it
@@ -107,14 +125,6 @@ export function liveFundings(
 ): { live: string[]; candidates: Map<string, FundingInventory> } {
 	const pair = record(era.participants()),
 		mine = local.owner === 'initiator' ? 0 : 1;
-	const totals = (ps: EraParticipant[]): Balance[] => {
-		const ids = new Set(ps.flatMap((p) => p.assets.map((a) => a.id)));
-		return [...ids].sort().map((id) => ({
-			id,
-			local: ps[0].assets.find((a) => a.id === id)?.units ?? '0',
-			peer: ps[1].assets.find((a) => a.id === id)?.units ?? '0'
-		}));
-	};
 	const original = record(era.funding());
 	const payouts: [string, string] = [
 		pair[mine].payoutKey,
@@ -126,7 +136,7 @@ export function liveFundings(
 		keys: [pair[mine].jointKey, pair[1 - mine].jointKey],
 		localKey: local.joint,
 		payouts,
-		balances: totals([pair[mine], pair[1 - mine]])
+		balances: participantBalances([pair[mine], pair[1 - mine]])
 	};
 	const head =
 		spliceEvidence(store, 'active/' + channelId) &&

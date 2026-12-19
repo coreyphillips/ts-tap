@@ -1,4 +1,5 @@
 import type { lightning, tapgarden } from 'ts-tap';
+import { unbytes, unpack } from './lightning-dual-funding-data';
 import type { IAssetConversionContext } from './lightning-engine';
 
 /**
@@ -120,6 +121,39 @@ export function readConversionJson<T>(raw: string): T {
 		throw Error('Noncanonical asset conversion part');
 	return value;
 }
+
+/** The plan's last part: the frozen funding as both hosts give it. */
+export interface ConversionFinalPart {
+	version: 1;
+	/** Base64, as every bytes field of the part. */
+	transaction: string;
+	fundingIndex: number;
+	/** To an asset only. */
+	root?: string;
+	/** To an asset the bundle; to bitcoin the core's codec bytes, for the receipts (T3). */
+	proofs: string;
+	proofDigest: string;
+	layoutDigest: string;
+	/**
+	 * The sha256 of each authorization, initiator first (#2151 T3a): with
+	 * this side's own, the engine's final digest needs the peer's, which no
+	 * other part keeps. A part T2b's code wrote has none.
+	 */
+	authorizations?: [string, string];
+}
+
+/**
+ * The `final` part in either form (#2151 T3a): plain JSON from T3a's
+ * finalize on, or T2b's `base64(pack(...))`, which never starts with `{`,
+ * so a part an earlier build wrote reads and answers as before. Every
+ * later reader of `final` reads it here, never through `unpack` alone.
+ * Kept here, beside `readConversionJson`, since #2151 T5b1: the era module
+ * reads it, and the plan module, which imports the era module, re-exports it.
+ */
+export const readConversionFinal = (raw: string): ConversionFinalPart =>
+	raw.startsWith('{')
+		? readConversionJson<ConversionFinalPart>(raw)
+		: unpack<ConversionFinalPart>(unbytes(raw));
 /**
  * The attempt a conversion quote was used by, kept for good: a quote
  * starts one attempt only.
@@ -133,9 +167,10 @@ export const conversionQuotaKey = (channelId: string): string =>
  * A converted channel's era head (#2151 T4a2): the newest conversion this
  * host confirmed on the channel, which `confirmConversionFunding` writes in
  * both directions and a retraction of that conversion marks `reconciling`.
- * The terms and start read only whether it exists, as the guard that keeps
- * a converted channel from converting back before the era reader knows
- * conversions (T5b). Never deleted.
+ * The era module reads it first for the channel's current era (#2151
+ * T5b1); the terms and start still read only whether it exists, as the
+ * guard that keeps a converted channel from converting back until the
+ * sites that convert read the era. Never deleted.
  */
 export const conversionEraKey = (channelId: string): string =>
 	conversionNamespace + 'era/' + channelId;
@@ -338,7 +373,8 @@ export interface ConversionEraRow {
 	 * The engine reverted this conversion after its confirm (#2151 T4b2, Q8):
 	 * only a stuck revert meets a head that names its attempt. The reader
 	 * does not check it, as a T4a2 build does not, so a later build's own
-	 * mark reads here too.
+	 * mark reads here too, for the lock and the revert. The era module
+	 * checks it strictly after this reader (#2151 T5b1).
 	 */
 	ended?: 'stuck';
 }

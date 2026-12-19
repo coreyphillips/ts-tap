@@ -1,12 +1,19 @@
 import { Transaction } from 'bitcoinjs-lib';
 import { asset, type lightning, proof, tapgarden } from 'ts-tap';
 import { hex, unbytes } from './lightning-dual-funding-data';
-import { assetEra } from './lightning-asset-era';
+import {
+	readAssetEra,
+	storeRows,
+	type AssetEra,
+	type ConversionEra,
+	type OpeningEra
+} from './lightning-asset-era';
 import { spliceEvidence } from './lightning-dual-splice-store';
 import { loadWalletUpdateReceipt } from './lightning-dual-update';
 import {
 	enrolledEra,
 	liveFundings,
+	participantBalances,
 	type Balance,
 	type UpdateLedger
 } from './lightning-dual-update-state';
@@ -65,23 +72,40 @@ export interface AssetProfileChannelView {
 	overcommitted?: true;
 	/** The ledger could not be read: no units are given. */
 	unreadable?: true;
+	/**
+	 * The channel's current era is a conversion's: its funding, group and
+	 * units are that conversion's. They are listed, and no payment takes
+	 * them before a later version.
+	 */
+	converted?: true;
+	/**
+	 * The engine holds the channel on this era's funding: a retraction of
+	 * its conversion waits for reconciliation, or a later conversion over it
+	 * is stuck. No payment takes its units.
+	 */
+	held?: true;
 }
 
 const agreementKey = (channelId: string, height: bigint): string =>
 	`update/${channelId}/${height}/agreement`;
 
 /**
- * The last round this device secured over `channelId`, by point reads
- * only. A round's agreement is written once at each height from 1, at its
- * sign and before its receipt is retained, so the highest agreed height is
- * found by doubling, then bisecting, with heights compared as numbers. The
- * namespace holds every round's records, which a scan would read and
- * decrypt whole. The head is that height when its receipt is retained,
- * else the one below it.
+ * The last round this device secured over `channelId` in an era whose
+ * first round is at `from`, by point reads only. A round's agreement is
+ * written once at each height from `from`, at its sign and before its
+ * receipt is retained, so the highest agreed height is found by doubling,
+ * then bisecting, with heights compared as numbers. The namespace holds
+ * every round's records, which a scan would read and decrypt whole. The
+ * head is that height when its receipt is retained, else the one below it,
+ * and never a height below `from` (#2151 T5b1): heights continue across
+ * eras, so the rows below an era's seed are an earlier era's rounds, whose
+ * receipts name another funding. A conversion era's search starts at its
+ * seed plus 1, and the opening's at 1.
  */
 export const profileUpdateHead = (
 	store: lightning.LightningStore,
-	channelId: string
+	channelId: string,
+	from: bigint
 ): { stateNumber: bigint; digest: string } | undefined => {
 	const agreed = new Map<bigint, string | undefined>();
 	const agreement = (height: bigint): string | undefined => {
@@ -92,9 +116,9 @@ export const profileUpdateHead = (
 			);
 		return agreed.get(height);
 	};
-	if (agreement(1n) === undefined) return undefined;
-	let low = 1n;
-	let high = 2n;
+	if (agreement(from) === undefined) return undefined;
+	let low = from;
+	let high = from * 2n;
 	while (agreement(high) !== undefined) {
 		low = high;
 		high *= 2n;
@@ -116,7 +140,7 @@ export const profileUpdateHead = (
 		) !== undefined
 	)
 		return top;
-	return low > 1n ? at(low - 1n) : undefined;
+	return low > from ? at(low - 1n) : undefined;
 };
 
 /**
@@ -180,19 +204,101 @@ export interface ProfileChannelRead {
 	rootSatoshis?: bigint;
 }
 
+/** A funding the view reads, root first: its outpoint, its balances at the era's first state, and its satoshis. */
+interface ViewFunding {
+	outpoint: string;
+	balances: Balance[];
+	satoshis(): bigint;
+}
+
+/**
+ * An opening's fundings as a round covers them: the root (the active
+ * splice's head or the opening) and each pending splice candidate, read
+ * as before #2151 T5b1, with this side's role and the group set on `view`
+ * as they read, so a fault after them keeps them.
+ */
+const openingFundings = (
+	store: lightning.LightningStore,
+	id: string,
+	era: OpeningEra,
+	view: AssetProfileChannelView
+): ViewFunding[] => {
+	const enrolled = enrolledEra(era);
+	view.initiator = enrolled.local.owner === 'initiator';
+	const { live, candidates } = liveFundings(store, id, enrolled);
+	// Both proposals name the same group, checked when they were paired.
+	// liveFundings read them; a pair missing is refused as it refused.
+	const pair = era.participants();
+	if (pair === undefined) throw Error('Missing original asset channel record');
+	const group = pair[0].group;
+	if (group) view.groupKey = Buffer.from(group, 'hex');
+	return live.map((outpoint): ViewFunding => {
+		const funding = candidates.get(outpoint)!;
+		return {
+			outpoint,
+			balances: funding.balances,
+			satoshis: (): bigint => {
+				const tx = Transaction.fromBuffer(unbytes(funding.final.transaction));
+				return BigInt(tx.outs[funding.final.fundingIndex].value);
+			}
+		};
+	});
+};
+
+/**
+ * A conversion era's one funding (#2151 T5b1, contract v1.2 S3): the
+ * era's own, from `funding()`, with its seed's units from
+ * `participants()`, this side's first. It calls neither `enrolledEra` nor
+ * `liveFundings`, so it reads no `active/` splice head and no splice
+ * pointer: those are the opening's, which still stand after a conversion
+ * of an opening with a splice, and would give an earlier era's funding as
+ * this one's root. A conversion era's own splices come in a later version.
+ * `initiator` is the opener role, as `local().owner` gives it, and the
+ * group is the giver's, the one proposal that names it.
+ */
+const conversionFundings = (
+	era: ConversionEra,
+	view: AssetProfileChannelView
+): ViewFunding[] => {
+	const local = era.local();
+	if (!local)
+		throw Error(
+			'Update requires the original enrolled device and channel role'
+		);
+	view.initiator = local.owner === 'initiator';
+	const pair = era.participants();
+	const funding = era.funding();
+	if (pair === undefined || funding === undefined)
+		throw Error('Missing original asset channel record');
+	const group = pair[0].group;
+	if (group) view.groupKey = Buffer.from(group, 'hex');
+	const mine = view.initiator ? 0 : 1;
+	return [
+		{
+			outpoint: funding.outpoint,
+			balances: participantBalances([pair[mine], pair[1 - mine]]),
+			satoshis: (): bigint => funding.valueSats
+		}
+	];
+};
+
 /**
  * The view of `channelId` read from the store, with `htlcs` the engine's
  * info lists for it: synchronous, store reads only, and never a throw.
- * Undefined when the store holds no opening of the channel. A read that
+ * Undefined when the store holds no asset era of the channel. A read that
  * fails (a reorganisation being reconciled, a funding with no receipt at
  * the head, a store fault) gives `unreadable`, with the fundings read so
- * far, and the fault goes to `onError`.
+ * far, and the fault goes to `onError`. The era is the channel's current
+ * one, a conversion's included (#2151 T5b1), unless `era` names another:
+ * only the conversion's own ledger names the opening's (`openingEra`),
+ * called inside this read so a fault of it reads unreadable too.
  */
 export const readProfileChannel = (
 	store: lightning.LightningStore,
 	channelId: Buffer,
 	htlcs: readonly IProfileChannelHtlc[],
-	onError?: (error: unknown) => void
+	onError?: (error: unknown) => void,
+	era?: () => AssetEra | undefined
 ): ProfileChannelRead | undefined => {
 	const id = hex(channelId);
 	const view: AssetProfileChannelView = {
@@ -205,29 +311,30 @@ export const readProfileChannel = (
 	};
 	let rootSatoshis: bigint | undefined;
 	try {
-		// One era for the whole read: its pointer and paired proposals are
-		// read once, for the plan, the fundings and the group alike.
-		const era = assetEra(store, id);
-		if (era === undefined) return undefined;
-		const enrolled = enrolledEra(era);
-		view.initiator = enrolled.local.owner === 'initiator';
-		const { live, candidates } = liveFundings(store, id, enrolled);
-		// Both proposals name the same group, checked when they were paired.
-		// liveFundings read them; a pair missing is refused as it refused.
-		const pair = era.participants();
-		if (pair === undefined)
-			throw Error('Missing original asset channel record');
-		const group = pair[0].group;
-		if (group) view.groupKey = Buffer.from(group, 'hex');
-		const head = profileUpdateHead(store, id);
+		// One era for the whole read: its rows are read once, for the plan,
+		// the fundings and the group alike.
+		const current = era ? era() : readAssetEra(storeRows(store), id);
+		if (current === undefined) return undefined;
+		// The flags first, so a view that fails after them still says them.
+		if (current.kind === 'conversion') view.converted = true;
+		if (current.hold !== undefined) view.held = true;
+		const fundings =
+			current.kind === 'opening'
+				? openingFundings(store, id, current, view)
+				: conversionFundings(current, view);
+		const head = profileUpdateHead(store, id, current.seed.stateNumber + 1n);
 		if (head)
 			view.head = {
 				stateNumber: head.stateNumber,
 				digest: Buffer.from(head.digest, 'hex')
 			};
 		let next: bigint | undefined;
-		for (const outpoint of live) {
-			const funding = candidates.get(outpoint)!;
+		for (const funding of fundings) {
+			const outpoint = funding.outpoint;
+			// With no round past the era's seed, its first state's units. A
+			// conversion's seed continues the old ledger's HTLC ids, which no
+			// host context gives yet (beignet#2279): `next` reads 0 there,
+			// unknown until payments over a converted channel come.
 			const ledger: UpdateLedger = head
 				? loadWalletUpdateReceipt(
 						store,
@@ -241,10 +348,7 @@ export const readProfileChannel = (
 						htlcs: [],
 						next: { local: '0', peer: '0' }
 					};
-			if (rootSatoshis === undefined) {
-				const tx = Transaction.fromBuffer(unbytes(funding.final.transaction));
-				rootSatoshis = BigInt(tx.outs[funding.final.fundingIndex].value);
-			}
+			rootSatoshis ??= funding.satoshis();
 			next ??= BigInt(ledger.next.local);
 			view.fundings.push({
 				outpoint,
@@ -283,22 +387,25 @@ export const readProfileChannel = (
 };
 
 /**
- * The view of a channel of the private splice profile (`readProfileChannel`),
- * or undefined when the store holds no opening of it.
+ * The view of a channel of the private splice profile (`readProfileChannel`,
+ * over `era` when given), or undefined when the store holds no asset era
+ * of it.
  */
 export const profileChannelView = (
 	store: lightning.LightningStore,
 	channelId: Buffer,
 	htlcs: readonly IProfileChannelHtlc[],
-	onError?: (error: unknown) => void
+	onError?: (error: unknown) => void,
+	era?: () => AssetEra | undefined
 ): AssetProfileChannelView | undefined =>
-	readProfileChannel(store, channelId, htlcs, onError)?.view;
+	readProfileChannel(store, channelId, htlcs, onError, era)?.view;
 
 /**
  * The decimal display of an issuance of the channel, from the meta its
- * first proof reveals, where a proposal of the opening carries that proof
- * file. Undefined when none does or it cannot be read: the dual opening
- * keeps no decimal display of its own.
+ * first proof reveals, where a proposal of the current era carries that
+ * proof file: the opening's either side, a conversion's giver (#2151
+ * T5b1). Undefined when none does or it cannot be read: neither keeps a
+ * decimal display of its own.
  */
 export const profileDecimalDisplay = (
 	store: lightning.LightningStore,
@@ -306,7 +413,7 @@ export const profileDecimalDisplay = (
 	issuance: Buffer
 ): number | undefined => {
 	try {
-		const era = assetEra(store, hex(channelId));
+		const era = readAssetEra(storeRows(store), hex(channelId));
 		if (era === undefined) return undefined;
 		const files = era.issuanceFiles();
 		if (files === undefined)

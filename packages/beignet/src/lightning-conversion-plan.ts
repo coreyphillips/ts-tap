@@ -24,9 +24,10 @@ import {
 	conversionJson,
 	conversionPartKey,
 	conversionReservation,
-	readConversionJson,
+	readConversionFinal,
 	requireLiveConversion,
-	type ConversionAttemptRecord
+	type ConversionAttemptRecord,
+	type ConversionFinalPart
 } from './lightning-dual-conversion-store';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
@@ -381,7 +382,7 @@ export const enrolledParent = (origin: {
 /**
  * To bitcoin, the parent at N through the splice's loader, which verifies
  * every history and the era's exits: an era row refuses (a converted
- * channel's ledger is not this one, T5b), the opening must be generation
+ * channel's ledger is not this one, T5b4), the opening must be generation
  * 5, and this host's ledger head must be at N, its digest the loader's.
  */
 export async function loadConversionParent(
@@ -402,7 +403,9 @@ export async function loadConversionParent(
 	if (!era) return no(T.ledger);
 	if (era.walletGeneration !== 5) no(X.generation);
 	const stateNumber = BigInt(ctx.parent.stateNumber);
-	const head = profileUpdateHead(store, ctx.channelId);
+	// The opening's rounds start at height 1: the era row above refused
+	// any other era.
+	const head = profileUpdateHead(store, ctx.channelId, 1n);
 	if ((head?.stateNumber ?? 0n) !== stateNumber) no(T.ledger);
 	const view: WalletSpliceParentView = {
 		oldOutpoint: {
@@ -951,36 +954,10 @@ export async function conversionLayout(
 	return { request, pair, ...(parent && { parent }), description };
 }
 
-/** The plan's last part: the frozen funding as both hosts give it. */
-export interface ConversionFinalPart {
-	version: 1;
-	/** Base64, as every bytes field of the part. */
-	transaction: string;
-	fundingIndex: number;
-	/** To an asset only. */
-	root?: string;
-	/** To an asset the bundle; to bitcoin the core's codec bytes, for the receipts (T3). */
-	proofs: string;
-	proofDigest: string;
-	layoutDigest: string;
-	/**
-	 * The sha256 of each authorization, initiator first (#2151 T3a): with
-	 * this side's own, the engine's final digest needs the peer's, which no
-	 * other part keeps. A part T2b's code wrote has none.
-	 */
-	authorizations?: [string, string];
-}
-
-/**
- * The `final` part in either form (#2151 T3a): plain JSON from T3a's
- * finalize on, or T2b's `base64(pack(...))`, which never starts with `{`,
- * so a part an earlier build wrote reads and answers as before. Every
- * later reader of `final` reads it here, never through `unpack` alone.
- */
-export const readConversionFinal = (raw: string): ConversionFinalPart =>
-	raw.startsWith('{')
-		? readConversionJson<ConversionFinalPart>(raw)
-		: unpack<ConversionFinalPart>(unbytes(raw));
+// The plan's last part and its two-form reader live in the store module
+// (#2151 T5b1), so the era module reads `final` through this one reader
+// without importing this module, which imports the era module.
+export { readConversionFinal, type ConversionFinalPart };
 
 /** What each of the plan's parts holds. */
 interface PlanParts {

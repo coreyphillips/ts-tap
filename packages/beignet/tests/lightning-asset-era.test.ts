@@ -65,6 +65,8 @@ const reader = (): Promise<typeof import('../src/lightning-asset-era')> =>
 	import('../src/lightning-asset-era');
 
 const OPENING = 'dual-opening/v1/';
+/** The conversion's era head, read before the pointer since #2151 T5b1. */
+const ERA = 'dual-conversion/v1/era/';
 const MISSING = 'Missing original asset channel record';
 const NO_OPENING =
 	'Splice requires an admitted generation 4 or 5 opening on this device';
@@ -324,14 +326,17 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 	};
 
 	describe('the reader', () => {
-		it('E1: a channel with no pointer has no era, and reading that reads one row', async () => {
+		it('E1: a channel with no pointer has no era, and reading that reads two rows, the era head (#2151 T5b1) and the pointer', async () => {
 			const { assetEra } = await reader();
 			const c = counting();
 			assert.equal(assetEra(c.store, 'ab'.repeat(32)), undefined);
-			assert.deepEqual(c.keys, [OPENING + 'channel/' + 'ab'.repeat(32)]);
+			assert.deepEqual(c.keys, [
+				ERA + 'ab'.repeat(32),
+				OPENING + 'channel/' + 'ab'.repeat(32)
+			]);
 		});
 
-		it("E2: a device's era is the opening, era 0 at state 0 with no digest, and making it reads the pointer only", async () => {
+		it("E2: a device's era is the opening, era 0 at state 0 with no digest, and making it reads the era head (#2151 T5b1) and the pointer only", async () => {
 			const { assetEra } = await reader();
 			const c = counting((await device()).store);
 			c.reset();
@@ -343,7 +348,10 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 			assert.equal(era.attempt, opened.attempt);
 			assert.deepEqual(era.seed, { stateNumber: 0n });
 			assert.equal('digest' in era.seed, false);
-			assert.deepEqual(c.keys, [OPENING + 'channel/' + opened.attempt]);
+			assert.deepEqual(c.keys, [
+				ERA + opened.attempt,
+				OPENING + 'channel/' + opened.attempt
+			]);
 		});
 
 		it('E3: each member is its row as the sites decode it, read once on first use, undefined without it, and never kept across eras', async () => {

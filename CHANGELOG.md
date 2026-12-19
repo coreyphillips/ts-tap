@@ -5,6 +5,10 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): a converted channel's
+  profile view and listing read the channel's current era, with `converted`
+  and `held` on `AssetProfileChannelView` and the listing row; the units are
+  listed but not payable before a later version.
 - Asset Lightning, conversion splice (beignet#2151): with
   `dualFunding.assetConversion` on, on regtest only, the host hands the
   engine its fifteenth member, `revertConversionFunding`, so a generation 6

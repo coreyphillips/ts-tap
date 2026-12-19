@@ -306,7 +306,7 @@ describe('the view of a channel of the private splice profile', function () {
 			short(profileChannelView(at(5, 'A', 2).store, channelId, []))
 		).to.deep.equal(A(4, 2));
 		expect(
-			profileUpdateHead(at(5, 'I', 2).store, channelId.toString('hex'))
+			profileUpdateHead(at(5, 'I', 2).store, channelId.toString('hex'), 1n)
 		).to.include({
 			stateNumber: 3n
 		});
@@ -409,7 +409,7 @@ describe('the view of a channel of the private splice profile', function () {
 		).to.deep.include(empty);
 		// The head's receipt holds no member for the funding.
 		const missing = copyOf(at(3, 'I').store);
-		const head = profileUpdateHead(missing, ch)!;
+		const head = profileUpdateHead(missing, ch, 1n)!;
 		const key = `dual-splice/v1/update/${ch}/${head.stateNumber}/${head.digest}/retained`;
 		missing.transaction((tx) => {
 			const kept = unpack<{ members: { outpoint: string }[] }>(
@@ -499,18 +499,18 @@ describe('the view of a channel of the private splice profile', function () {
 				`update/${ch}/${n}/${digest(n).toString('hex')}/retained`,
 				Buffer.from('{}')
 			);
-		expect(profileUpdateHead(store, ch)).to.equal(undefined);
+		expect(profileUpdateHead(store, ch, 1n)).to.equal(undefined);
 		for (let n = 1; n <= 37; n++) agree(n);
 		for (let n = 1; n <= 36; n++) secure(n);
 		gets = 0;
-		expect(profileUpdateHead(store, ch)).to.deep.equal({
+		expect(profileUpdateHead(store, ch, 1n)).to.deep.equal({
 			stateNumber: 36n,
 			digest: digest(36).toString('hex')
 		});
 		expect(gets).to.be.at.most(Math.floor(2 * Math.log2(37) + 3));
 		secure(37);
 		gets = 0;
-		expect(profileUpdateHead(store, ch)).to.deep.equal({
+		expect(profileUpdateHead(store, ch, 1n)).to.deep.equal({
 			stateNumber: 37n,
 			digest: digest(37).toString('hex')
 		});
@@ -528,7 +528,7 @@ describe('the view of a channel of the private splice profile', function () {
 				`update/${ch}/${n}/${digest(n).toString('hex')}/retained`,
 				Buffer.from('{}')
 			);
-		expect(profileUpdateHead(other, ch)!.stateNumber).to.equal(11n);
+		expect(profileUpdateHead(other, ch, 1n)!.stateNumber).to.equal(11n);
 	});
 
 	it('V5b: reads the whole view, its head and its receipt, with no scan of the update rows', () => {
