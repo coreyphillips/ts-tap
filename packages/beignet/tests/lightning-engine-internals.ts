@@ -162,6 +162,43 @@ export interface Internals {
 			prevouts: { scripts: Buffer[]; values: bigint[] }
 		): string | null;
 	};
+	/**
+	 * The engine's conversion lock coordinator over its splice lock, which
+	 * build the contexts of the three lock members (#2151 T4a2, E7 and E8):
+	 * undefined before 0.47.0.
+	 */
+	lock?: {
+		ConversionLockCoordinator: new (deps: Record<string, unknown>) => {
+			register(id: string, source: Record<string, unknown>, tip?: number): void;
+			observe(
+				id: string,
+				txid: string,
+				height: number | undefined,
+				prove: ((height: number) => Promise<unknown>) | undefined,
+				fresh: () => boolean,
+				tip?: number
+			): Promise<void>;
+			peerLocked(id: string, peer: string, txid: string): boolean;
+		};
+		AssetSpliceLock: new (
+			terms: Record<string, unknown>,
+			journal: {
+				read(): readonly Record<string, unknown>[];
+				append(event: Record<string, unknown>, expectedLength: number): void;
+			},
+			verify: (terms: unknown, anchor: unknown) => Promise<void>,
+			mayAdopt?: () => boolean
+		) => {
+			observe(anchor: Record<string, unknown> | null): Promise<void>;
+			peerLocked(txid: string): Promise<void>;
+			state(): {
+				localLocked: boolean;
+				peerLocked: boolean;
+				adopted: boolean;
+				needsReconciliation: boolean;
+			};
+		};
+	};
 	/** The engine's splice_init and splice_ack codec: undefined on an engine without it. */
 	spliceMessages?: {
 		encodeSpliceMessage(message: Record<string, unknown>): Buffer;
@@ -267,6 +304,14 @@ export const internals = (): Internals | undefined => {
 		const funding = optional<Internals['funding']>(
 			'interactive-tx/funding-witness.js'
 		);
+		const coordinator = optional<{
+			ConversionLockCoordinator?: NonNullable<
+				Internals['lock']
+			>['ConversionLockCoordinator'];
+		}>('channel/asset-conversion-lock.js');
+		const spliceLock = optional<{
+			AssetSpliceLock?: NonNullable<Internals['lock']>['AssetSpliceLock'];
+		}>('channel/asset-splice-lock.js');
 		const startTexts = (
 			conversion as { ASSET_CONVERSION_START_TEXTS?: Record<string, string> }
 		).ASSET_CONVERSION_START_TEXTS;
@@ -372,6 +417,14 @@ export const internals = (): Internals | undefined => {
 			funding:
 				typeof funding?.validateFundingWitness === 'function'
 					? funding
+					: undefined,
+			lock:
+				typeof coordinator?.ConversionLockCoordinator === 'function' &&
+				typeof spliceLock?.AssetSpliceLock === 'function'
+					? {
+							ConversionLockCoordinator: coordinator.ConversionLockCoordinator,
+							AssetSpliceLock: spliceLock.AssetSpliceLock
+						}
 					: undefined,
 			check,
 			refused: batch.AssetUpdateRefused,

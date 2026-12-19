@@ -458,15 +458,18 @@ describe('the asset Lightning host', () => {
 	const CONVERSION_KEYS = [
 		'abandonConversion',
 		'assetConversionVersion',
+		'confirmConversionFunding',
 		'conversionFeerateMarginPerKw',
 		'conversionTerms',
 		'describeConversion',
 		'prepareConversion',
 		'proposeConversion',
 		'retainConversionExits',
+		'retractConversionFunding',
 		'signConversionExits',
 		'signConversionFunding',
 		'verifyConversionExits',
+		'verifyConversionFunding',
 		'verifyConversionTerms'
 	];
 	const PAYMENTS_KEYS = ['assetSplicePaymentsVersion', 'checkAssetUpdate'];
@@ -520,6 +523,38 @@ describe('the asset Lightning host', () => {
 		},
 		direction: 'to-asset'
 	});
+	/**
+	 * The lock's context of `conversionContext`'s attempt at a block (#2151
+	 * T4a2), its lock in `mode`: before the adoption, adopted, or reconciled.
+	 */
+	const fundingConfirmation = (
+		mode: 'verify' | 'adopt' | 'reconcile',
+		attempt = CONVERSION_ATTEMPT
+	): Parameters<DualConversionHost['verifyConversionFunding']>[0] => {
+		const identity = {
+			channelId: 'cd'.repeat(32),
+			finalDigest: 'ab'.repeat(32),
+			fundingTxid: 'ac'.repeat(32),
+			fundingOutputIndex: 0
+		};
+		return {
+			...identity,
+			blockHash: 'ad'.repeat(32),
+			blockHeight: 120,
+			peer: PEER,
+			attempt,
+			direction: 'to-asset',
+			currentLock: () => ({
+				...identity,
+				...(mode !== 'verify' && {
+					localBlockHash: 'ad'.repeat(32),
+					peerFundingTxid: identity.fundingTxid
+				}),
+				adopted: mode !== 'verify',
+				needsReconciliation: mode === 'reconcile'
+			})
+		};
+	};
 	/** The terms context of `conversionContext`: the parent's facts beside it. */
 	const termsContext = (
 		attempt = CONVERSION_ATTEMPT
@@ -782,6 +817,17 @@ describe('the asset Lightning host', () => {
 						)
 					)
 				).to.equal('ERR_BEIGNET_LN_NOT_READY');
+				// And the lock members (#2151 T4a2), retract too: its mark needs
+				// the wallet's lock and stores.
+				for (const [member, mode] of [
+					['verifyConversionFunding', 'verify'],
+					['confirmConversionFunding', 'adopt'],
+					['retractConversionFunding', 'reconcile']
+				] as const)
+					expect(
+						await rejection(hook[member]!(fundingConfirmation(mode))),
+						member
+					).to.equal('ERR_BEIGNET_LN_NOT_READY');
 				expect(said).to.have.length(1);
 
 				host.attachment.bind(fakeNode());
@@ -881,8 +927,43 @@ describe('the asset Lightning host', () => {
 						'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion context differs from its record'
 					);
 				}
-				expect(said).to.have.length(9);
+				// And verify and confirm of it (#2151 T4a2), by attempt id.
+				for (const [member, mode] of [
+					['verifyConversionFunding', 'verify'],
+					['confirmConversionFunding', 'adopt']
+				] as const) {
+					expect(
+						await rejection(
+							hook[member]!(fundingConfirmation(mode, Buffer.alloc(32, 0xc5)))
+						),
+						member
+					).to.equal('ERR_BEIGNET_LN_CONVERSION_REFUSED');
+					expect((said[said.length - 1] as Error).message).to.equal(
+						'ERR_BEIGNET_LN_CONVERSION_REFUSED: Asset conversion funding confirmation differs from the attempt'
+					);
+				}
+				expect(said).to.have.length(11);
 				expect(Object.keys(conversionRows(backend))).to.deep.equal([record]);
+				// Its retraction refuses nothing for an attempt it cannot find, and
+				// writes the mark only (#2151 T4a2).
+				await hook.retractConversionFunding!(
+					fundingConfirmation('reconcile', Buffer.alloc(32, 0xc5))
+				);
+				const mark = 'tap/ln/dual-conversion/v1/digest/' + 'ab'.repeat(32);
+				expect(Object.keys(conversionRows(backend))).to.deep.equal([
+					record,
+					mark
+				]);
+				expect(JSON.parse(conversionRows(backend)[mark])).to.deep.equal({
+					version: 1,
+					status: 'retracted',
+					from: 'none',
+					blockHash: 'ad'.repeat(32),
+					blockHeight: 120,
+					imports: [],
+					spends: []
+				});
+				expect(said).to.have.length(11);
 
 				// Closed, an abandon is answered from the store alone again.
 				service.close();
@@ -996,7 +1077,7 @@ describe('the asset Lightning host', () => {
 		}
 	});
 
-	it('C3: hands the engine conversionTerms, verifyConversionTerms, abandonConversion, proposeConversion, describeConversion, prepareConversion, signConversionExits, verifyConversionExits, retainConversionExits and signConversionFunding, and no other of its conversion members', function (this: Mocha.Context): void {
+	it('C3: hands the engine conversionTerms, verifyConversionTerms, abandonConversion, proposeConversion, describeConversion, prepareConversion, signConversionExits, verifyConversionExits, retainConversionExits, signConversionFunding, verifyConversionFunding, confirmConversionFunding and retractConversionFunding, and no other of its conversion members', function (this: Mocha.Context): void {
 		if (!statedSurfaces()?.includes('assetConversion:v1')) this.skip();
 		for (const payments of [false, true]) {
 			const hook = spliceHost({
@@ -1014,7 +1095,10 @@ describe('the asset Lightning host', () => {
 				'signConversionExits',
 				'verifyConversionExits',
 				'retainConversionExits',
-				'signConversionFunding'
+				'signConversionFunding',
+				'verifyConversionFunding',
+				'confirmConversionFunding',
+				'retractConversionFunding'
 			]);
 		}
 	});
