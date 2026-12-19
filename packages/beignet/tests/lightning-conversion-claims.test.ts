@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import * as native from 'beignet/lightning';
 import fs from 'fs';
+import { createRequire } from 'module';
 import path from 'path';
 import { createHash } from 'crypto';
 import { initEccLib, Transaction } from 'bitcoinjs-lib';
@@ -35,7 +36,11 @@ import {
 	type Proposal
 } from '../src/lightning-dual-funding-data';
 import { PayoutWallet, type PendingPayout } from '../src/lightning-dual-payout';
-import { payoutReceiptBytes } from '../src/lightning-dual-payout-receipt';
+import {
+	payoutReceiptBytes,
+	readPayoutReceipt,
+	verifyPayoutReceipt
+} from '../src/lightning-dual-payout-receipt';
 import {
 	scripts,
 	type IAssetConversionExitReceipt,
@@ -1662,6 +1667,40 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 							`${seat.name} ${shape} ${c.name}`
 						).to.deep.equal(throws(c.texts[shape]));
 					}
+				// Where the channel has an opening, the engine's candidate is also
+				// the opening's own, by every field checkedCandidate reads (NIT 9).
+				if (rows[POINTER + seat.channelId] !== undefined)
+					for (const [field, change] of [
+						[
+							'depth',
+							(c: IOpeningCandidate): IOpeningCandidate => ({
+								...c,
+								minimumDepth: c.minimumDepth + 1
+							})
+						],
+						[
+							'output',
+							(c: IOpeningCandidate): IOpeningCandidate => ({
+								...c,
+								fundingOutputIndex: c.fundingOutputIndex + 1
+							})
+						],
+						[
+							'transaction',
+							(c: IOpeningCandidate): IOpeningCandidate => ({
+								...c,
+								fundingTxHex: PLAIN_OPENING
+							})
+						]
+					] as const)
+						for (const shape of ['seed', 'candidate'] as const) {
+							const ctx = conversionClaim(seat, rows, shape, 'local');
+							ctx.candidate = change(ctx.candidate);
+							expect(
+								await claimed(seat, rows, ctx),
+								`${seat.name} ${shape} another opening candidate's ${field}`
+							).to.deep.equal(throws(T.candidate));
+						}
 				// The splice branch's own: a parent generation, another state, no binding.
 				for (const [name, at, change] of [
 					[
@@ -2152,6 +2191,81 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 							record
 						)
 					);
+					// The engine's own gate publishes it, and its import of the
+					// mined payout restores the receipt against the era's locator,
+					// whose funding the payout's files hold a proof at: no walk
+					// across the plain parent, which this host never saw.
+					let kept: { transaction: Buffer; receipt: Buffer } | undefined;
+					const storage = {
+						assetOpeningPayout: (
+							_id: string,
+							_parent: string,
+							raw: Buffer,
+							_index: number,
+							receipt: Buffer
+						): Buffer => {
+							kept = { transaction: raw, receipt };
+							return raw;
+						},
+						assetOpeningPayoutReceipt: (): typeof kept => kept
+					};
+					expect(
+						enginePayouts()
+							.retainAssetPayout(
+								storage,
+								w,
+								seat.channelId,
+								ctx.parent.getId(),
+								ctx.outputIndex,
+								payout!
+							)
+							.getId(),
+						shape + ' published'
+					).to.equal(payout!.getId());
+					const sweep = proof.decodeTx(payout!.toBuffer());
+					await x.env.wallet.broadcast(sweep);
+					await x.env.chain.waitForConfirmation(sweep, 1);
+					// The staged wallet imports nothing; the import is the
+					// wallet's, past the restore's checks.
+					(
+						p.s.wallet.freighter as unknown as Record<string, unknown>
+					).importProof = async (): Promise<object> => ({});
+					const locator = p.s.store.transaction((tx) =>
+						originalDualRecoveryLocator(tx, seat.channelId, parts.outpoint)
+					)!;
+					expect(locator.openingOutpoint, shape).to.equal(parts.outpoint);
+					// By hand too: the payout wallet's timer may confirm the record
+					// first, and a confirmed record skips the restore's verify.
+					await verifyPayoutReceipt(
+						p.s.wallet,
+						locator,
+						payout!,
+						readPayoutReceipt(
+							locator,
+							ctx.parent.getId(),
+							ctx.outputIndex,
+							payout!,
+							kept!.receipt
+						)
+					);
+					expect(
+						await enginePayouts().confirmAssetPayout(
+							storage,
+							w,
+							seat.channelId,
+							ctx.parent.getId(),
+							ctx.outputIndex
+						)(payout!),
+						shape + ' imported'
+					).to.equal(true);
+					expect(
+						(
+							JSON.parse(
+								p.s.store.transaction((tx) => tx.get(key))!
+							) as PendingPayout
+						).confirmed,
+						shape + ' confirmed'
+					).to.not.equal(undefined);
 				} finally {
 					w.close();
 				}
@@ -2384,6 +2498,38 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 		});
 	});
 });
+
+/**
+ * The engine's own receipt gate before it publishes a payout, and its
+ * import of a confirmed spend by that receipt (`chain/asset-payout-receipt.js`,
+ * APR:16-83), loaded by absolute path as the internals loader loads its
+ * modules (#2151 T5b2, MUST 1).
+ */
+const enginePayouts = (): {
+	retainAssetPayout(
+		storage: object,
+		provider: object,
+		id: string,
+		parent: string,
+		index: number,
+		tx: Transaction
+	): Transaction;
+	confirmAssetPayout(
+		storage: object,
+		provider: object,
+		id: string,
+		parent: string,
+		index: number
+	): (spend: Transaction) => Promise<boolean>;
+} => {
+	const load = createRequire(__filename);
+	return load(
+		path.join(
+			path.dirname(load.resolve('beignet/lightning')),
+			'chain/asset-payout-receipt.js'
+		)
+	) as ReturnType<typeof enginePayouts>;
+};
 
 /** The exit views a staged side signed its exits over, by the world's own builder. */
 const exitViewsOf = (x: Staged, p: Party): IAssetConversionHostExitViews =>
