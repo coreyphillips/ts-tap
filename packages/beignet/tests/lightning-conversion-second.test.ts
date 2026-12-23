@@ -208,9 +208,18 @@ const convertedOf = (
 	};
 };
 
-/** The second conversions' attempt bytes: above every first conversion's, each in its era's own stores. */
+/**
+ * The second conversions' attempt bytes: above every first conversion's,
+ * each in its era's own stores. 0xc0 to 0xdf only: from 0xe0 they would
+ * meet the era worlds' own list (ATTEMPTS' 0xe0, 0xf0, 0xf6 to 0xfd), and
+ * an era whose first conversion took that byte would hold both attempts
+ * under one key.
+ */
 let seconds = 0;
-const nextSecond = (): number => 0xc0 + seconds++;
+const nextSecond = (): number => {
+	if (seconds >= 0x20) throw Error('no second attempt byte left');
+	return 0xc0 + seconds++;
+};
 const takerRole = (era: Era): 'opener' | 'acceptor' =>
 	taker(era).me === 0 ? 'opener' : 'acceptor';
 
@@ -934,6 +943,24 @@ describe('the second conversion (#2151 T5b4c)', function () {
 			expect(
 				await at({ ...rows, [mismatchKey(x.record.finalDigest)]: '{}' })
 			).to.deep.equal(refused(X.mismatch));
+			// Row 16's own era refusals come before its plan's (contract v1.2
+			// section 3, steps 2 and 3): with the era's plan gone too, a held
+			// or mismatched era still refuses with its own text, never the
+			// ledger text a plan that does not read gives.
+			for (const h of heldRows(era))
+				expect(
+					await at(without(h.rows(s), partOf(s.attempt, 'local'))),
+					h.name + ' with no plan'
+				).to.deep.equal(refused(X.held));
+			expect(
+				await at(
+					without(
+						{ ...rows, [mismatchKey(x.record.finalDigest)]: '{}' },
+						partOf(s.attempt, 'local')
+					)
+				),
+				'mismatched with no plan'
+			).to.deep.equal(refused(X.mismatch));
 			expect(
 				await at({ ...rows, [eraKey(s.channelId)]: '"era"' })
 			).to.deep.equal(refused(X.unreadable));
@@ -1477,6 +1504,13 @@ describe("E21: the conversion's parent is the engine's member (#2151 T5b4c, 0.47
 							engineSeedDigest(rowsOf(s.store), s.attempt, s.channelId, IDS)
 						)
 					});
+					// The feerate checkReceipt's target names: the engine's parent
+					// branch takes the committed state's (conversionAssetParent),
+					// never the receipt's own.
+					expect(
+						(receiptOf(x, s).parent as { feeratePerKw: number }).feeratePerKw,
+						s.name + ' feerate'
+					).to.equal((committed as { feerate?: number } | undefined)?.feerate);
 					rows++;
 				}
 			}
@@ -1487,6 +1521,8 @@ describe("E21: the conversion's parent is the engine's member (#2151 T5b4c, 0.47
 		const engine = internals()!;
 		for (const [w, N] of [
 			[1, '0'],
+			[1, '4'],
+			[2, '0'],
 			[2, '4']
 		] as const) {
 			const era = await world(w, N);
@@ -1513,6 +1549,10 @@ describe("E21: the conversion's parent is the engine's member (#2151 T5b4c, 0.47
 					copyJson(at.splice.receipts[i].candidate)
 				);
 				against(x, s, member, s.name);
+				expect(
+					(receiptOf(x, s).parent as { feeratePerKw: number }).feeratePerKw,
+					s.name + ' feerate'
+				).to.equal((committed as { feerate?: number } | undefined)?.feerate);
 			}
 		}
 	});

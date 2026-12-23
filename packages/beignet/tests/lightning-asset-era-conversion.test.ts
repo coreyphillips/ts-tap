@@ -18,6 +18,10 @@ import { assetLightningBackup } from '../src/lightning-backup';
 import type { ExitEvidencePart } from '../src/lightning-conversion-exits';
 import { loadConversionParent } from '../src/lightning-conversion-plan';
 import {
+	conversionStatus,
+	type ConversionStartContext
+} from '../src/lightning-conversion-start';
+import {
 	conversionLedgerAt,
 	unitsWorthMsat
 } from '../src/lightning-conversion-terms';
@@ -2104,6 +2108,56 @@ describe('a channel conversion era, read by the profile view through one reader 
 					true
 				);
 				expect(unreadable.seed, d.name + ' unreadable').to.equal(0n);
+			}
+		});
+
+		it("the status of a conversion to bitcoin an earlier build recorded, which kept no taker's units, shows no trade once confirmed (#2151 T5b4c): no asset era is current, so no ledger prices it, where the opening's ledger did", () => {
+			for (const [n, d] of b().b1.devices.entries()) {
+				const rows = b().b1.confirmed[n];
+				const units = (over: Rows): bigint | undefined => {
+					const { store } = storeOf(over);
+					const c = {
+						node: {
+							listChannels: (): unknown[] => [
+								{
+									channelId: Buffer.from(d.channelId, 'hex'),
+									conversion: {
+										state: 'confirmed',
+										attempt: d.attempt,
+										direction: 'to-bitcoin'
+									}
+								}
+							]
+						},
+						store,
+						payments: { quotes: { get: (): undefined => undefined } },
+						conversions: new DualConversionHost(
+							store,
+							{ feerateMarginPerKw: 250 },
+							() => undefined
+						),
+						now: (): bigint => 0n,
+						connected: (): boolean => true
+					} as unknown as ConversionStartContext;
+					return conversionStatus(c, Buffer.from(d.channelId, 'hex'))?.host
+						?.trade?.units;
+				};
+				const record = partsOf(rows, d.attempt).record as unknown as {
+					takerUnits?: string;
+				};
+				// The record as this build writes it: the trade from its own units.
+				expect(record.takerUnits, d.name).to.be.a('string');
+				expect(units(rows), d.name).to.equal(BigInt(record.takerUnits!));
+				// As an earlier build wrote it, with no units: nothing to price.
+				expect(
+					units(
+						edited(rows, attemptKey(d.attempt), (r) => {
+							const { takerUnits: _units, ...rest } = r;
+							return rest;
+						})
+					),
+					d.name + ' earlier'
+				).to.equal(undefined);
 			}
 		});
 
