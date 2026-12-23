@@ -127,7 +127,12 @@ const sortedJson = <V extends object>(list: readonly V[]): V[] =>
  * file's is: the era worlds' and T4a2's bytes. The second conversions take
  * the top of the second conversions' own range, 0xdf down, bounded too:
  * each is a second attempt in its own era's stores, above every first
- * conversion's byte.
+ * conversion's byte. The second conversions' file takes 0xc0 to 0xde in
+ * one process, so 0xdc to 0xde are taken by both files there: each in its
+ * own era's stores, its candidate its own era's funding, the two sharing
+ * only the giver coin a byte gives (`200_000 + 7a`), which the fake chain
+ * never tracks. A case that reads that coin's spender from the chain must
+ * first move this range.
  */
 const OWN = 8;
 let taken = 0;
@@ -1630,6 +1635,32 @@ describe('a restored primary brings home the outputs a conversion gave it (#2151
 			}
 		});
 
+		it("partly present inputs (planted: the real row with a second input at the giver coin, another of the candidate's inputs, which the asset store does not hold): imported, the input present quarantined, as confirm took it (M2)", async () => {
+			const s = await toAssetOf('0');
+			await bury(s);
+			const coin = s.x.w.giver.funding.coins[0].outpoint;
+			for (const state of ['before', 'after'] as const) {
+				const r = await restoredOf(s, storesOf(s, state), {
+					name: `${s.name} restored ${state}, one input not held`
+				});
+				plant(r, s, (v) => ({
+					...v,
+					inputs: [...v.inputs, { ...v.inputs[0], anchorOutPoint: coin }]
+				}));
+				const held = (await contents(r.stores)).records;
+				expect(
+					held.filter((x) => x.anchorOutPoint === coin),
+					r.name + ' the second input not held'
+				).to.deep.equal([]);
+				await pass(r);
+				expect(said(r), r.name).to.deep.equal([]);
+				await comparesWithConfirm(s, r, state);
+				expect(importsOf(r)[importKey(s)], r.name).to.deep.include({
+					outcome: 'imported'
+				});
+			}
+		});
+
 		it('a present record with other asset bytes refuses the row, said once, with nothing written and no import row', async () => {
 			for (const s of [await toBitcoinOf(1, '0'), await toAssetOf('0')]) {
 				await bury(s);
@@ -1831,14 +1862,14 @@ describe('a restored primary brings home the outputs a conversion gave it (#2151
 					const r = await restoredOf(s, storesOf(s, 'after'), {
 						name: `${s.name} restored, ${name} spent`
 					});
-					// Five deep: nothing ends, and the candidate is not confirmed.
+					// In the mempool (height 0), and five deep: nothing ends, and the
+					// candidate is not confirmed.
 					r.answers.status = 'unconfirmed';
-					r.answers.spends.set(input, {
-						transaction: conflict,
-						height: tip - 3
-					});
-					await pass(r);
-					expect(importsOf(r), r.name).to.deep.equal({});
+					for (const height of [0, tip - 4]) {
+						r.answers.spends.set(input, { transaction: conflict, height });
+						await pass(r);
+						expect(importsOf(r), `${r.name} at ${height}`).to.deep.equal({});
+					}
 					// Six deep: ended, with the spender and the input kept, and
 					// nothing read past the ending.
 					r.answers.spends.set(input, {

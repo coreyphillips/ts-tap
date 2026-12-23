@@ -1396,6 +1396,11 @@ remain:
   out of the balance if the candidate then never confirms after all, as on
   the original device
   ([#218](https://github.com/coreyphillips/ts-tap/issues/218)).
+- **Outputs after a deep reorganisation:** an asset wallet exported after
+  a conversion's confirm already holds that conversion's outputs. If a
+  reorganisation deeper than the conversion's lock depth then ends it,
+  those outputs stay in the balance
+  ([#232](https://github.com/coreyphillips/ts-tap/issues/232)).
 
 A backup carries no funding flows, so assets a funding had reserved come
 back reserved with nothing to settle them. Call

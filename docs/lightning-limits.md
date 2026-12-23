@@ -434,7 +434,10 @@ backup after each opening and after each conversion's release, and the
 asset wallet's records after each adoption: a backup taken before a
 release brings nothing of that era or that conversion home. A restored
 primary's conversion reservations stay reserved
-([#229](https://github.com/coreyphillips/ts-tap/issues/229)).
+([#229](https://github.com/coreyphillips/ts-tap/issues/229)), and an asset
+wallet exported after a conversion's confirm keeps that conversion's
+outputs if a deep reorganisation then ends it
+([#232](https://github.com/coreyphillips/ts-tap/issues/232)).
 
 A channel the peer force closes after such a restore stays listed as
 missing, with its last balance, for ever: nothing here learns of the

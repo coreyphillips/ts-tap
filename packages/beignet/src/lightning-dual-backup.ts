@@ -390,6 +390,7 @@ const outputRow = (
 		if (
 			!(exactly(e, fields) || exactly(e, [...fields, 'group'])) ||
 			!isIndex(e.outputIndex) ||
+			(e.outputIndex as number) >= candidate.txOut.length ||
 			!isHex(e.assetId, 32) ||
 			typeof e.amount !== 'string' ||
 			!/^[1-9][0-9]*$/.test(e.amount) ||
