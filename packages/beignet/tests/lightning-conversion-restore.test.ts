@@ -43,6 +43,7 @@ import {
 	type DualFundingPolicy
 } from '../src/lightning-dual-funding-data';
 import { PayoutWallet, type PendingPayout } from '../src/lightning-dual-payout';
+import * as payoutHistory from '../src/lightning-dual-payout-history';
 import { payoutReceiptBytes } from '../src/lightning-dual-payout-receipt';
 import {
 	loadWalletUpdateReceipt,
@@ -502,6 +503,13 @@ const recovers: {
 	conversion: unknown;
 }[] = [];
 let spying = false;
+/** The conversion flag each `confirmedPayoutHistories` call was handed, by call. */
+const descents: unknown[] = [];
+const history = payoutHistory as unknown as Record<
+	string,
+	(...args: unknown[]) => Promise<unknown>
+>;
+const confirmedHistories = history.confirmedPayoutHistories;
 const proto = PayoutWallet.prototype as unknown as Record<
 	string,
 	(...args: unknown[]) => Promise<unknown>
@@ -512,6 +520,13 @@ const originalsOf = {
 	recover: proto.recover
 };
 const spies = (): void => {
+	history.confirmedPayoutHistories = function (
+		this: unknown,
+		...args: unknown[]
+	): Promise<unknown> {
+		descents.push(args[8]);
+		return confirmedHistories.apply(this, args);
+	};
 	proto.restoreOutputReceipt = function (
 		this: unknown,
 		...args: unknown[]
@@ -545,6 +560,7 @@ const spies = (): void => {
 	};
 };
 const unspy = (): void => {
+	history.confirmedPayoutHistories = confirmedHistories;
 	Object.assign(proto, originalsOf);
 };
 /** `run` with `recover` answering null after it records what a claim handed it. */
@@ -969,7 +985,11 @@ const compared = async (
 	await published(era, s, ctx.parent);
 	await advance(restored.ring, countOf(original.ring));
 	const a = await original.wallet.recoverOutput(make());
+	descents.length = 0;
 	const b = await restored.wallet.recoverOutput(make());
+	// The flag reaches the descent of the restored claim's histories, whose
+	// first edge is the era's record edge (contract v1.1 section 3.3).
+	expect(descents, name + ' descent flag').to.deep.equal([true]);
 	expect(a, name + ' original').to.be.instanceOf(Transaction);
 	expect(b?.toHex(), name + ' transaction').to.equal(a!.toHex());
 	expect(countOf(restored.ring), name + ' rings').to.equal(
@@ -2779,6 +2799,20 @@ describe('a restored wallet claims a converted channel by era (#2151 T7a)', func
 			expect(
 				await outcome(() => fell.wallet.recoverOutput(child)),
 				'the opening row claim'
+			).to.deep.equal(throws(T.asset));
+			// The first edge alone picks: a later edge naming era 2's funding
+			// does not, so this lineage falls to the opening row too.
+			const record = recordAt(s);
+			const later = [
+				tampered[0],
+				edge(nowhere, record, hop.fundingTxHex),
+				edge(record, out.child[0].outpoint, out.candidate.toHex())
+			];
+			expect(
+				await outcome(() =>
+					fell.wallet.recoverOutput(childClaim(s, out, later, 'local', false))
+				),
+				'a later edge naming the era'
 			).to.deep.equal(throws(T.asset));
 			expect(
 				await outcome(() =>
