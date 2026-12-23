@@ -120,7 +120,7 @@ function walletPair(
 	];
 }
 
-function counting(
+export function counting(
 	base: lightning.DualFundingVerification,
 	coins: Map<string, Buffer>
 ): CountingVerification {
@@ -790,7 +790,7 @@ export async function peers(
 }
 
 /**
- * Sweeps a withdrawal's one issuance to pub(42) with the key pub(17) and
+ * Sweeps a withdrawal's one issuance to pub(42) with the key pub(keyByte) and
  * checks the new file. Only for an output that holds one issuance: the sweep
  * spends one proof, so on a two-issuance anchor it would drop the other's units.
  */
@@ -798,7 +798,8 @@ export async function spendWithdrawal(
 	env: Env,
 	receipt: lightning.DualFundingReceipt,
 	context: proof.VerifierContext,
-	amount: bigint
+	amount: bigint,
+	keyByte = 17
 ) {
 	const sweep = tapchannel.prepareAssetSweep({
 		proofs: [receipt.proof],
@@ -818,7 +819,7 @@ export async function spendWithdrawal(
 		0,
 		receipt.proof.asset.scriptKey
 	);
-	tapchannel.setPacketWitnesses(packet, [[sign(signing.sigHash, 17)]]);
+	tapchannel.setPacketWitnesses(packet, [[sign(signing.sigHash, keyByte)]]);
 	const committed = tapchannel.commitAssetSweep(sweep);
 	const { tx } = tapsend.prepareAnchoringTemplate(sweep.packets);
 	tx.txOut[0] = { value: 330n, pkScript: committed.pkScript };
