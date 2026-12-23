@@ -94,6 +94,7 @@ import {
 	type Party,
 	type Staged
 } from './lightning-conversion-staging';
+import { ownedRowsOf } from './lightning-conversion-owned-row';
 import { conversionWorld } from './lightning-conversion-world';
 import { openingFixture } from './lightning-dual-splice-fixture';
 import { internals } from './lightning-engine-internals';
@@ -1873,7 +1874,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 	});
 
 	describe('ER3: failing closed', () => {
-		it("opened plain, converted to an asset: the splice entry points answer the conversion era (#2151 T5b4b), checkCurrent its outcome at a state 0 context, the adoption's check the missing receipt and the opening's loader its no-opening text, the update funding with the round's own member check, and the claims find nothing, as before, while the backup projects the era's row (#2151 T7a)", async () => {
+		it("opened plain, converted to an asset: the splice entry points answer the conversion era (#2151 T5b4b), checkCurrent its outcome at a state 0 context, the adoption's check the missing receipt and the opening's loader its no-opening text, the update funding with the round's own member check, and the claims find nothing, as before, while the backup projects the era's row (#2151 T7a), and at world 2's giver its change row after it (#2151 T7b)", async () => {
 			for (const { device: d, rows } of toAssets()) {
 				const x = partsOf(rows, d.attempt);
 				// The round reads the era's funding (#2151 T5b3), whose proofs
@@ -1896,6 +1897,11 @@ describe('a channel conversion era, read by the profile view through one reader 
 					isOpener: boolean;
 				};
 				const { pubKey, family, index } = x.plan.payout!;
+				// World 2's giver alone gains an owned row: its change (#2151 T7b).
+				const owned = ownedRowsOf(rows);
+				expect(owned.length, d.name).to.equal(
+					d.name.startsWith('world 2') && !d.taker ? 1 : 0
+				);
 				expect(await claims(d, rows), d.name).to.deep.equal({
 					recover: throws(NO_DEVICE),
 					locator: { value: undefined },
@@ -1918,7 +1924,8 @@ describe('a channel conversion era, read by the profile view through one reader 
 									finalDigest: record.finalDigest,
 									isOpener: record.isOpener
 								})
-							}
+							},
+							...owned
 						]
 					}
 				});

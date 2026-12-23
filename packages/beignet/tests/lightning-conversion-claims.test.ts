@@ -60,6 +60,7 @@ import type {
 } from '../src/lightning-service';
 import { pub } from '../../../tests/unit/dual_funding_fixtures';
 import { CHANNEL } from './lightning-conversion-fixture';
+import { OUTPUT_PREFIX, ownedRowsOf } from './lightning-conversion-owned-row';
 import {
 	confirm,
 	ctxOf,
@@ -1928,7 +1929,7 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 			}
 		});
 
-		it("the backup's locator over a channel with a splice receipt, and over one converted to bitcoin, is the opening's, version 1, unchanged; over asset, plain, asset version 2 adds era 2's row, and only era 2's (#2151 T7a)", () => {
+		it("the backup's locator over a channel with a splice receipt, and over one converted to bitcoin, is the opening's, version 1 at the taker, and at the giver version 2 with b1's withdrawal row after it (#2151 T7b); over asset, plain, asset version 2 adds era 2's row, and only era 2's (#2151 T7a), then at the giver b1's withdrawal row", () => {
 			for (const n of [0, 1]) {
 				const d = b().b1.seats[n];
 				const two = apa(b(), n, b().spliced[n]);
@@ -1939,6 +1940,14 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 					const { store } = storeOf(rows);
 					const value = JSON.stringify(openingLocator(rows, d.channelId));
 					const opening = { key: dualRecoveryPrefix + d.channelId, value };
+					// b1's giver alone gains an owned row: its withdrawal (#2151 T7b).
+					const owned = ownedRowsOf(rows);
+					expect(
+						owned.map((r) => r.key),
+						d.name
+					).to.deep.equal(
+						d.taker ? [] : [OUTPUT_PREFIX + d.channelId + '/' + b().b1.x.digest]
+					);
 					if (rows === two.rows) {
 						const x = partsOf(rows, two.seat.attempt);
 						expect(assetLightningBackup(store)).to.deep.equal({
@@ -1957,14 +1966,16 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 										finalDigest: x.record.finalDigest,
 										isOpener: x.record.isOpener
 									})
-								}
+								},
+								...owned
 							]
 						});
 					} else
-						expect(assetLightningBackup(store)).to.deep.equal({
-							version: 1,
-							rows: [opening]
-						});
+						expect(assetLightningBackup(store)).to.deep.equal(
+							d.taker
+								? { version: 1, rows: [opening] }
+								: { version: 2, rows: [opening, ...owned] }
+						);
 					expect(
 						store.transaction((tx) =>
 							originalDualRecoveryLocator(tx, d.channelId)
