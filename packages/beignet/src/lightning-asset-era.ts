@@ -2,7 +2,8 @@ import { Transaction } from 'bitcoinjs-lib';
 import { encoding, type lightning } from 'ts-tap';
 import type {
 	ConversionBinding,
-	ExitEvidencePart
+	ExitEvidencePart,
+	SeedParts
 } from './lightning-conversion-exits';
 import {
 	storedConversionLocal,
@@ -218,6 +219,11 @@ export interface ConversionEra {
 	readonly finalDigest: string;
 	/** Whether this side opened the channel, from its record (#2151 T5b2). */
 	readonly isOpener: boolean;
+	/**
+	 * Whether this side started the conversion, from its record (#2151
+	 * T5b4b): the order the conversion's own parts keep its pair in.
+	 */
+	readonly isInitiator: boolean;
 	/** The parent's state N, which the era starts at; its digest is not known here. */
 	readonly seed: { readonly stateNumber: bigint; readonly digest?: undefined };
 	/**
@@ -253,6 +259,20 @@ export interface ConversionEra {
 	receipt(): ConversionEraReceipt | undefined;
 	/** The candidate's lock depth, `binding.minimumDepth` (#2151 T5b2). */
 	depth(): number | undefined;
+	/**
+	 * This side's consent to the conversion's plan (#2151 T5b4b): the
+	 * `consent` part, its Schnorr signature by this side's fresh joint key,
+	 * and `binding.planDigest`, the digest it signed. The splice loader
+	 * checks it in place of the opening's `consent/` and `layout/` rows.
+	 */
+	consent(): { digest: Buffer; signature: Buffer } | undefined;
+	/**
+	 * The parts the seed's commitments were built from (#2151 T5b4b), as
+	 * they are kept: `final`, the pair in the conversion's initiator order,
+	 * the terms, the binding and this side's plan, for the rebuild of the
+	 * seed's templates at a splice of the era at its seed.
+	 */
+	seedParts(): SeedParts | undefined;
 	/**
 	 * The era's live funding (#2151 T5b4a): its own splice head's outpoint
 	 * (`eraSpliceHead`) once a splice of the era is adopted, else
@@ -556,6 +576,7 @@ export function conversionEraOf(
 		// The record's own, which the check above made `expect`'s.
 		finalDigest: expect.finalDigest,
 		isOpener: r.isOpener,
+		isInitiator: r.isInitiator,
 		seed: { stateNumber: BigInt(r.parent.stateNumber) },
 		// `owner` is the opener role, which every reader of `EraLocal.owner`
 		// indexes the opener-ordered pair by, never the plan's `owner`, which
@@ -664,6 +685,40 @@ export function conversionEraOf(
 				if (raw === undefined) return undefined;
 				const depth = unpack<ConversionBinding>(unbytes(raw)).minimumDepth;
 				return Number.isSafeInteger(depth) ? depth : undefined;
+			})
+		),
+		// The plan's consent as the plan kept it: the signature's base64
+		// bytes and the binding's digest of what it signed, both checked for
+		// their lengths here and verified by the reader, which holds the key.
+		consent: once(() =>
+			readable(() => {
+				const raw = tx.get(conversionPartKey(attempt, 'consent'));
+				const binding = tx.get(conversionPartKey(attempt, 'binding'));
+				if (raw === undefined || binding === undefined) return undefined;
+				const digest = unpack<ConversionBinding>(unbytes(binding)).planDigest;
+				const signature = unbytes(raw);
+				return /^[0-9a-f]{64}$/.test(digest) && signature.length === 64
+					? { digest: Buffer.from(digest, 'hex'), signature }
+					: undefined;
+			})
+		),
+		seedParts: once(() =>
+			readable((): SeedParts | undefined => {
+				const raw = tx.get(conversionPartKey(attempt, 'final'));
+				const binding = tx.get(conversionPartKey(attempt, 'binding'));
+				const ps = pair();
+				const t = terms();
+				if (raw === undefined || binding === undefined || !ps || !t)
+					return undefined;
+				const final = readConversionFinal(raw);
+				const depth = unpack<ConversionBinding>(unbytes(binding)).minimumDepth;
+				return {
+					final,
+					pair: [ps[0], ps[1]],
+					terms: t,
+					binding: { minimumDepth: depth },
+					local: { joint: storedConversionLocal(tx, attempt).joint }
+				};
 			})
 		),
 		// The era's own head, never era 0's `active/` row, and no `readable`
@@ -791,7 +846,8 @@ const stuckEra = (
  *   retraction marked it;
  * - a stuck head: the era its conversion started from, held (`stuckEra`).
  * Only the profile view reads it, beside the gates: the update sites read
- * `paymentEra`, and every splice site `assetEra`.
+ * `paymentEra`, every splice site `spliceEra` (#2151 T5b4b), and the
+ * conversion's parent `assetEra`.
  * An era made over a transaction's `get` is used only inside that
  * transaction: a member read after it ends would find the transaction
  * gone.
@@ -903,8 +959,7 @@ export const headlessHold = (
  * records the hold or no head names it (`headlessHold`): the engine holds
  * the channel on that funding, so a round over it would bind units a
  * reorganisation may yet take back. Only the update state reads it; the
- * splice sites read `assetEra`, which still answers no era for a
- * conversion's.
+ * splice sites read `spliceEra` (#2151 T5b4b).
  */
 export const paymentEra = (
 	store: lightning.LightningStore,
@@ -921,16 +976,15 @@ export const paymentEra = (
 };
 
 /**
- * The one entry of every current-era splice site (#2151 T5b1, contract
- * v1.2 section 4): the channel's current era in `store` when it is a live
- * opening, else undefined. A conversion era answers undefined, so each
- * site takes its no-era path with its own text until a later version
- * widens this gate for that site: before then no site may splice or
- * convert over a funding it was not built for. A held opening throws the
- * held text before any site reads it, a hold no head names included
- * (`headlessHold`, #2151 T5b3), since the engine holds the channel on that
- * funding, and a site that read it as live would act on a funding a
- * reorganisation may yet take back. The update sites read `paymentEra`.
+ * T5b1's gate (#2151 T5b1, contract v1.2 section 4), now the entry of the
+ * conversion's parent alone (row 16, `loadConversionParent`): the
+ * channel's current era in `store` when it is a live opening, else
+ * undefined. A conversion era answers undefined, so a conversion of a
+ * converted channel takes its no-era path with its own text until a later
+ * version widens this gate for it. A held opening throws the held text
+ * before the site reads it, a hold no head names included (`headlessHold`,
+ * #2151 T5b3), since the engine holds the channel on that funding. The
+ * update sites read `paymentEra`, and the splice sites `spliceEra`.
  */
 export const assetEra = (
 	store: lightning.LightningStore,
@@ -943,6 +997,60 @@ export const assetEra = (
 		headlessHold(storeRows(store), storeKeys(store), channelId)
 	)
 		throw Error(HELD);
+	return era;
+};
+
+/**
+ * The one entry of every splice site (#2151 T5b4b, contract v1.2 section
+ * 1): the proposal's current check, the parent loaders, the live exits,
+ * the state 0 exits, the describe and prepare through them, and the
+ * adoption's check and adopt. The channel's current era in `store`, an
+ * opening's or a conversion's, or undefined with none. Its order is kept
+ * here, so no site reads the era, the holds or the mismatch row itself:
+ * 1. the era, read once (one `era/` read);
+ * 2. `opts.head(era)`, the proposal's check of the era's own splice head,
+ *    before the holds, as that check always ran before the gate's hold, so
+ *    an opening's texts keep their order;
+ * 3. the held text for an era with a hold, or under a hold no head names
+ *    (`headlessHold`): the engine holds the channel on that funding, and a
+ *    splice over it would sign over a funding a reorganisation may yet take
+ *    back. A held conversion era refuses so too, where it once refused at
+ *    every site with that site's no-opening text;
+ * 4. unless `opts.mismatch` is false, `SEED_MISMATCH` for a conversion era
+ *    whose seed mismatch row stands: a splice of it would carry the
+ *    ledger's HTLCs under ids the host and the engine disagree about into
+ *    a child whose rounds then refuse, and the force close stays the way
+ *    out. Only the sites that start or sign a splice refuse so: the
+ *    adoption's check and adopt pass `mismatch: false`, since they finish a
+ *    splice already signed and on chain, which refusing would strand, and a
+ *    mismatch, unlike a hold, never ends;
+ * 5. the era, or undefined with none, which each site refuses with its own
+ *    text, as with no opening.
+ * Only the adoption's retract never reads it: it finds its era by the
+ * claim era's walk, since it must run under a hold.
+ */
+export const spliceEra = (
+	store: lightning.LightningStore,
+	channelId: string,
+	opts: {
+		head?: (era: AssetEra | undefined) => void;
+		mismatch?: boolean;
+	} = {}
+): AssetEra | undefined => {
+	const era = readAssetEra(storeRows(store), channelId);
+	opts.head?.(era);
+	if (era === undefined) return undefined;
+	if (
+		era.hold !== undefined ||
+		headlessHold(storeRows(store), storeKeys(store), channelId)
+	)
+		throw Error(HELD);
+	if (
+		opts.mismatch !== false &&
+		era.kind === 'conversion' &&
+		seedMismatched(storeRows(store), era)
+	)
+		throw Error(SEED_MISMATCH);
 	return era;
 };
 
@@ -1266,6 +1374,47 @@ export const eraChildReceipt = (
 	return channelReceipts(read, skipped, keys, channelId, finalDigest).find(
 		({ receipt }) => candidateAt(receipt) === funding
 	)?.receipt;
+};
+
+/**
+ * The prior digests the splices of `era` at its seed bound (#2151 T5b4b,
+ * contract v1.2 section 3). A splice at a seed N >= 1 binds the seed's
+ * digest, which the host never sees there (beignet#2279) and keeps in its
+ * receipt; the era's first round then names the digest the engine holds,
+ * and a difference is a seed mismatch. So this gives the `priorDigest` of
+ * each receipt of the channel that reads (pending ones included) whose
+ * state is the seed's N, that has a prior, and whose `parent` walks, as
+ * the claim era walks, to this era's own record funding: never by state
+ * alone, since on asset, plain, asset an era 0 splice at era 0's top
+ * height N bound era 0's own round digest, and taking it here would write
+ * a mismatch that stops every round of the era for good. A receipt that
+ * does not read is skipped; a storage error throws.
+ */
+export const seedSpliceDigests = (
+	rows: EraRows,
+	keys: EraKeys,
+	era: ConversionEra
+): string[] => {
+	const { read, skipped } = reading(rows);
+	const out: string[] = [];
+	for (const { receipt } of channelReceipts(
+		read,
+		skipped,
+		keys,
+		era.channelId
+	)) {
+		if (
+			receipt.stateNumber !== String(era.seed.stateNumber) ||
+			typeof receipt.priorDigest !== 'string'
+		)
+			continue;
+		const parent = parentAt(receipt);
+		if (parent === undefined) continue;
+		const walked = claimEra(read, keys, era.channelId, parent);
+		if (walked?.kind === 'conversion' && walked.finalDigest === era.finalDigest)
+			out.push(receipt.priorDigest);
+	}
+	return out;
 };
 
 /**

@@ -5,6 +5,26 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): splices over a
+  converted asset channel. Each splice member reads the channel's converted
+  era, at its seed, after rounds above it and after an earlier splice of
+  the same era, its parent the era's own funding: the conversion's seed
+  member, checked against the conversion's own parts and the joint rows its
+  confirm imported, or an adopted child; the adoption writes the era's own
+  splice head, and a retraction marks it. A splice at a converted channel's
+  seed binds the seed's digest, which the first round above the seed checks.
+  A held channel refuses splices with "Funding reorganization is awaiting
+  reconciliation", a held converted era where it refused with its
+  no-opening text, and a channel whose seed was found to differ refuses them
+  with "Asset conversion seed differs from the engine's first round", while
+  a splice of it already on chain is still checked and adopted. The import
+  of a confirmed claim on a converted era's funding takes the era's first
+  edge as its claims do, on the original device. Apps still wait: a wallet
+  restored from a backup does not yet bring back a converted channel. Once
+  a converted era has spliced, a build before the readers of its children
+  (the line above) cannot claim them, and one before this one cannot
+  splice it or adopt a splice of it: do not downgrade past this version
+  while such a channel is open.
 - Asset Lightning, conversion splice (beignet#2151): the readers of a
   converted era's own splice children. Once a later version splices a
   converted era, its children are listed in the view, covered by its

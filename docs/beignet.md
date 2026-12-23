@@ -1476,15 +1476,21 @@ late settle. No payment takes a held channel, and its payment balances are
 0. Until the settle pass writes a late settle, and while a late
 confirmation is only in the mempool, only the engine's own hold refuses
 this side's updates, splices and the cooperative close over such a
-channel. Splices over a converted channel need a later version: they
-refuse as over a channel with no opening, and over an opening a hold left
-current, with or without a head, with "Funding reorganization is awaiting
-reconciliation"; claims read the era their funding belongs to; the backup
-still carries the opening's locator only, so a wallet restored from it does
-not claim a converted channel's outputs. Once splices over a converted era
-land, that era's splice children are listed, paid and claimed by the era
-they belong to: each converted era keeps its own splice head, and the
-opening's stays as it was. Payments over a converted channel
+channel. Splices over a converted channel work: at its seed, after rounds
+above it, and after an earlier splice of the same era, each over the era's
+own funding, its seed or its adopted child. A held channel refuses them
+with "Funding reorganization is awaiting reconciliation", whether the hold
+is on an opening or on a converted era, with or without a head, and a
+channel whose seed was found to differ refuses them with "Asset conversion
+seed differs from the engine's first round", while a splice of it already
+on chain is still checked and adopted. A splice at a converted channel's
+seed binds the seed's digest, which the host does not see there, and the
+first round above the seed checks it against the digest the engine names
+there. Claims read the era their funding belongs to; the backup still
+carries the opening's locator only, so a wallet restored from it does not
+claim a converted channel's outputs. A converted era's splice children are
+listed, paid and claimed by the era they belong to: each converted era
+keeps its own splice head, and the opening's stays as it was. Payments over a converted channel
 revoke the parent's state. If a reorganisation deeper than the conversion's
 lock depth later undoes its adoption, and an input of its candidate is
 double-spent, the engine opens no exit (its stuck case), and the host shows
@@ -1601,8 +1607,8 @@ authorizations and unsigned transaction once each, the same again if asked
 again. The engine converts a channel only for a host with every conversion
 member, and with the option on this version hands it all fifteen, so the
 engine converts for it (what that turns on is below). The option is regtest
-only, and not for apps yet: splices over a converted channel need a later
-version.
+only, and not for apps yet: a wallet restored from a backup does not yet
+bring back a converted channel.
 
 Over that frozen funding this version also implements the conversion's
 exits: `signConversionExits`, `verifyConversionExits` and
@@ -1832,12 +1838,12 @@ payments, splices and the cooperative close of a channel are refused while
 its conversion holds it quiet or its candidate is released; and the init
 carries bit 463. After an adoption the host's view and listing of the
 channel follow its new type, and payments run over it (see the private
-splice profile above), but splices over the converted channel need a later
-version. The restore also
+splice profile above), and so do splices. The restore also
 takes a store
 holding only the conversion rows an abandon or a revert wrote before the
 service started (above). The option is regtest only, and not for apps yet:
-splices over a converted channel need a later version. Not
+a wallet restored from a backup does not yet bring back a converted
+channel. Not
 covered yet either is how an app's Bitcoin wallet reaches a convertible
 channel: a plain final channel opened just in time, a migration of existing
 wallets, and final wallets on mainnet.
@@ -1913,8 +1919,8 @@ text, and its "Asset conversion host declined the terms" says this
 wallet's reason instead when the decline was this start's. A node whose
 wallet is not of generation 6 converts nothing, and the engine refuses every
 start there ("Asset conversion is not offered by this node"). It is regtest
-only, and not for apps yet: splices over a converted channel need a later
-version.
+only, and not for apps yet: a wallet restored from a backup does not yet
+bring back a converted channel.
 
 ### An invoice paid in parts
 
@@ -2409,7 +2415,8 @@ if (selectedId) {
   pays its own way, a smaller one only where it pays nearly a unit more
   than its units are worth.
 - With `dualFunding.assetConversion` on (regtest only, and not for apps
-  yet: splices over a converted channel need a later version), a started
+  yet: a wallet restored from a backup does not yet bring back a converted
+  channel), a started
   primary also gives conversion quotes (beignet#2151):
   an RFQ quote whose request carries the odd TLV 65,537 with the channel
   and the funding's

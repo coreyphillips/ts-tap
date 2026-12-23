@@ -1,7 +1,9 @@
 import { Transaction } from 'bitcoinjs-lib';
 import { lightning, tapchannelmsg } from 'ts-tap';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
-import { assetEra } from './lightning-asset-era';
+import { spliceEra } from './lightning-asset-era';
+import { seedRequests } from './lightning-conversion-exits';
+import { checkDelayedExit } from './lightning-dual-splice-parent';
 import {
 	bytes,
 	hex,
@@ -39,8 +41,9 @@ import {
 	retainWalletUpdate,
 	updateFingerprint,
 	copyUpdateData,
-	type UpdateReceipt,
-	type SpliceUpdateScope
+	type SeedUpdateReceipt,
+	type SpliceUpdateScope,
+	type UpdateReceipt
 } from './lightning-dual-update';
 import {
 	updateKey,
@@ -64,7 +67,13 @@ const branches = ['parent', 'candidate'] as const;
 function serialLeaf(l: HolderEvidence['toLocal']) {
 	return l && { script: hex(l.script), leafVersion: l.leafVersion };
 }
-function priorExit(r: UpdateReceipt, side: Side): SerializedExit {
+/**
+ * A secured parent's exit as the live exits answer it. A conversion era's
+ * seed view has no HTLC signatures (#2151 T5b4b), so its answer leaves
+ * them absent, which the engine requires of a parent the conversion
+ * created: any value, the empty string included, is refused there.
+ */
+function priorExit(r: SeedUpdateReceipt, side: Side): SerializedExit {
 	const src = side === 'local' ? r.localProofs : r.remoteProofs,
 		c = tapchannelmsg.decodeCommitment(unhex(src));
 	const htlcs = r.ledger.htlcs
@@ -108,7 +117,7 @@ function serialized(e: HolderEvidence): SerializedExit {
 		htlcSignatures: hex(e.htlcSignatures)
 	};
 }
-function previousTemplate(r: UpdateReceipt, side: Side, v: UpdateHolder) {
+function previousTemplate(r: SeedUpdateReceipt, side: Side, v: UpdateHolder) {
 	const exact = Transaction.fromHex(
 		side === 'local' ? r.localCommitment : r.remoteCommitment
 	);
@@ -159,7 +168,10 @@ function context(
 	const ctx = spliceContext(source),
 		v = copyUpdateData(offered),
 		admitted = checkCurrent(store, ctx),
-		parent = loadSecuredSpliceInventory(store, ctx);
+		// checkCurrent read the era's plan above, so a row missing below is
+		// a store fault: refused as one, never read as a value.
+		era = spliceEra(store, ctx.channelId),
+		parent = loadSecuredSpliceInventory(store, ctx, era);
 	if (
 		!v.terms ||
 		v.originalInitiator !== (admitted === 'initiator') ||
@@ -185,12 +197,9 @@ function context(
 		!v.candidate.fundingRoot?.equals(unhex(final.root))
 	)
 		throw Error('Splice holder funding root or secured layout changed');
-	// checkCurrent read the era's plan above, so a row missing here is a
-	// store fault: refused as one, never read as a value.
-	const era = assetEra(store, ctx.channelId),
-		old = era?.local(),
+	const old = era?.local(),
 		ps = era?.participants();
-	if (old === undefined || ps === undefined)
+	if (era === undefined || old === undefined || ps === undefined)
 		throw Error('Missing original asset channel record');
 	const me = old.owner === 'initiator' ? 0 : 1,
 		n = loc.proposal.owner === 'initiator' ? 0 : 1;
@@ -281,6 +290,52 @@ function context(
 			}
 		]
 	};
+	// At a conversion era's seed with no era head the parent is the seed
+	// view (#2151 T5b4b, contract v1.2 section 2), which no part keeps a
+	// template of: both are rebuilt here from the splice's own parent views
+	// by `seedRequests`, which checks each view's keys and delay against the
+	// terms at its point and its outputs against their leafless trees, so a
+	// view of another to_local tree refuses before any share, never passing
+	// on a txid copied from the view itself. Then each stored exit's
+	// delayed keys, which no conversion part can check (none keeps a
+	// holder's revocation key), are checked at the seed's N under the
+	// holder view's revocation key: the only host check of the seed
+	// member's own payouts here, since the live exits never load SG.
+	if (
+		era.kind === 'conversion' &&
+		ctx.stateNumber === era.seed.stateNumber &&
+		parent.outpoint === era.funding()?.outpoint
+	) {
+		const parts = era.seedParts();
+		if (!parts) throw Error('Missing original asset channel record');
+		const rebuilt = seedRequests(
+			parts,
+			{
+				channelId: ctx.channelId,
+				isInitiator: era.isInitiator,
+				isOpener: era.isOpener,
+				stateNumber: String(era.seed.stateNumber)
+			},
+			{
+				finalDigest: v.finalDigest,
+				terms: v.terms,
+				funding: v.parent.funding,
+				local: v.parent.local as UpdateHolder,
+				remote: v.parent.remote as UpdateHolder
+			}
+		);
+		parent.localTemplateTxid = rebuilt.local.tx.getId();
+		parent.remoteTemplateTxid = rebuilt.remote.tx.getId();
+		for (const side of sides)
+			checkDelayedExit(
+				{ proofs: side === 'local' ? parent.localProofs : parent.remoteProofs },
+				ps[side === 'local' ? me : 1 - me].payoutKey,
+				ctx.channelId,
+				String(era.seed.stateNumber),
+				ctx.oldOutpoint,
+				v.parent[side].keys.revocationPubkey
+			);
+	}
 	const prior = {
 		local: previousTemplate(parent, 'local', v.parent.local as UpdateHolder),
 		remote: previousTemplate(parent, 'remote', v.parent.remote as UpdateHolder)
@@ -442,7 +497,7 @@ export async function retainLiveSpliceExits(
 		store,
 		c.scope.prefix + 'retained'
 	).members[0];
-	const branch = (b: Branch, r: UpdateReceipt) => {
+	const branch = (b: Branch, r: SeedUpdateReceipt) => {
 		const view = c.v[b],
 			local = readSpliceRecord<SerializedExit>(
 				store,

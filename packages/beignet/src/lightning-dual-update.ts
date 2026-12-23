@@ -25,7 +25,9 @@ import {
 	conversionSeedDigest,
 	recordSeedMismatch,
 	seedMismatched,
+	seedSpliceDigests,
 	SEED_MISMATCH,
+	storeKeys,
 	storeRows,
 	type ConversionEra
 } from './lightning-asset-era';
@@ -75,6 +77,31 @@ export interface UpdateReceipt {
 	remoteHtlcSignatures: string;
 	ledger: UpdateLedger;
 }
+/**
+ * A parent's secured receipt as a splice reads it (#2151 T5b4b, contract
+ * v1.2 section 2): a round's `UpdateReceipt`, or at a conversion era's
+ * seed the seed view, which only the splice's row 20 returns. The seed
+ * view has no HTLC signatures, which the engine refuses for a parent the
+ * conversion created, and no template txids, which no part keeps: the
+ * live exits set both txids from their rebuild before reading them, and
+ * no other reader of row 20 reads them.
+ */
+export type SeedUpdateReceipt = Omit<
+	UpdateReceipt,
+	| 'localTemplateTxid'
+	| 'remoteTemplateTxid'
+	| 'localHtlcSignatures'
+	| 'remoteHtlcSignatures'
+> &
+	Partial<
+		Pick<
+			UpdateReceipt,
+			| 'localTemplateTxid'
+			| 'remoteTemplateTxid'
+			| 'localHtlcSignatures'
+			| 'remoteHtlcSignatures'
+		>
+	>;
 interface Retained {
 	channelId: string;
 	digest: string;
@@ -173,6 +200,46 @@ function checkSeed(
 	throw Error(SEED_MISMATCH);
 }
 /**
+ * The seed digest the era's splices at its seed bound, checked at its
+ * first round (#2151 T5b4b, contract v1.2 section 3): a splice at a seed
+ * N >= 1 binds the seed's digest unseen (beignet#2279), and the first
+ * round's prior is the digest the engine holds, so each splice receipt of
+ * the era at N with a prior must have bound that one. A difference is a
+ * seed mismatch, kept and reported once as `checkSeed` keeps one, in
+ * whichever call finds it. The receipts are the era's own by the claim
+ * era's walk from their parents (`seedSpliceDigests`), never by their
+ * state alone. Once both ids are known `checkSeed` checks the digest the
+ * round bound, and so the splices' too.
+ */
+function checkSeedSplices(
+	store: lightning.LightningStore,
+	era: ConversionEra,
+	seed: string,
+	report?: (error: unknown) => void
+): void {
+	for (const bound of seedSpliceDigests(
+		storeRows(store),
+		storeKeys(store),
+		era
+	)) {
+		if (bound === seed) continue;
+		if (recordSeedMismatch(store, era, seed, bound))
+			try {
+				report?.(
+					Object.assign(Error(SEED_MISMATCH), {
+						channelId: era.channelId,
+						finalDigest: era.finalDigest,
+						engineDigest: seed,
+						hostDigest: bound
+					})
+				);
+			} catch {
+				// The refusal below stands.
+			}
+		throw Error(SEED_MISMATCH);
+	}
+}
+/**
  * Each member's views of a round. `sponsored`, the host's payments opt-in,
  * lets an HTLC output keep dust only, its claim paid by a wallet coin
  * (`updateRequest`); every member reads the round as the check did.
@@ -224,6 +291,8 @@ function contexts(
 				: !isDigest(r.priorDigest)
 	)
 		throw Error('Missing or unexpected predecessor state digest');
+	if (first && era.kind === 'conversion')
+		checkSeedSplices(store, era, hex(r.priorDigest!), report);
 	return all.map((f, i) => {
 		const m = r.members[i];
 		// The first round's prior is the seed's ledger, which no receipt

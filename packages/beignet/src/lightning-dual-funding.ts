@@ -160,6 +160,14 @@ const sortBySerial = (
 	a: { serialId: bigint },
 	b: { serialId: bigint }
 ): number => (a.serialId < b.serialId ? -1 : a.serialId > b.serialId ? 1 : 0);
+/**
+ * The locators `recoveryOwner` read on the original device for a
+ * conversion era (#2151 T5b4b): each object is the one that read made,
+ * so the import of a confirmed claim takes its conversion flag from the
+ * same read as its locator, and a restored device's locator is never in it.
+ */
+const originalConversionOwners = new WeakSet<DualRecoveryLocator>();
+
 export class DualFundingWallet implements IAuxiliaryDualFunding {
 	readonly version = 1;
 	private readonly payouts: PayoutWallet;
@@ -873,16 +881,20 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		channelId: string,
 		funding?: string
 	): DualRecoveryLocator {
+		let conversion = false;
 		const owner = this.store.transaction((tx) => {
 			const restored =
 				tx.get('tap/channel/v1/restored') !== undefined &&
 				tx.get(dualRecoveryPrefix + channelId);
 			return restored
 				? readDualRecoveryLocator(channelId, restored)
-				: originalDualRecoveryLocator(tx, channelId, funding);
+				: originalDualRecoveryLocator(tx, channelId, funding, (kind) => {
+						conversion = kind === 'conversion';
+					});
 		});
 		if (!owner || owner.walletGeneration !== 5)
 			throw Error('Missing an enrolled terminal payout locator');
+		if (conversion) originalConversionOwners.add(owner);
 		return owner;
 	}
 	/**
@@ -938,12 +950,40 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		} catch {
 			funding = undefined;
 		}
-		return this.payouts.restoreOutputReceipt(
+		return this.restoreOutput(
 			this.recoveryOwner(channelId, funding),
 			parentTxid,
 			outputIndex,
 			payout,
 			receipt
+		);
+	}
+	/**
+	 * The import of a confirmed claim's receipt under `owner` (#2151
+	 * T5b4b, contract v1.2 section 4). On the original device, for a
+	 * conversion era's locator, the descent check takes the conversion
+	 * flag, HP's first-edge rule: the lineage's first edge is the era's
+	 * record edge into the era's own funding, which the locator names, and
+	 * an in-era child's issuance its splice brought in from a wallet coin
+	 * has no history at that funding to answer for it. The flag comes from
+	 * the locator's own read (`recoveryOwner`), so it never names another
+	 * era than the locator, and never a restored device's, which holds the
+	 * backup's opening locator only.
+	 */
+	private restoreOutput(
+		owner: DualRecoveryLocator,
+		parentTxid: string,
+		outputIndex: number,
+		payout: Transaction,
+		receipt: Buffer
+	): Promise<void> {
+		return this.payouts.restoreOutputReceipt(
+			owner,
+			parentTxid,
+			outputIndex,
+			payout,
+			receipt,
+			originalConversionOwners.has(owner)
 		);
 	}
 	/**

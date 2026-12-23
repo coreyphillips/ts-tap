@@ -28,9 +28,19 @@ import {
 	type Side
 } from './lightning-dual-funding-data';
 import type { AssetLightningWallet } from './lightning-service';
-import { loadWalletUpdateReceipt } from './lightning-dual-update';
+import {
+	loadWalletUpdateReceipt,
+	type SeedUpdateReceipt
+} from './lightning-dual-update';
+import { participantBalances, updateKey } from './lightning-dual-update-state';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
-import { assetEra } from './lightning-asset-era';
+import {
+	eraSpliceHead,
+	spliceEra,
+	storeRows,
+	type AssetEra,
+	type ConversionEra
+} from './lightning-asset-era';
 
 export interface WalletSpliceParentView {
 	priorDigest?: Buffer;
@@ -196,26 +206,48 @@ export function spliceContext(
 	originalContexts.set(copy, originalContexts.get(source) ?? source);
 	return copy;
 }
+/**
+ * The current check of every splice member: the attempt not abandoned,
+ * then the era through `spliceEra` (#2151 T5b4b), which reads it once and
+ * runs this check's head rule before its holds and its seed mismatch, so
+ * an opening's texts keep their order; then the era's plan and the
+ * context's state. A conversion era answers as the opening does, with
+ * its own splice head, its plan at generation 5, the engine's seed rule
+ * (no prior digest at a seed of 0, one at N >= 1), and no context below
+ * its seed: the engine refuses one, and a context at state 0 on an era
+ * seeded at N >= 1 would sign the seed's exits at state 0.
+ */
 export function checkCurrent(
 	store: lightning.LightningStore,
 	ctx: WalletSpliceContext
 ): Side {
 	if (spliceEvidence(store, spliceKey(ctx.attempt) + 'abandoned') !== undefined)
 		throw Error('This splice attempt was abandoned');
-	const head = spliceEvidence(store, 'active/' + ctx.channelId)
-		? readSpliceRecord<ActiveSplice>(store, 'active/' + ctx.channelId)
-		: undefined;
+	const era = spliceEra(store, ctx.channelId, {
+		// The era's own splice head: era 0's `active/` row for the opening
+		// (and, as before, with no era), a conversion era's own key, never
+		// era 0's, which on asset, plain, asset still names era 0's child.
+		head: (current) => {
+			const head =
+				current?.kind === 'conversion'
+					? eraSpliceHead(storeRows(store), current)
+					: spliceEvidence(store, 'active/' + ctx.channelId)
+						? readSpliceRecord<ActiveSplice>(store, 'active/' + ctx.channelId)
+						: undefined;
+			if (
+				head &&
+				(head.reconciling ||
+					head.outpoint !== point(ctx.oldOutpoint) ||
+					BigInt(head.stateNumber) > ctx.stateNumber)
+			)
+				throw Error(
+					'Locally adopted funding differs from the current splice parent'
+				);
+		}
+	});
+	const local = era?.local();
 	if (
-		head &&
-		(head.reconciling ||
-			head.outpoint !== point(ctx.oldOutpoint) ||
-			BigInt(head.stateNumber) > ctx.stateNumber)
-	)
-		throw Error(
-			'Locally adopted funding differs from the current splice parent'
-		);
-	const local = assetEra(store, ctx.channelId)?.local();
-	if (
+		!era ||
 		!local ||
 		(local.walletGeneration !== 4 && local.walletGeneration !== 5) ||
 		local.peer !== ctx.peer ||
@@ -229,10 +261,13 @@ export function checkCurrent(
 		typeof ctx.stateNumber !== 'bigint' ||
 		ctx.stateNumber < 0n ||
 		ctx.stateNumber >= 1n << 48n ||
-		(ctx.stateNumber === 0n ? ctx.priorDigest !== undefined : !ctx.priorDigest)
+		(ctx.stateNumber === 0n
+			? ctx.priorDigest !== undefined
+			: !ctx.priorDigest) ||
+		ctx.stateNumber < era.seed.stateNumber
 	)
 		throw Error('Splice parent differs from the current original device state');
-	if (ctx.priorDigest) loadSecuredSpliceInventory(store, ctx);
+	if (ctx.priorDigest) loadSecuredSpliceInventory(store, ctx, era);
 	const live = ctx.currentParent();
 	if (
 		!live &&
@@ -250,12 +285,52 @@ export function checkCurrent(
 		throw Error('Splice parent differs from the current original device state');
 	return local.owner;
 }
+/**
+ * The secured state a splice at `ctx` binds as its parent (row 20). Above
+ * an era's first state, the round's agreement at the context's state and
+ * its receipt for the parent, as always. At a conversion era's seed N >= 1
+ * (#2151 T5b4b, contract v1.2 section 2) no round agreed N:
+ * - with no era head, the parent must be the era's record funding, and
+ *   its receipt is the seed view (`seedUpdateReceipt`);
+ * - with one (an in-era child adopted at the seed), the child's
+ *   replacement receipt, which its live splice kept under the seed digest
+ *   it bound, `update/<ch>/<N>/<ctx.priorDigest>/splice/<head>`. The host
+ *   never saw that digest, so this lookup is its only binding here.
+ * Below a conversion era's seed nothing is secured.
+ */
 export function loadSecuredSpliceInventory(
 	store: lightning.LightningStore,
-	ctx: WalletSpliceContext
-) {
+	ctx: WalletSpliceContext,
+	era: AssetEra | undefined = spliceEra(store, ctx.channelId)
+): SeedUpdateReceipt {
 	if (!ctx.priorDigest || ctx.stateNumber < 1n)
 		throw Error('Missing irrevocable asset update');
+	if (era?.kind === 'conversion' && ctx.stateNumber <= era.seed.stateNumber) {
+		if (ctx.stateNumber < era.seed.stateNumber)
+			throw Error('Unknown secured update');
+		const head = eraSpliceHead(storeRows(store), era);
+		if (!head) return seedUpdateReceipt(era, ctx);
+		const at =
+			updateKey({
+				channelId: ctx.channelId,
+				stateNumber: ctx.stateNumber,
+				digest: ctx.priorDigest
+			}) +
+			'splice/' +
+			head.outpoint;
+		if (
+			head.outpoint !== point(ctx.oldOutpoint) ||
+			spliceEvidence(store, at) === undefined
+		)
+			throw Error('Unknown secured update');
+		return loadWalletUpdateReceipt(
+			store,
+			ctx.channelId,
+			hex(ctx.priorDigest),
+			String(ctx.stateNumber),
+			head.outpoint
+		);
+	}
 	const pointer = spliceEvidence(
 		store,
 		'update/' + ctx.channelId + '/' + ctx.stateNumber + '/agreement'
@@ -268,6 +343,81 @@ export function loadSecuredSpliceInventory(
 		String(ctx.stateNumber),
 		point(ctx.oldOutpoint)
 	);
+}
+/**
+ * A conversion era's seed as a secured parent (#2151 T5b4b, contract v1.2
+ * section 2, the seed view): the record writer's member, which the engine
+ * binds as a splice's parent at the seed, read from the era's `exits`
+ * receipt candidate `b`, each field from its one right source:
+ * - the outpoint, the funding reference, the root, both commitments and
+ *   both proofs, and each holder's point: `b`'s own;
+ * - the funding proofs as every round's receipt keeps them, base64, which
+ *   must be `final`'s bundle, and the depth, which must be the binding's;
+ * - the balances: the local recovery's, which must be the remote's, since
+ *   no HTLC is open at the seed;
+ * - the ledger: the seed's units, no HTLC and each side's next id a
+ *   placeholder, with no `seed` field: the era's first round sets it;
+ * - no template txid: no part keeps one, and the live exits rebuild both
+ *   from the splice's own parent views before they read them;
+ * - no HTLC signatures, absent and never `''`: the seed member's
+ *   commitments are the conversion's transactions, and the engine refuses
+ *   any value for such a parent.
+ * Anything that does not read as the era's own seed refuses.
+ */
+function seedUpdateReceipt(
+	era: ConversionEra,
+	ctx: WalletSpliceContext
+): SeedUpdateReceipt {
+	const b = era.receipt()?.candidate;
+	const funding = era.funding();
+	if (
+		!b ||
+		!funding ||
+		b.fundingTxid + ':' + b.outputIndex !== point(ctx.oldOutpoint) ||
+		funding.outpoint !== point(ctx.oldOutpoint)
+	)
+		throw Error('Unknown secured update');
+	const local = era.local(),
+		pair = era.participants(),
+		part = era.finalProofs();
+	const fundingProofs = bytes(unhex(b.fundingProofs));
+	if (
+		!local ||
+		!pair ||
+		!part ||
+		fundingProofs !== part.proofs ||
+		b.minimumDepth !== era.depth() ||
+		b.localRecovery.localBalanceMsat !== b.remoteRecovery.localBalanceMsat ||
+		b.localRecovery.remoteBalanceMsat !== b.remoteRecovery.remoteBalanceMsat
+	)
+		throw Error('Missing updated holder recovery evidence');
+	const mine = local.owner === 'initiator' ? 0 : 1;
+	return {
+		outpoint: b.fundingTxid + ':' + b.outputIndex,
+		funding: {
+			fundingTxHex: b.funding.fundingTxHex,
+			fundingOutputIndex: b.funding.fundingOutputIndex,
+			localFundingPubkey: b.funding.localFundingPubkey,
+			remoteFundingPubkey: b.funding.remoteFundingPubkey,
+			localFundingKeyIndex: b.funding.localFundingKeyIndex
+		},
+		fundingRoot: b.fundingRoot,
+		fundingProofs,
+		minimumDepth: b.minimumDepth,
+		localCommitment: b.localCommitment,
+		remoteCommitment: b.remoteCommitment,
+		localProofs: b.localProofs,
+		remoteProofs: b.remoteProofs,
+		localPoint: b.localRecovery.point,
+		remotePoint: b.remoteRecovery.point,
+		localBalanceMsat: b.localRecovery.localBalanceMsat,
+		remoteBalanceMsat: b.localRecovery.remoteBalanceMsat,
+		ledger: {
+			balances: participantBalances([pair[mine], pair[1 - mine]]),
+			htlcs: [],
+			next: { local: '0', peer: '0' }
+		}
+	};
 }
 export function localSplice(
 	store: lightning.LightningStore,

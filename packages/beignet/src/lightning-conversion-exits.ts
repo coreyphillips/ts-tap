@@ -529,15 +529,65 @@ export function exitScope(
 	return { ...read, views: v };
 }
 
-/** An attempt's rows as one candidate round at N reads them: the fresh joint and payout keys and the terms' units. */
-const candidateRequests = (
-	s: ExitScope,
-	ctx: IAssetConversionContext
-): ReturnType<typeof updateRequest>[] => {
-	const { views: v, final, pair, terms } = s;
-	const me = ctx.isInitiator ? 0 : 1;
-	const mine: OpeningRole = ctx.isOpener ? 'opener' : 'acceptor';
-	const theirs: OpeningRole = ctx.isOpener ? 'acceptor' : 'opener';
+/**
+ * The parts of a conversion to an asset that its seed's commitments are
+ * built from (#2151 T5b4b, contract v1.2 section 2): `final`, the pair
+ * (initiator first, as the part keeps it), the terms' units, the
+ * binding's lock depth and this side's fresh joint key. A conversion's
+ * scope is one; a converted era gives its own through `seedParts()`.
+ */
+export interface SeedParts {
+	final: Pick<
+		ConversionFinalPart,
+		'transaction' | 'fundingIndex' | 'root' | 'proofs' | 'proofDigest'
+	>;
+	pair: readonly [
+		Pick<ConversionProposal, 'jointKey' | 'payoutKey'>,
+		Pick<ConversionProposal, 'jointKey' | 'payoutKey'>
+	];
+	terms: {
+		firstCommitment: Pick<IAssetConversionTerms['firstCommitment'], 'units'>;
+	};
+	binding: Pick<ConversionBinding, 'minimumDepth'>;
+	local: Pick<ConversionLocalPlan, 'joint'>;
+}
+/** The record's roles and the seed's state: the conversion's context, or a converted era's own. */
+export interface SeedRoles {
+	channelId: string;
+	isInitiator: boolean;
+	isOpener: boolean;
+	/** The parent's state N, decimal: the seed's. */
+	stateNumber: string;
+}
+/** The views the seed's two commitments are rebuilt from: the terms, the funding reference and each holder's. */
+export interface SeedViews {
+	finalDigest: Buffer;
+	terms: UpdateRound['terms'];
+	funding: UpdateRound['members'][number]['funding'];
+	local: UpdateHolder;
+	remote: UpdateHolder;
+}
+
+/**
+ * The seed's two holder requests over `views` (#2151 T5b4b, contract v1.2
+ * section 2, factored out of `candidateRequests`, which calls it with the
+ * conversion's own candidate views, unchanged byte for byte). No part
+ * keeps the conversion's engine views or its template txids, so a splice
+ * at a seed N >= 1 rebuilds its parent's templates here from the splice's
+ * own parent views: `updateRequest` checks each view's keys and delay
+ * against the terms at its point, and each output's script against its
+ * leafless tree, before the view's own transaction is taken as the
+ * template. A view it refuses refuses the splice with its text.
+ */
+export const seedRequests = (
+	parts: SeedParts,
+	roles: SeedRoles,
+	views: SeedViews
+): Record<'local' | 'remote', ReturnType<typeof updateRequest>> => {
+	const { final, pair, terms } = parts;
+	const me = roles.isInitiator ? 0 : 1;
+	const mine: OpeningRole = roles.isOpener ? 'opener' : 'acceptor';
+	const theirs: OpeningRole = roles.isOpener ? 'acceptor' : 'opener';
 	const tx = Transaction.fromBuffer(unbytes(final.transaction));
 	const outpoint = tx.getId() + ':' + final.fundingIndex;
 	const ledger: UpdateLedger = {
@@ -551,7 +601,7 @@ const candidateRequests = (
 	};
 	const funding: FinalOpeningFunding = {
 		fundingIndex: final.fundingIndex,
-		minimumDepth: s.binding.minimumDepth,
+		minimumDepth: parts.binding.minimumDepth,
 		transaction: final.transaction,
 		root: final.root!,
 		proofs: final.proofs,
@@ -561,7 +611,7 @@ const candidateRequests = (
 		outpoint,
 		final: funding,
 		keys: [pair[me].jointKey, pair[1 - me].jointKey],
-		localKey: s.local.joint,
+		localKey: parts.local.joint,
 		payouts: [pair[me].payoutKey!, pair[1 - me].payoutKey!],
 		balances: ledger.balances
 	};
@@ -571,31 +621,54 @@ const candidateRequests = (
 	// candidate's payouts are the revocable ones at N.
 	const round: UpdateRound = {
 		walletGeneration: 5,
-		channelId: ctx.channelId,
-		stateNumber: BigInt(ctx.parent.stateNumber),
-		digest: Buffer.from(v.finalDigest),
-		localIsInitiator: ctx.isInitiator,
+		channelId: roles.channelId,
+		stateNumber: BigInt(roles.stateNumber),
+		digest: Buffer.from(views.finalDigest),
+		localIsInitiator: roles.isInitiator,
 		changes: [],
-		terms: v.terms,
+		terms: views.terms,
 		members: [
 			{
 				outpoint,
 				// The candidate's funding, never the parent's: every digest
 				// names the candidate's outpoint.
-				funding: v.candidate.funding,
+				funding: views.funding,
 				fundingRoot: unhex(final.root!, 32),
 				fundingProofs: unbytes(final.proofs),
-				local: v.candidate.local,
-				remote: v.candidate.remote
+				local: views.local,
+				remote: views.remote
 			}
 		]
 	};
-	const order: ('local' | 'remote')[] = ctx.isInitiator
-		? ['local', 'remote']
-		: ['remote', 'local'];
-	return order.map((side) =>
-		updateRequest(round, round.members[0], side, inventory, ledger)
+	return {
+		local: updateRequest(round, round.members[0], 'local', inventory, ledger),
+		remote: updateRequest(round, round.members[0], 'remote', inventory, ledger)
+	};
+};
+
+/** An attempt's rows as one candidate round at N reads them: the fresh joint and payout keys and the terms' units, in initiator-holder order. */
+const candidateRequests = (
+	s: ExitScope,
+	ctx: IAssetConversionContext
+): ReturnType<typeof updateRequest>[] => {
+	const v = s.views;
+	const { local, remote } = seedRequests(
+		s,
+		{
+			channelId: ctx.channelId,
+			isInitiator: ctx.isInitiator,
+			isOpener: ctx.isOpener,
+			stateNumber: ctx.parent.stateNumber
+		},
+		{
+			finalDigest: v.finalDigest,
+			terms: v.terms,
+			funding: v.candidate.funding,
+			local: v.candidate.local,
+			remote: v.candidate.remote
+		}
 	);
+	return ctx.isInitiator ? [local, remote] : [remote, local];
 };
 
 /** One holder's signatures in a share: by issuance, in digest order. */
