@@ -73,14 +73,34 @@ export const lineageFunding = (
 	return tail && tail.fundingTxid + ':' + tail.fundingOutputIndex;
 };
 
-/** Verify only the exact splice path authorized by the original engine's receipt journal. */
+/**
+ * Verify only the exact splice path authorized by the original engine's
+ * receipt journal. With `conversion` (#2151 T5b4a, contract v1.2 section
+ * 3), `opening` is a conversion era's own funding, from its `final` part,
+ * and the engine's lineage of the era's claims starts with the era's
+ * record edge, from the conversion's parent to that funding: when the
+ * first edge's funding is `opening`, the walk verifies from the second edge
+ * on, every other rule standing. Without it, as for every era 0 claim and
+ * every restore, the lineage starts at `opening`.
+ */
 export async function fundingDescendsFrom(
 	wallet: AssetLightningWallet,
 	funding: asset.OutPoint,
 	opening: string,
-	authenticated: readonly WalletFundingHop[]
+	authenticated: readonly WalletFundingHop[],
+	conversion = false
 ): Promise<boolean> {
-	const lineage = canonicalFundingPath(authenticated);
+	let lineage = canonicalFundingPath(authenticated);
+	// Only the first edge, and only when it ends at the era's own funding:
+	// the record edge spends the conversion's parent, which this side holds
+	// no proof of, and an in-era child's issuance spliced in from a wallet
+	// coin has no history at the era's funding to answer for it.
+	if (
+		conversion &&
+		lineage.length &&
+		lineage[0].fundingTxid + ':' + lineage[0].fundingOutputIndex === opening
+	)
+		lineage = lineage.slice(1);
 	if (!lineage.length) return point(funding) === opening;
 	if (!wallet.chain.getTransaction) return false;
 	const last = lineage[lineage.length - 1];
@@ -171,7 +191,11 @@ export async function fundingDescendsFrom(
 	return true;
 }
 
-/** Authenticate the winning carrier against its chain inclusion and all selected issuance histories. */
+/**
+ * Authenticate the winning carrier against its chain inclusion and all
+ * selected issuance histories. `conversion` is `fundingDescendsFrom`'s,
+ * passed by a conversion era's HTLC claims alone (#2151 T5b4a).
+ */
 export async function confirmedPayoutHistories(
 	wallet: AssetLightningWallet,
 	files: proof.File[],
@@ -180,7 +204,8 @@ export async function confirmedPayoutHistories(
 	depth: number,
 	requireComplete: boolean,
 	opening?: string,
-	lineage: readonly WalletFundingHop[] = []
+	lineage: readonly WalletFundingHop[] = [],
+	conversion = false
 ): Promise<Map<string, proof.File>> {
 	await tapgarden.refreshChainInclusion(wallet.chain, { files }, depth);
 	const units = outputs.reduce((n, out) => n + out.proof.asset.amount, 0n);
@@ -217,7 +242,7 @@ export async function confirmedPayoutHistories(
 		![...histories.values()].some((history) =>
 			descendsFrom(history, opening)
 		) &&
-		!(await fundingDescendsFrom(wallet, funding, opening, lineage))
+		!(await fundingDescendsFrom(wallet, funding, opening, lineage, conversion))
 	)
 		throw Error('Incomplete payout or funding history for this opening');
 	return histories;

@@ -5,6 +5,20 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): the readers of a
+  converted era's own splice children. Once a later version splices a
+  converted era, its children are listed in the view, covered by its
+  payment rounds and claimed by the era they belong to: a claim on a splice
+  candidate follows its receipts' parents to the era's own funding, and a
+  claim at the child's splice state, an HTLC claim whose units the child's
+  splice brought in, and a stuck conversion over an adopted child are
+  answered by that era. Each converted era keeps its own splice head, a new
+  kind of row a later version writes,
+  `dual-splice/v1/era-active/<channelId>/<finalDigest>`; the opening's head
+  stays as it was. On a channel with a conversion to an asset past its
+  final digest, in whatever end it reached, an era 0 splice child whose
+  ancestor receipt does not read is no longer claimed by the opening.
+  Splices over a converted channel still need a later version.
 - Asset Lightning, conversion splice (beignet#2151): payments and HTLC
   claims run over a converted asset channel. Its update rounds are checked
   over the conversion's funding, the first above the conversion's state

@@ -438,7 +438,12 @@ export async function recoverHtlcPayout(
 		1,
 		true,
 		owner.openingOutpoint,
-		ctx.fundingLineage
+		ctx.fundingLineage,
+		// A conversion era's locator names the era's own funding, and the
+		// engine's lineage starts at the conversion's parent: an issuance a
+		// child's splice brought in holds no proof at the era's funding, so
+		// the walk takes the era's own record edge as verified (#2151 T5b4a).
+		conversion
 	);
 	const payoutKey =
 		'dual-opening/payout/' +

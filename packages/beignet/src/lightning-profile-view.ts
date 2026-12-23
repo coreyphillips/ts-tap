@@ -14,6 +14,7 @@ import {
 import { spliceEvidence } from './lightning-dual-splice-store';
 import { loadWalletUpdateReceipt } from './lightning-dual-update';
 import {
+	conversionChildren,
 	enrolledEra,
 	liveFundings,
 	participantBalances,
@@ -255,17 +256,23 @@ const openingFundings = (
 };
 
 /**
- * A conversion era's one funding (#2151 T5b1, contract v1.2 S3): the
- * era's own, from `funding()`, with its seed's units from
- * `participants()`, this side's first. It calls neither `enrolledEra` nor
- * `liveFundings`, so it reads no `active/` splice head and no splice
- * pointer: those are the opening's, which still stand after a conversion
- * of an opening with a splice, and would give an earlier era's funding as
- * this one's root. A conversion era's own splices come in a later version.
- * `initiator` is the opener role, as `local().owner` gives it, and the
- * group is the giver's, the one proposal that names it.
+ * A conversion era's fundings (#2151 T5b1, contract v1.2 S3; #2151 T5b4a,
+ * contract v1.2 section 2): the era's own funding as the base, from
+ * `funding()`, with its seed's units from `participants()`, this side's
+ * first, then the era's own splice children by `conversionChildren`, the
+ * one reader `liveFundings` shares: the root from the era's own splice
+ * head, the pending children and each child's first-state units, its
+ * inventory's. Only the base is built apart, so a conversion era whose
+ * `binding` does not read still lists its seed units. It reads the era's
+ * own head and children, never era 0's `active/` head, which still stands
+ * after a conversion of an opening with a splice and would give an earlier
+ * era's funding as this one's root, and it calls neither `enrolledEra` nor
+ * `liveFundings`. `initiator` is the opener role, as `local().owner` gives
+ * it, and the group is the giver's, the one proposal that names it.
  */
 const conversionFundings = (
+	store: lightning.LightningStore,
+	id: string,
 	era: ConversionEra,
 	view: AssetProfileChannelView
 ): ViewFunding[] => {
@@ -282,13 +289,31 @@ const conversionFundings = (
 	const group = pair[0].group;
 	if (group) view.groupKey = Buffer.from(group, 'hex');
 	const mine = view.initiator ? 0 : 1;
-	return [
-		{
-			outpoint: funding.outpoint,
-			balances: participantBalances([pair[mine], pair[1 - mine]]),
-			satoshis: (): bigint => funding.valueSats
-		}
-	];
+	const base: ViewFunding = {
+		outpoint: funding.outpoint,
+		balances: participantBalances([pair[mine], pair[1 - mine]]),
+		satoshis: (): bigint => funding.valueSats
+	};
+	const { root, children, pending } = conversionChildren(
+		store,
+		id,
+		era,
+		local,
+		funding.outpoint
+	);
+	return [...new Set([root, ...pending])].map((outpoint): ViewFunding => {
+		if (outpoint === base.outpoint) return base;
+		const child = children.get(outpoint);
+		if (!child) throw Error('Missing original asset channel record');
+		return {
+			outpoint,
+			balances: child.balances,
+			satoshis: (): bigint => {
+				const tx = Transaction.fromBuffer(unbytes(child.final.transaction));
+				return BigInt(tx.outs[child.final.fundingIndex].value);
+			}
+		};
+	});
 };
 
 /**
@@ -351,7 +376,7 @@ export const readProfileChannel = (
 		const fundings =
 			current.kind === 'opening'
 				? openingFundings(store, id, current, view)
-				: conversionFundings(current, view);
+				: conversionFundings(store, id, current, view);
 		const head = profileUpdateHead(
 			store,
 			id,

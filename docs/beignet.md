@@ -1481,7 +1481,10 @@ refuse as over a channel with no opening, and over an opening a hold left
 current, with or without a head, with "Funding reorganization is awaiting
 reconciliation"; claims read the era their funding belongs to; the backup
 still carries the opening's locator only, so a wallet restored from it does
-not claim a converted channel's outputs. Payments over a converted channel
+not claim a converted channel's outputs. Once splices over a converted era
+land, that era's splice children are listed, paid and claimed by the era
+they belong to: each converted era keeps its own splice head, and the
+opening's stays as it was. Payments over a converted channel
 revoke the parent's state. If a reorganisation deeper than the conversion's
 lock depth later undoes its adoption, and an input of its candidate is
 double-spent, the engine opens no exit (its stuck case), and the host shows
@@ -1497,10 +1500,11 @@ A converted channel's force-close outputs, and those of its conversion's
 candidate before the lock or never adopted, are claimed by the era their
 funding belongs to, including while the channel is held. The engine names
 the funding a commitment spends in every claim, and the host finds the era
-by it: the opening for the opening's own funding or an era 0 splice's
-candidate, and otherwise the conversion whose candidate output it is, among
-the channel's conversion records in whatever end they reached, never by the
-channel's current era. Each claim then takes that era's payout keys, its
+by it: the opening for the opening's own funding, the conversion whose
+candidate output it is, among the channel's conversion records in whatever
+end they reached, and for a splice candidate the era its receipts' parents
+lead to, the opening's or a conversion's, never by the channel's current
+era. Each claim then takes that era's payout keys, its
 retained exits and its lock depth, and the receipt the engine asks for before
 it publishes a claim is answered by the funding the claim was built for. A
 claim whose funding lineage does not end at the funding it claims is
