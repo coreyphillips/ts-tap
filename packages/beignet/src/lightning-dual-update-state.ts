@@ -9,7 +9,9 @@ import {
 } from './lightning-dual-funding-data';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
+	eraSpliceHead,
 	paymentEra,
+	storeRows,
 	type AssetEra,
 	type ConversionEra,
 	type EraLocal,
@@ -140,7 +142,7 @@ export const participantBalances = (
 	}));
 };
 /**
- * A conversion era's one funding as a round covers it (#2151 T5b3,
+ * A conversion era's base funding as a round covers it (#2151 T5b3,
  * contract v1.2 section 2): the era's own, with its `final` built as the
  * conversion's candidate round built its own (CEX:552-559), so each
  * receipt carries what a claim above the seed compares: the part's output
@@ -148,8 +150,8 @@ export const participantBalances = (
  * lock depth, the candidate with no witnesses, and the era's root. Keys
  * and payouts are the pair's in this side's order, from `participants()`
  * in the channel opener's order, and the balances are the seed's units.
- * It reads no `active/` head and no splice pointer: a conversion era
- * splices only in a later version, and an earlier era's splice rows must
+ * It reads no splice row: the era's own children come from
+ * `conversionChildren` (#2151 T5b4a), and an earlier era's splice rows
  * never become its root. A member that does not read refuses as a missing
  * record.
  */
@@ -179,11 +181,133 @@ function conversionFunding(
 	};
 }
 /**
+ * A conversion era's splice children as a round and the view cover them
+ * (#2151 T5b4a, contract v1.2 section 2), the one reader of them, which
+ * `liveFundings` and the profile view's `conversionFundings` share, so the
+ * view never lists a funding the rounds do not cover, nor misses one they
+ * do. The caller builds the base (the era's own funding) apart; this reads:
+ * - the root: the era's own splice head's outpoint (`eraSpliceHead`), else
+ *   `base`, never era 0's `active/` row, which on asset, plain, asset still
+ *   stands and names era 0's child. A reconciling era head refuses with the
+ *   held text; era 0's head refuses nothing of this era's;
+ * - the narrow reads: each pointer's receipt first, filtered by its parent
+ *   and candidate, and only a receipt of this era (whose parent is the root
+ *   and whose candidate is not, or whose candidate is the root) has its
+ *   `bitcoin-witnesses`, `local`, `inventory`, `final` and `binding` read.
+ *   The eras' fundings are disjoint, so no era 0 receipt passes the filter,
+ *   and a row of era 0 past its receipt never refuses a round of this era;
+ * - the pending children: receipts whose parent is the root, whose
+ *   candidate is not, and whose Bitcoin witnesses are kept, as era 0's;
+ * - each child's fields: its own splice's joint keys
+ *   (`[inv.keys[mi], inv.keys[1 - mi]]`, `mi` this side's splice role) and
+ *   `local.joint`, which a round over the child signs with; the era pair's
+ *   payout keys, `[mine, other]` by the opener role, the only keys a child
+ *   carries over (SX:363); and the inventory's balances by the splice role,
+ *   its first-state units.
+ * `root` is the root's outpoint; `children` holds the root when it is an
+ * adopted child, and each pending child; `pending` the pending children's
+ * outpoints, in key order.
+ */
+export function conversionChildren(
+	store: lightning.LightningStore,
+	channelId: string,
+	era: ConversionEra,
+	local: EraLocal,
+	base: string
+): {
+	root: string;
+	children: Map<string, FundingInventory>;
+	pending: string[];
+} {
+	const head = eraSpliceHead(storeRows(store), era);
+	if (head && head.reconciling)
+		throw Error('Funding reorganization is awaiting reconciliation');
+	const root = head ? head.outpoint : base;
+	const pointers = store.transaction((tx) =>
+		tx
+			.keys(spliceNamespace + 'exits/' + channelId + '/')
+			.map((k) => JSON.parse(tx.get(k)!) as string)
+	);
+	const at = (
+		b: { fundingTxid?: unknown; outputIndex?: unknown } | undefined
+	): string | undefined =>
+		b && typeof b === 'object'
+			? b.fundingTxid + ':' + b.outputIndex
+			: undefined;
+	const children = new Map<string, FundingInventory>();
+	const pending: string[] = [];
+	for (const candidateReference of pointers) {
+		const prefix = spliceKey(unbytes(candidateReference)),
+			receipt = readSpliceRecord<WalletSpliceExitReceipt>(
+				store,
+				prefix + 'exits'
+			);
+		// The receipt alone decides whether the splice is this era's: no
+		// other row of a splice outside it is read.
+		const op = at(receipt.candidate),
+			parent = at(receipt.parent);
+		if (op === undefined || parent === undefined) continue;
+		const isPending =
+			parent === root &&
+			op !== root &&
+			!!spliceEvidence(store, prefix + 'bitcoin-witnesses');
+		if (!isPending && op !== root) continue;
+		const loc = readSpliceRecord<LocalSplice>(store, prefix + 'local');
+		if (receipt.channelId !== channelId || loc.proposal.channelId !== channelId)
+			throw Error('Splice update funding belongs to another channel');
+		const inv = readSpliceRecord<SpliceInventory>(store, prefix + 'inventory');
+		const final = readSpliceRecord<FinalOpeningFunding>(
+			store,
+			prefix + 'final'
+		);
+		const side = loc.proposal.owner,
+			other = side === 'initiator' ? 'acceptor' : 'initiator',
+			mi = side === 'initiator' ? 0 : 1;
+		if (
+			fundingPoint(final) !== op ||
+			final.root !== receipt.candidate.fundingRoot
+		)
+			throw Error('Retained splice funding receipt changed');
+		const binding = readSpliceRecord<{
+			pair: [SpliceProposal, SpliceProposal];
+		}>(store, prefix + 'binding');
+		const changes = binding.pair.flatMap((p) =>
+			p.deltas.map((d) => ({
+				id: d.id,
+				owner: (p.owner === side ? 'local' : 'peer') as Device,
+				delta: d.delta
+			}))
+		);
+		// Only the payout keys are the era's: the child's funding output is
+		// its own splice's joint keys, so its rounds sign with those, and a
+		// child built with the era pair's joint keys would sign for another
+		// output than the one the child's funding pays.
+		const pair = record(era.participants()),
+			mine = local.owner === 'initiator' ? 0 : 1;
+		children.set(op, {
+			outpoint: op,
+			parent: { outpoint: parent, changes },
+			final,
+			keys: [inv.keys[mi], inv.keys[1 - mi]],
+			localKey: loc.joint,
+			payouts: [pair[mine].payoutKey, pair[1 - mine].payoutKey],
+			balances: inv.balances.map((b) => ({
+				id: b.assetId,
+				local: b[side],
+				peer: b[other]
+			}))
+		});
+		if (isPending) pending.push(op);
+	}
+	return { root, children, pending };
+}
+/**
  * The fundings a round of `channelId` covers on this device: the root (the
  * active splice's head or the opening) and each pending candidate of it
  * whose Bitcoin witnesses are kept, root first. A splice not yet witnessed
- * is not among them. This side is the plan's owner. A conversion era's is
- * its one funding (`conversionFunding`).
+ * is not among them. This side is the plan's owner. A conversion era's are
+ * its base (`conversionFunding`) and its own splice children, by
+ * `conversionChildren` (#2151 T5b4a), the root its own head's.
  */
 export function liveFundings(
 	store: lightning.LightningStore,
@@ -192,9 +316,16 @@ export function liveFundings(
 ): { live: string[]; candidates: Map<string, FundingInventory> } {
 	if (era.kind === 'conversion') {
 		const base = conversionFunding(era, local);
+		const { root, children, pending } = conversionChildren(
+			store,
+			channelId,
+			era,
+			local,
+			base.outpoint
+		);
 		return {
-			live: [base.outpoint],
-			candidates: new Map([[base.outpoint, base]])
+			live: [...new Set([root, ...pending])],
+			candidates: new Map([[base.outpoint, base], ...children])
 		};
 	}
 	const pair = record(era.participants()),

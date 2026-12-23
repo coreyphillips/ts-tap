@@ -44,6 +44,7 @@ import {
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import {
 	claimEra,
+	eraChildReceipt,
 	openingAttempt,
 	storeKeys,
 	storeRows,
@@ -134,6 +135,22 @@ export interface FinalOpeningFunding {
 	root: string;
 	proofs: string;
 	proofDigest: string;
+}
+/**
+ * A retained candidate branch as a splice claim matches it (#2151 T5b4a):
+ * an in-era child's receipt or a conversion's `exits`, each keeping its
+ * funding proofs in hex.
+ */
+interface SpliceBranch {
+	fundingTxid: string;
+	outputIndex: number;
+	fundingProofs: string;
+	localProofs: string;
+	remoteProofs: string;
+	localCommitment: string;
+	remoteCommitment: string;
+	localRecovery: { ownedOutputIndex?: number | null };
+	remoteRecovery: { ownedOutputIndex?: number | null };
 }
 const acks = (p: AssetOpenPair<Buffer>): lightning.DualFundingConsent => ({
 	initiator: p[0],
@@ -1091,13 +1108,27 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		});
 	}
 	/**
-	 * (i) A commitment on a conversion's candidate before its lock, or
-	 * never adopted (#2151 T5b2, contract v1.2 section 2, row 12): the
-	 * splice branch's checks over the conversion's `exits` receipt and its
-	 * `binding` depth, never SX's splice loaders, which serve current-era
-	 * splices by digest. Only the candidate generation is a conversion's
-	 * (its parent is the plain branch, or the asset era's own), at the
-	 * conversion's own digest and state.
+	 * A splice branch's claim on a conversion era (#2151 T5b2, contract v1.2
+	 * section 2, row 12; #2151 T5b4a, contract v1.2 section 3), with the
+	 * era's owner and candidate rule, which stay before the dispatch: a
+	 * child's claim whose engine candidate names the other opener role, or
+	 * another opening, is refused there whatever its digest. The digest is
+	 * dispatched before any receipt is read:
+	 * - (a) the conversion's own digest, (i): a commitment on the
+	 *   conversion's candidate before its lock, or never adopted, checked
+	 *   over the conversion's `exits` receipt and its `binding` depth, never
+	 *   SX's splice loaders, at the conversion's own state. Only the
+	 *   candidate generation is a conversion's (its parent is the plain
+	 *   branch, or the asset era's own);
+	 * - (b) (iii), an in-era child at its splice's own state: a receipt of
+	 *   the channel that reads, whose candidate is the claimed funding, which
+	 *   is not the era's record funding. By the claim era's walk that is the
+	 *   receipt the walk started from. Its candidate branch is matched as an
+	 *   era 0 splice's is, with SX's depth, and no conversion `exits` part is
+	 *   read;
+	 * - (c) anything else, the era's record funding included: refused with
+	 *   the match's text, no SX loader called, so a digest that names no
+	 *   receipt keeps the text it always had.
 	 */
 	private recoverCandidate(
 		ctx: IAssetOpeningPayout,
@@ -1116,34 +1147,76 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			era,
 			'Missing original splice payout owner'
 		);
-		const exits = era.receipt(),
-			depth = era.depth();
-		if (!exits || depth === undefined)
-			throw Error('No retained splice commitments');
-		const b = exits.candidate,
-			local = ctx.holder === 'local';
-		if (
-			generation !== 'candidate' ||
-			finalDigest !== era.finalDigest ||
-			stateNumber !== exits.stateNumber ||
-			b.fundingTxid !== fundingTxid ||
-			b.outputIndex !== fundingOutputIndex ||
-			(!ctx.revocation &&
-				(local ? b.localRecovery : b.remoteRecovery).ownedOutputIndex !==
-					ctx.outputIndex) ||
-			(local ? b.localProofs : b.remoteProofs) !== hex(ctx.exitProofs) ||
-			Transaction.fromHex(
-				local ? b.localCommitment : b.remoteCommitment
-			).getId() !== ctx.parent.getId() ||
-			b.fundingProofs !== hex(ctx.fundingProofs)
-		)
+		const local = ctx.holder === 'local';
+		const differs = (): never => {
 			throw Error(
 				'Observed splice payout differs from its retained funding and holder proofs'
 			);
+		};
+		// The match of a retained candidate branch at its receipt's state, as
+		// era 0's splice branch runs it: the funding, the owned output index
+		// unless a revocation, this holder's proofs and commitment, and the
+		// funding proofs in the receipt's own encoding (hex).
+		const matches = (b: SpliceBranch, state: string): boolean =>
+			generation === 'candidate' &&
+			stateNumber === state &&
+			b.fundingTxid === fundingTxid &&
+			b.outputIndex === fundingOutputIndex &&
+			(!!ctx.revocation ||
+				(local ? b.localRecovery : b.remoteRecovery).ownedOutputIndex ===
+					ctx.outputIndex) &&
+			(local ? b.localProofs : b.remoteProofs) === hex(ctx.exitProofs) &&
+			Transaction.fromHex(
+				local ? b.localCommitment : b.remoteCommitment
+			).getId() === ctx.parent.getId() &&
+			b.fundingProofs === hex(ctx.fundingProofs);
+		// (a) The conversion's own digest.
+		if (finalDigest === era.finalDigest) {
+			const exits = era.receipt(),
+				depth = era.depth();
+			if (!exits || depth === undefined)
+				throw Error('No retained splice commitments');
+			if (!matches(exits.candidate, exits.stateNumber)) return differs();
+			return this.payouts.recover(ctx, owner, {
+				fundingTxid,
+				fundingOutputIndex,
+				minimumDepth: depth,
+				proofAttempt: fundingFiles(ctx.fundingProofs).id
+			});
+		}
+		// (b) The walk's roots are the eras' own fundings, so the record
+		// funding is never a child's: tested against it, never against the
+		// era's live funding, which an adopted child is. Only the digest's
+		// pointer and receipt are read, never an SX loader, until it matches.
+		const funding = fundingTxid + ':' + fundingOutputIndex;
+		const child =
+			funding === era.funding()?.outpoint
+				? undefined
+				: eraChildReceipt(
+						storeRows(this.store),
+						storeKeys(this.store),
+						era.channelId,
+						finalDigest,
+						funding
+					);
+		// (c), and a child below the era's seed, which no splice of the era
+		// makes: the walk rules it out, and one comparison keeps it out.
+		if (
+			!child ||
+			!/^(0|[1-9][0-9]*)$/.test(child.stateNumber) ||
+			BigInt(child.stateNumber) < era.seed.stateNumber ||
+			!matches(child.candidate, child.stateNumber)
+		)
+			return differs();
 		return this.payouts.recover(ctx, owner, {
 			fundingTxid,
 			fundingOutputIndex,
-			minimumDepth: depth,
+			minimumDepth: loadWalletSpliceDepth(
+				this.store,
+				era.channelId,
+				finalDigest,
+				'candidate'
+			),
 			proofAttempt: fundingFiles(ctx.fundingProofs).id
 		});
 	}
@@ -1299,7 +1372,8 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			const fundingPoint = fundingTxid + ':' + fundingOutputIndex;
 			// As above: the claimed commitment's era, the opening's for an era
 			// 0 splice's candidate or parent, a conversion's for its candidate
-			// before the lock or never adopted.
+			// before the lock or never adopted, and for its own splice children
+			// (#2151 T5b4a), which the claim era walks back to that era.
 			const era = claimEra(
 				storeRows(this.store),
 				storeKeys(this.store),

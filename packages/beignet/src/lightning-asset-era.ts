@@ -30,6 +30,7 @@ import {
 	type LocalPlan,
 	type Proposal
 } from './lightning-dual-funding-data';
+import type { WalletSpliceExitReceipt } from './lightning-dual-splice-exits';
 import {
 	spliceExitsAt,
 	spliceNamespace,
@@ -63,6 +64,8 @@ const OPENING = 'dual-opening/v1/';
 const POINTER = OPENING + 'channel/';
 /** The splice head of the channel's opening era (`dual-splice/v1/active/`). */
 const ACTIVE = 'dual-splice/v1/active/';
+/** The splice heads of a channel's conversion eras, one each (#2151 T5b4a). */
+const ERA_ACTIVE = 'dual-splice/v1/era-active/';
 /** Every refusal of a head, a record or a part that does not make an era. */
 const UNREADABLE = 'Unreadable asset conversion era';
 /** The current-era sites' refusal of a held era (US:135, SP:210). */
@@ -250,6 +253,14 @@ export interface ConversionEra {
 	receipt(): ConversionEraReceipt | undefined;
 	/** The candidate's lock depth, `binding.minimumDepth` (#2151 T5b2). */
 	depth(): number | undefined;
+	/**
+	 * The era's live funding (#2151 T5b4a): its own splice head's outpoint
+	 * (`eraSpliceHead`) once a splice of the era is adopted, else
+	 * `funding()`'s. A head that does not read throws, and never falls back
+	 * to `funding()`: an era that reads a later head as missing would take
+	 * the funding that splice spent as its live one.
+	 */
+	liveFunding(): string | undefined;
 }
 
 /** A channel's asset era: its opening's, or a conversion's. */
@@ -302,6 +313,64 @@ const getOnly = (rows: EraRows): lightning.LightningStoreTransaction =>
 /** A funding outpoint of a transaction in base64: its display-order txid and output. */
 const outpointOf = (transaction: string, index: number): string =>
 	Transaction.fromBuffer(unbytes(transaction)).getId() + ':' + index;
+
+/**
+ * The key of a conversion era's own splice head (#2151 T5b4a, contract
+ * v1.2 section 1): `dual-splice/v1/era-active/<channelId>/<finalDigest>`,
+ * by the conversion's final digest, while the row's own `finalDigest` is
+ * the adopted splice's. Era 0 keeps `dual-splice/v1/active/<channelId>`,
+ * and no conversion era ever rewrites that row: on asset, plain, asset era
+ * 0's head still stands, and an era that read or wrote it would rebase its
+ * rounds and splices on era 0's child. One key per era, so a head never
+ * names another era's funding, and one builder, so the reader, the tests'
+ * rows and the later writer cannot differ.
+ */
+export const eraSpliceHeadKey = (
+	channelId: string,
+	finalDigest: string
+): string => ERA_ACTIVE + channelId + '/' + finalDigest;
+
+/**
+ * A conversion era's splice head as SA keeps a head
+ * (`JSON.stringify(bytes(pack(...)))`), or undefined when the era has
+ * none. A row that does not read throws, and so does one with no outpoint
+ * or `reconciling` of the shape SA writes: a head this build cannot read
+ * may name a child, and a reader that took the era's own funding in its
+ * place would build rounds and claims on a funding the child spent.
+ */
+const conversionHead = (
+	rows: EraRows,
+	channelId: string,
+	finalDigest: string
+): ActiveSplice | undefined => {
+	const head = kept<ActiveSplice>(
+		rows,
+		eraSpliceHeadKey(channelId, finalDigest)
+	);
+	if (
+		head !== undefined &&
+		(typeof head !== 'object' ||
+			head === null ||
+			typeof head.outpoint !== 'string' ||
+			typeof head.reconciling !== 'boolean')
+	)
+		throw Error(UNREADABLE);
+	return head;
+};
+
+/**
+ * The splice head of `era` (#2151 T5b4a, contract v1.2 section 1): an
+ * opening's `active/<channelId>`, read as before, and a conversion era's
+ * own `eraSpliceHeadKey` row, never era 0's. Undefined when the era has
+ * none; a row that does not read throws.
+ */
+export const eraSpliceHead = (
+	rows: EraRows,
+	era: AssetEra
+): ActiveSplice | undefined =>
+	era.kind === 'opening'
+		? kept<ActiveSplice>(rows, ACTIVE + era.channelId)
+		: conversionHead(rows, era.channelId, era.finalDigest);
 
 /**
  * The attempt of the channel's dual-funded opening, or undefined when it
@@ -364,6 +433,13 @@ export interface ConversionEraExpect {
 	stateNumber?: string;
 	/** The funding, which `final`'s candidate output must be. */
 	funding?: string;
+	/**
+	 * The era's live funding, which `liveFunding()` must be (#2151 T5b4a):
+	 * set only by the stuck head's `previous`, in place of `funding`, since
+	 * a stuck conversion's parent is the era's live funding when it started,
+	 * an adopted child of the era once one is, never `final`'s outpoint then.
+	 */
+	live?: string;
 }
 
 /**
@@ -380,14 +456,16 @@ export interface ConversionEraExpect {
  * - with `expect.stateNumber`, its parent's state must be that seed's;
  * - with `expect.funding`, `final` must read and its candidate output be
  *   that funding: an era's funding is what tells it apart, so it is checked
- *   when the era is made, never left to a member.
+ *   when the era is made, never left to a member;
+ * - with `expect.live` (#2151 T5b4a), its `liveFunding()` must be that
+ *   funding, a head that does not read refused.
  * A head names all four. The stuck head's `previous` names only its digest
- * and index, so its type and funding come from the stuck record's parent,
- * and no state is checked. Every other part reads as undefined when it is
- * missing or does not read, member by member. A claim's era (#2151 T5b2)
- * names all four from the record itself, with no head, and `claimEra`
- * skips an abandoned attempt, whose parts an abandon deletes; a head's
- * attempt is never abandoned (confirm requires it live).
+ * and index, so its type and live funding come from the stuck record's
+ * parent, and no state is checked. Every other part reads as undefined
+ * when it is missing or does not read, member by member. A claim's era
+ * (#2151 T5b2) names all four from the record itself, with no head, and
+ * `claimEra` skips an abandoned attempt, whose parts an abandon deletes; a
+ * head's attempt is never abandoned (confirm requires it live).
  */
 export function conversionEraOf(
 	rows: EraRows,
@@ -470,7 +548,7 @@ export function conversionEraOf(
 			return JSON.parse(raw) as IAssetConversionTerms;
 		})
 	);
-	return {
+	const era: ConversionEra = {
 		kind: 'conversion',
 		index,
 		channelId,
@@ -587,8 +665,25 @@ export function conversionEraOf(
 				const depth = unpack<ConversionBinding>(unbytes(raw)).minimumDepth;
 				return Number.isSafeInteger(depth) ? depth : undefined;
 			})
-		)
+		),
+		// The era's own head, never era 0's `active/` row, and no `readable`
+		// here: a head that does not read throws for every caller, so none
+		// takes `final`'s outpoint while a child may be live.
+		liveFunding: once((): string | undefined => {
+			const head = conversionHead(rows, channelId, expect.finalDigest);
+			return head ? head.outpoint : funding?.outpoint;
+		})
 	};
+	// The stuck head's `previous` names the era by its live funding
+	// (#2151 T5b4a, contract v1.2 section 4): the stuck record's parent is
+	// exactly that funding, the era's head once a child is adopted, else
+	// `final`'s, never either. A head that does not read makes no era.
+	if (
+		expect.live !== undefined &&
+		readable(() => era.liveFunding()) !== expect.live
+	)
+		return no();
+	return era;
 }
 
 /**
@@ -614,9 +709,9 @@ const eraHead = (
  * heads: after a confirm this host missed, the head before it can be of
  * another era than the one the stuck conversion spent. A plain parent
  * gives no era; an asset parent gives the era whose funding is the
- * parent's outpoint: the head's `previous`, else the opening, through the
- * opening's splice head when one stands, since that was the live funding
- * when the conversion started. Anything else does not read.
+ * parent's outpoint: the head's `previous`, else the opening, each through
+ * its own splice head when one stands, since that was the live funding when
+ * the conversion started. Anything else does not read.
  */
 const stuckEra = (
 	rows: EraRows,
@@ -652,6 +747,10 @@ const stuckEra = (
 	// bitcoin leaves an asset era current, which writes no round of its
 	// own, so no real flow reaches a height above it.
 	const ceiling = BigInt(parent.stateNumber);
+	// Record k+1's parent is era k's live funding (SQL:3206-3215): the
+	// previous era's adopted child once one is, else its `final` outpoint,
+	// so the era is matched by `live` alone, never by `funding`, which a
+	// stuck conversion over a child would never name (#2151 T5b4a).
 	if (head.previous)
 		return {
 			...conversionEraOf(
@@ -659,7 +758,7 @@ const stuckEra = (
 				channelId,
 				head.previous.attempt,
 				head.previous.index,
-				{ finalDigest: head.previous.finalDigest, type: 'asset', funding: at }
+				{ finalDigest: head.previous.finalDigest, type: 'asset', live: at }
 			),
 			hold: 'stuck',
 			ceiling
@@ -667,7 +766,7 @@ const stuckEra = (
 	const opening = openingEra(rows, channelId);
 	if (!opening) return no();
 	const live = readable(() => {
-		const active = kept<ActiveSplice>(rows, ACTIVE + channelId);
+		const active = eraSpliceHead(rows, opening);
 		if (active) return active.outpoint;
 		const funding = opening.funding();
 		return funding && outpointOf(funding.transaction, funding.fundingIndex);
@@ -935,32 +1034,108 @@ const finalOutpoint = (raw: string): string => {
 };
 
 /**
+ * A reader of `rows` that tells a storage error apart from a row that does
+ * not read: `skipped` gives undefined for the second and throws the first,
+ * which is no row's content, so a scan that went on past it could miss the
+ * era a claim is on.
+ */
+const reading = (
+	rows: EraRows
+): { read: EraRows; skipped: <T>(run: () => T) => T | undefined } => {
+	let failed: { error: unknown } | undefined;
+	const read: EraRows = (key) => {
+		try {
+			return rows(key);
+		} catch (error) {
+			failed = { error };
+			throw error;
+		}
+	};
+	const skipped = <T>(run: () => T): T | undefined => {
+		try {
+			return run();
+		} catch (error) {
+			if (failed) throw failed.error;
+			return undefined;
+		}
+	};
+	return { read, skipped };
+};
+
+/** A receipt the channel's scan read, by the digest of its pointer. */
+interface ScannedReceipt {
+	digest: string;
+	receipt: WalletSpliceExitReceipt;
+}
+/**
+ * The channel's splice receipts that read, each through its pointer, in key
+ * order, adopted or pending alike: the parse of the splice loaders, over
+ * `read`'s rows, a receipt that does not read skipped. With `only`, the
+ * pointer of that digest alone is read.
+ */
+const channelReceipts = (
+	read: EraRows,
+	skipped: <T>(run: () => T) => T | undefined,
+	keys: EraKeys,
+	channelId: string,
+	only?: string
+): ScannedReceipt[] => {
+	const at = spliceNamespace + 'exits/' + channelId + '/';
+	const out: ScannedReceipt[] = [];
+	for (const key of keys(at)) {
+		if (only !== undefined && key !== at + only) continue;
+		const receipt = skipped(() =>
+			spliceExitsAt(read, channelId, key.slice(at.length))
+		);
+		if (receipt) out.push({ digest: key.slice(at.length), receipt });
+	}
+	return out;
+};
+/** A receipt's candidate outpoint, as step 1 has always matched it. */
+const candidateAt = (receipt: WalletSpliceExitReceipt): string | undefined =>
+	receipt.candidate
+		? receipt.candidate.fundingTxid + ':' + receipt.candidate.outputIndex
+		: undefined;
+/** A receipt's parent outpoint, or undefined with no parent that reads. */
+const parentAt = (receipt: WalletSpliceExitReceipt): string | undefined =>
+	receipt.parent && typeof receipt.parent === 'object'
+		? receipt.parent.fundingTxid + ':' + receipt.parent.outputIndex
+		: undefined;
+
+/**
  * The era a claim on `funding` belongs to (#2151 T5b2, contract v1.2
- * section 1), read through `rows` and `keys`, with the funding the claim's
- * own: the engine names the commitment's spent funding in every claim, and
- * a commitment can spend any era's, the opening's before or after a
- * conversion, or a conversion's candidate before its lock, never adopted,
- * or adopted as the record's funding at the seed. So the era is found by
- * that funding, and never by the current one, which a claim of an earlier
- * era must not take. In this order:
- * 1. The opening, when `funding` is its funding or the candidate of any
- *    splice receipt of the channel, whatever its state: an adopted
- *    splice's, and one still pending with no `active/` head, which a peer
- *    can close on before the lock. Until a conversion era splices, every
- *    such receipt is era 0's.
- * 2. Else the channel's conversion attempt whose `final` candidate output
- *    is `funding`, in any end state: a head's, a reconciling or stuck
- *    one's, a late settle's and one that never confirmed. A candidate
- *    before its lock, and three of those holds, leave no head that names
- *    the attempt, and a stuck head's era is the one before it, so the
+ * section 1; #2151 T5b4a, contract v1.2 section 3), read through `rows`
+ * and `keys`, with the funding the claim's own: the engine names the
+ * commitment's spent funding in every claim, and a commitment can spend
+ * any era's, the opening's before or after a conversion, a conversion's
+ * candidate before its lock, never adopted, or adopted as the record's
+ * funding at the seed, or a splice child of either era. So the era is
+ * found by that funding, and never by the current one, which a claim of an
+ * earlier era must not take. The roots are the eras' own fundings: the
+ * opening's, and the `final` candidate output of each live record of the
+ * channel with a final digest, in any end state (a head's, a reconciling
+ * or stuck one's, a late settle's and one that never confirmed). In this
+ * order:
+ * 1. A root first, before any splice receipt is read: the opening for its
+ *    own funding; a record's era for its `final` outpoint, `undefined` for
+ *    a to-bitcoin record's (the engine claims that branch with its plain
+ *    builder), and "Unreadable asset conversion era" when two live records
+ *    share it (each attempt's keys are fresh, so no writer makes two). A
+ *    candidate before its lock, and three of the holds, leave no head that
+ *    names the attempt, and a stuck head's era is the one before it, so the
  *    `era/` head is never read. An abandoned attempt is skipped: an abandon
  *    deletes its parts, and only one before any funding signature is
- *    abandoned, so no commitment spends its candidate. A to-bitcoin
- *    attempt's candidate is plain and answers undefined: the engine claims
- *    it with its plain builder. Two live attempts on one candidate throw
- *    "Unreadable asset conversion era": each attempt's keys are fresh, so
- *    no writer makes two.
- * 3. Else undefined, each claim site's refusal.
+ *    abandoned, so no commitment spends its candidate.
+ * 2. On a channel with no live record to an asset with a final digest, as
+ *    before any conversion era could splice: the opening, when `funding` is
+ *    the candidate of any splice receipt of the channel that reads, adopted
+ *    or pending, no `parent` read.
+ * 3. On a channel with one, the walk: the one receipt whose candidate is
+ *    `funding`, then the one whose candidate is its parent, and so on, to a
+ *    root, whose era step 1 gives. No receipt, a parent no receipt names or
+ *    with none, a cycle, or more steps than the channel has receipts gives
+ *    `undefined`; two receipts on one candidate throw.
+ * 4. Else undefined, each claim site's refusal.
  *
  * It runs inside the recovery locator's and the backup's transactions,
  * which do not nest, so it reads only through `rows` and `keys`, never a
@@ -980,47 +1155,17 @@ export const claimEra = (
 	channelId: string,
 	funding: string
 ): AssetEra | undefined => {
-	let failed: { error: unknown } | undefined;
-	const read: EraRows = (key) => {
-		try {
-			return rows(key);
-		} catch (error) {
-			failed = { error };
-			throw error;
-		}
-	};
-	// A row that does not read is undefined; a storage error is thrown.
-	const skipped = <T>(run: () => T): T | undefined => {
-		try {
-			return run();
-		} catch (error) {
-			if (failed) throw failed.error;
-			return undefined;
-		}
-	};
+	const { read, skipped } = reading(rows);
 	const opening = openingEra(rows, channelId);
-	if (opening) {
-		// The opening's own funding, matched as every era 0 claim on it was.
-		const own = opening.funding();
-		if (own && outpointOf(own.transaction, own.fundingIndex) === funding)
-			return opening;
-		// Every splice receipt's candidate, adopted or not: the parse of the
-		// splice loaders, over this transaction's rows.
-		const at = spliceNamespace + 'exits/' + channelId + '/';
-		for (const key of keys(at)) {
-			const receipt = skipped(() =>
-				spliceExitsAt(read, channelId, key.slice(at.length))
-			);
-			if (
-				receipt?.candidate &&
-				receipt.candidate.fundingTxid + ':' + receipt.candidate.outputIndex ===
-					funding
-			)
-				return opening;
-		}
-	}
+	// The opening's own funding, matched as every era 0 claim on it was,
+	// before any other row is read.
+	const own = opening?.funding();
+	const openingAt = own && outpointOf(own.transaction, own.fundingIndex);
+	if (opening && openingAt === funding) return opening;
+	// The records' roots, read once a call, whatever the claim: a root
+	// gives its era before any receipt is read, and the walk ends at one.
 	const tx = getOnly(read);
-	const matches: ConversionAttemptRecord[] = [];
+	const records: { record: ConversionAttemptRecord; final?: string }[] = [];
 	for (const key of keys(ATTEMPTS)) {
 		const attempt = key.slice(ATTEMPTS.length);
 		// An attempt's parts live under its record's key and a slash.
@@ -1036,21 +1181,91 @@ export const claimEra = (
 		)
 			continue;
 		const raw = read(conversionPartKey(attempt, 'final'));
-		if (raw !== undefined && skipped(() => finalOutpoint(raw)) === funding)
-			matches.push(record);
+		records.push({
+			record,
+			final: raw === undefined ? undefined : skipped(() => finalOutpoint(raw))
+		});
 	}
-	// Two candidates of one output are no writer's; neither is taken.
-	if (matches.length > 1) throw Error(UNREADABLE);
-	const [record] = matches;
-	if (!record || record.direction !== 'to-asset') return undefined;
-	// The record's own expectation, in every end state: no head is read, so
-	// its index is unknown here and its hold is not this site's.
-	return conversionEraOf(rows, channelId, record.attempt, -1, {
-		finalDigest: record.finalDigest!,
-		type: 'asset',
-		stateNumber: record.parent.stateNumber,
-		funding
-	});
+	// The root at `at` and its era, or undefined when `at` is no root. Two
+	// records on one output are no writer's: neither is taken, and only a
+	// claim or a walk that reaches that output is refused, so a corrupt pair
+	// never refuses another era's claim.
+	const rootAt = (at: string): { era: AssetEra | undefined } | undefined => {
+		if (opening && at === openingAt) return { era: opening };
+		const matches = records.filter((r) => r.final === at);
+		if (!matches.length) return undefined;
+		if (matches.length > 1) throw Error(UNREADABLE);
+		const { record } = matches[0];
+		if (record.direction !== 'to-asset') return { era: undefined };
+		// The record's own expectation, in every end state: no head is read,
+		// so its index is unknown here and its hold is not this site's.
+		return {
+			era: conversionEraOf(rows, channelId, record.attempt, -1, {
+				finalDigest: record.finalDigest!,
+				type: 'asset',
+				stateNumber: record.parent.stateNumber,
+				funding: at
+			})
+		};
+	};
+	// A root first, in both branches below: a claim on an era's own funding
+	// keeps its era whatever the receipts hold.
+	const root = rootAt(funding);
+	if (root) return root.era;
+	// With no conversion to an asset, only era 0 splices: every receipt is
+	// the opening's, so step 1 is the one before any conversion era could
+	// splice, reading no `parent`, and every claim that answered before
+	// answers alike, one whose ancestor receipt does not read included.
+	if (!records.some((r) => r.record.direction === 'to-asset')) {
+		if (!opening) return undefined;
+		return channelReceipts(read, skipped, keys, channelId).some(
+			({ receipt }) => candidateAt(receipt) === funding
+		)
+			? opening
+			: undefined;
+	}
+	// With one, a candidate is the era its receipts' parents lead to, which
+	// may be the opening's or a conversion's: the eras' fundings are
+	// disjoint, so a readable chain reaches its own era's root and no other.
+	// Exactly one receipt per candidate: no writer retains a candidate under
+	// two digests (the engine refuses it), so two are no writer's and
+	// neither is followed. A chain that breaks gives no era, never the
+	// opening's: on a converted channel the opening is one era of several.
+	const receipts = channelReceipts(read, skipped, keys, channelId);
+	const seen = new Set<string>();
+	let at = funding;
+	for (let step = 0; step <= receipts.length && !seen.has(at); step++) {
+		seen.add(at);
+		const named = receipts.filter(({ receipt }) => candidateAt(receipt) === at);
+		if (!named.length) return undefined;
+		if (named.length > 1) throw Error(UNREADABLE);
+		const parent = parentAt(named[0].receipt);
+		if (parent === undefined) return undefined;
+		const found = rootAt(parent);
+		if (found) return found.era;
+		at = parent;
+	}
+	return undefined;
+};
+
+/**
+ * The receipt `finalDigest` names on `channelId` when it reads and its
+ * candidate is `funding` (#2151 T5b4a, contract v1.2 section 3, shape
+ * (iii)(b)): read through `rows` as the claim era's walk reads it, a
+ * receipt that does not read skipped as the walk skips it, and a storage
+ * error thrown. Undefined otherwise. Only that digest's pointer is read.
+ */
+export const eraChildReceipt = (
+	rows: EraRows,
+	keys: EraKeys,
+	channelId: string,
+	finalDigest: string,
+	funding: string
+): WalletSpliceExitReceipt | undefined => {
+	const { read, skipped } = reading(rows);
+	return channelReceipts(read, skipped, keys, channelId, finalDigest).find(
+		({ receipt }) => candidateAt(receipt) === funding
+	)?.receipt;
 };
 
 /**
