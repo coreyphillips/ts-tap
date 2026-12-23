@@ -2974,6 +2974,39 @@ describe('a restored wallet claims a converted channel by era (#2151 T7a)', func
 					).to.deep.equal([[row, false]]);
 			}
 		});
+
+		it("on asset, plain, asset restored, an opening row that does not read throws its reader's text at every claim of the channel, era 2's on its own row included, so the candidate rule's opening check is never skipped", async () => {
+			const { era } = await apa();
+			const s = taker(era);
+			const backup = assetLightningBackup(s.store);
+			const h = restoredOf(s, backup, 'a corrupt opening row');
+			// A store fault after the restore, which refuses such a row: the pick
+			// throws rather than skip the row the candidate rule binds (S4, S8).
+			h.store.transaction((tx) => tx.put(backup.rows[0].key, '{}'));
+			const seed = seedClaim(era, s, 'seed', 'local', false);
+			await published(era, s, seed.parent);
+			const { update: _update, ...rest } = seed;
+			const claims: [string, IAssetOpeningPayout][] = [
+				['era 2 at its seed, on its own row', seed],
+				['era 0 at the opening funding', { ...rest, fundingLineage: [] }]
+			];
+			for (const [name, ctx] of claims)
+				expect(
+					await outcome(() => h.wallet.recoverOutput(ctx)),
+					name
+				).to.deep.equal(throws('Invalid dual funding recovery locator'));
+			expect(
+				syncOutcome(() =>
+					h.wallet.outputRecoveryReceipt(
+						s.channelId,
+						seed.parent.getId(),
+						seed.outputIndex,
+						seed.parent
+					)
+				),
+				'the gate'
+			).to.deep.equal(throws('Invalid dual funding recovery locator'));
+		});
 	});
 
 	describe('RC4: the flag', () => {

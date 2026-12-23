@@ -18,14 +18,16 @@ published yet; both packages are at 0.0.1 and marked private.
   store restored with any payout row, a channel opened plain and converted
   included, opens and converts nothing ("A restored payout wallet cannot
   convert a channel"), and refuses that channel's splice funding and the
-  conversion's verify and confirm. An earlier build refuses a version 2
-  backup ("this is not a backup of asset channels"), and its backup of a
-  store restored from one drops the era rows: do not back up with an
-  earlier build. A build before this one, run over a store restored from a
-  version 2 backup, does not see its conversion rows. It claims nothing of
-  a converted era, and on a channel opened plain it does not treat the
-  store as restored, so it would open and convert there. Do not run an
-  earlier build over such a store.
+  conversion's verify and confirm. Apps still wait: a wallet restored from
+  a backup does not yet bring home the outputs a conversion gave a
+  primary. An earlier build refuses a version 2 backup ("this is not a
+  backup of asset channels"), and its backup of a store restored from one
+  drops the era rows: do not back up with an earlier build. A build before
+  this one, run over a store restored from a version 2 backup, does not
+  see its conversion rows. It claims nothing of a converted era, and on a
+  channel opened plain it does not treat the store as restored, so it
+  would open and convert there. Do not run an earlier build over such a
+  store.
 - Asset Lightning, conversion splice (beignet#2151): a converted asset
   channel converts back to bitcoin, at its seed, after rounds above it and
   after a splice of the same era: its quote, start and terms read the

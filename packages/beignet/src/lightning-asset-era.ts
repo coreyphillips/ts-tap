@@ -1466,11 +1466,11 @@ export const seedSpliceDigests = (
 };
 
 /**
- * The era of the backup's locator of a channel (#2151 T5b2): the
+ * The era of the backup's opening locator of a channel (#2151 T5b2): the
  * opening's, from its pointer alone, whatever era is current, as before
- * claims found their era by funding. A conversion era's locators and
- * parts in the backup are a later version's, so a wallet restored from it
- * does not claim a converted channel's outputs.
+ * claims found their era by funding. A conversion era's locator is a row
+ * of its own (#2151 T7a), projected from `conversionRoots`, never from
+ * this; the conversion's parts are in no backup.
  */
 export const backupEra = (
 	rows: EraRows,

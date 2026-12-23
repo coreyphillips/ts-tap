@@ -1805,7 +1805,13 @@ const childClaim = (
 /** What `PayoutWallet.restoreOutputReceipt` was handed: the locator's funding and the conversion flag, by call. */
 const restores: { openingOutpoint: string; conversion: unknown }[] = [];
 const restoreOf = PayoutWallet.prototype.restoreOutputReceipt;
-before(() => {
+/**
+ * The spy on `restoreOutputReceipt`, installed by SP6's own hooks, never at
+ * the root: a root hook spans every file in the process, and another file
+ * that puts the prototype back after its own spy would remove this one for
+ * the rest of the run (#2151 T7a, the restore file run before this one).
+ */
+const spyRestores = (): void => {
 	PayoutWallet.prototype.restoreOutputReceipt = function (
 		this: PayoutWallet,
 		...args: Parameters<PayoutWallet['restoreOutputReceipt']>
@@ -1816,10 +1822,10 @@ before(() => {
 		});
 		return restoreOf.apply(this, args);
 	};
-});
-after(() => {
+};
+const unspyRestores = (): void => {
 	PayoutWallet.prototype.restoreOutputReceipt = restoreOf;
-});
+};
 /**
  * A real claim `ctx` of seat `s`: its commitment published on the era's
  * chain, the claim built and signed by the host, answered by the host's
@@ -1948,6 +1954,8 @@ describe("SP6: T5b4a's readers over the children of real splices (#2151 T5b4b)",
 	before(function () {
 		if (!revocable()) return this.skip();
 	});
+	before(spyRestores);
+	after(unspyRestores);
 
 	it("the ledger, the view and the walk over a real child: pending, its fields from its own splice's rows, then adopted as the era's root, in both role worlds", async () => {
 		for (const w of [1, 2] as const) {
@@ -2160,8 +2168,9 @@ describe("SP6: T5b4a's readers over the children of real splices (#2151 T5b4b)",
 			// receipt whose lineage names the era's funding takes the flag.
 			const x = partsOf(rowsOf(s.store), s.attempt);
 			const finalDigest = conversionOf(s).finalDigest;
+			// The restored rows alone, none of the device's own records: only
+			// the restored path answers (red on a build that reads no era row).
 			const withRow = copyOf(s, {
-				...rowsOf(s.store),
 				'tap/channel/v1/restored': '{}',
 				['tap/recovery/v1/conversion-locator/' +
 				s.channelId +
