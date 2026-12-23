@@ -1153,6 +1153,85 @@ export interface IAssetConversionPlan {
 	): Promise<IAssetConversionFunding>;
 }
 /**
+ * The channel state a cooperative close pays out (#202 TC2): the engine's
+ * close types, as `channel/asset-close-provider` of its 0.47.4 declares
+ * them. Pairs are in the channel opener's order.
+ */
+export interface IAssetCloseParent {
+	/** The live funding output, its txid in internal byte order. */
+	oldOutpoint: { hash: Buffer; index: number };
+	stateNumber: bigint;
+	/** None at state 0. */
+	priorDigest?: Buffer;
+}
+export interface IAssetCloseContext extends IAssetCloseParent {
+	channelId: string;
+	peer: string;
+	/** 32 bytes, the same on both sides, bound to the opener's fresh nonce. */
+	attempt: Buffer;
+	/** This side opened the channel. */
+	isInitiator: boolean;
+	walletGeneration: 5;
+	/** The device's state now, or nothing once the close cannot go on. */
+	currentParent(): IAssetCloseParent | undefined;
+}
+/** The engine's facts of a close. */
+export interface IAssetCloseBitcoin {
+	fundingKeys: AssetOpenPair<Buffer>;
+	fundingRoot: Buffer;
+	fundingSats: bigint;
+	/** Whole satoshis of each side's balance, before the fee. */
+	balances: AssetOpenPair<bigint>;
+	/** Each side's `shutdown` script. */
+	scripts: AssetOpenPair<Buffer>;
+	feeratePerKw: number;
+}
+/** One output of the closing transaction, in transaction order. */
+export interface IAssetCloseOutput {
+	owner: 'initiator' | 'acceptor';
+	kind: 'asset' | 'bitcoin';
+	valueSats: bigint;
+	/** 32 bytes. */
+	descriptorHash: Buffer;
+	/** Empty for `bitcoin`. */
+	units: readonly { assetId: string; units: bigint }[];
+}
+export interface IAssetCloseDescription {
+	outputs: readonly IAssetCloseOutput[];
+	/** The units of each holder at the state, from this host's own ledger. */
+	parentUnits: readonly {
+		assetId: string;
+		initiator: bigint;
+		acceptor: bigint;
+	}[];
+}
+export interface IAssetCloseFinal {
+	layoutDigest: Buffer;
+	/** Unsigned. */
+	transaction: Buffer;
+	/** 32 bytes, equal on both sides. */
+	proofDigest: Buffer;
+}
+export interface IAssetClosePlan {
+	/** 32 bytes. */
+	digest: Buffer;
+	consent(): Promise<Buffer>;
+	authorize(consents: AssetOpenPair<Buffer>): Promise<Buffer>;
+	finalize(
+		consents: AssetOpenPair<Buffer>,
+		authorizations: AssetOpenPair<Buffer>
+	): Promise<IAssetCloseFinal>;
+}
+export interface IAssetCloseReceipt {
+	channelId: string;
+	peer: string;
+	attempt: Buffer;
+	/** Lowercase hex. */
+	finalDigest: string;
+	/** Display order. */
+	txid: string;
+}
+/**
  * A funding output as a conversion's exit views name it (#2151 T3a): its
  * transaction, its index and this side's view of its two keys.
  */
