@@ -10,3 +10,4 @@ export * from './funding';
 export * from './funding-wallet';
 export * from './dual-funding';
 export * from './dual-funding-conversion';
+export * from './dual-funding-close';

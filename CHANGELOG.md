@@ -5,6 +5,10 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: the core can build a cooperative close of a jointly funded
+  asset channel, which pays each holder its own units and each side its
+  bitcoin with no funding output left (`prepareChannelClose`,
+  `completeChannelClose`). Nothing uses it yet.
 - Asset Lightning, conversion splice (beignet#2151): a wallet restored from
   a backup claims a converted channel's force-close outputs. The backup
   carries one row for each asset era of a converted channel, under
