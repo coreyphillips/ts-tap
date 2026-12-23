@@ -821,7 +821,13 @@ export const ATTEMPTS = [
 	// Room for the third, lightning-conversion-restore.test.ts (#2151 T7a):
 	// bytes no test file names, none a splice tag (3 + 3k) and none in the
 	// second conversions' 0xc0 to 0xdf.
-	0x01, 0x02, 0x04, 0x05, 0x07, 0x08
+	0x01, 0x02, 0x04, 0x05, 0x07, 0x08,
+	// Room for the owned outputs' file beside the close file (#2151 T7b): with
+	// both, the five files that stage here take 112 in one process on 0.47.4.
+	// Bytes no test file uses as an attempt, none a splice tag (3 + 3k) and
+	// none in the second conversions' 0xc0 to 0xdf. A file that adds worlds
+	// here must add room too.
+	0x0a, 0x0b, 0x0d, 0x0e, 0xac, 0xb0, 0xfe
 ];
 export let attempts = 0;
 export let tags = 0;
