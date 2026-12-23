@@ -5,6 +5,20 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): a converted asset
+  channel converts back to bitcoin, at its seed, after rounds above it and
+  after a splice of the same era: its quote, start and terms read the
+  converted era's ledger, and the conversion's parent is the era's own
+  funding at the era's state, its seed or an adopted child. A held channel
+  refuses the conversion with "Funding reorganization is awaiting
+  reconciliation"; the refusal of every converted channel's conversion to
+  bitcoin is gone, its text with it. A conversion at a converted channel's
+  seed binds the engine's digest of the seed unseen, its next HTLC ids
+  unchecked by the host (beignet#2279). A channel converted to bitcoin
+  converting to an asset again is supported. A build before this one
+  refuses to convert a converted channel to bitcoin; it reads and claims
+  such a channel, once converted, as this one does. This writes no new kind
+  of row.
 - Asset Lightning, conversion splice (beignet#2151): splices over a
   converted asset channel. Each splice member reads the channel's converted
   era, at its seed, after rounds above it and after an earlier splice of

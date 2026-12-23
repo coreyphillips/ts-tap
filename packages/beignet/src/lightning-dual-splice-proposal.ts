@@ -39,7 +39,8 @@ import {
 	spliceEra,
 	storeRows,
 	type AssetEra,
-	type ConversionEra
+	type ConversionEra,
+	type ConversionEraReceipt
 } from './lightning-asset-era';
 
 export interface WalletSpliceParentView {
@@ -362,35 +363,18 @@ export function loadSecuredSpliceInventory(
  * - no HTLC signatures, absent and never `''`: the seed member's
  *   commitments are the conversion's transactions, and the engine refuses
  *   any value for such a parent.
- * Anything that does not read as the era's own seed refuses.
+ * Anything that does not read as the era's own seed refuses: `b`'s own
+ * checks are `seedMember`'s, which a conversion of the era to bitcoin at
+ * its seed runs too (#2151 T5b4c).
  */
 function seedUpdateReceipt(
 	era: ConversionEra,
 	ctx: WalletSpliceContext
 ): SeedUpdateReceipt {
-	const b = era.receipt()?.candidate;
-	const funding = era.funding();
-	if (
-		!b ||
-		!funding ||
-		b.fundingTxid + ':' + b.outputIndex !== point(ctx.oldOutpoint) ||
-		funding.outpoint !== point(ctx.oldOutpoint)
-	)
-		throw Error('Unknown secured update');
+	const { b, fundingProofs } = seedMember(era, point(ctx.oldOutpoint));
 	const local = era.local(),
-		pair = era.participants(),
-		part = era.finalProofs();
-	const fundingProofs = bytes(unhex(b.fundingProofs));
-	if (
-		!local ||
-		!pair ||
-		!part ||
-		fundingProofs !== part.proofs ||
-		b.minimumDepth !== era.depth() ||
-		b.localRecovery.localBalanceMsat !== b.remoteRecovery.localBalanceMsat ||
-		b.localRecovery.remoteBalanceMsat !== b.remoteRecovery.remoteBalanceMsat
-	)
-		throw Error('Missing updated holder recovery evidence');
+		pair = era.participants();
+	if (!local || !pair) throw Error('Missing updated holder recovery evidence');
 	const mine = local.owner === 'initiator' ? 0 : 1;
 	return {
 		outpoint: b.fundingTxid + ':' + b.outputIndex,
@@ -418,6 +402,48 @@ function seedUpdateReceipt(
 			next: { local: '0', peer: '0' }
 		}
 	};
+}
+/**
+ * A conversion era's record member at its seed, `b = era.receipt().candidate`,
+ * checked before any reader takes a field of it (#2151 T5b4c, contract v1.2
+ * section 3): the seed view of a splice at the seed, and the seed source of
+ * a conversion of the era to bitcoin, through this one helper, so the two
+ * never check it apart. `b` is the member the engine binds, but the host
+ * reads it from its own `exits` receipt, so each field the readers take is
+ * tied to the part it must agree with:
+ * - its outpoint and the era's funding are `outpoint`, the context's parent
+ *   ("Unknown secured update": the context names no seed this era holds);
+ * - its funding proofs, decoded from hex, are `final`'s bundle in base64, as
+ *   every round's receipt keeps them, its depth is the binding's, and its
+ *   two recoveries' balances are each other's, since no HTLC is open at the
+ *   seed ("Missing updated holder recovery evidence").
+ * The texts and their order are the seed view's, unchanged. Gives `b` and
+ * its funding proofs in base64.
+ */
+export function seedMember(
+	era: ConversionEra,
+	outpoint: string
+): { b: ConversionEraReceipt['candidate']; fundingProofs: string } {
+	const b = era.receipt()?.candidate;
+	const funding = era.funding();
+	if (
+		!b ||
+		!funding ||
+		b.fundingTxid + ':' + b.outputIndex !== outpoint ||
+		funding.outpoint !== outpoint
+	)
+		throw Error('Unknown secured update');
+	const part = era.finalProofs();
+	const fundingProofs = bytes(unhex(b.fundingProofs));
+	if (
+		!part ||
+		fundingProofs !== part.proofs ||
+		b.minimumDepth !== era.depth() ||
+		b.localRecovery.localBalanceMsat !== b.remoteRecovery.localBalanceMsat ||
+		b.localRecovery.remoteBalanceMsat !== b.remoteRecovery.remoteBalanceMsat
+	)
+		throw Error('Missing updated holder recovery evidence');
+	return { b, fundingProofs };
 }
 export function localSplice(
 	store: lightning.LightningStore,

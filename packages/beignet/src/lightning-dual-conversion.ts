@@ -9,7 +9,6 @@ import {
 	WalletErrorCode,
 	type asset
 } from 'ts-tap';
-import { openingEra, storeRows } from './lightning-asset-era';
 import {
 	CONVERSION_EXIT_TEXTS,
 	EXIT_STATES,
@@ -95,7 +94,6 @@ import {
 import {
 	conversionAttemptKey,
 	conversionCancelReservation,
-	conversionEraKey,
 	conversionJson,
 	conversionLocalKey,
 	conversionNamespace,
@@ -135,7 +133,7 @@ import type {
 	IConversionStatus
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
-import { profileChannelView } from './lightning-profile-view';
+import { profileRead } from './lightning-profile-view';
 import type { AssetLightningWallet } from './lightning-service';
 
 /**
@@ -1479,30 +1477,29 @@ export class DualConversionHost {
 	}
 
 	/**
-	 * This side's ledger of `channelId` and whether it was converted, for a
-	 * to-bitcoin build. The ledger is the opening's (`openingEra`), never
-	 * the `era/` head's (#2151 T5b1, contract v1.2 M4): every reader of it
-	 * is a to-bitcoin path, which refuses a converted channel by
-	 * `converted` once the view reads, so the current era's ledger would
-	 * gain nothing yet. A head that does not read would make the view
-	 * unreadable, and a converted channel's view would read, and both would
-	 * change the refusal its guards give before `converted`.
+	 * This side's ledger of `channelId` for a to-bitcoin build, and its
+	 * era's seed (#2151 T5b4c, contract v1.2 section 1): the current era's,
+	 * an opening's or a conversion's, read once with its own hold and any
+	 * no head names, never the opening's of a converted channel. The current
+	 * era's ledger is the one its units are in: a converted channel converts
+	 * to bitcoin from its era's funding, at its era's state, and the
+	 * opening's ledger was spent by the conversion that made the era. A held
+	 * view reads `held`, which every to-bitcoin reader refuses; one whose
+	 * seed differs from the engine's, or whose `era/` head does not read,
+	 * reads unreadable. The seed is from the same read as the view, `0n` for
+	 * an opening or with no era: with no round past it, the ledger is at the
+	 * seed's state.
 	 */
 	conversionLedger(channelId: string): ConversionLedger {
 		const id = Buffer.from(channelId, 'hex');
 		const info = this.linked?.node()?.getAuxiliaryChannelInfo(id);
-		return {
-			view: profileChannelView(
-				this.store,
-				id,
-				info?.kind === 'profile' ? info.htlcs : [],
-				this.onError,
-				() => openingEra(storeRows(this.store), channelId)
-			),
-			converted: this.store.transaction(
-				(tx) => tx.get(conversionEraKey(channelId)) !== undefined
-			)
-		};
+		const { read, era } = profileRead(
+			this.store,
+			id,
+			info?.kind === 'profile' ? info.htlcs : [],
+			this.onError
+		);
+		return { view: read?.view, seed: era?.seed.stateNumber ?? 0n };
 	}
 
 	/** The wallet's asset records; `NotReady` while no wallet is attached. */
