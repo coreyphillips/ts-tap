@@ -5,6 +5,7 @@ import * as eras from '../src/lightning-asset-era';
 import { assetLightningBackup } from '../src/lightning-backup';
 import { loadConversionParent } from '../src/lightning-conversion-plan';
 import {
+	conversionStatus,
 	quoteConversion,
 	startConversion,
 	type ConversionStartContext
@@ -49,6 +50,7 @@ import {
 import {
 	activeOf,
 	apaWorld,
+	attemptKey,
 	contextOf,
 	copyJson,
 	corruptSeed,
@@ -753,6 +755,58 @@ describe('the second conversion (#2151 T5b4c)', function () {
 				),
 				'unreadable'
 			).to.deep.equal(allRefuse(X.ledger, X.noLedger));
+		});
+
+		it("the estimate: a record an earlier build wrote to bitcoin, which kept no taker's units, shows its trade from the current era's ledger at the seed, and none while the channel is held", async () => {
+			const era = await world(2, '4');
+			const w = await secondWorld(era, seedOf(era));
+			const t = taker(era);
+			const attempt = hex(w.attempt);
+			// The record as an earlier build wrote it: no taker's units.
+			const earlier = (rows: Rows): Rows =>
+				edited(rows, attemptKey(attempt), (r) => {
+					const { takerUnits: _units, ...rest } = r;
+					return rest;
+				});
+			const trade = async (rows: Rows): Promise<unknown> => {
+				const { host, book, store, node } = await hostOver(era, t, rows);
+				const listed = node.listChannels()[0] as unknown as Record<
+					string,
+					unknown
+				>;
+				const c: ConversionStartContext = {
+					node: {
+						...node,
+						listChannels: (): unknown[] => [
+							{
+								...listed,
+								conversion: {
+									state: 'pending',
+									attempt,
+									direction: 'to-bitcoin'
+								}
+							}
+						]
+					} as unknown as IAssetNode,
+					store,
+					payments: {
+						quotes: book,
+						askConversionQuote: async (): Promise<never> => {
+							throw Error('no ask');
+						}
+					} as unknown as ConversionStartContext['payments'],
+					conversions: host,
+					now: () => NOW,
+					connected: () => true
+				};
+				return conversionStatus(c, Buffer.from(t.channelId, 'hex'))?.host?.trade
+					?.units;
+			};
+			expect(await trade(earlier(rowsOf(t.store)))).to.equal(
+				seedUnits(era).taken
+			);
+			for (const h of heldRows(era))
+				expect(await trade(earlier(h.rows(t))), h.name).to.equal(undefined);
 		});
 	});
 
