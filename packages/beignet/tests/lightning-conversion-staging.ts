@@ -311,6 +311,14 @@ export const staged = async (o: {
 	 * candidate mined on `env`, the chain the era's histories are on.
 	 */
 	converted?: ConvertedParent & { env: Chain };
+	/**
+	 * Called with the world at two steps (#2151 T7b), for a copy of what a
+	 * device holds there: `'verified'` once both hosts verified the terms,
+	 * before the proposals and so before the giver's reservation, and
+	 * `'prepared'` once both plans are finalized, before the exits and so
+	 * before the final digest.
+	 */
+	at?: (step: 'verified' | 'prepared', w: World) => void | Promise<void>;
 }): Promise<Staged> => {
 	const takerRole = o.takerRole ?? 'opener';
 	const w = await conversionWorld({
@@ -329,7 +337,9 @@ export const staged = async (o: {
 		...(o.toAsset &&
 			o.change === false && { facts: { balanceMsat: ALL_UNITS } })
 	});
+	await o.at?.('verified', w);
 	const f = await finalized(w);
+	await o.at?.('prepared', w);
 	const shares: [Buffer, Buffer] = [
 		await w.initiator.host.signConversionExits(
 			ctxOf(w.initiator),

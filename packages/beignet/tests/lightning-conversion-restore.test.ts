@@ -132,6 +132,7 @@ import {
 	staged,
 	type Party
 } from './lightning-conversion-staging';
+import { ownedRowsOf } from './lightning-conversion-owned-row';
 import {
 	conversionWorld,
 	exactOf,
@@ -1547,16 +1548,19 @@ describe('a restored wallet claims a converted channel by era (#2151 T7a)', func
 	after(unspy);
 
 	describe('RB1: the format', () => {
-		it('the projection is one row per to-asset era root, row for row with claimEra over each world at a seed of 0 and of 4, a channel opened plain, and on asset, plain, asset era 2 only; an asset opening converted to bitcoin backs up as version 1 with its opening row alone', async () => {
+		it("the projection is one row per to-asset era root, row for row with claimEra over each world at a seed of 0 and of 4, a channel opened plain, and on asset, plain, asset era 2 only, each giver's owned row after the era rows (#2151 T7b); an asset opening converted to bitcoin backs up as version 1 with its opening row alone at the taker, and at the giver as version 2 with its withdrawal row", async () => {
 			for (const [w, N] of WORLDS) {
 				const era = await eraX(w, N);
 				for (const s of era.seats) {
 					const rows = rowsOf(s.store);
 					const backup = assetLightningBackup(s.store);
+					// World 2's giver alone gains an owned row: its change (#2151 T7b).
+					const owned = ownedRowsOf(rows);
+					expect(owned.length, s.name).to.equal(w === 2 && !s.taker ? 1 : 0);
 					// Opened plain: no opening row, one era row, version 2.
 					expect(backup, s.name).to.deep.equal({
 						version: 2,
-						rows: [expectedRow(rows, s.attempt)]
+						rows: [expectedRow(rows, s.attempt), ...owned]
 					});
 					expect(claimRoots(rows), s.name).to.deep.equal([s.attempt]);
 					expect(eraRows(backup).map((r) => r.key)).to.deep.equal(
@@ -1565,6 +1569,7 @@ describe('a restored wallet claims a converted channel by era (#2151 T7a)', func
 				}
 			}
 			const { era, planted } = await apa();
+			let withdrawals = 0;
 			for (const [n, s] of era.seats.entries()) {
 				const rows = rowsOf(s.store);
 				const backup = assetLightningBackup(s.store);
@@ -1575,19 +1580,28 @@ describe('a restored wallet claims a converted channel by era (#2151 T7a)', func
 					opening.map((r) => r.key),
 					s.name
 				).to.deep.equal([OPENING_PREFIX + s.channelId]);
-				// The opening's, then era 2's: era 1 went to bitcoin and gives none.
+				// The opening's, then era 2's: era 1 went to bitcoin and gives no
+				// era row. At the seat of era 1's giver, its withdrawal row last
+				// (#2151 T7b); era 2, world 1's, has no change.
+				const owned = ownedRowsOf(rows);
+				expect(owned, s.name).to.deep.equal(ownedRowsOf(planted[n]));
 				expect(backup, s.name).to.deep.equal({
 					version: 2,
-					rows: [...opening, expectedRow(rows, s.attempt)]
+					rows: [...opening, expectedRow(rows, s.attempt), ...owned]
 				});
 				expect(claimRoots(rows), s.name).to.deep.equal([s.attempt]);
-				// Eras 0 and 1 alone: an asset opening converted to bitcoin.
+				// Eras 0 and 1 alone: an asset opening converted to bitcoin, version
+				// 1 at its taker, version 2 at its giver with the withdrawal row.
 				const asset = assetLightningBackup(storeOf(planted[n]));
-				expect(asset, s.name + ' to bitcoin').to.deep.equal({
-					version: 1,
-					rows: opening
-				});
+				expect(asset, s.name + ' to bitcoin').to.deep.equal(
+					owned.length
+						? { version: 2, rows: [...opening, ...owned] }
+						: { version: 1, rows: opening }
+				);
+				withdrawals += owned.length;
 			}
+			// Exactly one seat, era 1's giver, gains it.
+			expect(withdrawals).to.equal(1);
 		});
 
 		it("each field of the row is the era's, in the opening locator's order and then the kind, the final digest and the opener role; the reader gives the row back, and its prefix is exported", async () => {
@@ -2860,7 +2874,7 @@ describe('a restored wallet claims a converted channel by era (#2151 T7a)', func
 	});
 
 	describe('RC3: opening eras unchanged', () => {
-		it("on asset, plain, asset restored, era 0's claims at its funding and on a child's lineage from it, and its HTLC claims, take the opening row with no flag, as a store restored from the version 1 backup of the same opening does, a corrupt era row beside it included", async () => {
+		it("on asset, plain, asset restored, era 0's claims at its funding and on a child's lineage from it, and its HTLC claims, take the opening row with no flag, as a store restored from the backup of the same opening alone does (version 1, or at era 1's giver version 2 with its withdrawal row, #2151 T7b), a corrupt era row beside it included", async () => {
 			const { era, planted } = await apa();
 			for (const [n, s] of era.seats.entries()) {
 				const rows = rowsOf(s.store);
@@ -2882,7 +2896,12 @@ describe('a restored wallet claims a converted channel by era (#2151 T7a)', func
 				});
 				const v1 = adjust(assetLightningBackup(storeOf(planted[n])));
 				const v2 = adjust(assetLightningBackup(s.store));
-				expect([v1.version, v2.version], s.name).to.deep.equal([1, 2]);
+				// Era 1's giver's backup of eras 0 and 1 carries its withdrawal row
+				// (#2151 T7b), so it is version 2 there.
+				expect([v1.version, v2.version], s.name).to.deep.equal([
+					ownedRowsOf(planted[n]).length ? 2 : 1,
+					2
+				]);
 				const corrupt = restoredOf(s, v2, 'a corrupt era row');
 				// A store fault after the restore: the restore refuses such a row.
 				corrupt.store.transaction((tx) =>
