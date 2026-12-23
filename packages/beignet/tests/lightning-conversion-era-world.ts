@@ -817,10 +817,20 @@ export const ATTEMPTS = [
 	// Room for both files that stage here in one process (#2151 T5b4c): bytes
 	// no test file names, as T5b4b's were chosen.
 	0x96, 0x97, 0x9c, 0x9d, 0x9e, 0x9f, 0xaa, 0xad, 0xae, 0xaf, 0xbc, 0xbf, 0xe0,
-	0xf0, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfd
+	0xf0, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfd,
+	// Room for the third, lightning-conversion-restore.test.ts (#2151 T7a):
+	// bytes no test file names, none a splice tag (3 + 3k) and none in the
+	// second conversions' 0xc0 to 0xdf.
+	0x01, 0x02, 0x04, 0x05, 0x07, 0x08
 ];
 export let attempts = 0;
 export let tags = 0;
+/** The next byte of the shared list, for a world staged by its own builder (#2151 T7a). */
+export const nextAttempt = (): number => {
+	const attempt = ATTEMPTS[attempts++];
+	if (attempt === undefined) throw Error('no attempt byte left');
+	return attempt;
+};
 /** The next splice's tag: its attempt byte, and the next two its layout and final digest. */
 export const nextTag = (): number => 3 + 3 * tags++;
 /** A fresh converted era: world 1 (the taker the opener) or world 2 (the taker the acceptor, with a giver change), at a seed of 0 or 4. */
@@ -1099,6 +1109,8 @@ export const eraExact = (
 export interface Ran {
 	rounds: UpdateRound[];
 	exact: { local: Transaction; remote: Transaction }[];
+	/** Each seat's member evidence, its HTLC signatures among it (#2151 T7a). */
+	evidence: MemberEvidence[];
 }
 /** One round over `f` at both seats: each side's check, both view signatures, HTLC signatures and verification, then each side's peer view and its own secured. */
 export const runEraRound = async (
@@ -1127,9 +1139,10 @@ export const runEraRound = async (
 		)
 	);
 	const exact: Ran['exact'] = [];
+	const evidence = verified.map((v) => v[0]);
 	for (const [i, s] of at.entries()) {
 		const m = rounds[i].members[0],
-			e = verified[i][0];
+			e = evidence[i];
 		const remote = eraExact(f, m, 'remote', e.remote);
 		const local = eraExact(f, m, 'local', e.local);
 		exact.push({ local, remote });
@@ -1146,7 +1159,7 @@ export const runEraRound = async (
 			}
 		]);
 	}
-	return { rounds, exact };
+	return { rounds, exact, evidence };
 };
 /** A round's member at seat `s` as the parent of a splice over it: its views and exact commitments. */
 export const roundParent = (s: Seat, f: EraFunding, ran: Ran): ParentOf => {

@@ -1805,7 +1805,13 @@ const childClaim = (
 /** What `PayoutWallet.restoreOutputReceipt` was handed: the locator's funding and the conversion flag, by call. */
 const restores: { openingOutpoint: string; conversion: unknown }[] = [];
 const restoreOf = PayoutWallet.prototype.restoreOutputReceipt;
-before(() => {
+/**
+ * The spy on `restoreOutputReceipt`, installed by SP6's own hooks, never at
+ * the root: a root hook spans every file in the process, and another file
+ * that puts the prototype back after its own spy would remove this one for
+ * the rest of the run (#2151 T7a, the restore file run before this one).
+ */
+const spyRestores = (): void => {
 	PayoutWallet.prototype.restoreOutputReceipt = function (
 		this: PayoutWallet,
 		...args: Parameters<PayoutWallet['restoreOutputReceipt']>
@@ -1816,10 +1822,10 @@ before(() => {
 		});
 		return restoreOf.apply(this, args);
 	};
-});
-after(() => {
+};
+const unspyRestores = (): void => {
 	PayoutWallet.prototype.restoreOutputReceipt = restoreOf;
-});
+};
 /**
  * A real claim `ctx` of seat `s`: its commitment published on the era's
  * chain, the claim built and signed by the host, answered by the host's
@@ -1948,6 +1954,8 @@ describe("SP6: T5b4a's readers over the children of real splices (#2151 T5b4b)",
 	before(function () {
 		if (!revocable()) return this.skip();
 	});
+	before(spyRestores);
+	after(unspyRestores);
 
 	it("the ledger, the view and the walk over a real child: pending, its fields from its own splice's rows, then adopted as the era's root, in both role worlds", async () => {
 		for (const w of [1, 2] as const) {
@@ -2113,7 +2121,7 @@ describe("SP6: T5b4a's readers over the children of real splices (#2151 T5b4b)",
 		expect(claimed).to.equal(8);
 	});
 
-	it("the import's conversion flag: never on a restored device, which holds the backup's locator, nor for an opening era's claim", async () => {
+	it("the import's conversion flag: never for an opening era's claim, nor on a restored device holding the era's locator as the opening row; on a restored device holding the era's row, from its kind (#2151 T7a)", async () => {
 		const { era, opening } = await apaWorld();
 		for (const s of era.seats) {
 			const record = recordAt(s);
@@ -2155,6 +2163,50 @@ describe("SP6: T5b4a's readers over the children of real splices (#2151 T5b4b)",
 			);
 			expect(restores, s.name + ' restored').to.deep.equal([
 				{ openingOutpoint: record, conversion: false }
+			]);
+			// The era's row under the era locators' prefix (#2151 T7a): a
+			// receipt whose lineage names the era's funding takes the flag.
+			const x = partsOf(rowsOf(s.store), s.attempt);
+			const finalDigest = conversionOf(s).finalDigest;
+			// The restored rows alone, none of the device's own records: only
+			// the restored path answers (red on a build that reads no era row).
+			const withRow = copyOf(s, {
+				'tap/channel/v1/restored': '{}',
+				['tap/recovery/v1/conversion-locator/' +
+				s.channelId +
+				'/' +
+				finalDigest]: JSON.stringify({
+					...locator,
+					kind: 'conversion',
+					finalDigest,
+					isOpener: s.me === 0
+				})
+			});
+			const held: PendingPayout = {
+				fundingLineage: [
+					edge(
+						x.exits.parent.fundingTxid + ':' + x.exits.parent.outputIndex,
+						record,
+						x.b.funding.fundingTxHex
+					)
+				],
+				transaction: payout.toHex(),
+				script: { pubKey: '02' + '11'.repeat(32), family: 212, index: 1 },
+				anchor: { pubKey: '03' + '22'.repeat(32), family: 212, index: 2 },
+				files: [proof.encodeFile(proof.newFile(0)).toString('base64')]
+			};
+			restores.length = 0;
+			await outcome(() =>
+				withRow.wallet.restoreOutputReceipt(
+					s.channelId,
+					'aa'.repeat(32),
+					0,
+					payout,
+					payoutReceiptBytes(s.channelId, 'aa'.repeat(32), 0, held)
+				)
+			);
+			expect(restores, s.name + ' restored with the row').to.deep.equal([
+				{ openingOutpoint: record, conversion: true }
 			]);
 		}
 	});

@@ -15,6 +15,7 @@ import type {
 	ConversionProposal
 } from '../src/lightning-conversion-propose';
 import {
+	conversionRecoveryPrefix,
 	dualRecoveryPrefix,
 	originalDualRecoveryLocator,
 	type DualRecoveryLocator
@@ -1927,18 +1928,43 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 			}
 		});
 
-		it("the backup's locator over a channel with a splice receipt, and over a converted one, is the opening's, unchanged", () => {
+		it("the backup's locator over a channel with a splice receipt, and over one converted to bitcoin, is the opening's, version 1, unchanged; over asset, plain, asset version 2 adds era 2's row, and only era 2's (#2151 T7a)", () => {
 			for (const n of [0, 1]) {
 				const d = b().b1.seats[n];
+				const two = apa(b(), n, b().spliced[n]);
 				for (const rows of [
 					{ ...b().b1.confirmed[n], ...b().spliced[n] },
-					apa(b(), n, b().spliced[n]).rows
+					two.rows
 				]) {
 					const { store } = storeOf(rows);
 					const value = JSON.stringify(openingLocator(rows, d.channelId));
-					expect(assetLightningBackup(store).rows).to.deep.equal([
-						{ key: dualRecoveryPrefix + d.channelId, value }
-					]);
+					const opening = { key: dualRecoveryPrefix + d.channelId, value };
+					if (rows === two.rows) {
+						const x = partsOf(rows, two.seat.attempt);
+						expect(assetLightningBackup(store)).to.deep.equal({
+							version: 2,
+							rows: [
+								opening,
+								{
+									key:
+										conversionRecoveryPrefix +
+										d.channelId +
+										'/' +
+										x.record.finalDigest,
+									value: JSON.stringify({
+										...conversionLocator(rows, d.channelId, two.seat.attempt),
+										kind: 'conversion',
+										finalDigest: x.record.finalDigest,
+										isOpener: x.record.isOpener
+									})
+								}
+							]
+						});
+					} else
+						expect(assetLightningBackup(store)).to.deep.equal({
+							version: 1,
+							rows: [opening]
+						});
 					expect(
 						store.transaction((tx) =>
 							originalDualRecoveryLocator(tx, d.channelId)
@@ -2098,6 +2124,39 @@ describe('claims on a converted channel, by funding (#2151 T5b2)', function () {
 			expect(await claimed(seat, restored, bad)).to.deep.equal(
 				throws(T.restored)
 			);
+			// The same locator as a row under the era locators' prefix (#2151
+			// T7a): that row claims, with the conversion flag.
+			const row = {
+				...conversionLocator(rows, seat.channelId, seat.attempt),
+				kind: 'conversion',
+				finalDigest: x.record.finalDigest,
+				isOpener: x.record.isOpener
+			};
+			const eraRow = {
+				...rows,
+				'tap/channel/v1/restored': '1',
+				[conversionRecoveryPrefix +
+				seat.channelId +
+				'/' +
+				x.record.finalDigest]: JSON.stringify(row)
+			};
+			const recover = PayoutWallet.prototype as unknown as {
+				recover: (...args: unknown[]) => Promise<Transaction | null>;
+			};
+			const original = recover.recover;
+			const handed: unknown[] = [];
+			recover.recover = async (...args: unknown[]): Promise<null> => {
+				handed.push({ owner: copyJson(args[1]), conversion: args[4] });
+				return null;
+			};
+			try {
+				await funded(seat.wallet, eraRow, (w) =>
+					w.recoverOutput(conversionClaim(seat, eraRow, 'candidate', 'local'))
+				);
+			} finally {
+				recover.recover = original;
+			}
+			expect(handed).to.deep.equal([{ owner: row, conversion: true }]);
 		});
 	});
 
@@ -3001,12 +3060,14 @@ describe('the claim rules that read no world (#2151 T5b2)', () => {
 			'? backupEra(rows, channelId)'
 		]);
 		// Each receipt member's funding: the record's lineage, the receipt's, and the HTLC claim's scope.
+		// The pair's form (#2151 T7a): the gate discards it, the import and
+		// the HTLC claim take the flag beside the owner.
 		expect(
 			lines('lightning-dual-funding.ts', /this\.recoveryOwner\(/)
 		).to.deep.equal([
 			'this.recoveryOwner(',
-			'this.recoveryOwner(channelId, funding),',
-			'const owner = this.recoveryOwner('
+			'this.recoveryOwner(channelId, lineageFunding(lineage), lineage),',
+			'const { owner, conversion, restored } = this.recoveryOwner('
 		]);
 		expect(source('lightning-dual-funding.ts')).to.include(
 			'this.payouts.recordFunding(channelId, parentTxid, outputIndex, payout)'

@@ -1,6 +1,9 @@
 import {
+	conversionRecoveryLocators,
+	conversionRecoveryPrefix,
 	dualRecoveryLocators,
 	dualRecoveryPrefix,
+	readConversionRecoveryLocator,
 	readDualRecoveryLocator
 } from './lightning-dual-backup';
 import type { lightning } from 'ts-tap';
@@ -10,9 +13,14 @@ import {
 } from './lightning-dual-conversion-store';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 
-/** The rows of a Lightning store that a backup may carry, as the store names them. */
+/**
+ * The rows of a Lightning store that a backup may carry, as the store
+ * names them. Version 2 holds a converted channel's era locators (#2151
+ * T7a), which an earlier build does not restore; a backup with none is
+ * version 1, as before.
+ */
 export interface AssetLightningBackup {
-	version: 1;
+	version: 1 | 2;
 	rows: { key: string; value: string }[];
 }
 
@@ -34,8 +42,15 @@ const CARRIED: readonly string[] = [
 	'tap/recovery/v1/channel/',
 	'tap/recovery/v1/proof/',
 	'tap/recovery/v1/job/',
-	dualRecoveryPrefix
+	dualRecoveryPrefix,
+	// Last, so a version 1 backup's rows keep their order (#2151 T7a): a
+	// store restored from version 2 backs up its era locators again.
+	conversionRecoveryPrefix
 ];
+/** The scopes a version 1 backup may carry: every one but the era locators'. */
+const CARRIED_V1 = CARRIED.filter(
+	(scope) => scope !== conversionRecoveryPrefix
+);
 const RESTORED = 'tap/channel/v1/restored';
 const MAX_ROWS = 100_000;
 
@@ -56,7 +71,8 @@ const ANSWERED = /^(attempt|release|revert|reverted)\/([0-9a-f]{64})$/;
  * `quote/`, `quota/`, `digest/`, `era/` or `cancel-release/` row, or a
  * record in another state or one that does not read come only from a
  * process that ran a conversion with a wallet attached. A backup of
- * version 2 (T7) replaces this rule.
+ * version 2 keeps this rule (#2151 T7a): its era locators are not under
+ * the conversion's namespace, and it carries none of the conversion's rows.
  */
 const answeredBeforeStart = (
 	tx: lightning.LightningStoreTransaction,
@@ -73,24 +89,99 @@ const answeredBeforeStart = (
 	}
 };
 
-/** Exactly the rows of `store` that are safe to carry in a backup. */
+/** The restore's refusal, by its text. */
+const invalid = (message: string): never =>
+	refuse(BeignetLightningErrorCode.Invalid, message);
+
+/**
+ * A locator row's channel and funding, or undefined for a row of another
+ * scope (#2151 T7a, contract v1.1 section 2 and S5): the opening's read by
+ * its reader, a conversion row by the strict one, its channel and final
+ * digest its key's. A row that does not read refuses with the restore's
+ * text, at the restore and at a version 2 backup alike, so no backup is
+ * one its own restore refuses.
+ */
+const locatorAt = (row: {
+	key: string;
+	value: string;
+}): { channelId: string; outpoint: string } | undefined => {
+	if (row.key.startsWith(dualRecoveryPrefix)) {
+		const channelId = row.key.slice(dualRecoveryPrefix.length);
+		try {
+			return {
+				channelId,
+				outpoint: readDualRecoveryLocator(channelId, row.value).openingOutpoint
+			};
+		} catch {
+			return invalid('the backup holds an invalid dual funding payout locator');
+		}
+	}
+	if (!row.key.startsWith(conversionRecoveryPrefix)) return undefined;
+	const named = /^([a-f0-9]{64})\/([a-f0-9]{64})$/.exec(
+		row.key.slice(conversionRecoveryPrefix.length)
+	);
+	try {
+		return {
+			channelId: named![1],
+			outpoint: readConversionRecoveryLocator(named![1], named![2], row.value)
+				.openingOutpoint
+		};
+	} catch {
+		return invalid('the backup holds an invalid conversion payout locator');
+	}
+};
+/**
+ * One funding, one locator (#2151 T7a): no two locator rows of a channel,
+ * an opening's and a conversion's or two conversions', name one funding,
+ * since a restored claim on it would then read either era's owner. Checked
+ * after every row has read, so a version 1 backup that holds a row twice
+ * keeps its own text.
+ */
+const oneFunding = (
+	locators: readonly { channelId: string; outpoint: string }[]
+): void => {
+	const seen = new Set<string>();
+	for (const { channelId, outpoint } of locators) {
+		if (seen.has(channelId + ' ' + outpoint))
+			invalid('the backup holds two payout locators of one funding');
+		seen.add(channelId + ' ' + outpoint);
+	}
+};
+
+/**
+ * Exactly the rows of `store` that are safe to carry in a backup: the
+ * carried scopes, then the opening locators the store's openings project,
+ * then the era locators its conversions to an asset project, sorted by
+ * key (#2151 T7a). A projected row equal to a carried one is dropped, and
+ * one that differs refuses. The version follows the content: 2 with any
+ * era locator, carried or projected, else 1 with exactly the rows a
+ * version 1 backup always held, so a store with no conversion to an asset
+ * backs up as before, byte for byte, and an earlier build restores it.
+ */
 export const assetLightningBackup = (
 	store: lightning.LightningStore
 ): AssetLightningBackup =>
-	store.transaction((tx) => ({
-		version: 1,
-		rows: [
+	store.transaction((tx) => {
+		const projected = (row: { key: string; value: string }): boolean => {
+			const prior = tx.get(row.key);
+			if (prior !== undefined && prior !== row.value)
+				throw Error('Conflicting dual funding recovery locators');
+			return prior === undefined;
+		};
+		const rows = [
 			...CARRIED.flatMap((scope) =>
 				tx.keys(scope).map((key) => ({ key, value: tx.get(key)! }))
 			),
-			...dualRecoveryLocators(tx).filter((row) => {
-				const prior = tx.get(row.key);
-				if (prior !== undefined && prior !== row.value)
-					throw Error('Conflicting dual funding recovery locators');
-				return prior === undefined;
-			})
-		]
-	}));
+			...dualRecoveryLocators(tx).filter(projected),
+			...conversionRecoveryLocators(tx).filter(projected)
+		];
+		if (!rows.some((row) => row.key.startsWith(conversionRecoveryPrefix)))
+			return { version: 1, rows };
+		// The restore's own checks, so a store fault shows at the backup,
+		// never first on the day of the restore.
+		oneFunding(rows.flatMap((row) => locatorAt(row) ?? []));
+		return { version: 2, rows };
+	});
 
 /**
  * Writes the rows of a backup into `store`, which must hold no Lightning
@@ -99,6 +190,11 @@ export const assetLightningBackup = (
  * All of them are written, or none, and those conversion rows stay as
  * they are.
  *
+ * A version 2 backup holds a converted channel's era locators (#2151
+ * T7a), and restores only with `assetConversion`, the host that claims
+ * them being created with `dualFunding.assetConversion` on. Version 1
+ * restores as before, with the option or without it.
+ *
  * The store is then one to bring assets home with, and nothing more: it
  * knows the channels and holds no state to run one. Each channel is listed
  * by `channels()` as not held by the engine.
@@ -106,42 +202,51 @@ export const assetLightningBackup = (
 export const restoreAssetLightningBackup = (
 	store: lightning.LightningStore,
 	backup: AssetLightningBackup,
-	options: { now?: () => bigint } = {}
+	options: { now?: () => bigint; assetConversion?: boolean } = {}
 ): number => {
-	const invalid = (message: string): never =>
-		refuse(BeignetLightningErrorCode.Invalid, message);
+	// In this order (#2151 T7a, contract v1.1 N8): the shape and the
+	// version, the option, then each row. So a version 2 backup without the
+	// option is refused with the option's text whatever its rows hold, and a
+	// version 1 backup is checked as before, with the option or without it.
 	if (
 		!backup ||
-		backup.version !== 1 ||
+		(backup.version !== 1 && backup.version !== 2) ||
 		!Array.isArray(backup.rows) ||
 		backup.rows.length > MAX_ROWS
 	)
 		invalid('this is not a backup of asset channels');
+	if (backup.version === 2 && options.assetConversion !== true)
+		invalid(
+			'the backup holds a converted channel: restore it with the assetConversion option'
+		);
+	// Version 1 never held an era locator: one there is no backup's row.
+	const scopes = backup.version === 2 ? CARRIED : CARRIED_V1;
 	const seen = new Set<string>();
+	const locators: { channelId: string; outpoint: string }[] = [];
 	for (const row of backup.rows) {
 		if (
 			!row ||
 			typeof row.key !== 'string' ||
 			typeof row.value !== 'string' ||
 			!/^[\x21-\x7e]+$/.test(row.key) ||
-			!CARRIED.some(
+			!scopes.some(
 				(scope) => row.key.startsWith(scope) && row.key.length > scope.length
 			)
 		)
 			invalid('the backup holds a row that a backup may not carry');
-		if (row.key.startsWith(dualRecoveryPrefix)) {
-			try {
-				readDualRecoveryLocator(
-					row.key.slice(dualRecoveryPrefix.length),
-					row.value
-				);
-			} catch {
-				invalid('the backup holds an invalid dual funding payout locator');
-			}
-		}
+		const locator = locatorAt(row);
+		if (locator) locators.push(locator);
 		if (seen.has(row.key)) invalid('the backup holds a row twice');
 		seen.add(row.key);
 	}
+	oneFunding(locators);
+	// The version follows the content: a version 2 with no era locator is
+	// no backup this build wrote.
+	if (
+		backup.version === 2 &&
+		!backup.rows.some((row) => row.key.startsWith(conversionRecoveryPrefix))
+	)
+		invalid('this is not a backup of asset channels');
 	const at = (
 		options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)))
 	)();

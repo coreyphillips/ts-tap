@@ -1192,6 +1192,107 @@ const parentAt = (receipt: WalletSpliceExitReceipt): string | undefined =>
 		: undefined;
 
 /**
+ * A root of a channel's eras (#2151 T7a, contract v1.1 section 1.2): a
+ * live conversion record with a final digest, with its `final` candidate
+ * output, or undefined when `final` is missing or does not read. The record
+ * is the store's own, read through its reader: its channel, attempt,
+ * direction and final digest are what the claims and the backup read of
+ * it, and its parent is read only when its era is made.
+ */
+export interface ConversionRoot {
+	readonly record: ConversionAttemptRecord;
+	readonly final?: string;
+}
+
+/**
+ * The roots of `channelId`'s eras, or of every channel's with none (#2151
+ * T7a, contract v1.1 section 1.2 and N6): `claimEra`'s record loop, which
+ * it calls with its own channel and reads the same rows in the same order,
+ * and the backup's, which calls it for every channel at once, since a
+ * channel opened plain has no opening that names it. A live record is any
+ * record not abandoned: an abandon deletes its parts, and only one before
+ * any funding signature is abandoned, so no commitment spends its
+ * candidate. A record with no final digest retained no exits, so no
+ * commitment spends its candidate either. Neither is a root.
+ *
+ * `unread` reports whether any attempt record in the scan did not read
+ * (S5). `claimEra` ignores it, so that one bad row of another attempt
+ * never refuses a claim; the backup refuses on it, since a record that
+ * does not read names no channel, and a backup that skipped it would drop
+ * its era with no word. A storage error is never skipped: it is no row's
+ * content.
+ */
+export const conversionRoots = (
+	rows: EraRows,
+	keys: EraKeys,
+	channelId?: string
+): { roots: ConversionRoot[]; unread: boolean } => {
+	const { read, skipped } = reading(rows);
+	const tx = getOnly(read);
+	const roots: ConversionRoot[] = [];
+	let unread = false;
+	for (const key of keys(ATTEMPTS)) {
+		const attempt = key.slice(ATTEMPTS.length);
+		// An attempt's parts live under its record's key and a slash.
+		if (attempt.includes('/')) continue;
+		// Undefined only when the read threw: a record that does not read.
+		const found = skipped(() => ({
+			record: readConversionAttempt(tx, attempt)
+		}));
+		if (!found) unread = true;
+		const record = found?.record;
+		if (
+			!record ||
+			(channelId !== undefined && record.channelId !== channelId) ||
+			record.state === 'abandoned' ||
+			record.finalDigest === undefined
+		)
+			continue;
+		const raw = read(conversionPartKey(attempt, 'final'));
+		roots.push({
+			record,
+			final: raw === undefined ? undefined : skipped(() => finalOutpoint(raw))
+		});
+	}
+	return { roots, unread };
+};
+
+/**
+ * The era of the root at `at` among `roots`, all of `channelId` (#2151
+ * T7a, contract v1.1 section 1.2): `claimEra`'s root rule, which the
+ * backup's projection shares, so a backup row is made from exactly the
+ * era a claim on that funding reads. Undefined when `at` is no root's;
+ * `{ era: undefined }` for a to-bitcoin record's (the engine claims that
+ * branch with its plain builder); "Unreadable asset conversion era" when
+ * two records share `at` (each attempt's keys are fresh, so no writer
+ * makes two), or when the record does not make an era. Two records on one
+ * output are thrown only where a claim, a walk or the backup reaches that
+ * output, so a corrupt pair never refuses another era's claim. No head is
+ * read: the record's own expectation holds in every end state, its index
+ * unknown here and its hold not a claim's.
+ */
+export const conversionRootEra = (
+	rows: EraRows,
+	roots: readonly ConversionRoot[],
+	channelId: string,
+	at: string
+): { era: ConversionEra | undefined } | undefined => {
+	const matches = roots.filter((r) => r.final === at);
+	if (!matches.length) return undefined;
+	if (matches.length > 1) throw Error(UNREADABLE);
+	const { record } = matches[0];
+	if (record.direction !== 'to-asset') return { era: undefined };
+	return {
+		era: conversionEraOf(rows, channelId, record.attempt, -1, {
+			finalDigest: record.finalDigest!,
+			type: 'asset',
+			stateNumber: record.parent.stateNumber,
+			funding: at
+		})
+	};
+};
+
+/**
  * The era a claim on `funding` belongs to (#2151 T5b2, contract v1.2
  * section 1; #2151 T5b4a, contract v1.2 section 3), read through `rows`
  * and `keys`, with the funding the claim's own: the engine names the
@@ -1253,49 +1354,15 @@ export const claimEra = (
 	if (opening && openingAt === funding) return opening;
 	// The records' roots, read once a call, whatever the claim: a root
 	// gives its era before any receipt is read, and the walk ends at one.
-	const tx = getOnly(read);
-	const records: { record: ConversionAttemptRecord; final?: string }[] = [];
-	for (const key of keys(ATTEMPTS)) {
-		const attempt = key.slice(ATTEMPTS.length);
-		// An attempt's parts live under its record's key and a slash.
-		if (attempt.includes('/')) continue;
-		const record = skipped(() => readConversionAttempt(tx, attempt));
-		// A record with no final digest retained no exits, so no commitment
-		// spends its candidate.
-		if (
-			!record ||
-			record.channelId !== channelId ||
-			record.state === 'abandoned' ||
-			record.finalDigest === undefined
-		)
-			continue;
-		const raw = read(conversionPartKey(attempt, 'final'));
-		records.push({
-			record,
-			final: raw === undefined ? undefined : skipped(() => finalOutpoint(raw))
-		});
-	}
-	// The root at `at` and its era, or undefined when `at` is no root. Two
-	// records on one output are no writer's: neither is taken, and only a
-	// claim or a walk that reaches that output is refused, so a corrupt pair
-	// never refuses another era's claim.
+	// A record that does not read is skipped here, so the report of one is
+	// not this site's (#2151 T7a): one bad row must not refuse another
+	// era's claim.
+	const records = conversionRoots(read, keys, channelId).roots;
+	// The root at `at` and its era, or undefined when `at` is no root: the
+	// opening's own funding first, then the records' rule.
 	const rootAt = (at: string): { era: AssetEra | undefined } | undefined => {
 		if (opening && at === openingAt) return { era: opening };
-		const matches = records.filter((r) => r.final === at);
-		if (!matches.length) return undefined;
-		if (matches.length > 1) throw Error(UNREADABLE);
-		const { record } = matches[0];
-		if (record.direction !== 'to-asset') return { era: undefined };
-		// The record's own expectation, in every end state: no head is read,
-		// so its index is unknown here and its hold is not this site's.
-		return {
-			era: conversionEraOf(rows, channelId, record.attempt, -1, {
-				finalDigest: record.finalDigest!,
-				type: 'asset',
-				stateNumber: record.parent.stateNumber,
-				funding: at
-			})
-		};
+		return conversionRootEra(rows, records, channelId, at);
 	};
 	// A root first, in both branches below: a claim on an era's own funding
 	// keeps its era whatever the receipts hold.
@@ -1399,11 +1466,11 @@ export const seedSpliceDigests = (
 };
 
 /**
- * The era of the backup's locator of a channel (#2151 T5b2): the
+ * The era of the backup's opening locator of a channel (#2151 T5b2): the
  * opening's, from its pointer alone, whatever era is current, as before
- * claims found their era by funding. A conversion era's locators and
- * parts in the backup are a later version's, so a wallet restored from it
- * does not claim a converted channel's outputs.
+ * claims found their era by funding. A conversion era's locator is a row
+ * of its own (#2151 T7a), projected from `conversionRoots`, never from
+ * this; the conversion's parts are in no backup.
  */
 export const backupEra = (
 	rows: EraRows,

@@ -80,8 +80,10 @@ export const lineageFunding = (
  * and the engine's lineage of the era's claims starts with the era's
  * record edge, from the conversion's parent to that funding: when the
  * first edge's funding is `opening`, the walk verifies from the second edge
- * on, every other rule standing. Without it, as for every era 0 claim and
- * every restore, the lineage starts at `opening`.
+ * on, every other rule standing. A restored claim of a conversion era's
+ * row passes it too (#2151 T7a), the row's outpoint the era's own funding.
+ * Without it, as for every era 0 claim and every restore by an opening
+ * row, the lineage starts at `opening`.
  */
 export async function fundingDescendsFrom(
 	wallet: AssetLightningWallet,
@@ -194,7 +196,8 @@ export async function fundingDescendsFrom(
 /**
  * Authenticate the winning carrier against its chain inclusion and all
  * selected issuance histories. `conversion` is `fundingDescendsFrom`'s,
- * passed by a conversion era's HTLC claims alone (#2151 T5b4a).
+ * passed by a conversion era's HTLC claims (#2151 T5b4a) and by a
+ * restored balance claim of a conversion era's row (#2151 T7a).
  */
 export async function confirmedPayoutHistories(
 	wallet: AssetLightningWallet,

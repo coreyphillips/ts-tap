@@ -134,9 +134,10 @@ export function readPayoutReceipt(
 
 /**
  * Checks a terminal payout receipt before its import. `conversion`
- * (#2151 T5b4b) is set by the original device's import for a conversion
- * era's locator alone: its lineage's first edge is the era's record edge
- * into the era's own funding, taken as verified as HP's claims take it.
+ * (#2151 T5b4b) is set by the import for a conversion era's locator alone,
+ * the original device's or a restored device's era row (#2151 T7a): its
+ * lineage's first edge is the era's record edge into the era's own
+ * funding, taken as verified as HP's claims take it.
  */
 export async function verifyPayoutReceipt(
 	wallet: AssetLightningWallet,

@@ -12,7 +12,8 @@ import {
 	type IOpeningCandidate,
 	type IAuxiliaryDualFunding,
 	type IAssetOpeningPayout,
-	type IAssetOpeningHtlcPayout
+	type IAssetOpeningHtlcPayout,
+	type WalletFundingHop
 } from './lightning-engine';
 import type {
 	AssetLightningWallet,
@@ -61,12 +62,15 @@ import { PayoutWallet, type PayoutOwner } from './lightning-dual-payout';
 import { lineageFunding } from './lightning-dual-payout-history';
 import { readPayoutReceipt } from './lightning-dual-payout-receipt';
 import {
-	dualRecoveryPrefix,
 	originalDualRecoveryLocator,
-	type DualRecoveryLocator,
-	readDualRecoveryLocator,
+	restoredChannel,
 	restoredFundingLocator,
-	RESTORED_FUNDING_TEXT
+	restoredOwner,
+	restoredStore,
+	RESTORED_FUNDING_TEXT,
+	type ConversionRecoveryLocator,
+	type DualRecoveryLocator,
+	type RecoveryOwner
 } from './lightning-dual-backup';
 import {
 	checkCurrent,
@@ -160,13 +164,6 @@ const sortBySerial = (
 	a: { serialId: bigint },
 	b: { serialId: bigint }
 ): number => (a.serialId < b.serialId ? -1 : a.serialId > b.serialId ? 1 : 0);
-/**
- * The locators `recoveryOwner` read on the original device for a
- * conversion era (#2151 T5b4b): each object is the one that read made,
- * so the import of a confirmed claim takes its conversion flag from the
- * same read as its locator, and a restored device's locator is never in it.
- */
-const originalConversionOwners = new WeakSet<DualRecoveryLocator>();
 
 export class DualFundingWallet implements IAuxiliaryDualFunding {
 	readonly version = 1;
@@ -264,12 +261,13 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			this.options.onError
 		);
 	}
+	/**
+	 * A store restored from a backup with any locator row (#2151 T7a): an
+	 * opening's or a conversion era's, so a store restored for a channel
+	 * opened plain and converted opens nothing either.
+	 */
 	private recoveryOnly(): boolean {
-		return this.store.transaction(
-			(tx) =>
-				tx.get('tap/channel/v1/restored') !== undefined &&
-				tx.keys(dualRecoveryPrefix).length !== 0
-		);
+		return restoredStore(this.store);
 	}
 
 	contribution(
@@ -875,27 +873,75 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	/**
 	 * The locator of the era a claim on `funding` belongs to (#2151 T5b2),
 	 * or with no funding the opening's, which is today's for a payout that
-	 * names none. A restored device holds the backup's locator only.
+	 * names none, with its conversion flag beside it, both from one read
+	 * (#2151 T7a, contract v1.1 section 3.3). On the original device the
+	 * locator and the flag are the era's that the claim's funding names
+	 * (`originalDualRecoveryLocator` and its `kind`). In restored mode,
+	 * read in the same transaction as the pick, they are the backup row
+	 * `restoredOwner` picks by the funding and `lineage`'s first edge, the
+	 * flag that row's kind, and `restored` names the opening row's funding
+	 * the candidate rule binds to. A pick of no row keeps today's text.
 	 */
 	private recoveryOwner(
 		channelId: string,
-		funding?: string
-	): DualRecoveryLocator {
-		let conversion = false;
-		const owner = this.store.transaction((tx) => {
-			const restored =
-				tx.get('tap/channel/v1/restored') !== undefined &&
-				tx.get(dualRecoveryPrefix + channelId);
-			return restored
-				? readDualRecoveryLocator(channelId, restored)
-				: originalDualRecoveryLocator(tx, channelId, funding, (kind) => {
+		funding?: string,
+		lineage?: unknown
+	): RecoveryOwner & { restored?: { opening?: string } } {
+		const pick = this.store.transaction(
+			(
+				tx
+			): (RecoveryOwner & { restored?: { opening?: string } }) | undefined => {
+				if (restoredChannel(tx, channelId)) {
+					const row = restoredOwner(tx, channelId, funding, lineage);
+					return (
+						row && {
+							owner: row.owner,
+							conversion: row.conversion,
+							restored: { opening: row.opening }
+						}
+					);
+				}
+				let conversion = false;
+				const owner = originalDualRecoveryLocator(
+					tx,
+					channelId,
+					funding,
+					(kind) => {
 						conversion = kind === 'conversion';
-					});
-		});
-		if (!owner || owner.walletGeneration !== 5)
+					}
+				);
+				return owner && { owner, conversion };
+			}
+		);
+		if (!pick || pick.owner.walletGeneration !== 5)
 			throw Error('Missing an enrolled terminal payout locator');
-		if (conversion) originalConversionOwners.add(owner);
-		return owner;
+		return pick;
+	}
+	/**
+	 * The candidate rule of a restored conversion row (#2151 T7a, contract
+	 * v1.1 section 3.3 and S4), in place of the original device's, which
+	 * reads the conversion's record that no backup carries: the engine names
+	 * the channel's opening candidate in every era's claim, so it must name
+	 * the row's channel, with `isInitiator` this side's opener role as the
+	 * row keeps it, and, on a channel opened with an asset, whose opening row
+	 * the backup holds, the opening's funding. A restored claim's text.
+	 */
+	private restoredCandidate(
+		c: IOpeningCandidate,
+		owner: DualRecoveryLocator,
+		opening: string | undefined
+	): void {
+		const row = owner as ConversionRecoveryLocator;
+		if (
+			c.channelId !== row.channelId ||
+			c.isInitiator !== row.isOpener ||
+			(opening !== undefined &&
+				Transaction.fromHex(c.fundingTxHex).getId() +
+					':' +
+					c.fundingOutputIndex !==
+					opening)
+		)
+			throw Error('Unrecognized recovery opening or payout locator');
 	}
 	/**
 	 * The engine asks this before it publishes any generation 5 claim, and
@@ -911,9 +957,12 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		outputIndex: number,
 		payout: Transaction
 	): Buffer | undefined {
+		// In restored mode the record's lineage picks the row too: its tail
+		// is its claim's funding, its first edge an in-era child's era.
 		this.recoveryOwner(
 			channelId,
-			this.payouts.recordFunding(channelId, parentTxid, outputIndex, payout)
+			this.payouts.recordFunding(channelId, parentTxid, outputIndex, payout),
+			this.payouts.recordLineage(channelId, parentTxid, outputIndex, payout)
 		);
 		return this.payouts.outputRecoveryReceipt(
 			channelId,
@@ -925,9 +974,10 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	/**
 	 * A restore's receipt names its funding as a record does, by its
 	 * lineage's tail, read as the restore parses it (which reads only the
-	 * channel of a locator) before anything verifies it. A receipt that
-	 * does not parse takes the opening's locator here, and the restore
-	 * refuses it as before.
+	 * channel of a locator) before anything verifies it, and in restored
+	 * mode by its lineage's first edge too (#2151 T7a). A receipt that does
+	 * not parse takes the opening's locator here, and the restore refuses
+	 * it as before.
 	 */
 	async restoreOutputReceipt(
 		channelId: string,
@@ -936,22 +986,20 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 		payout: Transaction,
 		receipt: Buffer
 	): Promise<void> {
-		let funding: string | undefined;
+		let lineage: readonly WalletFundingHop[] | undefined;
 		try {
-			funding = lineageFunding(
-				readPayoutReceipt(
-					{ channelId } as DualRecoveryLocator,
-					parentTxid,
-					outputIndex,
-					payout,
-					receipt
-				).fundingLineage
-			);
+			lineage = readPayoutReceipt(
+				{ channelId } as DualRecoveryLocator,
+				parentTxid,
+				outputIndex,
+				payout,
+				receipt
+			).fundingLineage;
 		} catch {
-			funding = undefined;
+			lineage = undefined;
 		}
 		return this.restoreOutput(
-			this.recoveryOwner(channelId, funding),
+			this.recoveryOwner(channelId, lineageFunding(lineage), lineage),
 			parentTxid,
 			outputIndex,
 			payout,
@@ -967,11 +1015,11 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	 * an in-era child's issuance its splice brought in from a wallet coin
 	 * has no history at that funding to answer for it. The flag comes from
 	 * the locator's own read (`recoveryOwner`), so it never names another
-	 * era than the locator, and never a restored device's, which holds the
-	 * backup's opening locator only.
+	 * era than the locator: on a restored device a conversion row's kind
+	 * (#2151 T7a), and never an opening row's.
 	 */
 	private restoreOutput(
-		owner: DualRecoveryLocator,
+		{ owner, conversion }: RecoveryOwner,
 		parentTxid: string,
 		outputIndex: number,
 		payout: Transaction,
@@ -983,7 +1031,7 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 			outputIndex,
 			payout,
 			receipt,
-			originalConversionOwners.has(owner)
+			conversion
 		);
 	}
 	/**
@@ -995,19 +1043,17 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	 * candidate against the locator is skipped for that era alone, and the
 	 * era's own candidate rule takes its place: the opening's candidate
 	 * where this device holds one, the channel and this side's opener role
-	 * on either shape. An opening's claim, and a restored device's, which
-	 * holds only the backup's locator, keep that check.
+	 * on either shape. An opening's claim keeps that check. In restored mode
+	 * (#2151 T7a) no era is read: the backup's row picked by the claim's
+	 * funding and lineage is the owner, and a conversion row's candidate
+	 * rule is the row's own, its flag the row's kind.
 	 */
 	async recoverHtlc(ctx: IAssetOpeningHtlcPayout): Promise<Transaction | null> {
 		const scope = ctx.virtualPayout;
-		const owner = this.recoveryOwner(
+		const { owner, conversion, restored } = this.recoveryOwner(
 			ctx.candidate.channelId,
-			scope && scope.fundingTxid + ':' + scope.fundingOutputIndex
-		);
-		const restored = this.store.transaction(
-			(tx) =>
-				tx.get('tap/channel/v1/restored') !== undefined &&
-				tx.get(dualRecoveryPrefix + ctx.candidate.channelId) !== undefined
+			scope && scope.fundingTxid + ':' + scope.fundingOutputIndex,
+			ctx.fundingLineage
 		);
 		const era =
 			scope && !restored
@@ -1020,7 +1066,11 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 				: undefined;
 		if (era?.kind === 'conversion')
 			this.conversionCandidate(ctx.candidate, era);
-		return this.payouts.recoverHtlc(ctx, owner, era?.kind === 'conversion');
+		if (restored && conversion)
+			this.restoredCandidate(ctx.candidate, owner, restored.opening);
+		// The pair's flag: on the original device it is the era's kind over
+		// the same funding, which `era` read again for its candidate rule.
+		return this.payouts.recoverHtlc(ctx, owner, conversion);
 	}
 	/**
 	 * The engine's coin for an HTLC claim is gone: the outpoint's kept payout
@@ -1329,16 +1379,53 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	}
 
 	recoverOutput(ctx: IAssetOpeningPayout): Promise<Transaction | null> {
-		const restored = this.store.transaction((tx) =>
-			tx.get('tap/channel/v1/restored') === undefined
-				? undefined
-				: tx.get(dualRecoveryPrefix + ctx.candidate.channelId)
-		);
-		if (restored !== undefined)
-			return this.payouts.recoverConfirmed(
-				ctx,
-				readDualRecoveryLocator(ctx.candidate.channelId, restored)
-			);
+		// Restored mode (#2151 T7a, contract v1.1 section 3.3): the backup's
+		// row the claim's funding and lineage pick, in one transaction with
+		// the mode's own read. The claim's funding is its member's, else at
+		// state 0 its candidate's; one that does not parse picks by the
+		// lineage only, and the payout wallet refuses it as before.
+		const member = ctx.update ?? ctx.splice;
+		const restored = this.store.transaction((tx) => {
+			const channelId = ctx.candidate.channelId;
+			if (!restoredChannel(tx, channelId)) return undefined;
+			let funding: string | undefined;
+			try {
+				funding = member
+					? member.fundingTxid + ':' + member.fundingOutputIndex
+					: Transaction.fromHex(ctx.candidate.fundingTxHex).getId() +
+						':' +
+						ctx.candidate.fundingOutputIndex;
+			} catch {
+				funding = undefined;
+			}
+			return {
+				funding,
+				pick: restoredOwner(tx, channelId, funding, ctx.fundingLineage)
+			};
+		});
+		if (restored?.pick) {
+			const { owner, conversion, opening } = restored.pick;
+			if (conversion) {
+				// The original device's lineage refusal (S3): a conversion era's
+				// claim names a lineage that ends at its own funding, so the
+				// stored record's tail is the claim's, and the receipt gate's pick
+				// of that record is the claim's row.
+				let tail: string | undefined;
+				try {
+					tail = lineageFunding(ctx.fundingLineage);
+				} catch {
+					tail = '';
+				}
+				if (tail === undefined || tail !== restored.funding)
+					throw Error('Invalid virtual payout authorization or funding scope');
+				this.restoredCandidate(ctx.candidate, owner, opening);
+			}
+			return this.payouts.recoverConfirmed(ctx, owner, conversion);
+		}
+		// No row of a restored channel answers: the original device's path,
+		// which on a restored store, holding no record of an opening or a
+		// conversion to claim from, keeps today's texts ("Missing original
+		// update payout device", "Missing original splice payout owner").
 		const payoutOwner = (id: string) => {
 			const owner = this.local(id);
 			if ((owner.walletGeneration === 5) !== (ctx.walletGeneration === 5))
