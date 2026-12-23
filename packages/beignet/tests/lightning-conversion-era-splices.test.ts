@@ -1224,12 +1224,23 @@ const paidRounds = async (
  * commitments completed from them, so the commitments, proofs, leaves and
  * signatures all agree and only the to_local script keys are not the
  * delayed payout at the seed. Written over `exit-evidence` and the `exits`
- * receipt, as each part's writer encodes it.
+ * receipt, as each part's writer encodes it. With `payout`, the seat's own
+ * payout key in the pair is that key instead, so its outputs on both
+ * commitments, the plain one on the peer's included, are locked to it.
  */
-const corruptSeed = async (era: Era, s: Seat, wrong: string): Promise<void> => {
+const corruptSeed = async (
+	era: Era,
+	s: Seat,
+	wrong: string,
+	payout?: string
+): Promise<void> => {
 	const peer = era.seats[1 - s.me];
 	const rows = rowsOf(s.store);
 	const x = partsOf(rows, s.attempt);
+	const at = x.record.isInitiator ? 0 : 1;
+	const paired = x.pair.map((p, i) =>
+		i === at && payout !== undefined ? { ...p, payoutKey: payout } : p
+	);
 	const views = exitViews(era.x.w, s.p.s, era.x.f);
 	const plan = (seat: Seat): ReturnType<typeof storedConversionLocal> =>
 		seat.store.transaction((tx) => storedConversionLocal(tx, seat.attempt));
@@ -1242,7 +1253,7 @@ const corruptSeed = async (era: Era, s: Seat, wrong: string): Promise<void> => {
 	const requests = seedRequests(
 		{
 			final: x.final,
-			pair: [x.pair[0], x.pair[1]],
+			pair: [paired[0], paired[1]],
 			terms: x.terms,
 			binding: { minimumDepth: x.depth },
 			local: { joint: own.joint }
@@ -2066,6 +2077,25 @@ describe('SP2: splices at a seed of 0 (#2151 T5b4b)', function () {
 				for (const [what, run, text] of failing)
 					expect(await run(), name + ' ' + what).to.deep.equal(throws(text));
 			}
+	});
+
+	it("the loader's exit check of the other side's output: a stored seed exit whose output for this side on the peer's commitment is not this side's plain payout key is refused, at a seed of 0 and of 4", async () => {
+		for (const N of ['0', '4'] as const) {
+			const era = await world(1, N);
+			// The taker, which holds units at the seed in world 1.
+			const bad = taker(era);
+			await corruptSeed(era, bad, N, '02' + hex(pub(9).subarray(1)));
+			expect(
+				await outcome(() =>
+					loadConversionSpliceParent(
+						bad.p.s.wallet,
+						bad.store,
+						queryOf(bad, recordAt(bad), era.N)
+					)
+				),
+				era.name
+			).to.deep.equal(throws(T.exit));
+		}
 	});
 
 	it("the delayed-key check at the state 0 exit members: a stored seed exit whose to_local script key is not the delayed payout at the seed's N is refused at sign, verify and retain, before any share", async () => {
@@ -2937,6 +2967,66 @@ describe('SP7: asset, plain, asset (#2151 T5b4b)', function () {
 					'adopt',
 					(): Promise<void> =>
 						zero.wallet.confirmSpliceFunding(observed(o, 'adopt'))
+				]
+			] as const)
+				expect(await outcome(run), s.name + ' ' + mode).to.deep.equal(
+					throws(T.noAdmission)
+				);
+		}
+	});
+
+	it("a splice of another conversion era of the channel never adopts into the current one: the candidate's receipts walk to a conversion era whose final digest is not the current era's", async () => {
+		const era = await world(1, '4');
+		const other = await world(2, '0');
+		for (const s of era.seats) {
+			const rows = rowsOf(s.store);
+			// Another conversion to an asset of this channel, live and with
+			// its own funding: world 2's record and parts, relabelled.
+			const o = other.seats[s.me];
+			const from = rowsOf(o.store);
+			const planted: Rows = {};
+			for (const [key, value] of Object.entries(from))
+				if (key === attemptKey(o.attempt))
+					planted[key] = JSON.stringify({
+						...(JSON.parse(value) as Record<string, unknown>),
+						channelId: s.channelId
+					});
+				else if (key.startsWith(attemptKey(o.attempt) + '/'))
+					planted[key] = value;
+			const y = partsOf(from, o.attempt);
+			const copy = copyOf(s, {
+				...rows,
+				...planted,
+				...eraZeroReceipt(s, era, rows, y.outpoint)
+			});
+			const walked = eras.claimEra(
+				eras.storeRows(copy.store),
+				eras.storeKeys(copy.store),
+				s.channelId,
+				'e8'.repeat(32) + ':0'
+			);
+			expect(
+				walked?.kind === 'conversion' ? walked.finalDigest : walked?.kind,
+				s.name + ' walked'
+			).to.equal(y.record.finalDigest);
+			const obs = {
+				channelId: s.channelId,
+				finalDigest: 'e5'.repeat(32),
+				fundingTxid: 'e8'.repeat(32),
+				fundingOutputIndex: 0,
+				blockHash: era.x.block.hash,
+				blockHeight: era.x.block.height
+			};
+			for (const [mode, run] of [
+				[
+					'verify',
+					(): Promise<void> =>
+						copy.wallet.verifySpliceFunding(observed(obs, 'verify'))
+				],
+				[
+					'adopt',
+					(): Promise<void> =>
+						copy.wallet.confirmSpliceFunding(observed(obs, 'adopt'))
 				]
 			] as const)
 				expect(await outcome(run), s.name + ' ' + mode).to.deep.equal(

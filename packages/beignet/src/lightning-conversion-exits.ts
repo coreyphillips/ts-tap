@@ -640,10 +640,18 @@ export const seedRequests = (
 			}
 		]
 	};
-	return {
-		local: updateRequest(round, round.members[0], 'local', inventory, ledger),
-		remote: updateRequest(round, round.members[0], 'remote', inventory, ledger)
-	};
+	// Built in initiator-holder order, as `candidateRequests` always built
+	// them, so when both views are refused the text is the one it gave.
+	const order: ('local' | 'remote')[] = roles.isInitiator
+		? ['local', 'remote']
+		: ['remote', 'local'];
+	const built = new Map(
+		order.map((side) => [
+			side,
+			updateRequest(round, round.members[0], side, inventory, ledger)
+		])
+	);
+	return { local: built.get('local')!, remote: built.get('remote')! };
 };
 
 /** An attempt's rows as one candidate round at N reads them: the fresh joint and payout keys and the terms' units, in initiator-holder order. */

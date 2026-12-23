@@ -1490,11 +1490,11 @@ there. Claims read the era their funding belongs to; the backup still
 carries the opening's locator only, so a wallet restored from it does not
 claim a converted channel's outputs. A converted era's splice children are
 listed, paid and claimed by the era they belong to: each converted era
-keeps its own splice head, and the opening's stays as it was. Payments over a converted channel
-revoke the parent's state. If a reorganisation deeper than the conversion's
-lock depth later undoes its adoption, and an input of its candidate is
-double-spent, the engine opens no exit (its stuck case), and the host shows
-the channel with no asset view.
+keeps its own splice head, and the opening's stays as it was. Payments over
+a converted channel revoke the parent's state. If a reorganisation deeper
+than the conversion's lock depth later undoes its adoption, and an input of
+its candidate is double-spent, the engine opens no exit (its stuck case),
+and the host shows the channel with no asset view.
 
 The first state of a converted channel is the conversion's seed. Once a
 payment passes a converted channel's seed, a build before this one cannot

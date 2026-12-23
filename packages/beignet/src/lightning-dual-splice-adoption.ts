@@ -582,7 +582,12 @@ export async function retractWalletSpliceFunding(
 		// mark at that era's own head is the hold every later round and
 		// splice of the era refuses on until the engine reconciles.
 		const era = walkedEra(store, c);
-		if (!era) throw Error('Missing adopted channel head');
+		if (!era) {
+			// A retract with no receipt pointer keeps the text it gave
+			// before the walk.
+			attemptFor(store, c);
+			throw Error('Missing adopted channel head');
+		}
 		const current = active(store, era);
 		const key = 'adoption/' + c.finalDigest;
 		const recorded = spliceEvidence(store, key);
