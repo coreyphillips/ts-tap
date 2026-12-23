@@ -1918,6 +1918,17 @@ describe('SP2: splices at a seed of 0 (#2151 T5b4b)', function () {
 						T.consent
 					],
 					[
+						'another joint key in the pair',
+						(): Promise<Outcome> =>
+							load(
+								pairedOf(rows, s, (p) => ({
+									...p,
+									jointKey: hex(pub(9).subarray(1))
+								}))
+							),
+						T.consent
+					],
+					[
 						'a joint key not held',
 						(): Promise<Outcome> =>
 							load(
@@ -2121,6 +2132,20 @@ const planned = (
 			pack(change(unpack<Record<string, unknown>>(unbytes(rows[key]))))
 		)
 	};
+};
+/** `rows` with seat `s`'s own proposal in the conversion's pair changed by `change`, as its writer packs the pair. */
+const pairedOf = (
+	rows: Rows,
+	s: Seat,
+	change: (p: ConversionProposal) => ConversionProposal
+): Rows => {
+	const key = partOf(s.attempt, 'paired');
+	const own = partsOf(rows, s.attempt).record.isInitiator ? 0 : 1;
+	const proposals = unpack<string[]>(unbytes(rows[key])).map((p, i) => {
+		const proposal = unpack<ConversionProposal>(unbytes(p));
+		return bytes(pack(i === own ? change(proposal) : proposal));
+	});
+	return { ...rows, [key]: bytes(pack(proposals)) };
 };
 /** `rows` with seat `s`'s binding changed by `change`, as its writer packs it. */
 const boundOf = (
