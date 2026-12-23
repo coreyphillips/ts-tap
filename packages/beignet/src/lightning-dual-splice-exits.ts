@@ -8,7 +8,8 @@ import {
 	type IOpeningView
 } from './lightning-engine';
 import type { AssetLightningWallet } from './lightning-service';
-import { storeRows } from './lightning-asset-era';
+import { spliceEra, storeRows } from './lightning-asset-era';
+import { checkDelayedExit } from './lightning-dual-splice-parent';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
 	bytes,
@@ -349,6 +350,26 @@ async function exitContext(
 		}
 		if (v[b].local.tx.getHash().equals(v[b].remote.tx.getHash()))
 			throw Error('Indistinguishable holder commitment templates');
+	}
+	// A conversion era's record member at its seed of 0, no splice of the
+	// era adopted (#2151 T5b4b, contract v1.2 section 2): its stored exits'
+	// delayed keys, which the loader cannot check (no conversion part keeps
+	// a holder's revocation key), checked here at the seed under each holder
+	// view's revocation key, the local exit's under the local view's and the
+	// remote's under the remote's. An adopted child's exits are its own
+	// splice's, which SG's head path checks with their stored keys.
+	const era = spliceEra(store, ctx.channelId);
+	if (era?.kind === 'conversion' && !('adoptedDigest' in origin)) {
+		const mine = origin.localOwner === 'initiator' ? 0 : 1;
+		for (const side of holders)
+			checkDelayedExit(
+				originalExits[side],
+				opening[side === 'local' ? mine : 1 - mine].payoutKey,
+				ctx.channelId,
+				String(era.seed.stateNumber),
+				ctx.oldOutpoint,
+				v.parent[side].keys.revocationPubkey
+			);
 	}
 	const reversed = local.proposal.owner !== origin.localOwner;
 	const participants = binding.pair.map((p, i): ExitParticipant => {

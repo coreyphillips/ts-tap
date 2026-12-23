@@ -132,11 +132,18 @@ export function readPayoutReceipt(
 	};
 }
 
+/**
+ * Checks a terminal payout receipt before its import. `conversion`
+ * (#2151 T5b4b) is set by the original device's import for a conversion
+ * era's locator alone: its lineage's first edge is the era's record edge
+ * into the era's own funding, taken as verified as HP's claims take it.
+ */
 export async function verifyPayoutReceipt(
 	wallet: AssetLightningWallet,
 	owner: DualRecoveryLocator,
 	payout: Transaction,
-	p: PendingPayout
+	p: PendingPayout,
+	conversion = false
 ): Promise<void> {
 	const keys = [owner.payout, p.script, p.anchor].map(tapgarden.keyFromRecord);
 	if (
@@ -181,7 +188,8 @@ export async function verifyPayoutReceipt(
 				wallet,
 				funding,
 				owner.openingOutpoint,
-				route!
+				route!,
+				conversion
 			))
 		)
 			throw Error(

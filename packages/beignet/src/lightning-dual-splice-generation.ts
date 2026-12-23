@@ -18,13 +18,19 @@ import {
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import type { AssetLightningWallet } from './lightning-service';
 import type { AssetOpenPair, IAssetOpenExit } from './lightning-engine';
-import { assetEra, type EraParticipant } from './lightning-asset-era';
+import {
+	eraSpliceHead,
+	spliceEra,
+	storeRows,
+	type EraParticipant
+} from './lightning-asset-era';
 import { loadSecuredSpliceInventory } from './lightning-dual-splice-proposal';
 import type {
 	LocalSplice,
 	WalletSpliceContext
 } from './lightning-dual-splice-proposal';
 import {
+	loadConversionSpliceParent,
 	loadOpeningSpliceParent,
 	verifyExitShares
 } from './lightning-dual-splice-parent';
@@ -47,9 +53,29 @@ async function loadConfirmedSpliceFunding(
 			throw Error('Missing original asset channel record');
 		return value;
 	};
-	const era = opened(assetEra(store, ctx.channelId));
+	const era = opened(spliceEra(store, ctx.channelId));
 	const original: AssetOpenPair<EraParticipant> = opened(era.participants());
-	if (!spliceEvidence(store, 'active/' + ctx.channelId)) {
+	// The era's own splice head: era 0's `active/` row for the opening, the
+	// era's own key for a conversion era (#2151 T5b4b), never another era's.
+	const adopted =
+		era.kind === 'opening'
+			? spliceEvidence(store, 'active/' + ctx.channelId)
+				? readSpliceRecord<ActiveSplice>(store, 'active/' + ctx.channelId)
+				: undefined
+			: eraSpliceHead(storeRows(store), era);
+	if (!adopted) {
+		// No splice of the era adopted: its own funding. The opening's loader
+		// reads its state 0, whatever the context's; a conversion era's reads
+		// its seed's exits at the seed, at every state (#2151 T5b4b), and the
+		// secured state above the seed is overlaid on either below.
+		if (era.kind === 'conversion') {
+			const origin = await loadConversionSpliceParent(wallet, store, ctx);
+			return {
+				...origin,
+				participants: original,
+				parentExits: opened(era.exits())
+			};
+		}
 		const origin = await loadOpeningSpliceParent(wallet, store, {
 			...ctx,
 			stateNumber: 0n
@@ -61,7 +87,7 @@ async function loadConfirmedSpliceFunding(
 			parentExits: opened(era.exits())
 		};
 	}
-	const head = readSpliceRecord<ActiveSplice>(store, 'active/' + ctx.channelId);
+	const head = adopted;
 	if (
 		head.reconciling ||
 		head.outpoint !== point(ctx.oldOutpoint) ||
@@ -231,10 +257,10 @@ async function loadConfirmedSpliceFunding(
 		))
 	)
 		throw Error('Adopted funding is not buried and unspent');
-	const current = readSpliceRecord<ActiveSplice>(
-		store,
-		'active/' + ctx.channelId
-	);
+	const current =
+		era.kind === 'opening'
+			? readSpliceRecord<ActiveSplice>(store, 'active/' + ctx.channelId)
+			: opened(eraSpliceHead(storeRows(store), era));
 	if (
 		current.reconciling ||
 		current.finalDigest !== head.finalDigest ||

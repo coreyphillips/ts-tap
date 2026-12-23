@@ -257,7 +257,8 @@ export class PayoutWallet {
 		parentTxid: string,
 		outputIndex: number,
 		transaction: Transaction,
-		raw: Buffer
+		raw: Buffer,
+		conversion = false
 	): Promise<void> {
 		const payout = Transaction.fromBuffer(transaction.toBuffer());
 		const base = payoutReceiptKey(
@@ -304,7 +305,7 @@ export class PayoutWallet {
 					return;
 			}
 		}
-		await verifyPayoutReceipt(this.wallet, owner, payout, held);
+		await verifyPayoutReceipt(this.wallet, owner, payout, held, conversion);
 		if (this.closed) throw Error('Asset payout wallet stopped');
 		// Read again: a payout kept at the base key meanwhile moves this one
 		// under its txid, and is no conflict.

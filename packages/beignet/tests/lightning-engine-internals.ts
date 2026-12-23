@@ -292,6 +292,21 @@ export interface Internals {
 		): { next: { local: bigint; peer: bigint } };
 		encodeRevokeAndAckMessage(message: Record<string, unknown>): Buffer;
 	};
+	/**
+	 * The committed state an asset splice of a converted channel names
+	 * (#2151 T5b4b, E18): `assetSpliceUpdateHead`
+	 * (`storage/asset-update-history.js`), which at a seed answers the
+	 * seeded state at N. Undefined on an engine without it.
+	 */
+	head?: {
+		assetSpliceUpdateHead(
+			store: object,
+			id: string
+		): {
+			nextNumber: bigint;
+			committed?: { height: string; digest: string };
+		};
+	};
 	/** The engine's splice_init and splice_ack codec: undefined on an engine without it. */
 	spliceMessages?: {
 		encodeSpliceMessage(message: Record<string, unknown>): Buffer;
@@ -481,6 +496,9 @@ export const internals = (): Internals | undefined => {
 				'assetUpdateHistory' | 'spliceBoundDigest' | 'currentAssetSeedHeight'
 			>
 		>('storage/asset-update-history.js');
+		const spliceHead = optional<NonNullable<Internals['head']>>(
+			'storage/asset-update-history.js'
+		);
 		const ledger = optional<
 			Pick<NonNullable<Internals['seed']>, 'applyAssetChanges'>
 		>('channel/asset-splice-update-ledger.js');
@@ -642,6 +660,10 @@ export const internals = (): Internals | undefined => {
 							encodeRevokeAndAckMessage:
 								commitmentMessages.encodeRevokeAndAckMessage
 						}
+					: undefined,
+			head:
+				typeof spliceHead?.assetSpliceUpdateHead === 'function'
+					? spliceHead
 					: undefined,
 			cancel:
 				typeof transportModule?.AssetConversionTransport === 'function' &&

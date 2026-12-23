@@ -10,7 +10,15 @@ import {
 	unhex
 } from './lightning-dual-funding-data';
 import type { AssetLightningWallet } from './lightning-service';
-import { assetEra } from './lightning-asset-era';
+import {
+	claimEra,
+	eraSpliceHead,
+	eraSpliceHeadKey,
+	spliceEra,
+	storeKeys,
+	storeRows,
+	type AssetEra
+} from './lightning-asset-era';
 import type {
 	LocalSplice,
 	SpliceProposal
@@ -103,6 +111,45 @@ function attemptFor(
 	if (!pointer) throw Error('Missing original-device exit receipt');
 	return hex(unbytes(pointer));
 }
+/**
+ * The splice head of the era a splice belongs to (#2151 T5b4b, contract
+ * v1.2 section 2, row 5), relative to the splice namespace as `put` and
+ * `active` read it: era 0's `active/<channelId>` for the opening, a
+ * conversion era's own `eraSpliceHeadKey`, never era 0's, which on asset,
+ * plain, asset still names era 0's child.
+ */
+const headKey = (era: AssetEra): string =>
+	era.kind === 'opening'
+		? 'active/' + era.channelId
+		: eraSpliceHeadKey(era.channelId, era.finalDigest).slice(
+				spliceNamespace.length
+			);
+/**
+ * The era a splice's candidate belongs to, by the claim era's walk from
+ * the candidate's receipt back to its era's root (#2151 T5b4b), with no
+ * hold read: the retract must run under one.
+ */
+const walkedEra = (
+	store: lightning.LightningStore,
+	c: WalletSpliceObservation
+): AssetEra | undefined =>
+	claimEra(
+		storeRows(store),
+		storeKeys(store),
+		c.channelId,
+		c.fundingTxid + ':' + c.fundingOutputIndex
+	);
+/**
+ * The check shared by the adoption's verify and adopt. The current era
+ * comes through `spliceEra` for its holds only (#2151 T5b4b, contract v1.2
+ * section 1): a held era refuses with the held text, as era 0's always
+ * did, a hold no head names included, while a seed mismatch does not
+ * refuse here, since this finishes a splice already signed and on chain,
+ * which refusing would strand. The receipt is loaded first, and the era
+ * the candidate's receipts walk back to must be that current era (its
+ * kind, and a conversion era's final digest), so a splice of another era
+ * never adopts into this one's head.
+ */
 async function verified(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
@@ -111,8 +158,10 @@ async function verified(
 	lock(c, 'verify');
 	if (wallet.network !== 'regtest')
 		throw Error('Splice confirmation requires regtest');
-	const admission = assetEra(store, c.channelId)?.local();
+	const era = spliceEra(store, c.channelId, { mismatch: false });
+	const admission = era?.local();
 	if (
+		!era ||
 		!admission ||
 		(admission.walletGeneration !== 4 && admission.walletGeneration !== 5)
 	)
@@ -126,6 +175,15 @@ async function verified(
 		branch.outputIndex !== c.fundingOutputIndex
 	)
 		throw Error('Observed funding differs from retained candidate');
+	const walked = walkedEra(store, c);
+	if (
+		!walked ||
+		walked.kind !== era.kind ||
+		(walked.kind === 'conversion' &&
+			era.kind === 'conversion' &&
+			walked.finalDigest !== era.finalDigest)
+	)
+		throw Error('Missing original generation four wallet admission');
 	const tx = proof.decodeTx(unhex(branch.funding.fundingTxHex));
 	const checkBlock = async (): Promise<void> => {
 		const b = await tapgarden.buriedBlock(
@@ -307,7 +365,16 @@ async function verified(
 	if (expected.size) throw Error('Incomplete splice receipts');
 	await checkBlock();
 	lock(c, 'verify');
-	return { local, records, receipt, attempt, prefix, checkBlock };
+	return {
+		local,
+		records,
+		receipt,
+		attempt,
+		prefix,
+		checkBlock,
+		head: headKey(era),
+		era
+	};
 }
 function admittedGeneration(
 	c: WalletSpliceObservation,
@@ -353,12 +420,14 @@ export async function verifyWalletSpliceFunding(
 		admittedGeneration(c, checked, readSpliceRecord<Adoption>(store, key));
 	}
 }
+/** The era's splice head: era 0's `active/` row, or a conversion era's own (#2151 T5b4b). */
 function active(
 	store: lightning.LightningStore,
-	channel: string
+	era: AssetEra
 ): ActiveSplice | undefined {
-	return spliceEvidence(store, 'active/' + channel)
-		? readSpliceRecord<ActiveSplice>(store, 'active/' + channel)
+	if (era.kind === 'conversion') return eraSpliceHead(storeRows(store), era);
+	return spliceEvidence(store, 'active/' + era.channelId)
+		? readSpliceRecord<ActiveSplice>(store, 'active/' + era.channelId)
 		: undefined;
 }
 function put(
@@ -387,7 +456,9 @@ export async function confirmWalletSpliceFunding(
 		const { records, local, prefix, receipt, attempt } = verifiedFunding;
 		const parentOutpoint =
 			receipt.parent.fundingTxid + ':' + receipt.parent.outputIndex;
-		const prior = active(store, c.channelId);
+		// The head of the era the walk found the candidate's in, which is the
+		// current era: era 0's row is written for an opening alone.
+		const prior = active(store, verifiedFunding.era);
 		const historyKey = 'adoption/' + c.finalDigest;
 		const recorded = spliceEvidence(store, historyKey)
 			? readSpliceRecord<Adoption>(store, historyKey)
@@ -491,7 +562,7 @@ export async function confirmWalletSpliceFunding(
 			tx.put(spliceNamespace + historyKey, JSON.stringify(bytes(pack(entry))));
 			const { owned: _owned, previousDigest: _previous, ...head } = entry;
 			tx.put(
-				spliceNamespace + 'active/' + c.channelId,
+				spliceNamespace + verifiedFunding.head,
 				JSON.stringify(bytes(pack(head)))
 			);
 		});
@@ -506,7 +577,18 @@ export async function retractWalletSpliceFunding(
 	const c = context(source);
 	await wallet.lock('wallet', async () => {
 		lock(c, 'retract');
-		const current = active(store, c.channelId);
+		// The era by the walk alone, never through `spliceEra`: a retract
+		// runs under a hold (#2151 T5b4b, contract v1.2 section 1), and its
+		// mark at that era's own head is the hold every later round and
+		// splice of the era refuses on until the engine reconciles.
+		const era = walkedEra(store, c);
+		if (!era) {
+			// A retract with no receipt pointer keeps the text it gave
+			// before the walk.
+			attemptFor(store, c);
+			throw Error('Missing adopted channel head');
+		}
+		const current = active(store, era);
 		const key = 'adoption/' + c.finalDigest;
 		const recorded = spliceEvidence(store, key);
 		const pending = !recorded;
@@ -556,7 +638,9 @@ export async function retractWalletSpliceFunding(
 			blockHash,
 			blockHeight
 		} = head;
-		put(store, 'active/' + c.channelId, {
+		// Rewritten reconciling, never deleted: an era with no head would
+		// take the funding the child spent as its live one.
+		put(store, headKey(era), {
 			finalDigest,
 			attempt: headAttempt,
 			outpoint,

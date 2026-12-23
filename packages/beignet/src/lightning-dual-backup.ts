@@ -3,6 +3,7 @@ import {
 	backupEra,
 	claimEra,
 	openingChannels,
+	type AssetEra,
 	type ConversionEra
 } from './lightning-asset-era';
 import {
@@ -129,11 +130,15 @@ function conversionLocator(
  * a claim on that funding belongs to (#2151 T5b2), which the receipt
  * members and an HTLC claim read; without one, which is the backup's
  * call, the opening's, as before claims found their era by funding.
+ * `kind` (#2151 T5b4b) hears the era's kind beside the locator, from the
+ * same one read in this transaction, so the import of a confirmed claim
+ * takes its conversion flag from the very era its locator names.
  */
 export function originalDualRecoveryLocator(
 	tx: lightning.LightningStoreTransaction,
 	channelId: string,
-	claimed?: string
+	claimed?: string,
+	kind?: (era: AssetEra['kind']) => void
 ): DualRecoveryLocator | undefined {
 	// Read inside this transaction and used only in it. The locator stands
 	// on whole records: a row missing is refused, never read as a value.
@@ -143,6 +148,7 @@ export function originalDualRecoveryLocator(
 			? backupEra(rows, channelId)
 			: claimEra(rows, (prefix) => tx.keys(prefix), channelId, claimed);
 	if (era === undefined) return undefined;
+	kind?.(era.kind);
 	if (era.kind === 'conversion') return conversionLocator(era, channelId);
 	const attempt = era.attempt;
 	const local = recorded(era.local());

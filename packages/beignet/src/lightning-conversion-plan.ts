@@ -50,7 +50,7 @@ import {
 } from './lightning-dual-splice-exits';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
 import type { WalletSpliceParentView } from './lightning-dual-splice-proposal';
-import type { UpdateReceipt } from './lightning-dual-update';
+import type { SeedUpdateReceipt } from './lightning-dual-update';
 import {
 	scripts,
 	type AssetOpenPair,
@@ -229,7 +229,7 @@ const publicExit = (e: IAssetOpenExit): ConversionPublicExit => ({
 });
 /** A secured receipt's exit of `side`: its proofs and the commitment's own leaves, as `priorExit` reads them. */
 const securedExit = (
-	r: UpdateReceipt,
+	r: SeedUpdateReceipt,
 	side: 'local' | 'remote'
 ): ConversionPublicExit => {
 	const proofs = side === 'local' ? r.localProofs : r.remoteProofs;
@@ -314,7 +314,7 @@ export const enrolledParent = (origin: {
 	minimumDepth: number;
 	parentFunding: FinalOpeningFunding;
 	parentExits: { local: IAssetOpenExit; remote: IAssetOpenExit };
-	secured?: UpdateReceipt;
+	secured?: SeedUpdateReceipt;
 	adopted?: WalletSpliceExitReceipt;
 }): EnrolledParent => {
 	const common = {
