@@ -1,4 +1,5 @@
 import { encoding, lightning, rfq, TapError } from 'ts-tap';
+import { HELD } from './lightning-asset-era';
 import { conversionMarkerOf } from './lightning-conversion-quote';
 import type {
 	IAssetConversionParentFacts,
@@ -34,8 +35,6 @@ export const CONVERSION_TERMS_TEXTS = {
 	reserve: "Asset conversion would breach the quote giver's reserve",
 	several: 'Asset conversion of several issuances needs a later version',
 	another: 'Asset conversion quote names another asset',
-	converted:
-		'Asset conversion of a converted channel to bitcoin needs a later version',
 	ledger: "Asset conversion host ledger is not at the parent's state"
 } as const;
 
@@ -139,18 +138,27 @@ export const conversionTermsDigest = (bytes: string): Buffer =>
 		])
 	);
 
-/** What a to-bitcoin build reads of this side's channel ledger. */
+/**
+ * What a to-bitcoin build reads of this side's channel ledger: the current
+ * era's (#2151 T5b4c), an opening's or a conversion's.
+ */
 export interface ConversionLedger {
-	/** This side's view of the channel's ledger; undefined when the store holds no opening. */
+	/** This side's view of the channel's ledger; undefined when the store holds no asset era. */
 	view: AssetProfileChannelView | undefined;
-	/** The channel has a conversion era row (`dual-conversion/v1/era/`). */
-	converted: boolean;
+	/**
+	 * The current era's seed state number, from the same era read as the
+	 * view: `0n` for an opening, or with no era. With no round past the
+	 * seed the ledger is at the seed's state, which at a converted era's
+	 * seed N >= 1 is N, never 0.
+	 */
+	seed: bigint;
 }
 
 /**
  * To bitcoin, this side's ledger as the build reads it, refused in the
- * build's order: at the parent's state with one funding, never converted,
- * and holding exactly `assetId`. The proposal reads it again (#2151 T2a).
+ * build's order: at the parent's state with one funding (the round head's
+ * state, else the era's seed), not held, and holding exactly `assetId`.
+ * The proposal reads it again (#2151 T2a).
  */
 export const conversionLedgerAt = (
 	ledger: ConversionLedger | undefined,
@@ -163,13 +171,13 @@ export const conversionLedgerAt = (
 		!view ||
 		view.unreadable ||
 		view.fundings.length !== 1 ||
-		(view.head?.stateNumber ?? 0n) !== BigInt(stateNumber)
+		(view.head?.stateNumber ?? ledger!.seed) !== BigInt(stateNumber)
 	)
 		return refuse(x.ledger);
-	// The ledger is the opening's until the sites that convert read the
-	// era (#2151 T5b4): a converted channel's is not the one its units
-	// are now in.
-	if (ledger!.converted) refuse(x.converted);
+	// Held after the ledger check and before the issuances (#2151 T5b4c):
+	// the engine holds the channel on this era's funding, and a conversion
+	// over it would sell units a reorganisation may yet take back.
+	if (view.held) refuse(HELD);
 	if (view.issuances.length > 1) refuse(x.several);
 	if (view.issuances.length !== 1 || !view.issuances[0].equals(assetId))
 		refuse(x.another);
@@ -194,8 +202,8 @@ const byRole = <T>(
  * by an app's estimate, so equal inputs give equal bytes. Pure: the
  * to-bitcoin ledger is read by the caller. Throws a refusal with its text,
  * in this order: the balances add up; to bitcoin, the ledger is at the
- * parent's state, the channel was never converted, and it holds exactly
- * the quote's asset; there is something to trade, within the quote's
+ * parent's state, the channel is not held, and it holds exactly the
+ * quote's asset; there is something to trade, within the quote's
  * fill; to an asset, the giver keeps its reserve.
  *
  * The giver is this side when the quote is `'local'` (this book issued

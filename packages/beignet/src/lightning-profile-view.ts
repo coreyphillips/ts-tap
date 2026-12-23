@@ -318,25 +318,27 @@ const conversionFundings = (
 
 /**
  * The view of `channelId` read from the store, with `htlcs` the engine's
- * info lists for it: synchronous, store reads only, and never a throw.
- * Undefined when the store holds no asset era of the channel. A read that
- * fails (a reorganisation being reconciled, a funding with no receipt at
- * the head, a store fault) gives `unreadable`, with the fundings read so
- * far, and the fault goes to `onError`. A conversion era whose seed
- * mismatch row stands (#2151 T5b3) reads `unreadable` with no report,
- * which the round that found the mismatch made once. The era is the
- * channel's current one, a conversion's included (#2151 T5b1), unless
- * `era` names another: only the conversion's own ledger names the
- * opening's (`openingEra`), called inside this read so a fault of it reads
- * unreadable too.
+ * info lists for it, beside the era that read gave (#2151 T5b4c, contract
+ * v1.2 section 1): synchronous, store reads only, and never a throw. The
+ * read is undefined when the store holds no asset era of the channel. A
+ * read that fails (a reorganisation being reconciled, a funding with no
+ * receipt at the head, a store fault) gives `unreadable`, with the fundings
+ * read so far, and the fault goes to `onError`. A conversion era whose
+ * seed mismatch row stands (#2151 T5b3) reads `unreadable` with no report,
+ * which the round that found the mismatch made once. The era is always the
+ * channel's current one, a conversion's included (#2151 T5b1), held by its
+ * head's hold or by one no head names. `era` is the era that one read gave,
+ * undefined with none or when reading it threw: the conversion's ledger
+ * takes its seed from it, so the seed and the view come from the same
+ * `era/` read and never from two that a write between them could split.
+ * Internal: the public read is `readProfileChannel`.
  */
-export const readProfileChannel = (
+export const profileRead = (
 	store: lightning.LightningStore,
 	channelId: Buffer,
 	htlcs: readonly IProfileChannelHtlc[],
-	onError?: (error: unknown) => void,
-	era?: () => AssetEra | undefined
-): ProfileChannelRead | undefined => {
+	onError?: (error: unknown) => void
+): { read: ProfileChannelRead | undefined; era: AssetEra | undefined } => {
 	const id = hex(channelId);
 	const view: AssetProfileChannelView = {
 		channelId: Buffer.from(channelId),
@@ -347,20 +349,21 @@ export const readProfileChannel = (
 		peer: []
 	};
 	let rootSatoshis: bigint | undefined;
+	let era: AssetEra | undefined;
 	try {
 		// One era for the whole read: its rows are read once, for the plan,
 		// the fundings and the group alike.
-		const current = era ? era() : readAssetEra(storeRows(store), id);
-		if (current === undefined) return undefined;
+		const current = readAssetEra(storeRows(store), id);
+		if (current === undefined) return { read: undefined, era: undefined };
+		era = current;
 		// The flags first, so a view that fails after them still says them.
 		// The current era's hold is its head's, or one no head names, which
 		// the scan finds (#2151 T5b3): until the settle pass writes a late
 		// settle, and at a mempool sighting, only the engine's hold refuses.
-		// An era a reader names is read as it names it.
 		if (current.kind === 'conversion') view.converted = true;
 		if (
 			current.hold !== undefined ||
-			(!era && headlessHold(storeRows(store), storeKeys(store), id))
+			headlessHold(storeRows(store), storeKeys(store), id)
 		)
 			view.held = true;
 		// A conversion era whose seed was found to differ pays nothing for
@@ -371,7 +374,7 @@ export const readProfileChannel = (
 			seedMismatched(storeRows(store), current)
 		) {
 			view.unreadable = true;
-			return { view };
+			return { read: { view }, era };
 		}
 		const fundings =
 			current.kind === 'opening'
@@ -435,7 +438,10 @@ export const readProfileChannel = (
 			(htlc) => htlc.direction === 'offered' && htlc.htlcId >= (next ?? 0n)
 		);
 		Object.assign(view, profileLeast(view.fundings, pending));
-		return { view, ...(rootSatoshis === undefined ? {} : { rootSatoshis }) };
+		return {
+			read: { view, ...(rootSatoshis === undefined ? {} : { rootSatoshis }) },
+			era
+		};
 	} catch (error) {
 		try {
 			onError?.(error);
@@ -443,23 +449,36 @@ export const readProfileChannel = (
 			// A reporter that fails changes nothing of the view.
 		}
 		view.unreadable = true;
-		return { view };
+		return { read: { view }, era };
 	}
 };
 
 /**
- * The view of a channel of the private splice profile (`readProfileChannel`,
- * over `era` when given), or undefined when the store holds no asset era
- * of it.
+ * The view of `channelId` (`profileRead`'s read): the channel's current
+ * era, read with its own hold and any no head names. No reader names
+ * another era (#2151 T5b4c): the conversion's ledger, the one reader that
+ * read the opening's, reads the current era's since a converted channel
+ * converts to bitcoin.
+ */
+export const readProfileChannel = (
+	store: lightning.LightningStore,
+	channelId: Buffer,
+	htlcs: readonly IProfileChannelHtlc[],
+	onError?: (error: unknown) => void
+): ProfileChannelRead | undefined =>
+	profileRead(store, channelId, htlcs, onError).read;
+
+/**
+ * The view of a channel of the private splice profile (`readProfileChannel`),
+ * or undefined when the store holds no asset era of it.
  */
 export const profileChannelView = (
 	store: lightning.LightningStore,
 	channelId: Buffer,
 	htlcs: readonly IProfileChannelHtlc[],
-	onError?: (error: unknown) => void,
-	era?: () => AssetEra | undefined
+	onError?: (error: unknown) => void
 ): AssetProfileChannelView | undefined =>
-	readProfileChannel(store, channelId, htlcs, onError, era)?.view;
+	readProfileChannel(store, channelId, htlcs, onError)?.view;
 
 /**
  * The decimal display of an issuance of the channel, from the meta its

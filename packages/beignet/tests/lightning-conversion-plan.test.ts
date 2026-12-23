@@ -78,8 +78,6 @@ const T = {
 	htlcs: 'Asset conversion parent holds HTLC units',
 	ledgerDiffers: 'Asset conversion ledger differs from the terms',
 	ledger: "Asset conversion host ledger is not at the parent's state",
-	converted:
-		'Asset conversion of a converted channel to bitcoin needs a later version',
 	reservation: 'Asset conversion giver reservation is no longer held',
 	notProposed: 'Asset conversion plan input was not proposed by this side',
 	authorizations: 'Unexpected asset conversion authorizations'
@@ -884,14 +882,16 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 				Buffer.of(1)
 			);
 			expect(await outcome(() => s.describe(pair))).to.equal(refused(T.ledger));
-			// The giver's side: an era row, then a generation 4 opening.
+			// The giver's side: an era row that does not read (#2151 T5b4c: the
+			// parent reads the current era through the splice era, where any era
+			// row refused as a converted channel's), then a generation 4 opening.
 			const v = w.giver;
 			expect(await outcome(() => v.describe(pair))).to.equal('answered');
 			v.store.transaction((tx) =>
 				tx.put(conversionEraKey(channelId), JSON.stringify({ version: 1 }))
 			);
 			expect(await outcome(() => v.describe(pair))).to.equal(
-				refused(T.converted)
+				refused('Unreadable asset conversion era')
 			);
 			v.store.transaction((tx) => tx.remove(conversionEraKey(channelId)));
 			const key = 'dual-opening/v1/local/' + opening.attempt;

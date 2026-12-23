@@ -1496,6 +1496,20 @@ than the conversion's lock depth later undoes its adoption, and an input of
 its candidate is double-spent, the engine opens no exit (its stuck case),
 and the host shows the channel with no asset view.
 
+A converted asset channel converts back to bitcoin: at its seed, after
+rounds above it, and after a splice of the same era, from the era's own
+funding at the era's state, its seed or its adopted child. Its quote, start
+and terms read the converted era's ledger. A held channel refuses the
+conversion with "Funding reorganization is awaiting reconciliation", and a
+channel whose seed was found to differ refuses it too. At a converted
+channel's seed the conversion binds the engine's digest of the seed, which
+the host does not see there: both engines put their own in the layout the
+two hosts agree to before either signs, and the host checks every field of
+that digest from its own rows but the next HTLC ids (beignet#2279), which
+no HTLC can use before the conversion ends the era. A channel converted to
+bitcoin converts to an asset again (asset, plain, asset) as any plain
+channel does, each era over its own rows.
+
 The first state of a converted channel is the conversion's seed. Once a
 payment passes a converted channel's seed, a build before this one cannot
 claim that channel's force-close outputs above the seed: do not downgrade
@@ -1899,7 +1913,9 @@ confirmed are kept: the record keeps the quote's rate and, to bitcoin, the
 units the taker sells beside them, so the trade stays after the book lets
 the quote go; an abandon deletes the terms and the trade with them. A
 record an earlier version wrote shows it only while the quote is kept too,
-one to three minutes after the start. A `reason`
+one to three minutes after the start, and to bitcoin only while the
+channel's current ledger is at the parent's state: none once its conversion
+confirmed, or while the channel is held. A `reason`
 in either is the peer's text when the peer ended the attempt: data, never
 to be trusted. Each call refuses first a closed
 service (`ERR_BEIGNET_LN_NOT_READY`) and a host without the option

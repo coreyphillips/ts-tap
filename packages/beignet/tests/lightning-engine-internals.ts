@@ -364,6 +364,17 @@ export interface Internals {
 		): { tx: { toHex(): string; getId(): string } };
 		validateAssetExitBranch(branch: unknown): unknown;
 		SqliteStorage: { prototype: object };
+		/**
+		 * The members of a secured state over the current asset era's
+		 * receipts (#2151 T5b4c, E21): the state's own, and each child a
+		 * splice at that height adds, which the engine's parent member of a
+		 * conversion is picked from. Undefined on an engine without it.
+		 */
+		assetUpdateFundingMembers?(
+			store: object,
+			id: string,
+			state: unknown
+		): Record<string, unknown>[];
 	};
 	check: (this: { request(): unknown }, host: unknown) => void;
 	refused: new (...args: never[]) => Error;
@@ -451,6 +462,9 @@ export const internals = (): Internals | undefined => {
 			validateAssetExitBranch?: NonNullable<
 				Internals['children']
 			>['validateAssetExitBranch'];
+			assetUpdateFundingMembers?: NonNullable<
+				Internals['children']
+			>['assetUpdateFundingMembers'];
 		}>('storage/asset-splice-exit-proofs.js');
 		const exits = optional<Internals['exits']>(
 			'storage/final-conversion-exits.js'
@@ -617,7 +631,11 @@ export const internals = (): Internals | undefined => {
 					? {
 							buildAssetSpliceCommitment: commitment.buildAssetSpliceCommitment,
 							validateAssetExitBranch: exitProofs.validateAssetExitBranch,
-							SqliteStorage
+							SqliteStorage,
+							...(typeof exitProofs.assetUpdateFundingMembers ===
+								'function' && {
+								assetUpdateFundingMembers: exitProofs.assetUpdateFundingMembers
+							})
 						}
 					: undefined,
 			funding:

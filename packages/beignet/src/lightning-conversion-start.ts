@@ -1,4 +1,5 @@
 import { lightning, rfq, TapError } from 'ts-tap';
+import { HELD } from './lightning-asset-era';
 import {
 	CONVERSION_FEERATE_MAX_PER_KW,
 	CONVERSION_FEERATE_MIN_PER_KW,
@@ -293,12 +294,13 @@ const preconditions = (
 	if (profile?.roundInProgress) refuse(R, E.round);
 	if (toAsset) return undefined;
 	// The builder's checks in its order, but the parent's state, which
-	// only the engine's facts give.
+	// only the engine's facts give: the current era's ledger (#2151 T5b4c),
+	// then a held one refused, as the builder refuses it.
 	const ledger = c.conversions.conversionLedger(hex(row.channelId));
 	const view = ledger.view;
 	if (!view || view.unreadable || view.fundings.length !== 1)
 		return refuse(R, X.ledger);
-	if (ledger.converted) refuse(R, X.converted);
+	if (view.held) refuse(R, HELD);
 	if (view.issuances.length > 1) refuse(R, X.several);
 	if (
 		view.issuances.length !== 1 ||
@@ -355,11 +357,15 @@ const tradeOf = (
 		bitcoinMsat = unitsWorthMsat(units, rate) - 1000n * feeSats;
 	} else {
 		const view = ledger?.view;
+		// A held view prices nothing, as one the build would refuse; with no
+		// round past the era's seed the ledger is at the seed (#2151 T5b4c).
 		if (
 			!view ||
 			view.unreadable ||
+			view.held ||
 			view.fundings.length !== 1 ||
-			(view.head?.stateNumber ?? 0n) !== BigInt(terms.parent.stateNumber)
+			(view.head?.stateNumber ?? ledger!.seed) !==
+				BigInt(terms.parent.stateNumber)
 		)
 			return undefined;
 		const held = view.fundings[0].balances.find((b) =>
@@ -544,7 +550,13 @@ export async function quoteConversion(
 			parent: {
 				txid: row.fundingTxid ?? '00'.repeat(32),
 				outputIndex: row.fundingOutputIndex ?? 0,
-				stateNumber: String(bitcoin?.ledger.view?.head?.stateNumber ?? 0n),
+				// To bitcoin the state the build compares with: the round
+				// head's, else the era's seed (#2151 T5b4c); to an asset 0.
+				stateNumber: bitcoin
+					? String(
+							bitcoin.ledger.view?.head?.stateNumber ?? bitcoin.ledger.seed
+						)
+					: '0',
 				type: toAsset ? 'plain' : 'asset',
 				channelType: ''
 			},

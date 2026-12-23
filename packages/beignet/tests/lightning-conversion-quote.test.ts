@@ -396,9 +396,11 @@ describe('the conversion quote kind (#2151 T1b)', () => {
 					},
 					false
 				],
+				// An era row that does not read: the current era's view is
+				// unreadable (#2151 T5b4c), where any era row refused as converted.
 				[
-					'converted',
-					`${REFUSED} Asset conversion of a converted channel to bitcoin needs a later version`,
+					'an era head that does not read',
+					`${REFUSED} the asset ledger of the channel cannot be read`,
 					(g): rfq.QuoteRequest => {
 						g.side.store.transaction((tx) =>
 							tx.put(conversionEraKey(CHANNEL), '"era"')

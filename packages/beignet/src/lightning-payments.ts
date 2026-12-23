@@ -25,6 +25,7 @@ import {
 	type IProfileChannelInfo,
 	type ITrackedOutput
 } from './lightning-engine';
+import { HELD } from './lightning-asset-era';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import { BeignetRfqTransport } from './lightning-transport';
 import { AssetChannelProvider, decodeAssetFunding } from './lightning-channel';
@@ -6357,13 +6358,16 @@ export const primaryNodePrice = (
 		let held = 0n;
 		let viewGroup: string | undefined;
 		if (!toAsset) {
-			const { view, converted } = host.conversionLedger(marker.channelId);
+			// The current era's ledger (#2151 T5b4c): a converted channel's
+			// units are its era's. A held one prices nothing, after the read
+			// check and before the issuances, as the build refuses it.
+			const { view } = host.conversionLedger(marker.channelId);
 			if (!view || view.unreadable)
 				return refuse(
 					refused,
 					'the asset ledger of the channel cannot be read'
 				);
-			if (converted) refuse(refused, CONVERSION_TERMS_TEXTS.converted);
+			if (view.held) refuse(refused, HELD);
 			if (view.issuances.length > 1)
 				refuse(refused, CONVERSION_TERMS_TEXTS.several);
 			if (view.issuances.length !== 1 || !view.issuances[0].equals(assetId))

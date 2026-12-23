@@ -8,6 +8,7 @@ import {
 	tapchannelmsg,
 	tapgarden
 } from 'ts-tap';
+import { eraSpliceHead, spliceEra, storeRows } from './lightning-asset-era';
 import {
 	readConversionFinal,
 	type ConversionFinalPart,
@@ -38,6 +39,7 @@ import {
 	unpack,
 	type Side
 } from './lightning-dual-funding-data';
+import { checkDelayedExit } from './lightning-dual-splice-parent';
 import { copyUpdateData } from './lightning-dual-update';
 import { updateOutputs, updateRequest } from './lightning-dual-update-holder';
 import type {
@@ -367,7 +369,13 @@ const keyIndex = (n: unknown): boolean =>
  * root; the terms, the roles, the depths the views name and every holder's
  * form are the attempt's. Refuses with the frozen-funding text (digests,
  * fundings, keys, roots, types) or the terms text (feerates, dusts,
- * balances, points, depths, roles, holder forms).
+ * balances, points, depths, roles, holder forms). To bitcoin from a
+ * converted era's record member at its seed (#2151 T5b4c), each stored seed
+ * exit's own delayed keys too, refused with "Signed opening exit differs
+ * from the agreed owner and issuance"; the era is read through `spliceEra`
+ * then, so a held era refuses with the held text, a seed-mismatched one
+ * with its own, and an `era/` head that does not read with "Unreadable
+ * asset conversion era".
  */
 export function exitScope(
 	store: lightning.LightningStore,
@@ -526,6 +534,48 @@ export function exitScope(
 		if (c.minimumDepth !== undefined && c.minimumDepth !== binding.minimumDepth)
 			throw Error('candidate depth');
 	});
+	// To bitcoin, a converted era's record member at its seed (#2151 T5b4c,
+	// contract v1.2 section 3): the parent's exits are the record's stored
+	// seed exits, whose holders' own delayed keys the conversion's splice
+	// loader leaves to the exit members, since no conversion part keeps a
+	// holder's revocation key. The engine's own checks compare those exits
+	// with the member its record writer built from the same stored bytes, so
+	// this is the host's one check that each unit on a holder's own `to_local`
+	// is locked to its payout key under the remedy at N; without it the host
+	// would sign a funding whose parent, at N, pays its units to a key it
+	// does not hold. It runs to bitcoin only: to an asset the parent is plain
+	// and no era is read, as before. It sits outside the two blocks above, so
+	// its text is the check's own and never theirs. A parent above the seed
+	// keeps its round's checks, and an in-era child its splice's.
+	if (!toAsset) {
+		const era = spliceEra(store, ctx.channelId);
+		if (
+			era?.kind === 'conversion' &&
+			String(era.seed.stateNumber) === ctx.parent.stateNumber &&
+			!eraSpliceHead(storeRows(store), era) &&
+			era.funding()?.outpoint === ctx.parent.txid + ':' + ctx.parent.outputIndex
+		) {
+			const local = era.local(),
+				pair = era.participants();
+			if (!local || !pair) throw Error('Missing original asset channel record');
+			const own = local.owner === 'initiator' ? 0 : 1;
+			// The context's parent as the core's `OutPoint`, as
+			// `parentOutPoint(ctx)` builds it: hash in wire order.
+			const outpoint = {
+				hash: Buffer.from(ctx.parent.txid, 'hex').reverse(),
+				index: ctx.parent.outputIndex
+			};
+			for (const side of ['local', 'remote'] as const)
+				checkDelayedExit(
+					parent!.exits[side],
+					pair[side === 'local' ? own : 1 - own].payoutKey,
+					ctx.channelId,
+					ctx.parent.stateNumber,
+					outpoint,
+					v.parent[side].keys.revocationPubkey
+				);
+		}
+	}
 	return { ...read, views: v };
 }
 

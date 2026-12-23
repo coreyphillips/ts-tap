@@ -8,7 +8,12 @@ import {
 	tapchannelmsg,
 	tapgarden
 } from 'ts-tap';
-import { assetEra } from './lightning-asset-era';
+import {
+	eraSpliceHead,
+	spliceEra,
+	storeRows,
+	type ConversionEraReceipt
+} from './lightning-asset-era';
 import {
 	CONVERSION_PROPOSE_TEXTS,
 	conversionFeeAt,
@@ -20,7 +25,6 @@ import {
 } from './lightning-conversion-propose';
 import { CONVERSION_TERMS_TEXTS } from './lightning-conversion-terms';
 import {
-	conversionEraKey,
 	conversionJson,
 	conversionPartKey,
 	conversionReservation,
@@ -49,7 +53,11 @@ import {
 	type WalletSpliceExitReceipt
 } from './lightning-dual-splice-exits';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
-import type { WalletSpliceParentView } from './lightning-dual-splice-proposal';
+import { loadConversionSpliceParent } from './lightning-dual-splice-parent';
+import {
+	seedMember,
+	type WalletSpliceParentView
+} from './lightning-dual-splice-proposal';
 import type { SeedUpdateReceipt } from './lightning-dual-update';
 import {
 	scripts,
@@ -307,8 +315,11 @@ export function conversionParentOf(
 
 /**
  * The parent's funding and its exits at N, from the source the loader
- * took: the secured round's receipt at N, else the adopted splice's
- * (`adopted`, its receipt), else the opening's at 0.
+ * took, in this order: the secured round's receipt at N, else the adopted
+ * splice's (`adopted`, its receipt), else a conversion era's record member
+ * at its seed (`seed`, #2151 T5b4c), else the opening's at 0. `seed` and
+ * `adopted` are never both given: an era with an adopted splice is no
+ * longer at its record funding.
  */
 export const enrolledParent = (origin: {
 	minimumDepth: number;
@@ -316,6 +327,7 @@ export const enrolledParent = (origin: {
 	parentExits: { local: IAssetOpenExit; remote: IAssetOpenExit };
 	secured?: SeedUpdateReceipt;
 	adopted?: WalletSpliceExitReceipt;
+	seed?: ConversionEraReceipt['candidate'];
 }): EnrolledParent => {
 	const common = {
 		minimumDepth: origin.minimumDepth,
@@ -348,15 +360,17 @@ export const enrolledParent = (origin: {
 		local: publicExit(origin.parentExits.local),
 		remote: publicExit(origin.parentExits.remote)
 	};
+	const holder = (h: {
+		point: string;
+		localBalanceMsat: string;
+		remoteBalanceMsat: string;
+	}): ConversionParentHolder => ({
+		point: h.point,
+		localBalanceMsat: h.localBalanceMsat,
+		remoteBalanceMsat: h.remoteBalanceMsat
+	});
 	const s = origin.adopted?.candidate;
-	if (s) {
-		const holder = (
-			h: WalletSpliceExitReceipt['candidate']['localRecovery']
-		): ConversionParentHolder => ({
-			point: h.point,
-			localBalanceMsat: h.localBalanceMsat,
-			remoteBalanceMsat: h.remoteBalanceMsat
-		});
+	if (s)
 		return {
 			...common,
 			funding: { ...s.funding },
@@ -367,7 +381,24 @@ export const enrolledParent = (origin: {
 				remote: holder(s.remoteRecovery)
 			}
 		};
-	}
+	// A conversion era's seed (#2151 T5b4c): the record writer's member `b`,
+	// shaped as an adopted splice's receipt, its funding reference,
+	// commitments and holders `b`'s, its exits the record's stored seed
+	// exits, which the loader checked equal to `b`'s proofs and leaves. No
+	// prior digest is named: neither the layout, the `parent` part nor the
+	// receipt's branch carries one, and the engine binds its own seed digest.
+	const b = origin.seed;
+	if (b)
+		return {
+			...common,
+			funding: { ...b.funding },
+			exits,
+			commitments: { local: b.localCommitment, remote: b.remoteCommitment },
+			holders: {
+				local: holder(b.localRecovery),
+				remote: holder(b.remoteRecovery)
+			}
+		};
 	// The opening at state 0 recorded no funding keys and no key index.
 	return {
 		...common,
@@ -380,10 +411,34 @@ export const enrolledParent = (origin: {
 };
 
 /**
- * To bitcoin, the parent at N through the splice's loader, which verifies
- * every history and the era's exits: an era row refuses (a converted
- * channel's ledger is not this one, T5b4), the opening must be generation
- * 5, and this host's ledger head must be at N, its digest the loader's.
+ * To bitcoin, the parent at N (#2151 T5b4c, contract v1.2 section 3, row
+ * 16): the current era's, an opening's or a converted era's, through the
+ * splice's loaders, which verify every history and the era's exits. A
+ * conversion signs a splice of the era's funding, so the era comes through
+ * `spliceEra`, the splice sites' one entry: a held era refuses with the
+ * held text, a seed-mismatched one with `SEED_MISMATCH`, an `era/` head
+ * that does not read with its own text, and no asset era (a conversion to
+ * bitcoin current, or a stuck one over a plain parent) with the ledger
+ * text. Its plan must be generation 5, and this host's round head, searched
+ * as the view searches it, from the era's seed plus 1 under its ceiling, at
+ * N: a conversion era's state with no round past its seed is the seed's, and
+ * an earlier era's rounds (era 0's on asset, plain, asset) are never read.
+ * The source then follows where N sits, each the engine's own parent member
+ * there:
+ * - above the seed, the round's secured receipt at N, under the round
+ *   head's digest, as an opening's;
+ * - at a conversion era's seed with an era's splice head (an in-era child
+ *   adopted at the seed), the child: at N >= 1 under the prior digest the
+ *   child's exits receipt kept, the seed digest its live splice bound and
+ *   the key its replacement receipt is kept under, which is that receipt's
+ *   one binding, since the host never computes the seed digest
+ *   (beignet#2279); at 0 with no prior, its receipt adopted;
+ * - at a conversion era's seed with no era's splice head, the record's own
+ *   member, its candidate `b` from the era's `exits` receipt, checked first
+ *   by the seed view's own helper and for its root, then the record funding
+ *   through the conversion's splice loader: no prior digest is named;
+ * - an opening at state 0, its own funding, or its adopted splice, as
+ *   before.
  */
 export async function loadConversionParent(
 	wallet: AssetLightningWallet,
@@ -393,28 +448,82 @@ export async function loadConversionParent(
 	root: Buffer | undefined
 ): Promise<ConversionParent> {
 	const T = CONVERSION_TERMS_TEXTS;
-	if (
-		store.transaction(
-			(tx) => tx.get(conversionEraKey(ctx.channelId)) !== undefined
-		)
-	)
-		no(T.converted);
-	const era = assetEra(store, ctx.channelId)?.local();
+	const era = spliceEra(store, ctx.channelId);
 	if (!era) return no(T.ledger);
-	if (era.walletGeneration !== 5) no(X.generation);
+	const local = era.local();
+	if (!local) return no(T.ledger);
+	if (local.walletGeneration !== 5) no(X.generation);
 	const stateNumber = BigInt(ctx.parent.stateNumber);
-	// The opening's rounds start at height 1: the era row above refused
-	// any other era.
-	const head = profileUpdateHead(store, ctx.channelId, 1n);
-	if ((head?.stateNumber ?? 0n) !== stateNumber) no(T.ledger);
+	// The round head, the view's own search: never a height at or below the
+	// era's seed, whose rows are an earlier era's rounds.
+	const head = profileUpdateHead(
+		store,
+		ctx.channelId,
+		era.seed.stateNumber + 1n,
+		era.ceiling
+	);
+	if ((head?.stateNumber ?? era.seed.stateNumber) !== stateNumber) no(T.ledger);
+	const oldOutpoint = {
+		hash: Buffer.from(ctx.parent.txid, 'hex').reverse(),
+		index: ctx.parent.outputIndex
+	};
+	const owner: Side = ctx.isInitiator ? 'initiator' : 'acceptor';
+	// The era's splice head, a conversion era's own: an opening's splice
+	// head is read by the loader, as before.
+	const splice =
+		era.kind === 'conversion'
+			? eraSpliceHead(storeRows(store), era)
+			: undefined;
+	if (era.kind === 'conversion' && !head && !splice) {
+		// The seed source. `b` is checked before any field is taken, by the
+		// helper the seed view runs (its outpoint and the era's funding the
+		// context's parent, its proofs `final`'s, its depth the binding's, its
+		// two recoveries' balances equal), and its root is the era's, so the
+		// part's root, proofs and depth agree from `b` and from the loader.
+		// The conversion's layout binds the engine's seed digest here, which
+		// the host never computes (beignet#2279). What binds it: both engines
+		// put their own in the layout digest, and an attempt reaches the
+		// state in which either host consents only on equal layout acks, so
+		// the two engines agree on it before any signature; of its fields the
+		// host checks by its own reads the channel, N, the funding, the root,
+		// the balances, the exits (here, and their delayed keys at the exit
+		// members) and both commitments' txids, which bind the feerate. Only
+		// the next HTLC ids stay unchecked, and no HTLC can use them before
+		// the conversion ends the era.
+		const { b } = seedMember(
+			era,
+			ctx.parent.txid + ':' + ctx.parent.outputIndex
+		);
+		if (b.fundingRoot !== era.funding()!.eraRoot)
+			throw Error('Missing updated holder recovery evidence');
+		const origin = await loadConversionSpliceParent(wallet, store, {
+			channelId: ctx.channelId,
+			peer: ctx.peer,
+			oldOutpoint,
+			stateNumber
+		});
+		// The stored seed exits the loader checked against `b`'s.
+		const exits = era.exits();
+		if (!exits) throw Error('Missing admitted opening evidence');
+		return {
+			...conversionParentOf(origin, owner, issuance, root),
+			...enrolledParent({ ...origin, parentExits: exits, seed: b })
+		};
+	}
+	// The prior digest: the round head's above the seed; at a conversion
+	// era's seed with its splice head, the one the head child's receipt
+	// kept, at N >= 1 only. A child there with none is no splice's receipt.
+	const prior = head
+		? head.digest
+		: splice && stateNumber > 0n
+			? (loadWalletSpliceExits(store, ctx.channelId, splice.finalDigest)
+					.priorDigest ?? no(T.ledger))
+			: undefined;
 	const view: WalletSpliceParentView = {
-		oldOutpoint: {
-			hash: Buffer.from(ctx.parent.txid, 'hex').reverse(),
-			index: ctx.parent.outputIndex
-		},
+		oldOutpoint,
 		stateNumber,
 		walletGeneration: 5,
-		...(head && { priorDigest: Buffer.from(head.digest, 'hex') })
+		...(prior !== undefined && { priorDigest: Buffer.from(prior, 'hex') })
 	};
 	const origin = await loadWalletSpliceParent(wallet, store, {
 		...view,
@@ -430,12 +539,7 @@ export async function loadConversionParent(
 	const adoptedDigest =
 		'adoptedDigest' in origin ? origin.adoptedDigest : undefined;
 	return {
-		...conversionParentOf(
-			origin,
-			ctx.isInitiator ? 'initiator' : 'acceptor',
-			issuance,
-			root
-		),
+		...conversionParentOf(origin, owner, issuance, root),
 		...enrolledParent({
 			...origin,
 			...(!origin.secured &&

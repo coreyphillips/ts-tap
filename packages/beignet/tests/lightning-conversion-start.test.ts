@@ -87,7 +87,6 @@ const OUTBOX = `${R} Asset conversion requires no pending asset payment change`;
 const UNDELIVERED = `${R} Asset conversion requires every asset update delivered`;
 const ROUND = `${R} Asset conversion requires no asset update round in progress`;
 const LEDGER = `${R} Asset conversion host ledger is not at the parent's state`;
-const CONVERTED = `${R} Asset conversion of a converted channel to bitcoin needs a later version`;
 const SEVERAL = `${R} Asset conversion of several issuances needs a later version`;
 const ANOTHER = `${R} Asset conversion quote names another asset`;
 
@@ -468,7 +467,7 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			for (const view of oddLedgers()) {
 				c.host.conversionLedger = (): ConversionLedger => ({
 					view,
-					converted: false
+					seed: 0n
 				});
 				expect(await quote(), JSON.stringify(Object.keys(view))).to.equal(
 					LEDGER
@@ -476,8 +475,10 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			}
 			c.host.conversionLedger = read;
 			ledger(c, [{ assetId: ASSET, local: 500_000n, peer: 100_000n }]);
+			// An era row that does not read: the current era's view is
+			// unreadable (#2151 T5b4c), where any era row refused as converted.
 			c.made.store.transaction((tx) => tx.put(conversionEraKey(CHANNEL), '{}'));
-			expect(await quote()).to.equal(CONVERTED);
+			expect(await quote()).to.equal(LEDGER);
 			c.made.store.transaction((tx) => tx.remove(conversionEraKey(CHANNEL)));
 			expect(await quote(OTHER_ASSET)).to.equal(ANOTHER);
 			expect(c.asked).to.deep.equal([]);
@@ -697,7 +698,7 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			expect(await start()).to.equal(LEDGER);
 			ledger(c, [{ assetId: ASSET, local: 500_000n, peer: 100_000n }]);
 			c.made.store.transaction((tx) => tx.put(conversionEraKey(CHANNEL), '{}'));
-			expect(await start()).to.equal(CONVERTED);
+			expect(await start()).to.equal(LEDGER);
 			c.made.store.transaction((tx) => tx.remove(conversionEraKey(CHANNEL)));
 			// The quote names one asset and the ledger holds another.
 			const other = track(await converting({ toAsset: false, ledger: false }));
@@ -785,8 +786,8 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			expect(await quote()).to.equal(PROOFS);
 			// The ledger's refusals come first.
 			c.made.store.transaction((tx) => tx.put(conversionEraKey(CHANNEL), '{}'));
-			expect(await start()).to.equal(CONVERTED);
-			expect(await quote()).to.equal(CONVERTED);
+			expect(await start()).to.equal(LEDGER);
+			expect(await quote()).to.equal(LEDGER);
 			c.made.store.transaction((tx) => tx.remove(conversionEraKey(CHANNEL)));
 			// Then this one: before an engine without the call, and before
 			// what no rate makes worth trading.
@@ -798,7 +799,7 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			const read = c.host.conversionLedger.bind(c.host);
 			c.host.conversionLedger = (): ConversionLedger => ({
 				view: ledgerView([{ assetId: ASSET, local: 0n, peer: 100_000n }]),
-				converted: false
+				seed: 0n
 			});
 			expect(await quote()).to.equal(PROOFS);
 			c.host.conversionLedger = read;
@@ -944,7 +945,7 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 				);
 				c.host.conversionLedger = (): ConversionLedger => ({
 					view: moved,
-					converted: false
+					seed: 0n
 				});
 				expect(
 					c.made.service.conversionStatus(CHANNEL_ID)?.host?.trade

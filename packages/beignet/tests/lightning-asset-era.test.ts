@@ -336,9 +336,9 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 
 	describe('the reader', () => {
 		it('E1: a channel with no pointer has no era, and reading that reads two rows, the era head (#2151 T5b1) and the pointer', async () => {
-			const { assetEra } = await reader();
+			const { spliceEra } = await reader();
 			const c = counting();
-			assert.equal(assetEra(c.store, 'ab'.repeat(32)), undefined);
+			assert.equal(spliceEra(c.store, 'ab'.repeat(32)), undefined);
 			assert.deepEqual(c.keys, [
 				ERA + 'ab'.repeat(32),
 				OPENING + 'channel/' + 'ab'.repeat(32)
@@ -346,10 +346,10 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 		});
 
 		it("E2: a device's era is the opening, era 0 at state 0 with no digest, and making it reads the era head (#2151 T5b1) and the pointer only", async () => {
-			const { assetEra } = await reader();
+			const { spliceEra } = await reader();
 			const c = counting((await device()).store);
 			c.reset();
-			const era = assetEra(c.store, opened.attempt);
+			const era = spliceEra(c.store, opened.attempt);
 			assert.ok(era);
 			assert.equal(era.kind, 'opening');
 			assert.equal(era.index, 0);
@@ -364,7 +364,7 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 		});
 
 		it('E3: each member is its row as the sites decode it, read once on first use, undefined without it, and never kept across eras', async () => {
-			const { assetEra } = await reader();
+			const { spliceEra } = await reader();
 			const d = await device();
 			const raw = (name: string): string =>
 				d.store.transaction((tx) =>
@@ -374,7 +374,7 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 				unpack(unbytes(JSON.parse(raw(name)) as string));
 			const c = counting(d.store);
 			c.reset();
-			const era = assetEra(c.store, opened.attempt);
+			const era = spliceEra(c.store, opened.attempt);
 			assert.ok(era);
 			for (const [kind, read, today] of [
 				['local', era.local, JSON.parse(raw('local'))],
@@ -392,7 +392,7 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 			for (const kind of ['local', 'paired', 'final', 'exits'] as const) {
 				const gone = counting(d.store);
 				without(gone.store, kind, opened.attempt);
-				const lacking = assetEra(gone.store, opened.attempt);
+				const lacking = spliceEra(gone.store, opened.attempt);
 				assert.ok(lacking);
 				const member = {
 					local: lacking.local,
@@ -402,23 +402,26 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 				}[kind];
 				assert.equal(member(), undefined, kind);
 			}
-			const first = assetEra(c.store, opened.attempt);
+			const first = spliceEra(c.store, opened.attempt);
 			assert.ok(first);
 			assert.equal(first.local()?.peer, d.local.peer);
 			save(c.store, 'local/' + opened.attempt, { ...d.local, peer: 'changed' });
 			assert.equal(first.local()?.peer, d.local.peer);
-			assert.equal(assetEra(c.store, opened.attempt)?.local()?.peer, 'changed');
+			assert.equal(
+				spliceEra(c.store, opened.attempt)?.local()?.peer,
+				'changed'
+			);
 		});
 
 		it("E4: issuanceFiles gives both proposals' input histories, initiator first, none when they hold none, and undefined without paired/", async () => {
-			const { assetEra } = await reader();
+			const { spliceEra } = await reader();
 			const d = await device();
 			const files = opened.pair.flatMap((p) =>
 				p.inputs.flatMap((input) => input.assets.map((a) => a.history))
 			);
 			assert.ok(opened.pair.every((p) => p.inputs.length > 0));
 			assert.deepEqual(
-				assetEra(d.store, opened.attempt)?.issuanceFiles(),
+				spliceEra(d.store, opened.attempt)?.issuanceFiles(),
 				files
 			);
 			const bare = opened.pair.map((p): Proposal => ({ ...p, inputs: [] }));
@@ -428,16 +431,16 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 					JSON.stringify(bytes(pack(bare)))
 				)
 			);
-			assert.deepEqual(assetEra(d.store, opened.attempt)?.issuanceFiles(), []);
+			assert.deepEqual(spliceEra(d.store, opened.attempt)?.issuanceFiles(), []);
 			without(d.store, 'paired', opened.attempt);
-			const era = assetEra(d.store, opened.attempt);
+			const era = spliceEra(d.store, opened.attempt);
 			assert.ok(era);
 			assert.equal(era.issuanceFiles(), undefined);
 		});
 
 		it("E5: the era over a transaction is the store's, the claim era of the opening's funding is the era (#2151 T5b2), and the opening and its channels are read by name", async () => {
 			const {
-				assetEra,
+				spliceEra,
 				claimEra,
 				openingAttempt,
 				openingChannels,
@@ -446,7 +449,7 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 				storeRows
 			} = await reader();
 			const d = await device();
-			const full = members(assetEra(d.store, opened.attempt));
+			const full = members(spliceEra(d.store, opened.attempt));
 			assert.ok(full);
 			assert.deepEqual(
 				d.store.transaction((tx) =>
@@ -482,7 +485,7 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 		});
 
 		it('E6: a malformed pointer throws as the sites refuse it', async () => {
-			const { assetEra } = await reader();
+			const { spliceEra } = await reader();
 			const store = new lightning.MemoryLightningStore();
 			const id = 'ab'.repeat(32);
 			for (const [value, text] of [
@@ -490,7 +493,7 @@ describe('a channel asset era, read through one reader (#2151 T5a)', function ()
 				[JSON.stringify('AB=='), 'Noncanonical opening bytes']
 			]) {
 				store.transaction((tx) => tx.put(OPENING + 'channel/' + id, value));
-				assert.throws(() => assetEra(store, id), { message: text });
+				assert.throws(() => spliceEra(store, id), { message: text });
 			}
 		});
 	});

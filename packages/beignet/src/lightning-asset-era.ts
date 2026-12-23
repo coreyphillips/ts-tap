@@ -69,8 +69,12 @@ const ACTIVE = 'dual-splice/v1/active/';
 const ERA_ACTIVE = 'dual-splice/v1/era-active/';
 /** Every refusal of a head, a record or a part that does not make an era. */
 const UNREADABLE = 'Unreadable asset conversion era';
-/** The current-era sites' refusal of a held era (US:135, SP:210). */
-const HELD = 'Funding reorganization is awaiting reconciliation';
+/**
+ * The current-era sites' refusal of a held era (US:135, SP:210), which the
+ * to-bitcoin conversion paths give too (#2151 T5b4c): the ledger they read
+ * is the current era's, and a held one's units are the engine's to keep.
+ */
+export const HELD = 'Funding reorganization is awaiting reconciliation';
 /**
  * Every round's refusal of a conversion era whose seed digest differs from
  * the one the engine's first round bound (#2151 T5b3), one of the round's
@@ -411,10 +415,10 @@ export function openingAttempt(
  * The opening's era read through `rows`, from its pointer alone, or
  * undefined when the channel has none on this device: whatever era is
  * current, and never reading the `era/` head (#2151 T5b1). A claim on an
- * era 0 funding reads it (#2151 T5b2), and so does the backup, and the
- * conversion's own ledger reads it until the sites that convert read the
- * era. Making it reads the pointer only, and a malformed pointer throws as
- * `unbytes` refuses it.
+ * era 0 funding reads it (#2151 T5b2), and so does the backup; no site that
+ * converts reads it since the conversion's ledger is the current era's
+ * (#2151 T5b4c). Making it reads the pointer only, and a malformed pointer
+ * throws as `unbytes` refuses it.
  */
 export function openingEra(
 	rows: EraRows,
@@ -846,8 +850,8 @@ const stuckEra = (
  *   retraction marked it;
  * - a stuck head: the era its conversion started from, held (`stuckEra`).
  * Only the profile view reads it, beside the gates: the update sites read
- * `paymentEra`, every splice site `spliceEra` (#2151 T5b4b), and the
- * conversion's parent `assetEra`.
+ * `paymentEra`, and every splice site and the conversion's parent
+ * `spliceEra` (#2151 T5b4b, T5b4c).
  * An era made over a transaction's `get` is used only inside that
  * transaction: a member read after it ends would find the transaction
  * gone.
@@ -976,35 +980,12 @@ export const paymentEra = (
 };
 
 /**
- * T5b1's gate (#2151 T5b1, contract v1.2 section 4), now the entry of the
- * conversion's parent alone (row 16, `loadConversionParent`): the
- * channel's current era in `store` when it is a live opening, else
- * undefined. A conversion era answers undefined, so a conversion of a
- * converted channel takes its no-era path with its own text until a later
- * version widens this gate for it. A held opening throws the held text
- * before the site reads it, a hold no head names included (`headlessHold`,
- * #2151 T5b3), since the engine holds the channel on that funding. The
- * update sites read `paymentEra`, and the splice sites `spliceEra`.
- */
-export const assetEra = (
-	store: lightning.LightningStore,
-	channelId: string
-): OpeningEra | undefined => {
-	const era = readAssetEra(storeRows(store), channelId);
-	if (era === undefined || era.kind === 'conversion') return undefined;
-	if (
-		era.hold !== undefined ||
-		headlessHold(storeRows(store), storeKeys(store), channelId)
-	)
-		throw Error(HELD);
-	return era;
-};
-
-/**
  * The one entry of every splice site (#2151 T5b4b, contract v1.2 section
  * 1): the proposal's current check, the parent loaders, the live exits,
  * the state 0 exits, the describe and prepare through them, and the
- * adoption's check and adopt. The channel's current era in `store`, an
+ * adoption's check and adopt; and of a conversion's parent to bitcoin
+ * (#2151 T5b4c, row 16) and its exit members' seed check, since a
+ * conversion signs a splice. The channel's current era in `store`, an
  * opening's or a conversion's, or undefined with none. Its order is kept
  * here, so no site reads the era, the holds or the mismatch row itself:
  * 1. the era, read once (one `era/` read);
