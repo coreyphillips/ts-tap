@@ -101,7 +101,7 @@ const sideLedger = (
 			? { local: taken, peer: given }
 			: { local: given, peer: taken }
 	]),
-	converted: false,
+	seed: 0n,
 	...over
 });
 
@@ -373,12 +373,11 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 			}
 		});
 
-		it('B3: refuses, in its order, balances that do not add up, a ledger not at the state, a converted channel, several issuances, another asset, nothing to trade, past the fill, and a giver below its reserve', () => {
+		it('B3: refuses, in its order, balances that do not add up, a ledger not at the state, a held ledger, several issuances, another asset, nothing to trade, past the fill, and a giver below its reserve', () => {
 			const x = {
 				balances: 'Asset conversion parent balances do not add up',
 				ledger: "Asset conversion host ledger is not at the parent's state",
-				converted:
-					'Asset conversion of a converted channel to bitcoin needs a later version',
+				held: 'Funding reorganization is awaiting reconciliation',
 				several: 'Asset conversion of several issuances needs a later version',
 				another: 'Asset conversion quote names another asset',
 				nothing: 'Asset conversion has nothing to trade',
@@ -418,7 +417,7 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 			expect(toBitcoin(undefined, off)).to.equal(x.balances);
 			for (const ledger of [
 				undefined,
-				{ view: undefined, converted: false },
+				{ view: undefined, seed: 0n },
 				{ ...ok, view: { ...ok.view!, unreadable: true as const } },
 				// An unreadable view lists no issuance: the ledger is refused first.
 				{
@@ -442,20 +441,25 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				}
 			])
 				expect(toBitcoin(ledger)).to.equal(x.ledger);
-			expect(toBitcoin({ ...ok, converted: true })).to.equal(x.converted);
+			// A held view (#2151 T5b4c), where a converted channel refused.
+			expect(toBitcoin({ ...ok, view: { ...ok.view!, held: true } })).to.equal(
+				x.held
+			);
 			const two = ledgerView([
 				{ local: 1n, peer: 1n },
 				{ assetId: OTHER_ASSET, local: 1n, peer: 1n }
 			]);
-			// The converted guard first, then several, then another.
-			expect(toBitcoin({ view: two, converted: true })).to.equal(x.converted);
-			expect(toBitcoin({ view: two, converted: false })).to.equal(x.several);
+			// The held guard first, then several, then another.
+			expect(toBitcoin({ view: { ...two, held: true }, seed: 0n })).to.equal(
+				x.held
+			);
+			expect(toBitcoin({ view: two, seed: 0n })).to.equal(x.several);
 			expect(
 				toBitcoin({
 					view: ledgerView([
 						{ assetId: OTHER_ASSET, local: 500_000n, peer: 0n }
 					]),
-					converted: false
+					seed: 0n
 				})
 			).to.equal(x.another);
 			// Nothing to trade: no unit to an asset, and no unit, or under a
@@ -528,11 +532,11 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 			taker.store.transaction((tx) =>
 				tx.put(conversionEraKey(CHANNEL), '"era"')
 			);
+			// An era row that does not read: the current era's view is
+			// unreadable (#2151 T5b4c), where any era row refused as converted.
 			expect(
 				await failure(taker.host.conversionTerms(start, { reference }))
-			).to.equal(
-				'Asset conversion of a converted channel to bitcoin needs a later version'
-			);
+			).to.equal("Asset conversion host ledger is not at the parent's state");
 		});
 	});
 

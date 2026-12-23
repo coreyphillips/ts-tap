@@ -76,7 +76,7 @@ const builderCases = async (): Promise<
 			quote: f.storedQuote('peer', { toAsset: false }),
 			ledger: {
 				view: f.ledgerView([{ local: 500_000n, peer: 100_000n }]),
-				converted: false
+				seed: 0n
 			}
 		}))
 	];

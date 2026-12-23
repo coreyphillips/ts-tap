@@ -536,6 +536,44 @@ export interface WorldOptions {
 	 * T5b3), decimal: 7 when left out.
 	 */
 	parentState?: string;
+	/**
+	 * To bitcoin in a plan world (#2151 T5b4c): a converted era as the
+	 * parent, in place of the opened channel's asset opening, so the
+	 * conversion is a second one, of a converted channel. Each side is the
+	 * era's own device (its store and wallet, with the keys the first
+	 * conversion and the era's splices derived), its parent the era's live
+	 * funding at N, and each device's views of the parent's commitments at
+	 * N the era's own (`spliced`'s place in `exitViews`).
+	 */
+	converted?: ConvertedParent;
+}
+
+/**
+ * A converted era as a to-bitcoin world's parent (#2151 T5b4c): T5b4b's
+ * staged era's devices and its funding at N, the record funding or an
+ * adopted child, with the views the era's own rounds or splice hand at N.
+ */
+export interface ConvertedParent {
+	/** Each device of the era, by opening role: the opener's first. */
+	devices: [ConvertedDevice, ConvertedDevice];
+	channelId: string;
+	/** The era's one issuance. */
+	assetId: Buffer;
+	/** The parent's state N, decimal: the era's seed, or a round's above it. */
+	stateNumber: string;
+	/** The era's live funding: its transaction, output, keys by opening role and root. */
+	parent: WorldParent;
+	/** Each device's views of the parent's two commitments at N, its own first, by opening role. */
+	holders: [UpdateHolder, UpdateHolder][];
+	/** Each device's key index of the parent's funding, by opening role. */
+	keyIndex: [number, number];
+	/** The engine's balances at N, by opening role, which add up to the parent's value. */
+	balanceMsat: { opener: string; acceptor: string };
+}
+/** A device of a converted era: its store and its wallet. */
+export interface ConvertedDevice {
+	store: lightning.LightningStore;
+	wallet: AssetLightningWallet;
 }
 
 export interface World {
@@ -641,8 +679,8 @@ type OpenedDevice = Awaited<
 	ReturnType<Awaited<ReturnType<typeof openingFixture>>['device']>
 >;
 
-/** A side over an opened device's own store, wallet and ring. */
-const openedSide = (device: OpenedDevice): ConversionSide => {
+/** A side over an opened device's own store, wallet and ring, or a converted era's (#2151 T5b4c). */
+const openedSide = (device: ConvertedDevice): ConversionSide => {
 	const clock = { now: NOW };
 	const errors: unknown[] = [];
 	const book = new lightning.QuoteBook(device.store, {
@@ -685,13 +723,20 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 	const coin = await mintedCoin();
 	const takerRole = o.takerRole ?? 'opener';
 	const attempt = Buffer.alloc(32, o.attempt ?? 0xa1);
-	const channel = o.plan && !o.toAsset ? await openedChannel() : undefined;
+	const converted = o.plan && !o.toAsset ? o.converted : undefined;
+	const channel =
+		o.plan && !o.toAsset && !converted ? await openedChannel() : undefined;
 	const spliced =
 		channel && o.spliced ? await adoptedSplice(channel) : undefined;
 	const facts = parentFacts({
 		...(channel && {
 			parentValueSats: '100000',
 			balanceMsat: { opener: '60000000', acceptor: '40000000' }
+		}),
+		// A converted era's own funding and balances at N (#2151 T5b4c).
+		...(converted && {
+			parentValueSats: String(converted.parent.value),
+			balanceMsat: converted.balanceMsat
 		}),
 		// The splice took its fee from the opener's side.
 		...(spliced && {
@@ -707,17 +752,22 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			o.toAsset && { maxAcceptedHtlcs: { opener: 30, acceptor: 40 } }),
 		...o.facts
 	});
-	const parent: WorldParent = spliced
-		? spliced.parent
-		: channel
-			? {
-					tx: channel.result.transaction,
-					index: 0,
-					value: 100_000n,
-					keys: { opener: pub(OPENED_KEYS[0]), acceptor: pub(OPENED_KEYS[1]) },
-					root: channel.result.fundingRoot
-				}
-			: plainParent(BigInt(facts.parentValueSats));
+	const parent: WorldParent = converted
+		? converted.parent
+		: spliced
+			? spliced.parent
+			: channel
+				? {
+						tx: channel.result.transaction,
+						index: 0,
+						value: 100_000n,
+						keys: {
+							opener: pub(OPENED_KEYS[0]),
+							acceptor: pub(OPENED_KEYS[1])
+						},
+						root: channel.result.fundingRoot
+					}
+				: plainParent(BigInt(facts.parentValueSats));
 	const parentTxid = Buffer.from(proof.txid(parent.tx))
 		.reverse()
 		.toString('hex');
@@ -729,6 +779,13 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			channelId: channel.attempt,
 			asset: { assetId: channel.idA },
 			rate: o.rate ?? HUNDRED
+		}),
+		// A quote of its own: the era's first conversion used the default's.
+		...(converted && {
+			channelId: converted.channelId,
+			asset: { assetId: converted.assetId },
+			rate: o.rate ?? HUNDRED,
+			seed: 0x32
 		})
 	};
 	// The opened channel's devices: the opener's is the opening's initiator,
@@ -756,15 +813,19 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			if (!spliced) await device.importConfirmed();
 			devices[opener ? 0 : 1] = device;
 		}
-		const made = device
-			? openedSide(device)
-			: await conversionSide({ attached: false });
+		// A converted era's device keeps its own keys, chain and verifier.
+		const era = converted?.devices[opener ? 0 : 1];
+		const made = era
+			? openedSide(era)
+			: device
+				? openedSide(device)
+				: await conversionSide({ attached: false });
 		const funding = fakeFunding(
 			side === 'giver' ? (o.coins ?? defaultCoins(o.toAsset)) : []
 		);
 		if (side === 'giver') giverFunding = funding;
 		const wallet = made.wallet as unknown as Record<string, unknown>;
-		if (!device) wallet.keys = ring;
+		if (!device && !era) wallet.keys = ring;
 		wallet.anchor = funding.anchor;
 		const getTransaction = async (txid: string): Promise<proof.MsgTx> => {
 			const found = funding.coins.find((c) =>
@@ -777,10 +838,9 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 		else {
 			// What T0 asks of the chain: the parent, the giver's coins and,
 			// to an asset, the minted coin's anchor are unspent.
-			const chain = (device?.wallet.chain ?? {}) as Record<string, unknown>;
-			const before = device?.wallet.chain.isAnchorUnspent.bind(
-				device.wallet.chain
-			);
+			const kept = era ?? device;
+			const chain = (kept?.wallet.chain ?? {}) as Record<string, unknown>;
+			const before = kept?.wallet.chain.isAnchorUnspent.bind(kept.wallet.chain);
 			Object.assign(chain, {
 				getTransaction,
 				isAnchorUnspent: async (
@@ -799,17 +859,18 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 				}
 			});
 			wallet.chain = chain;
-			if (!device)
+			if (!device && !era)
 				wallet.freighter = {
 					verifierContext: (): lightning.DualFundingVerification['context'] =>
 						coin.verification.context
 				};
 		}
-		if (!device)
+		if (!device && !era)
 			// The store's own listing, so reservations show in it.
 			delete (made.wallet.stores.assets as { listAssets?: unknown }).listAssets;
 		const ctx = termsContext({
-			channelId: channel?.attempt ?? termsContext().channelId,
+			channelId:
+				converted?.channelId ?? channel?.attempt ?? termsContext().channelId,
 			peer: hex(nodeKey(side === 'taker' ? 'giver' : 'taker')),
 			attempt: Buffer.from(attempt),
 			isOpener: opener,
@@ -818,7 +879,13 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			parent: {
 				txid: o.plan ? parentTxid : termsContext().parent.txid,
 				outputIndex: o.plan ? parent.index : 1,
-				stateNumber: channel ? (o.secured ? '1' : '0') : (o.parentState ?? '7'),
+				stateNumber: converted
+					? converted.stateNumber
+					: channel
+						? o.secured
+							? '1'
+							: '0'
+						: (o.parentState ?? '7'),
 				type: o.toAsset ? 'plain' : 'asset',
 				channelType: o.parentChannelType ?? '00'
 			},
@@ -868,7 +935,10 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 		const world = Object.assign(made, {
 			ctx: engine,
 			terms: ctx,
-			ring: device ? (device.wallet.keys as unknown as TestKeys) : ring,
+			ring:
+				(era ?? device)
+					? ((era ?? device)!.wallet.keys as unknown as TestKeys)
+					: ring,
 			funding,
 			propose: async (): Promise<Buffer> =>
 				made.host.proposeConversion(
@@ -924,7 +994,7 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 			coin.record.anchorOutPoint
 		);
 	}
-	if (!o.toAsset && !channel) {
+	if (!o.toAsset && !channel && !converted) {
 		taker.ledger(takerRole === 'opener', [
 			{ assetId: ASSET, local: 500_000n, peer: 100_000n }
 		]);
@@ -996,6 +1066,10 @@ export const conversionWorld = async (o: WorldOptions): Promise<World> => {
 		...(rounds && { rounds }),
 		...(spliced && {
 			spliced: { holders: spliced.holders, keyIndex: spliced.keyIndex }
+		}),
+		// The era's own views at N stand where a splice's would (#2151 T5b4c).
+		...(converted && {
+			spliced: { holders: converted.holders, keyIndex: converted.keyIndex }
 		})
 	};
 };

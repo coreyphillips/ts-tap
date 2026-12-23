@@ -1132,7 +1132,7 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 			for (const side of [w.taker, w.giver]) {
 				side.host.conversionLedger = (): ReturnType<
 					DualConversionHost['conversionLedger']
-				> => ({ view: undefined, converted: false });
+				> => ({ view: undefined, seed: 0n });
 				expect(await outcome(() => side.propose())).to.equal(refused(T.ledger));
 			}
 			expect(w.giver.funding.calls).to.deep.equal([]);

@@ -21,6 +21,7 @@ import {
 	finalDigestOf,
 	finalized,
 	openedChannel,
+	type ConvertedParent,
 	type Finalized,
 	type World,
 	type WorldSide
@@ -305,6 +306,11 @@ export const staged = async (o: {
 	takerRole?: 'opener' | 'acceptor';
 	/** To an asset (#2151 T5b4b): the parent's state N, the world's 7 when left out. */
 	parentState?: string;
+	/**
+	 * To bitcoin (#2151 T5b4c): a converted era as the parent, its
+	 * candidate mined on `env`, the chain the era's histories are on.
+	 */
+	converted?: ConvertedParent & { env: Chain };
 }): Promise<Staged> => {
 	const takerRole = o.takerRole ?? 'opener';
 	const w = await conversionWorld({
@@ -313,6 +319,7 @@ export const staged = async (o: {
 		takerRole,
 		attempt: o.attempt,
 		...(o.parentState !== undefined && { parentState: o.parentState }),
+		...(o.converted && { converted: o.converted }),
 		coins: [
 			{
 				kind: 'p2wpkh',
@@ -376,7 +383,9 @@ export const staged = async (o: {
 		expect(
 			JSON.parse(s.conversionRows()[conversionAttemptKey(hex(w.attempt))])
 		).to.include({ state: 'signed' });
-	const env = o.toAsset ? w.minted.env : (await openedChannel()).env;
+	const env =
+		o.converted?.env ??
+		(o.toAsset ? w.minted.env : (await openedChannel()).env);
 	const tx = proof.decodeTx(f.funding.transaction);
 	const rows = w.giver.conversionRows();
 	const depth = unpack<{ minimumDepth: number }>(

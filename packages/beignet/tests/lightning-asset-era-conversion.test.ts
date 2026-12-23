@@ -17,6 +17,10 @@ import type {
 import { assetLightningBackup } from '../src/lightning-backup';
 import type { ExitEvidencePart } from '../src/lightning-conversion-exits';
 import { loadConversionParent } from '../src/lightning-conversion-plan';
+import {
+	conversionLedgerAt,
+	unitsWorthMsat
+} from '../src/lightning-conversion-terms';
 import type {
 	ConversionLocalPlan,
 	ConversionProposal
@@ -144,10 +148,6 @@ const NO_UPDATE = 'Missing original opening';
 /** A round's member check (US:252-266), over a converted channel's era since #2151 T5b3. */
 const MEMBER = 'Update funding differs from the approved wallet generation';
 const NO_DEVICE = 'Missing original update payout device';
-const R = 'ERR_BEIGNET_LN_CONVERSION_REFUSED';
-const CONVERTED = `${R} Asset conversion of a converted channel to bitcoin needs a later version`;
-const LEDGER = `${R} Asset conversion host ledger is not at the parent's state`;
-const NO_LEDGER = `${R} the asset ledger of the channel cannot be read`;
 const PROFILE_UNREADABLE =
 	'ERR_BEIGNET_LN_PAYMENT the asset ledger of this channel cannot be read, so nothing is sent or taken over it';
 const NO_CHANNEL =
@@ -2006,7 +2006,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it('a held opening, a stuck conversion to bitcoin of it: each entry point refuses with the held text once its earlier checks pass, the conversion parent still refuses a converted channel first, and the claims and backup are as without the head', async () => {
+		it('a held opening, a stuck conversion to bitcoin of it: each entry point refuses with the held text once its earlier checks pass, the conversion parent too, and the claims and backup are as without the head', async () => {
 			for (const [n, d] of b().b1.devices.entries()) {
 				const rows = b().b1.stuck[n];
 				const opening = openingOutpoint(rows, d.channelId);
@@ -2026,7 +2026,9 @@ describe('a channel conversion era, read by the profile view through one reader 
 						)
 					),
 					d.name
-				).to.deep.equal(throws(CONVERTED));
+					// The parent reads the splice era (#2151 T5b4c): the opening
+					// current again, held, where any era row refused as converted.
+				).to.deep.equal(throws(HELD));
 				expect(await claims(d, rows), d.name).to.deep.equal(
 					await claims(d, without(rows, eraKey(d.channelId)))
 				);
@@ -2055,8 +2057,11 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it("the conversion's ledger reads the opening, never the head: none on a channel opened plain and converted, the opening's view on one opened with an asset, also under a head that does not read", () => {
-			const ledger = (rows: Rows, channelId: string): unknown => {
+		it("the conversion's ledger reads the current era, with its seed (#2151 T5b4c): a converted era's view and seed on a channel opened plain and converted, answered at the record's parent state with no round past it; none on an asset opening converted to bitcoin; unreadable under a head that does not read", () => {
+			const ledger = (
+				rows: Rows,
+				channelId: string
+			): ReturnType<DualConversionHost['conversionLedger']> => {
 				const host = new DualConversionHost(
 					storeOf(rows).store,
 					{ feerateMarginPerKw: 250 },
@@ -2064,32 +2069,51 @@ describe('a channel conversion era, read by the profile view through one reader 
 				);
 				return host.conversionLedger(channelId);
 			};
-			for (const { device: d, rows } of toAssets())
-				expect(ledger(rows, d.channelId), d.name).to.deep.equal({
-					view: undefined,
-					converted: true
-				});
+			for (const { device: d, rows } of toAssets()) {
+				const x = partsOf(rows, d.attempt);
+				const l = ledger(rows, d.channelId);
+				// The current era's view, read with no era getter.
+				expect(l.view, d.name).to.deep.equal(
+					(readOf(rows, d.channelId) as { view: unknown }).view
+				);
+				expect(l.view?.converted, d.name).to.equal(true);
+				expect(l.seed, d.name).to.equal(BigInt(x.record.parent.stateNumber));
+				expect(
+					syncOutcome(() =>
+						conversionLedgerAt(
+							l,
+							x.record.parent.stateNumber,
+							partsOfAsset(rows, d.attempt)
+						)
+					),
+					d.name
+				).to.deep.equal({ value: l.view });
+			}
 			for (const [n, d] of b().b1.devices.entries()) {
 				const rows = b().b1.confirmed[n];
-				const opening = (
-					readOf(without(rows, eraKey(d.channelId)), d.channelId) as {
-						view: unknown;
-					}
-				).view;
+				// A conversion to bitcoin current: no asset era, no view.
 				expect(ledger(rows, d.channelId), d.name).to.deep.equal({
-					view: opening,
-					converted: true
+					view: undefined,
+					seed: 0n
 				});
-				expect(
-					ledger({ ...rows, [eraKey(d.channelId)]: '"era"' }, d.channelId),
-					d.name + ' unreadable'
-				).to.deep.equal({ view: opening, converted: true });
+				const unreadable = ledger(
+					{ ...rows, [eraKey(d.channelId)]: '"era"' },
+					d.channelId
+				);
+				expect(unreadable.view?.unreadable, d.name + ' unreadable').to.equal(
+					true
+				);
+				expect(unreadable.seed, d.name + ' unreadable').to.equal(0n);
 			}
 		});
 
-		it("on a channel opened plain and converted to an asset, the start, the builder and the giver's quote each refuse to bitcoin with today's ledger text", async () => {
+		it("on a channel opened plain and converted to an asset, the start, the builder and the giver's quote each answer to bitcoin over era 1's ledger (#2151 T5b4c): the start passes its ledger checks, the builder's terms carry era 1's seed units, and the giver's quote prices them", async () => {
 			const [giver, taker] = b().w1.devices;
 			const [giverRows, takerRows] = b().w1.confirmed;
+			const seed = partsOf(takerRows, taker.attempt);
+			const assetId = partsOfAsset(takerRows, taker.attempt);
+			const split = seed.terms.firstCommitment.units![0];
+			const units = BigInt(split.opener) + BigInt(split.acceptor);
 			// The start: quoteConversion to bitcoin, the taker's.
 			{
 				const made = startedService();
@@ -2133,11 +2157,19 @@ describe('a channel conversion era, read by the profile view through one reader 
 					for (const [key, value] of Object.entries(takerRows))
 						tx.put(key, value);
 				});
+				// Past the ledger checks the start asks the peer: the ask is
+				// recorded and ends the call here.
+				const asked: { assetId: Buffer }[] = [];
+				payments.askConversionQuote = async (p): Promise<never> => {
+					asked.push(p);
+					throw Error('asked');
+				};
 				expect(
 					await outcome(() =>
 						made.service.quoteConversion({ channelId: id, feeRate: 4 })
 					)
-				).to.deep.equal(throws(LEDGER));
+				).to.deep.equal(throws('asked'));
+				expect(asked.map((a) => hex(a.assetId))).to.deep.equal([hex(assetId)]);
 			}
 			// The builder: the taker's terms to bitcoin.
 			{
@@ -2146,24 +2178,34 @@ describe('a channel conversion era, read by the profile view through one reader 
 					for (const [key, value] of Object.entries(takerRows))
 						tx.put(key, value);
 				});
-				// A quote of its own: the world's taker used its own quote.
+				// A quote of its own: the world's taker used its own quote. At a
+				// thousand sats a unit, so the era's units are worth the fee.
 				side.book.put(
-					conversionAccepted(GIVER, { toAsset: false, seed: 0x3a }),
+					conversionAccepted(GIVER, {
+						toAsset: false,
+						seed: 0x3a,
+						asset: { assetId },
+						rate: { coefficient: 100_000n, scale: 0 }
+					}),
 					'peer'
 				);
+				// At world 1's seed, so the row cannot pass on the ledger text.
 				const ctx = termsContext({
 					direction: 'to-plain',
-					parent: { ...termsContext().parent, type: 'asset' }
+					parent: {
+						...termsContext().parent,
+						stateNumber: seed.record.parent.stateNumber,
+						type: 'asset'
+					}
 				});
 				const { attempt: _attempt, ...start } = ctx;
-				expect(
-					await outcome(() =>
-						side.host.conversionTerms(
-							start as Omit<IAssetConversionTermsContext, 'attempt'>,
-							{ reference: Buffer.alloc(32, 0x3a) }
-						)
-					)
-				).to.deep.equal(throws(LEDGER));
+				const terms = await side.host.conversionTerms(
+					start as Omit<IAssetConversionTermsContext, 'attempt'>,
+					{ reference: Buffer.alloc(32, 0x3a) }
+				);
+				expect(terms.units.issuances).to.deep.equal([
+					{ assetId: hex(assetId), amount: String(units) }
+				]);
 			}
 			// The giver's quote to bitcoin.
 			{
@@ -2203,18 +2245,18 @@ describe('a channel conversion era, read by the profile view through one reader 
 					},
 					side.host
 				);
-				expect(
-					await outcome(() =>
-						price(
-							TAKER,
-							conversionRequest({
-								toAsset: false,
-								expiry: side.clock.now + 120n,
-								asset: { assetId: partsOfAsset(giverRows, giver.attempt) }
-							})
-						)
-					)
-				).to.deep.equal(throws(NO_LEDGER));
+				const priced = (await price(
+					TAKER,
+					conversionRequest({
+						toAsset: false,
+						expiry: side.clock.now + 120n,
+						asset: { assetId: partsOfAsset(giverRows, giver.attempt) }
+					})
+				)) as { assetRate: rfq.FixedPoint; maxInAsset: bigint };
+				// Every unit of era 1's ledger, at the giver's spread rate.
+				expect(priced.maxInAsset).to.equal(
+					unitsWorthMsat(units, priced.assetRate)
+				);
 			}
 		});
 	});
@@ -2282,7 +2324,7 @@ const disjoint: Disjoint<ConversionEraFunding, FinalOpeningFunding> = true;
 describe('the conversion era rules that read no world (#2151 T5b1)', function () {
 	this.timeout(60000);
 
-	it('ER4: SCAN: only the era module and the profile view call readAssetEra, only the era module and the conversion ledger call openingEra, only the era module builds a conversion era or reads the head for one, and the payments read unreadable only in their helper, the listing row and the two conversion ledger readers', () => {
+	it('ER4: SCAN: only the era module and the profile view call readAssetEra, only the era module calls openingEra, only the era module builds a conversion era or reads the head for one, and the payments read unreadable only in their helper, the listing row and the two conversion ledger readers', () => {
 		expect(disjoint).to.equal(true);
 		const dir = path.join(__dirname, '..', 'src');
 		const source = (file: string): string =>
@@ -2296,10 +2338,8 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 			'lightning-asset-era.ts',
 			'lightning-profile-view.ts'
 		]);
-		expect(callers(/\bopeningEra\(/)).to.deep.equal([
-			'lightning-asset-era.ts',
-			'lightning-dual-conversion.ts'
-		]);
+		// The conversion's ledger reads the current era (#2151 T5b4c).
+		expect(callers(/\bopeningEra\(/)).to.deep.equal(['lightning-asset-era.ts']);
 		expect(callers(/\bconversionEraOf\(/)).to.deep.equal([
 			'lightning-asset-era.ts'
 		]);
@@ -2313,16 +2353,20 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 			'lightning-asset-era.ts',
 			'lightning-dual-splice-adoption.ts'
 		]);
+		// The conversion's parent picks its source by the era's head, and its
+		// exit members check the seed's delayed keys only with none (#2151
+		// T5b4c).
 		expect(callers(/\beraSpliceHead\(/)).to.deep.equal([
 			'lightning-asset-era.ts',
+			'lightning-conversion-exits.ts',
+			'lightning-conversion-plan.ts',
 			'lightning-dual-splice-adoption.ts',
 			'lightning-dual-splice-generation.ts',
 			'lightning-dual-splice-proposal.ts',
 			'lightning-dual-update-state.ts'
 		]);
 		// The head's readers: its store, its writers (confirm and retract, the
-		// revert's mark) and the era module; the guards read only whether it
-		// exists, by its key.
+		// revert's mark) and the era module.
 		expect(callers(/\breadConversionEra\(/)).to.deep.equal([
 			'lightning-asset-era.ts',
 			'lightning-conversion-lock.ts',
@@ -2331,18 +2375,16 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 		]);
 		expect(callers(/\bconversionEraKey\(/)).to.deep.equal([
 			'lightning-conversion-lock.ts',
-			'lightning-conversion-plan.ts',
 			'lightning-conversion-revert.ts',
-			'lightning-dual-conversion-store.ts',
-			'lightning-dual-conversion.ts'
+			'lightning-dual-conversion-store.ts'
 		]);
-		// The gate keeps only the conversion's parent (#2151 T5b4b); every
-		// splice site's entry is the splice era, and the update state reads
-		// the payment era (#2151 T5b3).
-		expect(callers(/\bassetEra\(/)).to.deep.equal([
-			'lightning-conversion-plan.ts'
-		]);
+		// The gate is gone (#2151 T5b4c): every splice site's entry is the
+		// splice era, and so is the conversion's parent and its exit members'
+		// seed check, and the update state reads the payment era (#2151 T5b3).
+		expect(callers(/\bassetEra\(/)).to.deep.equal([]);
 		expect(callers(/\bspliceEra\(/)).to.deep.equal([
+			'lightning-conversion-exits.ts',
+			'lightning-conversion-plan.ts',
 			'lightning-dual-splice-adoption.ts',
 			'lightning-dual-splice-exits.ts',
 			'lightning-dual-splice-generation.ts',

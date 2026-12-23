@@ -210,8 +210,6 @@ const T = {
 		'ERR_BEIGNET_LN_PAYMENT the asset ledger of this channel cannot be read, so nothing is sent or taken over it',
 	noChannel:
 		'ERR_BEIGNET_LN_UNKNOWN_CHANNEL no open asset channel with this peer can carry that much of the asset',
-	converted:
-		'ERR_BEIGNET_LN_CONVERSION_REFUSED Asset conversion of a converted channel to bitcoin needs a later version',
 	ledger:
 		"ERR_BEIGNET_LN_CONVERSION_REFUSED Asset conversion host ledger is not at the parent's state"
 };
@@ -1445,8 +1443,9 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 					members(eras.paymentEra(store, d.channelId)),
 					d.name
 				).to.deep.equal(members(opening));
+				// The splice era, the conversion parent's entry since #2151 T5b4c.
 				expect(
-					members(eras.assetEra(store, d.channelId)),
+					members(eras.spliceEra(store, d.channelId)),
 					d.name
 				).to.deep.equal(members(opening));
 			}
@@ -1457,7 +1456,10 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 				expect(members(era), d.name).to.deep.equal(
 					members(eras.readAssetEra(rowsFn(rows), d.channelId))
 				);
-				expect(eras.assetEra(store, d.channelId), d.name).to.equal(undefined);
+				expect(
+					members(eras.spliceEra(store, d.channelId)),
+					d.name + ' splice era'
+				).to.deep.equal(members(eras.readAssetEra(rowsFn(rows), d.channelId)));
 				// With no head, a channel opened plain has no era.
 				expect(
 					eras.paymentEra(
@@ -1529,7 +1531,7 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 						name
 					).to.deep.equal(throws(T.held));
 					expect(
-						syncOutcome(() => eras.assetEra(store, d.channelId)),
+						syncOutcome(() => eras.spliceEra(store, d.channelId)),
 						name
 					).to.deep.equal(throws(T.held));
 					expect(
@@ -2691,7 +2693,7 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 			}
 		});
 
-		it("the to-bitcoin guards and the conversion's ledger read the opening, as before, after rounds over the era", async () => {
+		it("the to-bitcoin guards and the conversion's ledger read the current era, its seed the era's: at the record's parent state the ledger answers the view at the seed with no round past it, and refuses with the ledger text after a round above it", async () => {
 			const cases = [
 				{
 					name: 'world 1',
@@ -2701,7 +2703,12 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 				{ name: 'asset, plain, asset', ...apaPair() }
 			];
 			for (const c of cases) {
-				const ledgers = (): unknown[] =>
+				const ledgers = (): {
+					view: unknown;
+					seed: bigint;
+					current: unknown;
+					at: Outcome;
+				}[] =>
 					c.pair.map((s) => {
 						const host = new DualConversionHost(
 							s.store,
@@ -2709,47 +2716,51 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 							() => undefined
 						);
 						const ledger = host.conversionLedger(s.channelId);
+						const x = partsOf(c.rows[s.taker ? 1 : 0], s.attempt);
 						return {
 							view: ledger.view,
-							converted: ledger.converted,
+							seed: ledger.seed,
+							current: readProfileChannel(
+								s.store,
+								Buffer.from(s.channelId, 'hex'),
+								[]
+							)?.view,
 							at: syncOutcome(() =>
 								conversionLedgerAt(
 									ledger,
-									String(
-										partsOf(c.rows[s.taker ? 1 : 0], s.attempt).record.parent
-											.stateNumber
-									),
-									Buffer.from(
-										partsOf(c.rows[s.taker ? 1 : 0], s.attempt).assetId,
-										'hex'
-									)
+									String(x.record.parent.stateNumber),
+									Buffer.from(x.assetId, 'hex')
 								)
 							)
 						};
 					});
 				const before = ledgers();
 				for (const [n, s] of c.pair.entries()) {
-					const l = before[n] as {
-						view: unknown;
-						converted: boolean;
-						at: Outcome;
-					};
-					expect(l.converted, `${c.name} ${s.name}`).to.equal(true);
-					// The opening's view: none on a channel opened plain.
-					expect(l.view, `${c.name} ${s.name}`).to.deep.equal(
-						readProfileChannel(
-							s.store,
-							Buffer.from(s.channelId, 'hex'),
-							[],
-							undefined,
-							() => eras.openingEra(eras.storeRows(s.store), s.channelId)
-						)?.view
+					const l = before[n];
+					const x = partsOf(c.rows[s.taker ? 1 : 0], s.attempt);
+					// The current era's view, read with no getter, and its seed.
+					expect(l.view, `${c.name} ${s.name}`).to.deep.equal(l.current);
+					expect(l.seed, `${c.name} ${s.name}`).to.equal(
+						BigInt(x.record.parent.stateNumber)
 					);
-					expect(l.at, `${c.name} ${s.name}`).to.deep.equal(throws(T.ledger));
+					expect(
+						(l.view as { converted?: true }).converted,
+						`${c.name} ${s.name}`
+					).to.equal(true);
+					// At the seed, no round past it: the ledger answers its view.
+					expect(l.at, `${c.name} ${s.name}`).to.deep.equal({ value: l.view });
 				}
 				const run = paymentsOf(c.pair, c.rows[0], 'PY5 guards ' + c.name);
 				await runEraRound(c.pair, run.f, run.specs[0]);
-				expect(ledgers(), c.name).to.deep.equal(before);
+				for (const [n, l] of ledgers().entries()) {
+					const s = c.pair[n];
+					expect(l.view, `${c.name} ${s.name} after`).to.deep.equal(l.current);
+					expect(l.seed, `${c.name} ${s.name} after`).to.equal(before[n].seed);
+					// After a round above the seed the record's parent state is past.
+					expect(l.at, `${c.name} ${s.name} after`).to.deep.equal(
+						throws(T.ledger)
+					);
+				}
 			}
 		});
 	});
