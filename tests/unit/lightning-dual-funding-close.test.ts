@@ -1001,6 +1001,51 @@ describe('a cooperative close: refusals', function () {
 		assert.equal(fx.verification.calls, 1);
 	});
 
+	it('R1: a digest or key of a wrong length, or a key off the curve, keeps its own code, before any chain lookup', async () => {
+		const fx = await close();
+		const r = fx.request;
+		const length = 'ERR_ENCODING_INVALID_LENGTH';
+		const offCurve = Buffer.concat([u8(2), Buffer.alloc(32, 0xff)]);
+		const cases: [string, Req, string][] = [
+			// One byte moved between the two would leave the digest as it was.
+			[
+				'a byte moved from the terms to the attempt',
+				{
+					...r,
+					termsDigest: r.termsDigest.subarray(0, 31),
+					attemptId: Buffer.concat([r.termsDigest.subarray(31), r.attemptId])
+				},
+				length
+			],
+			['long terms', { ...r, termsDigest: Buffer.alloc(33, 1) }, length],
+			['a short attempt', { ...r, attemptId: r.attemptId.subarray(1) }, length],
+			[
+				'a short consent key',
+				{ ...r, initiatorKey: r.initiatorKey.subarray(1) },
+				'ERR_CRYPTO_INVALID_KEY_LENGTH'
+			],
+			...(['internalKey', 'scriptKey'] as const).map(
+				(field): [string, Req, string] => [
+					`${field} off the curve`,
+					{
+						...r,
+						outputs: r.outputs.map((o) =>
+							o.role === 'withdrawal' ? { ...o, [field]: offCurve } : o
+						)
+					},
+					'ERR_CRYPTO_INVALID_KEY'
+				]
+			)
+		];
+		for (const [name, request, code] of cases)
+			await assert.rejects(
+				lightning.prepareChannelClose(request, fx.verification),
+				{ code },
+				name
+			);
+		assert.equal(fx.verification.calls, 0, 'no chain lookup');
+	});
+
 	it('R1: 32 outputs are admitted, and two issuances may share a script key', async () => {
 		const fx = await close({
 			split: K3.split,
@@ -1220,6 +1265,8 @@ describe('a cooperative close: refusals', function () {
 					? { ...o, script: Buffer.from(o.script) }
 					: {
 							...o,
+							internalKey: Buffer.from(o.internalKey),
+							scriptKey: Buffer.from(o.scriptKey),
 							amounts: o.amounts.map((a) => ({
 								...a,
 								assetId: Buffer.from(a.assetId)
@@ -1257,12 +1304,16 @@ describe('a cooperative close: refusals', function () {
 		for (const f of mutable.parent.histories) f.proofs.length = 0;
 		for (const o of mutable.outputs) {
 			o.value = 1n;
-			if (o.role === 'bitcoin') o.script.fill(0);
-			else
-				for (const a of o.amounts) {
-					a.assetId.fill(0);
-					a.amount = 1n;
-				}
+			if (o.role === 'bitcoin') {
+				o.script.fill(0);
+				continue;
+			}
+			o.internalKey.fill(0);
+			o.scriptKey.fill(0);
+			for (const a of o.amounts) {
+				a.assetId.fill(0);
+				a.amount = 1n;
+			}
 		}
 		mutable.outputs.length = 1;
 		const plan = await pending;

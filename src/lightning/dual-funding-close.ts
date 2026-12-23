@@ -95,7 +95,8 @@ export interface ChannelCloseRequest {
 		 * Each holder's units, by this close's roles, not by the last splice's,
 		 * from the host's own ledger. No proof shows the split, so the core can
 		 * only bind it in the plan digest: hosts whose ledgers differ fail at the
-		 * consent.
+		 * consent. A row of no units is refused, so leave it out. Units still in
+		 * an HTLC belong in no row, and a parent that has any is refused.
 		 */
 		units: readonly ConversionUnits[];
 	};
@@ -229,11 +230,9 @@ function snapshot(source: ChannelCloseRequest): Close {
 function checkLayout(c: Close): Layout {
 	const { oldOutpoint: outpoint, histories } = c.parent;
 	const tips = histories.map((f) => proof.fileLastProof(f));
+	// An index that is not a u32 names no output either.
 	const parent = tips[0].anchorTx.txOut[outpoint.index];
 	if (
-		!Number.isInteger(outpoint.index) ||
-		outpoint.index < 0 ||
-		outpoint.index > 0xffffffff ||
 		!parent ||
 		tips.some((tip) => !sameAnchor(proof.proofOutPoint(tip), outpoint))
 	)
@@ -303,8 +302,9 @@ function checkLayout(c: Close): Layout {
 
 /**
  * Each owner's withdrawals pay exactly its own row, issuance by issuance. The
- * script keys come from the peer's proposal, so the ones the commitment would
- * refuse at completion are refused here, before anyone signs.
+ * script keys come from the peer's proposal, so a repeated one, which the
+ * commitment would refuse only at completion, is refused here, before anyone
+ * signs. The NUMS key is refused with it, before the chain lookup.
  */
 function checkWithdrawals(c: Close, ids: ReadonlySet<string>): void {
 	const withdrawals = c.outputs.flatMap((o) =>
