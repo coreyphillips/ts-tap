@@ -2113,7 +2113,7 @@ describe("SP6: T5b4a's readers over the children of real splices (#2151 T5b4b)",
 		expect(claimed).to.equal(8);
 	});
 
-	it("the import's conversion flag: never on a restored device, which holds the backup's locator, nor for an opening era's claim", async () => {
+	it("the import's conversion flag: never for an opening era's claim, nor on a restored device holding the era's locator as the opening row; on a restored device holding the era's row, from its kind (#2151 T7a)", async () => {
 		const { era, opening } = await apaWorld();
 		for (const s of era.seats) {
 			const record = recordAt(s);
@@ -2155,6 +2155,49 @@ describe("SP6: T5b4a's readers over the children of real splices (#2151 T5b4b)",
 			);
 			expect(restores, s.name + ' restored').to.deep.equal([
 				{ openingOutpoint: record, conversion: false }
+			]);
+			// The era's row under the era locators' prefix (#2151 T7a): a
+			// receipt whose lineage names the era's funding takes the flag.
+			const x = partsOf(rowsOf(s.store), s.attempt);
+			const finalDigest = conversionOf(s).finalDigest;
+			const withRow = copyOf(s, {
+				...rowsOf(s.store),
+				'tap/channel/v1/restored': '{}',
+				['tap/recovery/v1/conversion-locator/' +
+				s.channelId +
+				'/' +
+				finalDigest]: JSON.stringify({
+					...locator,
+					kind: 'conversion',
+					finalDigest,
+					isOpener: s.me === 0
+				})
+			});
+			const held: PendingPayout = {
+				fundingLineage: [
+					edge(
+						x.exits.parent.fundingTxid + ':' + x.exits.parent.outputIndex,
+						record,
+						x.b.funding.fundingTxHex
+					)
+				],
+				transaction: payout.toHex(),
+				script: { pubKey: '02' + '11'.repeat(32), family: 212, index: 1 },
+				anchor: { pubKey: '03' + '22'.repeat(32), family: 212, index: 2 },
+				files: [proof.encodeFile(proof.newFile(0)).toString('base64')]
+			};
+			restores.length = 0;
+			await outcome(() =>
+				withRow.wallet.restoreOutputReceipt(
+					s.channelId,
+					'aa'.repeat(32),
+					0,
+					payout,
+					payoutReceiptBytes(s.channelId, 'aa'.repeat(32), 0, held)
+				)
+			);
+			expect(restores, s.name + ' restored with the row').to.deep.equal([
+				{ openingOutpoint: record, conversion: true }
 			]);
 		}
 	});

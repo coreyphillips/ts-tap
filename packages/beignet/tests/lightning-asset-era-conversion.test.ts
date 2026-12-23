@@ -1873,7 +1873,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 	});
 
 	describe('ER3: failing closed', () => {
-		it("opened plain, converted to an asset: the splice entry points answer the conversion era (#2151 T5b4b), checkCurrent its outcome at a state 0 context, the adoption's check the missing receipt and the opening's loader its no-opening text, the update funding with the round's own member check, and the claims and backup find nothing, as before", async () => {
+		it("opened plain, converted to an asset: the splice entry points answer the conversion era (#2151 T5b4b), checkCurrent its outcome at a state 0 context, the adoption's check the missing receipt and the opening's loader its no-opening text, the update funding with the round's own member check, and the claims find nothing, as before, while the backup projects the era's row (#2151 T7a)", async () => {
 			for (const { device: d, rows } of toAssets()) {
 				const x = partsOf(rows, d.attempt);
 				// The round reads the era's funding (#2151 T5b3), whose proofs
@@ -1887,10 +1887,40 @@ describe('a channel conversion era, read by the profile view through one reader 
 					openingParent: throws(NO_EVIDENCE),
 					updateFunding: throws(MEMBER)
 				});
+				// The era's one row, each field the era's own: its funding, this
+				// side's plan payout, the peer's payout key by its splice role,
+				// the final digest and the opener role.
+				const record = JSON.parse(rows[attemptKey(d.attempt)]) as {
+					finalDigest: string;
+					isInitiator: boolean;
+					isOpener: boolean;
+				};
+				const { pubKey, family, index } = x.plan.payout!;
 				expect(await claims(d, rows), d.name).to.deep.equal({
 					recover: throws(NO_DEVICE),
 					locator: { value: undefined },
-					backup: { value: [] }
+					backup: {
+						value: [
+							{
+								key:
+									'tap/recovery/v1/conversion-locator/' +
+									d.channelId +
+									'/' +
+									record.finalDigest,
+								value: JSON.stringify({
+									version: 1,
+									channelId: d.channelId,
+									walletGeneration: 5,
+									peerPayoutKey: x.pair[record.isInitiator ? 1 : 0].payoutKey,
+									openingOutpoint: x.outpoint,
+									payout: { pubKey, family, index },
+									kind: 'conversion',
+									finalDigest: record.finalDigest,
+									isOpener: record.isOpener
+								})
+							}
+						]
+					}
 				});
 			}
 		});

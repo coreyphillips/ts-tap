@@ -2938,7 +2938,7 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 				}
 		});
 
-		it('recoverHtlc on the era: its locator, with the opening check skipped for that era alone and its candidate rule in its place, for every kind; the opening keeps its check, and a restored device too', async () => {
+		it("recoverHtlc on the era: its locator, with the opening check skipped for that era alone and its candidate rule in its place, for every kind; the opening keeps its check, and a restored device holding the era's locator as the opening row too; a restored device holding the era's row hands it with the flag (#2151 T7a)", async () => {
 			const kinds: IAssetOpeningHtlcPayout['kind'][] = [
 				'htlc_timeout',
 				'htlc_success',
@@ -3001,6 +3001,29 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 						owner: conversionLocator(rows, s.channelId, s.attempt),
 						conversion: false
 					});
+					// The era's row under the era locators' prefix (#2151 T7a).
+					const record = JSON.parse(rows[attemptKey(s.attempt)]) as {
+						finalDigest: string;
+						isOpener: boolean;
+					};
+					const row = {
+						...conversionLocator(rows, s.channelId, s.attempt),
+						kind: 'conversion',
+						finalDigest: record.finalDigest,
+						isOpener: record.isOpener
+					};
+					const withRow = seated(s, {
+						...rowsOf(s.store),
+						'tap/channel/v1/restored': '1',
+						['tap/recovery/v1/conversion-locator/' +
+						s.channelId +
+						'/' +
+						record.finalDigest]: JSON.stringify(row)
+					});
+					expect(
+						await htlcHanded(withRow, ctx()),
+						`${w.name} ${s.name} restored with the row`
+					).to.deep.equal({ owner: row, conversion: true });
 					// The opening's funding: the opening's locator and its check.
 					if (rows[POINTER + s.channelId] !== undefined) {
 						const [o, i] = openingOutpoint(rows, s.channelId).split(':');
