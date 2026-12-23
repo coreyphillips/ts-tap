@@ -503,6 +503,11 @@ describe('what the host of the Lightning entry can rely on', () => {
 				// The settle over the cued conflict rows skips: X is restored,
 				// and Y's attempt has no record. Neither imports or writes.
 				const before = Object.fromEntries(backend.rows);
+				// The resume's prune (#2151 T7c) takes the abandon's tombstone,
+				// whose releases are done and which no row or call names; the
+				// revert rows and every other row stay.
+				const pruned = { ...before };
+				delete pruned[tombstone];
 				const calls = r.calls.length;
 				await service.resume();
 				for (let i = 0; i < 400 && said.length < 4; i++) await tick();
@@ -516,14 +521,14 @@ describe('what the host of the Lightning entry can rely on', () => {
 						}
 					])
 				);
-				expect(Object.fromEntries(backend.rows)).to.deep.equal(before);
+				expect(Object.fromEntries(backend.rows)).to.deep.equal(pruned);
 				expect(r.calls.slice(calls)).to.deep.equal([]);
 				expect(await r.wallet.stores.assets.listAssets()).to.deep.equal([]);
 				// Said once in the process.
 				await service.resume();
 				for (let i = 0; i < 20; i++) await tick();
 				expect(said).to.have.length(4);
-				expect(Object.fromEntries(backend.rows)).to.deep.equal(before);
+				expect(Object.fromEntries(backend.rows)).to.deep.equal(pruned);
 			} finally {
 				service.close();
 			}
