@@ -648,14 +648,12 @@ const plainParent = (value: bigint): WorldParent => ({
 	keys: PARENT_KEYS
 });
 
-let opened: ReturnType<typeof openingFixture> | undefined;
 /**
  * SF's single-issuance opening, generation 5 and confirmed, its funding
- * key the engine's own: made once per process, each world taking two fresh
- * devices of it. Its exits need the engine's payout revocation keys.
+ * key the engine's own. Its exits need the engine's payout revocation keys.
  */
-export const openedChannel = (): ReturnType<typeof openingFixture> =>
-	(opened ??= openingFixture(
+export const openChannel = (): ReturnType<typeof openingFixture> =>
+	openingFixture(
 		{
 			fundingInternalKey: fundingInternal(OPENED_KEYS),
 			fundingValue: 100_000n,
@@ -674,7 +672,11 @@ export const openedChannel = (): ReturnType<typeof openingFixture> =>
 				).scriptKey
 		},
 		true
-	));
+	);
+let opened: ReturnType<typeof openingFixture> | undefined;
+/** `openChannel()` made once per process, each world taking two fresh devices of it. */
+export const openedChannel = (): ReturnType<typeof openingFixture> =>
+	(opened ??= openChannel());
 type OpenedDevice = Awaited<
 	ReturnType<Awaited<ReturnType<typeof openingFixture>>['device']>
 >;
@@ -1152,10 +1154,12 @@ const spliceTrees = (
  * views of 525-sat outputs, then the candidate confirmed and adopted at
  * state 0. Its candidate is the parent a spliced world converts. It spends
  * the opened channel's funding on the shared chain, so a process stages it
- * once.
+ * once for a channel. `initiator` is the device that starts the splice, the
+ * channel's opener by default; every pair is in the splice's own order.
  */
-const adoptedSplice = async (
-	channel: Awaited<ReturnType<typeof openingFixture>>
+export const adoptedSplice = async (
+	channel: Awaited<ReturnType<typeof openingFixture>>,
+	initiator: 0 | 1 = 0
 ): Promise<{
 	devices: OpenedDevice[];
 	parent: WorldParent;
@@ -1183,8 +1187,9 @@ const adoptedSplice = async (
 			checkReservedSpliceBitcoin: (): undefined => undefined,
 			signTransferInputs: async (): Promise<Map<number, Buffer[]>> => new Map()
 		} as unknown as typeof device.wallet.anchor;
-	const ctx = devices.map((d) => ({
+	const ctx = devices.map((d, i) => ({
 		...d.query,
+		...(initiator === 1 && { isInitiator: i === initiator }),
 		attempt: Buffer.alloc(32, 0x5a),
 		walletGeneration: 5 as const,
 		currentParent: (): typeof d.query & { walletGeneration: 5 } => ({
@@ -1209,7 +1214,7 @@ const adoptedSplice = async (
 						maximumFeeSats: bigint;
 					}> => ({
 						assets: [],
-						relativeSatoshis: i === 0 ? -50n : 0n,
+						relativeSatoshis: i === initiator ? -50n : 0n,
 						maximumFeeSats: 50n
 					})
 				},
@@ -1220,7 +1225,7 @@ const adoptedSplice = async (
 				}
 			)
 	);
-	const pair = <T>(v: T[]): [T, T] => [v[0], v[1]];
+	const pair = <T>(v: T[]): [T, T] => [v[initiator], v[1 - initiator]];
 	const raw = pair(
 		await Promise.all(wallets.map((w, i) => w.proposeSplice(ctx[i])))
 	);
@@ -1230,7 +1235,7 @@ const adoptedSplice = async (
 			w.prepareSplice(
 				ctx[i],
 				raw,
-				{ fundingKeys: [pub(45), pub(46)], lockTime: 0, minimumDepth: 2 },
+				{ fundingKeys: pair([pub(45), pub(46)]), lockTime: 0, minimumDepth: 2 },
 				Buffer.alloc(32, 0x54)
 			)
 		)
@@ -1303,7 +1308,7 @@ const adoptedSplice = async (
 		return {
 			layoutDigest: Buffer.alloc(32, 0x54),
 			finalDigest,
-			paymentBasepoints: [pub(35), pub(36)] as [Buffer, Buffer],
+			paymentBasepoints: pair([pub(35), pub(36)]),
 			fundingFeeratePerkw: 250,
 			parent: branch(old, OPENED_KEYS, 550, 600),
 			candidate: branch(candidate, [45, 46], 525, 575)

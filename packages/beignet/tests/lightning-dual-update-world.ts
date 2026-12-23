@@ -14,6 +14,7 @@ import {
 	pack,
 	type DualFundingPolicy
 } from '../src/lightning-dual-funding-data';
+import { delayedAssetPayout } from '../src/lightning-dual-revocation';
 import { openingScripts, type AssetOpenPair } from '../src/lightning-engine';
 import {
 	loadWalletPeerUpdateReceipt,
@@ -58,13 +59,17 @@ const pair = <T>(v: T[]): AssetOpenPair<T> => [v[0], v[1]];
 const ids = [41, 42],
 	preA = secret(81),
 	preB = secret(82);
-const trees = (holder: number) => {
-	const k = native.channel.deriveCommitmentKeys(
+const keysOf = (
+	holder: number
+): ReturnType<typeof native.channel.deriveCommitmentKeys> =>
+	native.channel.deriveCommitmentKeys(
 		bp(0),
 		bp(1),
 		point(holder, 0),
 		holder === 0
 	);
+const trees = (holder: number) => {
+	const k = keysOf(holder);
 	const t = openingScripts();
 	return [
 		t.buildTaprootToLocalOutput(
@@ -234,6 +239,13 @@ export interface UpdateWorld {
  */
 export interface UpdateWorldChannel {
 	single?: boolean;
+	/**
+	 * Each exit at state 0 pays its holder by the engine's delayed payout and
+	 * keeps that payout's revocation key, as a generation 5 opening's does: a
+	 * close loads this parent, and reads them (#202 TC2). Off, the exits are
+	 * as they were.
+	 */
+	payouts?: boolean;
 	selectSplice?(opened: UpdateWorld['opened']): SelectWalletSplice;
 }
 
@@ -255,6 +267,28 @@ export async function openUpdateWorld(
 		{
 			fundingInternalKey: fundingInternal(ids),
 			fundingValue: 50000n,
+			...(channel.payouts && {
+				payoutRevocationKey: (holder): Buffer =>
+					keysOf(holder).revocationPubkey,
+				delayedPayoutKey: (
+					holder,
+					payoutKey,
+					assetId,
+					channelId,
+					fundingTxid
+				): Buffer =>
+					delayedAssetPayout(
+						{
+							channelId,
+							stateNumber: '0',
+							fundingTxid,
+							fundingOutputIndex: 0,
+							revocationPubkey: keysOf(holder).revocationPubkey
+						},
+						assetId,
+						payoutKey
+					).scriptKey
+			}),
 			trees: (holder, i) => {
 				const leaf = trees(holder)[i];
 				return {
