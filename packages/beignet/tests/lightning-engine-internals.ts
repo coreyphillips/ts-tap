@@ -324,6 +324,32 @@ export interface Internals {
 	 * its exits write runs (#2151 T3b, E4): undefined before 0.47.0.
 	 */
 	exits?: { canonicalFinalExitBranch(branch: unknown): unknown };
+	/**
+	 * An asset era's in-era children (#2151 T5b4a, E19 and E20): the asset
+	 * splice commitment builder an in-era child's recovery view runs
+	 * (`channel/final-opening-commitment.js`), the canonical asset exit
+	 * branch a retained receipt is hashed over
+	 * (`storage/asset-splice-exit-proofs.js`), and the store's prototype,
+	 * whose `eraLive` is called on an `Object.create` of it: undefined on an
+	 * engine without them.
+	 */
+	children?: {
+		buildAssetSpliceCommitment(
+			opening: unknown,
+			terms: unknown,
+			holder: 'local' | 'remote',
+			point: Buffer,
+			height: bigint,
+			balances: { localBalanceMsat: bigint; remoteBalanceMsat: bigint },
+			htlcs: readonly unknown[],
+			funding: unknown,
+			openingRoot: Buffer,
+			assets: unknown,
+			as?: { channelType: string; openingRoot?: Buffer }
+		): { tx: { toHex(): string; getId(): string } };
+		validateAssetExitBranch(branch: unknown): unknown;
+		SqliteStorage: { prototype: object };
+	};
 	check: (this: { request(): unknown }, host: unknown) => void;
 	refused: new (...args: never[]) => Error;
 	/**
@@ -401,7 +427,16 @@ export const internals = (): Internals | undefined => {
 			buildFinalCommitmentView?: NonNullable<
 				Internals['round']
 			>['buildFinalCommitmentView'];
+			buildAssetSpliceCommitment?: NonNullable<
+				Internals['children']
+			>['buildAssetSpliceCommitment'];
 		}>('channel/final-opening-commitment.js');
+		// Each in its own try, as above (#2151 T5b4a, E19 and E20).
+		const exitProofs = optional<{
+			validateAssetExitBranch?: NonNullable<
+				Internals['children']
+			>['validateAssetExitBranch'];
+		}>('storage/asset-splice-exit-proofs.js');
 		const exits = optional<Internals['exits']>(
 			'storage/final-conversion-exits.js'
 		);
@@ -555,6 +590,17 @@ export const internals = (): Internals | undefined => {
 			exits:
 				typeof exits?.canonicalFinalExitBranch === 'function'
 					? exits
+					: undefined,
+			children:
+				typeof commitment?.buildAssetSpliceCommitment === 'function' &&
+				typeof exitProofs?.validateAssetExitBranch === 'function' &&
+				typeof (SqliteStorage.prototype as { eraLive?: unknown }).eraLive ===
+					'function'
+					? {
+							buildAssetSpliceCommitment: commitment.buildAssetSpliceCommitment,
+							validateAssetExitBranch: exitProofs.validateAssetExitBranch,
+							SqliteStorage
+						}
 					: undefined,
 			funding:
 				typeof funding?.validateFundingWitness === 'function'

@@ -1345,7 +1345,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it("asset, plain, asset over an adopted era 0 splice: era 2's view, which reads neither the splice head nor its pointers", () => {
+		it("asset, plain, asset over an adopted era 0 splice: era 2's view, which reads neither era 0's splice head nor the opening (its own head and children since #2151 T5b4a)", () => {
 			for (const [n, d] of b().b1.devices.entries()) {
 				const rows = apa(b(), n, b().spliced[n]);
 				expect(
@@ -1367,11 +1367,13 @@ describe('a channel conversion era, read by the profile view through one reader 
 				expect(read, d.name).to.deep.equal(
 					seedView(rows, b().w1.devices[n].attempt, d.channelId)
 				);
+				// Era 2 reads its own splice head and lists its children since
+				// #2151 T5b4a, so the pointers of the channel are read; era 0's
+				// head and the opening never are.
 				expect(
 					counted.keys.filter(
 						(key) =>
 							key.startsWith('dual-splice/v1/active/') ||
-							key.startsWith('dual-splice/v1/exits/') ||
 							key.startsWith('dual-opening/')
 					),
 					d.name
@@ -2193,7 +2195,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 	});
 
 	describe('ER4: what a conversion era view reads', () => {
-		it("the rows a ConversionEra view reads: the head, the record, final, the hold scan's record and its two rows, the seed mismatch row, the plan, the pair, the terms and one agreement, nothing of the opening or the splices", () => {
+		it("the rows a ConversionEra view reads: the head, the record, final, the hold scan's record and its two rows, the seed mismatch row, the plan, the pair, the terms, the era's own splice head and one agreement, nothing of the opening or of era 0's splices", () => {
 			const d = b().w1.devices[0];
 			const counted = storeOf(b().w1.confirmed[0]);
 			const digest = (
@@ -2215,6 +2217,8 @@ describe('a channel conversion era, read by the profile view through one reader 
 				partOf(d.attempt, 'local'),
 				partOf(d.attempt, 'paired'),
 				partOf(d.attempt, 'terms'),
+				// The era's own splice head (#2151 T5b4a), never era 0's.
+				eras.eraSpliceHeadKey(d.channelId, digest),
 				`dual-splice/v1/update/${d.channelId}/8/agreement`
 			]);
 		});
@@ -2273,6 +2277,17 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 		]);
 		expect(callers(/\bconversionEraOf\(/)).to.deep.equal([
 			'lightning-asset-era.ts'
+		]);
+		// A conversion era's own splice head (#2151 T5b4a): its key is built
+		// and read in the era module alone, and the update state reads it
+		// through the era module's reader.
+		expect(callers(/era-active\//)).to.deep.equal(['lightning-asset-era.ts']);
+		expect(callers(/\beraSpliceHeadKey\(/)).to.deep.equal([
+			'lightning-asset-era.ts'
+		]);
+		expect(callers(/\beraSpliceHead\(/)).to.deep.equal([
+			'lightning-asset-era.ts',
+			'lightning-dual-update-state.ts'
 		]);
 		// The head's readers: its store, its writers (confirm and retract, the
 		// revert's mark) and the era module; the guards read only whether it

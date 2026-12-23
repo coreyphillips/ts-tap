@@ -1745,13 +1745,36 @@ describe('payments over a converted channel (#2151 T5b3)', function () {
 				expect([...candidates.entries()], d.name).to.deep.equal([
 					[expected.outpoint, expected]
 				]);
+				// Since #2151 T5b4a the era's own splice head and the one listing
+				// of the channel's pointers, each pointer and its receipt: an era
+				// 0 receipt is filtered out by its parent before any other row of
+				// its splice is read.
+				const zero = Object.keys(rows).filter((key) =>
+					key.startsWith(SPLICE + 'exits/' + d.channelId + '/')
+				);
+				expect(zero.length, d.name).to.equal(
+					d.name.startsWith('asset, plain, asset') ? 1 : 0
+				);
 				expect(counted.keys, d.name).to.deep.equal([
 					partOf(d.attempt, 'paired'),
 					partOf(d.attempt, 'terms'),
 					partOf(d.attempt, 'final'),
-					partOf(d.attempt, 'binding')
+					partOf(d.attempt, 'binding'),
+					eras.eraSpliceHeadKey(
+						d.channelId,
+						partsOf(rows, d.attempt).record.finalDigest
+					),
+					...zero.flatMap((key) => [
+						key,
+						SPLICE +
+							'splice/' +
+							hex(unbytes(JSON.parse(rows[key]) as string)) +
+							'/exits'
+					])
 				]);
-				expect(counted.lists, d.name).to.deep.equal([]);
+				expect(counted.lists, d.name).to.deep.equal([
+					SPLICE + 'exits/' + d.channelId + '/'
+				]);
 				// A member that does not read refuses as a missing record: the
 				// final part's proofs (its digest not one), the binding and the
 				// pair. A final part whose outpoint does not read makes no era.
@@ -4334,6 +4357,17 @@ describe('the payment rules that read no world (#2151 T5b3)', () => {
 		expect(callers(/\bheadlessHold\b/)).to.deep.equal([
 			'lightning-asset-era.ts',
 			'lightning-profile-view.ts'
+		]);
+		// A conversion era's splice children (#2151 T5b4a): one reader, which
+		// the rounds and the view share, and one reader of a child's receipt
+		// by its digest, which the claim era's walk and shape (iii) share.
+		expect(callers(/\bconversionChildren\(/)).to.deep.equal([
+			'lightning-dual-update-state.ts',
+			'lightning-profile-view.ts'
+		]);
+		expect(callers(/\beraChildReceipt\b/)).to.deep.equal([
+			'lightning-asset-era.ts',
+			'lightning-dual-funding.ts'
 		]);
 		expect(callers(/seed-mismatch\//)).to.deep.equal([
 			'lightning-asset-era.ts'
