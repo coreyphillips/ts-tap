@@ -482,8 +482,8 @@ cover these:
   and the wallet brings its units back. Force close such a channel through the
   node.
 - **A wallet restored from a backup.** It cannot close cooperatively, and is
-  told so before a close it starts itself. A close that was
-  signed but not yet imported when the backup is used is not brought home.
+  told so before a close it starts itself. A close that was signed but not yet
+  imported when the backup is used is not brought home.
 - **Turning the option off early.** It must stay on until every close is
   imported.
 - **A deep reorganisation.** A close that leaves the chain after 6 blocks is

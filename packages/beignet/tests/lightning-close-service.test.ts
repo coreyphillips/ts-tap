@@ -6,6 +6,7 @@ import {
 	dualRecoveryPrefix
 } from '../src/lightning-dual-backup';
 import { closeImportKey, closeNamespace } from '../src/lightning-close-store';
+import { conversionEraKey } from '../src/lightning-dual-conversion-store';
 import {
 	holdsOf,
 	mismatchKey,
@@ -323,6 +324,39 @@ describe("the service's close of a profile channel (#202 TC3)", () => {
 				)
 			);
 			await forces(unread, channel);
+		});
+
+		it('an era that does not read, and a store that fails, are refused for now and not for good', async () => {
+			const unread = start();
+			const first = channelIn(unread);
+			unread.store.transaction((tx) =>
+				tx.put(conversionEraKey(first.info.channelId.toString('hex')), '{}')
+			);
+			const said = await closeOf(unread, first);
+			expect(said?.code).to.equal('ERR_BEIGNET_LN_CLOSE');
+			expect(said?.details).to.deep.include({
+				reason: 'state',
+				permanent: false
+			});
+			expect(unread.node.closed).to.deep.equal([]);
+			await forces(unread, first);
+
+			const busy = start();
+			const second = channelIn(busy);
+			const { list } = busy.backend;
+			busy.backend.list = (prefix): ReturnType<typeof list> => {
+				if (prefix.includes(closeNamespace + 'attempt/'))
+					throw Error('database is locked');
+				return list(prefix);
+			};
+			const locked = await closeOf(busy, second);
+			expect(locked?.code).to.equal('ERR_BEIGNET_LN_CLOSE');
+			expect(locked?.details).to.deep.include({
+				reason: 'state',
+				permanent: false
+			});
+			expect(busy.node.closed).to.deep.equal([]);
+			await forces(busy, second);
 		});
 
 		it('a store restored from a backup, in the text its other refusals have', async () => {

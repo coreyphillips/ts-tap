@@ -1,6 +1,6 @@
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { lightning, proof, tapchannel, TapError, tapgarden } from 'ts-tap';
-import { HELD, spliceEra } from './lightning-asset-era';
+import { SEED_MISMATCH, spliceEra } from './lightning-asset-era';
 import type { AssetCloseRefusal } from './lightning-channel';
 import {
 	importClose,
@@ -19,6 +19,7 @@ import {
 } from './lightning-close-layout';
 import {
 	abandonCloseAttempt,
+	CLOSE_IMPORTED,
 	closeBytes,
 	closeFinal,
 	closeKeysKey,
@@ -31,6 +32,7 @@ import {
 	requireNoImport,
 	retainCloseAttempt,
 	startCloseAttempt,
+	TOO_MANY_CLOSES,
 	type CloseAt,
 	type CloseAttempt,
 	type CloseFinal,
@@ -299,8 +301,16 @@ export class DualCloseHost {
 				requireCloseStart(tx, channelId);
 			} catch (error) {
 				const text = error instanceof Error ? error.message : String(error);
-				// Only a hold ends: the engine reconciles it.
-				throw closeRefusal(channelId, 'state', text !== HELD, text, error);
+				// The rest can pass: the engine reconciles a hold, and a row that
+				// did not read may read the next time.
+				const lasting = [SEED_MISMATCH, CLOSE_IMPORTED, TOO_MANY_CLOSES];
+				throw closeRefusal(
+					channelId,
+					'state',
+					lasting.includes(text),
+					text,
+					error
+				);
 			}
 		});
 	}

@@ -1022,7 +1022,8 @@ says which:
 `details.permanent` is `false` for `pending-htlcs` alone, which passes
 when the HTLCs end. For every other reason asking again brings the same
 answer while the channel's balances and the fee are what they are, and the
-way out is a force close.
+way out is a force close. For a channel of the private splice profile, see
+[its own reasons](#a-cooperative-close-on-regtest).
 
 A channel can be reported closed twice: by the commitment the wallet
 published, and by the cooperative transaction that confirmed instead. Each
@@ -2029,7 +2030,8 @@ from the engine:
 With the option on, `closeChannel({ channelId })` closes such a channel, and
 the peer can start a close too. Each side's units go to its own taproot output
 of 330 satoshis, and its bitcoin to its own address, for this wallet a taproot
-address. The channel's opener pays the fee. When the other side holds units
+address. Bitcoin too little for an output of its own stays with the units. The
+channel's opener pays the fee. When the other side holds units
 and less than 330 satoshis, the opener also lifts its output to 330.
 
 A channel's `recovery` is `pending` from the moment a close is asked for or
@@ -2050,6 +2052,7 @@ the engine, and the channel stays open:
 - `anchor-unfunded`: the channel's opener cannot pay for a close even at the
   lowest feerate.
 - `ERR_BEIGNET_LN_RECOVERY`: the wallet was restored from a backup.
+- `ERR_BEIGNET_KEY`: the Bitcoin wallet does not watch taproot addresses.
 
 `closeChannel({ channelId, force: true })` makes none of these checks. It is
 the way out when a cooperative close cannot finish.

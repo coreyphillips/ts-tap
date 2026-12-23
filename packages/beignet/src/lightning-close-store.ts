@@ -259,16 +259,18 @@ function closeAttempts(
 	return found;
 }
 
+/** The refusals of a new close that stay: `canClose` calls them permanent. */
+export const CLOSE_IMPORTED = 'A close of this channel was already imported';
+export const TOO_MANY_CLOSES = 'This channel has too many unfinished closes';
+
 /** A channel closes once: with a close imported, no other is proposed. */
 export function requireNoImport(tx: Tx, channelId: string): void {
-	if (readCloseImport(tx, channelId))
-		throw Error('A close of this channel was already imported');
+	if (readCloseImport(tx, channelId)) throw Error(CLOSE_IMPORTED);
 }
 /** Whether a new attempt could start, and the attempts it would sweep. */
 export function requireCloseStart(tx: Tx, channelId: string): string[] {
 	const { live, retained } = closeAttempts(tx, channelId);
-	if (retained.length >= MAX_RETAINED_CLOSES)
-		throw Error('This channel has too many unfinished closes');
+	if (retained.length >= MAX_RETAINED_CLOSES) throw Error(TOO_MANY_CLOSES);
 	return live;
 }
 

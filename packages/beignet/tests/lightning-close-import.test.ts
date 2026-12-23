@@ -836,6 +836,26 @@ describe('the import of a confirmed cooperative close (#202 TC3)', function () {
 			expect([commits, reads]).to.deep.equal([1, 1]);
 		});
 
+		it('at the same time fails with the first, after one look at the chain', async () => {
+			const s = await closed(opening);
+			const { chain } = s.parent.imports[0];
+			const status = chain.transactionStatus!;
+			let reads = 0;
+			chain.transactionStatus = async (): Promise<'unconfirmed'> => {
+				reads++;
+				return 'unconfirmed';
+			};
+			const calls = [0, 1, 2].map(() => outcome(() => confirm(s, 0)));
+			expect(await Promise.all(calls)).to.deep.equal([
+				SHALLOW,
+				SHALLOW,
+				SHALLOW
+			]);
+			expect(reads).to.equal(1);
+			chain.transactionStatus = status;
+			await confirm(s, 0);
+		});
+
 		it('of the same close in other bytes waits for the first, then finds it imported', async () => {
 			const s = await closed(opening);
 			const first = confirm(s, 0);
