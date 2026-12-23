@@ -465,6 +465,32 @@ Every output of a cooperative close of an asset channel is taproot.
 - A side without units whose amount is under 330 satoshis gets no output,
   also when the channel's dust limit is lower. The amount goes to the fee.
 
+## A close of the private splice profile
+
+`dualFunding.assetClose` closes channels of the private splice profile
+cooperatively, on regtest only
+([how it works](./beignet.md#a-cooperative-close-on-regtest)). It does not
+cover these:
+
+- **A close `closeChannel` did not start.** One the peer starts, or one asked
+  of the engine directly, is not checked first. An opener that cannot pay, or
+  a taproot address this wallet has no key for, then leaves the channel
+  closing, and only a force close ends it.
+- **The fee.** It is fixed when the close is signed, and is not raised after.
+- **A host without `assetSplicePayments`.** The service neither lists these
+  channels nor closes them, by force either. The peer can still start a close,
+  and the wallet brings its units back. Force close such a channel through the
+  node.
+- **A wallet restored from a backup.** It cannot close cooperatively, and is
+  told so before a close it starts itself. A close that was
+  signed but not yet imported when the backup is used is not brought home.
+- **Turning the option off early.** It must stay on until every close is
+  imported.
+- **A deep reorganisation.** A close that leaves the chain after 6 blocks is
+  not undone in the wallet.
+- **A force close after an agreed close.** The rows of the unused close stay
+  in the store.
+
 ## A close with no record
 
 What the wallet answered when a cooperative close was signed is kept by

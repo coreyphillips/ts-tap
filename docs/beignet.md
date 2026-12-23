@@ -2009,6 +2009,54 @@ only, and not for apps yet: a restored wallet's conversion reservations
 stay reserved ([#229](https://github.com/coreyphillips/ts-tap/issues/229)),
 and the regtest gate has not run.
 
+### A cooperative close on regtest
+
+Set `dualFunding.assetClose` to true with `assetSpliceRecovery` to close
+channels of the private splice profile cooperatively. It needs an engine that
+names `assetClose:v1`, among its surfaces or as declared, as Beignet 0.47.1
+and later do; the host refuses it on any other engine. It is regtest only, and
+not for apps yet. Left out or `false`, nothing changes. The option needs these
+from the engine:
+
+| Option | Needs | The engine names |
+| --- | --- | --- |
+| `selectSplice` | a dual funding policy | `assetSplice:v1` |
+| `assetSpliceRecovery` | `selectSplice` | `assetSpliceRecovery:v1` |
+| `assetSplicePayments` | `assetSpliceRecovery` | `assetSplicePayments:v1` |
+| `assetConversion` | `assetSpliceRecovery` | `assetConversion:v1` |
+| `assetClose` | `assetSpliceRecovery` | `assetClose:v1`, as a surface or as declared |
+
+With the option on, `closeChannel({ channelId })` closes such a channel, and
+the peer can start a close too. Each side's units go to its own taproot output
+of 330 satoshis, and its bitcoin to its own address, for this wallet a taproot
+address. The channel's opener pays the fee. When the other side holds units
+and less than 330 satoshis, the opener also lifts its output to 330.
+
+A channel's `recovery` is `pending` from the moment a close is asked for or
+seen. Once the close is 6 blocks deep the wallet brings its units back by
+itself, and `recovery` is `complete`; no call of `recovery.resume()` is
+needed. The row's `assets` keep the last figures of the channel. A side that
+held no units is `complete` as soon as the channel is closed.
+
+`closeChannel` refuses a close this wallet could never finish before it asks
+the engine, and the channel stays open:
+
+- `ERR_BEIGNET_LN_CLOSE` with the reason `state`: a close of the channel was
+  already imported, the channel has too many unfinished closes, or its ledger
+  cannot be used. `details.permanent` is `false` when this can pass, as while
+  a reorganisation is reconciled.
+- `own-shutdown`: the wallet has no key for the taproot address the close
+  would pay.
+- `anchor-unfunded`: the channel's opener cannot pay for a close even at the
+  lowest feerate.
+- `ERR_BEIGNET_LN_RECOVERY`: the wallet was restored from a backup.
+
+`closeChannel({ channelId, force: true })` makes none of these checks. It is
+the way out when a cooperative close cannot finish.
+
+Keep the option on until every close is imported. See
+[what a close of this profile does not cover](./lightning-limits.md#a-close-of-the-private-splice-profile).
+
 ### An invoice paid in parts
 
 A payer may split a payment whenever the invoice lets it. A payment that
