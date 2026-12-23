@@ -692,7 +692,7 @@ describe('the conversion host prune (#2151 T7c)', () => {
 			expect(conv(s)).not.to.have.property(T(0x3a));
 		});
 
-		it('two resume() calls make two runs, each in one writing transaction, and the second removes nothing new', async () => {
+		it('two resume() calls make two runs: the first takes the tombstone and the use row, the second nothing new', async () => {
 			const c = await served();
 			const v = await tombstone(c, 0x3b, 0x5a);
 			dropQuotes(c);
@@ -830,22 +830,21 @@ describe('the conversion host prune (#2151 T7c)', () => {
 			const gone = await tombstone(s, 0x61, 0x81);
 			dropQuotes(s);
 			// Planted by kind: the prune reads only these rows' keys and the records' states.
-			const record = (state: string): string =>
+			const record = (state: string, n: number): string =>
 				JSON.stringify({
 					...JSON.parse(conv(s)[T(0x61)]),
-					attempt: undefined,
-					state
+					attempt: ID(n),
+					state,
+					...(n > 0x64 && { finalDigest: DIGEST(n) })
 				});
 			const kept: [string, string][] = [
-				...['verified', 'proposed', 'prepared'].map(
-					(state, n): [string, string] => [
-						T(0x62 + n),
-						record(state).replace('{', `{"attempt":"${ID(0x62 + n)}",`)
-					]
+				...['verified', 'proposed', 'prepared', 'retained', 'signed'].map(
+					(state, n): [string, string] => [T(0x62 + n), record(state, 0x62 + n)]
 				),
 				[conversionPartKey(ID(0x62), 'paired'), 'e30='],
 				[conversionTermsKey(ID(0x63)), '{}'],
-				[T(0x66), '{}'],
+				[conversionPartKey(ID(0x66), 'funding'), '{}'],
+				[T(0x7c), '{}'],
 				[conversionReleaseKey(ID(0x67)), MARKER],
 				[conversionEraKey(CH2), eraHead(ID(0x68))],
 				[conversionDigestKey(DIGEST(6)), '{"version":1}'],
