@@ -709,6 +709,32 @@ describe('a cooperative close: determinism', function () {
 		);
 	});
 
+	it('D3: K1 and P1 keep their plan digest, transaction and proof digest, as recorded from a run of the code commit', async () => {
+		const golden = async (fx: CloseFixture): Promise<string[]> => {
+			const { plan, completed } = await runClose(fx);
+			return [
+				hex(plan.layoutDigest),
+				hex(proof.txid(completed.transaction)),
+				hex(completed.proofDigest)
+			];
+		};
+		assert.deepEqual(
+			{ K1: await golden(await close()), P1: await golden(await close(P1)) },
+			{
+				K1: [
+					'a1dc30e825cdada909ab582723fd531f78d542862d074b89c1dac325ae956c00',
+					'2d71824208b6dcec4bcb3537f2f9c379dd6ea7b4213b6d85938482acab147db1',
+					'c43bbe2ed1fdc810405033040965c869768b54697bce7b869dc59507d07a6131'
+				],
+				P1: [
+					'90932db03e8722277850fbf51ba59b64af56fda4552de9d67cfa77cb6d191eed',
+					'79fd10aff171bbeef9b23573b69b0a4c368a4b539e2cc5993a7674daa319937e',
+					'96a10f1e0725b7855029f76966882fe9c03cb5973305314ffc14b34c57f862c5'
+				]
+			}
+		);
+	});
+
 	it('D4: the proof digest equals the bytes assembled by hand, by output index then asset id', async () => {
 		const fx = await close();
 		const { completed } = await runClose(fx);

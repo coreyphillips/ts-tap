@@ -315,6 +315,8 @@ export function completeDualFunding(
 	const record = consent(plan, acks);
 	if (record.conversion)
 		fail('a conversion plan completes through completeConversionFunding');
+	if (record.close)
+		fail('a channel close plan completes through completeChannelClose');
 	const { tx, packets, fundingRoot, prove } = assemble(record, witnesses);
 	const finalDigest = taggedHash(
 		record.request.splice

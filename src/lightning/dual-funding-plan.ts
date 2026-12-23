@@ -1,8 +1,9 @@
 /**
- * The plan machinery an opening, a splice and a conversion share: the plan
- * handles, the verified coins, the virtual packets, the consents, and the
+ * The plan machinery an opening, a splice, a conversion and a close share: the
+ * plan handles, the verified coins, the virtual packets, the consents, and the
  * witnessed transaction with its proofs. Internal: `lightning` exports the
- * entries of dual-funding.ts and dual-funding-conversion.ts, not this module.
+ * entries of dual-funding.ts, dual-funding-conversion.ts and
+ * dual-funding-close.ts, not this module.
  */
 import { assetId, AssetType, type OutPoint } from '../asset';
 import { TapscriptPreimageType } from '../commitment/tapscript';
@@ -55,6 +56,11 @@ export interface Prepared {
 	coins: Map<string, Coin>;
 	/** Present on a conversion plan, which only completeConversionFunding completes. */
 	conversion?: ConversionFacts;
+	/**
+	 * Present on a close plan, which only completeChannelClose completes: the
+	 * parent funding, its only input. A close has no funding output.
+	 */
+	close?: { shared: ConversionFacts['shared'] };
 }
 /** The units of one issuance each output receives, by output index; 0 for none. */
 export type Allocate = (
@@ -507,8 +513,9 @@ export interface Assembled {
 	tx: proof.MsgTx;
 	/** The witnessed virtual packets. */
 	packets: psbt.VPacket[];
+	/** -1 on a close, which has no funding output. */
 	fundingIndex: number;
-	/** The funding output's merkle root; absent on a plain funding output. */
+	/** The funding output's merkle root; absent on a plain funding output and on a close. */
 	fundingRoot?: Buffer;
 	prove(block?: proof.AnchorBlock): DualFundingReceipt[];
 }
@@ -570,8 +577,8 @@ export function assemble(
 	for (const p of packets)
 		send.updateTaprootOutputKeys(template, p, commitments);
 	// A conversion spends its parent by outpoint, in serial order with the
-	// other inputs.
-	const shared = record.conversion?.shared;
+	// other inputs; a close spends nothing else.
+	const shared = record.conversion?.shared ?? record.close?.shared;
 	const inputs = [
 		...r.inputs.map((i) => ({
 			serialId: i.serialId,
@@ -620,9 +627,10 @@ export function assemble(
 		};
 	template.tx = tx;
 	send.validateAnchorOutputs(template, packets);
-	const fundingRoot = plain
-		? undefined
-		: template.outputs[fundingIndex].merkleRoot!;
+	const fundingRoot =
+		plain || record.close
+			? undefined
+			: template.outputs[fundingIndex].merkleRoot!;
 	function prove(block = proof.placeholderBlock(tx)): DualFundingReceipt[] {
 		return packets.flatMap((packet) => {
 			const files = packet.inputs.map(
