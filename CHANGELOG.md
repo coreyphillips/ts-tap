@@ -5,6 +5,16 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: channels of the private splice profile can close
+  cooperatively. The new option `dualFunding.assetClose`, off by default,
+  needs `assetSpliceRecovery` and an engine that names `assetClose:v1`. With
+  it on, `closeChannel` closes these channels, by force too, and the peer can
+  start a close. Each side's units go to its own taproot output, and the
+  wallet brings them back by itself once the close is 6 blocks deep;
+  `recovery` then reads `complete`. A close that could never finish is
+  refused before the engine is asked, with `ERR_BEIGNET_LN_CLOSE` and its
+  reason, or `ERR_BEIGNET_LN_RECOVERY` for a restored wallet. Regtest only,
+  and not for apps yet.
 - Asset Lightning: the core can build a cooperative close of a jointly funded
   asset channel, which pays each holder its own units and each side its
   bitcoin with no funding output left (`prepareChannelClose`,

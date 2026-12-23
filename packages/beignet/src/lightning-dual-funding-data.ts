@@ -77,6 +77,15 @@ export interface DualFundingPolicy {
 	 * without it: not for apps yet.
 	 */
 	assetConversion?: AssetConversionPolicy | false;
+	/**
+	 * Closes channels of the private splice profile cooperatively, with an
+	 * engine that names `assetClose:v1`: each side's units go to its own
+	 * taproot output. The service's `closeChannel` then closes these
+	 * channels, and the peer can start a close too. Needs
+	 * `assetSpliceRecovery`, on regtest only, and must stay on until every
+	 * close is imported. Off when left out. Not for apps yet.
+	 */
+	assetClose?: boolean;
 	selectSplice?: import('./lightning-dual-splice').SelectWalletSplice;
 	contribution(
 		peer: string,

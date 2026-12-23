@@ -26,7 +26,8 @@ import {
 	type IAuxiliaryChannelInfo,
 	type IAuxiliaryFundingDescriptor,
 	type IChannelConfig,
-	type IChannelState
+	type IChannelState,
+	type IProfileChannelInfo
 } from './lightning-engine';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 import {
@@ -81,6 +82,13 @@ import {
 	type ConversionStartContext
 } from './lightning-conversion-start';
 import type { DualConversionHost } from './lightning-dual-conversion';
+import { openerNeverPays } from './lightning-close-layout';
+import { importedChannels } from './lightning-close-store';
+import {
+	closeRefusal,
+	ownTaprootKey,
+	type DualCloseHost
+} from './lightning-dual-close';
 import {
 	fundingBalances,
 	liveBalances,
@@ -304,6 +312,12 @@ export interface AssetLightningServiceOptions extends AssetLightningStartOptions
 	 * the conversion API. Given by the host's start only.
 	 */
 	conversions?: DualConversionHost;
+	/**
+	 * The host's cooperative close (`dualFunding.assetClose`): with it
+	 * `closeChannel` closes channels of the private splice profile. Given by
+	 * the host's start only.
+	 */
+	closes?: DualCloseHost;
 }
 
 export interface OpenAssetChannel {
@@ -904,6 +918,7 @@ const committedPhases: readonly lightning.FundingPhase[] = [
 	'broadcast',
 	'active'
 ];
+const NO_CHANNEL = 'no asset channel has this channel ID';
 const message = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error);
 const codeOf = (error: unknown): unknown => (error as { code?: unknown })?.code;
@@ -984,6 +999,14 @@ export const userNodeAcceptIncoming =
 				pendingPhases.includes(flow.phase) &&
 				!flow.terms.pendingChannelId.equals(proposal.pendingChannelId)
 		).length < maxPending;
+
+/**
+ * What the engine is given with a force close of a channel of the private
+ * splice profile: it publishes the exit it already signed and never reads
+ * the script, so no wallet key is asked for, which could fail. A taproot
+ * script in form, at a key nobody can spend with.
+ */
+const FORCE_CLOSE_SCRIPT = p2trKey(taprootAsset.NUMS_KEY);
 
 /**
  * Asset channels of one wallet on one Lightning node: opens and closes, the
@@ -1179,6 +1202,15 @@ export class AssetLightningService {
 		} catch (error) {
 			this.stopFundingAndRecovery();
 			throw error;
+		}
+		const { closes } = options;
+		if (closes) {
+			// Before the host hands `closes` this wallet: an import can write
+			// from then on, and its event is the change from what is noted here.
+			this.seedRecovery();
+			closes.imported(() => {
+				if (!this.stopped) this.recoveryChanged();
+			});
 		}
 	}
 
@@ -3993,6 +4025,8 @@ export class AssetLightningService {
 		// the chain showed confirmed after the engine lost the channel.
 		const ended = marked('unfunded/');
 		const funded = marked('funded/');
+		// Read whatever the options say: units that are back stay back.
+		const imported = importedChannels(this.store);
 		const held = new Set<string>();
 		for (const info of this.payments.paymentChannels()) {
 			if (info.kind === 'profile') {
@@ -4001,7 +4035,10 @@ export class AssetLightningService {
 				views.push(
 					this.profileRow(
 						info,
-						statuses.get(hex(info.channelId)),
+						// The ledger lists this side's units after a close too.
+						imported.has(hex(info.channelId))
+							? 'complete'
+							: statuses.get(hex(info.channelId)),
 						waiting(info.channelId)
 					)
 				);
@@ -4262,6 +4299,11 @@ export class AssetLightningService {
 	 * Bitcoin is paid to the wallet's own taproot key chosen when the channel
 	 * was opened, and the assets to keys of the asset key ring: they come
 	 * back through `recovery.resume()` once the close confirms.
+	 *
+	 * With `dualFunding.assetClose` on, a channel of the private splice
+	 * profile closes too: the Bitcoin goes to a taproot address of the
+	 * wallet, and the assets come back by themselves once a cooperative
+	 * close is 6 blocks deep.
 	 */
 	async closeChannel(request: {
 		channelId: Buffer;
@@ -4269,30 +4311,141 @@ export class AssetLightningService {
 	}): Promise<void> {
 		this.active();
 		this.seedRecovery();
+		const { closes } = this.options;
+		const profile =
+			closes && this.node.getAuxiliaryChannelInfo(request.channelId);
+		if (closes && profile?.kind === 'profile')
+			return this.closeProfileChannel(closes, profile, request.force === true);
 		const info = this.payments.overlayInfo(request.channelId);
 		if (!info)
-			return fail(
-				'no asset channel has this channel ID',
-				BeignetLightningErrorCode.UnknownChannel
-			);
+			return fail(NO_CHANNEL, BeignetLightningErrorCode.UnknownChannel);
 		this.remember(info);
 		// The key the channel itself carries for the payout, which is the one
 		// the provider answers the peer's shutdown with.
 		const script = p2trKey(
 			decodeAssetFunding(info.channelData).destination.btcInternalKey
 		);
-		const result = (await (request.force
-			? this.node.forceCloseChannel(request.channelId, script)
-			: this.node.closeChannel(request.channelId, script))) as
+		await this.askClose(request.channelId, script, request.force === true);
+		this.closing.add(hex(request.channelId));
+		this.announce(info.temporaryChannelId, { phase: 'closing' });
+		this.recoveryChanged();
+	}
+
+	/** Asks the engine for a close: its refusal keeps the engine's text. */
+	private async askClose(
+		channelId: Buffer,
+		script: Buffer,
+		force: boolean
+	): Promise<void> {
+		const result = (await (force
+			? this.node.forceCloseChannel(channelId, script)
+			: this.node.closeChannel(channelId, script))) as
 			{ ok?: boolean; error?: string } | undefined;
 		if (result?.ok === false)
 			fail(
 				result.error ?? 'the engine refused to close the channel',
 				BeignetLightningErrorCode.Channel
 			);
-		this.closing.add(hex(request.channelId));
-		this.announce(info.temporaryChannelId, { phase: 'closing' });
+	}
+
+	/**
+	 * Closes a channel of the private splice profile. A force close comes
+	 * first and is checked for nothing: it is the way out of every state a
+	 * cooperative close can stop in, so no read of this wallet may block it.
+	 */
+	private async closeProfileChannel(
+		closes: DualCloseHost,
+		info: IProfileChannelInfo,
+		force: boolean
+	): Promise<void> {
+		const channelId = Buffer.from(info.channelId);
+		await this.askClose(
+			channelId,
+			force ? FORCE_CLOSE_SCRIPT : await this.closeScript(closes, channelId),
+			force
+		);
+		this.closing.add(hex(channelId));
+		// The engine holds no raw channel for `announce` to read the ID from.
+		this.emit({
+			type: 'channel',
+			pendingChannelId: Buffer.from(info.temporaryChannelId),
+			channelId,
+			phase: 'closing'
+		});
 		this.recoveryChanged();
+	}
+
+	/**
+	 * Where this wallet's bitcoin goes in a cooperative close, once every
+	 * refusal this side can foresee is made: past the engine's ask the
+	 * channel takes no payment again, and only a force close ends it.
+	 */
+	private async closeScript(
+		closes: DualCloseHost,
+		id: Buffer
+	): Promise<Buffer> {
+		const channelId = hex(id);
+		closes.canClose(channelId);
+		const info = this.payments.paymentInfo(id);
+		if (info?.kind !== 'profile')
+			return fail(NO_CHANNEL, BeignetLightningErrorCode.UnknownChannel);
+		const read = this.payments.profileReadOf(info);
+		const view = read?.view;
+		if (!payableView(view))
+			throw closeRefusal(
+				channelId,
+				'state',
+				false,
+				'The asset ledger of this channel cannot be read'
+			);
+		const script = p2trKey(await this.wallet.anchor.taprootInternalKey());
+		this.active();
+		try {
+			ownTaprootKey(this.wallet, script, 330n);
+		} catch (error) {
+			throw closeRefusal(
+				channelId,
+				'own-shutdown',
+				true,
+				message(error),
+				error
+			);
+		}
+		// Any of these can still move the balances the opener pays from.
+		const moving =
+			info.htlcs.length > 0 ||
+			!!info.outbox ||
+			!!info.undelivered ||
+			!!info.roundInProgress;
+		const root = view.fundings[0];
+		if (!moving && root && read?.rootSatoshis !== undefined) {
+			const pair = <T>(local: T, peer: T): [T, T] =>
+				view.initiator ? [local, peer] : [peer, local];
+			if (
+				openerNeverPays(
+					pair(
+						root.balances.some((b) => b.local > 0n),
+						root.balances.some((b) => b.peer > 0n)
+					),
+					{
+						balances: pair(
+							info.localBalanceMsat / 1000n,
+							info.remoteBalanceMsat / 1000n
+						),
+						fundingSats: read.rootSatoshis
+					},
+					view.initiator,
+					script
+				)
+			)
+				throw closeRefusal(
+					channelId,
+					'anchor-unfunded',
+					true,
+					"The channel's opener cannot pay for a cooperative close: force close it instead"
+				);
+		}
+		return script;
 	}
 
 	/**

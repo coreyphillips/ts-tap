@@ -142,6 +142,8 @@ export interface ProfileStoreOptions {
 	 * its input: the issuance's meta is read from its first proof.
 	 */
 	histories?: readonly Buffer[];
+	/** The funding output's value, 100,000 satoshis when left out. */
+	fundingSatoshis?: number;
 	/**
 	 * A round both devices secured at `stateNumber`: the agreement of every
 	 * height up to it, and the retained receipt of that height for the
@@ -209,7 +211,7 @@ export const profileStore = (
 	funding.addInput(Buffer.alloc(32, 0x31), 0);
 	funding.addOutput(
 		Buffer.concat([Buffer.of(0x51, 0x20), Buffer.alloc(32, 7)]),
-		100_000
+		options.fundingSatoshis ?? 100_000
 	);
 	const owner = options.initiator ? 'initiator' : 'acceptor';
 	save(store, 'local/' + hex(attempt), {

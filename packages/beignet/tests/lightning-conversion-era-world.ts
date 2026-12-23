@@ -827,7 +827,10 @@ export const ATTEMPTS = [
 	// Bytes no test file uses as an attempt, none a splice tag (3 + 3k) and
 	// none in the second conversions' 0xc0 to 0xdf. A file that adds worlds
 	// here must add room too.
-	0x0a, 0x0b, 0x0d, 0x0e, 0xac, 0xb0, 0xfe
+	0x0a, 0x0b, 0x0d, 0x0e, 0xac, 0xb0, 0xfe,
+	// Room for the closes' files (#202 TC3), which stage four worlds more: 116
+	// in one process on 0.47.4. Bytes chosen by the same rule.
+	0x89, 0x8b, 0x95, 0x98, 0x9a, 0x9b, 0xbe, 0xeb
 ];
 export let attempts = 0;
 export let tags = 0;

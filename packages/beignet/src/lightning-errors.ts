@@ -238,16 +238,22 @@ export const BeignetLightningErrorCode = {
 	 * for it. `details.reason` says why: `peer-shutdown` (the peer's
 	 * shutdown names this wallet's own close script or keys, or a script
 	 * its records give no key for), `own-shutdown` (the shutdown on record
-	 * for this wallet is not the destination the channel was opened with),
+	 * for this wallet is not the destination the channel was opened with;
+	 * for a channel of the private splice profile, the close would pay a
+	 * taproot address this wallet has no key for),
 	 * `payout` (the close would not pay each side its balance of the
 	 * channel, less the fee for one of them), `anchor-unfunded` (a side
 	 * that holds units has, after the fee, less than the 330 satoshis its
-	 * asset output must hold), `pending-htlcs` (asset HTLCs have not ended)
+	 * asset output must hold; for a channel of the private splice profile,
+	 * its opener cannot pay for a close at the lowest feerate),
+	 * `pending-htlcs` (asset HTLCs have not ended)
 	 * and `state` (the close cannot be built from what the channel stores).
-	 * `details.permanent` is false only for `pending-htlcs`; the others
-	 * read the same however often the engine asks, `anchor-unfunded` for
-	 * as long as the fee and the balances stay. `details.channelId` names
-	 * the channel. A close that is refused for good ends by force.
+	 * `details.permanent` is false only for `pending-htlcs`, and for a
+	 * `state` of a channel of the private splice profile that can end: a
+	 * funding held by a reorganisation, or a ledger that does not read. The
+	 * others read the same however often the engine asks, `anchor-unfunded`
+	 * for as long as the fee and the balances stay. `details.channelId`
+	 * names the channel. A close that is refused for good ends by force.
 	 */
 	Close: 'ERR_BEIGNET_LN_CLOSE',
 	/**

@@ -2472,10 +2472,13 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 		// The gate is gone (#2151 T5b4c): every splice site's entry is the
 		// splice era, and so is the conversion's parent and its exit members'
 		// seed check, and the update state reads the payment era (#2151 T5b3).
+		// A close is refused for what a splice is: a hold, or a seed the engine
+		// and the ledger read apart (#202 TC3).
 		expect(callers(/\bassetEra\(/)).to.deep.equal([]);
 		expect(callers(/\bspliceEra\(/)).to.deep.equal([
 			'lightning-conversion-exits.ts',
 			'lightning-conversion-plan.ts',
+			'lightning-dual-close.ts',
 			'lightning-dual-splice-adoption.ts',
 			'lightning-dual-splice-exits.ts',
 			'lightning-dual-splice-generation.ts',

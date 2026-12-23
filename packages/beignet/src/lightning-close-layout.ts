@@ -371,3 +371,47 @@ export function closeLayout(
 		}
 	};
 }
+
+/** The lowest feerate a close is agreed at. */
+const LEAST_FEERATE = 253;
+const program = (head: string, length: number, tail = ''): Buffer =>
+	Buffer.concat([
+		Buffer.from(head, 'hex'),
+		Buffer.alloc(length, 1),
+		Buffer.from(tail, 'hex')
+	]);
+/**
+ * The forms a peer's close address may take: the five standard ones, and
+ * the shortest witness program there is, which costs the least.
+ */
+const PEER_SCRIPTS: readonly Buffer[] = [
+	program('0014', 20),
+	program('0020', 32),
+	program('a914', 20, '87'),
+	program('76a914', 20, '88ac'),
+	program('5120', 32),
+	program('5102', 2)
+];
+/**
+ * Whether no close of these balances can ever pay its fee: the lowest
+ * feerate fails with each form the peer's address may take, and a higher
+ * one or a longer address only costs more. `script` is this side's own.
+ */
+export const openerNeverPays = (
+	holds: AssetOpenPair<boolean>,
+	bitcoin: Pick<IAssetCloseBitcoin, 'balances' | 'fundingSats'>,
+	isInitiator: boolean,
+	script: Buffer
+): boolean =>
+	PEER_SCRIPTS.every((peer) => {
+		try {
+			closeOutputs(holds, {
+				...bitcoin,
+				scripts: isInitiator ? [script, peer] : [peer, script],
+				feeratePerKw: LEAST_FEERATE
+			});
+			return false;
+		} catch {
+			return true;
+		}
+	});
