@@ -136,6 +136,10 @@ const NO_OPENING =
 	'Splice requires an admitted generation 4 or 5 opening on this device';
 const NO_ADMISSION = 'Missing original generation four wallet admission';
 const NO_EVIDENCE = 'Missing admitted opening evidence';
+/** A splice context below a converted era's seed (#2151 T5b4b). */
+const STATE = 'Splice parent differs from the current original device state';
+/** A splice observation whose digest names no retained receipt (#2151 T5b4b). */
+const NO_RECEIPT = 'No retained splice commitments';
 const NO_UPDATE = 'Missing original opening';
 /** A round's member check (US:252-266), over a converted channel's era since #2151 T5b3. */
 const MEMBER = 'Update funding differs from the approved wallet generation';
@@ -825,6 +829,20 @@ const entries = async (
 			updateFunding(store, round).map((f) => f.outpoint)
 		)
 	};
+};
+/**
+ * `checkCurrent`'s outcome at `spliceAt`, a state 0 context, on a
+ * converted era of `d`'s channel (#2151 T5b4b): the opener role at a seed
+ * of 0, else the state text, no context being below the era's seed.
+ */
+const atZero = (rows: Rows, d: Device): Outcome => {
+	const era = eras.readAssetEra(
+		rowsFn(rows),
+		d.channelId
+	) as eras.ConversionEra;
+	return era.seed.stateNumber === 0n
+		? { value: era.isOpener ? 'initiator' : 'acceptor' }
+		: throws(STATE);
 };
 const refusedEach = (text: string): Record<string, Outcome> => ({
 	checkCurrent: throws(text),
@@ -1851,7 +1869,7 @@ describe('a channel conversion era, read by the profile view through one reader 
 	});
 
 	describe('ER3: failing closed', () => {
-		it("opened plain, converted to an asset: each splice entry point refuses with its no-opening text, the update funding with the round's own member check, and the claims and backup find nothing, as before", async () => {
+		it("opened plain, converted to an asset: the splice entry points answer the conversion era (#2151 T5b4b), checkCurrent its outcome at a state 0 context, the adoption's check the missing receipt and the opening's loader its no-opening text, the update funding with the round's own member check, and the claims and backup find nothing, as before", async () => {
 			for (const { device: d, rows } of toAssets()) {
 				const x = partsOf(rows, d.attempt);
 				// The round reads the era's funding (#2151 T5b3), whose proofs
@@ -1860,8 +1878,8 @@ describe('a channel conversion era, read by the profile view through one reader 
 					await entries(d, rows, x.outpoint, roundAt(d, rows)),
 					d.name
 				).to.deep.equal({
-					checkCurrent: throws(NO_OPENING),
-					verified: throws(NO_ADMISSION),
+					checkCurrent: atZero(rows, d),
+					verified: throws(NO_RECEIPT),
 					openingParent: throws(NO_EVIDENCE),
 					updateFunding: throws(MEMBER)
 				});
@@ -1873,19 +1891,14 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it('a conversion era held reconciling: each splice entry point refuses with its no-opening text, as one not held, so the gate passes no held conversion era either, and the update funding with the held text', async () => {
+		it('a conversion era held reconciling: each splice entry point refuses with the held text (#2151 T5b4b), where each refused with its no-opening text, and the update funding with the held text', async () => {
 			for (const [n, d] of b().w1.devices.entries()) {
 				const rows = b().w1.reconciling[n];
 				const x = partsOf(rows, d.attempt);
 				expect(
 					await entries(d, rows, x.outpoint, roundAt(d, rows)),
 					d.name
-				).to.deep.equal({
-					checkCurrent: throws(NO_OPENING),
-					verified: throws(NO_ADMISSION),
-					openingParent: throws(NO_EVIDENCE),
-					updateFunding: throws(HELD)
-				});
+				).to.deep.equal(refusedEach(HELD));
 			}
 		});
 
@@ -1912,21 +1925,33 @@ describe('a channel conversion era, read by the profile view through one reader 
 			}
 		});
 
-		it("asset, plain, asset: each splice entry point refuses with its no-opening text, where the opening read before, and the update funding with the round's own member check; the claims and backup are as without the head", async () => {
+		it("asset, plain, asset: the splice entry points answer era 2 (#2151 T5b4b), checkCurrent its outcome at a state 0 context, the adoption's check the missing receipt and the opening's loader its no-opening text, and the update funding with the round's own member check; the claims and backup are as without the head", async () => {
 			for (const [n, d] of b().b1.devices.entries()) {
 				const rows = apa(b(), n);
 				const two = { ...b().w1.devices[n], channelId: d.channelId, p: d.p };
+				// Era 2's record names world 1's peer, so the splice context
+				// does too, as the engine's for era 2 would.
+				const peered = {
+					...d,
+					p: {
+						...d.p,
+						s: {
+							...d.p.s,
+							ctx: { ...d.p.s.ctx, peer: b().w1.devices[n].p.s.ctx.peer }
+						}
+					}
+				} as Device;
 				expect(
 					await entries(
-						d,
+						peered,
 						rows,
 						openingOutpoint(rows, d.channelId),
 						roundAt(two, rows)
 					),
 					d.name
 				).to.deep.equal({
-					checkCurrent: throws(NO_OPENING),
-					verified: throws(NO_ADMISSION),
+					checkCurrent: atZero(rows, d),
+					verified: throws(NO_RECEIPT),
 					openingParent: throws(NO_EVIDENCE),
 					updateFunding: throws(MEMBER)
 				});
@@ -2282,11 +2307,17 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 		// and read in the era module alone, and the update state reads it
 		// through the era module's reader.
 		expect(callers(/era-active\//)).to.deep.equal(['lightning-asset-era.ts']);
+		// The adoption writes and marks the era's own head (#2151 T5b4b), and
+		// the splice files that read the era's head read it there.
 		expect(callers(/\beraSpliceHeadKey\(/)).to.deep.equal([
-			'lightning-asset-era.ts'
+			'lightning-asset-era.ts',
+			'lightning-dual-splice-adoption.ts'
 		]);
 		expect(callers(/\beraSpliceHead\(/)).to.deep.equal([
 			'lightning-asset-era.ts',
+			'lightning-dual-splice-adoption.ts',
+			'lightning-dual-splice-generation.ts',
+			'lightning-dual-splice-proposal.ts',
 			'lightning-dual-update-state.ts'
 		]);
 		// The head's readers: its store, its writers (confirm and retract, the
@@ -2305,11 +2336,15 @@ describe('the conversion era rules that read no world (#2151 T5b1)', function ()
 			'lightning-dual-conversion-store.ts',
 			'lightning-dual-conversion.ts'
 		]);
-		// The gate is every current-era splice site's entry; the update state
-		// reads the payment era (#2151 T5b3).
+		// The gate keeps only the conversion's parent (#2151 T5b4b); every
+		// splice site's entry is the splice era, and the update state reads
+		// the payment era (#2151 T5b3).
 		expect(callers(/\bassetEra\(/)).to.deep.equal([
-			'lightning-conversion-plan.ts',
+			'lightning-conversion-plan.ts'
+		]);
+		expect(callers(/\bspliceEra\(/)).to.deep.equal([
 			'lightning-dual-splice-adoption.ts',
+			'lightning-dual-splice-exits.ts',
 			'lightning-dual-splice-generation.ts',
 			'lightning-dual-splice-live-exits.ts',
 			'lightning-dual-splice-parent.ts',

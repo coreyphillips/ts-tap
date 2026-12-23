@@ -303,6 +303,8 @@ export const staged = async (o: {
 	attempt: number;
 	change?: boolean;
 	takerRole?: 'opener' | 'acceptor';
+	/** To an asset (#2151 T5b4b): the parent's state N, the world's 7 when left out. */
+	parentState?: string;
 }): Promise<Staged> => {
 	const takerRole = o.takerRole ?? 'opener';
 	const w = await conversionWorld({
@@ -310,6 +312,7 @@ export const staged = async (o: {
 		toAsset: o.toAsset,
 		takerRole,
 		attempt: o.attempt,
+		...(o.parentState !== undefined && { parentState: o.parentState }),
 		coins: [
 			{
 				kind: 'p2wpkh',
