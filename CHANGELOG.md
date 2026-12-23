@@ -15,9 +15,10 @@ published yet; both packages are at 0.0.1 and marked private.
   answered by that era. Each converted era keeps its own splice head, a new
   kind of row a later version writes,
   `dual-splice/v1/era-active/<channelId>/<finalDigest>`; the opening's head
-  stays as it was. On a channel converted to an asset, an era 0 splice
-  child whose ancestor receipt does not read is no longer claimed by the
-  opening. Splices over a converted channel still need a later version.
+  stays as it was. On a channel with a conversion to an asset past its
+  final digest, in whatever end it reached, an era 0 splice child whose
+  ancestor receipt does not read is no longer claimed by the opening.
+  Splices over a converted channel still need a later version.
 - Asset Lightning, conversion splice (beignet#2151): payments and HTLC
   claims run over a converted asset channel. Its update rounds are checked
   over the conversion's funding, the first above the conversion's state

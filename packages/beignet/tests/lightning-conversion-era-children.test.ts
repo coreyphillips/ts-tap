@@ -2182,6 +2182,20 @@ describe("the readers of a converted era's splice children (#2151 T5b4a)", funct
 						),
 						d.name
 					).to.deep.equal(era);
+					// A receipt whose own identity differs from its pointer's is one
+					// the splice loaders refuse: no walk takes it, though it parses.
+					const forged = childAt(d, rows, 0x4f, 'initiator', {
+						parent: child.branch
+					});
+					forged.receipt = { ...forged.receipt, finalDigest: 'ee'.repeat(32) };
+					expect(
+						claimEraOf(
+							withChildren(at, [forged]),
+							d.channelId,
+							forged.outpoint
+						),
+						d.name
+					).to.equal(undefined);
 				}
 				if (rows[POINTER + d.channelId] === undefined) continue;
 				const zero = eraZeroSplice(rows, d.channelId);
@@ -2348,6 +2362,27 @@ describe("the readers of a converted era's splice children (#2151 T5b4a)", funct
 					syncOutcome(() => claimEraOf(withChild, d.channelId, child.outpoint)),
 					d.name
 				).to.deep.equal(throws(T.unreadable));
+			}
+		});
+
+		it('a conversion to an asset whose final part is missing or does not read still takes the walk: on asset, plain, asset neither an era 2 child nor an era 0 chain past an unreadable receipt is given the opening', () => {
+			for (const n of [0, 1]) {
+				const { device: d, rows } = apa(b(), n, b().spliced[n]);
+				const child = childAt(d, rows, 0x5c, 'initiator');
+				const zero = eraZeroSplice(rows, d.channelId);
+				const s1 = eraZeroChild(d, zero.branch, 0x5e);
+				const s2 = eraZeroChild(d, s1.branch, 0x58);
+				const spliced = unreadable(withChildren(rows, [child, s1, s2]), s1);
+				const final = partOf(d.attempt, 'final');
+				for (const [how, at] of [
+					['missing', without(spliced, final)],
+					['unreadable', { ...spliced, [final]: '{' }]
+				] as const)
+					for (const funding of [child.outpoint, s2.outpoint])
+						expect(
+							claimEraOf(at, d.channelId, funding),
+							`${d.name} final ${how} ${funding}`
+						).to.equal(undefined);
 			}
 		});
 	});
@@ -4204,6 +4239,35 @@ describe("the engine's claim views of an in-era child (#2151 T5b4a, E19, 0.47.0 
 					finalOwnCommitmentRevoked: (): boolean => false,
 					loadFinalPeerSecret: (): { secret?: Buffer } => ({})
 				});
+				// The same stub once the engine has imported the child (R2): its own
+				// lock rows to the adoption, then `asset-splice-imported`.
+				const importedRows = engineChildRows(
+					engine,
+					d.channelId,
+					{ digest: child.digest, branch, parent: retained(b0) },
+					N,
+					prior,
+					{ imported: true }
+				);
+				const imported = {
+					...storage,
+					readAssetSpliceJournal: (): unknown => ({
+						records: [...importedRows, ...roundRows]
+					}),
+					loadAssetEraRows: (_id: string, root: unknown): unknown[] => {
+						expect(root, 'the record funding is the era root').to.deep.equal(
+							b0.funding
+						);
+						return importedRows;
+					}
+				};
+				engine.cancel.registerFinalBranchReaders(imported, {
+					finalConversion: (): undefined => undefined,
+					finalEraRecords: (): unknown[] => [record],
+					candidateOwnRevoked: (): boolean => false,
+					finalOwnCommitmentRevoked: (): boolean => false,
+					loadFinalPeerSecret: (): { secret?: Buffer } => ({})
+				});
 				// The host's rows: the era, the child's, and the round's receipt.
 				const pending = withChildren(side.rows, [child]);
 				const adopted = withChildren(side.rows, [child], {
@@ -4279,6 +4343,28 @@ describe("the engine's claim views of an in-era child (#2151 T5b4a, E19, 0.47.0 
 						);
 						const name = `${d.name} ${holder} ${shape}`;
 						expect(matched, name).to.have.length(1);
+						// After the engine's import the view names the same claim: the
+						// host's adopted rows below answer the child after its import.
+						const fields = (v: EngineView): unknown => ({
+							holder: v.holder,
+							state: v.state,
+							splice: v.splice,
+							update: v.update,
+							lineage: v.lineage,
+							exitProofs: v.exitProofs,
+							fundingProofs: v.fundingProofs
+						});
+						expect(
+							engine.claims
+								.matchedAssetPayoutViews(
+									imported,
+									d.channelId,
+									parent,
+									branchOf
+								)
+								.map(fields),
+							name + ' after the import'
+						).to.deep.equal(matched.map(fields));
 						const m = matched[0];
 						expect(m.holder, name).to.equal(holder);
 						expect(m.lineage, name).to.deep.equal(lineage);
