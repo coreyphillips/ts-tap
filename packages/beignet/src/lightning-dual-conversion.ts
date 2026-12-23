@@ -53,6 +53,7 @@ import {
 	type RevertPass
 } from './lightning-conversion-revert';
 import { settleConversions } from './lightning-conversion-settle';
+import { restoredStore } from './lightning-dual-backup';
 import {
 	conversionMarkerOf,
 	CONVERSION_QUOTES_PER_DAY,
@@ -305,6 +306,22 @@ interface NamedQuote {
 	request: rfq.QuoteRequest;
 }
 
+/**
+ * A store restored from a backup with any locator row converts no channel
+ * (#2151 T7a, contract v1.1 section 3.4, Q5), as it opens none: it holds
+ * no era state to run one, and a conversion there would sign funding from
+ * a key store that may be behind. The two terms members are the ones every
+ * conversion passes at both sides, so each refuses here first; a start
+ * then fails with this text through the engine's decline.
+ */
+const restoredConversion = (store: lightning.LightningStore): void => {
+	if (restoredStore(store))
+		refuse(
+			BeignetLightningErrorCode.Recovery,
+			'A restored payout wallet cannot convert a channel'
+		);
+};
+
 const validContext = (ctx: IAssetConversionContext): boolean => {
 	try {
 		conversionDirection(ctx.direction);
@@ -512,6 +529,10 @@ export class DualConversionHost {
 		request: { reference: Buffer }
 	): Promise<IAssetConversionTerms> {
 		try {
+			// A restored store only recovers (#2151 T7a, contract v1.1 section
+			// 3.4): first, inside the try, so the start keeps this text as it
+			// keeps each decline.
+			restoredConversion(this.store);
 			const { quotes } = this.ready();
 			const reference =
 				Buffer.isBuffer(request?.reference) && request.reference.length === 32
@@ -558,6 +579,9 @@ export class DualConversionHost {
 			: '';
 		let check = 1;
 		try {
+			// Check 1's first step (#2151 T7a): a restored store converts no
+			// channel, at either side, so it declines with this text.
+			restoredConversion(this.store);
 			const { quotes, wallet } = this.ready();
 			if (!validContext(ctx) || !ctx.facts || typeof ctx.facts !== 'object')
 				throw Error('Invalid asset conversion context');

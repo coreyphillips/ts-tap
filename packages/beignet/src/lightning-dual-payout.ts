@@ -211,6 +211,30 @@ export class PayoutWallet {
 		outputIndex: number,
 		payout: Transaction
 	): string | undefined {
+		const lineage = this.recordLineage(
+			channelId,
+			parentTxid,
+			outputIndex,
+			payout
+		);
+		try {
+			return lineageFunding(lineage);
+		} catch {
+			return undefined;
+		}
+	}
+	/**
+	 * That record's lineage as it is kept (#2151 T7a), whose first edge a
+	 * restored gate picks an in-era child's row by: undefined as for
+	 * `recordFunding`, and never checked here, so a reader takes an edge
+	 * only from an array. A storage error is thrown.
+	 */
+	recordLineage(
+		channelId: string,
+		parentTxid: string,
+		outputIndex: number,
+		payout: Transaction
+	): readonly WalletFundingHop[] | undefined {
 		let base: string;
 		try {
 			base = payoutReceiptKey(channelId, parentTxid, outputIndex, payout);
@@ -222,7 +246,7 @@ export class PayoutWallet {
 		);
 		if (raw === undefined) return undefined;
 		try {
-			return lineageFunding(decode(raw).fundingLineage);
+			return decode(raw).fundingLineage;
 		} catch {
 			return undefined;
 		}
@@ -493,10 +517,19 @@ export class PayoutWallet {
 			);
 	}
 
-	/** A restored locator needs the original engine's scoped sweep signer and a mined exit. */
+	/**
+	 * A restored locator needs the original engine's scoped sweep signer and
+	 * a mined exit. With `conversion` (#2151 T7a), `owner` is a conversion
+	 * era's row, whose outpoint is the era's own funding, never the engine's
+	 * candidate (the channel's opening): the funding wallet ran the row's
+	 * candidate rule in place of the outpoint check, and the descent from
+	 * the row's outpoint takes the first-edge rule, as the era's HTLC claims
+	 * and imports do. The candidate's own output is checked still.
+	 */
 	async recoverConfirmed(
 		ctx: IAssetOpeningPayout,
-		owner: DualRecoveryLocator
+		owner: DualRecoveryLocator,
+		conversion = false
 	): Promise<Transaction | null> {
 		const opening = Transaction.fromHex(ctx.candidate.fundingTxHex);
 		const member = ctx.update ?? ctx.splice;
@@ -505,8 +538,9 @@ export class PayoutWallet {
 			(ctx.update && ctx.splice) ||
 			(ctx.holder !== 'local' && ctx.holder !== 'remote') ||
 			!opening.outs[ctx.candidate.fundingOutputIndex] ||
-			opening.getId() + ':' + ctx.candidate.fundingOutputIndex !==
-				owner.openingOutpoint ||
+			(!conversion &&
+				opening.getId() + ':' + ctx.candidate.fundingOutputIndex !==
+					owner.openingOutpoint) ||
 			!(await this.wallet.keys.isLocalKey(
 				tapgarden.keyFromRecord(owner.payout)
 			))
@@ -522,7 +556,8 @@ export class PayoutWallet {
 				minimumDepth: 1,
 				proofAttempt: fundingFiles(ctx.fundingProofs).id
 			},
-			owner.openingOutpoint
+			owner.openingOutpoint,
+			conversion
 		);
 	}
 
@@ -530,7 +565,8 @@ export class PayoutWallet {
 		ctx: IAssetOpeningPayout,
 		local: PayoutOwner,
 		selected?: WalletPayoutFunding,
-		restoredOpening?: string
+		restoredOpening?: string,
+		conversion = false
 	): Promise<Transaction | null> {
 		ctx = {
 			...ctx,
@@ -609,7 +645,13 @@ export class PayoutWallet {
 		const key = keyFor(ctx);
 		const verified =
 			restoredOpening || gen5
-				? await this.verifyPayout(ctx, local, source, restoredOpening)
+				? await this.verifyPayout(
+						ctx,
+						local,
+						source,
+						restoredOpening,
+						conversion
+					)
 				: undefined;
 		const held = this.store.transaction((tx) => tx.get(key));
 		if (held) {
@@ -638,7 +680,8 @@ export class PayoutWallet {
 		ctx: IAssetOpeningPayout,
 		local: PayoutOwner,
 		source: WalletPayoutFunding,
-		restoredOpening?: string
+		restoredOpening?: string,
+		conversion = false
 	) {
 		const { candidate, parent, outputIndex } = ctx;
 		const { id: attempt, files } = fundingFiles(ctx.fundingProofs);
@@ -694,7 +737,8 @@ export class PayoutWallet {
 			ctx.walletGeneration === 5 ? 1 : source.minimumDepth,
 			!!(restoredOpening || ctx.virtualPayout),
 			restoredOpening,
-			ctx.fundingLineage
+			ctx.fundingLineage,
+			conversion
 		);
 		return { selected, histories, payoutKey, delayed };
 	}

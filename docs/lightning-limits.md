@@ -421,12 +421,21 @@ It cannot:
   the state the sweeps are signed from are in the node's database on the
   machine that held the channel, and in no backup.
 
+With the original enrolled wallet and signer, and the channel repaired by
+`beignet restore asset-channel`, a restored wallet claims a force close of
+the channel. A converted channel's force close is claimed too, each asset
+era's outputs by the era's own row in a version 2 backup. Export the host
+backup after each opening and after each conversion's release: a backup
+taken before a release brings nothing of that era home.
+
 A channel the peer force closes after such a restore stays listed as
 missing, with its last balance, for ever: nothing here learns of the
 close, and only `forgetChannel()` takes the channel off the list. The
 units are not recoverable by this wallet.
 
-A backup is restored only into a store that holds no Lightning rows.
+A backup is restored only into a store that holds no Lightning rows but
+those an abandon or a revert the engine told before the service started
+wrote, which it keeps as they are.
 
 ## A close: taproot only, and 330 satoshis for a side with units
 

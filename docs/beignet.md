@@ -1321,11 +1321,24 @@ face, and a payment hash made here is never answered `undefined`:
 channels there were, the keys their payouts go to, the proofs of what
 funded them, the record of each close seen, and what rebuilds the asset
 change of a signed funding transaction. It leaves out funding flows,
-quotes, invoices and payment records.
-`restoreAssetLightningBackup(store, backup)` writes them into a store that
+quotes, invoices and payment records. A channel converted to an asset
+(beignet#2151) adds one row for each of its asset eras: the era's own
+funding, this side's payout key, its peer's payout key and this side's
+role as the channel's opener. Such a backup is version 2. A backup with no
+such row is version 1, as before, and an earlier build restores it.
+`restoreAssetLightningBackup(store, backup, options)` writes them into a
+store that
 holds no Lightning rows but those an abandon or a revert the engine told
 before the service started writes (an abandoned attempt, its release, a
 revert and its marker), which it keeps as they are, and refuses any other.
+It restores version 2 only with `options.assetConversion` set to true,
+and refuses it whole otherwise ("the backup holds a converted channel:
+restore it with the assetConversion option"); create the host that uses
+the store with `dualFunding.assetConversion` on. An earlier build refuses
+version 2 whole ("this is not a backup of asset channels"). A build before
+this one, run over a store restored from version 2, does not see its era
+rows: it claims nothing of a converted era, and does not hold a channel
+opened plain as restored, so do not run one there.
 A wallet restored this way
 knows its channels and lists them as not held by the engine. It can finish
 bringing home the assets of a cooperative close that was on record when the
@@ -1333,7 +1346,24 @@ backup was made. It cannot run, close or sign for a channel, and it cannot
 by itself bring home the assets of a channel that was still open when the
 backup was made, or of a force close: the balance at the close and the
 state the sweeps are signed from are in the node's database on the machine
-that held the channel, and in no backup.
+that held the channel, and in no backup. With the original enrolled wallet
+and signer, and the channel repaired by `beignet restore asset-channel`
+(below), it claims a force close of the channel, and of a converted one
+each asset era's outputs, its HTLCs and the receipts the engine keeps:
+at the conversion's state, above it, on the candidate before its lock, and
+over the era's own splices. Export the host backup after each opening and
+after each conversion's release: a backup taken before a conversion's
+release brings nothing of that era home. A restored channel only
+recovers: force close a converted era to bring its units home. A store
+restored with any payout row neither opens nor converts a channel ("A
+restored payout wallet cannot open a channel", "A restored payout wallet
+cannot convert a channel"); one restored with none, every channel plain
+when the backup was made, opens and converts as before. A restored wallet
+does not yet bring home the outputs a conversion gave a primary: a giver's
+withdrawal to bitcoin, or its change to an asset. It does not answer a
+conversion's confirm, so an adoption the original device had locked parks
+there, and the coins and units a conversion held reserved at the loss stay
+reserved.
 
 A backup carries no funding flows, so assets a funding had reserved come
 back reserved with nothing to settle them. Call
@@ -1392,14 +1422,16 @@ in `createAssetLightningHost`. Each side commits its delayed asset balance to
 both its ordinary key and a per-issuance revocation key. The wallet retains the
 funding and exit proofs for each live funding outpoint.
 
-After the channel opens, save the output of `assetLightningBackup` and an
+After the channel opens, and after each conversion's release, save the
+output of `assetLightningBackup` and an
 engine backup. Use `node.backupAssetChannelFrame(channelId, filePath)` to
 export an encrypted channel recovery frame, or `node.backup(filePath)` to
 save the full SQLite database with its authentication file. Keep the original
 enrolled wallet and signer. With the daemon stopped, repair its channel records
 using `beignet restore asset-channel <channelId> <backupFile>` and either format.
 Pass the extension backup to `restoreAssetLightningBackup` in the recovered
-host store. The public payout locator and the original signing wallet let the
+host store, with `assetConversion: true` for a version 2 backup, and create
+the host with `dualFunding.assetConversion` on. The public payout locator and the original signing wallet let the
 host recover the confirmed balance and HTLC outputs while its peer is offline.
 The engine retains the host's proof receipt with the authorized Bitcoin sweep.
 The host verifies the receipt against the accepted chain, the issuance and its
@@ -1486,9 +1518,9 @@ seed differs from the engine's first round", while a splice of it already
 on chain is still checked and adopted. A splice at a converted channel's
 seed binds the seed's digest, which the host does not see there, and the
 first round above the seed checks it against the digest the engine names
-there. Claims read the era their funding belongs to; the backup still
-carries the opening's locator only, so a wallet restored from it does not
-claim a converted channel's outputs. A converted era's splice children are
+there. Claims read the era their funding belongs to, and a wallet
+restored from a backup claims each converted era's outputs by the era's
+own row. A converted era's splice children are
 listed, paid and claimed by the era they belong to: each converted era
 keeps its own splice head, and the opening's stays as it was. Payments over
 a converted channel revoke the parent's state. If a reorganisation deeper
@@ -1622,7 +1654,7 @@ again. The engine converts a channel only for a host with every conversion
 member, and with the option on this version hands it all fifteen, so the
 engine converts for it (what that turns on is below). The option is regtest
 only, and not for apps yet: a wallet restored from a backup does not yet
-bring back a converted channel.
+bring home the outputs a conversion gave a primary.
 
 Over that frozen funding this version also implements the conversion's
 exits: `signConversionExits`, `verifyConversionExits` and
@@ -1856,8 +1888,8 @@ splice profile above), and so do splices. The restore also
 takes a store
 holding only the conversion rows an abandon or a revert wrote before the
 service started (above). The option is regtest only, and not for apps yet:
-a wallet restored from a backup does not yet bring back a converted
-channel. Not
+a wallet restored from a backup does not yet bring home the outputs a conversion gave a
+primary. Not
 covered yet either is how an app's Bitcoin wallet reaches a convertible
 channel: a plain final channel opened just in time, a migration of existing
 wallets, and final wallets on mainnet.
@@ -1936,7 +1968,7 @@ wallet's reason instead when the decline was this start's. A node whose
 wallet is not of generation 6 converts nothing, and the engine refuses every
 start there ("Asset conversion is not offered by this node"). It is regtest
 only, and not for apps yet: a wallet restored from a backup does not yet
-bring back a converted channel.
+bring home the outputs a conversion gave a primary.
 
 ### An invoice paid in parts
 
@@ -2431,8 +2463,8 @@ if (selectedId) {
   pays its own way, a smaller one only where it pays nearly a unit more
   than its units are worth.
 - With `dualFunding.assetConversion` on (regtest only, and not for apps
-  yet: a wallet restored from a backup does not yet bring back a converted
-  channel), a started
+  yet: a wallet restored from a backup does not yet bring home the outputs a conversion gave a
+  primary), a started
   primary also gives conversion quotes (beignet#2151):
   an RFQ quote whose request carries the odd TLV 65,537 with the channel
   and the funding's
