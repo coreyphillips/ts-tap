@@ -411,6 +411,8 @@ interface Answers {
 	reads: { name: string; locked: boolean }[];
 	/** Called at each chain read, after it is counted. */
 	onRead?: (name: string) => void;
+	/** What the block of each wait is changed to, when set. */
+	block?: (b: proof.AnchorBlock) => proof.AnchorBlock;
 }
 /** A host over a restored store, attached to a wallet over an asset store. */
 interface Restored {
@@ -466,7 +468,8 @@ const restoredOf = async (
 			depth: number
 		): Promise<proof.AnchorBlock> => {
 			read('wait');
-			return env.chain.waitForConfirmation(t, depth);
+			const b = await env.chain.waitForConfirmation(t, depth);
+			return answers.block ? answers.block(b) : b;
 		},
 		verifyHeader: async (
 			header: proof.BlockHeader,
@@ -1552,6 +1555,81 @@ describe('a restored primary brings home the outputs a conversion gave it (#2151
 			}
 		});
 
+		it("an intact store whose owned record's file is not the file built at the block (the row's own, at no block) is no import yet: the write runs and puts the file back, as confirm's (M3)", async () => {
+			for (const s of [await toBitcoinOf(1, '0'), await toAssetOf('0')]) {
+				await bury(s);
+				const stores = storesOf(s, 'intact');
+				const row = parsed(ownRow(s));
+				const files = (stores as unknown as MemoryInnards).proofs.files;
+				const own = (await outcomeOf(s, stores)).owned;
+				expect(own.length, s.name).to.equal(row.files.length);
+				// The row's own file in place of each one confirm stored: the same
+				// asset at the same output, at the placeholder block.
+				for (const f of row.files) {
+					const tip = proof.fileLastProof(
+						proof.decodeFile(Buffer.from(f, 'hex'))
+					);
+					const at = own.find(
+						(r) =>
+							r.anchorOutPoint ===
+							s.x.txid + ':' + tip.inclusionProof.outputIndex
+					)!;
+					files.set(key(at), Buffer.from(f, 'hex'));
+				}
+				const r = await restoredOf(s, stores, {
+					name: s.name + ' restored over a stale file'
+				});
+				await pass(r);
+				expect(said(r), r.name).to.deep.equal([]);
+				const confirmed = await outcomeOf(s, s.copies.intact);
+				const now = await outcomeOf(s, r.stores);
+				expect(now.files, r.name).to.deep.equal(confirmed.files);
+				expect(now.owned, r.name).to.deep.equal(confirmed.owned);
+				expect(
+					r.calls.filter((c) => !c.startsWith('protectAnchor ')).length,
+					r.name + ' written'
+				).to.be.above(0);
+			}
+		});
+
+		it("a store holding every output as confirm wrote it while what the candidate spent is still live (planted: the copy after the reservation with the confirm's outputs and files copied in) is no import yet: the inputs leave, as confirm took them (M3)", async () => {
+			for (const s of [await toBitcoinOf(1, '0'), await toAssetOf('0')]) {
+				await bury(s);
+				const stores = storesOf(s, 'after');
+				const to = stores as unknown as MemoryInnards;
+				const from = s.copies.intact as unknown as MemoryInnards;
+				const own = (await outcomeOf(s, s.copies.intact)).owned.map(key);
+				for (const k of own) {
+					to.assets.assets.rows.set(
+						k,
+						JSON.parse(JSON.stringify(from.assets.assets.rows.get(k)))
+					);
+					to.proofs.files.set(k, Buffer.from(from.proofs.files.get(k)!));
+				}
+				const before = await outcomeOf(s, stores);
+				expect(before.owned, s.name).to.deep.equal(
+					(await outcomeOf(s, s.copies.intact)).owned
+				);
+				const live = (x: tapgarden.OwnedAssetRecord): boolean =>
+					!x.spent && !x.spentExternally;
+				expect(
+					(s.kind === 'withdrawal' ? before.joint : before.inputs).some(live),
+					s.name + ' still live'
+				).to.equal(true);
+				const r = await restoredOf(s, stores, {
+					name: s.name + ' restored over outputs beside live inputs'
+				});
+				await pass(r);
+				expect(said(r), r.name).to.deep.equal([]);
+				const after = await outcomeOf(s, r.stores);
+				const confirmed = await outcomeOf(s, s.copies.intact);
+				expect(after.owned, r.name).to.deep.equal(confirmed.owned);
+				if (s.kind === 'withdrawal')
+					expect(after.joint, r.name).to.deep.equal(confirmed.joint);
+				else expect(after.inputs.filter(live), r.name).to.deep.equal([]);
+			}
+		});
+
 		it('a present record with other asset bytes refuses the row, said once, with nothing written and no import row', async () => {
 			for (const s of [await toBitcoinOf(1, '0'), await toAssetOf('0')]) {
 				await bury(s);
@@ -1651,6 +1729,39 @@ describe('a restored primary brings home the outputs a conversion gave it (#2151
 				});
 				expect(importsOf(n), n.name).to.deep.equal({});
 				expect(n.calls, n.name).to.deep.equal([]);
+			}
+		});
+
+		it("a block whose merkle proof does not hold the candidate: the row waits, nothing said or written; the block's own: imported", async () => {
+			for (const s of [await toBitcoinOf(1, '0'), await toAssetOf('0')]) {
+				await bury(s);
+				const r = await restoredOf(s, storesOf(s, 'after'), {
+					name: s.name + ' restored at a block of another transaction'
+				});
+				// The same header, the candidate's sibling another transaction: the
+				// branch built from them leads to another root than the header's.
+				const other = conflictOf(s.x.tx, 9);
+				const id = proof.txid(s.x.tx);
+				r.answers.block = (b): proof.AnchorBlock =>
+					b.transactions?.some((t) => proof.txid(t).equals(id))
+						? {
+								...b,
+								transactions: b.transactions.map((t) =>
+									proof.txid(t).equals(id) ? t : other
+								)
+							}
+						: b;
+				await pass(r);
+				await pass(r);
+				expect(said(r), r.name).to.deep.equal([]);
+				expect(r.calls, r.name).to.deep.equal([]);
+				expect(importsOf(r), r.name).to.deep.equal({});
+				r.answers.block = undefined;
+				await pass(r);
+				expect(said(r), r.name).to.deep.equal([]);
+				expect(importsOf(r)[importKey(s)], r.name).to.deep.include({
+					outcome: 'imported'
+				});
 			}
 		});
 
