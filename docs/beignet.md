@@ -1324,8 +1324,16 @@ change of a signed funding transaction. It leaves out funding flows,
 quotes, invoices and payment records. A channel converted to an asset
 (beignet#2151) adds one row for each of its asset eras: the era's own
 funding, this side's payout key, its peer's payout key and this side's
-role as the channel's opener. Such a backup is version 2. A backup with no
-such row is version 1, as before, and an earlier build restores it.
+role as the channel's opener. A primary's backup also carries the outputs
+a conversion gave it, from the conversion's final digest on (`retained`):
+one row for each conversion it gave, with the candidate, its depth, the
+inputs it spends, this side's keys, the units expected at its withdrawal
+(to bitcoin) or its change (to an asset) and their proof files. The
+backup grows by those files, up to the engine's 4 MiB for each such
+conversion, and keeps them for good. Such a backup is version 2. A backup
+with neither kind of row is version 1, as before, and an earlier build
+restores it. A primary's store whose only conversion is one it gave to
+bitcoin backs up as version 2 too.
 `restoreAssetLightningBackup(store, backup, options)` writes them into a
 store that
 holds no Lightning rows but those an abandon or a revert the engine told
@@ -1358,12 +1366,36 @@ recovers: force close a converted era to bring its units home. A store
 restored with any payout row neither opens nor converts a channel ("A
 restored payout wallet cannot open a channel", "A restored payout wallet
 cannot convert a channel"); one restored with none, every channel plain
-when the backup was made, opens and converts as before. A restored wallet
-does not yet bring home the outputs a conversion gave a primary: a giver's
-withdrawal to bitcoin, or its change to an asset. It does not answer a
-conversion's confirm, so an adoption the original device had locked parks
-there, and the coins and units a conversion held reserved at the loss stay
-reserved.
+when the backup was made, opens and converts as before. A restored primary
+brings home the outputs a conversion gave it, its withdrawal to bitcoin or
+its change to an asset, once the candidate is buried at the larger of the
+conversion's depth and six blocks: `resume()` runs the import with the
+asset store as it is. With the asset store behind, the import takes the
+giver's inputs still there out of the balance, as spent outside the
+wallet; with an intact one it adds nothing; with an empty one it writes
+the outputs alone. It brings home nothing a backup of another seed names,
+and nothing whose candidate an input's other spender, buried, keeps from
+confirming, until a reorganisation removes that spender. The pass reads
+the chain for every row not yet imported, and checks every imported or
+ended row at every block, for good. Export the host backup after each
+opening and after each conversion's release (status `released` or
+later), and the asset wallet's records after each adoption: a backup from
+before a release does not bring that conversion home. The limits that
+remain:
+
+- **Reservations:** a restored primary's conversion tags stay reserved
+  ([#229](https://github.com/coreyphillips/ts-tap/issues/229)), so the
+  coins and units a conversion held reserved at the loss stay reserved.
+- **Key counters:** a key store restored from before a conversion can
+  hand out again any of the four keys a conversion derives at family 212:
+  the joint key, the payout key, and the giver's script and anchor keys.
+  Back up the key counters with the asset store (above).
+- **Restored confirm:** a restored wallet does not answer a conversion's
+  confirm, so an adoption the original device had locked parks there.
+- **Inputs after a deep reorganisation:** inputs the import took out stay
+  out of the balance if the candidate then never confirms after all, as on
+  the original device
+  ([#218](https://github.com/coreyphillips/ts-tap/issues/218)).
 
 A backup carries no funding flows, so assets a funding had reserved come
 back reserved with nothing to settle them. Call
@@ -1653,8 +1685,9 @@ authorizations and unsigned transaction once each, the same again if asked
 again. The engine converts a channel only for a host with every conversion
 member, and with the option on this version hands it all fifteen, so the
 engine converts for it (what that turns on is below). The option is regtest
-only, and not for apps yet: a wallet restored from a backup does not yet
-bring home the outputs a conversion gave a primary.
+only, and not for apps yet: a restored wallet's conversion reservations
+stay reserved ([#229](https://github.com/coreyphillips/ts-tap/issues/229)),
+and the regtest gate has not run.
 
 Over that frozen funding this version also implements the conversion's
 exits: `signConversionExits`, `verifyConversionExits` and
@@ -1888,9 +1921,9 @@ splice profile above), and so do splices. The restore also
 takes a store
 holding only the conversion rows an abandon or a revert wrote before the
 service started (above). The option is regtest only, and not for apps yet:
-a wallet restored from a backup does not yet bring home the outputs a conversion gave a
-primary. Not
-covered yet either is how an app's Bitcoin wallet reaches a convertible
+a restored wallet's conversion reservations stay reserved
+([#229](https://github.com/coreyphillips/ts-tap/issues/229)), and the
+regtest gate has not run. Not covered yet either is how an app's Bitcoin wallet reaches a convertible
 channel: a plain final channel opened just in time, a migration of existing
 wallets, and final wallets on mainnet.
 
@@ -1967,8 +2000,9 @@ text, and its "Asset conversion host declined the terms" says this
 wallet's reason instead when the decline was this start's. A node whose
 wallet is not of generation 6 converts nothing, and the engine refuses every
 start there ("Asset conversion is not offered by this node"). It is regtest
-only, and not for apps yet: a wallet restored from a backup does not yet
-bring home the outputs a conversion gave a primary.
+only, and not for apps yet: a restored wallet's conversion reservations
+stay reserved ([#229](https://github.com/coreyphillips/ts-tap/issues/229)),
+and the regtest gate has not run.
 
 ### An invoice paid in parts
 
@@ -2463,9 +2497,9 @@ if (selectedId) {
   pays its own way, a smaller one only where it pays nearly a unit more
   than its units are worth.
 - With `dualFunding.assetConversion` on (regtest only, and not for apps
-  yet: a wallet restored from a backup does not yet bring home the outputs a conversion gave a
-  primary), a started
-  primary also gives conversion quotes (beignet#2151):
+  yet: a restored wallet's conversion reservations stay reserved
+  ([#229](https://github.com/coreyphillips/ts-tap/issues/229)), and the
+  regtest gate has not run), a started primary also gives conversion quotes (beignet#2151):
   an RFQ quote whose request carries the odd TLV 65,537 with the channel
   and the funding's
   feerate, for an asset ID of a policy entry by its ID or its group. To an

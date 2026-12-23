@@ -424,9 +424,17 @@ It cannot:
 With the original enrolled wallet and signer, and the channel repaired by
 `beignet restore asset-channel`, a restored wallet claims a force close of
 the channel. A converted channel's force close is claimed too, each asset
-era's outputs by the era's own row in a version 2 backup. Export the host
-backup after each opening and after each conversion's release: a backup
-taken before a release brings nothing of that era home.
+era's outputs by the era's own row in a version 2 backup. A restored
+primary also brings home the outputs a conversion gave it, its withdrawal
+to bitcoin or its change to an asset, by the conversion's own row in a
+version 2 backup, once the candidate is buried at the larger of its depth
+and six blocks; with the asset wallet's records behind, the import takes
+the inputs that conversion spent out of the balance. Export the host
+backup after each opening and after each conversion's release, and the
+asset wallet's records after each adoption: a backup taken before a
+release brings nothing of that era or that conversion home. A restored
+primary's conversion reservations stay reserved
+([#229](https://github.com/coreyphillips/ts-tap/issues/229)).
 
 A channel the peer force closes after such a restore stays listed as
 missing, with its last balance, for ever: nothing here learns of the

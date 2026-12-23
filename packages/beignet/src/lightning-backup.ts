@@ -1,8 +1,11 @@
 import {
+	conversionOutputPrefix,
+	conversionOutputRows,
 	conversionRecoveryLocators,
 	conversionRecoveryPrefix,
 	dualRecoveryLocators,
 	dualRecoveryPrefix,
+	readConversionOutputRow,
 	readConversionRecoveryLocator,
 	readDualRecoveryLocator
 } from './lightning-dual-backup';
@@ -16,8 +19,9 @@ import { BeignetLightningErrorCode, refuse } from './lightning-errors';
 /**
  * The rows of a Lightning store that a backup may carry, as the store
  * names them. Version 2 holds a converted channel's era locators (#2151
- * T7a), which an earlier build does not restore; a backup with none is
- * version 1, as before.
+ * T7a), or a giver's owned conversion outputs (#2151 T7b), which an
+ * earlier build does not restore; a backup with neither is version 1, as
+ * before.
  */
 export interface AssetLightningBackup {
 	version: 1 | 2;
@@ -45,12 +49,21 @@ const CARRIED: readonly string[] = [
 	dualRecoveryPrefix,
 	// Last, so a version 1 backup's rows keep their order (#2151 T7a): a
 	// store restored from version 2 backs up its era locators again.
-	conversionRecoveryPrefix
+	conversionRecoveryPrefix,
+	// After the era locators (#2151 T7b), so a store restored from version 2
+	// backs up its owned outputs again, in the order its source wrote them.
+	conversionOutputPrefix
 ];
-/** The scopes a version 1 backup may carry: every one but the era locators'. */
-const CARRIED_V1 = CARRIED.filter(
-	(scope) => scope !== conversionRecoveryPrefix
-);
+/** The scopes of version 2 alone (#2151 T7a, T7b): an earlier build restores neither. */
+const VERSION_2: readonly string[] = [
+	conversionRecoveryPrefix,
+	conversionOutputPrefix
+];
+/** The scopes a version 1 backup may carry: every one but version 2's. */
+const CARRIED_V1 = CARRIED.filter((scope) => !VERSION_2.includes(scope));
+/** Whether a row is one only version 2 carries: an era locator or an owned output. */
+const version2Row = (row: { key: string }): boolean =>
+	VERSION_2.some((scope) => row.key.startsWith(scope));
 const RESTORED = 'tap/channel/v1/restored';
 const MAX_ROWS = 100_000;
 
@@ -131,6 +144,36 @@ const locatorAt = (row: {
 	}
 };
 /**
+ * An owned output row's channel, or undefined for a row of another scope
+ * (#2151 T7b, contract v1.2 section 3): read by the strict reader, its
+ * channel and final digest its key's. A row that does not read refuses
+ * with the restore's text, at the restore and at a backup alike.
+ */
+const ownedAt = (row: { key: string; value: string }): string | undefined => {
+	if (!row.key.startsWith(conversionOutputPrefix)) return undefined;
+	try {
+		return readConversionOutputRow(row.key, row.value).channelId;
+	} catch {
+		return invalid('the backup holds an invalid conversion output row');
+	}
+};
+/**
+ * Every owned output beside a locator of its channel (#2151 T7b): a
+ * giver's channel always has its opening's row or an era's, since a
+ * conversion to bitcoin spends an asset era and a conversion to an asset
+ * makes one, so an owned row of no channel is no backup this build wrote.
+ * Checked after every row has read, beside the one-funding rule.
+ */
+const ownedOfChannels = (
+	owned: readonly string[],
+	locators: readonly { channelId: string }[]
+): void => {
+	const channels = new Set(locators.map((l) => l.channelId));
+	for (const channelId of owned)
+		if (!channels.has(channelId))
+			invalid('the backup holds a conversion output of no channel');
+};
+/**
  * One funding, one locator (#2151 T7a): no two locator rows of a channel,
  * an opening's and a conversion's or two conversions', name one funding,
  * since a restored claim on it would then read either era's owner. Checked
@@ -152,11 +195,14 @@ const oneFunding = (
  * Exactly the rows of `store` that are safe to carry in a backup: the
  * carried scopes, then the opening locators the store's openings project,
  * then the era locators its conversions to an asset project, sorted by
- * key (#2151 T7a). A projected row equal to a carried one is dropped, and
- * one that differs refuses. The version follows the content: 2 with any
- * era locator, carried or projected, else 1 with exactly the rows a
- * version 1 backup always held, so a store with no conversion to an asset
- * backs up as before, byte for byte, and an earlier build restores it.
+ * key (#2151 T7a), then the owned outputs its giver conversions project,
+ * sorted by key (#2151 T7b). A projected row equal to a carried one is
+ * dropped, and one that differs refuses. The version follows the content:
+ * 2 with any era locator or owned output, carried or projected, else 1
+ * with exactly the rows a version 1 backup always held, so a store with
+ * no conversion that gave it an output and none to an asset backs up as
+ * before, byte for byte, and an earlier build restores it. A primary's
+ * store whose one conversion is one it gave to bitcoin is version 2.
  */
 export const assetLightningBackup = (
 	store: lightning.LightningStore
@@ -173,13 +219,19 @@ export const assetLightningBackup = (
 				tx.keys(scope).map((key) => ({ key, value: tx.get(key)! }))
 			),
 			...dualRecoveryLocators(tx).filter(projected),
-			...conversionRecoveryLocators(tx).filter(projected)
+			...conversionRecoveryLocators(tx).filter(projected),
+			...conversionOutputRows(tx).filter(projected)
 		];
-		if (!rows.some((row) => row.key.startsWith(conversionRecoveryPrefix)))
-			return { version: 1, rows };
+		if (!rows.some(version2Row)) return { version: 1, rows };
 		// The restore's own checks, so a store fault shows at the backup,
-		// never first on the day of the restore.
-		oneFunding(rows.flatMap((row) => locatorAt(row) ?? []));
+		// never first on the day of the restore: each owned row through its
+		// strict reader, and beside a locator of its channel (#2151 T7b).
+		const locators = rows.flatMap((row) => locatorAt(row) ?? []);
+		oneFunding(locators);
+		ownedOfChannels(
+			rows.flatMap((row) => ownedAt(row) ?? []),
+			locators
+		);
 		return { version: 2, rows };
 	});
 
@@ -191,9 +243,10 @@ export const assetLightningBackup = (
  * they are.
  *
  * A version 2 backup holds a converted channel's era locators (#2151
- * T7a), and restores only with `assetConversion`, the host that claims
- * them being created with `dualFunding.assetConversion` on. Version 1
- * restores as before, with the option or without it.
+ * T7a), or a giver's owned conversion outputs (#2151 T7b), and restores
+ * only with `assetConversion`, the host that claims and imports them being
+ * created with `dualFunding.assetConversion` on. Version 1 restores as
+ * before, with the option or without it.
  *
  * The store is then one to bring assets home with, and nothing more: it
  * knows the channels and holds no state to run one. Each channel is listed
@@ -219,10 +272,12 @@ export const restoreAssetLightningBackup = (
 		invalid(
 			'the backup holds a converted channel: restore it with the assetConversion option'
 		);
-	// Version 1 never held an era locator: one there is no backup's row.
+	// Version 1 never held an era locator or an owned output: one there is
+	// no backup's row.
 	const scopes = backup.version === 2 ? CARRIED : CARRIED_V1;
 	const seen = new Set<string>();
 	const locators: { channelId: string; outpoint: string }[] = [];
+	const owned: string[] = [];
 	for (const row of backup.rows) {
 		if (
 			!row ||
@@ -236,16 +291,16 @@ export const restoreAssetLightningBackup = (
 			invalid('the backup holds a row that a backup may not carry');
 		const locator = locatorAt(row);
 		if (locator) locators.push(locator);
+		const output = ownedAt(row);
+		if (output) owned.push(output);
 		if (seen.has(row.key)) invalid('the backup holds a row twice');
 		seen.add(row.key);
 	}
 	oneFunding(locators);
-	// The version follows the content: a version 2 with no era locator is
-	// no backup this build wrote.
-	if (
-		backup.version === 2 &&
-		!backup.rows.some((row) => row.key.startsWith(conversionRecoveryPrefix))
-	)
+	ownedOfChannels(owned, locators);
+	// The version follows the content: a version 2 with neither an era
+	// locator nor an owned output is no backup this build wrote.
+	if (backup.version === 2 && !backup.rows.some(version2Row))
 		invalid('this is not a backup of asset channels');
 	const at = (
 		options.now ?? ((): bigint => BigInt(Math.floor(Date.now() / 1000)))

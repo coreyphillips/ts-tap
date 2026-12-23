@@ -8,6 +8,15 @@ import {
 	type ConversionFundingPart
 } from './lightning-conversion-funding';
 import {
+	candidateSerials,
+	changeEntries,
+	fundedUnits,
+	groupOf,
+	lastProofs,
+	ownedKeys,
+	withdrawalEntries
+} from './lightning-conversion-owned';
+import {
 	restoredFundingLocator,
 	RESTORED_FUNDING_TEXT
 } from './lightning-dual-backup';
@@ -283,7 +292,7 @@ const lockScope = (
 };
 
 /** One file the checks expect, by output index and asset ID. */
-interface Expected {
+export interface Expected {
 	amount: bigint;
 	/** The asset script key, 33 bytes in hex. */
 	script: string;
@@ -306,12 +315,6 @@ export interface ConversionFundingChecked {
 	/** The candidate at the context's block at the binding's depth, else the depth text. */
 	block(): Promise<void>;
 }
-
-/** The bundle's or the parent's last proofs, as `fundingFiles` reads a bundle. */
-const lastProofs = (raw: Buffer): proof.Proof[] =>
-	fundingFiles(raw).files.map(proof.fileLastProof);
-const groupOf = (a: asset.Asset): string | undefined =>
-	a.groupKey ? hex(a.groupKey.groupPubKey) : undefined;
 
 /**
  * To bitcoin, at both sides: the parent's joint records present and
@@ -377,33 +380,29 @@ const expectedFiles = async (
 	};
 	if (!s.toAsset) {
 		const { withdrawalScript, withdrawalAnchor } = s.local;
-		const script = hex(ownedScript(withdrawalScript!));
-		const internal = hex(tapgarden.keyFromRecord(withdrawalAnchor!).pubKey);
+		const keys = ownedKeys(withdrawalScript!, withdrawalAnchor!);
 		if (!(await ours([withdrawalScript!, withdrawalAnchor!])))
 			throw Error('withdrawal keys');
-		const groups = new Map(
-			lastProofs(unhex(s.parent!.fundingProofs)).map((p) => [
-				hex(asset.assetId(p.asset)),
-				groupOf(p.asset)
-			])
+		// The owned entries and their files by the builder the backup's row
+		// shares (#2151 T7b, contract v1.2 section 2 and N4), so a restored
+		// import checks exactly the files this confirm checks.
+		const owned = withdrawalEntries(
+			keys,
+			s.parent!.fundingProofs,
+			s.receipt.withdrawals
 		);
-		const files = new Map<string, proof.File>();
-		for (const r of s.receipt.withdrawals) {
-			const at = r.outputIndex + '/' + r.assetId;
-			const was = expected.get(at);
-			if (was) was.amount += BigInt(r.units);
-			else
-				expected.set(at, {
-					amount: BigInt(r.units),
-					script,
-					internal,
-					group: groups.get(r.assetId),
-					import: 'withdrawal'
-				});
-			// Two movements into one output and issuance carry one file.
-			files.set(r.proof, proof.decodeFile(unhex(r.proof)));
-		}
-		return { expected, files: [...files.values()] };
+		for (const e of owned.entries)
+			expected.set(e.outputIndex + '/' + e.assetId, {
+				amount: e.amount,
+				script: e.script,
+				internal: e.internal,
+				group: e.group,
+				import: 'withdrawal'
+			});
+		return {
+			expected,
+			files: owned.files.map((f) => proof.decodeFile(unhex(f)))
+		};
 	}
 	const by = (owner: 'initiator' | 'acceptor'): string =>
 		s.pair.find((p) => p.owner === owner)!.jointKey;
@@ -414,21 +413,13 @@ const expectedFiles = async (
 	const given = s.pair.find((p) => p.role === 'giver')!;
 	// The candidate's outputs in serial order: the funding at serial 2, then
 	// the proposals' outputs (the giver's only: the taker adds none).
-	const serials = [
-		2n,
-		...s.pair.flatMap((p) => p.outputs.map((o) => BigInt(o.serial)))
-	].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+	const serials = candidateSerials(s.pair);
 	if (
 		serials.length !== s.tx.txOut.length ||
 		serials.indexOf(2n) !== s.final.fundingIndex
 	)
 		throw Error('outputs');
-	const funded = new Map<string, bigint>();
-	for (const u of s.terms.firstCommitment.units ?? [])
-		funded.set(
-			u.assetId,
-			(funded.get(u.assetId) ?? 0n) + BigInt(u.opener) + BigInt(u.acceptor)
-		);
+	const funded = fundedUnits(s.terms);
 	for (const [id, amount] of funded)
 		expected.set(s.final.fundingIndex + '/' + id, {
 			amount,
@@ -448,29 +439,29 @@ const expectedFiles = async (
 				!(await ours([changeScript!, changeAnchor!])))
 		)
 			throw Error('change keys');
-		const held = new Map<string, bigint>();
-		for (const input of given.inputs)
-			for (const a of input.assets) {
-				const coin = proof.decodeProof(unbytes(a.proof)).asset;
-				const id = hex(asset.assetId(coin));
-				held.set(id, (held.get(id) ?? 0n) + coin.amount);
-			}
-		for (const [id, units] of held) {
-			const left = units - (funded.get(id) ?? 0n);
-			if (left > 0n)
-				expected.set(at + '/' + id, {
-					amount: left,
-					script: change.script,
-					internal: change.key,
-					group: given.group,
-					...(s.giver && { import: 'change' as const })
-				});
-		}
+		// The change's entries by the builder the backup's row shares (#2151
+		// T7b, N4): checked at both sides, owned at the giver only.
+		for (const e of changeEntries(given, funded, at))
+			expected.set(e.outputIndex + '/' + e.assetId, {
+				amount: e.amount,
+				script: e.script,
+				internal: e.internal,
+				group: e.group,
+				...(s.giver && { import: 'change' as const })
+			});
 	}
 	const bundle = fundingFiles(unbytes(s.final.proofs));
 	if (bundle.id !== s.attempt) throw Error('bundle');
 	return { expected, files: bundle.files };
 };
+
+/** The key records an owned import carries, by what it imports. */
+export type OwnedKeyRecords = (
+	kind: 'change' | 'withdrawal'
+) => Pick<
+	tapgarden.OwnedAssetRecord,
+	'scriptKeyDescriptor' | 'anchorKeyDescriptor'
+>;
 
 /**
  * Section 4 steps 3 to 5: the files re-anchored at the binding's depth,
@@ -494,76 +485,99 @@ const importedFiles = (
 			{ files },
 			s.binding.minimumDepth
 		);
-		const out: ConversionFundingChecked['imports'] = [];
-		for (const file of files) {
-			const snap = await proof.verifyFile(
-				file,
-				wallet.freighter.verifierContext()
-			);
-			const tip = proof.fileLastProof(file),
-				a = snap.asset,
-				id = hex(asset.assetId(a)),
-				index = snap.outPoint.index,
-				at = index + '/' + id;
-			const match = expected.get(at);
-			if (
-				!match ||
-				!snap.outPoint.hash.equals(proof.txid(s.tx)) ||
-				!proof
-					.encodeTx(tip.anchorTx, false)
-					.equals(proof.encodeTx(s.tx, false)) ||
-				tip.blockHeight !== c.blockHeight ||
-				display(proof.blockHash(tip.blockHeader)) !== c.blockHash ||
-				match.amount !== a.amount ||
-				match.script !== hex(a.scriptKey) ||
-				groupOf(a) !== match.group ||
-				snap.tapscriptSibling ||
-				(match.internal !== undefined &&
-					hex(snap.internalKey) !== match.internal) ||
-				(match.root !== undefined &&
-					hex(snap.scriptRoot.tapscriptRoot()) !== match.root)
-			)
-				throw Error('file');
-			expected.delete(at);
-			if (!match.import) continue;
-			const owned =
-				match.import === 'change'
-					? {
-							scriptKeyDescriptor: s.local.changeScript!,
-							anchorKeyDescriptor: s.local.changeAnchor!
-						}
-					: match.import === 'withdrawal'
-						? {
-								scriptKeyDescriptor: s.local.withdrawalScript!,
-								anchorKeyDescriptor: s.local.withdrawalAnchor!
-							}
-						: undefined;
-			const unspent = await wallet.chain.isAnchorUnspent(
-				snap.outPoint,
-				s.tx.txOut[index].pkScript
-			);
-			out.push({
-				// The file as re-anchored and verified here, never the stored
-				// bytes, which name T0's placeholder block (S1).
-				file: proof.encodeFile(file),
-				record: {
-					assetId: id,
-					scriptKey: hex(a.scriptKey),
-					anchorOutPoint: point(snap.outPoint),
-					name: a.genesis.tag,
-					type: a.genesis.type,
-					amount: String(a.amount),
-					asset: hex(asset.encodeAsset(a)),
-					...(a.groupKey && { groupKey: hex(a.groupKey.groupPubKey) }),
-					watchOnly: !owned,
-					spentExternally: !unspent,
-					...owned
-				}
-			});
-		}
-		if (expected.size) throw Error('missing');
-		return out;
+		return matchedFiles(wallet, s.tx, c, expected, files, (kind) =>
+			kind === 'change'
+				? {
+						scriptKeyDescriptor: s.local.changeScript!,
+						anchorKeyDescriptor: s.local.changeAnchor!
+					}
+				: {
+						scriptKeyDescriptor: s.local.withdrawalScript!,
+						anchorKeyDescriptor: s.local.withdrawalAnchor!
+					}
+		);
 	});
+
+/**
+ * The file checks of section 4 steps 4 and 5, over files already
+ * re-anchored, and the records they import: confirm's, and the restored
+ * import's (#2151 T7b, contract v1.2 section 4 step 3), which must check
+ * every file exactly as confirm does and build the records exactly as
+ * confirm builds its owned ones, so one function serves both. Each file is
+ * verified and matched to exactly one entry of `expected` by its output
+ * and issuance: the candidate's outpoint and witness-less transaction, the
+ * block `c` names by height and hash, the amount, script key, group, no
+ * sibling, and the internal key and root where the entry names them. None
+ * may be left over. An owned entry's record carries `owned`'s key records
+ * for its kind, and `spentExternally` as the chain reads its output now. A
+ * difference throws, which each caller takes as its own text. It mutates
+ * `expected`.
+ */
+export const matchedFiles = async (
+	wallet: AssetLightningWallet,
+	tx: proof.MsgTx,
+	c: ConversionAnchorBlock,
+	expected: Map<string, Expected>,
+	files: readonly proof.File[],
+	owned: OwnedKeyRecords
+): Promise<ConversionFundingChecked['imports']> => {
+	const out: ConversionFundingChecked['imports'] = [];
+	for (const file of files) {
+		const snap = await proof.verifyFile(
+			file,
+			wallet.freighter.verifierContext()
+		);
+		const tip = proof.fileLastProof(file),
+			a = snap.asset,
+			id = hex(asset.assetId(a)),
+			index = snap.outPoint.index,
+			at = index + '/' + id;
+		const match = expected.get(at);
+		if (
+			!match ||
+			!snap.outPoint.hash.equals(proof.txid(tx)) ||
+			!proof.encodeTx(tip.anchorTx, false).equals(proof.encodeTx(tx, false)) ||
+			tip.blockHeight !== c.blockHeight ||
+			display(proof.blockHash(tip.blockHeader)) !== c.blockHash ||
+			match.amount !== a.amount ||
+			match.script !== hex(a.scriptKey) ||
+			groupOf(a) !== match.group ||
+			snap.tapscriptSibling ||
+			(match.internal !== undefined &&
+				hex(snap.internalKey) !== match.internal) ||
+			(match.root !== undefined &&
+				hex(snap.scriptRoot.tapscriptRoot()) !== match.root)
+		)
+			throw Error('file');
+		expected.delete(at);
+		if (!match.import) continue;
+		const keys = match.import === 'joint' ? undefined : owned(match.import);
+		const unspent = await wallet.chain.isAnchorUnspent(
+			snap.outPoint,
+			tx.txOut[index].pkScript
+		);
+		out.push({
+			// The file as re-anchored and verified here, never the stored
+			// bytes, which name T0's placeholder block (S1).
+			file: proof.encodeFile(file),
+			record: {
+				assetId: id,
+				scriptKey: hex(a.scriptKey),
+				anchorOutPoint: point(snap.outPoint),
+				name: a.genesis.tag,
+				type: a.genesis.type,
+				amount: String(a.amount),
+				asset: hex(asset.encodeAsset(a)),
+				...(a.groupKey && { groupKey: hex(a.groupKey.groupPubKey) }),
+				watchOnly: !keys,
+				spentExternally: !unspent,
+				...keys
+			}
+		});
+	}
+	if (expected.size) throw Error('missing');
+	return out;
+};
 
 /**
  * The core's inclusion check (#2151 T4b3, section 3): `b` is the context's

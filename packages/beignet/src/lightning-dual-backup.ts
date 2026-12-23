@@ -1,13 +1,16 @@
-import { keys, lightning, proof, tapgarden } from 'ts-tap';
+import { asset, keys, lightning, proof, tapgarden } from 'ts-tap';
 import {
 	backupEra,
 	claimEra,
+	conversionOutputs,
 	conversionRootEra,
 	conversionRoots,
 	openingChannels,
 	type AssetEra,
 	type ConversionEra
 } from './lightning-asset-era';
+import type { ConversionOutputRow } from './lightning-conversion-owned';
+import { MAX_CONVERSION_PROOFS } from './lightning-conversion-propose';
 import {
 	hex,
 	ownedScript,
@@ -26,6 +29,15 @@ export const dualRecoveryPrefix = 'tap/recovery/v1/dual-opening/';
  * sign, publish or settle something that is no longer true.
  */
 export const conversionRecoveryPrefix = 'tap/recovery/v1/conversion-locator/';
+/**
+ * The backup's owned conversion outputs (#2151 T7b, contract v1.2 section
+ * 1): `<channelId>/<finalDigest>`, one row per conversion that gave this
+ * side, a primary and always the giver, an output of its own, its
+ * withdrawal to bitcoin or its change to an asset. A scope of its own,
+ * never under the era locators', so a scan of those still reads era rows
+ * alone.
+ */
+export const conversionOutputPrefix = 'tap/recovery/v1/conversion-output/';
 const openingPrefix = 'dual-opening/v1/';
 /** The marker a restore writes, which no backup carries. */
 const RESTORED = 'tap/channel/v1/restored';
@@ -195,6 +207,231 @@ export function readConversionRecoveryLocator(
 	return row as unknown as ConversionRecoveryLocator;
 }
 
+/** The fields of an owned output row, in the order the backup writes them. */
+const OUTPUT_FIELDS = [
+	'version',
+	'kind',
+	'channelId',
+	'attempt',
+	'finalDigest',
+	'candidate',
+	'minimumDepth',
+	'parent',
+	'inputs',
+	'script',
+	'anchor',
+	'expected',
+	'files'
+] as const;
+/**
+ * An owned output row's own bound: its files' proof bytes, at most the
+ * engine's 4 MiB, twice over as hex, and 64 KiB for the candidate (under
+ * 3,000 weight units), the inputs and the entries. The era rows keep their
+ * 1024 bytes.
+ */
+const MAX_OUTPUT_ROW = 2 * MAX_CONVERSION_PROOFS + 65_536;
+
+/**
+ * The strict reader of an owned output row (#2151 T7b, contract v1.2
+ * section 1, M4, M5, S5 and N8), its channel and final digest taken from
+ * its key. A restored import brings home what this row names into the
+ * wallet's asset records, which the wallet then spends, so every field
+ * that the import trusts is bound here, before any chain read:
+ * - the length before any parse, then an object of exactly the row's
+ *   fields, version 1, of kind `withdrawal` or `change`, naming the key's
+ *   channel and digest, its hex even-length hex, the candidate a
+ *   transaction in its witness-less form, a positive depth;
+ * - the keys (M4): `script` and `anchor` key records of exactly a
+ *   compressed point, family 212 and an index below 2^31, as the opening
+ *   locator's payout is read, and every entry at exactly those keys, so a
+ *   row cannot name keys its entries do not;
+ * - the candidate's own inputs (M5): it spends `parent` and every input's
+ *   anchor, no input twice, and a withdrawal has none, so the import's
+ *   ending and quarantine read only what the candidate spends;
+ * - the entries: at least one, positive decimal units, no output and
+ *   issuance twice, all at one output;
+ * - the files (S5): each a proof file whose last proof is at an entry's
+ *   output and issuance with the witness-less candidate as its anchor
+ *   transaction, exactly one per entry, their bytes at most the engine's
+ *   4 MiB, so a row the import would refuse at every pass is refused here,
+ *   at the backup and at the restore.
+ * Every other value, JSON that does not parse included, throws this
+ * reader's one text, which is never an app's: the restore and the backup
+ * say their own.
+ */
+export function readConversionOutputRow(
+	key: string,
+	value: string
+): ConversionOutputRow {
+	const invalid = (): never => {
+		throw Error('Invalid conversion output row');
+	};
+	if (typeof value !== 'string' || value.length > MAX_OUTPUT_ROW) invalid();
+	const named =
+		typeof key === 'string' && key.startsWith(conversionOutputPrefix)
+			? /^([a-f0-9]{64})\/([a-f0-9]{64})$/.exec(
+					key.slice(conversionOutputPrefix.length)
+				)
+			: null;
+	if (!named) return invalid();
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(value);
+	} catch {
+		return invalid();
+	}
+	try {
+		return outputRow(parsed, named[1], named[2]);
+	} catch {
+		return invalid();
+	}
+}
+
+/** Even-length lowercase hex, of `bytes` bytes when given. */
+const isHex = (v: unknown, bytes?: number): v is string =>
+	typeof v === 'string' &&
+	/^(?:[0-9a-f]{2})*$/.test(v) &&
+	(bytes === undefined || v.length === 2 * bytes);
+/** An object of exactly `fields`, and no array. */
+const exactly = (
+	v: unknown,
+	fields: readonly string[]
+): v is Record<string, unknown> =>
+	!!v &&
+	typeof v === 'object' &&
+	!Array.isArray(v) &&
+	Object.keys(v).length === fields.length &&
+	fields.every((f) => Object.prototype.hasOwnProperty.call(v, f));
+/** An output index of a transaction. */
+const isIndex = (v: unknown): v is number =>
+	Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= 0xffffffff;
+/** A key record as the opening locator's payout is read (M4). */
+const keyRecordOf = (v: unknown): tapgarden.KeyRecord => {
+	if (
+		!exactly(v, ['pubKey', 'family', 'index']) ||
+		typeof v.pubKey !== 'string' ||
+		!/^0[23][0-9a-f]{64}$/.test(v.pubKey) ||
+		v.family !== 212 ||
+		!Number.isSafeInteger(v.index) ||
+		(v.index as number) < 0 ||
+		(v.index as number) >= 0x80000000
+	)
+		throw Error('key');
+	const record = v as unknown as tapgarden.KeyRecord;
+	ownedScript(record);
+	return record;
+};
+
+/** The row's checks after its parse: any throw is the reader's text. */
+const outputRow = (
+	row: unknown,
+	channelId: string,
+	finalDigest: string
+): ConversionOutputRow => {
+	if (
+		!exactly(row, OUTPUT_FIELDS) ||
+		row.version !== 1 ||
+		(row.kind !== 'withdrawal' && row.kind !== 'change') ||
+		row.channelId !== channelId ||
+		row.finalDigest !== finalDigest ||
+		!isHex(row.attempt, 32) ||
+		!isHex(row.candidate) ||
+		!Number.isSafeInteger(row.minimumDepth) ||
+		(row.minimumDepth as number) < 1 ||
+		!Array.isArray(row.inputs) ||
+		!Array.isArray(row.expected) ||
+		!row.expected.length ||
+		!Array.isArray(row.files)
+	)
+		throw Error('row');
+	// The candidate, as the witness-less transaction it is.
+	const bytes = Buffer.from(row.candidate, 'hex');
+	const candidate = proof.decodeTx(bytes);
+	if (!proof.encodeTx(candidate, false).equals(bytes)) throw Error('witness');
+	const spent = new Set(
+		candidate.txIn.map((i) =>
+			point(i.prevOut as { hash: Buffer; index: number })
+		)
+	);
+	// M5: the parent and every input anchor are the candidate's own inputs.
+	const parent = row.parent;
+	if (
+		!exactly(parent, ['txid', 'outputIndex']) ||
+		!isHex(parent.txid, 32) ||
+		!isIndex(parent.outputIndex) ||
+		!spent.has(parent.txid + ':' + parent.outputIndex)
+	)
+		throw Error('parent');
+	if (row.kind === 'withdrawal' && row.inputs.length) throw Error('inputs');
+	const inputs = new Set<string>();
+	for (const input of row.inputs as unknown[]) {
+		if (
+			!exactly(input, ['anchorOutPoint', 'assetId', 'scriptKey']) ||
+			typeof input.anchorOutPoint !== 'string' ||
+			!/^[a-f0-9]{64}:(0|[1-9][0-9]{0,9})$/.test(input.anchorOutPoint) ||
+			Number(input.anchorOutPoint.slice(65)) > 0xffffffff ||
+			!spent.has(input.anchorOutPoint) ||
+			!isHex(input.assetId, 32) ||
+			!isHex(input.scriptKey, 33)
+		)
+			throw Error('input');
+		const id =
+			input.anchorOutPoint + ' ' + input.assetId + ' ' + input.scriptKey;
+		if (inputs.has(id)) throw Error('input twice');
+		inputs.add(id);
+	}
+	// M4: the entries are exactly the row's own keys.
+	const script = hex(ownedScript(keyRecordOf(row.script)));
+	const internal = hex(tapgarden.keyFromRecord(keyRecordOf(row.anchor)).pubKey);
+	const entries = new Map<string, number>();
+	let output: number | undefined;
+	for (const e of row.expected as unknown[]) {
+		const fields = ['outputIndex', 'assetId', 'amount', 'script', 'internal'];
+		if (
+			!(exactly(e, fields) || exactly(e, [...fields, 'group'])) ||
+			!isIndex(e.outputIndex) ||
+			!isHex(e.assetId, 32) ||
+			typeof e.amount !== 'string' ||
+			!/^[1-9][0-9]*$/.test(e.amount) ||
+			e.script !== script ||
+			e.internal !== internal ||
+			('group' in e && !isHex(e.group, 33))
+		)
+			throw Error('entry');
+		// S5: every entry of a row is at one output, each issuance once.
+		if (output !== undefined && e.outputIndex !== output)
+			throw Error('outputs');
+		output = e.outputIndex;
+		const at = e.outputIndex + '/' + e.assetId;
+		if (entries.has(at)) throw Error('entry twice');
+		entries.set(at, 0);
+	}
+	// S5: each file's last proof at an entry's output and issuance, anchored
+	// in the candidate; exactly one per entry; at most the engine's bound.
+	let total = 0;
+	for (const f of row.files as unknown[]) {
+		if (!isHex(f) || !f.length) throw Error('file');
+		const raw = Buffer.from(f, 'hex');
+		total += raw.length;
+		const tip = proof.fileLastProof(proof.decodeFile(raw));
+		const at =
+			tip.inclusionProof.outputIndex + '/' + hex(asset.assetId(tip.asset));
+		const seen = entries.get(at);
+		if (
+			seen === undefined ||
+			!proof.encodeTx(tip.anchorTx, false).equals(bytes)
+		)
+			throw Error('file');
+		entries.set(at, seen + 1);
+	}
+	if (
+		total > MAX_CONVERSION_PROOFS ||
+		[...entries.values()].some((n) => n !== 1)
+	)
+		throw Error('files');
+	return row as unknown as ConversionOutputRow;
+};
+
 /** A record of the opening, refused when this device holds none. */
 function recorded<T>(value: T | undefined): T {
 	if (value === undefined) throw Error('Missing original asset channel record');
@@ -348,6 +585,27 @@ export function conversionRecoveryLocators(
 		});
 	}
 	return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+/**
+ * The owned output rows a backup projects (#2151 T7b, contract v1.2
+ * section 2): the era module's projection of each giver conversion's own
+ * outputs, keyed by channel and final digest, sorted by key. The backup
+ * writes them after the era locators.
+ */
+export function conversionOutputRows(
+	tx: lightning.LightningStoreTransaction
+): { key: string; value: string }[] {
+	// Read inside this transaction and used only in it, as the locators'.
+	return conversionOutputs(
+		(key) => tx.get(key),
+		(prefix) => tx.keys(prefix)
+	)
+		.map((row) => ({
+			key: conversionOutputPrefix + row.channelId + '/' + row.finalDigest,
+			value: JSON.stringify(row)
+		}))
+		.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 
 /**

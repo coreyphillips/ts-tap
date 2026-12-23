@@ -2798,11 +2798,17 @@ export class AssetLightningService {
 		// takes the wallet lock per marker, which this pass must not wait on.
 		// The late settle (T4b3) is chained after it, over the channels the
 		// listing holds, and is not awaited either: its chain reads can wait.
+		// The restored import (T7b) is chained after the settle, as the
+		// settle is after the reverts: a restored primary's engine never asks
+		// confirm again for a conversion it recorded, so this pass, at node-up
+		// and at each block, is what brings its owned outputs home.
 		const conversions = this.options.conversions;
 		if (conversions) {
 			const reverting = conversions.revertPass();
 			const held = this.conversionHolds();
-			void reverting.then(() => conversions.settlePass(held));
+			void reverting
+				.then(() => conversions.settlePass(held))
+				.then(() => conversions.importPass());
 		}
 		this.seedRecovery();
 		this.payments.reconcileReservations();

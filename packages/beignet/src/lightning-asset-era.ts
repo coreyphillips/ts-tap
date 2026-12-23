@@ -1,10 +1,20 @@
 import { Transaction } from 'bitcoinjs-lib';
-import { encoding, type lightning } from 'ts-tap';
+import { asset, encoding, proof, type lightning, type tapgarden } from 'ts-tap';
 import type {
 	ConversionBinding,
 	ExitEvidencePart,
 	SeedParts
 } from './lightning-conversion-exits';
+import {
+	candidateSerials,
+	changeEntries,
+	fundedUnits,
+	ownedKeys,
+	withdrawalEntries,
+	type ConversionOutputRow,
+	type OwnedEntry
+} from './lightning-conversion-owned';
+import type { ConversionParentPart } from './lightning-conversion-plan';
 import {
 	storedConversionLocal,
 	type ConversionProposal
@@ -25,6 +35,7 @@ import {
 } from './lightning-dual-conversion-store';
 import type { FinalOpeningFunding } from './lightning-dual-funding';
 import {
+	fundingFiles,
 	hex,
 	unbytes,
 	unpack,
@@ -1255,6 +1266,190 @@ export const conversionRoots = (
 		});
 	}
 	return { roots, unread };
+};
+
+/**
+ * A giver's owned conversion outputs as the backup projects them (#2151
+ * T7b, contract v1.2 section 2 and S6, N1), one row per conversion that
+ * gave this side an output of its own: to bitcoin the withdrawal, to an
+ * asset the change. Confirm imports those outputs from the conversion's
+ * parts, which no backup carries, so a restored primary brings them home
+ * only from these rows.
+ *
+ * Which records: a root of `conversionRoots` (live, with a final digest,
+ * from `retained` on in both directions) whose role is `giver`, read by its
+ * own fields only, so a taker's record is never read past its role. Held,
+ * stuck, reverted, cancelled and late-settled records are included: none
+ * of these removes a part, and each candidate can still confirm until the
+ * restored import's ending rule says it cannot.
+ *
+ * The parts must read, through this read-only view of the backup's own
+ * transaction (the conversion store's readers, with the checks of the
+ * shared part reader: the terms by their digest, a pair of two, `final`'s
+ * two authorizations and the plan's reader), else "Incomplete dual funding
+ * recovery evidence": a backup never silently drops a giver's conversion.
+ * To bitcoin that is the plan, the terms, `paired`, `binding`, `final`,
+ * `parent` and `exits`; to an asset the plan, the terms, `paired`,
+ * `binding` and `final`, never `exits`, which the change does not read.
+ * A record whose parts read and give no owned entry (to an asset with no
+ * change) gives no row. The entries come from the builder confirm's file
+ * checks use, and the files are those at the owned output only: to an
+ * asset the funding output's files stay out.
+ */
+export const conversionOutputs = (
+	rows: EraRows,
+	keys: EraKeys
+): ConversionOutputRow[] => {
+	const out: ConversionOutputRow[] = [];
+	for (const { record } of conversionRoots(rows, keys).roots) {
+		if (record.role !== 'giver') continue;
+		const row = ownedOutput(rows, record);
+		if (row) out.push(row);
+	}
+	return out;
+};
+
+/**
+ * One giver record's row, or none without an owned entry. A part that does
+ * not read refuses with the opening's evidence text; a storage error is
+ * thrown as it is, since it is no part's content.
+ */
+const ownedOutput = (
+	rows: EraRows,
+	record: ConversionAttemptRecord
+): ConversionOutputRow | undefined => {
+	const { read, skipped } = reading(rows);
+	const got = skipped(() => ({ row: ownedRow(getOnly(read), record) }));
+	if (!got) throw Error('Incomplete dual funding recovery evidence');
+	return got.row;
+};
+const ownedRow = (
+	tx: lightning.LightningStoreTransaction,
+	record: ConversionAttemptRecord
+): ConversionOutputRow | undefined => {
+	const attempt = record.attempt;
+	const toAsset = record.direction === 'to-asset';
+	const part = (name: Parameters<typeof conversionPartKey>[1]): string => {
+		const raw = tx.get(conversionPartKey(attempt, name));
+		if (raw === undefined) throw Error('missing');
+		return raw;
+	};
+	const raw = tx.get(conversionTermsKey(attempt));
+	if (
+		raw === undefined ||
+		conversionTermsDigest(raw).toString('hex') !== record.termsDigest
+	)
+		throw Error('terms');
+	const terms = JSON.parse(raw) as IAssetConversionTerms;
+	const pair = unpack<string[]>(unbytes(part('paired'))).map((p) =>
+		unpack<ConversionProposal>(unbytes(p))
+	);
+	if (pair.length !== 2) throw Error('pair');
+	const final = readConversionFinal(part('final'));
+	if (
+		!Array.isArray(final.authorizations) ||
+		final.authorizations.length !== 2 ||
+		!final.authorizations.every(
+			(a) => typeof a === 'string' && /^[0-9a-f]{64}$/.test(a)
+		)
+	)
+		throw Error('authorizations');
+	const local = storedConversionLocal(tx, attempt);
+	const binding = unpack<ConversionBinding>(unbytes(part('binding')));
+	const candidate = proof.decodeTx(unbytes(final.transaction));
+	let entries: OwnedEntry[];
+	let files: string[];
+	let script: tapgarden.KeyRecord;
+	let anchor: tapgarden.KeyRecord;
+	if (!toAsset) {
+		const parent = readConversionJson<ConversionParentPart>(part('parent'));
+		const exits = readConversionJson<IAssetConversionExitReceipt>(
+			part('exits')
+		);
+		if (!Array.isArray(exits.withdrawals)) throw Error('withdrawals');
+		script = local.withdrawalScript!;
+		anchor = local.withdrawalAnchor!;
+		({ entries, files } = withdrawalEntries(
+			ownedKeys(script, anchor),
+			parent.fundingProofs,
+			exits.withdrawals
+		));
+	} else {
+		// As confirm reads the candidate's outputs: the giver's change at its
+		// serial's place, and the bundle the attempt's own.
+		const serials = candidateSerials(pair);
+		if (
+			serials.length !== candidate.txOut.length ||
+			serials.indexOf(2n) !== final.fundingIndex
+		)
+			throw Error('outputs');
+		const given = pair.find((p) => p.role === 'giver');
+		if (!given) throw Error('giver');
+		const change = given.outputs.find((o) => o.role === 'asset-change');
+		if (!change) return undefined;
+		entries = changeEntries(
+			given,
+			fundedUnits(terms),
+			serials.indexOf(BigInt(change.serial))
+		);
+		if (!entries.length) return undefined;
+		script = local.changeScript!;
+		anchor = local.changeAnchor!;
+		const bundle = fundingFiles(unbytes(final.proofs));
+		if (bundle.id !== attempt) throw Error('bundle');
+		// Only the files at the change's output and issuances: the funding
+		// output's files are the joint funding's, which no row imports.
+		const owned = new Set(entries.map((e) => e.outputIndex + '/' + e.assetId));
+		files = [
+			...new Set(
+				bundle.files
+					.filter((f) => {
+						const tip = proof.fileLastProof(f);
+						return owned.has(
+							tip.inclusionProof.outputIndex +
+								'/' +
+								hex(asset.assetId(tip.asset))
+						);
+					})
+					.map((f) => hex(proof.encodeFile(f)))
+			)
+		];
+	}
+	if (!entries.length) return undefined;
+	const keyOf = (k: tapgarden.KeyRecord): tapgarden.KeyRecord => ({
+		pubKey: k.pubKey,
+		family: k.family,
+		index: k.index
+	});
+	return {
+		version: 1,
+		kind: toAsset ? 'change' : 'withdrawal',
+		channelId: record.channelId,
+		attempt,
+		finalDigest: record.finalDigest!,
+		candidate: hex(proof.encodeTx(candidate, false)),
+		minimumDepth: binding.minimumDepth,
+		parent: {
+			txid: record.parent.txid,
+			outputIndex: record.parent.outputIndex
+		},
+		inputs: local.selected.map((r) => ({
+			anchorOutPoint: r.anchorOutPoint,
+			assetId: r.assetId,
+			scriptKey: r.scriptKey
+		})),
+		script: keyOf(script),
+		anchor: keyOf(anchor),
+		expected: entries.map((e) => ({
+			outputIndex: e.outputIndex,
+			assetId: e.assetId,
+			amount: String(e.amount),
+			script: e.script,
+			internal: e.internal,
+			...(e.group !== undefined && { group: e.group })
+		})),
+		files
+	};
 };
 
 /**

@@ -9,6 +9,28 @@ published yet; both packages are at 0.0.1 and marked private.
   asset channel, which pays each holder its own units and each side its
   bitcoin with no funding output left (`prepareChannelClose`,
   `completeChannelClose`). Nothing uses it yet.
+- Asset Lightning, conversion splice (beignet#2151): a primary's backup
+  carries its owned conversion outputs, and a restored primary brings them
+  home. A conversion's giver, always a primary, backs up one row for each
+  conversion it gave, under
+  `tap/recovery/v1/conversion-output/<channelId>/<finalDigest>`, from the
+  conversion's final digest on: its withdrawal to bitcoin or its change to
+  an asset, with their proof files. A restored host's `resume()` imports
+  those outputs into the asset wallet once the candidate is buried at the
+  larger of its depth and six blocks, taking the inputs the conversion
+  spent out of the balance where the asset wallet's records are behind,
+  and adding nothing where they are intact. New refusals: "the backup holds
+  an invalid conversion output row" and "the backup holds a conversion
+  output of no channel" at the restore and the backup, and, said to
+  `onError`, "Restored conversion output differs from its candidate",
+  "Restored conversion output differs from the asset store" and
+  "Unreadable restored conversion import". A version 2 backup with era
+  rows only restores as before. A primary's store whose only conversion is
+  one it gave to bitcoin now backs up as version 2, so its restore needs
+  `assetConversion`, and an earlier build refuses it ("this is not a
+  backup of asset channels"). Apps still wait: a restored wallet's
+  conversion reservations stay reserved (#229), and the regtest gate has
+  not run.
 - Asset Lightning, conversion splice (beignet#2151): a wallet restored from
   a backup claims a converted channel's force-close outputs. The backup
   carries one row for each asset era of a converted channel, under

@@ -37,6 +37,7 @@ import {
 	fundingPsbt,
 	fundingScope
 } from './lightning-conversion-funding';
+import { importConversionOutputs } from './lightning-conversion-import';
 import {
 	confirmConversionLock,
 	retractConversionLock,
@@ -377,6 +378,10 @@ export class DualConversionHost {
 	private settling: Promise<void> | undefined;
 	/** What the settle pass said in this process, by row and kind. */
 	private readonly settleSaid = new Set<string>();
+	/** The restored import running (#2151 T7b): one at a time in the process. */
+	private importing: Promise<void> | undefined;
+	/** What the restored import said in this process, by row and kind. */
+	private readonly importSaid = new Set<string>();
 
 	constructor(
 		private readonly store: lightning.LightningStore,
@@ -1460,6 +1465,35 @@ export class DualConversionHost {
 				this.settling = undefined;
 			});
 		this.settling = run;
+		return run;
+	}
+
+	/**
+	 * The restored import (#2151 T7b, contract v1.2 section 4) of the owned
+	 * conversion outputs a backup gave this store, as `resume()` asks it
+	 * after the late settle: each row's withdrawal or change brought home
+	 * once its candidate is buried, by this host's own chain reads, the
+	 * asset store written under the wallet lock, one row at a time. A
+	 * restored primary's engine never asks confirm again for a conversion it
+	 * recorded confirmed before the loss, so nothing else brings those
+	 * outputs home. One pass at a time in the process: a call while one runs
+	 * starts none and returns that one. Never rejects, and does nothing with
+	 * no wallet attached, or off regtest, where no conversion runs. A detach
+	 * stops it between rows. Only a restored store holds such rows: the
+	 * original device projects them at each backup and writes none.
+	 */
+	importPass(): Promise<void> {
+		if (this.importing) return this.importing;
+		const wallet = this.wallet;
+		if (!wallet || wallet.network !== 'regtest') return Promise.resolve();
+		const session = this.session;
+		const io = this.passIo(wallet, this.importSaid);
+		const run = importConversionOutputs(io, () => this.session === session)
+			.catch((error: unknown) => io.once('import', error))
+			.finally(() => {
+				this.importing = undefined;
+			});
+		this.importing = run;
 		return run;
 	}
 
