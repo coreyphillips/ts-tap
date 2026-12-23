@@ -1099,6 +1099,30 @@ export const seedMismatched = (rows: EraRows, era: ConversionEra): boolean =>
 	rows(MISMATCHED + era.finalDigest) !== undefined;
 
 /**
+ * Whether an era row names a tombstone (#2151 T7c, the prune's leaf rule):
+ * its channel's `era/` head as its attempt or its previous one, which the
+ * stuck era and the revert read by attempt, or a seed mismatch row at its
+ * final digest. A head that does not read names it: its attempt cannot be
+ * told.
+ */
+export const eraNames = (
+	rows: EraRows,
+	record: Pick<ConversionAttemptRecord, 'attempt' | 'channelId' | 'finalDigest'>
+): boolean => {
+	if (record.finalDigest && rows(MISMATCHED + record.finalDigest) !== undefined)
+		return true;
+	try {
+		const head = readConversionEra(getOnly(rows), record.channelId);
+		return (
+			head?.attempt === record.attempt ||
+			head?.previous?.attempt === record.attempt
+		);
+	} catch {
+		return true;
+	}
+};
+
+/**
  * Keeps a conversion era's seed mismatch (#2151 T5b3), keyed by the era's
  * final digest and holding the engine's digest and the host's: a refused
  * round is never secured, so no ledger keeps it, and every later round of

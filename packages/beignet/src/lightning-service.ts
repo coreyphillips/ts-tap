@@ -2843,7 +2843,17 @@ export class AssetLightningService {
 				.then(() => conversions.importPass());
 		}
 		this.seedRecovery();
-		this.payments.reconcileReservations();
+		try {
+			this.payments.reconcileReservations();
+		} finally {
+			// The conversion's prune (#2151 T7c), right after the book's own
+			// prune of this resume, which its use rows follow: not chained
+			// after the passes, so a hung settle never holds it. A stored
+			// book quote that does not parse throws above, and the prune then
+			// keeps only the use rows. It is synchronous and never throws, so
+			// resume()'s own rejection is unchanged.
+			void conversions?.prunePass();
+		}
 		try {
 			this.settlePayments();
 		} catch (error) {
