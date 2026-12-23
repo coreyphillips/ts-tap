@@ -7,6 +7,7 @@ import {
 	DEFAULT_CONVERSION_MARGIN_PER_KW,
 	DualConversionHost
 } from './lightning-dual-conversion';
+import { DualCloseHost } from './lightning-dual-close';
 import { DualFundingWallet } from './lightning-dual-funding';
 import type {
 	AssetConversionPolicy,
@@ -307,6 +308,27 @@ export const createAssetLightningHost = <F = unknown>(
 	const conversions =
 		conversion &&
 		new DualConversionHost(options.store, conversion, options.onError);
+	const closing = dualPolicy?.assetClose;
+	if (closing !== undefined && typeof closing !== 'boolean')
+		refuse(
+			BeignetLightningErrorCode.Invalid,
+			'dualFunding.assetClose must be a boolean'
+		);
+	// The engine names the close as declared until its surfaces do: no other
+	// opt-in reads what is only declared.
+	const named = engineApi();
+	if (
+		closing &&
+		(!dualPolicy?.assetSpliceRecovery ||
+			![...(named?.declared ?? []), ...(named?.surfaces ?? [])].includes(
+				'assetClose:v1'
+			))
+	)
+		refuse(
+			BeignetLightningErrorCode.Unsupported,
+			'The cooperative close of an asset channel requires assetSpliceRecovery and an engine that names assetClose:v1'
+		);
+	const closes = closing ? new DualCloseHost(options.store) : undefined;
 	if (dualPolicy) openingScripts();
 	if (
 		dualPolicy &&
@@ -423,6 +445,34 @@ export const createAssetLightningHost = <F = unknown>(
 						revertConversionFunding: (
 							...args: Parameters<DualConversionHost['revertConversionFunding']>
 						): Promise<void> => conversions.revertConversionFunding(...args)
+					}),
+					// All six of the engine's close members, or none (#202 TC3).
+					// Not through running(): the engine asks for a retain, a
+					// confirm and an abandon before the service starts, and
+					// each answers from the store as far as it can.
+					...(closes && {
+						assetCloseVersion: 1 as const,
+						proposeClose: (
+							...args: Parameters<DualCloseHost['proposeClose']>
+						): ReturnType<DualCloseHost['proposeClose']> =>
+							closes.proposeClose(...args),
+						describeClose: (
+							...args: Parameters<DualCloseHost['describeClose']>
+						): ReturnType<DualCloseHost['describeClose']> =>
+							closes.describeClose(...args),
+						prepareClose: (
+							...args: Parameters<DualCloseHost['prepareClose']>
+						): ReturnType<DualCloseHost['prepareClose']> =>
+							closes.prepareClose(...args),
+						retainClose: (
+							...args: Parameters<DualCloseHost['retainClose']>
+						): Promise<void> => closes.retainClose(...args),
+						confirmClose: (
+							...args: Parameters<DualCloseHost['confirmClose']>
+						): Promise<void> => closes.confirmClose(...args),
+						abandonClose: (
+							...args: Parameters<DualCloseHost['abandonClose']>
+						): Promise<void> => closes.abandonClose(...args)
 					})
 				}),
 				...(dualPolicy.selectSplice
@@ -697,7 +747,8 @@ export const createAssetLightningHost = <F = unknown>(
 					assumeNegotiatedChannelConfig,
 					profilePayments: declared,
 					// After the start options: only the opt-in gives one.
-					conversions
+					conversions,
+					closes
 				},
 				() => {
 					if (service === started) {
@@ -705,6 +756,7 @@ export const createAssetLightningHost = <F = unknown>(
 						dual?.close();
 						dual = undefined;
 						conversions?.detach();
+						closes?.detach();
 						price = undefined;
 						primary = false;
 						primaryPolicy = undefined;
@@ -730,6 +782,14 @@ export const createAssetLightningHost = <F = unknown>(
 						groupProofResolver: startOptions.groupProofResolver
 					})
 				});
+			// After the service: it noted where recovery stands, and an import
+			// can write from here on.
+			closes?.attach(adapter, {
+				fetchProvenance: startOptions.fetchProvenance,
+				...(startOptions.groupProofResolver && {
+					groupProofResolver: startOptions.groupProofResolver
+				})
+			});
 			price = pricing;
 			primary = startOptions.forwarding === true;
 			primaryPolicy = policy;

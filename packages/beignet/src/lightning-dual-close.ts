@@ -1,5 +1,12 @@
 import * as ecc from '@bitcoinerlab/secp256k1';
-import { lightning, proof, tapchannel, tapgarden } from 'ts-tap';
+import { lightning, proof, tapchannel, TapError, tapgarden } from 'ts-tap';
+import { HELD, spliceEra } from './lightning-asset-era';
+import type { AssetCloseRefusal } from './lightning-channel';
+import {
+	importClose,
+	keptClose,
+	type ConfirmedClose
+} from './lightning-close-import';
 import {
 	checkCloseFacts,
 	closeLayout,
@@ -19,7 +26,9 @@ import {
 	keepClosePart,
 	readCloseAttempt,
 	readCloseKeys,
+	requireCloseStart,
 	requireLiveClose,
+	requireNoImport,
 	retainCloseAttempt,
 	startCloseAttempt,
 	type CloseAt,
@@ -68,6 +77,11 @@ interface CloseCall {
 	/** The attempt's row as this context gives it. */
 	row: CloseAttempt;
 }
+/** One start of the service: another start is another object, of the same wallet too. */
+interface Attached {
+	wallet: AssetLightningWallet;
+	verification: ConversionVerification;
+}
 interface PreparedClose extends CloseLayout {
 	keys: CloseKeys;
 	parent: CloseParent;
@@ -75,6 +89,12 @@ interface PreparedClose extends CloseLayout {
 	/** The internal key of this side's own taproot output, when it has one. */
 	plainKey?: Buffer;
 }
+
+const refuseRestored = (): never =>
+	refuse(
+		BeignetLightningErrorCode.Recovery,
+		'A restored payout wallet cannot close a channel cooperatively'
+	);
 
 const isId = (value: unknown, length = 32): boolean =>
 	typeof value === 'string' &&
@@ -161,7 +181,7 @@ const copyBitcoin = (b: IAssetCloseBitcoin): IAssetCloseBitcoin => ({
  * before anything is signed. No transaction exists yet: the wallet is asked
  * about one made of this script alone.
  */
-function ownTaprootKey(
+export function ownTaprootKey(
 	wallet: AssetLightningWallet,
 	script: Buffer,
 	value: bigint
@@ -181,6 +201,19 @@ function ownTaprootKey(
 		throw Error('This close pays a taproot address this wallet has no key for');
 	return buffer(key);
 }
+
+/** A close this wallet refuses before the engine is asked, in the form of the overlay provider's refusals. */
+export const closeRefusal = (
+	channelId: string,
+	reason: AssetCloseRefusal,
+	permanent: boolean,
+	text: string,
+	cause?: unknown
+): TapError =>
+	new TapError(BeignetLightningErrorCode.Close, text, {
+		...(cause !== undefined && { cause }),
+		details: { reason, permanent, channelId }
+	});
 
 /** A side's asset signatures, and the internal key of its own taproot output. */
 interface CloseAuthorization {
@@ -220,11 +253,17 @@ function readAuthorization(raw: Buffer): {
  * this host's half (#202 TC2): it agrees a close with the peer's host, signs
  * this side's shares of the joint asset funding, and keeps the proofs of
  * this side's outputs before the engine signs. `retainClose` and
- * `abandonClose` answer from the store alone, before a start too.
+ * `abandonClose` answer from the store alone, before a start too. Once the
+ * close is deep enough `confirmClose` brings this side's units home (TC3).
  */
 export class DualCloseHost {
-	private wallet: AssetLightningWallet | undefined;
-	private verification: ConversionVerification | undefined;
+	private attached: Attached | undefined;
+	/** The import under way of each channel. */
+	private readonly imports = new Map<
+		string,
+		{ attached: Attached; close: string; done: Promise<void> }
+	>();
+	private onImported: ((channelId: string) => void) | undefined;
 
 	constructor(private readonly store: lightning.LightningStore) {}
 
@@ -232,12 +271,38 @@ export class DualCloseHost {
 		wallet: AssetLightningWallet,
 		verification: ConversionVerification
 	): void {
-		this.wallet = wallet;
-		this.verification = verification;
+		this.attached = { wallet, verification };
 	}
 	detach(): void {
-		this.wallet = undefined;
-		this.verification = undefined;
+		this.attached = undefined;
+	}
+	/** Who is told of each import, once its row is written. Told nothing it can change. */
+	imported(told: (channelId: string) => void): void {
+		this.onImported = told;
+	}
+
+	/**
+	 * Refuses a close this host would always turn down, from the store alone:
+	 * the service asks before the engine does, which would otherwise tell the
+	 * peer and leave the channel closing with no close to agree.
+	 */
+	canClose(channelId: string): void {
+		this.store.transaction((tx) => {
+			// Every read in this one transaction, the shared ones too.
+			const store = {
+				transaction: <T>(run: (at: typeof tx) => T): T => run(tx)
+			};
+			if (restoredStore(store)) refuseRestored();
+			try {
+				spliceEra(store, channelId);
+				requireNoImport(tx, channelId);
+				requireCloseStart(tx, channelId);
+			} catch (error) {
+				const text = error instanceof Error ? error.message : String(error);
+				// Only a hold ends: the engine reconciles it.
+				throw closeRefusal(channelId, 'state', text !== HELD, text, error);
+			}
+		});
 	}
 
 	/** This side's keys for its asset output. A repeat of an attempt gives the same bytes. */
@@ -255,6 +320,7 @@ export class DualCloseHost {
 			// live one.
 			checkClose(store, call);
 			store.transaction((tx) => {
+				requireNoImport(tx, call.at.channelId);
 				const kept = readCloseAttempt(tx, call.at.channelId, call.at.attempt);
 				if (!kept) return startCloseAttempt(tx, call.at, call.row);
 				sameAttempt(kept, call);
@@ -340,6 +406,68 @@ export class DualCloseHost {
 		);
 	}
 
+	/**
+	 * The close is on chain, 6 deep: this side's units come into the wallet
+	 * as its own. A close already imported resolves from the store alone,
+	 * before a start too. A throw is asked again at the next block, so one
+	 * run a channel is enough: the same receipt again joins it, and one a
+	 * stopped wallet left waiting for the chain holds up nobody.
+	 */
+	async confirmClose(
+		receipt: IAssetCloseReceipt & { transaction: Buffer }
+	): Promise<void> {
+		const { store } = this;
+		const at = closeAt(receipt);
+		const { finalDigest, txid } = receipt;
+		if (
+			!isId(finalDigest) ||
+			!isId(txid) ||
+			!Buffer.isBuffer(receipt.transaction)
+		)
+			throw Error('Invalid asset close receipt');
+		const transaction = buffer(receipt.transaction);
+		const close: ConfirmedClose = { at, finalDigest, txid, transaction };
+		const name = [at.attempt, at.peer, finalDigest, txid, hex(transaction)];
+		for (;;) {
+			const kept = keptClose(store, close);
+			if (!kept) return;
+			const attached = this.started();
+			const running = this.imports.get(at.channelId);
+			if (running?.attached === attached) {
+				if (running.close === name.join()) return running.done;
+				await running.done.catch(() => undefined);
+				continue;
+			}
+			const run = {
+				attached,
+				close: name.join(),
+				done: importClose({
+					wallet: attached.wallet,
+					store,
+					close,
+					kept,
+					attached: () => this.attached === attached
+				})
+					.then((wrote) => {
+						if (wrote) this.tellImported(at.channelId);
+					})
+					.finally(() => {
+						if (this.imports.get(at.channelId) === run)
+							this.imports.delete(at.channelId);
+					})
+			};
+			this.imports.set(at.channelId, run);
+			return run.done;
+		}
+	}
+	private tellImported(channelId: string): void {
+		try {
+			this.onImported?.(channelId);
+		} catch {
+			// The import stands whatever its listener does.
+		}
+	}
+
 	/** Drops an attempt that ended, before the first await. A retained one stays whole. */
 	async abandonClose(
 		ctx: Pick<IAssetCloseReceipt, 'channelId' | 'peer' | 'attempt'>,
@@ -349,25 +477,23 @@ export class DualCloseHost {
 		this.store.transaction((tx) => abandonCloseAttempt(tx, at));
 	}
 
-	/** The started wallet, on regtest, of a store that is no restored one. */
-	private ready(): {
-		wallet: AssetLightningWallet;
-		verification: ConversionVerification;
-	} {
-		const { wallet, verification } = this;
-		if (!wallet || !verification)
+	/** The started wallet, on regtest. */
+	private started(): Attached {
+		const { attached } = this;
+		if (!attached)
 			return refuse(
 				BeignetLightningErrorCode.NotReady,
 				'asset channels have not started on this wallet'
 			);
-		if (wallet.network !== 'regtest')
+		if (attached.wallet.network !== 'regtest')
 			throw Error('An asset channel closes cooperatively on regtest only');
-		if (restoredStore(this.store))
-			refuse(
-				BeignetLightningErrorCode.Recovery,
-				'A restored payout wallet cannot close a channel cooperatively'
-			);
-		return { wallet, verification };
+		return attached;
+	}
+	/** The started wallet, of a store that is no restored one. */
+	private ready(): Attached {
+		const attached = this.started();
+		if (restoredStore(this.store)) refuseRestored();
+		return attached;
 	}
 
 	/** Kept as soon as they are made, so attempts that end meanwhile cost no more keys. */

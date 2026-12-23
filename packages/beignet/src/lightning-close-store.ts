@@ -47,6 +47,17 @@ export interface CloseFinal {
 	/** This side's outputs only, one per issuance, `file` its history in base64. */
 	receipts: { outputIndex: number; assetId: string; file: string }[];
 }
+/** The close of a channel this wallet imported: the only one there will be. */
+export interface CloseImport {
+	version: 1;
+	peer: string;
+	attempt: string;
+	finalDigest: string;
+	/** Display order. */
+	txid: string;
+	blockHash: string;
+	blockHeight: number;
+}
 /** The attempt a row or a part belongs to. */
 export interface CloseAt {
 	channelId: string;
@@ -65,6 +76,9 @@ const partsOf = (attempt: string): string =>
 	closeNamespace + 'part/' + attempt + '/';
 export const closePartKey = (attempt: string, part: ClosePart): string =>
 	partsOf(attempt) + part;
+const imports = closeNamespace + 'import/';
+export const closeImportKey = (channelId: string): string =>
+	imports + channelId;
 
 type Tx = lightning.LightningStoreTransaction;
 
@@ -149,6 +163,30 @@ export const readCloseAttempt = (
 					isHex(row.retained.txid, 32)))
 	);
 
+export const readCloseImport = (
+	tx: Tx,
+	channelId: string
+): CloseImport | undefined =>
+	readRow<CloseImport>(
+		tx.get(closeImportKey(channelId)),
+		(row) =>
+			isHex(row.peer, 33) &&
+			isHex(row.attempt, 32) &&
+			isHex(row.finalDigest, 32) &&
+			isHex(row.txid, 32) &&
+			isHex(row.blockHash, 32) &&
+			isIndex(row.blockHeight)
+	);
+/** The channels with an imported close, by ID: what a listing asks. */
+export const importedChannels = (
+	store: lightning.LightningStore
+): ReadonlySet<string> =>
+	new Set(
+		store.transaction((tx) =>
+			tx.keys(imports).map((key) => key.slice(imports.length))
+		)
+	);
+
 /** A part `once` kept as bytes: this side's consent or its authorization. */
 export const closeBytes = (raw: string): Buffer =>
 	isBase64(raw) ? unbytes(raw) : unreadable();
@@ -206,6 +244,34 @@ const removeAttempt = (tx: Tx, channelId: string, attempt: string): void => {
 	tx.remove(closeAttemptKey(channelId, attempt));
 };
 
+/** The channel's attempts, by whether each is retained. */
+function closeAttempts(
+	tx: Tx,
+	channelId: string
+): Record<'live' | 'retained', string[]> {
+	const prefix = attemptsOf(channelId);
+	const found = { live: [] as string[], retained: [] as string[] };
+	for (const key of tx.keys(prefix)) {
+		const attempt = key.slice(prefix.length);
+		const row = readCloseAttempt(tx, channelId, attempt)!;
+		found[row.retained ? 'retained' : 'live'].push(attempt);
+	}
+	return found;
+}
+
+/** A channel closes once: with a close imported, no other is proposed. */
+export function requireNoImport(tx: Tx, channelId: string): void {
+	if (readCloseImport(tx, channelId))
+		throw Error('A close of this channel was already imported');
+}
+/** Whether a new attempt could start, and the attempts it would sweep. */
+export function requireCloseStart(tx: Tx, channelId: string): string[] {
+	const { live, retained } = closeAttempts(tx, channelId);
+	if (retained.length >= MAX_RETAINED_CLOSES)
+		throw Error('This channel has too many unfinished closes');
+	return live;
+}
+
 /**
  * Writes a new attempt's row and, in the same transaction, deletes every
  * other attempt of the channel that is not retained: the engine keeps one
@@ -217,17 +283,8 @@ export function startCloseAttempt(
 	at: CloseAt,
 	row: CloseAttempt
 ): void {
-	const prefix = attemptsOf(at.channelId);
-	const dead: string[] = [];
-	let retained = 0;
-	for (const key of tx.keys(prefix)) {
-		const attempt = key.slice(prefix.length);
-		if (readCloseAttempt(tx, at.channelId, attempt)!.retained) retained++;
-		else dead.push(attempt);
-	}
-	if (retained >= MAX_RETAINED_CLOSES)
-		throw Error('This channel has too many unfinished closes');
-	for (const attempt of dead) removeAttempt(tx, at.channelId, attempt);
+	for (const attempt of requireCloseStart(tx, at.channelId))
+		removeAttempt(tx, at.channelId, attempt);
 	putAttempt(tx, at, row);
 }
 
@@ -263,4 +320,45 @@ export function abandonCloseAttempt(tx: Tx, at: CloseAt): void {
 	if (row.peer !== at.peer)
 		throw Error('Cannot abandon another asset close attempt');
 	if (!row.retained) removeAttempt(tx, at.channelId, at.attempt);
+}
+
+/** The attempt whose close is retained as exactly this one, or nothing. */
+export function retainedAs(
+	tx: Tx,
+	at: CloseAt,
+	close: { finalDigest: string; txid: string }
+): CloseAttempt | undefined {
+	const row = readCloseAttempt(tx, at.channelId, at.attempt);
+	return row &&
+		row.peer === at.peer &&
+		row.retained?.finalDigest === close.finalDigest &&
+		row.retained.txid === close.txid
+		? row
+		: undefined;
+}
+
+/**
+ * Writes the import and, in the same transaction, deletes every other
+ * attempt of the channel, retained or not: they all spend the output this
+ * close spent. The imported attempt stays whole with its proofs, for a
+ * reorganisation deeper than the import waited for.
+ */
+export function importCloseAttempt(
+	tx: Tx,
+	at: CloseAt,
+	row: Omit<CloseImport, 'version' | 'peer' | 'attempt'>
+): void {
+	const { live, retained } = closeAttempts(tx, at.channelId);
+	for (const attempt of [...live, ...retained])
+		if (attempt !== at.attempt) removeAttempt(tx, at.channelId, attempt);
+	const written: CloseImport = {
+		version: 1,
+		peer: at.peer,
+		attempt: at.attempt,
+		finalDigest: row.finalDigest,
+		txid: row.txid,
+		blockHash: row.blockHash,
+		blockHeight: row.blockHeight
+	};
+	tx.put(closeImportKey(at.channelId), JSON.stringify(written));
 }

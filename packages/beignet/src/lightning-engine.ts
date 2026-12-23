@@ -1479,6 +1479,24 @@ export interface IAuxiliaryDualFunding {
 	 * sets bit 463.
 	 */
 	revertConversionFunding?: import('./lightning-dual-conversion').DualConversionHost['revertConversionFunding'];
+	/**
+	 * The cooperative close (#202 TC3). The engine closes a channel this way
+	 * only with a host that has every close member, and then sets bit 467
+	 * itself.
+	 */
+	assetCloseVersion?: 1;
+	/** This side's keys for its asset output. */
+	proposeClose?: import('./lightning-dual-close').DualCloseHost['proposeClose'];
+	/** The whole payout, the same at both hosts. */
+	describeClose?: import('./lightning-dual-close').DualCloseHost['describeClose'];
+	/** The plan over the layout the engine hashed. */
+	prepareClose?: import('./lightning-dual-close').DualCloseHost['prepareClose'];
+	/** The close's proofs kept before this side acknowledges it: from the store alone. */
+	retainClose?: import('./lightning-dual-close').DualCloseHost['retainClose'];
+	/** The close is 6 blocks deep: this side's units imported. */
+	confirmClose?: import('./lightning-dual-close').DualCloseHost['confirmClose'];
+	/** Called before a start too. */
+	abandonClose?: import('./lightning-dual-close').DualCloseHost['abandonClose'];
 	signAssetUpdateHtlcs?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateHtlcs'];
 	signAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['signAssetUpdateViews'];
 	verifyAssetUpdateViews?: import('./lightning-dual-funding').DualFundingWallet['verifyAssetUpdateViews'];
@@ -1924,16 +1942,25 @@ export const REQUIRED_SURFACES = [
  * other exports happen to be there.
  */
 export const engineApi = ():
-	{ version: number; surfaces: readonly string[] } | undefined => {
+	| {
+			version: number;
+			surfaces: readonly string[];
+			/** What it names as declared and not yet a surface, `[]` when it names nothing. */
+			declared: readonly string[];
+	  }
+	| undefined => {
 	const api = (native as { channel?: { AUXILIARY_CHANNELS_API?: unknown } })
 		.channel?.AUXILIARY_CHANNELS_API as
-		{ version?: unknown; surfaces?: unknown } | undefined;
+		{ version?: unknown; surfaces?: unknown; declared?: unknown } | undefined;
+	const names = (list: unknown): string[] =>
+		Array.isArray(list)
+			? list.filter((name): name is string => typeof name === 'string')
+			: [];
 	return api && typeof api.version === 'number' && Array.isArray(api.surfaces)
 		? {
 				version: api.version,
-				surfaces: api.surfaces.filter(
-					(name): name is string => typeof name === 'string'
-				)
+				surfaces: names(api.surfaces),
+				declared: names(api.declared)
 			}
 		: undefined;
 };
