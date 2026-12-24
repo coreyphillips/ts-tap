@@ -1361,6 +1361,46 @@ describe('Beignet adapter with an actual Wallet', function () {
 					'insufficient funds for additional anchor fees'
 				);
 			});
+
+			it("leaves an ordinary transfer's small change as it was: under large, a change of 294 to 329 sat after the anchors' fee is still refused", async () => {
+				const made = await foreignAnchor();
+				made.tpl.tx.txOut[0].value = 100_000n;
+				// The wallet whose channel funding gives its 300 sat change to
+				// the fee, above. An ordinary transfer pads by nothing, so the
+				// anchors' extra fee comes out of the change, as before.
+				const a = 100_000 + 270 + oneCoinFee(made) + 300;
+				await holding(made, [
+					[a, 1],
+					[50_000, 1]
+				]);
+				wallet.updateCoinSelectPreference(ECoinSelectPreference.large);
+				const refusal = await refusalOf(() =>
+					anchor.fundTransfer(made.tpl, 10, 'small-change-ordinary')
+				);
+				expect(refusal.code).to.equal('ERR_BEIGNET_FUNDING');
+				expect(refusal.message).to.include(
+					'insufficient wallet change for the anchor fee'
+				);
+			});
+
+			it("never drops a template's own output below 330 sat from a channel funding: one of 300 sat to a P2WPKH script is refused, as before", async () => {
+				const made = await foreignAnchor();
+				made.tpl.tx.txOut[0].value = 100_000n;
+				made.tpl.tx.txOut.push({
+					value: 300n,
+					pkScript: payments.p2wpkh({
+						hash: Buffer.alloc(20, 7),
+						network: networks.regtest
+					}).output!
+				});
+				await holding(made, [[1_000_000, 1]]);
+				const refusal = await refusalOf(() =>
+					anchor.fundTransfer(made.tpl, 10, 'small-fixed-output', {
+						nativeWitnessOnly: true
+					})
+				);
+				expect(refusal.code).to.equal('ERR_BEIGNET_LN_FUNDING_INPUTS');
+			});
 		});
 	});
 
