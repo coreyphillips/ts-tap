@@ -42,6 +42,18 @@ import {
 } from './lightning-conversion-staging';
 import { internals } from './lightning-engine-internals';
 
+/**
+ * From 0.47.6 a reconciled conversion's retract context answers its lock
+ * every time the host is asked, not only until the next block (beignet#2297).
+ * Read from the engine's own package.json, as the host reads its version.
+ */
+const retractAnswersAgain = ((): boolean => {
+	// eslint-disable-next-line @typescript-eslint/no-var-requires
+	const { version } = require('beignet/package.json') as { version: string };
+	const [major, minor, patch] = version.split('.').map(Number);
+	return major > 0 || minor > 47 || (minor === 47 && patch >= 6);
+})();
+
 /*
  * The conversion's lock members of #2151 T4a2 over two hosts whose attempt
  * is signed (T4a1) and whose candidate is mined at its lock depth on the
@@ -49,7 +61,7 @@ import { internals } from './lightning-engine-internals';
  * one (CW:1231-1264): verify (V1), which writes nothing; confirm (C1, C2),
  * which imports the conversion's outcome at the adoption block and writes
  * the `digest/` and `era/` rows; retract (R1), which quarantines and marks
- * and never deletes; and, on 0.47.0 to 0.47.4, the contexts the engine's
+ * and never deletes; and, from 0.47.0, the contexts the engine's
  * own lock coordinator builds over its splice lock (E7) and that lock's
  * one block per digest (E8). Every to-asset row runs with a giver change
  * and once without one (M3).
@@ -1608,7 +1620,7 @@ describe('verifyConversionFunding, confirmConversionFunding and retractConversio
 		});
 	});
 
-	describe("E7: the contexts of the engine's own lock coordinator over its splice lock (0.47.0 to 0.47.4)", () => {
+	describe("E7: the contexts of the engine's own lock coordinator over its splice lock (0.47.0 on)", () => {
 		type Coordinator = InstanceType<
 			NonNullable<
 				NonNullable<ReturnType<typeof internals>>['lock']
@@ -1786,7 +1798,7 @@ describe('verifyConversionFunding, confirmConversionFunding and retractConversio
 			});
 
 		for (const [n, toAsset] of [true, false].entries())
-			it(`${toAsset ? 'to an asset with a giver change' : 'to bitcoin'}: verify takes each journal before the adoption, confirm local, peer, adopt and retract a reconciled one; each mode refuses the others and a stale ticket refuses verify and confirm; after a reconcile on another block and a retract that throws, the next context answers undefined and the host quarantines and marks`, async function () {
+			it(`${toAsset ? 'to an asset with a giver change' : 'to bitcoin'}: verify takes each journal before the adoption, confirm local, peer, adopt and retract a reconciled one; each mode refuses the others and a stale ticket refuses verify and confirm; after a reconcile on another block and a retract that throws, the next context answers undefined (the lock again from 0.47.6) and the host quarantines and marks`, async function () {
 				const engine = internals();
 				if (!engine?.lock || !revocable()) return this.skip();
 				const x = await staged({ toAsset, change: true, attempt: 0x91 + n });
@@ -1960,8 +1972,11 @@ describe('verifyConversionFunding, confirmConversionFunding and retractConversio
 							k.asked.retract.length === 2 &&
 							k.asked.retract[1].outcome !== undefined
 					);
+					// Before 0.47.6 the context of a later block answered no lock;
+					// from 0.47.6 it answers the same lock again (beignet#2297).
+					// The host answers either, and quarantines and marks once.
 					expect(k.asked.retract[1]).to.deep.equal({
-						lock: undefined,
+						lock: retractAnswersAgain ? k.asked.retract[0].lock : undefined,
 						outcome: 'answered'
 					});
 					const row = digestOf(x, p)!;
