@@ -700,6 +700,51 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				expect(want.output).to.equal(payoutFloorSats(20, true));
 			});
 
+		it("B3: the payee's floor takes the first payment's carrier at the larger dust limit, 601 sats at dust limits of 354 and 600 (TF2)", () => {
+			// At 5,000 sat/kw the taker keeps the floor, 3,390, ten 601-sat
+			// carriers and, when it opened the channel, the fee with one HTLC,
+			// 6,360; the giver lands where one 601-sat carrier brings its output
+			// to the floor, at 18,549 sats in either role.
+			const build = (
+				takerRole: 'opener' | 'acceptor',
+				sats: bigint
+			): IAssetConversionTerms =>
+				conversionTermsOf(
+					sideContext(takerRole, 'taker'),
+					facts({
+						commitmentFeeratePerKw: 5_000,
+						dustLimitSats: { opener: '354', acceptor: '600' },
+						parentValueSats: String(sats),
+						balanceMsat:
+							takerRole === 'opener'
+								? { opener: String(1000n * sats), acceptor: '0' }
+								: { opener: '0', acceptor: String(1000n * sats) }
+					}),
+					storedQuote('peer', { feeratePerKw: 253 })
+				);
+			const floor = payoutFloorSats(20, true);
+			for (const [takerRole, balanceMsat, output] of [
+				['opener', { opener: '15760000', acceptor: '2789000' }, 2_789 + 601],
+				[
+					'acceptor',
+					{ opener: '9149000', acceptor: '9400000' },
+					9_149 + 601 - 6_360
+				]
+			] as const) {
+				expect(
+					build(takerRole, 18_549n).firstCommitment.balanceMsat,
+					takerRole
+				).to.deep.equal(balanceMsat);
+				expect(output, takerRole).to.equal(floor);
+				// A 355-sat carrier would leave it short there.
+				expect(output - 601 + 355 < floor, takerRole).to.equal(true);
+				expect(
+					refusalOf(() => build(takerRole, 18_548n)),
+					takerRole
+				).to.equal("Asset conversion would breach the quote giver's reserve");
+			}
+		});
+
 		it('B3: a channel with a conversion era row is refused to bitcoin through the host', async () => {
 			const taker = await conversionSide();
 			taker.ledger(true, [{ assetId: ASSET, local: 500_000n, peer: 100_000n }]);
