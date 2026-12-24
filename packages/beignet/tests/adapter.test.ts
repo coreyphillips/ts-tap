@@ -6,6 +6,7 @@ import {
 	Wallet,
 	Network,
 	EAddressType,
+	ECoinSelectPreference,
 	createMemoryStorage,
 	ok,
 	err,
@@ -827,6 +828,62 @@ describe('Beignet adapter with an actual Wallet', function () {
 			);
 		const display = (hash: Buffer): string =>
 			Buffer.from(hash).reverse().toString('hex');
+		/**
+		 * P2WPKH coins of this wallet of the values and heights given (1 is
+		 * confirmed, 0 is not, as the wallet lists a coin in the mempool),
+		 * beside `made`'s anchor; their txids, in the order given.
+		 */
+		const holding = async (
+			made: Awaited<ReturnType<typeof foreignAnchor>>,
+			coins: readonly (readonly [value: number, height: number])[]
+		): Promise<string[]> => {
+			const src = wallet.data.addressIndex[EAddressType.p2wpkh];
+			const own = address.toOutputScript(src.address, networks.regtest);
+			const ids = coins.map(([value], index) => coin(own, value, 0x50 + index));
+			unwrap(
+				await wallet.updateData({
+					utxos: [
+						...coins.map(([value, height], index) => ({
+							...src,
+							tx_hash: ids[index],
+							tx_pos: 0,
+							value,
+							height
+						})),
+						{
+							...src,
+							address: address.fromOutputScript(made.script, networks.regtest),
+							tx_hash: made.tx.getId(),
+							tx_pos: 0,
+							value: 330,
+							height: 1
+						}
+					],
+					balance: 330 + coins.reduce((sum, [value]) => sum + value, 0)
+				})
+			);
+			await anchor.protectAnchor(`${made.tx.getId()}:0`);
+			return ids;
+		};
+		/** {@link holding}'s coins, and a template that pays `output` sats to the anchor's script. */
+		const withCoins = async (
+			coins: readonly (readonly [value: number, height: number])[],
+			output = 330n
+		): Promise<
+			Awaited<ReturnType<typeof foreignAnchor>> & { ids: string[] }
+		> => {
+			const made = await foreignAnchor();
+			made.tpl.tx.txOut[0].value = output;
+			return { ...made, ids: await holding(made, coins) };
+		};
+		/** The wallet's coins a funding spends, the anchor left out, sorted. */
+		const coinsOf = (psbt: string, made: { tx: Transaction }): string[] =>
+			spent(psbt)
+				.filter((id) => id !== made.tx.getId())
+				.sort();
+		const twelveSmall = Array.from({ length: 12 }, (): [number, number] => [
+			20_000, 1
+		]);
 
 		it('takes native witness coins only, and leaves a larger legacy coin where it is', async () => {
 			const { tpl, legacy } = await withLegacyCoin([100_000]);
@@ -906,6 +963,232 @@ describe('Beignet adapter with an actual Wallet', function () {
 			// The coins stay set aside: the funding may yet confirm.
 			expect(reserved()).to.deep.equal(held);
 			await anchor.releaseFunding('stuck-both');
+		});
+
+		// TF1 (G-A): which coins a channel's funding takes. Each runs at 2
+		// sat/vB or more, where every engine prices a selection alike.
+		describe('the coins it takes', () => {
+			const frozen = (): string[] =>
+				wallet
+					.listFrozenUtxos()
+					.map((u) => u.tx_hash)
+					.sort();
+
+			it('takes the fewest coins, largest first, under the default preference, so many small coins neither pass the fee cap nor are frozen or spent', async () => {
+				expect(wallet.coinSelectPreference).to.equal(
+					ECoinSelectPreference.consolidate
+				);
+				const made = await withCoins([...twelveSmall, [6_000_000, 1]]);
+				const funded = await anchor.fundTransfer(made.tpl, 2, 'fewest', {
+					nativeWitnessOnly: true,
+					maxFee: 1500n
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([made.ids[12]]);
+				expect(funded.fee !== undefined && funded.fee <= 1500n).to.equal(true);
+				// Only the anchor and the one coin are held; the twelve are free.
+				expect(frozen()).to.deep.equal([made.tx.getId(), made.ids[12]].sort());
+			});
+
+			it('funds a channel largest first under the preference small too', async () => {
+				wallet.updateCoinSelectPreference(ECoinSelectPreference.small);
+				const made = await withCoins([...twelveSmall, [6_000_000, 1]]);
+				const funded = await anchor.fundTransfer(made.tpl, 2, 'small', {
+					nativeWitnessOnly: true,
+					maxFee: 1500n
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([made.ids[12]]);
+			});
+
+			it('takes confirmed coins that pay before a larger unconfirmed coin', async () => {
+				const made = await withCoins(
+					[
+						[40_000, 1],
+						[30_000, 1],
+						[6_000_000, 0]
+					],
+					60_000n
+				);
+				const funded = await anchor.fundTransfer(made.tpl, 2, 'confirmed', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal(
+					[made.ids[0], made.ids[1]].sort()
+				);
+			});
+
+			it('takes unconfirmed coins, largest first, when the confirmed ones do not pay', async () => {
+				const made = await withCoins(
+					[
+						[5_000, 1],
+						[80_000, 0],
+						[6_000_000, 0]
+					],
+					60_000n
+				);
+				const funded = await anchor.fundTransfer(made.tpl, 2, 'short', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([made.ids[2]]);
+			});
+
+			it('takes unconfirmed coins, largest first, when no coin is confirmed', async () => {
+				const made = await withCoins(
+					[
+						[80_000, 0],
+						[70_000, 0]
+					],
+					60_000n
+				);
+				const funded = await anchor.fundTransfer(made.tpl, 2, 'none', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([made.ids[0]]);
+			});
+
+			it("takes an unconfirmed coin when the confirmed ones pay only past the caller's fee cap", async () => {
+				// The twelve pay the 200,000 with 11 inputs, about 1,785 sat.
+				const made = await withCoins(
+					[...twelveSmall, [6_000_000, 0]],
+					200_000n
+				);
+				const funded = await anchor.fundTransfer(made.tpl, 2, 'capped', {
+					nativeWitnessOnly: true,
+					maxFee: 1500n
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([made.ids[12]]);
+				expect(funded.fee !== undefined && funded.fee <= 1500n).to.equal(true);
+				expect(frozen()).to.deep.equal([made.tx.getId(), made.ids[12]].sort());
+			});
+
+			it("takes an unconfirmed coin when the confirmed ones pay only past the adapter's own fee limit", async () => {
+				const limited = new BeignetWallet(wallet, keys, { maxFee: 1500 });
+				const made = await withCoins(
+					[...twelveSmall, [6_000_000, 0]],
+					200_000n
+				);
+				const funded = await limited.fundTransfer(made.tpl, 2, 'limited', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([made.ids[12]]);
+				expect(funded.fee !== undefined && funded.fee <= 1500n).to.equal(true);
+			});
+
+			it('takes confirmed and unconfirmed coins together when only both pay', async () => {
+				const made = await withCoins(
+					[
+						[15_000, 1],
+						[10_000, 0]
+					],
+					20_000n
+				);
+				const funded = await anchor.fundTransfer(made.tpl, 2, 'both', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([...made.ids].sort());
+			});
+
+			/** Two coins, neither of which pays the 29,000-sat output at 20 sat/vB alone, reserved under `tag`. */
+			const twoReserved = async (
+				tag: string
+			): Promise<Awaited<ReturnType<typeof withCoins>>> => {
+				const made = await withCoins(
+					[
+						[31_000, 1],
+						[30_000, 1]
+					],
+					29_000n
+				);
+				const first = await anchor.fundTransfer(made.tpl, 20, tag, {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(first.psbt, made)).to.deep.equal([...made.ids].sort());
+				wallet.updateCoinSelectPreference(ECoinSelectPreference.large);
+				return made;
+			};
+
+			it('spends every reserved coin on a retry that one of them pays, under the preference large', async () => {
+				const made = await twoReserved('retry');
+				// At 2 sat/vB the 31,000 coin alone pays the 29,000.
+				const again = await anchor.fundTransfer(made.tpl, 2, 'retry', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(again.psbt, made)).to.deep.equal([...made.ids].sort());
+			});
+
+			it('spends every reserved coin on a reclaim that one of them pays, under the preference large', async () => {
+				const made = await twoReserved('reclaim');
+				const { transaction } = await anchor.reclaimFunding('reclaim', 2);
+				expect(
+					transaction.txIn.map((input) => display(input.prevOut.hash)).sort()
+				).to.deep.equal([...made.ids].sort());
+			});
+
+			it("keeps the wallet's preference for a transfer that is no channel's funding", async () => {
+				const made = await withCoins([
+					[40_000, 1],
+					[30_000, 1]
+				]);
+				// The default consolidate takes both, though each pays alone.
+				const all = await anchor.fundTransfer(made.tpl, 2, 'ordinary');
+				expect(coinsOf(all.psbt, made)).to.deep.equal([...made.ids].sort());
+				// Under small, the smaller one, where large would take the other:
+				// a retry from the two coins it reserved, as before.
+				wallet.updateCoinSelectPreference(ECoinSelectPreference.small);
+				const retried = await anchor.fundTransfer(made.tpl, 2, 'ordinary');
+				expect(coinsOf(retried.psbt, made)).to.deep.equal([made.ids[1]]);
+				await anchor.releaseFunding('ordinary');
+				const one = await anchor.fundTransfer(made.tpl, 2, 'ordinary-small');
+				expect(coinsOf(one.psbt, made)).to.deep.equal([made.ids[1]]);
+			});
+
+			it("pays the anchors' extra fee from a further coin, where the coin that pays the outputs leaves too little", async () => {
+				const made = await foreignAnchor();
+				made.tpl.tx.txOut[0].value = 100_000n;
+				// What the selection asks for one P2WPKH input at 10 sat/vB: the
+				// output and a change output.
+				const src = wallet.data.addressIndex[EAddressType.p2wpkh];
+				const probe = unwrap(
+					wallet.transaction.autoCoinSelect({
+						inputs: [
+							{
+								...src,
+								tx_hash: '00'.repeat(32),
+								tx_pos: 0,
+								value: 1_000_000,
+								height: 1
+							}
+						],
+						outputs: [
+							{
+								address: address.fromOutputScript(
+									made.script,
+									networks.regtest
+								),
+								value: 100_000,
+								index: 0
+							}
+						],
+						changeAddress: src.address,
+						satsPerByte: 10,
+						coinSelectPreference: ECoinSelectPreference.large
+					})
+				);
+				expect(probe.inputs).to.have.length(1);
+				// Coin A pays the output and that fee with 50 sat over, short of
+				// the 600 sat extra fee less the 330 sat anchor.
+				const a = 100_000 + Math.ceil(probe.fee) + 50;
+				const ids = await holding(made, [
+					[a, 1],
+					[50_000, 1]
+				]);
+				// Not refused ERR_BEIGNET_LN_FUNDING_INPUTS: coin B pays the rest.
+				const funded = await anchor.fundTransfer(made.tpl, 10, 'extra-fee', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([...ids].sort());
+				// The template's output and a change output.
+				expect(Psbt.fromBase64(funded.psbt).txOutputs).to.have.length(2);
+			});
 		});
 	});
 
