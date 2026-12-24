@@ -989,6 +989,17 @@ describe('Beignet adapter with an actual Wallet', function () {
 				expect(frozen()).to.deep.equal([made.tx.getId(), made.ids[12]].sort());
 			});
 
+			it('takes one confirmed coin where one pays, with no fee cap: an open no longer consolidates the wallet', async () => {
+				const made = await withCoins([
+					[40_000, 1],
+					[30_000, 1]
+				]);
+				const funded = await anchor.fundTransfer(made.tpl, 2, 'one', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([made.ids[0]]);
+			});
+
 			it('funds a channel largest first under the preference small too', async () => {
 				wallet.updateCoinSelectPreference(ECoinSelectPreference.small);
 				const made = await withCoins([...twelveSmall, [6_000_000, 1]]);
@@ -1085,6 +1096,46 @@ describe('Beignet adapter with an actual Wallet', function () {
 					nativeWitnessOnly: true
 				});
 				expect(coinsOf(funded.psbt, made)).to.deep.equal([...made.ids].sort());
+			});
+
+			it('stands by any other refusal of the confirmed coins: one frozen meanwhile is not passed over for an unconfirmed coin', async () => {
+				const made = await withCoins([
+					[40_000, 1],
+					[6_000_000, 0]
+				]);
+				// Another owner freezes the confirmed coin after the funding read
+				// the wallet's coins, while it asks for its change address.
+				const changeAddress = wallet.getChangeAddress.bind(wallet);
+				let frozenMeanwhile = false;
+				wallet.getChangeAddress = (async (
+					...args: Parameters<Wallet['getChangeAddress']>
+				): ReturnType<Wallet['getChangeAddress']> => {
+					if (!frozenMeanwhile) {
+						frozenMeanwhile = true;
+						unwrap(
+							await wallet.freezeUtxoIfUnfrozen({
+								txid: made.ids[0],
+								vout: 0,
+								tag: 'another-owner'
+							})
+						);
+					}
+					return changeAddress(...args);
+				}) as Wallet['getChangeAddress'];
+				const refusal = await refusalOf(() =>
+					anchor.fundTransfer(made.tpl, 2, 'meanwhile', {
+						nativeWitnessOnly: true
+					})
+				);
+				expect(frozenMeanwhile).to.equal(true);
+				expect(refusal.code).to.equal('ERR_BEIGNET_WALLET');
+				expect(refusal.message).to.include('is frozen');
+				// Nothing is set aside under the funding's tag.
+				expect(
+					wallet
+						.listFrozenUtxos()
+						.filter((u) => u.freezeTag?.includes('meanwhile'))
+				).to.deep.equal([]);
 			});
 
 			/** Two coins, neither of which pays the 29,000-sat output at 20 sat/vB alone, reserved under `tag`. */
