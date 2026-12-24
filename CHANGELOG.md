@@ -5,6 +5,27 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: a channel's funding takes the fewest coins. An asset
+  opening's contribution, an overlay asset channel's funding and a
+  conversion's giver coin select native witness coins largest first,
+  whatever the wallet's `coinSelectPreference` says: from the confirmed
+  coins, and from every coin only when the confirmed ones do not pay the
+  funding within its fee limit. Any `fundTransfer` with `nativeWitnessOnly`
+  follows the same rule. This changes every open: it no longer
+  consolidates the wallet, small coins stay where they are while a larger
+  confirmed coin pays, and the fee falls. A wallet of many small coins no
+  longer gets "fee of N sat is above the M sat limit" where one coin pays
+  (from a conversion, `ERR_BEIGNET_LN_CONVERSION_REFUSED`). A channel
+  funding's retry or reclaim spends exactly the coins it reserved, whatever
+  the preference. Ordinary sends and mints, their retries included, are
+  unchanged.
+- Asset Lightning, conversion splice (beignet#2151): a primary prices sell
+  (to-bitcoin) conversion quotes over an asset channel of the splice
+  profile, an asset opening or a converted channel, which the engine lists
+  at `CHANNEL_READY` when open. The taker's `quoteConversion` to bitcoin
+  returns a quote where it got `ERR_BEIGNET_LN_NO_QUOTE`. A quote is still
+  refused while the channel splices, is not at depth, is held, closes, or
+  its peer is away (`AWAITING_REESTABLISH`).
 - Asset Lightning: channels of the private splice profile can close
   cooperatively. The new option `dualFunding.assetClose`, off by default,
   needs `assetSpliceRecovery` and an engine that names `assetClose:v1`. With
