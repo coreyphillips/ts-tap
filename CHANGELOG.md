@@ -28,12 +28,12 @@ published yet; both packages are at 0.0.1 and marked private.
   and parts for good, so a primary's work still grows with every conversion
   it ran (#234), and a giver keeps one quota row per channel. A backup is
   unchanged. A peer that reuses an attempt ID after its record went is
-  refused for its quote ("Asset conversion quote was used", then "Asset
-  conversion names no conversion quote of this peer") where it was refused
-  "Asset conversion attempt was abandoned"; a quote ID a taker reuses after
-  its use row went starts a conversion as a new quote, counted by the day's
-  quota; and `conversionStatus` shows no host block for an older attempt
-  whose record went after a restart.
+  refused for its quote ("Asset conversion quote was used") where it was
+  refused "Asset conversion attempt was abandoned", until the quote expires
+  and the engine refuses it as expired, as before; a quote ID a taker
+  reuses after its use row went starts a conversion as a new quote, counted
+  by the day's quota; and `conversionStatus` shows no host block for an
+  older attempt whose record went after a restart.
 - Asset Lightning, conversion splice (beignet#2151): a primary's backup
   carries its owned conversion outputs, and a restored primary brings them
   home. A conversion's giver, always a primary, backs up one row for each

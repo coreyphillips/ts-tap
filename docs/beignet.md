@@ -1967,13 +1967,16 @@ listing still grows with every conversion it ever ran, across its channels
 ([#234](https://github.com/coreyphillips/ts-tap/issues/234)). A backup is
 the same with the prune as without it. Three things change where they
 show. A peer that reuses an attempt ID after its record went is refused
-for the quote the ID commits to: "Asset conversion quote was used" while
-the quote lasts, then "Asset conversion names no conversion quote of this
-peer", where it was refused "Asset conversion attempt was abandoned". A
-quote ID a taker reuses after the old quote's use row went starts a
-conversion as a new quote, counted toward the channel's 24 a day. And
-`conversionStatus` keeps the host's block of the attempt each channel
-lists; after a restart, an older attempt whose record went shows none.
+for the quote the ID commits to, "Asset conversion quote was used", where
+it was refused "Asset conversion attempt was abandoned". Once the quote
+expires, the engine refuses the terms as expired before it asks the host,
+as before. Only a host whose clock runs ahead of the engine's can refuse
+them first, with "Asset conversion names no conversion quote of this
+peer", once its book has let the quote go. A quote ID a taker reuses
+after the old quote's use row went starts a conversion as a new quote,
+counted toward the channel's 24 a day. And `conversionStatus` keeps the
+host's block of the attempt each channel lists; after a restart, an older
+attempt whose record went shows none.
 
 With the option on, the service has the calls of the conversion's taker,
 the wallet that asks its primary for a conversion quote and starts it.

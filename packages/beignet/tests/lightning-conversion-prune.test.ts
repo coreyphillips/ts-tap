@@ -484,13 +484,16 @@ describe('the conversion host prune (#2151 T7c)', () => {
 			}
 			// The first run above took 0x17: a fresh one beside 0x16.
 			await tombstone(s, 0x19, 0x37);
-			put(s, conversionRevertKey(DIGEST(5)), 'not a revert row');
-			await rebind(s);
-			expect([T(0x16), T(0x19)].filter((key) => key in conv(s))).to.deep.equal([
-				T(0x16),
-				T(0x19)
-			]);
-			remove(s, conversionRevertKey(DIGEST(5)));
+			// One that is not JSON, and one whose attempt does not read.
+			for (const row of ['not a revert row', '{"version":1}']) {
+				put(s, conversionRevertKey(DIGEST(5)), row);
+				await rebind(s);
+				expect(
+					[T(0x16), T(0x19)].filter((key) => key in conv(s)),
+					row
+				).to.deep.equal([T(0x16), T(0x19)]);
+				remove(s, conversionRevertKey(DIGEST(5)));
+			}
 			// An era head naming two other attempts names nothing here.
 			put(s, conversionEraKey(CHANNEL), eraHead(ID(0x18), ID(0x1a)));
 			const before = conv(s);
