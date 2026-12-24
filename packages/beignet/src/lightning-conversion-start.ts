@@ -189,7 +189,11 @@ const other = (role: OpeningRole): OpeningRole =>
 	role === 'opener' ? 'acceptor' : 'opener';
 const spelled = (direction: string): AssetConversionDirection =>
 	direction === 'to-asset' ? 'to-asset' : 'to-bitcoin';
-/** The dust limit the estimate takes for both sides: the engine's default. */
+/**
+ * The dust limit the estimate takes for both sides: the engine's default.
+ * On a channel with a larger one each of the keep's ten carriers is larger
+ * at the start (TF2), so the estimate shows a few more units than it takes.
+ */
 const ESTIMATE_DUST = '354';
 
 const report = (c: ConversionStartContext, error: unknown): void => {
@@ -508,9 +512,10 @@ export async function quoteConversion(
 	// whatever the peer answers, so it is refused before the ask, which
 	// would spend a quote of the giver's day and hold the channel's one
 	// live quote: to bitcoin no unit of the asset on this side, to an asset
-	// a balance short of this side's keep, its units' carrier included as
-	// the builder keeps it (#2151 T3a), and the fee. Balances that do not
-	// add up are left to the builder, which refuses them first.
+	// a balance short of this side's keep, its units' carrier (#2151 T3a)
+	// and the room for its asset payments (TF2) included as the builder
+	// keeps them, and the fee. Balances that do not add up are left to the
+	// builder, which refuses them first.
 	const parentSats = BigInt(row.fundingSatoshis);
 	const localMsat = BigInt(row.localBalanceMsat);
 	if (localMsat + BigInt(row.remoteBalanceMsat) === 1000n * parentSats) {

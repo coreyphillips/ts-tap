@@ -1726,8 +1726,17 @@ evidence, the exits and the receipts stay under the attempt until it ends,
 and an abandon deletes them, since its candidate can never confirm. To an
 asset the taker keeps enough on the candidate for its units' recovery fee:
 the output that carries them must leave 330 sats after that fee at the
-commitment feerate, so a small channel trades fewer units, or is refused
-before the ask when its balance cannot keep that and pay the fee.
+commitment feerate. The taker also keeps bitcoin for ten asset payments in
+a row, each once the last has settled: ten carriers of `max(354, dust + 1)`
+sats, `dust` the larger of the channel's two dust limits, and, for the side
+that opened the channel, one payment's share of the commitment fee. Each
+payment the taker sends moves one carrier to the payee for good, and each
+one it receives brings one back; payments sent before the last has settled
+need more, so fewer of them fit at once. So a small channel trades fewer
+units, or is refused before the ask when its balance cannot keep all that
+and pay the fee. The estimate takes the engine's default dust limit, so on
+a channel with a larger one it shows a few more units than the start
+takes.
 
 Over the retained exits this version also implements the conversion's
 funding signature, `signConversionFunding`, still not for apps. It checks
@@ -2610,15 +2619,23 @@ if (selectedId) {
   channel); a channel that is splicing, not at depth, held, closing or
   whose peer is away is not open. The taker trades its whole balance at
   the quote's rate when it starts: to an asset the most units its balance
-  buys above its reserve, to
-  bitcoin every unit it holds, and it pays a flat fee of
+  buys above its reserve and the room for ten asset payments, to bitcoin
+  every unit it holds (a giver short of the units' worth and its reserve
+  brings the rest on chain, and one that opened the channel also brings
+  one payment's share of the commitment fee), and it pays a flat fee of
   `ceil(feerate * 3000 / 1000)` sats, whatever the funding weighs; the
   primary pays the funding's fee from its own coin and keeps the rest of
-  that fee. A conversion quote prices no payment: no forward, invoice or
-  payment takes one (`ERR_BEIGNET_LN_PAYMENT`, "a conversion quote prices
-  no payment", where one is named). A host without the option, a wallet,
-  and an application's own `price` refuse every conversion request with
-  `ERR_BEIGNET_LN_NO_QUOTE`, and the application's price is never asked.
+  that fee. To an asset a giver that opened the channel keeps one payment's
+  share of the commitment fee after the trade, and a giver is refused
+  (`ERR_BEIGNET_LN_CONVERSION_REFUSED`, "Asset conversion would breach the
+  quote giver's reserve") when its output, after the taker's first payment
+  and while the taker's next payment is pending, could not pay the recovery
+  of the units it would then hold. A conversion quote prices no payment:
+  no forward, invoice or payment takes one (`ERR_BEIGNET_LN_PAYMENT`, "a
+  conversion quote prices no payment", where one is named). A host without
+  the option, a wallet, and an application's own `price` refuse every
+  conversion request with `ERR_BEIGNET_LN_NO_QUOTE`, and the application's
+  price is never asked.
 - The fee and the CLTV delta of a forward are the node's own channel
   policy (`setChannelPolicy`) for its asset channels, and a forward with
   an asset leg needs a delta of at least 40 blocks: the hint of a wallet's
