@@ -364,8 +364,8 @@ export class BeignetWallet implements AnchorWallet {
 				0,
 				Math.ceil(feeRate * 2000) - total,
 				// A channel's funding also pads by the anchors' extra fee beyond
-				// their value (TF1), so a largest-first pick never leaves the
-				// refund below negative while other coins would pay it.
+				// their value (TF1), so a largest-first pick never leaves a
+				// negative refund while other coins would pay it.
 				channel === 'funding' ? extraFee - anchorValue : 0
 			);
 			const txs = outputs.map((o, i) => ({
@@ -497,6 +497,17 @@ export class BeignetWallet implements AnchorWallet {
 						i < outputs.length
 							? sat(outputs[i].value)
 							: o.value + (i === changeIndex ? refund : 0);
+					// A channel's funding never leaves a negative refund (its
+					// padding), so a change below 330 sat here is one a pick of
+					// the fewest coins left small, not a shortfall: the fee takes
+					// it, and no other coin is spent for it.
+					if (
+						value < 330 &&
+						value >= 0 &&
+						i === changeIndex &&
+						channel === 'funding'
+					)
+						return;
 					if (value < 330)
 						throw nativeWitnessOnly
 							? short()

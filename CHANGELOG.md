@@ -15,7 +15,8 @@ published yet; both packages are at 0.0.1 and marked private.
   consolidates the wallet, small coins stay where they are while a larger
   confirmed coin pays, and the fee falls. A wallet of many small coins no
   longer gets "fee of N sat is above the M sat limit" where one coin pays
-  (from a conversion, `ERR_BEIGNET_LN_CONVERSION_REFUSED`). A channel
+  (from a conversion, `ERR_BEIGNET_LN_CONVERSION_REFUSED`). A change below
+  330 sats that the funding's coins would leave goes to the fee. A channel
   funding's retry or reclaim spends exactly the coins it reserved, whatever
   the preference. Ordinary sends and mints, their retries included, are
   unchanged.

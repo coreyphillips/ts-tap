@@ -898,7 +898,8 @@ picked. A channel's funding selects those coins largest first, whatever the
 wallet's `coinSelectPreference` says: from the confirmed coins, and from
 every coin only when the confirmed ones do not pay it within its fee limit.
 So an open spends few coins and leaves the wallet's small coins where they
-are while a larger confirmed coin pays. A retry of the funding, or its
+are while a larger confirmed coin pays. A change below 330 sats that those
+coins would leave goes to the fee. A retry of the funding, or its
 reclaim (below), spends every coin it reserved. Ordinary sends and mints
 keep the wallet's preference. When the native witness coins do not hold
 what the funding needs, the open is refused with

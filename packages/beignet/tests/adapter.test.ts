@@ -1192,6 +1192,57 @@ describe('Beignet adapter with an actual Wallet', function () {
 				expect(coinsOf(one.psbt, made)).to.deep.equal([made.ids[1]]);
 			});
 
+			it('funds from the one coin that pays, where its change would be 294 to 329 sat: the fee takes the change', async () => {
+				const made = await foreignAnchor();
+				made.tpl.tx.txOut[0].value = 100_000n;
+				// What the selection asks for one P2WPKH input at 10 sat/vB: the
+				// output and a change output.
+				const src = wallet.data.addressIndex[EAddressType.p2wpkh];
+				const probe = unwrap(
+					wallet.transaction.autoCoinSelect({
+						inputs: [
+							{
+								...src,
+								tx_hash: '00'.repeat(32),
+								tx_pos: 0,
+								value: 1_000_000,
+								height: 1
+							}
+						],
+						outputs: [
+							{
+								address: address.fromOutputScript(
+									made.script,
+									networks.regtest
+								),
+								value: 100_000,
+								index: 0
+							}
+						],
+						changeAddress: src.address,
+						satsPerByte: 10,
+						coinSelectPreference: ECoinSelectPreference.large
+					})
+				);
+				expect(probe.inputs).to.have.length(1);
+				// Coin A pays the output, that fee and the 600 sat extra fee less
+				// the 330 sat anchor, and leaves 300 sat: a change P2WPKH relays,
+				// below the 330 the funding keeps for a change.
+				const a = 100_000 + 270 + Math.ceil(probe.fee) + 300;
+				const ids = await holding(made, [
+					[a, 1],
+					[50_000, 1]
+				]);
+				const funded = await anchor.fundTransfer(made.tpl, 10, 'small-change', {
+					nativeWitnessOnly: true
+				});
+				// Not refused ERR_BEIGNET_LN_FUNDING_INPUTS, and coin B stays free.
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([ids[0]]);
+				// The template's output alone: the 300 sat went to the fee.
+				expect(Psbt.fromBase64(funded.psbt).txOutputs).to.have.length(1);
+				expect(funded.fee).to.equal(BigInt(a + 330 - 100_000));
+			});
+
 			it("pays the anchors' extra fee from a further coin, where the coin that pays the outputs leaves too little", async () => {
 				const made = await foreignAnchor();
 				made.tpl.tx.txOut[0].value = 100_000n;
@@ -1239,6 +1290,76 @@ describe('Beignet adapter with an actual Wallet', function () {
 				expect(coinsOf(funded.psbt, made)).to.deep.equal([...ids].sort());
 				// The template's output and a change output.
 				expect(Psbt.fromBase64(funded.psbt).txOutputs).to.have.length(2);
+			});
+
+			/** What the selection asks for one P2WPKH coin, `made`'s 100,000-sat output and a change output, at 10 sat/vB. */
+			const oneCoinFee = (made: { script: Buffer }): number => {
+				const src = wallet.data.addressIndex[EAddressType.p2wpkh];
+				const probe = unwrap(
+					wallet.transaction.autoCoinSelect({
+						inputs: [
+							{
+								...src,
+								tx_hash: '00'.repeat(32),
+								tx_pos: 0,
+								value: 1_000_000,
+								height: 1
+							}
+						],
+						outputs: [
+							{
+								address: address.fromOutputScript(
+									made.script,
+									networks.regtest
+								),
+								value: 100_000,
+								index: 0
+							}
+						],
+						changeAddress: src.address,
+						satsPerByte: 10,
+						coinSelectPreference: ECoinSelectPreference.large
+					})
+				);
+				expect(probe.inputs).to.have.length(1);
+				return Math.ceil(probe.fee);
+			};
+
+			it("pads by the anchors' extra fee less their value, and no more: the coin that pays that takes no other", async () => {
+				const made = await foreignAnchor();
+				made.tpl.tx.txOut[0].value = 100_000n;
+				// Coin A pays the output, the fee and the 600 sat extra fee less
+				// the 330 sat anchor, with 100 sat over: too little for a change,
+				// so the fee takes it.
+				const a = 100_000 + oneCoinFee(made) + 270 + 100;
+				const ids = await holding(made, [
+					[a, 1],
+					[50_000, 1]
+				]);
+				const funded = await anchor.fundTransfer(made.tpl, 10, 'exact', {
+					nativeWitnessOnly: true
+				});
+				expect(coinsOf(funded.psbt, made)).to.deep.equal([ids[0]]);
+				expect(Psbt.fromBase64(funded.psbt).txOutputs).to.have.length(1);
+			});
+
+			it("pads no transfer that is no channel's funding by the anchors' extra fee: under large it takes the one coin and is refused, as before", async () => {
+				const made = await foreignAnchor();
+				made.tpl.tx.txOut[0].value = 100_000n;
+				// The wallet that pays the extra fee from a further coin, above.
+				const a = 100_000 + oneCoinFee(made) + 50;
+				await holding(made, [
+					[a, 1],
+					[50_000, 1]
+				]);
+				wallet.updateCoinSelectPreference(ECoinSelectPreference.large);
+				const refusal = await refusalOf(() =>
+					anchor.fundTransfer(made.tpl, 10, 'extra-fee-ordinary')
+				);
+				expect(refusal.code).to.equal('ERR_BEIGNET_FUNDING');
+				expect(refusal.message).to.include(
+					'insufficient funds for additional anchor fees'
+				);
 			});
 		});
 	});
