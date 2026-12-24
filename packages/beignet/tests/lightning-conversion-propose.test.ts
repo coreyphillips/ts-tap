@@ -257,7 +257,7 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 						unbytes(proposal.inputs[0].assets[0].proof)
 					);
 					expect(ownership.challengeWitness?.length).to.equal(1);
-					expect(w.terms.units.issuances[0].amount).to.equal('586');
+					expect(w.terms.units.issuances[0].amount).to.equal('582');
 				}
 				// The record and the plan, written together.
 				expect(recordOf(w.giver, w.attempt).state).to.equal('proposed');
@@ -357,10 +357,11 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 		});
 
 		it('the asset change is left out when the units sold are all the selected units', async () => {
-			// 614,000,000 msat buy exactly the 600 units the giver holds.
+			// 617,594,000 msat buy exactly the 600 units the giver holds, above
+			// the keep with its room for ten asset payments (TF2).
 			const w = await conversionWorld({
 				toAsset: true,
-				facts: { balanceMsat: { opener: '614000000', acceptor: '386000000' } }
+				facts: { balanceMsat: { opener: '617594000', acceptor: '382406000' } }
 			});
 			expect(w.terms.units.issuances[0].amount).to.equal('600');
 			const p = decoded(await w.giver.propose());
@@ -1470,10 +1471,14 @@ describe('proposeConversion of the wallet host (#2151 T2a)', function () {
 	});
 });
 
-/** sha256 of the taker's and the giver's proposals, to an asset then to bitcoin. */
+/**
+ * sha256 of the taker's and the giver's proposals, to an asset then to
+ * bitcoin. The to-asset pair moved with the keep's room for ten asset
+ * payments (TF2); the to-bitcoin pair, whose giver accepted, did not.
+ */
 const GOLDENS: string[] = [
-	'2d6085a80e48e3a2b23bf499ccfbba0b4272830e13801ebeb135de206de4507e',
-	'6a40b8a58fb1a23d33a0eb9543f4cba3461872d4fd6cbfdbe12117d8c1332d50',
+	'fc29758829531b70efad6d5a6fa90e5d0818703f30c393850d48dd56f2170110',
+	'050e336d4e4878b0691fbe8e78426c3165d2dbb5f2ebb52a42ed7ecde123e35f',
 	'04ec229550c11fe15743d17a42bd2bf05b76f29bfabbf681da5f2d259131cd7f',
 	'64a8f8b89842e64a44af0c09cffbdd80f5de5ffce0b939d007d6797a4bae3874'
 ];

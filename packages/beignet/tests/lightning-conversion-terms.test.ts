@@ -9,6 +9,7 @@ import {
 } from '../src/lightning-conversion-quote';
 import {
 	CONVERSION_FEE_WEIGHT,
+	CONVERSION_PAYMENT_ROOM,
 	conversionFeeSats,
 	conversionKeepMsat,
 	conversionTermsDigest,
@@ -21,6 +22,7 @@ import {
 	conversionQuoteUseKey,
 	conversionTermsKey
 } from '../src/lightning-dual-conversion-store';
+import { payoutFloorSats } from '../src/lightning-dual-funding-data';
 import type {
 	IAssetConversionParentFacts,
 	IAssetConversionTerms,
@@ -193,9 +195,10 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 			expect(conversionFeeSats(333)).to.equal(999n);
 			expect(conversionFeeSats(334)).to.equal(1_002n);
 			const f = facts();
-			// A hundredth, the commitment fee at 253 sat/kw with no HTLC (244)
-			// and the two anchors (660) for the opener.
-			expect(conversionKeepMsat(true, 1_000_000n, f)).to.equal(10_904_000n);
+			// A hundredth, and for the opener the commitment fee at 253 sat/kw
+			// with one HTLC (288) and the two anchors (660), so it can take the
+			// other side's payment (TF2). With no units to carry, no room.
+			expect(conversionKeepMsat(true, 1_000_000n, f)).to.equal(10_948_000n);
 			expect(conversionKeepMsat(false, 1_000_000n, f)).to.equal(10_000_000n);
 			// At least 546 sats, and the larger dust limit where that is more.
 			expect(conversionKeepMsat(false, 10_000n, f)).to.equal(546_000n);
@@ -208,6 +211,65 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 			).to.equal(600_000n);
 		});
 
+		it('keeps, for the side that holds units, room for ten asset payments in a row on top of its reserve, and for the opener the fee with one HTLC (TF2)', () => {
+			const f = facts();
+			const keep = (opener: boolean, carrier = true): bigint =>
+				conversionKeepMsat(opener, 1_000_000n, f, carrier);
+			expect(CONVERSION_PAYMENT_ROOM).to.equal(10);
+			// Its three parts at the fixtures: the reserve, a hundredth (the
+			// payout floor at 253 sat/kw is 636); the room, ten carriers of
+			// 355 sats; and the opener's commitment fee with one HTLC and the
+			// anchors, 948.
+			expect(keep(false, false)).to.equal(10_000_000n);
+			expect(keep(false) - keep(false, false)).to.equal(3_550_000n);
+			expect(keep(true) - keep(false)).to.equal(948_000n);
+			expect(keep(true)).to.equal(14_498_000n);
+			expect(keep(false)).to.equal(13_550_000n);
+			// Without units the opener keeps the fee alone: no room.
+			expect(keep(true, false) - keep(false, false)).to.equal(948_000n);
+			// The carrier is just above the larger dust limit: 601 at 600.
+			const unequal = facts({
+				dustLimitSats: { opener: '354', acceptor: '600' }
+			});
+			expect(conversionKeepMsat(true, 1_000_000n, unequal, true)).to.equal(
+				16_958_000n
+			);
+			expect(conversionKeepMsat(false, 1_000_000n, unequal, true)).to.equal(
+				16_010_000n
+			);
+			expect(conversionKeepMsat(false, 1_000_000n, unequal)).to.equal(
+				10_000_000n
+			);
+		});
+
+		it('keeps the room on top of the payout floor where the floor sets the reserve, so ten carriers leave the output its recovery (TF2)', () => {
+			// 150,000 sats at 5,000 sat/kw: a hundredth is 1,500, the revoked
+			// floor at 20 sat/vB 3,390, the room 3,550, and the opener's fee
+			// with one HTLC 6,360.
+			const f = facts({
+				commitmentFeeratePerKw: 5_000,
+				parentValueSats: '150000'
+			});
+			const floor = payoutFloorSats(20, true);
+			expect(floor).to.equal(3_390);
+			expect(payoutFloorSats(20, false)).to.equal(3_270);
+			const opener = conversionKeepMsat(true, 150_000n, f, true);
+			const acceptor = conversionKeepMsat(false, 150_000n, f, true);
+			expect(opener).to.equal(13_300_000n);
+			expect(acceptor).to.equal(6_940_000n);
+			// The taker's output after ten carriers, the opener's after its fee.
+			const left = {
+				opener: Number(opener / 1000n) - 3_550 - 6_360,
+				acceptor: Number(acceptor / 1000n) - 3_550
+			};
+			expect(left).to.deep.equal({ opener: 3_390, acceptor: 3_390 });
+			for (const sats of Object.values(left)) {
+				expect(sats >= floor).to.equal(true);
+				// One carrier more leaves it under the floor a round checks.
+				expect(sats - 355 < payoutFloorSats(20, false)).to.equal(true);
+			}
+		});
+
 		const TO_ASSET_GOLDEN = {
 			opener:
 				'{"version":1,"channelId":"' +
@@ -216,9 +278,9 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				TXID +
 				'","outputIndex":1,"stateNumber":"7"},"direction":"to-asset","targetType":"0000000000000000000000000000000000000000000000000000000000000400","giver":"acceptor","candidate":{"dustLimitSats":{"opener":"354","acceptor":"354"},"maxAcceptedHtlcs":{"opener":483,"acceptor":483}},"contributions":{"opener":"0","acceptor":"0"},"units":{"holder":"acceptor","issuances":[{"assetId":"' +
 				ASSET_HEX +
-				'","amount":"586096"}]},"firstCommitment":{"commitmentFeeratePerKw":253,"balanceMsat":{"opener":"10904000","acceptor":"989096000"},"units":[{"assetId":"' +
+				'","amount":"582502"}]},"firstCommitment":{"commitmentFeeratePerKw":253,"balanceMsat":{"opener":"14498000","acceptor":"985502000"},"units":[{"assetId":"' +
 				ASSET_HEX +
-				'","opener":"586096","acceptor":"0"}]},"fees":{"fundingPayer":"acceptor","budgets":{"opener":"0","acceptor":"3000"},"feeratePerKw":1000},"agreement":{"reference":"' +
+				'","opener":"582502","acceptor":"0"}]},"fees":{"fundingPayer":"acceptor","budgets":{"opener":"0","acceptor":"3000"},"feeratePerKw":1000},"agreement":{"reference":"' +
 				'31'.repeat(32) +
 				'","expiresAt":1120},"lockDepth":3}',
 			acceptor:
@@ -228,9 +290,9 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				TXID +
 				'","outputIndex":1,"stateNumber":"7"},"direction":"to-asset","targetType":"0000000000000000000000000000000000000000000000000000000000000400","giver":"opener","candidate":{"dustLimitSats":{"opener":"354","acceptor":"354"},"maxAcceptedHtlcs":{"opener":483,"acceptor":483}},"contributions":{"opener":"0","acceptor":"0"},"units":{"holder":"opener","issuances":[{"assetId":"' +
 				ASSET_HEX +
-				'","amount":"387000"}]},"firstCommitment":{"commitmentFeeratePerKw":253,"balanceMsat":{"opener":"990000000","acceptor":"10000000"},"units":[{"assetId":"' +
+				'","amount":"383450"}]},"firstCommitment":{"commitmentFeeratePerKw":253,"balanceMsat":{"opener":"986450000","acceptor":"13550000"},"units":[{"assetId":"' +
 				ASSET_HEX +
-				'","opener":"0","acceptor":"387000"}]},"fees":{"fundingPayer":"opener","budgets":{"opener":"3000","acceptor":"0"},"feeratePerKw":1000},"agreement":{"reference":"' +
+				'","opener":"0","acceptor":"383450"}]},"fees":{"fundingPayer":"opener","budgets":{"opener":"3000","acceptor":"0"},"feeratePerKw":1000},"agreement":{"reference":"' +
 				'31'.repeat(32) +
 				'","expiresAt":1120},"lockDepth":3}'
 		};
@@ -251,7 +313,14 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 							opener: BigInt(f.balanceMsat.opener),
 							acceptor: BigInt(f.balanceMsat.acceptor)
 						};
-						const keepT = conversionKeepMsat(t === 'opener', 1_000_000n, f);
+						// The keep of the side that holds units: its room for ten
+						// asset payments included (TF2).
+						const keepT = conversionKeepMsat(
+							t === 'opener',
+							1_000_000n,
+							f,
+							true
+						);
 						const units = BigInt(terms.units.issuances[0].amount);
 						const paid = worth(units) + 1000n * B;
 						// The most: one unit more breaks the taker's keep.
@@ -303,7 +372,12 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				const units = BigInt(terms.units.issuances[0].amount);
 				const room =
 					BigInt(ctx.facts.balanceMsat[takerRole]) -
-					conversionKeepMsat(takerRole === 'opener', 1_000_000n, ctx.facts) -
+					conversionKeepMsat(
+						takerRole === 'opener',
+						1_000_000n,
+						ctx.facts,
+						true
+					) -
 					1000n * B;
 				expect(units > 0n).to.equal(true);
 				expect(worth(units, rate) <= room).to.equal(true);
@@ -370,6 +444,92 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				});
 				expect(terms.giver).to.equal('opener');
 				expect(terms.fees.withdrawalPayer).to.equal('opener');
+			}
+			// The giver as opener, short of the units' worth: it brings what
+			// keeps its hundredth at the larger capacity and the commitment fee
+			// with one HTLC, so the taker can pay it at once (TF2).
+			const poor = facts({
+				balanceMsat: { opener: '10000000', acceptor: '990000000' }
+			});
+			for (const side of ['taker', 'giver'] as const) {
+				const ctx = sideContext('acceptor', side, { direction: 'to-plain' });
+				const terms = conversionTermsOf(
+					ctx,
+					poor,
+					storedQuote(side === 'taker' ? 'peer' : 'local', { toAsset: false }),
+					sideLedger(side, 500_000n, 100_000n)
+				);
+				const y = 497_000_000n;
+				const c = BigInt(terms.contributions.opener);
+				expect(c).to.equal(502_977n);
+				expect(terms.contributions.acceptor).to.equal('0');
+				const keep = (sats: bigint): bigint =>
+					conversionKeepMsat(true, 1_000_000n + sats, poor);
+				// A hundredth of 1,502,977 sats and the fee with one HTLC, 948.
+				expect(keep(c)).to.equal(15_977_000n);
+				expect(10_000_000n - y + 1000n * c).to.equal(keep(c));
+				// 502,976 leaves it short.
+				expect(10_000_000n - y + 1000n * (c - 1n) < keep(c - 1n)).to.equal(
+					true
+				);
+				expect(terms.firstCommitment.balanceMsat).to.deep.equal({
+					opener: '15977000',
+					acceptor: String(990_000_000n + y)
+				});
+				expect(terms.fees.withdrawalPayer).to.equal('opener');
+			}
+		});
+
+		it("B2: to bitcoin no unit stays on the channel, so a giver that lands at its keep on a small channel at a high feerate is not held to the payee's floor (TF2)", () => {
+			// 20,000 sats at 5,000 sat/kw, the taker holding every sat and
+			// selling 10,000 units at one a sat less the 3,000-sat fee to a giver
+			// that holds no sat: the giver brings what keeps 546 sats and, when
+			// it opened the channel, the fee with one HTLC, 6,360. Its output
+			// after one carrier, 901 sats, is under the payout floor of 3,390,
+			// which binds only to an asset.
+			const floor = 1000n * BigInt(payoutFloorSats(20, true));
+			for (const [takerRole, brings, lands] of [
+				['opener', '7546', 546_000n],
+				['acceptor', '13906', 6_906_000n]
+			] as const) {
+				const giverRole = other(takerRole);
+				const small = facts({
+					commitmentFeeratePerKw: 5_000,
+					parentValueSats: '20000',
+					balanceMsat: { [takerRole]: '20000000', [giverRole]: '0' } as {
+						opener: string;
+						acceptor: string;
+					}
+				});
+				for (const side of ['taker', 'giver'] as const) {
+					const row = `the taker the ${takerRole}, the ${side}`;
+					const terms = conversionTermsOf(
+						sideContext(takerRole, side, { direction: 'to-plain' }),
+						small,
+						storedQuote(side === 'taker' ? 'peer' : 'local', {
+							toAsset: false
+						}),
+						sideLedger(side, 10_000n, 100n)
+					);
+					expect(terms.contributions[giverRole], row).to.equal(brings);
+					expect(terms.contributions[takerRole], row).to.equal('0');
+					expect(terms.firstCommitment.balanceMsat[giverRole], row).to.equal(
+						String(lands)
+					);
+					expect(lands, row).to.equal(
+						conversionKeepMsat(
+							giverRole === 'opener',
+							20_000n + BigInt(brings),
+							small
+						)
+					);
+					// The payee's floor, were it asked to bitcoin, would refuse it.
+					expect(
+						lands + 355_000n - (giverRole === 'opener' ? 6_360_000n : 0n) <
+							floor,
+						row
+					).to.equal(true);
+				}
 			}
 		});
 
@@ -467,14 +627,14 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 			expect(
 				toAsset(
 					facts({
-						balanceMsat: { opener: '13904000', acceptor: '986096000' }
+						balanceMsat: { opener: '17498000', acceptor: '982502000' }
 					})
 				)
 			).to.equal(x.nothing);
 			expect(
 				toAsset(
 					facts({
-						balanceMsat: { opener: '13905000', acceptor: '986095000' }
+						balanceMsat: { opener: '17499000', acceptor: '982501000' }
 					})
 				)
 			).to.equal(undefined);
@@ -486,8 +646,8 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				undefined
 			);
 			// Past the fill, before the reserve.
-			expect(toAsset(facts(), { fill: 586_095n })).to.equal(x.exceeds);
-			expect(toAsset(facts(), { fill: 586_096n })).to.equal(undefined);
+			expect(toAsset(facts(), { fill: 582_501n })).to.equal(x.exceeds);
+			expect(toAsset(facts(), { fill: 582_502n })).to.equal(undefined);
 			expect(toBitcoin(ok, facts(), { fill: 499_999_999n })).to.equal(
 				x.exceeds
 			);
@@ -516,6 +676,126 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 				);
 			expect(giverOpens()).to.equal(x.reserve);
 			expect(giverOpens(0n)).to.equal(x.exceeds);
+		});
+
+		it("B3: to an asset, a giver that opened the channel keeps the commitment fee with one HTLC, so it can take the taker's first payment, to the sat (TF2)", () => {
+			const reserve = "Asset conversion would breach the quote giver's reserve";
+			// The taker the acceptor holds every sat at 253 sat/kw, the quote at
+			// 253 sat/kw (fee 759): it keeps 636, the payout floor, and 3,550.
+			const build = (sats: bigint): IAssetConversionTerms =>
+				conversionTermsOf(
+					sideContext('acceptor', 'taker'),
+					facts({
+						parentValueSats: String(sats),
+						balanceMsat: { opener: '0', acceptor: String(1000n * sats) }
+					}),
+					storedQuote('peer', { feeratePerKw: 253 })
+				);
+			// A sat less and the giver lands a sat short.
+			expect(refusalOf(() => build(5_679n))).to.equal(reserve);
+			const terms = build(5_680n);
+			expect(terms.units.issuances[0].amount).to.equal('735');
+			// The giver lands at its 546 and the fee with one HTLC, 948.
+			expect(terms.firstCommitment.balanceMsat.opener).to.equal('1494000');
+			expect(
+				conversionKeepMsat(true, 5_680n, facts({ parentValueSats: '5680' }))
+			).to.equal(1_494_000n);
+		});
+
+		/**
+		 * At 5,000 sat/kw and dust 354, the taker of `takerRole` holding every
+		 * one of `sats`, the quote at 253 sat/kw (fee 759), one unit a sat.
+		 */
+		const payeeBuild = (
+			takerRole: 'opener' | 'acceptor',
+			sats: bigint
+		): IAssetConversionTerms =>
+			conversionTermsOf(
+				sideContext(takerRole, 'taker'),
+				facts({
+					commitmentFeeratePerKw: 5_000,
+					parentValueSats: String(sats),
+					balanceMsat:
+						takerRole === 'opener'
+							? { opener: String(1000n * sats), acceptor: '0' }
+							: { opener: '0', acceptor: String(1000n * sats) }
+				}),
+				storedQuote('peer', { feeratePerKw: 253 })
+			);
+		const payee = {
+			// The taker keeps 13,300 and buys 2,276 units; the giver acceptor's
+			// output after one carrier, 3,035 + 355, is the floor.
+			opener: {
+				units: '2276',
+				balanceMsat: { opener: '13300000', acceptor: '3035000' },
+				output: 3_035 + 355
+			},
+			// The taker keeps 6,940 and buys 8,636 units; the giver opener's
+			// output after one carrier and the fee with one HTLC, 9,395 + 355
+			// - 6,360, is the floor.
+			acceptor: {
+				units: '8636',
+				balanceMsat: { opener: '9395000', acceptor: '6940000' },
+				output: 9_395 + 355 - 6_360
+			}
+		};
+		for (const takerRole of ['opener', 'acceptor'] as const)
+			it(`B3: to an asset, a giver is refused whose output, once the taker's first payment brings it units and while its next is pending, could not pay their recovery, the taker the ${takerRole} (TF2)`, () => {
+				expect(refusalOf(() => payeeBuild(takerRole, 16_334n))).to.equal(
+					"Asset conversion would breach the quote giver's reserve"
+				);
+				const terms = payeeBuild(takerRole, 16_335n);
+				const want = payee[takerRole];
+				expect(terms.units.issuances[0].amount).to.equal(want.units);
+				expect(terms.firstCommitment.balanceMsat).to.deep.equal(
+					want.balanceMsat
+				);
+				expect(want.output).to.equal(payoutFloorSats(20, true));
+			});
+
+		it("B3: the payee's floor takes the first payment's carrier at the larger dust limit, 601 sats at dust limits of 354 and 600 (TF2)", () => {
+			// At 5,000 sat/kw the taker keeps the floor, 3,390, ten 601-sat
+			// carriers and, when it opened the channel, the fee with one HTLC,
+			// 6,360; the giver lands where one 601-sat carrier brings its output
+			// to the floor, at 18,549 sats in either role.
+			const build = (
+				takerRole: 'opener' | 'acceptor',
+				sats: bigint
+			): IAssetConversionTerms =>
+				conversionTermsOf(
+					sideContext(takerRole, 'taker'),
+					facts({
+						commitmentFeeratePerKw: 5_000,
+						dustLimitSats: { opener: '354', acceptor: '600' },
+						parentValueSats: String(sats),
+						balanceMsat:
+							takerRole === 'opener'
+								? { opener: String(1000n * sats), acceptor: '0' }
+								: { opener: '0', acceptor: String(1000n * sats) }
+					}),
+					storedQuote('peer', { feeratePerKw: 253 })
+				);
+			const floor = payoutFloorSats(20, true);
+			for (const [takerRole, balanceMsat, output] of [
+				['opener', { opener: '15760000', acceptor: '2789000' }, 2_789 + 601],
+				[
+					'acceptor',
+					{ opener: '9149000', acceptor: '9400000' },
+					9_149 + 601 - 6_360
+				]
+			] as const) {
+				expect(
+					build(takerRole, 18_549n).firstCommitment.balanceMsat,
+					takerRole
+				).to.deep.equal(balanceMsat);
+				expect(output, takerRole).to.equal(floor);
+				// A 355-sat carrier would leave it short there.
+				expect(output - 601 + 355 < floor, takerRole).to.equal(true);
+				expect(
+					refusalOf(() => build(takerRole, 18_548n)),
+					takerRole
+				).to.equal("Asset conversion would breach the quote giver's reserve");
+			}
 		});
 
 		it('B3: a channel with a conversion era row is refused to bitcoin through the host', async () => {
@@ -785,7 +1065,7 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 					ctx: giverContext({ direction: 'to-plain' }),
 					terms: takerTerms({ toAsset: false }, 'to-plain')
 				},
-				{ text: x.tooFew, side: () => giver({}, 586_095n) },
+				{ text: x.tooFew, side: () => giver({}, 582_501n) },
 				// A use row that does not read refuses, failing closed.
 				{
 					text: 'Unreadable asset conversion quote use',

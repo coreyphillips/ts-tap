@@ -582,8 +582,9 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 				)
 			).to.equal(NOTHING);
 			expect(empty.asked).to.deep.equal([]);
-			// To an asset the opener keeps 10,904,000 msat at 1,000,000 sats
-			// and 253 sat/kw, and the fee at 4 sat/vB is 3,000 sats.
+			// To an asset the opener keeps 14,498,000 msat at 1,000,000 sats
+			// and 253 sat/kw, the room for ten asset payments and the fee with
+			// one HTLC included (TF2), and the fee at 4 sat/vB is 3,000 sats.
 			const poor = track(await converting());
 			const quote = (): Promise<string> =>
 				outcome(() =>
@@ -594,15 +595,15 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 					})
 				);
 			Object.assign(poor.rows[0], {
-				localBalanceMsat: 13_903_999n,
-				remoteBalanceMsat: 986_096_001n
+				localBalanceMsat: 17_497_999n,
+				remoteBalanceMsat: 982_502_001n
 			});
 			expect(await quote()).to.equal(NOTHING);
 			expect(poor.asked).to.deep.equal([]);
 			// At the keep and the fee the rate decides, after the ask.
 			Object.assign(poor.rows[0], {
-				localBalanceMsat: 13_904_000n,
-				remoteBalanceMsat: 986_096_000n
+				localBalanceMsat: 17_498_000n,
+				remoteBalanceMsat: 982_502_000n
 			});
 			expect(await quote()).to.equal(NOTHING);
 			expect(poor.asked).to.have.length(1);
@@ -864,11 +865,12 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 				expect(c.asked).to.have.length(1);
 				const asked = c.asked[0];
 				// To an asset the taker pays its balance above its keep
-				// (10,000 sats, the commitment fee at 253 sat/kw and the
-				// anchors: 10,904,000 msat) and the fee for units at one a
-				// sat; to bitcoin it sells its 500,000 units less the fee.
-				const units = toAsset ? 586_096n : 500_000n;
-				const bitcoinMsat = toAsset ? 589_096_000n : 497_000_000n;
+				// (10,000 sats, the room for ten asset payments, 3,550, and
+				// the commitment fee at 253 sat/kw with one HTLC and the
+				// anchors, 948: 14,498,000 msat; TF2) and the fee for units at
+				// one a sat; to bitcoin it sells its 500,000 units less the fee.
+				const units = toAsset ? 582_502n : 500_000n;
+				const bitcoinMsat = toAsset ? 585_502_000n : 497_000_000n;
 				expect(quoted).to.deep.equal({
 					quoteId: asked.id,
 					peer: KEY,
@@ -1130,7 +1132,7 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 					trade: started.trade
 				}
 			});
-			expect(started.trade?.units).to.equal(586_096n);
+			expect(started.trade?.units).to.equal(582_502n);
 			// The record keeps the quote's rate: once the book has let the
 			// quote go, the trade still shows while the terms last (#2151 T2a).
 			c.made.clock.now += 200n;

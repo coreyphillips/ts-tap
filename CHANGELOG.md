@@ -5,6 +5,17 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): a conversion to an
+  asset keeps bitcoin for ten asset payments in a row, each once the last
+  has settled, so its taker buys fewer units: about 3,600 sats' worth at 1
+  sat/vB, a larger share of a small channel. A giver that opened the
+  channel keeps, or to bitcoin brings, one payment's share of the
+  commitment fee, so the taker can pay it straight after. A conversion that
+  would leave the giver unable to take the taker's first payment is refused
+  ("Asset conversion would breach the quote giver's reserve"). Two wallet
+  hosts on either side of this change cannot convert together: the giver
+  declines "Asset conversion terms differ from the quote", and a new quote
+  waits until the refused one expires.
 - Asset Lightning: a channel's funding takes the fewest coins. An asset
   opening's contribution, an overlay asset channel's funding and a
   conversion's giver coin select native witness coins largest first,

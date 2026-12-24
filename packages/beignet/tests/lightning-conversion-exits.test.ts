@@ -15,7 +15,8 @@ import {
 	conversionFeeSats,
 	conversionKeepMsat,
 	conversionTermsOf,
-	CONVERSION_TERMS_TEXTS
+	CONVERSION_TERMS_TEXTS,
+	mostUnitsWithin
 } from '../src/lightning-conversion-terms';
 import { DualConversionHost } from '../src/lightning-dual-conversion';
 import {
@@ -1441,8 +1442,18 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 							f,
 							true
 						);
-						if (keep > conversionKeepMsat(takerRole === 'opener', capacity, f))
-							floored++;
+						// The carrier's part of the keep: the room for ten asset
+						// payments, on top of the payout floor where the floor
+						// is above the plain reserve (TF2).
+						let plain = capacity / 100n;
+						if (plain < 546n) plain = 546n;
+						if (plain < 354n) plain = 354n;
+						const over = BigInt(floor) > plain ? BigInt(floor) - plain : 0n;
+						expect(
+							keep - conversionKeepMsat(takerRole === 'opener', capacity, f),
+							row
+						).to.equal(1000n * (10n * 355n + over));
+						if (over > 0n) floored++;
 						let terms: ReturnType<typeof conversionTermsOf>;
 						try {
 							terms = termsOver(takerRole, f);
@@ -1556,26 +1567,43 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 							);
 						}
 					}
-			// The carrier raised the keep in rows of every feerate.
+			// The payout floor raised the reserve in rows of every feerate: 30
+			// of the 54.
 			expect(floored).to.be.greaterThan(6);
 		});
 
-		it('the giver, which holds no unit on the candidate, keeps its plain reserve: a giver past it and short of a carrier still trades', () => {
+		it("the giver, which holds no unit on the candidate, keeps its plain reserve, but is refused where the taker's first payment would leave its output short of the units' recovery (TF2)", () => {
 			// 2,000,000 sats at 1,000,000 sat/kw: the acceptor giver keeps
 			// 20,000 sats, a carrier would need 612,330; the opener taker buys
-			// one unit of 10,000 sats above its own keep and the fee.
+			// one unit of 10,000 sats above its own keep, the room for ten
+			// payments and the fee with one HTLC included, and the fee.
 			const f = parentFacts({
 				commitmentFeeratePerKw: 1_000_000,
 				parentValueSats: '2000000',
-				balanceMsat: { opener: '1591749000', acceptor: '408251000' }
+				balanceMsat: { opener: '1767299000', acceptor: '232701000' }
 			});
-			const terms = termsOver('opener', f, { coefficient: 10_000n, scale: 0 });
-			expect(terms.units.issuances[0].amount).to.equal('1');
-			const giver = BigInt(terms.firstCommitment.balanceMsat.acceptor);
-			expect(giver).to.equal(419_010_000n);
+			// The keep grew by 175,550 sats: the room (3,550) and one HTLC's
+			// weight at 1,000,000 sat/kw (172,000).
+			expect(conversionKeepMsat(true, 2_000_000n, f, true)).to.equal(
+				1_756_540_000n
+			);
+			const rate = { coefficient: 10_000n, scale: 0 };
+			expect(
+				mostUnitsWithin(
+					1_767_299_000n -
+						conversionKeepMsat(true, 2_000_000n, f, true) -
+						1000n * conversionFeeSats(253),
+					rate
+				)
+			).to.equal(1n);
+			// The giver would land at 243,460 sats, past its plain keep and
+			// far under the floor once a carrier brings it units.
+			const giver = 232_701_000n + 10_000_000n + 1000n * conversionFeeSats(253);
+			expect(giver).to.equal(243_460_000n);
 			expect(giver >= conversionKeepMsat(false, 2_000_000n, f)).to.equal(true);
-			expect(giver < conversionKeepMsat(false, 2_000_000n, f, true)).to.equal(
-				true
+			expect(giver + 355_000n < 612_330_000n).to.equal(true);
+			expect(refusalOf(() => termsOver('opener', f, rate))).to.equal(
+				CONVERSION_TERMS_TEXTS.reserve
 			);
 		});
 
@@ -1599,13 +1627,15 @@ describe('signConversionExits and verifyConversionExits of the wallet host (#215
 
 		it("at the keep-plus-fee boundary the builder and quoteConversion's pre-ask both pass, and one msat below both refuse before any rate decides", async () => {
 			// 40,000 sats at 253 sat/kw: the plain reserve is 546 sats, the
-			// carrier 636, so the opener keeps 1,540,000 msat; the fee at 4
-			// sat/vB is 3,000 sats.
+			// carrier 636, the room for ten payments 3,550 and the opener's fee
+			// with one HTLC 948, so it keeps 5,134,000 msat (TF2); the fee at
+			// 4 sat/vB is 3,000 sats.
 			const f = parentFacts({ parentValueSats: '40000' });
 			const keep = conversionKeepMsat(true, 40_000n, f, true);
-			expect(keep).to.equal(1_540_000n);
-			expect(conversionKeepMsat(true, 40_000n, f)).to.equal(1_450_000n);
+			expect(keep).to.equal(5_134_000n);
+			expect(conversionKeepMsat(true, 40_000n, f)).to.equal(1_494_000n);
 			const boundary = keep + 1000n * conversionFeeSats(1_000);
+			expect(boundary).to.equal(8_134_000n);
 			// A rate whose unit is worth under a msat, so only the keep and the fee decide.
 			const cheap = { coefficient: 10n ** 14n, scale: 0 };
 			const build = (taker: bigint): string | undefined =>

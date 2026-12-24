@@ -146,10 +146,14 @@ const changedKeys = (
 /** The candidate's own fee: every prevout less its outputs. */
 const ownFee = (a: FundingArgs): bigint =>
 	sumOf(a.prevouts.values) - sumOf(a.unsigned.outs.map((o) => BigInt(o.value)));
-/** To an asset, by the taker's opening role, the balances that buy exactly the giver's 600 units: no asset change. */
+/**
+ * To an asset, by the taker's opening role, the balances that buy exactly
+ * the giver's 600 units above the taker's keep, its room for ten asset
+ * payments included (TF2): no asset change.
+ */
 const ALL_UNITS = {
-	opener: { opener: '614000000', acceptor: '386000000' },
-	acceptor: { opener: '387000000', acceptor: '613000000' }
+	opener: { opener: '617594000', acceptor: '382406000' },
+	acceptor: { opener: '383450000', acceptor: '616550000' }
 };
 /** The x-only form a BIP 86 key is spent under. */
 const xOnly = (key: Buffer): Buffer =>

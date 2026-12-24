@@ -1489,7 +1489,7 @@ export const finalDigestOf = (w: World, f: Finalized): Buffer => {
 	);
 };
 
-/** The commitment fee and two anchors the opener pays, as the keep prices them. */
+/** The commitment fee with no HTLC and the two anchors, the opener's output's cost. */
 export const openerCostSats = (feeratePerKw: number): number =>
 	Math.floor((968 * feeratePerKw) / 1000) + 660;
 
