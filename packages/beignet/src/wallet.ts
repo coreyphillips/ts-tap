@@ -1,5 +1,11 @@
 import type { ISendTransaction, Wallet } from 'beignet';
-import { EAddressType, EBoostType, EFeeId, toBitcoinJsNetwork } from 'beignet';
+import {
+	EAddressType,
+	EBoostType,
+	ECoinSelectPreference,
+	EFeeId,
+	toBitcoinJsNetwork
+} from 'beignet';
 import {
 	Psbt,
 	Transaction,
@@ -64,6 +70,18 @@ const fundingTag = (id?: string): string => {
 		);
 	return FEE_TAG + id;
 };
+/**
+ * The refusals of a channel funding's selection over its confirmed coins
+ * after which it selects again over every coin (TF1): too few coins, or a
+ * fee past the caller's limit or the adapter's own. Any other throw stands.
+ */
+const SELECT_AGAIN: readonly string[] = [
+	BeignetLightningErrorCode.FundingInputs,
+	WalletErrorCode.FeeAboveLimit,
+	BeignetErrorCode.Fee
+];
+const selectsAgain = (error: unknown): boolean =>
+	error instanceof TapError && SELECT_AGAIN.includes(error.code);
 const inputPoint = (input: { hash: Buffer; index: number }): string =>
 	`${Buffer.from(input.hash).reverse().toString('hex')}:${input.index}`;
 
@@ -342,7 +360,14 @@ export class BeignetWallet implements AnchorWallet {
 			// temporary output, then return the excess to wallet change before
 			// signing. That bypasses Beignet's check, so maxFee replaces it below.
 			const total = outputs.reduce((sum, output) => sum + sat(output.value), 0);
-			const padding = Math.max(0, Math.ceil(feeRate * 2000) - total);
+			const padding = Math.max(
+				0,
+				Math.ceil(feeRate * 2000) - total,
+				// A channel's funding also pads by the anchors' extra fee beyond
+				// their value (TF1), so a largest-first pick never leaves a
+				// negative refund while other coins would pay it.
+				channel === 'funding' ? extraFee - anchorValue : 0
+			);
 			const txs = outputs.map((o, i) => ({
 				address: address.fromOutputScript(o.pkScript, this.network),
 				amount: sat(o.value) + (i === 0 ? padding : 0)
@@ -412,111 +437,160 @@ export class BeignetWallet implements AnchorWallet {
 				value: o.amount,
 				index
 			}));
-			const picked = this.wallet.transaction.autoCoinSelect({
-				inputs,
-				outputs: targets,
-				changeAddress: changeTo.address,
-				satsPerByte: feeRate,
-				coinSelectPreference: this.wallet.coinSelectPreference
-			});
-			if (nativeWitnessOnly && picked.isErr()) throw short(picked.error);
-			const selection = unwrap(picked);
-			// Built from explicit data rather than through buildPsbt, which resets
-			// the wallet's one shared staged send and so wipes a send the host is
-			// still composing.
-			const original = unwrap(
-				await this.wallet.transaction.createUnsignedPsbt({
-					transactionData: {
-						...STAGED_SEND_DEFAULTS,
-						tags: [],
-						inputs: selection.inputs,
-						outputs: targets,
-						// Selection prices at the raw rate, so a fractional rate gives a
-						// fractional fee and change that is not a whole satoshi.
-						fee: Math.ceil(selection.fee),
-						satsPerByte: feeRate,
-						changeAddress: changeTo.address
-					},
-					shuffleOutputs: false,
-					// Unreserved coins are checked again for a freeze made meanwhile.
-					spendFrozen: reserved.size > 0
-				})
-			);
-			const psbt = new Psbt({ network: this.network });
-			psbt.setVersion(original.version);
-			psbt.setLocktime(original.locktime);
-			original.txInputs.forEach((input, i) =>
-				psbt.addInput({ ...input, ...original.data.inputs[i] })
-			);
-			const changeIndex =
-				original.txOutputs.length > outputs.length
-					? original.txOutputs.length - 1
-					: -1;
-			const refund = padding + anchorValue - extraFee;
-			original.txOutputs.forEach((o, i) => {
-				if (i < outputs.length && !o.script.equals(outputs[i].pkScript))
-					throw new TapError(
-						BeignetErrorCode.Funding,
-						'wallet reordered fixed outputs'
-					);
-				const value =
-					i < outputs.length
-						? sat(outputs[i].value)
-						: o.value + (i === changeIndex ? refund : 0);
-				if (value < 330)
-					throw nativeWitnessOnly
-						? short()
-						: new TapError(
-								BeignetErrorCode.Funding,
-								'insufficient wallet change for the anchor fee'
-							);
-				psbt.addOutput({
-					script: o.script,
-					value,
-					...original.data.outputs[i]
+			/**
+			 * One selection over `coins` in `preference`'s order, built and held
+			 * to both fee limits. Nothing is frozen yet, so a refusal here
+			 * leaves no reservation behind.
+			 */
+			const fund = async (
+				coins: typeof inputs,
+				preference: ECoinSelectPreference
+			): Promise<{ psbt: Psbt; fee: number }> => {
+				const picked = this.wallet.transaction.autoCoinSelect({
+					inputs: coins,
+					outputs: targets,
+					changeAddress: changeTo.address,
+					satsPerByte: feeRate,
+					coinSelectPreference: preference
 				});
-			});
-			if (changeIndex < 0) {
-				if (refund < 0)
-					throw nativeWitnessOnly
-						? short()
-						: new TapError(
-								BeignetErrorCode.Funding,
-								'insufficient funds for additional anchor fees'
-							);
-				// Charge for a new output only when there is enough refundable value
-				// to create it. An exact-funding transaction needs no extra output fee.
-				const changeValue = refund - Math.ceil(44 * feeRate);
-				if (changeValue >= 546) {
-					const change = unwrap(await this.wallet.getChangeAddress());
-					const script = address.toOutputScript(change.address, this.network);
-					if (script.length === 34 && script[0] === 0x51) {
-						const root = unwrap(await this.wallet.getBip32Interface());
-						psbt.addOutput({
-							script,
-							value: changeValue,
-							tapInternalKey: root.derivePath(change.path).publicKey.subarray(1)
-						});
-					} else psbt.addOutput({ script, value: changeValue });
+				if (nativeWitnessOnly && picked.isErr()) throw short(picked.error);
+				const selection = unwrap(picked);
+				// Built from explicit data rather than through buildPsbt, which resets
+				// the wallet's one shared staged send and so wipes a send the host is
+				// still composing.
+				const original = unwrap(
+					await this.wallet.transaction.createUnsignedPsbt({
+						transactionData: {
+							...STAGED_SEND_DEFAULTS,
+							tags: [],
+							inputs: selection.inputs,
+							outputs: targets,
+							// Selection prices at the raw rate, so a fractional rate gives a
+							// fractional fee and change that is not a whole satoshi.
+							fee: Math.ceil(selection.fee),
+							satsPerByte: feeRate,
+							changeAddress: changeTo.address
+						},
+						shuffleOutputs: false,
+						// Unreserved coins are checked again for a freeze made meanwhile.
+						spendFrozen: reserved.size > 0
+					})
+				);
+				const psbt = new Psbt({ network: this.network });
+				psbt.setVersion(original.version);
+				psbt.setLocktime(original.locktime);
+				original.txInputs.forEach((input, i) =>
+					psbt.addInput({ ...input, ...original.data.inputs[i] })
+				);
+				const changeIndex =
+					original.txOutputs.length > outputs.length
+						? original.txOutputs.length - 1
+						: -1;
+				const refund = padding + anchorValue - extraFee;
+				original.txOutputs.forEach((o, i) => {
+					if (i < outputs.length && !o.script.equals(outputs[i].pkScript))
+						throw new TapError(
+							BeignetErrorCode.Funding,
+							'wallet reordered fixed outputs'
+						);
+					const value =
+						i < outputs.length
+							? sat(outputs[i].value)
+							: o.value + (i === changeIndex ? refund : 0);
+					// A channel's funding never leaves a negative refund (its
+					// padding), so a change below 330 sat here is one a pick of
+					// the fewest coins left small, not a shortfall: the fee takes
+					// it, and no other coin is spent for it.
+					if (
+						value < 330 &&
+						value >= 0 &&
+						i === changeIndex &&
+						channel === 'funding'
+					)
+						return;
+					if (value < 330)
+						throw nativeWitnessOnly
+							? short()
+							: new TapError(
+									BeignetErrorCode.Funding,
+									'insufficient wallet change for the anchor fee'
+								);
+					psbt.addOutput({
+						script: o.script,
+						value,
+						...original.data.outputs[i]
+					});
+				});
+				if (changeIndex < 0) {
+					if (refund < 0)
+						throw nativeWitnessOnly
+							? short()
+							: new TapError(
+									BeignetErrorCode.Funding,
+									'insufficient funds for additional anchor fees'
+								);
+					// Charge for a new output only when there is enough refundable value
+					// to create it. An exact-funding transaction needs no extra output fee.
+					const changeValue = refund - Math.ceil(44 * feeRate);
+					if (changeValue >= 546) {
+						const change = unwrap(await this.wallet.getChangeAddress());
+						const script = address.toOutputScript(change.address, this.network);
+						if (script.length === 34 && script[0] === 0x51) {
+							const root = unwrap(await this.wallet.getBip32Interface());
+							psbt.addOutput({
+								script,
+								value: changeValue,
+								tapInternalKey: root
+									.derivePath(change.path)
+									.publicKey.subarray(1)
+							});
+						} else psbt.addOutput({ script, value: changeValue });
+					}
 				}
-			}
-			// anchorValue counts the asset inputs, which are not in this PSBT.
-			const fee =
-				psbt.txInputs.reduce((sum, _, i) => sum + spentValue(psbt, i), 0) +
-				anchorValue -
-				psbt.txOutputs.reduce((sum, o) => sum + o.value, 0);
-			if (fee > this.maxFee)
-				throw new TapError(
-					BeignetErrorCode.Fee,
-					`fee of ${fee} sat is above the ${this.maxFee} sat limit`
+				// anchorValue counts the asset inputs, which are not in this PSBT.
+				const fee =
+					psbt.txInputs.reduce((sum, _, i) => sum + spentValue(psbt, i), 0) +
+					anchorValue -
+					psbt.txOutputs.reduce((sum, o) => sum + o.value, 0);
+				if (fee > this.maxFee)
+					throw new TapError(
+						BeignetErrorCode.Fee,
+						`fee of ${fee} sat is above the ${this.maxFee} sat limit`
+					);
+				// The caller's own ceiling for this transaction. Nothing is frozen
+				// yet, so refusing here leaves no reservation behind.
+				if (maxFee !== undefined && BigInt(fee) > maxFee)
+					throw new TapError(
+						WalletErrorCode.FeeAboveLimit,
+						`fee of ${fee} sat is above the ${maxFee} sat limit`
+					);
+				return { psbt, fee };
+			};
+			// Which coins (TF1, G-A). A channel's fresh funding takes the fewest
+			// that pay, largest first, whatever the wallet prefers: from the
+			// confirmed coins (a listed height above 0), and from every coin
+			// only when those are too few or pay only past a fee limit. Both
+			// passes select from the one read above. A retry or a reclaim
+			// spends every coin it reserved. Anything else, an ordinary
+			// retry included, keeps the wallet's preference.
+			let funded: { psbt: Psbt; fee: number } | undefined;
+			if (channel === 'funding' && !reserved.size) {
+				const confirmed = inputs.filter((u) => u.height > 0);
+				if (confirmed.length)
+					try {
+						funded = await fund(confirmed, ECoinSelectPreference.large);
+					} catch (error) {
+						if (!selectsAgain(error)) throw error;
+					}
+				funded ??= await fund(inputs, ECoinSelectPreference.large);
+			} else
+				funded = await fund(
+					inputs,
+					channel !== undefined && reserved.size > 0
+						? ECoinSelectPreference.consolidate
+						: this.wallet.coinSelectPreference
 				);
-			// The caller's own ceiling for this transaction. Nothing is frozen
-			// yet, so refusing here leaves no reservation behind.
-			if (maxFee !== undefined && BigInt(fee) > maxFee)
-				throw new TapError(
-					WalletErrorCode.FeeAboveLimit,
-					`fee of ${fee} sat is above the ${maxFee} sat limit`
-				);
+			const { psbt, fee } = funded;
 			const reservation: FundingReservation = {
 				id: reservationId,
 				coins: psbt.txInputs.map(inputPoint)

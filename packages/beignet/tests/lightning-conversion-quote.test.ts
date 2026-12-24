@@ -123,7 +123,12 @@ const giving = async (
 		{
 			channelId: Buffer.from(CHANNEL, 'hex'),
 			peerPubkey: TAKER_HEX,
-			state: native.channel.ChannelState.NORMAL,
+			// As the engine lists them open: a plain final channel NORMAL, an
+			// asset channel of the splice profile CHANNEL_READY at most (a
+			// string: the pin's ChannelState has no such member).
+			state: toAsset
+				? native.channel.ChannelState.NORMAL
+				: ('CHANNEL_READY' as never),
 			fundingSatoshis: 1_000_000n,
 			...(toAsset ? {} : { auxiliary: true as const })
 		}
@@ -242,6 +247,29 @@ describe('the conversion quote kind (#2151 T1b)', () => {
 				coefficient: 101_000_002n,
 				scale: 0
 			});
+		});
+
+		// TF1 (G-B): the engine lists an asset opening and a converted era to
+		// an asset at CHANNEL_READY when open, never NORMAL.
+		it('to bitcoin over an asset channel at CHANNEL_READY, as the engine lists the splice profile open, and still at NORMAL, as it lists an overlay channel', async () => {
+			const g = await giving(false);
+			expect(g.side.rows[0]).to.include({
+				state: 'CHANNEL_READY',
+				auxiliary: true
+			});
+			expect(await outcome(g.price(g.request()))).to.equal('priced');
+			const overlay = await giving(false);
+			overlay.side.rows[0].state = native.channel.ChannelState.NORMAL;
+			expect(await outcome(overlay.price(overlay.request()))).to.equal(
+				'priced'
+			);
+			// A bitcoin channel is open at NORMAL, to an asset; at
+			// CHANNEL_READY it is refused (the refusal table).
+			const plain = await giving();
+			expect(plain.side.rows[0].state).to.equal(
+				native.channel.ChannelState.NORMAL
+			);
+			expect(await outcome(plain.price(plain.request()))).to.equal('priced');
 		});
 
 		it("counts a live conversion quote against maxUnitsOut and maxUnitsIn, in the book and before it, and never against what the peer's channels hold for payments", async () => {
@@ -365,9 +393,57 @@ describe('the conversion quote kind (#2151 T1b)', () => {
 					`${REFUSED} a bitcoin channel converts to an asset, not to bitcoin`,
 					(g): rfq.QuoteRequest => {
 						delete g.side.rows[0].auxiliary;
+						// Open as a bitcoin channel, so the kind is what refuses.
+						g.side.rows[0].state = native.channel.ChannelState.NORMAL;
 						return g.request();
 					},
 					false
+				],
+				// TF1 (G-B): an asset channel is open at CHANNEL_READY only, and
+				// a bitcoin channel at NORMAL only.
+				...(
+					[
+						'AWAITING_TX_SIGNATURES',
+						'SPLICING',
+						'AWAITING_FUNDING_CONFIRMED',
+						'AWAITING_CHANNEL_READY',
+						'AWAITING_REESTABLISH',
+						'ERRORED',
+						'SHUTTING_DOWN',
+						'NEGOTIATING_CLOSING',
+						'CLOSED',
+						'FORCE_CLOSED'
+					] as const
+				).map(
+					(
+						state
+					): [string, string, (g: Giving) => rfq.QuoteRequest, boolean] => [
+						`an asset channel at ${state}`,
+						'ERR_BEIGNET_LN_UNKNOWN_CHANNEL the conversion quote names no open channel with the peer',
+						(g): rfq.QuoteRequest => {
+							g.side.rows[0].state = state as never;
+							return g.request();
+						},
+						false
+					]
+				),
+				[
+					'an asset channel at CHANNEL_READY with another peer',
+					'ERR_BEIGNET_LN_UNKNOWN_CHANNEL the conversion quote names no open channel with the peer',
+					(g): rfq.QuoteRequest => {
+						g.side.rows[0].state = 'CHANNEL_READY' as never;
+						g.side.rows[0].peerPubkey = OTHER.toString('hex');
+						return g.request();
+					},
+					false
+				],
+				[
+					'a bitcoin channel at CHANNEL_READY, to an asset',
+					'ERR_BEIGNET_LN_UNKNOWN_CHANNEL the conversion quote names no open channel with the peer',
+					(g): rfq.QuoteRequest => {
+						g.side.rows[0].state = 'CHANNEL_READY' as never;
+						return g.request();
+					}
 				],
 				...(['pending', 'released', 'funded'] as const).map(
 					(state): [string, string, (g: Giving) => rfq.QuoteRequest] => [

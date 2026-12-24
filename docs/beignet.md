@@ -894,9 +894,17 @@ A wallet may hold coins of other kinds beside them, and no open fails
 because it does. The funding wallet asks for native witness coins only
 (`nativeWitnessOnly` in the limits of `fundTransfer`), for the channel's
 sats and for the fee, so a coin of a legacy or script-hash address is never
-picked. When the native witness coins do not hold what the funding needs,
-the open is refused with `ERR_BEIGNET_LN_FUNDING_INPUTS` and the error's
-`details` say it in numbers, each a bigint of sats:
+picked. A channel's funding selects those coins largest first, whatever the
+wallet's `coinSelectPreference` says: from the confirmed coins, and from
+every coin only when the confirmed ones do not pay it within its fee limit.
+So an open spends few coins and leaves the wallet's small coins where they
+are while a larger confirmed coin pays. A change below 330 sats that those
+coins would leave goes to the fee. A retry of the funding, or its
+reclaim (below), spends every coin it reserved. Ordinary sends and mints
+keep the wallet's preference. When the native witness coins do not hold
+what the funding needs, the open is refused with
+`ERR_BEIGNET_LN_FUNDING_INPUTS` and the error's `details` say it in
+numbers, each a bigint of sats:
 
 ```ts
 {
@@ -1934,17 +1942,21 @@ channel: a plain final channel opened just in time, a migration of existing
 wallets, and final wallets on mainnet.
 
 A conversion's quote giver funds it from its own wallet: always at least one
-native witness coin (P2WPKH or P2TR), the contribution and, to bitcoin, the
-withdrawal's sats, and the whole funding fee at the agreed feerate, within
-the flat fee the taker pays; its change goes to the wallet's own taproot key,
-and a change below the dust floor goes to the fee. When its coins do not fit,
+native witness coin (P2WPKH or P2TR), chosen as a channel's funding chooses
+them (largest first, from the confirmed coins first), the contribution and,
+to bitcoin, the withdrawal's sats, and the whole funding fee at the agreed
+feerate, within the flat fee the taker pays; its change goes to the
+wallet's own taproot key, and a change below the dust floor goes to the
+fee. When its coins do not fit,
 or the fee would pass that budget, the giver refuses
 (`ERR_BEIGNET_LN_CONVERSION_REFUSED`), as it refuses histories whose proofs
 would pass the engine's 4 MiB; the taker adds nothing. The giver's units and
 coins are reserved under the attempt while it lives, so its conversions
-freeze spendable native witness coins: a primary that must keep claim fee
-coins (`requireFeeCoinsToSettle`) keeps them frozen or apart. Attempts a
-process left before their funding signatures are abandoned, and their coins
+freeze spendable native witness coins. A funding takes small coins only
+when the larger confirmed coins do not pay, so a primary that must keep
+claim fee coins (`requireFeeCoinsToSettle`) keeps a large confirmed coin,
+or keeps the fee coins frozen or apart. Attempts a process left before
+their funding signatures are abandoned, and their coins
 and units released, at the first start after the node binds; a service
 closed and started again, or a host closed and bound again, on the same
 node keeps its attempts. A downgrade to a build without this keeps the
@@ -2593,8 +2605,12 @@ if (selectedId) {
   A channel has one live, unused conversion quote at a time and 24 in a UTC
   day (`ERR_BEIGNET_LN_PRICE_BOUND`), and one that is not open with the
   peer, has a conversion in progress or does not fit the direction is
-  refused. The taker trades its whole balance at the quote's rate when it
-  starts: to an asset the most units its balance buys above its reserve, to
+  refused. Open is `NORMAL` for a bitcoin channel and `CHANNEL_READY` for
+  an asset channel of the splice profile (an asset opening or a converted
+  channel); a channel that is splicing, not at depth, held, closing or
+  whose peer is away is not open. The taker trades its whole balance at
+  the quote's rate when it starts: to an asset the most units its balance
+  buys above its reserve, to
   bitcoin every unit it holds, and it pays a flat fee of
   `ceil(feerate * 3000 / 1000)` sats, whatever the funding weighs; the
   primary pays the funding's fee from its own coin and keeps the rest of

@@ -23,7 +23,8 @@ import {
 	type IInvoice,
 	type IPaymentInfo,
 	type IProfileChannelInfo,
-	type ITrackedOutput
+	type ITrackedOutput,
+	type ConversionChannelInfo
 } from './lightning-engine';
 import { HELD } from './lightning-asset-era';
 import { BeignetLightningErrorCode, refuse } from './lightning-errors';
@@ -5992,6 +5993,25 @@ export interface PrimaryPricePolicy {
 export const PRIMARY_QUOTE_MAX_LIFETIME_SECONDS = 3600;
 
 const PPM = 1_000_000n;
+/**
+ * The engine's listing state of an open asset channel of the splice
+ * profile (TF1). A string, compared with the state widened: the pin
+ * 0.45.1's ChannelState has no such member (the engine lists it from
+ * 0.46.3), and an enum compared with a literal it lacks does not compile.
+ */
+const CHANNEL_READY = 'CHANNEL_READY';
+/**
+ * Whether a conversion quote's listing row is open, by its kind. A plain
+ * final channel is NORMAL once its updates run. An asset channel of the
+ * splice profile (an asset opening, or a converted era with an asset
+ * record) has no direct update status, so the engine lists it
+ * CHANNEL_READY at most, never NORMAL. An overlay asset channel lists
+ * NORMAL, and its quote is then refused for its ledger, as before. Every
+ * other state, of either kind, is not open.
+ */
+const conversionRowOpen = (row: ConversionChannelInfo): boolean =>
+	row.state === native.channel.ChannelState.NORMAL ||
+	(row.auxiliary === true && String(row.state) === CHANNEL_READY);
 const ceilDiv = (dividend: bigint, divisor: bigint): bigint =>
 	(dividend + divisor - 1n) / divisor;
 /** Whether two specifiers name one asset in the same way. */
@@ -6336,11 +6356,7 @@ export const primaryNodePrice = (
 				'a conversion request asks the most, immediate or cancel, with no minimum or rate limit'
 			);
 		const row = host.channelRow(marker.channelId);
-		if (
-			!row ||
-			row.peerPubkey !== peerHex ||
-			row.state !== native.channel.ChannelState.NORMAL
-		)
+		if (!row || row.peerPubkey !== peerHex || !conversionRowOpen(row))
 			return refuse(
 				BeignetLightningErrorCode.UnknownChannel,
 				'the conversion quote names no open channel with the peer'
