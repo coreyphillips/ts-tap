@@ -1685,11 +1685,12 @@ describe('describeConversion, prepareConversion and the plan of the wallet host 
 				!named('assetConversion:v1')
 			)
 				return this.skip();
-			// 614,000,000 msat buy exactly the 600 units the giver holds: no
+			// 617,594,000 msat buy exactly the 600 units the giver holds above
+			// the keep, its room for ten asset payments included (TF2): no
 			// asset change, so its one movement is into the funding output.
 			const w = await world({
 				toAsset: true,
-				facts: { balanceMsat: { opener: '614000000', acceptor: '386000000' } }
+				facts: { balanceMsat: { opener: '617594000', acceptor: '382406000' } }
 			});
 			expect(w.terms.units.issuances[0].amount).to.equal('600');
 			const { pair, descriptions } = await describedBoth(w);

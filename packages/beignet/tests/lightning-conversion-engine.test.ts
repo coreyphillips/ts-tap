@@ -10,7 +10,8 @@ import { createAssetLightningHost } from '../src/lightning';
 import {
 	internals,
 	type ConversionNode,
-	type Features
+	type Features,
+	type Internals
 } from './lightning-engine-internals';
 
 // As in lightning-profile-engine.test.ts: run alone on an engine resolved
@@ -262,143 +263,275 @@ describe('the wallet host and an engine that converts asset channels (#2151 T1a)
 		}
 	});
 
-	it("E2: at the builder's units and coin the engine's final reserve and carrier checks pass, and one unit more or one sat less of coin breaks the reserve", async function () {
+	const BREACH = 'Splice breaches the channel reserve or commitment fee budget';
+	/**
+	 * The engine's final reserve check of E2 from one side, its output and
+	 * the peer's, at the fixtures' limits with `htlcs` live.
+	 */
+	const reserveOf = (
+		engine: Internals,
+		capacity: bigint,
+		local: bigint,
+		remote: bigint,
+		localIsOpener: boolean,
+		owners: readonly [boolean, boolean],
+		htlcs: readonly { amountMsat: bigint }[] = []
+	): string | undefined => {
+		try {
+			engine.reserves!.validateFinalSpliceReserves(
+				capacity,
+				{
+					localDustLimitSatoshis: 354,
+					remoteDustLimitSatoshis: 354,
+					commitmentFeeratePerKw: 253
+				},
+				{ localBalanceMsat: local, remoteBalanceMsat: remote },
+				htlcs,
+				localIsOpener,
+				owners
+			);
+		} catch (error) {
+			return (error as Error).message;
+		}
+		return undefined;
+	};
+	/** E2's engine: undefined where it lacks the checks or conversion. */
+	const e2Engine = (): Internals | undefined => {
 		const engine = internals();
-		if (!engine?.reserves || !engine.carrier || !named('assetConversion:v1'))
-			return this.skip();
-		const { conversionFeeSats, conversionTermsOf } =
-			await import('../src/lightning-conversion-terms');
-		const { rfq } = await import('ts-tap');
-		const cases = await builderCases();
-		const breach =
-			'Splice breaches the channel reserve or commitment fee budget';
-		const limits = {
-			localDustLimitSatoshis: 354,
-			remoteDustLimitSatoshis: 354,
-			commitmentFeeratePerKw: 253
-		};
-		/** The engine's reserve check from one side, its output and the peer's. */
-		const reserve = (
-			capacity: bigint,
-			local: bigint,
-			remote: bigint,
-			localIsOpener: boolean,
-			owners: readonly [boolean, boolean]
-		): string | undefined => {
-			try {
-				engine.reserves!.validateFinalSpliceReserves(
+		return engine?.reserves && engine.carrier && named('assetConversion:v1')
+			? engine
+			: undefined;
+	};
+
+	for (const role of ['opener', 'acceptor'] as const)
+		it(`E2, to an asset, the taker the ${role}: at the builder's units the engine's final reserve and carrier checks pass, ten asset HTLCs in a row pass from both sides' engines and an eleventh is refused, and a sat less of keep or a unit more lets nine through (TF2)`, async function () {
+			const engine = e2Engine();
+			if (!engine) return this.skip();
+			const { conversionFeeSats, conversionKeepMsat, conversionTermsOf } =
+				await import('../src/lightning-conversion-terms');
+			const { carrierMsat } = await import('../src/lightning-payments');
+			const { rfq } = await import('ts-tap');
+			const name = `to an asset, the taker the ${role}`;
+			const { ctx, quote } = (await builderCases()).find(
+				(c) => c.name === name
+			)!;
+			const terms = conversionTermsOf(ctx, ctx.facts, quote);
+			const t = role;
+			const g = t === 'opener' ? 'acceptor' : 'opener';
+			const after = terms.firstCommitment.balanceMsat;
+			const capacity = 1_000_000n;
+			expect(terms.contributions).to.deep.equal({ opener: '0', acceptor: '0' });
+			const fee = 1000n * conversionFeeSats(1_000);
+			const units = BigInt(terms.units.issuances[0].amount);
+			const reserve = (
+				local: bigint,
+				remote: bigint,
+				localIsOpener: boolean,
+				htlcs: readonly { amountMsat: bigint }[] = []
+			): string | undefined =>
+				reserveOf(
+					engine,
 					capacity,
-					limits,
-					{ localBalanceMsat: local, remoteBalanceMsat: remote },
-					[],
+					local,
+					remote,
 					localIsOpener,
-					owners
+					[true, true],
+					htlcs
 				);
-			} catch (error) {
-				return (error as Error).message;
-			}
-			return undefined;
-		};
-		const fee = 1000n * conversionFeeSats(1_000);
-		for (const { name, ctx, quote, ledger } of cases) {
+			// Both keep: the taker's balance falls, the giver has an output.
+			for (const side of [t, g] as const)
+				expect(
+					reserve(
+						BigInt(after[side]),
+						BigInt(after[side === t ? g : t]),
+						side === 'opener'
+					),
+					`${name}, ${side}`
+				).to.equal(undefined);
+			const carrierCheck = (held: bigint): string | undefined => {
+				const taker =
+					BigInt(ctx.facts.balanceMsat[t]) -
+					rfq.unitsToMilliSatoshi(
+						{ coefficient: held, scale: 0 },
+						{ coefficient: 100_000_000n, scale: 0 }
+					) -
+					fee;
+				const acceptor = t === 'acceptor' ? taker : 1_000_000_000n - taker;
+				return engine.carrier!.auxiliaryCarrierError({
+					feeratePerKw: 253,
+					fundingSatoshis: capacity,
+					pushMsat: acceptor,
+					dustLimitSatoshis: 354n,
+					openerAssetBalance: t === 'opener' ? held : 0n,
+					acceptorAssetBalance: t === 'acceptor' ? held : 0n
+				});
+			};
+			expect(carrierCheck(units), name).to.equal(undefined);
+			// Asset HTLCs in a row, each after the last has settled: before
+			// the k-th the taker has paid k - 1 carriers to the giver for good,
+			// and the k-th is live, alone, and off the taker's balance.
+			const carrier = carrierMsat(354n);
+			expect(carrier).to.equal(355_000n);
+			const sent = [{ amountMsat: carrier }];
+			const kth = (
+				start: bigint,
+				k: number
+			): { taker?: string; giver?: string } => {
+				const taker = start - BigInt(k) * carrier;
+				const giver = 1000n * capacity - start + BigInt(k - 1) * carrier;
+				return {
+					taker: reserve(taker, giver, t === 'opener', sent),
+					giver: reserve(giver, taker, g === 'opener', sent)
+				};
+			};
+			const start = BigInt(after[t]);
+			for (let k = 1; k <= 10; k++)
+				expect(kth(start, k), `${name}, add ${k}`).to.deep.equal({
+					taker: undefined,
+					giver: undefined
+				});
+			expect(kth(start, 11).taker, `${name}, add 11`).to.equal(BREACH);
+			// At one unit a sat the taker sits exactly at its keep: a sat
+			// below it, nine pass and the taker's engine refuses the tenth.
+			expect(start).to.equal(
+				conversionKeepMsat(t === 'opener', capacity, ctx.facts, true)
+			);
+			for (let k = 1; k <= 9; k++)
+				expect(
+					kth(start - 1000n, k).taker,
+					`${name}, a sat less, add ${k}`
+				).to.equal(undefined);
+			expect(kth(start - 1000n, 10).taker, `${name}, a sat less`).to.equal(
+				BREACH
+			);
+			// One unit more: the taker's own engine refuses its tenth add.
+			const more =
+				BigInt(ctx.facts.balanceMsat[t]) -
+				rfq.unitsToMilliSatoshi(
+					{ coefficient: units + 1n, scale: 0 },
+					{ coefficient: 100_000_000n, scale: 0 }
+				) -
+				fee;
+			expect(more).to.equal(start - 1000n);
+			expect(kth(more, 10).taker, `${name}, a unit more`).to.equal(BREACH);
+			// The carrier is weaker than the keep: it still passes there.
+			expect(carrierCheck(units + 1n), name).to.equal(undefined);
+		});
+
+	for (const role of ['opener', 'acceptor'] as const)
+		it(`E2, to bitcoin, the taker the ${role}: at the builder's coin the giver keeps its reserve and the carrier check passes, and a sat less of what it brings breaks the reserve`, async function () {
+			const engine = e2Engine();
+			if (!engine) return this.skip();
+			const { conversionTermsOf } =
+				await import('../src/lightning-conversion-terms');
+			const name = `to bitcoin, the taker the ${role}`;
+			const { ctx, quote, ledger } = (await builderCases()).find(
+				(c) => c.name === name
+			)!;
 			const terms = conversionTermsOf(ctx, ctx.facts, quote, ledger);
-			const t = ctx.isOpener ? 'opener' : 'acceptor';
+			const t = role;
 			const g = t === 'opener' ? 'acceptor' : 'opener';
 			const after = terms.firstCommitment.balanceMsat;
 			const contribution = BigInt(terms.contributions[g]);
 			const capacity = 1_000_000n + contribution;
-			if (ctx.direction === 'to-asset') {
-				const units = BigInt(terms.units.issuances[0].amount);
-				// Both keep: the taker's balance falls, the giver has an output.
-				for (const side of [t, g] as const)
-					expect(
-						reserve(
-							capacity,
-							BigInt(after[side]),
-							BigInt(after[side === t ? g : t]),
-							side === 'opener',
-							[true, true]
-						),
-						`${name}, ${side}`
-					).to.equal(undefined);
-				const carrier = (held: bigint): string | undefined => {
-					const taker =
-						BigInt(ctx.facts.balanceMsat[t]) -
-						rfq.unitsToMilliSatoshi(
-							{ coefficient: held, scale: 0 },
-							{ coefficient: 100_000_000n, scale: 0 }
-						) -
-						fee;
-					const acceptor = t === 'acceptor' ? taker : 1_000_000_000n - taker;
-					return engine.carrier!.auxiliaryCarrierError({
-						feeratePerKw: 253,
-						fundingSatoshis: capacity,
-						pushMsat: acceptor,
-						dustLimitSatoshis: 354n,
-						openerAssetBalance: t === 'opener' ? held : 0n,
-						acceptorAssetBalance: t === 'acceptor' ? held : 0n
-					});
-				};
-				expect(carrier(units), name).to.equal(undefined);
-				// One unit more: the taker's own engine refuses its reserve.
-				const more =
-					BigInt(ctx.facts.balanceMsat[t]) -
-					rfq.unitsToMilliSatoshi(
-						{ coefficient: units + 1n, scale: 0 },
-						{ coefficient: 100_000_000n, scale: 0 }
-					) -
-					fee;
+			// Only the giver keeps: the taker gains and owns no output.
+			const giver = BigInt(after[g]);
+			expect(
+				reserveOf(engine, capacity, giver, BigInt(after[t]), g === 'opener', [
+					true,
+					false
+				]),
+				name
+			).to.equal(undefined);
+			expect(
+				engine.carrier!.auxiliaryCarrierError({
+					feeratePerKw: 253,
+					fundingSatoshis: capacity,
+					pushMsat: BigInt(after.acceptor),
+					dustLimitSatoshis: 354n,
+					openerAssetBalance: 0n,
+					acceptorAssetBalance: 0n
+				}),
+				name
+			).to.equal(undefined);
+			// The giver acceptor brings coin, the giver opener none.
+			expect(contribution > 0n, name).to.equal(g === 'acceptor');
+			if (contribution > 0n)
 				expect(
-					reserve(capacity, more, 1_000_000_000n - more, t === 'opener', [
-						true,
-						true
-					]),
-					`${name}, a unit more`
-				).to.equal(breach);
-				// The carrier is weaker than the keep: it still passes there.
-				expect(carrier(units + 1n), name).to.equal(undefined);
-			} else {
-				// Only the giver keeps: the taker gains and owns no output.
-				const giver = BigInt(after[g]);
-				expect(
-					reserve(capacity, giver, BigInt(after[t]), g === 'opener', [
-						true,
-						false
-					]),
-					name
-				).to.equal(undefined);
-				expect(
-					engine.carrier.auxiliaryCarrierError({
-						feeratePerKw: 253,
-						fundingSatoshis: capacity,
-						pushMsat: BigInt(after.acceptor),
-						dustLimitSatoshis: 354n,
-						openerAssetBalance: 0n,
-						acceptorAssetBalance: 0n
-					}),
-					name
-				).to.equal(undefined);
-				if (contribution > 0n)
-					expect(
-						reserve(
-							capacity - 1n,
-							giver - 1000n,
-							BigInt(after[t]),
-							g === 'opener',
-							[true, false]
-						),
-						`${name}, a sat less`
-					).to.equal(breach);
-			}
-		}
-		// The case where the giver brings coin is among them.
-		const brought = cases.map(
-			({ ctx, quote, ledger }) =>
-				conversionTermsOf(ctx, ctx.facts, quote, ledger).contributions
+					reserveOf(
+						engine,
+						capacity - 1n,
+						giver - 1000n,
+						BigInt(after[t]),
+						g === 'opener',
+						[true, false]
+					),
+					`${name}, a sat less`
+				).to.equal(BREACH);
+		});
+
+	it("E2, the mirror: to bitcoin, a giver that opened the channel brings coin for its reserve and one HTLC's share of the commitment fee, so the taker's engine admits the taker's first payment to it, and not a sat less (TF2)", async function () {
+		const engine = e2Engine();
+		if (!engine) return this.skip();
+		const { conversionTermsOf } =
+			await import('../src/lightning-conversion-terms');
+		const { carrierMsat } = await import('../src/lightning-payments');
+		const f = await import('./lightning-conversion-fixture');
+		// The taker the acceptor sells 500,000 units; the giver opener holds
+		// 10,000 sats, short of their worth less the fee.
+		const ctx = f.termsContext({
+			isOpener: false,
+			direction: 'to-plain',
+			facts: f.facts({
+				balanceMsat: { opener: '10000000', acceptor: '990000000' }
+			})
+		});
+		const terms = conversionTermsOf(
+			ctx,
+			ctx.facts,
+			f.storedQuote('peer', { toAsset: false }),
+			{ view: f.ledgerView([{ local: 500_000n, peer: 100_000n }]), seed: 0n }
 		);
+		const capacity = 1_000_000n + BigInt(terms.contributions.opener);
+		const giver = BigInt(terms.firstCommitment.balanceMsat.opener);
+		const taker = BigInt(terms.firstCommitment.balanceMsat.acceptor);
+		// The taker's add toward the giver, untrimmed, with it live, from the
+		// taker's engine: the giver opener pays its weight.
+		const carrier = carrierMsat(354n);
+		const sent = [{ amountMsat: carrier }];
 		expect(
-			brought.some((c) => c.acceptor !== '0' || c.opener !== '0')
-		).to.equal(true);
+			reserveOf(
+				engine,
+				capacity,
+				taker - carrier,
+				giver,
+				false,
+				[true, true],
+				sent
+			)
+		).to.equal(undefined);
+		expect(
+			reserveOf(
+				engine,
+				capacity,
+				taker - carrier + 1000n,
+				giver - 1000n,
+				false,
+				[true, true],
+				sent
+			),
+			'a sat less'
+		).to.equal(BREACH);
+		expect(terms.contributions).to.deep.equal({
+			opener: '502977',
+			acceptor: '0'
+		});
+		expect(capacity).to.equal(1_502_977n);
+		expect(giver).to.equal(15_977_000n);
+		// A hundredth above 546 sets the reserve, where the mirror bites, and
+		// the fee with that HTLC is 948 sats.
+		expect(capacity / 100n).to.equal(15_029n);
+		expect(giver - 948_000n).to.equal(15_029_000n);
 	});
 
 	it("W1: the giver's proposal, with the shared input and the funding output, is a candidate the engine's frozen rebuild accepts at the fee it pays, with change and folded, and W is its weight once signed (#2151 T2a)", async function () {

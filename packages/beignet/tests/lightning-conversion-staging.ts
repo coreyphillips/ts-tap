@@ -287,8 +287,12 @@ export const party = (s: WorldSide, env: Chain, tx: proof.MsgTx): Party => {
 	return p;
 };
 
-/** To an asset, the taker the opener, the balances that buy exactly the giver's 600 units: no asset change (CPR:362-363). */
-export const ALL_UNITS = { opener: '614000000', acceptor: '386000000' };
+/**
+ * To an asset, the taker the opener, the balances that buy exactly the
+ * giver's 600 units above the taker's keep, its room for ten asset payments
+ * included (TF2): no asset change (CPR:362-363).
+ */
+export const ALL_UNITS = { opener: '617594000', acceptor: '382406000' };
 
 /**
  * A plan world through retain at both sides (T3), signed at both (T4a1):
