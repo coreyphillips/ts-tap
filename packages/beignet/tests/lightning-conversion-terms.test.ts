@@ -480,6 +480,59 @@ describe('the conversion terms of the wallet host (#2151 T1b)', () => {
 			}
 		});
 
+		it("B2: to bitcoin no unit stays on the channel, so a giver that lands at its keep on a small channel at a high feerate is not held to the payee's floor (TF2)", () => {
+			// 20,000 sats at 5,000 sat/kw, the taker holding every sat and
+			// selling 10,000 units at one a sat less the 3,000-sat fee to a giver
+			// that holds no sat: the giver brings what keeps 546 sats and, when
+			// it opened the channel, the fee with one HTLC, 6,360. Its output
+			// after one carrier, 901 sats, is under the payout floor of 3,390,
+			// which binds only to an asset.
+			const floor = 1000n * BigInt(payoutFloorSats(20, true));
+			for (const [takerRole, brings, lands] of [
+				['opener', '7546', 546_000n],
+				['acceptor', '13906', 6_906_000n]
+			] as const) {
+				const giverRole = other(takerRole);
+				const small = facts({
+					commitmentFeeratePerKw: 5_000,
+					parentValueSats: '20000',
+					balanceMsat: { [takerRole]: '20000000', [giverRole]: '0' } as {
+						opener: string;
+						acceptor: string;
+					}
+				});
+				for (const side of ['taker', 'giver'] as const) {
+					const row = `the taker the ${takerRole}, the ${side}`;
+					const terms = conversionTermsOf(
+						sideContext(takerRole, side, { direction: 'to-plain' }),
+						small,
+						storedQuote(side === 'taker' ? 'peer' : 'local', {
+							toAsset: false
+						}),
+						sideLedger(side, 10_000n, 100n)
+					);
+					expect(terms.contributions[giverRole], row).to.equal(brings);
+					expect(terms.contributions[takerRole], row).to.equal('0');
+					expect(terms.firstCommitment.balanceMsat[giverRole], row).to.equal(
+						String(lands)
+					);
+					expect(lands, row).to.equal(
+						conversionKeepMsat(
+							giverRole === 'opener',
+							20_000n + BigInt(brings),
+							small
+						)
+					);
+					// The payee's floor, were it asked to bitcoin, would refuse it.
+					expect(
+						lands + 355_000n - (giverRole === 'opener' ? 6_360_000n : 0n) <
+							floor,
+						row
+					).to.equal(true);
+				}
+			}
+		});
+
 		it('B3: refuses, in its order, balances that do not add up, a ledger not at the state, a held ledger, several issuances, another asset, nothing to trade, past the fill, and a giver below its reserve', () => {
 			const x = {
 				balances: 'Asset conversion parent balances do not add up',
