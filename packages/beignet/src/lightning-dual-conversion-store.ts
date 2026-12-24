@@ -155,8 +155,10 @@ export const readConversionFinal = (raw: string): ConversionFinalPart =>
 		? readConversionJson<ConversionFinalPart>(raw)
 		: unpack<ConversionFinalPart>(unbytes(raw));
 /**
- * The attempt a conversion quote was used by, kept for good: a quote
- * starts one attempt only.
+ * The attempt a conversion quote was used by: a quote starts one attempt
+ * only. The row stays while the core book holds its quote; once the book
+ * has let the quote go, the prune takes it (#2151 T7c), since every reader
+ * but a verify in flight, which the prune spares, reads the book first.
  */
 export const conversionQuoteUseKey = (peer: string, quoteId: string): string =>
 	conversionNamespace + 'quote/' + peer + '/' + quoteId;

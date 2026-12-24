@@ -1952,6 +1952,32 @@ reservations of an attempt the engine never recorded until this build
 starts again, and a downgrade to a build before `retainConversionExits`
 keeps those of an attempt it retained the same way.
 
+The host prunes what an ended conversion leaves that nothing reads again,
+at the first start after the node binds and at each `resume()`. An attempt
+that ended before its funding signatures leaves a small record of its end,
+which goes once the releases it owed are done and no other conversion row
+names it. A quote's use row, which keeps the quote to one attempt, goes
+once the quote book has let the quote go, whatever became of its attempt.
+Neither goes while a call of that attempt, or a verify of that quote, is
+still running in the process. What stays: a giver keeps one small quota
+row for each channel it ever quoted, and a released conversion keeps its
+record and its parts for good, since its claims, its backup rows and its
+holds read them, so a primary's work at each payment round, splice and
+listing still grows with every conversion it ever ran, across its channels
+([#234](https://github.com/coreyphillips/ts-tap/issues/234)). A backup is
+the same with the prune as without it. Three things change where they
+show. A peer that reuses an attempt ID after its record went is refused
+for the quote the ID commits to, "Asset conversion quote was used", where
+it was refused "Asset conversion attempt was abandoned". Once the quote
+expires, the engine refuses the terms as expired before it asks the host,
+as before. Only a host whose clock runs ahead of the engine's can refuse
+them first, with "Asset conversion names no conversion quote of this
+peer", once its book has let the quote go. A quote ID a taker reuses
+after the old quote's use row went starts a conversion as a new quote,
+counted toward the channel's 24 a day. And `conversionStatus` keeps the
+host's block of the attempt each channel lists; after a restart, an older
+attempt whose record went shows none.
+
 With the option on, the service has the calls of the conversion's taker,
 the wallet that asks its primary for a conversion quote and starts it.
 `quoteConversion({ channelId, asset?, feeRate, lifetimeSeconds? })` asks

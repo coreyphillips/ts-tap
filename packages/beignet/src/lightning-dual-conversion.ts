@@ -9,6 +9,7 @@ import {
 	WalletErrorCode,
 	type asset
 } from 'ts-tap';
+import { eraNames } from './lightning-asset-era';
 import {
 	CONVERSION_EXIT_TEXTS,
 	EXIT_STATES,
@@ -95,7 +96,9 @@ import {
 } from './lightning-dual-funding-data';
 import {
 	conversionAttemptKey,
+	conversionCancelReleaseKey,
 	conversionCancelReservation,
+	conversionDigestKey,
 	conversionJson,
 	conversionLocalKey,
 	conversionNamespace,
@@ -105,6 +108,7 @@ import {
 	conversionReleaseKey,
 	conversionReservation,
 	conversionReverted,
+	conversionRevertedKey,
 	CONVERSION_REVERT_TEXTS,
 	conversionTermsKey,
 	readConversionAttempt,
@@ -204,6 +208,10 @@ export const conversionInProgress = (
 const MAX_REASON = 256;
 const RELEASES = conversionNamespace + 'release/';
 const ATTEMPTS = conversionNamespace + 'attempt/';
+/** The quote use rows, each `<peer>/<quoteId>`, and the revert rows (#2151 T7c). */
+const QUOTE_USES = conversionNamespace + 'quote/';
+const USE = /^[0-9a-f]{66}\/[0-9a-f]{64}$/;
+const REVERTS = conversionNamespace + 'revert/';
 /** The engine's own text when it ends an attempt at a restart. */
 export const CONVERSION_RESTART_REASON = 'Asset conversion ended by a restart';
 /**
@@ -241,8 +249,8 @@ const RESTART_ENDS: readonly ConversionAttemptRecord['state'][] = [
 /**
  * Abandon's write: the record abandoned with `reason`, every part deleted
  * and the releases owed, in the caller's transaction. The record stays
- * for good: a part a pending member call would write after this reads it
- * and is refused.
+ * until its releases are done and nothing names it (#2151 T7c): a part a
+ * pending member call would write after this reads it and is refused.
  */
 const abandonInTransaction = (
 	tx: lightning.LightningStoreTransaction,
@@ -382,6 +390,17 @@ export class DualConversionHost {
 	private importing: Promise<void> | undefined;
 	/** What the restored import said in this process, by row and kind. */
 	private readonly importSaid = new Set<string>();
+	/**
+	 * The registry (#2151 T7c, section 3): by attempt, and by the use key a
+	 * verify's quote has, the calls in flight of the eight members that run
+	 * before a release, from entry to settlement (the host's own promise,
+	 * which outlives the engine's 15 s). The prune spares what it names. Per
+	 * attempt, so a call that never settles keeps only its own rows; on the
+	 * host, not the session, so a re-bind keeps the old bind's stray calls.
+	 */
+	private readonly flights = new Map<string, number>();
+	/** What the prune said in this process, by kind (#2151 T7c). */
+	private readonly pruneSaid = new Set<string>();
 
 	constructor(
 		private readonly store: lightning.LightningStore,
@@ -478,6 +497,12 @@ export class DualConversionHost {
 			// next bind.
 			this.fresh = false;
 			this.endedByRestart(report);
+			// The prune (#2151 T7c, section 3), in the same turn, after the
+			// step and before the pass lists its markers: the step's own
+			// tombstones carry their markers from the step's transaction,
+			// so rule 2 spares them until a later run. A fault in it is said
+			// and never costs the step, whose transaction has committed.
+			this.prune();
 		}
 		return (async (): Promise<void> => {
 			let listed = false;
@@ -582,6 +607,17 @@ export class DualConversionHost {
 		const attempt = Buffer.isBuffer(ctx?.attempt)
 			? ctx.attempt.toString('hex')
 			: '';
+		// Counted from its entry with the quote it names (#2151 T7c): its
+		// only await, the giver's asset read to an asset, lies between
+		// check 3, after which it writes over an absent record, and check
+		// 7, which reads the use row with no look at the book.
+		const landed = this.flight(
+			attempt,
+			conversionQuoteUseKey(
+				String(ctx?.peer),
+				String(terms?.agreement?.reference)
+			)
+		);
 		let check = 1;
 		try {
 			// Check 1's first step (#2151 T7a): a restored store converts no
@@ -705,6 +741,8 @@ export class DualConversionHost {
 			// A record of the attempt keeps its own end: its tell must reach it.
 			this.decline(ctx, attempt, error, check !== 3);
 			return false;
+		} finally {
+			landed();
 		}
 	}
 
@@ -733,6 +771,7 @@ export class DualConversionHost {
 		const x = CONVERSION_PROPOSE_TEXTS;
 		const code = BeignetLightningErrorCode.ConversionRefused;
 		const attempt = ctx.attempt.toString('hex');
+		const landed = this.flight(attempt);
 		try {
 			const owner: Side = ctx.isInitiator ? 'initiator' : 'acceptor';
 			const direction = conversionDirection(ctx.direction);
@@ -905,6 +944,8 @@ export class DualConversionHost {
 			});
 		} catch (error) {
 			return this.refused(error);
+		} finally {
+			landed();
 		}
 	}
 
@@ -923,6 +964,7 @@ export class DualConversionHost {
 		if (!validContext(ctx))
 			return this.refused(Error('Invalid asset conversion context'));
 		const { wallet } = this.ready();
+		const landed = this.flight(ctx.attempt.toString('hex'));
 		try {
 			const { layout } = await this.layout(
 				wallet,
@@ -934,6 +976,8 @@ export class DualConversionHost {
 			return layout.description;
 		} catch (error) {
 			return this.refused(error);
+		} finally {
+			landed();
 		}
 	}
 
@@ -963,6 +1007,7 @@ export class DualConversionHost {
 			);
 		const code = BeignetLightningErrorCode.ConversionRefused;
 		const attempt = ctx.attempt.toString('hex');
+		const landed = this.flight(attempt);
 		try {
 			if (!Buffer.isBuffer(layoutDigest) || layoutDigest.length !== 32)
 				refuse(code, CONVERSION_PLAN_TEXTS.layoutDigest);
@@ -1046,6 +1091,8 @@ export class DualConversionHost {
 			};
 		} catch (error) {
 			return this.refused(error);
+		} finally {
+			landed();
 		}
 	}
 
@@ -1067,6 +1114,7 @@ export class DualConversionHost {
 		if (!validContext(ctx))
 			return this.refused(Error('Invalid asset conversion context'));
 		const { wallet } = this.ready();
+		const landed = this.flight(ctx.attempt.toString('hex'));
 		try {
 			return await wallet.lock('wallet', async () => {
 				const scope = exitScope(this.store, ctx, views);
@@ -1089,6 +1137,8 @@ export class DualConversionHost {
 			});
 		} catch (error) {
 			return this.refused(error);
+		} finally {
+			landed();
 		}
 	}
 
@@ -1112,6 +1162,7 @@ export class DualConversionHost {
 		this.ready();
 		const x = CONVERSION_EXIT_TEXTS;
 		const code = BeignetLightningErrorCode.ConversionRefused;
+		const landed = this.flight(ctx.attempt.toString('hex'));
 		try {
 			const scope = exitScope(this.store, ctx, views);
 			if (
@@ -1156,6 +1207,8 @@ export class DualConversionHost {
 			return answer(first ?? raw);
 		} catch (error) {
 			return this.refused(error);
+		} finally {
+			landed();
 		}
 	}
 
@@ -1182,6 +1235,7 @@ export class DualConversionHost {
 		this.ready();
 		const x = CONVERSION_EXIT_TEXTS;
 		const code = BeignetLightningErrorCode.ConversionRefused;
+		const landed = this.flight(ctx.attempt.toString('hex'));
 		try {
 			const scope = exitScope(this.store, ctx, views);
 			const key = conversionPartKey(scope.attempt, 'exits');
@@ -1239,6 +1293,8 @@ export class DualConversionHost {
 			return answer(first ?? raw);
 		} catch (error) {
 			return this.refused(error);
+		} finally {
+			landed();
 		}
 	}
 
@@ -1266,6 +1322,7 @@ export class DualConversionHost {
 		if (!validContext(ctx))
 			return this.refused(Error('Invalid asset conversion context'));
 		const { wallet } = this.ready();
+		const landed = this.flight(ctx.attempt.toString('hex'));
 		try {
 			const attempt = ctx.attempt.toString('hex');
 			// The taker's lockless path (S3): it signs and reserves nothing,
@@ -1289,6 +1346,8 @@ export class DualConversionHost {
 				: await wallet.lock('wallet', answer);
 		} catch (error) {
 			return this.refused(error);
+		} finally {
+			landed();
 		}
 	}
 
@@ -1495,6 +1554,19 @@ export class DualConversionHost {
 			});
 		this.importing = run;
 		return run;
+	}
+
+	/**
+	 * The prune at each block (#2151 T7c, section 3), which `resume()` runs
+	 * in a `finally` right after the book's own prune: synchronous, store
+	 * only, and it never throws. It waits on no pass beside it: the revert
+	 * and settle passes read a record only by a revert row's or a cancel
+	 * marker's attempt, which the leaf rule spares, and the import reads no
+	 * tombstone or use row.
+	 */
+	prunePass(): Promise<void> {
+		this.prune();
+		return Promise.resolve();
 	}
 
 	/**
@@ -2008,6 +2080,136 @@ export class DualConversionHost {
 	}
 
 	/**
+	 * Counts a member call under `keys` until the returned call, in its
+	 * `finally` (#2151 T7c). `verifyConversionExits`,
+	 * `retainConversionExits` and the taker's `signConversionFunding` make
+	 * their last tombstone-checking write before any await, so no prune runs
+	 * while they are in flight: counting them costs nothing.
+	 */
+	private flight(...keys: string[]): () => void {
+		for (const key of keys)
+			this.flights.set(key, (this.flights.get(key) ?? 0) + 1);
+		return (): void => {
+			for (const key of keys) {
+				const left = (this.flights.get(key) ?? 1) - 1;
+				if (left > 0) this.flights.set(key, left);
+				else this.flights.delete(key);
+			}
+		};
+	}
+
+	/**
+	 * The prune (#2151 T7c, contract v1.2 sections 1 to 3): the tombstones
+	 * (R1) and quote use rows (R3) that no call, tell, pass, claim,
+	 * projection, backup or restore reads again, removed for good.
+	 * Synchronous, so two runs never overlap. No wallet lock and no chain
+	 * read: it frees no coin, each member that reserves reads its record
+	 * inside the lock and refuses an absent one, and a release reads its
+	 * marker again there. A fault is said once a process by kind; its rows
+	 * wait. Its reads (the use rows' keys, the listing, the book), each its
+	 * own transaction, come with no await before the writing one, which
+	 * walks the records and reads the markers, leaf rows and registry
+	 * itself, so it is atomic against each member's tombstone-checking write.
+	 *
+	 * Its cost: at most two read transactions and the writing one, the
+	 * `quote/` keys and `revert/` rows read once, every record parsed once.
+	 * The core's reference store copies its whole map at each transaction,
+	 * and a first run over an older store removes its backlog in one. While
+	 * a stored book quote does not parse, the book's prune and `list()`
+	 * throw: no use row goes until it reads again, while tombstones still go.
+	 */
+	private prune(): void {
+		const linked = this.linked;
+		const node = linked?.node();
+		const wallet = this.wallet;
+		// With no node there is no listing, so rule 5 spares every tombstone.
+		if (!linked || !node || !this.session || !wallet) return;
+		const { once } = this.passIo(wallet, this.pruneSaid);
+		try {
+			const uses = this.store.transaction((tx) =>
+				tx
+					.keys(QUOTE_USES)
+					.filter((key) => USE.test(key.slice(QUOTE_USES.length)))
+			);
+			// Rule 5: each row's attempt, whose host block status reads, and
+			// each channel whose row does not read yet, which then names its
+			// newest attempt. A listing that throws spares every tombstone.
+			let listed: { named: Set<string>; blind: Set<string> } | undefined;
+			try {
+				const named = new Set<string>();
+				const blind = new Set<string>();
+				for (const row of node.listChannels() as ConversionChannelInfo[]) {
+					if (row.conversion?.state === 'unreadable')
+						blind.add(row.channelId.toString('hex'));
+					if (row.conversion?.attempt !== undefined)
+						named.add(String(row.conversion.attempt).toLowerCase());
+				}
+				listed = { named, blind };
+			} catch (error) {
+				once('listing', error);
+			}
+			// R3 rule 1: the book once; one that does not list keeps them all.
+			let booked: Set<string> | undefined;
+			if (uses.length)
+				try {
+					booked = new Set(
+						linked.quotes
+							.list()
+							.map((quote) => conversionQuoteUseKey(quote.peer, quote.id))
+					);
+				} catch (error) {
+					once('book', error);
+				}
+			this.store.transaction((tx) => {
+				const reverts = revertsByAttempt(tx);
+				for (const key of tx.keys(ATTEMPTS)) {
+					const attempt = key.slice(ATTEMPTS.length);
+					// Records only: their parts live under the same key and a slash.
+					if (!/^[0-9a-f]{64}$/.test(attempt)) continue;
+					let record: ConversionAttemptRecord | undefined;
+					try {
+						record = readConversionAttempt(tx, attempt);
+					} catch {
+						// Rule 1: a record that does not read is never removed.
+						continue;
+					}
+					if (
+						// Rule 1: a tombstone, and only one.
+						record?.state === 'abandoned' &&
+						// Rule 2: its releases are done; the marker goes only
+						// once they resolved, inside the wallet lock.
+						tx.get(conversionReleaseKey(attempt)) === undefined &&
+						// Rule 3: a leaf.
+						!leafNamed(tx, record, reverts) &&
+						// Rule 4: no counted call of it in flight. A verify
+						// past check 3 would write a new record over none.
+						!this.flights.has(attempt) &&
+						// Rule 5: no listing row names it or blinds its channel.
+						listed !== undefined &&
+						!listed.named.has(attempt) &&
+						!listed.blind.has(record.channelId)
+					)
+						tx.remove(key);
+				}
+				// R3: a use row goes once the book let its quote go, whatever
+				// became of its attempt: every reader but verify's check 7
+				// reads the book first, and rule 2 keeps the one a verify in
+				// flight names, which may be past check 4. Read again here.
+				if (booked)
+					for (const key of uses)
+						if (
+							!booked.has(key) &&
+							!this.flights.has(key) &&
+							tx.get(key) !== undefined
+						)
+							tx.remove(key);
+			});
+		} catch (error) {
+			once('prune', error);
+		}
+	}
+
+	/**
 	 * The first attach's step: in one transaction, every readable record
 	 * in a state `RESTART_ENDS` names takes abandon's write with the
 	 * engine's restart text, so the pass that follows releases each. Its
@@ -2169,6 +2371,56 @@ const exitWritable = (
 		refuse(code, CONVERSION_PROPOSE_TEXTS.context);
 	if (!EXIT_STATES.includes(record.state))
 		refuse(code, CONVERSION_EXIT_TEXTS.frozen);
+};
+
+/**
+ * The attempts the `revert/` rows name (#2151 T7c, R1 rule 3), read as
+ * `revertOwed` reads them: each row parsed for its `attempt`. The revert's
+ * class takes an abandoned record whatever its fields, so its row can sit
+ * at a digest the tombstone does not carry, and the revert pass and the
+ * settle read the record by that attempt. A row whose attempt does not
+ * read gives undefined, which spares every tombstone of the run.
+ */
+const revertsByAttempt = (
+	tx: lightning.LightningStoreTransaction
+): Set<string> | undefined => {
+	const named = new Set<string>();
+	for (const key of tx.keys(REVERTS)) {
+		let row: { attempt?: unknown } | null;
+		try {
+			row = JSON.parse(tx.get(key)!) as { attempt?: unknown } | null;
+		} catch {
+			return undefined;
+		}
+		if (typeof row?.attempt !== 'string') return undefined;
+		named.add(row.attempt);
+	}
+	return named;
+};
+
+/**
+ * The leaf rule (#2151 T7c, R1 rule 3): whether another conversion row
+ * names this tombstone. None does in a real flow, since a revert, a cancel
+ * marker and an era come only for a released attempt, which is `signed`
+ * here; but the revert pass, the settle and the era read a record by
+ * attempt, so a fault path keeps its tombstone. The era rows are read
+ * through the era module, their one reader.
+ */
+const leafNamed = (
+	tx: lightning.LightningStoreTransaction,
+	record: ConversionAttemptRecord,
+	reverts: Set<string> | undefined
+): boolean => {
+	const { attempt, finalDigest: at } = record;
+	return (
+		tx.get(conversionCancelReleaseKey(attempt)) !== undefined ||
+		!reverts ||
+		reverts.has(attempt) ||
+		(!!at &&
+			(tx.get(conversionDigestKey(at)) !== undefined ||
+				tx.get(conversionRevertedKey(at)) !== undefined)) ||
+		eraNames((key) => tx.get(key), record)
+	);
 };
 
 /** Why an attempt with a record cannot be verified again, or undefined with none. */

@@ -19,6 +19,21 @@ published yet; both packages are at 0.0.1 and marked private.
   asset channel, which pays each holder its own units and each side its
   bitcoin with no funding output left (`prepareChannelClose`,
   `completeChannelClose`). Nothing uses it yet.
+- Asset Lightning, conversion splice (beignet#2151): the conversion host
+  prunes what an ended conversion leaves that nothing reads again, at the
+  first start after the node binds and at each `resume()`: the record of an
+  attempt that ended before its funding signatures, once its releases are
+  done and no other conversion row names it, and a quote's use row once the
+  quote book has let the quote go. A released conversion keeps its record
+  and parts for good, so a primary's work still grows with every conversion
+  it ran (#234), and a giver keeps one quota row per channel. A backup is
+  unchanged. A peer that reuses an attempt ID after its record went is
+  refused for its quote ("Asset conversion quote was used") where it was
+  refused "Asset conversion attempt was abandoned", until the quote expires
+  and the engine refuses it as expired, as before; a quote ID a taker
+  reuses after its use row went starts a conversion as a new quote, counted
+  by the day's quota; and `conversionStatus` shows no host block for an
+  older attempt whose record went after a restart.
 - Asset Lightning, conversion splice (beignet#2151): a primary's backup
   carries its owned conversion outputs, and a restored primary brings them
   home. A conversion's giver, always a primary, backs up one row for each
