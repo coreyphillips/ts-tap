@@ -55,6 +55,7 @@ import {
 	type RevertPass
 } from './lightning-conversion-revert';
 import { reanchorConversions } from './lightning-conversion-reanchor';
+import { settleClosedConversions } from './lightning-conversion-closed';
 import { settleConversions } from './lightning-conversion-settle';
 import { restoredStore } from './lightning-dual-backup';
 import {
@@ -395,6 +396,10 @@ export class DualConversionHost {
 	private reanchoring: Promise<void> | undefined;
 	/** What the re-anchor said in this process, by row. */
 	private readonly reanchorSaid = new Set<string>();
+	/** The closed pass running (#240): one at a time in the process. */
+	private closing: Promise<void> | undefined;
+	/** What the closed pass said in this process, by row. */
+	private readonly closedSaid = new Set<string>();
 	/**
 	 * The registry (#2151 T7c, section 3): by attempt, and by the use key a
 	 * verify's quote has, the calls in flight of the eight members that run
@@ -1582,6 +1587,32 @@ export class DualConversionHost {
 				this.reanchoring = undefined;
 			});
 		this.reanchoring = run;
+		return run;
+	}
+
+	/**
+	 * The settle (#240) of a released conversion whose channel closed on its
+	 * candidate before the lock, as `resume()` asks it after the re-anchor,
+	 * for the attempts `cued` and every `closed/` row. One pass at a time in
+	 * the process. Never rejects, and does nothing with no wallet attached,
+	 * or off regtest. A detach stops it between records.
+	 */
+	closedPass(cued: readonly string[]): Promise<void> {
+		if (this.closing) return this.closing;
+		const wallet = this.wallet;
+		if (!wallet || wallet.network !== 'regtest') return Promise.resolve();
+		const session = this.session;
+		const io = this.passIo(wallet, this.closedSaid);
+		const run = settleClosedConversions(
+			io,
+			cued,
+			() => this.session === session
+		)
+			.catch((error: unknown) => io.once('closed', error))
+			.finally(() => {
+				this.closing = undefined;
+			});
+		this.closing = run;
 		return run;
 	}
 
