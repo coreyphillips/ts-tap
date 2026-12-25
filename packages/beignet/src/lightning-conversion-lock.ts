@@ -877,15 +877,17 @@ export async function confirmConversionLock(
 		)
 			no(L.conflicts);
 		// 5. The block and the lock again. A failure quarantines what step 4
-		// wrote; the repeat's records carry `spentExternally` as staged, so
-		// they overwrite the quarantine and come back live. Nothing awaits
+		// wrote, then refuses with its own text, as the splice's adoption
+		// does: the depth text for the block, the lock text for the lock.
+		// The repeat's records carry `spentExternally` as staged, so they
+		// overwrite the quarantine and come back live. Nothing awaits
 		// between this lock check and step 6's commit.
 		try {
 			await checked.block();
 			conversionLock(c, 'adopt');
-		} catch {
+		} catch (error) {
 			await quarantine(wallet, staged.imports);
-			no(CONVERSION_LOCK_DISAGREES);
+			throw error;
 		}
 		// 6. Confirmed, with the era head, last: an era names only a
 		// conversion whose outcome the asset store holds.
