@@ -19,6 +19,7 @@ import {
 	display,
 	freighterOf,
 	fundingArgs,
+	retract,
 	staged,
 	verify,
 	type Party,
@@ -601,13 +602,12 @@ describe("a released conversion whose channel closes on its candidate before the
 	});
 
 	describe('CL7: what it leaves alone', () => {
-		it('a confirmed adoption on a channel cued closed: nothing written and no chain read', async function () {
-			if (!revocable()) return this.skip();
-			const x = await staged({ toAsset: true, change: true, attempt: 0x49 });
-			for (const p of [x.giver, x.taker]) await confirm(x, p);
-			closeOnCandidate(x);
-			await bury(x);
-			for (const p of [x.giver, x.taker]) {
+		/** Each of `sides` cued closed: nothing written, nothing said and no chain read. */
+		const leftAlone = async (
+			x: Staged,
+			sides: readonly Party[]
+		): Promise<void> => {
+			for (const p of sides) {
 				const reads = p.reads;
 				const said = p.s.errors.length;
 				await changesNothing(x, p);
@@ -615,6 +615,62 @@ describe("a released conversion whose channel closes on its candidate before the
 				expect(p.s.errors).to.have.length(said);
 				expect(closedOf(x, p)).to.equal(undefined);
 			}
+		};
+
+		it('a confirmed adoption on a channel cued closed: nothing written and no chain read', async function () {
+			if (!revocable()) return this.skip();
+			const x = await staged({ toAsset: true, change: true, attempt: 0x49 });
+			for (const p of [x.giver, x.taker]) await confirm(x, p);
+			closeOnCandidate(x);
+			await bury(x);
+			await leftAlone(x, [x.giver, x.taker]);
+		});
+
+		it("a retracted adoption whose held channel is then closed, and a giver whose confirm ended before its transition, then retracted: each digest/ row is the re-anchor's, so nothing is written and no chain is read", async function () {
+			if (!revocable()) return this.skip();
+			// Retracted from confirmed at both sides, mined again and buried.
+			const x = await staged({ toAsset: true, change: true, attempt: 0x4c });
+			for (const p of [x.giver, x.taker]) await confirm(x, p);
+			x.env.chain.reorgOut(x.tx);
+			for (const p of [x.giver, x.taker]) await retract(x, p);
+			await blockOf(x);
+			closeOnCandidate(x);
+			await bury(x);
+			await leftAlone(x, [x.giver, x.taker]);
+			// Retracted from staged at the giver: its selected inputs still
+			// reserved and its change in no record, as a closed candidate's, but a
+			// confirm ran, so the row is the re-anchor's limit, not this pass's.
+			const y = await staged({ toAsset: true, change: true, attempt: 0x4d });
+			y.giver.hook = (name, phase): void => {
+				if (name !== 'commitAssetTransition' || phase !== 'before') return;
+				y.giver.hook = undefined;
+				throw Error(T.ended);
+			};
+			expect(await outcome(() => confirm(y, y.giver))).not.to.equal('answered');
+			await confirm(y, y.taker);
+			y.env.chain.reorgOut(y.tx);
+			for (const p of [y.giver, y.taker]) await retract(y, p);
+			expect(
+				(await y.giver.s.reserved()).units,
+				'still reserved'
+			).to.have.length.above(0);
+			await blockOf(y);
+			closeOnCandidate(y);
+			await bury(y);
+			await leftAlone(y, [y.giver, y.taker]);
+		});
+
+		it("a reverted conversion on a channel cued closed: its revert/ row is the revert's and the late settle's, so nothing is written and no chain is read", async function () {
+			if (!revocable()) return this.skip();
+			const x = await staged({ toAsset: true, change: true, attempt: 0x4e });
+			closeOnCandidate(x);
+			await bury(x);
+			// Only its presence is read, as the members' refusal reads it.
+			for (const p of [x.giver, x.taker])
+				p.s.store.transaction((tx) =>
+					tx.put(conversionNamespace + 'revert/' + x.digest, '{"version":1}')
+				);
+			await leftAlone(x, [x.giver, x.taker]);
 		});
 	});
 
