@@ -301,7 +301,7 @@ describe('a retracted conversion whose candidate is mined in another block (#240
 	});
 
 	describe('RA2b: what it leaves alone', () => {
-		it('an adoption never retracted, buried, and a giver whose confirm ended before its transition, then retracted: nothing is written', async function () {
+		it('an adoption never retracted, buried, and a giver whose confirm ended before its transition, then retracted: nothing is written and the chain is not read', async function () {
 			if (!revocable()) return this.skip();
 			const kept = await staged({ toAsset: true, change: true, attempt: 0xb5 });
 			for (const p of [kept.giver, kept.taker]) await confirm(kept, p);
@@ -331,13 +331,45 @@ describe('a retracted conversion whose candidate is mined in another block (#240
 				const assets = await assetsOf(p);
 				const transitions = p.transitions.length;
 				const said = p.s.errors.length;
+				const reads = p.reads;
 				await reanchor(p);
+				expect(p.reads, 'no chain read').to.equal(reads);
 				expect(p.transitions).to.have.length(transitions);
 				expect(p.s.conversionRows()).to.deep.equal(rows);
 				expect(await assetsOf(p)).to.deep.equal(assets);
 				expect(reanchorOf(y, p)).to.equal(undefined);
 				expect(p.s.errors.slice(said).map(textOf)).to.deep.equal([]);
 			}
+		});
+	});
+
+	describe('RA2c: a row that differs', () => {
+		it("a retracted row whose owned records differ from what confirm's checks make at the new block is said once and nothing is written", async function () {
+			if (!revocable()) return this.skip();
+			const x = await retracted({ toAsset: true, change: true, attempt: 0xb7 });
+			const g = x.giver;
+			await bury(x);
+			const at = digestKey(x.digest);
+			const row = digestOf(x, g);
+			const changed = {
+				...row,
+				imports: row.imports.map((r) =>
+					r.watchOnly ? r : { ...r, amount: String(BigInt(r.amount) + 1n) }
+				)
+			};
+			// The row as the store holds it, with the owned record's amount changed.
+			g.s.store.transaction((tx) => tx.put(at, JSON.stringify(changed)));
+			const rows = g.s.conversionRows();
+			const assets = await assetsOf(g);
+			const transitions = g.transitions.length;
+			const said = g.s.errors.length;
+			for (let i = 0; i < 2; i++) await reanchor(g);
+			expect(g.transitions).to.have.length(transitions);
+			expect(g.s.conversionRows()).to.deep.equal(rows);
+			expect(await assetsOf(g)).to.deep.equal(assets);
+			expect(g.s.errors.slice(said).map(textOf)).to.deep.equal([
+				'Asset conversion funding receipt conflicts with wallet inventory'
+			]);
 		});
 	});
 
