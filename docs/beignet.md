@@ -1967,7 +1967,9 @@ units and the coins of both its tags are released, and a `closed/` row ends
 the record at either side; the taker to an asset writes nothing else. The
 row is staged before the asset store's write, and from then on confirm,
 verify and the cancel refuse ("Asset conversion attempt ended by a close of
-its candidate"); the end is said once to `onError` with the same text. The
+its candidate"); the end is said to `onError` with the same text, once at
+each block it settles at, and a `closed/` row this build cannot read is
+said once ("Unreadable asset conversion close") and never written over. The
 funding's records are the close's, claimed by the era as above. A
 conversion with a `digest/` row is never taken: a confirm ran, and a
 retraction's outputs are the re-anchor's. If the candidate's block leaves
@@ -1976,8 +1978,15 @@ end without a block; they come back once the candidate is buried in its
 next block. As with the re-anchor, each later pass reads the row's block
 header, and a header read that fails counts as moved. The pass runs on
 regtest only and never for a channel restored from a backup, and a process
-that ends at any step is finished by the next pass from the row. A channel the engine lists `ERRORED`, as a hold or a data loss does,
-is not cued.
+that ends at any step is finished by the next pass from the row. A channel
+the engine lists `ERRORED`, as a hold or a data loss does, is not cued. The
+pass takes the depth as final, as the revert does: after a reorganisation
+deeper than it the record stays ended, the giver's selected records stay
+spent and its coins are no longer frozen, so a wallet send can end the
+candidate. The funding output also reads spent while a close is only in the
+mempool; if that close never confirms, the record stays ended, and the
+engine, which could then adopt, is refused verify, so the channel can only
+be closed again.
 
 With the option on, the host hands the engine all fifteen of its conversion
 members, and the engine converts channels for it. A node whose wallet is of

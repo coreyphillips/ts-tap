@@ -21,10 +21,12 @@ published yet; both packages are at 0.0.1 and marked private.
   spent (to bitcoin, marks the parent's joint records spent at both
   sides), releases the attempt's units and coins, and writes a new
   `dual-conversion/v1/closed/` row that ends the record at either side. It
-  says so once to `onError` ("Asset conversion attempt ended by a close of
-  its candidate"), and from then on `confirmConversionFunding`,
-  `verifyConversionFunding` and `signConversionCancel` refuse with that
-  text. If the candidate's block leaves the chain, the giver's outputs are
+  says so to `onError` ("Asset conversion attempt ended by a close of its
+  candidate") once at each block it settles at, and from then on
+  `confirmConversionFunding`, `verifyConversionFunding` and
+  `signConversionCancel` refuse with that text; a row this build cannot
+  read is said once ("Unreadable asset conversion close"). If the
+  candidate's block leaves the chain, the giver's outputs are
   quarantined again until the candidate is buried in its next block; each
   later pass reads the row's block header, and a read that fails counts as
   moved. The channel's funding records stay with the force close's claims.
