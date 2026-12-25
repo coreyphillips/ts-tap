@@ -18,9 +18,9 @@ import {
 	type EraParticipant,
 	type OpeningEra
 } from './lightning-asset-era';
-import type { WalletSpliceExitReceipt } from './lightning-dual-splice-exits';
 import {
 	readSpliceRecord,
+	retainedSpliceReceipt,
 	spliceKey,
 	spliceNamespace,
 	spliceEvidence,
@@ -238,10 +238,7 @@ export function conversionChildren(
 	const pending: string[] = [];
 	for (const candidateReference of pointers) {
 		const prefix = spliceKey(unbytes(candidateReference)),
-			receipt = readSpliceRecord<WalletSpliceExitReceipt>(
-				store,
-				prefix + 'exits'
-			);
+			receipt = retainedSpliceReceipt(store, prefix);
 		// The receipt alone decides whether the splice is this era's: no
 		// other row of a splice outside it is read.
 		const op = at(receipt.candidate),
@@ -359,10 +356,7 @@ export function liveFundings(
 	const pending: string[] = [];
 	for (const candidateReference of pointers) {
 		const prefix = spliceKey(unbytes(candidateReference)),
-			receipt = readSpliceRecord<WalletSpliceExitReceipt>(
-				store,
-				prefix + 'exits'
-			);
+			receipt = retainedSpliceReceipt(store, prefix);
 		const loc = readSpliceRecord<LocalSplice>(store, prefix + 'local');
 		if (receipt.channelId !== channelId || loc.proposal.channelId !== channelId)
 			throw Error('Splice update funding belongs to another channel');

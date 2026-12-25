@@ -36,6 +36,7 @@ import {
 } from './lightning-dual-splice-parent';
 import {
 	readSpliceRecord,
+	retainedSpliceReceipt,
 	spliceEvidence,
 	spliceKey,
 	type ActiveSplice,
@@ -210,12 +211,7 @@ async function loadConfirmedSpliceFunding(
 		BigInt(head.stateNumber) === 0n
 			? await verifyInitialExits()
 			: proof.decodeTx(
-					unhex(
-						readSpliceRecord<{ candidate: { localCommitment: string } }>(
-							store,
-							prefix + 'exits'
-						).candidate.localCommitment
-					)
+					unhex(retainedSpliceReceipt(store, prefix).candidate.localCommitment)
 				);
 	async function verifyInitialExits() {
 		const checked = await verifyExitShares(

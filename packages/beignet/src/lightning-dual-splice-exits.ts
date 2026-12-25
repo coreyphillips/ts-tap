@@ -28,7 +28,10 @@ import {
 	type WalletExitInputs
 } from './lightning-dual-exits';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
-import { spliceExitsAt } from './lightning-dual-splice-store';
+import {
+	spliceExitsAt,
+	spliceReceiptBytes
+} from './lightning-dual-splice-store';
 import {
 	checkCurrent,
 	localSplice,
@@ -630,7 +633,7 @@ export async function retainWalletSpliceExits(
 		candidate: branch('candidate')
 	};
 	checkCurrent(store, c.ctx);
-	retainSplice(store, c.prefix + 'exits', Buffer.from(JSON.stringify(receipt)));
+	retainSplice(store, c.prefix + 'exits', spliceReceiptBytes(receipt));
 	retainSplice(
 		store,
 		c.prefix + 'exit-depths',

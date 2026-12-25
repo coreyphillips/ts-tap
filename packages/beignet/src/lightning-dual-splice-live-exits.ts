@@ -23,6 +23,7 @@ import {
 	retainSplice,
 	spliceEvidence,
 	spliceKey,
+	spliceReceiptBytes,
 	readSpliceRecord,
 	type SpliceInventory
 } from './lightning-dual-splice-store';
@@ -541,7 +542,7 @@ export async function retainLiveSpliceExits(
 		candidate: branch('candidate', candidate)
 	};
 	retainSplice(store, c.prefix + 'live-release', updateFingerprint(receipt));
-	retainSplice(store, c.prefix + 'exits', pack(receipt));
+	retainSplice(store, c.prefix + 'exits', spliceReceiptBytes(receipt));
 	retainSplice(
 		store,
 		c.prefix + 'exit-depths',

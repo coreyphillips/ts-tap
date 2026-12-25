@@ -23,7 +23,7 @@ const channelId = hex(Buffer.alloc(32, 0x11)),
  * characters, as the parent and the candidate keep theirs.
  */
 const receiptOf = (bundle: number): WalletSpliceExitReceipt => {
-	const branch = (n: number) => ({
+	const branch = (n: number): Record<string, unknown> => ({
 		minimumDepth: 2,
 		fundingTxid: hex(Buffer.alloc(32, n)),
 		outputIndex: 0,
