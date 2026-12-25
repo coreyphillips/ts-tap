@@ -6,6 +6,7 @@ import { encoding, proof, tapchannelmsg, type lightning } from '../../../src';
 import { pub, secret } from '../../../tests/unit/dual_funding_fixtures';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
 import {
+	fundingFiles,
 	hex,
 	normalized,
 	unbytes,
@@ -890,6 +891,8 @@ export async function exerciseUpdate(
 				);
 				const funded = await both((i) => plans[i].finalize(consent, auth));
 				assert.deepEqual(funded[0], funded[1]);
+				// A live splice's bundle is version 2 too (#245).
+				assert.equal(fundingFiles(funded[0].fundingProofs).version, 2);
 				const next = Transaction.fromBuffer(funded[0].transaction);
 				assert.equal(next.ins.length, 1);
 				assert.deepEqual(next.ins[0].hash, tx.getHash());

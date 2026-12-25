@@ -8,13 +8,16 @@ import {
 	payments as bitcoinPayments,
 	script
 } from 'bitcoinjs-lib';
-import { proof, tapchannelmsg } from '../../../src';
+import { asset, proof, tapchannelmsg } from '../../../src';
 import { pub, secret } from '../../../tests/unit/dual_funding_fixtures';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
 import { isSpliceParentObservationPending } from '../src/lightning-dual-splice-proposal';
 import {
+	bytes,
+	fundingFiles,
 	hex,
 	normalized,
+	pack,
 	unbytes,
 	unhex
 } from '../src/lightning-dual-funding-data';
@@ -43,8 +46,12 @@ import type { UpdateRound } from '../src/lightning-dual-update-types';
 import { loadWalletUpdateReceipt } from '../src/lightning-dual-update';
 import {
 	openingFixture,
-	padRetainedReceipt
+	ownSpliceRows,
+	padRetainedReceipt,
+	planAsVersion1
 } from './lightning-dual-splice-fixture';
+import type { AssetLightningWallet } from '../src/lightning-service';
+import type { WalletSpliceObservation } from '../src/lightning-dual-splice-adoption';
 import { assetLightningBackup } from '../src/lightning-backup';
 import { recoverFromSpliceBackups } from './lightning-dual-backup-fixture';
 import type { FinalOpeningFunding } from '../src/lightning-dual-funding';
@@ -137,6 +144,36 @@ function exact(
 	return tx;
 }
 
+/**
+ * The asset records at `txid`'s outputs, each with its proof file, as a
+ * confirm imported them, by outpoint, issuance and script key.
+ */
+const importedAt = async (
+	stores: AssetLightningWallet['stores'],
+	txid: string
+): Promise<unknown[]> =>
+	Promise.all(
+		(await stores.assets.listAssets())
+			.filter((r) => r.anchorOutPoint.startsWith(txid + ':'))
+			.sort((a, b) =>
+				(a.anchorOutPoint + a.assetId + a.scriptKey).localeCompare(
+					b.anchorOutPoint + b.assetId + b.scriptKey
+				)
+			)
+			.map(async (r) => ({
+				...r,
+				file: (
+					await stores.proofs.getProofFile(
+						r.assetId,
+						r.scriptKey,
+						r.anchorOutPoint
+					)
+				)?.toString('hex')
+			}))
+	);
+/** What each version 2 scenario's confirm imported, by mode, for its version 1 twin (#245). */
+const twins = new Map<string, string>();
+
 describe('splice commitment proof retention', function () {
 	this.timeout(30000);
 	it('exposes the virtual signature exchange and exact Bitcoin commitment retention gate', () => {
@@ -153,19 +190,26 @@ describe('splice commitment proof retention', function () {
 		'withdrawal',
 		'interrupted reorg',
 		'deposit with restored wallets',
-		'withdrawal with restored wallets'
+		'withdrawal with restored wallets',
+		'deposit, version 1 bundle',
+		'withdrawal, version 1 bundle'
 	] as const)
 		it(
 			'retains, adopts and retracts all four verified commitments on both devices for ' +
 				scenario,
 			async function () {
 				const mode =
-					scenario === 'deposit with restored wallets'
+					scenario === 'deposit with restored wallets' ||
+					scenario === 'deposit, version 1 bundle'
 						? 'deposit'
 						: scenario === 'interrupted reorg' ||
-							  scenario === 'withdrawal with restored wallets'
+							  scenario === 'withdrawal with restored wallets' ||
+							  scenario === 'withdrawal, version 1 bundle'
 							? 'withdrawal'
 							: scenario;
+				// The bundle form a splice of this build finalizes, or version 1
+				// with each plan as a build before wrote it (#245).
+				const form = scenario.endsWith('version 1 bundle') ? 1 : 2;
 				if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
 				const opened = await openingFixture({
 					fundingInternalKey: fundingInternal(oldKeys),
@@ -336,6 +380,9 @@ describe('splice commitment proof retention', function () {
 				const raw = tuple(
 					await Promise.all(wallet.map((w, i) => w.proposeSplice(ctx[i])))
 				);
+				if (form === 1)
+					for (const [i, d] of devices.entries())
+						planAsVersion1(d.store, ctx[i].attempt);
 				const layout = Buffer.alloc(32, 84),
 					finalDigest = Buffer.alloc(32, 85);
 				const plans = await Promise.all(
@@ -359,6 +406,23 @@ describe('splice commitment proof retention', function () {
 				const funded = await Promise.all(
 					plans.map((p) => p.finalize(consent, auth))
 				);
+				// What each bundle holds (#245): version 2 the candidate's funding
+				// files alone, at output 0, the initiator's change or withdrawal
+				// kept beside the attempt; version 1 every output's file and no row.
+				for (const [i, d] of devices.entries()) {
+					const bundle = fundingFiles(funded[i].fundingProofs);
+					assert.equal(bundle.version, form);
+					assert.deepEqual(
+						bundle.files
+							.map((f) => proof.fileLastProof(f).inclusionProof.outputIndex)
+							.sort(),
+						form === 2 || mode === 'bitcoin' ? [0, 0] : [0, 0, 1]
+					);
+					assert.equal(
+						ownSpliceRows(d.store, ctx[i].attempt).size,
+						form === 2 && i === 0 && mode !== 'bitcoin' ? 1 : 0
+					);
+				}
 				const old = Transaction.fromBuffer(
 						proof.encodeTx(opened.result.transaction)
 					),
@@ -808,6 +872,119 @@ describe('splice commitment proof retention', function () {
 				const blockHash = Buffer.from(proof.blockHash(block.header))
 					.reverse()
 					.toString('hex');
+				const RECEIPTS =
+					/^Error: Funding, withdrawal or change receipt differs from the signed splice$/;
+				// The confirm's files from a version 2 bundle (#245): the funding's
+				// from the bundle, this side's own from its rows, each under its own
+				// output and issuance; the peer's are not looked for. Each change is
+				// undone after its refusal.
+				const refusesOtherFiles = async (
+					i: number,
+					observation: WalletSpliceObservation
+				): Promise<void> => {
+					const store = devices[i].store,
+						at = spliceNamespace + spliceKey(ctx[i].attempt);
+					const put = (key: string, value: Buffer): void =>
+						store.transaction((tx) =>
+							tx.put(at + key, JSON.stringify(bytes(value)))
+						);
+					const drop = (key: string): void =>
+						store.transaction((tx) => tx.remove(at + key));
+					const receipt = loadWalletSpliceExits(
+						store,
+						ctx[i].channelId,
+						hex(finalDigest)
+					);
+					const listed = JSON.parse(
+						unhex(receipt.candidate.fundingProofs).toString('utf8')
+					) as { attempt: string; files: string[] };
+					const bundleOf = (files: string[]): void => {
+						const r = copyJson(receipt);
+						r.candidate.fundingProofs = hex(
+							pack({
+								version: 2,
+								purpose: 'splice',
+								attempt: listed.attempt,
+								files
+							})
+						);
+						put('exits', spliceReceiptBytes(r));
+					};
+					const keyOf = (file: string): string => {
+						const tip = proof.fileLastProof(
+							proof.decodeFile(Buffer.from(file, 'base64'))
+						);
+						return (
+							tip.inclusionProof.outputIndex +
+							'/' +
+							hex(asset.assetId(tip.asset))
+						);
+					};
+					const [[change, file]] = [
+						...ownSpliceRows(devices[0].store, ctx[0].attempt)
+					];
+					const cases: [string, () => void, RegExp][] =
+						i === 0
+							? [
+									[
+										'a missing own row',
+										(): void => drop('own/' + change),
+										/^Error: Incomplete splice receipts$/
+									],
+									[
+										'the own file under another output',
+										(): void => {
+											drop('own/' + change);
+											put('own/9/' + change.split('/')[1], file);
+										},
+										RECEIPTS
+									],
+									[
+										'the own file in the bundle',
+										(): void => {
+											drop('own/' + change);
+											bundleOf([...listed.files, bytes(file)]);
+										},
+										RECEIPTS
+									],
+									[
+										'a funding file as an own row',
+										(): void => {
+											bundleOf(listed.files.slice(1));
+											put(
+												'own/' + keyOf(listed.files[0]),
+												Buffer.from(listed.files[0], 'base64')
+											);
+										},
+										RECEIPTS
+									]
+								]
+							: [
+									[
+										"the peer's change file",
+										(): void => put('own/' + change, file),
+										RECEIPTS
+									]
+								];
+					for (const [name, edit, text] of cases) {
+						const kept = store.transaction(
+							(tx) => new Map(tx.keys(at).map((k) => [k, tx.get(k)!]))
+						);
+						edit();
+						await assert.rejects(
+							wallet[i].verifySpliceFunding(observation),
+							(error: unknown) => {
+								assert.match(String(error), text, name);
+								return true;
+							}
+						);
+						store.transaction((tx) => {
+							for (const k of tx.keys(at)) if (!kept.has(k)) tx.remove(k);
+							for (const [k, v] of kept) tx.put(k, v);
+						});
+					}
+				};
+				const confirmed: unknown[] = [];
 				const nextContexts: import('../src/lightning-dual-splice').WalletSpliceContext[] =
 					[];
 				const observations: import('../src/lightning-dual-splice-adoption').WalletSpliceObservation[] =
@@ -852,6 +1029,7 @@ describe('splice commitment proof retention', function () {
 						/already been spent/
 					);
 					fundingSpent = false;
+					if (scenario === 'deposit') await refusesOtherFiles(i, observation);
 					await provider.verifySpliceFunding(observation);
 					await assert.rejects(provider.confirmSpliceFunding(observation));
 					state.localBlockHash = blockHash;
@@ -919,6 +1097,9 @@ describe('splice commitment proof retention', function () {
 						);
 					} else assert.equal(nonfunding.length, 0);
 					assert(after.every((r) => r.watchOnly && !r.spentExternally));
+					confirmed.push(
+						await importedAt(device.wallet.stores, candidate.getId())
+					);
 					const next = {
 						...ctx[i],
 						attempt: Buffer.alloc(32, 91),
@@ -934,6 +1115,15 @@ describe('splice commitment proof retention', function () {
 					states.push(state);
 				}
 				if (scenario === 'interrupted reorg') return;
+				// Either bundle form imports the same records and files (#245):
+				// each version 1 scenario runs after its twin of this build.
+				if (form === 2 && scenario === mode)
+					twins.set(mode, JSON.stringify(confirmed));
+				if (form === 1) {
+					const twin = twins.get(mode);
+					assert(twin, 'the ' + mode + ' scenario runs before this one');
+					assert.equal(JSON.stringify(confirmed), twin);
+				}
 				if (
 					scenario === 'deposit with restored wallets' ||
 					scenario === 'withdrawal with restored wallets'
@@ -942,6 +1132,12 @@ describe('splice commitment proof retention', function () {
 					const receipts = devices.map((d) =>
 						loadWalletSpliceExits(d.store, d.local.channelId, hex(finalDigest))
 					);
+					// The restored payouts read version 2 bundles (#245).
+					for (const r of receipts)
+						assert.equal(
+							fundingFiles(unhex(r.candidate.fundingProofs)).version,
+							2
+						);
 					await recoverFromSpliceBackups(
 						opened,
 						devices,
@@ -978,6 +1174,9 @@ describe('splice commitment proof retention', function () {
 					second.map((p) => p.finalize(nextConsent, nextAuth))
 				);
 				assert.deepEqual(nextTx[0], nextTx[1]);
+				// The next splice, planned by this build, finalizes version 2 from
+				// either parent form (#245).
+				assert.equal(fundingFiles(nextTx[0].fundingProofs).version, 2);
 				assert(
 					proof
 						.decodeTx(nextTx[0].transaction)

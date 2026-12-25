@@ -20,6 +20,8 @@ import {
 	pack,
 	point,
 	save,
+	unbytes,
+	unpack,
 	type LocalPlan,
 	type Proposal
 } from '../src/lightning-dual-funding-data';
@@ -385,4 +387,46 @@ export function padRetainedReceipt(
 	const row = JSON.stringify(bytes(Buffer.from(JSON.stringify(padded))));
 	store.transaction((tx) => tx.put(key, row));
 	return row;
+}
+
+/**
+ * The own change and withdrawal files a splice kept beside attempt
+ * `attempt` (#245), read raw: each row's `<outputIndex>/<assetId>` to the
+ * file's bytes, in key order.
+ */
+export function ownSpliceRows(
+	store: lightning.LightningStore,
+	attempt: Buffer
+): Map<string, Buffer> {
+	const at = spliceNamespace + spliceKey(attempt) + 'own/';
+	return store.transaction(
+		(tx) =>
+			new Map(
+				tx
+					.keys(at)
+					.map((key): [string, Buffer] => [
+						key.slice(at.length),
+						unbytes(JSON.parse(tx.get(key)!) as string)
+					])
+			)
+	);
+}
+
+/**
+ * Rewrites attempt `attempt`'s local splice plan as a build before #245
+ * wrote it, with no bundle form, so the attempt finalizes a version 1
+ * bundle, every output's files in it.
+ */
+export function planAsVersion1(
+	store: lightning.LightningStore,
+	attempt: Buffer
+): void {
+	const key = spliceNamespace + spliceKey(attempt) + 'local';
+	const raw = store.transaction((tx) => tx.get(key));
+	assert.ok(raw);
+	const local = unpack<Record<string, unknown>>(
+		unbytes(JSON.parse(raw) as string)
+	);
+	delete local.bundleVersion;
+	store.transaction((tx) => tx.put(key, JSON.stringify(bytes(pack(local)))));
 }

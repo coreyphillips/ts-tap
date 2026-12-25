@@ -22,6 +22,7 @@ import {
 import { DualFundingWallet } from '../src/lightning-dual-funding';
 import {
 	bytes,
+	fundingFiles,
 	hex,
 	pack,
 	unbytes,
@@ -562,6 +563,19 @@ export const spliceOf = async (era: Era, o: SpliceSpec): Promise<Spliced> => {
 		seats[0].store,
 		spliceKey(attempt) + 'final'
 	).fundingIndex;
+	// Each seat's bundle is version 2 (#245): the candidate's funding files
+	// alone, so every splice, payout, claim and conversion over an era's
+	// children reads that form.
+	for (const f of funded) {
+		const bundle = fundingFiles(f.fundingProofs);
+		expect(bundle.version).to.equal(2);
+		expect(
+			bundle.files.every(
+				(file) => proof.fileLastProof(file).inclusionProof.outputIndex === index
+			)
+		).to.equal(true);
+	}
+	expect(funded[1].fundingProofs).to.deep.equal(funded[0].fundingProofs);
 	// Each side's Bitcoin delta in msat, by the channel opener's index.
 	const delta = [0, 1].map((me) => o.select(me).relativeSatoshis * 1000n) as [
 		bigint,
