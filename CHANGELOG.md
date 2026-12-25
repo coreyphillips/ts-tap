@@ -5,6 +5,29 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- `Freighter.reconcile()` and a send's coin selection no longer clear the
+  `spentExternally` mark of a record whose stored proof names a block that
+  is not in the active chain at its height, as a host's quarantine after a
+  reorganisation leaves one (#240). Such a record stays out of
+  `listBalances()`, a send skips it, and `reconcile()` reads nothing of it,
+  until its proof is moved to the block that holds its anchor transaction
+  now (`repairProofs()` moves it); then its mark comes off as any other's.
+  Before, `reconcile()` put it back in the balance with a proof of the
+  wrong block once the wallet had verified that file buried, and otherwise
+  rejected on it ("header not on the best chain"), reconciling nothing
+  else; a send that needed it could select it, or failed on it. The mark
+  of an anchor whose external spend left the mempool comes off as before.
+- Asset Lightning, conversion splice (beignet#2151): when an adopted
+  conversion's candidate leaves its lock block and is mined again in
+  another, the quote giver's own outputs, its asset change to an asset or
+  its withdrawals to bitcoin, come back into its balance (#240). The host's
+  `resume()` brings them back once the candidate is buried at the larger of
+  its lock depth and six blocks, with their proof files rebuilt at the new
+  block, and quarantines them again if that block leaves the chain too.
+  Before, the retraction's quarantine kept them out of the balance for
+  good, though they are confirmed under the giver's keys. The channel stays
+  held, and its funding's records stay quarantined until its force close.
+  A new `dual-conversion/v1/reanchor/` row keeps the block.
 - Examples: `LIGHTNING_REGTEST_ASSET_CLOSE=1 npm run regtest:lightning`
   closes a channel of the private splice profile cooperatively on regtest,
   and tapd verifies both holders' proofs of their units at the close.

@@ -590,7 +590,12 @@ startup. Anchors held by an unfinished parcel are skipped.
 The mark is not `spent`, because the spending transaction may be evicted
 from the mempool. `reconcile()` clears it when the anchor is unspent again.
 A send that the other anchors cannot cover checks the marked ones again and
-clears the mark on any that are live.
+clears the mark on any that are live. Neither clears the mark on a record
+whose stored proof names a block that is not in the active chain at its
+height, as a host's quarantine after a reorganisation leaves one: it stays
+out of the balance, a send skips it and `reconcile()` reads nothing of it,
+until its proof is moved to the block that holds its anchor transaction now
+(`freighter.repairProofs()` at each block moves it).
 
 A mint batch whose `finalize` fails stays frozen, and the next `queue` starts
 a new batch. `resume` still mints the frozen one, so queuing the same
@@ -1796,6 +1801,25 @@ joint records and the giver's inputs stay spent. It refuses nothing for an
 attempt it cannot find, nor in restored mode or off regtest: a row its final
 digest already has at that block still takes that row's step, and with no
 row it writes the mark alone.
+
+The engine never confirms a retracted adoption again: the channel is held
+for good, and its units come home by its force close. When the candidate is
+mined again in another block, the giver's own outputs outside the channel's
+funding, its asset change to an asset or its withdrawals to bitcoin, are
+confirmed under its keys, so the host brings them back itself: once the
+candidate is buried at the larger of the conversion's lock depth and six
+blocks, by its own chain reads, each file is rebuilt at the new block by
+confirm's checks, and confirm's transition is repeated over those outputs
+alone, which lifts their quarantine in the same write. The funding's own
+records stay quarantined, and the taker, which imports no output of its
+own, writes nothing. A `reanchor/` row keeps the block. If that block
+leaves the chain too, the outputs are quarantined again and the row
+removed, and they come back at the candidate's next block. The pass runs
+from `resume()` after the restored import, on regtest, never on a restored
+store. A crash between its write and its row repeats the same write at the
+next pass. Outputs that the confirm never wrote, because its process ended
+before the transition, are not brought back, and a candidate that is never
+mined again is read at each block.
 
 Over the signed attempt this version also implements the conversion's
 cancel, `signConversionCancel`, still not for apps, and the wallet member it
