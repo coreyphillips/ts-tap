@@ -5,6 +5,18 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): a failed block read
+  at a conversion's confirm now refuses with the block check's text, not
+  the lock's. When `confirmConversionFunding` reads the block again after
+  its asset store write and the candidate is no longer at its lock depth,
+  the chain read fails, or the block's header has left the chain, it
+  refuses "Asset conversion funding is not confirmed at its depth"
+  (`ConversionRefused`, said to `onError`), and the engine reports "Asset
+  conversion host confirm failed: " followed by that refusal's message,
+  its code first. Before, it refused "Original device lock disagrees with
+  the candidate or chain", the text of a lock that moved, which it still
+  refuses with for that. Either way the records the write made are
+  quarantined, and the engine's repeat at the same block brings them back.
 - `Freighter.reconcile()` and a send's coin selection no longer clear the
   `spentExternally` mark of a record whose stored proof names a block that
   is not in the active chain at its height, as a host's quarantine after a
