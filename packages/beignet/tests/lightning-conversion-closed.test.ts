@@ -4,6 +4,7 @@ import * as native from 'beignet/lightning';
 import { proof, tapgarden, type TapError } from 'ts-tap';
 import { createAssetLightningHost, lightningStore } from '../src/lightning';
 import type { ConversionLocalPlan } from '../src/lightning-conversion-propose';
+import { dualRecoveryPrefix } from '../src/lightning-dual-backup';
 import { DualConversionHost } from '../src/lightning-dual-conversion';
 import {
 	conversionLocalKey,
@@ -709,6 +710,30 @@ describe("a released conversion whose channel closes on its candidate before the
 					tx.put(conversionNamespace + 'revert/' + x.digest, '{"version":1}')
 				);
 			await leftAlone(x, [x.giver, x.taker]);
+		});
+
+		it('a channel restored from a backup, then the same channel not restored: nothing until the marker goes, then the settle', async function () {
+			if (!revocable()) return this.skip();
+			const x = await staged({ toAsset: true, change: true, attempt: 0x50 });
+			const g = x.giver;
+			closeOnCandidate(x);
+			await bury(x);
+			// Restored mode for the channel: the restore's marker and a
+			// locator row, as the late settle's own case writes them.
+			const rows = [
+				['tap/channel/v1/restored', '{}'],
+				[dualRecoveryPrefix + g.s.ctx.channelId, '{}']
+			] as const;
+			for (const [k, v] of rows) g.s.store.transaction((tx) => tx.put(k, v));
+			try {
+				await leftAlone(x, [g]);
+			} finally {
+				for (const [k] of rows) g.s.store.transaction((tx) => tx.remove(k));
+			}
+			const at = await blockOf(x);
+			const said = g.s.errors.length;
+			await close(x, g);
+			await endedAt(x, g, at, said);
 		});
 	});
 
