@@ -8,17 +8,29 @@ import {
 } from '../../../src';
 import { pub } from '../../../tests/unit/dual_funding_fixtures';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
+import type { WalletSplicePlan } from '../src/lightning-dual-splice';
 import {
+	bytes,
 	fundingFiles,
 	hex,
 	pack,
 	point,
 	unpack
 } from '../src/lightning-dual-funding-data';
-import { openingFixture } from './lightning-dual-splice-fixture';
+import {
+	openingFixture,
+	ownSpliceRows,
+	planAsVersion1
+} from './lightning-dual-splice-fixture';
+import {
+	readSpliceRecord,
+	spliceKey,
+	spliceNamespace
+} from '../src/lightning-dual-splice-store';
 import type { AssetOpenPair } from '../src/lightning-engine';
 
 type Mode = 'units in' | 'units out' | 'Bitcoin only';
+type Funded = Awaited<ReturnType<WalletSplicePlan['finalize']>>;
 type Fixture = Awaited<ReturnType<typeof openingFixture>>;
 type Device = Awaited<ReturnType<Fixture['device']>>;
 const bitcoin = {
@@ -293,7 +305,24 @@ describe('two original wallets preparing asset splice proofs', function () {
 				);
 				await opened.env.wallet.broadcast(tx);
 				await opened.env.chain.waitForConfirmation(tx, 3);
-				const { files } = fundingFiles(a.fundingProofs);
+				// The bundle holds the funding output's files alone (#245), and
+				// each other output's file is its own side's row beside the attempt.
+				const bundle = fundingFiles(a.fundingProofs);
+				assert.equal(bundle.version, 2);
+				const own = f.devices.map((d) =>
+					[...ownSpliceRows(d.store, f.attempt).values()].map((file) =>
+						proof.decodeFile(file)
+					)
+				);
+				assert.deepEqual(
+					own.map((files) => files.length),
+					mode === 'Bitcoin only'
+						? [0, 0]
+						: mode === 'units in'
+							? [1, 0]
+							: [0, 1]
+				);
+				const files = [...bundle.files, ...own.flat()];
 				await tapgarden.refreshChainInclusion(opened.env.chain, { files }, 3);
 				const keys = raw.map((data) => unpack<Proposal>(data).jointKey);
 				const joint = tapchannel.jointFundingScript(
@@ -325,6 +354,7 @@ describe('two original wallets preparing asset splice proofs', function () {
 						});
 				}
 				assert.deepEqual(funding, expectedFunding);
+				assert.equal(bundle.files.length, funding.size);
 				if (mode === 'Bitcoin only') assert.deepEqual(nonfunding, []);
 				else {
 					const i = mode === 'units in' ? 0 : 1;
@@ -366,12 +396,209 @@ describe('two original wallets preparing asset splice proofs', function () {
 			(o) => o.role === 'withdrawal'
 		);
 		assert(output);
-		const paid = fundingFiles(results[0].fundingProofs)
-			.files.map(proof.fileLastProof)
+		// The withdrawal's file is not in the bundle (#245): the withdrawing
+		// side, the initiator here, keeps it beside the attempt, and its peer
+		// keeps none.
+		assert(
+			!fundingFiles(results[0].fundingProofs)
+				.files.map(proof.fileLastProof)
+				.some((p) => hex(p.asset.scriptKey) === output.script)
+		);
+		assert.equal(ownSpliceRows(f.devices[0].store, f.attempt).size, 0);
+		const paid = [...ownSpliceRows(f.devices[1].store, f.attempt).values()]
+			.map((file) => proof.fileLastProof(proof.decodeFile(file)))
 			.find((p) => hex(p.asset.scriptKey) === output.script);
 		assert(paid);
 		assert.equal(paid.asset.amount, 50n);
 		assert.deepEqual(asset.assetId(paid.asset), opened.idB);
+	});
+
+	for (const mode of ['units in', 'units out'] as const)
+		it(
+			"finalizes a version 2 bundle of the funding output's files alone, each side keeping its own change or withdrawal file beside the attempt, for " +
+				mode +
+				' (#245)',
+			async () => {
+				// Two openings of the same bytes, each spliced alike: once as this
+				// build plans an attempt, and once with each plan rewritten as a
+				// build before wrote it, which finalizes the version 1 bundle. A
+				// third has one device's plan rewritten alone: a peer on an earlier
+				// build.
+				const run = async (
+					earlier: readonly number[]
+				): Promise<{
+					f: Awaited<ReturnType<typeof fixture>>;
+					results: Funded[];
+					replay: () => Promise<Funded[]>;
+				}> => {
+					const f = await fixture(await openingFixture(), mode);
+					const raw = await f.propose();
+					for (const i of earlier)
+						planAsVersion1(f.devices[i].store, f.attempt);
+					const p = await f.prepare(raw);
+					const consents = paired(await Promise.all(p.map((x) => x.consent())));
+					const authorizations = paired(
+						await Promise.all(p.map((x) => x.authorize(consents)))
+					);
+					const results = await Promise.all(
+						p.map((x) => x.finalize(consents, authorizations))
+					);
+					const replay = async (): Promise<Funded[]> => {
+						const plans = await f.prepare(raw, f.providers());
+						return Promise.all(
+							plans.map((x) => x.finalize(consents, authorizations))
+						);
+					};
+					return { f, results, replay };
+				};
+				const two = await run([]),
+					one = await run([0, 1]),
+					mixed = await run([0]);
+				const [a, b] = two.results,
+					v1 = one.results[0];
+				// Both devices answer one bundle and one final digest, and the
+				// transaction and the final digest are the version 1 run's: the
+				// digest binds every output's file whatever the bundle keeps.
+				assert.deepEqual(a, b);
+				assert.deepEqual(one.results[0], one.results[1]);
+				assert.deepEqual(a.transaction, v1.transaction);
+				assert.deepEqual(a.proofDigest, v1.proofDigest);
+				assert.deepEqual(a.fundingRoot, v1.fundingRoot);
+				assert.equal(fundingFiles(v1.fundingProofs).version, 1);
+				assert.equal(fundingFiles(a.fundingProofs).version, 2);
+				// Mixed builds: each device finalizes its own plan's form, and both
+				// answer the one transaction, funding root and final digest, so the
+				// engines' final_acks agree whatever each host keeps.
+				assert.deepEqual(mixed.results[0], v1);
+				assert.deepEqual(mixed.results[1], a);
+				const attempt = two.f.attempt;
+				const fundingIndex = readSpliceRecord<{ fundingIndex: number }>(
+					two.f.devices[0].store,
+					spliceKey(attempt) + 'final'
+				).fundingIndex;
+				// Version 1 keeps prove()'s every file; version 2 exactly those at
+				// the funding index, in the same order, one per issuance.
+				const listed = (
+					JSON.parse(v1.fundingProofs.toString('utf8')) as { files: string[] }
+				).files;
+				const tipOf = (file: string): proof.Proof =>
+					proof.fileLastProof(proof.decodeFile(Buffer.from(file, 'base64')));
+				const funding = listed.filter(
+					(file) => tipOf(file).inclusionProof.outputIndex === fundingIndex
+				);
+				const others = listed.filter((file) => !funding.includes(file));
+				assert.equal(funding.length, 2);
+				assert.equal(others.length, 1);
+				assert.deepEqual(
+					a.fundingProofs,
+					Buffer.from(
+						JSON.stringify({
+							version: 2,
+							purpose: 'splice',
+							attempt: hex(attempt),
+							files: funding
+						})
+					)
+				);
+				// Its size: version 1's less each other output's file and its
+				// JSON quotes and comma.
+				assert.equal(
+					a.fundingProofs.length,
+					v1.fundingProofs.length -
+						others.reduce((n, file) => n + file.length + 3, 0)
+				);
+				for (const d of two.f.devices)
+					assert.equal(
+						readSpliceRecord<{ proofs: string }>(
+							d.store,
+							spliceKey(attempt) + 'final'
+						).proofs,
+						bytes(a.fundingProofs)
+					);
+				// The change or withdrawal is its owner's alone, under its output
+				// and issuance; the peer keeps none, and version 1 keeps no row.
+				const owner = mode === 'units in' ? 0 : 1,
+					tip = tipOf(others[0]);
+				for (const [i, d] of two.f.devices.entries())
+					assert.deepEqual(
+						[...ownSpliceRows(d.store, attempt)].map(([key, file]) => [
+							key,
+							bytes(file)
+						]),
+						i === owner
+							? [
+									[
+										tip.inclusionProof.outputIndex +
+											'/' +
+											hex(asset.assetId(tip.asset)),
+										others[0]
+									]
+								]
+							: []
+					);
+				for (const d of one.f.devices)
+					assert.equal(ownSpliceRows(d.store, one.f.attempt).size, 0);
+				// A finalize answers the final row it kept, version 1 included,
+				// and keeps its own rows as they were.
+				assert.deepEqual(await one.replay(), one.results);
+				assert.deepEqual(await two.replay(), two.results);
+				const finalKey = spliceNamespace + spliceKey(attempt) + 'final';
+				for (const [i, d] of two.f.devices.entries()) {
+					const kept = one.f.devices[i].store.transaction((tx) =>
+						tx.get(finalKey)
+					);
+					assert(kept);
+					d.store.transaction((tx) => tx.put(finalKey, kept));
+				}
+				assert.deepEqual(await two.replay(), one.results);
+				assert.equal(
+					ownSpliceRows(two.f.devices[owner].store, attempt).size,
+					1
+				);
+			}
+		);
+
+	it("reads a version 2 bundle only as a splice's, with one to three files, and version 1 as before (#245)", () => {
+		const file = bytes(proof.encodeFile(opened.receipts[0].provenance)),
+			attempt = hex(Buffer.alloc(32, 7));
+		const read = (o: object): ReturnType<typeof fundingFiles> =>
+			fundingFiles(Buffer.from(JSON.stringify(o)));
+		const v2 = read({
+			version: 2,
+			purpose: 'splice',
+			attempt,
+			files: [file, file, file]
+		});
+		assert.equal(v2.version, 2);
+		assert.equal(v2.files.length, 3);
+		assert.equal(
+			read({
+				version: 1,
+				purpose: 'splice',
+				attempt,
+				files: Array(15).fill(file)
+			}).version,
+			1
+		);
+		assert.equal(
+			read({ version: 1, attempt, files: Array(9).fill(file) }).files.length,
+			9
+		);
+		for (const wrong of [
+			{ version: 2, attempt, files: [file] },
+			{ version: 2, purpose: 'opening', attempt, files: [file] },
+			{
+				version: 2,
+				purpose: 'splice',
+				attempt,
+				files: [file, file, file, file]
+			},
+			{ version: 2, purpose: 'splice', attempt, files: [] },
+			{ version: 3, purpose: 'splice', attempt, files: [file] },
+			{ version: 1, purpose: 'splice', attempt, files: Array(16).fill(file) },
+			{ version: 1, attempt, files: Array(10).fill(file) }
+		])
+			assert.throws(() => read(wrong), /^Error: Invalid funding proof bundle$/);
 	});
 
 	it('replays its retained offer after a disconnect without querying the parent chain', async () => {

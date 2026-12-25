@@ -114,6 +114,13 @@ export interface SpliceProposal {
 }
 export interface LocalSplice {
 	bitcoinPsbt?: string;
+	/**
+	 * The funding bundle this attempt finalizes (#245), fixed when this plan
+	 * is written: 2, its funding output's files alone, this side's own change
+	 * and withdrawal files kept beside it. A plan without it, as a build
+	 * before wrote it, finalizes version 1.
+	 */
+	bundleVersion?: 2;
 	proposal: SpliceProposal;
 	peer: string;
 	selected: tapgarden.OwnedAssetRecord[];
@@ -732,6 +739,7 @@ export async function proposeWalletSplice(
 				? await wallet.anchor?.reserveSpliceBitcoin?.(reservation, plain)
 				: undefined;
 			const local = pack({
+				bundleVersion: 2,
 				proposal,
 				peer: ctx.peer,
 				selected,

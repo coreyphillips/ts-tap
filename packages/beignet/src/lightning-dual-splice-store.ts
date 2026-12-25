@@ -1,4 +1,4 @@
-import type { lightning } from 'ts-tap';
+import { proof, type lightning } from 'ts-tap';
 import type { EraRows } from './lightning-asset-era';
 import {
 	stored,
@@ -21,6 +21,35 @@ export const retainSplice = (
 ): void => keep(store, key, raw, spliceNamespace);
 export const spliceKey = (attempt: Buffer): string =>
 	'splice/' + hex(attempt) + '/';
+const OWN = 'own/';
+/**
+ * The row of one of this side's own change or withdrawal files of the
+ * splice at `prefix` (its `spliceKey`), as its finalize keeps it beside a
+ * version 2 bundle (#245): `own/<outputIndex>/<assetId>`, the file's bytes.
+ */
+export const spliceOwnKey = (
+	prefix: string,
+	outputIndex: number,
+	assetId: string
+): string => prefix + OWN + outputIndex + '/' + assetId;
+/**
+ * The own files the splice at `prefix` kept (#245), each with its row's
+ * `<outputIndex>/<assetId>`, in key order.
+ */
+export function retainedOwnFiles(
+	store: lightning.LightningStore,
+	prefix: string
+): { key: string; file: proof.File }[] {
+	const at = spliceNamespace + prefix + OWN;
+	return store
+		.transaction((tx) =>
+			tx.keys(at).map((key) => ({
+				key: key.slice(at.length),
+				raw: JSON.parse(tx.get(key)!) as string
+			}))
+		)
+		.map(({ key, raw }) => ({ key, file: proof.decodeFile(unbytes(raw)) }));
+}
 
 export function readSpliceRecord<T>(
 	store: lightning.LightningStore,

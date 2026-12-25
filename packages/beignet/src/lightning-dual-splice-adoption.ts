@@ -26,6 +26,7 @@ import type {
 import { loadWalletSpliceExits } from './lightning-dual-splice-exits';
 import {
 	readSpliceRecord,
+	retainedOwnFiles,
 	retainSplice,
 	spliceEvidence,
 	spliceKey,
@@ -291,13 +292,22 @@ async function verified(
 	}
 	const bundle = fundingFiles(unhex(branch.fundingProofs));
 	if (bundle.id !== attempt) throw Error('Foreign candidate funding receipt');
+	// A version 2 bundle (#245) holds the funding output's files alone, and
+	// this side's own change and withdrawal files are its rows beside the
+	// attempt. The peer's are not looked for: the final digest both sides
+	// agreed at finalize binds their hashes. Version 1 reads as before.
+	const own = bundle.version === 2 ? retainedOwnFiles(store, prefix) : [];
+	if (bundle.version === 2)
+		for (const [key, match] of expected)
+			if (!match.mine && match.kind !== 'funding') expected.delete(key);
+	const files = [...bundle.files, ...own.map((o) => o.file)];
 	await tapgarden.refreshChainInclusion(
 		wallet.chain,
-		{ files: bundle.files },
+		{ files },
 		receipt.minimumDepth
 	);
 	const records: { record: tapgarden.OwnedAssetRecord; file: Buffer }[] = [];
-	for (const file of bundle.files) {
+	for (const [n, file] of files.entries()) {
 		const snap = await proof.verifyFile(
 			file,
 			wallet.freighter.verifierContext()
@@ -308,8 +318,15 @@ async function verified(
 			index = snap.outPoint.index,
 			key = index + '/' + id;
 		const match = expected.get(key);
+		// Version 2: each bundle file the funding's, each row its own key's.
+		const row =
+			n < bundle.files.length ? undefined : own[n - bundle.files.length];
 		if (
 			!match ||
+			(bundle.version === 2 &&
+				(row
+					? row.key !== key || match.kind === 'funding'
+					: match.kind !== 'funding')) ||
 			!snap.outPoint.hash.equals(proof.txid(tx)) ||
 			!proof.encodeTx(tip.anchorTx, false).equals(proof.encodeTx(tx, false)) ||
 			tip.blockHeight !== c.blockHeight ||

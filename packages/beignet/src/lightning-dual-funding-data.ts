@@ -140,8 +140,16 @@ export interface LocalPlan {
 	changeScript: tapgarden.KeyRecord;
 	changeAnchor: tapgarden.KeyRecord;
 }
+/**
+ * A funding proof bundle: the files of the funding transaction's outputs,
+ * base64. Version 1 holds every output's file, as `prove()` gives them.
+ * Version 2 is a splice's alone (#245): its funding output's files, one per
+ * issuance, in `prove()` order, since a Taproot Assets file carries the
+ * whole file of every input, so each other output's file repeats the
+ * funding's history.
+ */
 export interface FundingEvidence {
-	version: 1;
+	version: 1 | 2;
 	purpose?: 'splice';
 	attempt: string;
 	files: string[];
@@ -370,19 +378,40 @@ export function encodeFundingEvidence(
 		files: files.map((f) => bytes(proof.encodeFile(f)))
 	} satisfies FundingEvidence);
 }
-export function fundingFiles(raw: Buffer): { id: string; files: proof.File[] } {
+/** A splice's version 2 bundle (#245): its funding output's files alone, in `prove()` order. */
+export const encodeSpliceFundingEvidence = (
+	id: string,
+	files: proof.File[]
+): Buffer =>
+	pack({
+		version: 2,
+		purpose: 'splice',
+		attempt: id,
+		files: files.map((f) => bytes(proof.encodeFile(f)))
+	} satisfies FundingEvidence);
+/**
+ * A bundle's attempt, version and files. Version 2 is read only as a
+ * splice's, with one to three files (one per issuance); version 1 as
+ * always, up to 15 files for a splice and 9 otherwise.
+ */
+export function fundingFiles(raw: Buffer): {
+	id: string;
+	version: 1 | 2;
+	files: proof.File[];
+} {
 	const o = unpack<FundingEvidence>(raw);
 	unhex(o.attempt, 32);
 	if (
-		o.version !== 1 ||
+		(o.version !== 1 && !(o.version === 2 && o.purpose === 'splice')) ||
 		!Array.isArray(o.files) ||
 		!o.files.length ||
 		(o.purpose !== undefined && o.purpose !== 'splice') ||
-		o.files.length > (o.purpose === 'splice' ? 15 : 9)
+		o.files.length > (o.version === 2 ? 3 : o.purpose === 'splice' ? 15 : 9)
 	)
 		throw Error('Invalid funding proof bundle');
 	return {
 		id: o.attempt,
+		version: o.version,
 		files: o.files.map((f) => proof.decodeFile(unbytes(f)))
 	};
 }
