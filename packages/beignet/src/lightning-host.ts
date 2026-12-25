@@ -132,7 +132,10 @@ export interface AssetLightningHost<F = unknown> {
 	/**
 	 * Starts the service over the wallet's on-chain adapter, the object
 	 * `createBeignetAdapter` returned. The node must be bound first. One
-	 * service runs at a time; `close()` it before starting another.
+	 * service runs at a time; `close()` it before starting another. The
+	 * adapter's `chain` must be its `freighter`'s chain, as the factory
+	 * builds them: a splice funding's proof files verified once are checked
+	 * against the best chain again through `chain` alone.
 	 */
 	start(
 		adapter: AssetLightningWallet,

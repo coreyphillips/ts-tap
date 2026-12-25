@@ -15,7 +15,7 @@ published yet; both packages are at 0.0.1 and marked private.
   chain's, and the funding's own block, depth, spentness and lock are
   checked as before. A new splice's files, which extend files verified
   before, are checked by their last proof alone. A restart verifies each
-  file in full once. Every refusal is as before, and no stored byte
+  file in full once. Every refusal text is as before, and no stored byte
   changes.
 - Asset Lightning: a splice's funding proof bundle now holds only its
   funding output's proof files, one per issuance (#245). A Taproot Assets

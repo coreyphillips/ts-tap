@@ -172,7 +172,9 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	/**
 	 * The splice fundings' proof files this wallet verified (#245), so an
 	 * observation's verify and confirm re-check only what the chain can
-	 * change. In memory only: a restart verifies each file once again.
+	 * change. In memory only: a restart verifies each file once again. It
+	 * reads the best chain through `wallet.chain`, which must be the chain
+	 * of `wallet.freighter`, as `createBeignetAdapter` builds them.
 	 */
 	private readonly spliceFiles = new VerifiedFundingFiles();
 	constructor(

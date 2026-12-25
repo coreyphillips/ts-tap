@@ -411,13 +411,16 @@ export function fundingFiles(raw: Buffer): {
 		o.files.length > (o.version === 2 ? 3 : o.purpose === 'splice' ? 15 : 9)
 	)
 		throw Error('Invalid funding proof bundle');
-	const fileBytes = o.files.map(unbytes);
-	return {
-		id: o.attempt,
-		version: o.version,
-		files: fileBytes.map((b) => proof.decodeFile(b)),
-		fileBytes
-	};
+	// One file at a time, as before, so a bundle bad in two files refuses
+	// with the first file's error.
+	const files: proof.File[] = [],
+		fileBytes: Buffer[] = [];
+	for (const f of o.files) {
+		const b = unbytes(f);
+		fileBytes.push(b);
+		files.push(proof.decodeFile(b));
+	}
+	return { id: o.attempt, version: o.version, files, fileBytes };
 }
 export const descriptorHash = (o: lightning.DualFundingOutput): Buffer => {
 	if (o.role === 'withdrawal')

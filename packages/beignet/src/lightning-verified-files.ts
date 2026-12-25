@@ -44,7 +44,7 @@ const revealed = (p: proof.Proof): string | undefined =>
 	p.groupKeyReveal && p.asset.groupKey && asset.isGenesisAsset(p.asset)
 		? hex(p.asset.groupKey.groupPubKey)
 		: undefined;
-/** `context` with each header read once in the call, its outcome shared (E1). */
+/** `context` with each header read once in the call, its outcome shared. */
 const readOnce = (context: proof.VerifierContext): proof.VerifierContext => {
 	const read = new Map<string, Promise<void>>();
 	return {
@@ -98,6 +98,11 @@ export function fundingTip(
  * verifier's activation height, as the library's `VerifiedFiles` keys them.
  * The least recently used entry is dropped past `limit`. Nothing is
  * persisted: a restart verifies each file in full once.
+ *
+ * Its callers share one verifier context, and only the context's
+ * activation height is keyed: a call that finds its key being verified
+ * waits for that verify and shares its context and its outcome, a
+ * transient failure of a chain read included.
  */
 export class VerifiedFundingFiles {
 	private readonly entries = new Map<string, VerifiedFundingFile>();
@@ -129,6 +134,13 @@ export class VerifiedFundingFiles {
 	 * the adoption always did, and each is looked up as it then is: one not
 	 * verified before is verified from the verified file it extends, when
 	 * that file and every file its last proof carries were, or else in full.
+	 *
+	 * `chain` and `context.headerVerifier` must answer from one chain: a
+	 * file found here is checked against the best chain through `chain`
+	 * alone (on a hit, or by the refresh before a file is looked up), where
+	 * a full verify reads its headers through `context`. The adoption passes
+	 * the wallet's chain and its freighter's context, which
+	 * `createBeignetAdapter` builds on one `BeignetChain`.
 	 */
 	async check(
 		chain: tapgarden.ReorgChain,
@@ -139,9 +151,15 @@ export class VerifiedFundingFiles {
 	): Promise<CheckedFundingFiles> {
 		const at = context.activationHeight;
 		const anchored = bundle.map(({ file, bytes }) => {
-			const moved = funding
-				? fundingTip(file, funding.tx, funding.block)
-				: file;
+			// A tip that cannot be read is left as it is, so it misses and the
+			// refresh below refuses it where the adoption always did: after
+			// the files before it.
+			let moved = file;
+			try {
+				if (funding) moved = fundingTip(file, funding.tx, funding.block);
+			} catch {
+				moved = file;
+			}
 			return moved === file
 				? { file, bytes }
 				: { file: moved, bytes: proof.encodeFile(moved) };
