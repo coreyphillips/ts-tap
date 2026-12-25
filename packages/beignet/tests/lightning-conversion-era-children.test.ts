@@ -1806,6 +1806,23 @@ describe("the readers of a converted era's splice children (#2151 T5b4a)", funct
 			expect(checked).to.equal(12);
 		});
 
+		it('a pending child whose receipt row is past 4 MiB gives the same root and child as its small row (#245)', () => {
+			for (const { device: d, rows } of worlds()) {
+				const child = childAt(d, rows, 0x36, 'initiator');
+				// The same receipt padded in a field no inventory reader decodes,
+				// as the splice files pad a retained row.
+				const padded = {
+					...child,
+					receipt: { ...child.receipt, padding: '0'.repeat(5 * 1024 * 1024) }
+				};
+				const small = fundingsOf(withChildren(rows, [child]), d.channelId);
+				const large = fundingsOf(withChildren(rows, [padded]), d.channelId);
+				// Not vacuous: the small row's child is read and covered.
+				expect(small.live, d.name).to.include(child.outpoint);
+				expect(large, d.name).to.deep.equal(small);
+			}
+		});
+
 		it("an adopted child is the root, the era's head naming it, with a pending child of its own; a child not yet witnessed is not covered; a reconciling era head refuses with the held text", () => {
 			for (const { device: d, rows } of worlds()) {
 				const x = partsOf(rows, d.attempt);

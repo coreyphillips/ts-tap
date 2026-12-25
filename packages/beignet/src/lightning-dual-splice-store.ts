@@ -74,7 +74,8 @@ export function retainedSpliceReceipt(
  * the claim era over the rows of the transaction it already runs in, the
  * recovery locator's or the backup's, where a store reader would open a
  * second transaction, which the store does not nest. Each refusal is the
- * text the splice loader always gave.
+ * text the splice loader always gave, but the codec's canonical check,
+ * which refuses with `unpack`'s "Noncanonical asset opening object".
  */
 export function spliceExitsAt(
 	rows: EraRows,
