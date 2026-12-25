@@ -50,6 +50,9 @@ fi
 if [ "${LIGHTNING_REGTEST_ASSET_BREACH:-0}" = 1 ]; then
 	example=examples/lightning-splice-breach.ts
 fi
+if [ "${LIGHTNING_REGTEST_ASSET_CLOSE:-0}" = 1 ]; then
+	example=examples/lightning-asset-close-regtest.ts
+fi
 "${run[@]}" "$example" --check
 
 up=1

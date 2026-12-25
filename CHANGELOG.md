@@ -5,6 +5,9 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Examples: `LIGHTNING_REGTEST_ASSET_CLOSE=1 npm run regtest:lightning`
+  closes a channel of the private splice profile cooperatively on regtest,
+  and tapd verifies both holders' proofs of their units at the close.
 - Asset Lightning, conversion splice (beignet#2151): a conversion to an
   asset keeps bitcoin for ten asset payments in a row, each once the last
   has settled, so its taker buys fewer units: about 3,600 sats' worth at 1
