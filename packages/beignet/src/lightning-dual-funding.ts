@@ -111,6 +111,7 @@ import {
 	retractWalletSpliceFunding,
 	type WalletSpliceObservation
 } from './lightning-dual-splice-adoption';
+import { VerifiedFundingFiles } from './lightning-verified-files';
 import {
 	signWalletSpliceFunding,
 	type SplicePrevouts
@@ -168,6 +169,14 @@ const sortBySerial = (
 export class DualFundingWallet implements IAuxiliaryDualFunding {
 	readonly version = 1;
 	private readonly payouts: PayoutWallet;
+	/**
+	 * The splice fundings' proof files this wallet verified (#245), so an
+	 * observation's verify and confirm re-check only what the chain can
+	 * change. In memory only: a restart verifies each file once again. It
+	 * reads the best chain through `wallet.chain`, which must be the chain
+	 * of `wallet.freighter`, as `createBeignetAdapter` builds them.
+	 */
+	private readonly spliceFiles = new VerifiedFundingFiles();
 	constructor(
 		private readonly wallet: AssetLightningWallet,
 		private readonly store: lightning.LightningStore,
@@ -366,11 +375,21 @@ export class DualFundingWallet implements IAuxiliaryDualFunding {
 	}
 	async verifySpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
 		this.requireFundingLifecycle(ctx.channelId);
-		return verifyWalletSpliceFunding(this.wallet, this.store, ctx);
+		return verifyWalletSpliceFunding(
+			this.wallet,
+			this.store,
+			ctx,
+			this.spliceFiles
+		);
 	}
 	async confirmSpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
 		this.requireFundingLifecycle(ctx.channelId);
-		return confirmWalletSpliceFunding(this.wallet, this.store, ctx);
+		return confirmWalletSpliceFunding(
+			this.wallet,
+			this.store,
+			ctx,
+			this.spliceFiles
+		);
 	}
 	async retractSpliceFunding(ctx: WalletSpliceObservation): Promise<void> {
 		this.requireFundingLifecycle(ctx.channelId);

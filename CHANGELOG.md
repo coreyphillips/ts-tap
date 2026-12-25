@@ -5,6 +5,18 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: a splice funding's proofs are now verified once per
+  process (#245). The engine asks the host to check a splice funding at
+  every chain observation, and each check verified every proof file of
+  the funding in full, every input file it carries again inside it, with
+  one header read per proof: seconds per call once a channel had spliced
+  a few times. Now a file verified before is checked again only where the
+  chain can change: each block its proofs sit in is still the best
+  chain's, and the funding's own block, depth, spentness and lock are
+  checked as before. A new splice's files, which extend files verified
+  before, are checked by their last proof alone. A restart verifies each
+  file in full once. Every refusal text is as before, and no stored byte
+  changes.
 - Asset Lightning: a splice's funding proof bundle now holds only its
   funding output's proof files, one per issuance (#245). A Taproot Assets
   proof file carries the whole file of every input, so each output's file

@@ -34,12 +34,13 @@ export const spliceOwnKey = (
 ): string => prefix + OWN + outputIndex + '/' + assetId;
 /**
  * The own files the splice at `prefix` kept (#245), each with its row's
- * `<outputIndex>/<assetId>`, in key order.
+ * `<outputIndex>/<assetId>` and the file's bytes as the row holds them, in
+ * key order.
  */
 export function retainedOwnFiles(
 	store: lightning.LightningStore,
 	prefix: string
-): { key: string; file: proof.File }[] {
+): { key: string; file: proof.File; bytes: Buffer }[] {
 	const at = spliceNamespace + prefix + OWN;
 	return store
 		.transaction((tx) =>
@@ -48,7 +49,10 @@ export function retainedOwnFiles(
 				raw: JSON.parse(tx.get(key)!) as string
 			}))
 		)
-		.map(({ key, raw }) => ({ key, file: proof.decodeFile(unbytes(raw)) }));
+		.map(({ key, raw }) => {
+			const bytes = unbytes(raw);
+			return { key, file: proof.decodeFile(bytes), bytes };
+		});
 }
 
 export function readSpliceRecord<T>(

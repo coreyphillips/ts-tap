@@ -390,14 +390,16 @@ export const encodeSpliceFundingEvidence = (
 		files: files.map((f) => bytes(proof.encodeFile(f)))
 	} satisfies FundingEvidence);
 /**
- * A bundle's attempt, version and files. Version 2 is read only as a
- * splice's, with one to three files (one per issuance); version 1 as
- * always, up to 15 files for a splice and 9 otherwise.
+ * A bundle's attempt, version and files, and each file's bytes as the
+ * bundle holds them. Version 2 is read only as a splice's, with one to
+ * three files (one per issuance); version 1 as always, up to 15 files for a
+ * splice and 9 otherwise.
  */
 export function fundingFiles(raw: Buffer): {
 	id: string;
 	version: 1 | 2;
 	files: proof.File[];
+	fileBytes: Buffer[];
 } {
 	const o = unpack<FundingEvidence>(raw);
 	unhex(o.attempt, 32);
@@ -409,11 +411,16 @@ export function fundingFiles(raw: Buffer): {
 		o.files.length > (o.version === 2 ? 3 : o.purpose === 'splice' ? 15 : 9)
 	)
 		throw Error('Invalid funding proof bundle');
-	return {
-		id: o.attempt,
-		version: o.version,
-		files: o.files.map((f) => proof.decodeFile(unbytes(f)))
-	};
+	// One file at a time, as before, so a bundle bad in two files refuses
+	// with the first file's error.
+	const files: proof.File[] = [],
+		fileBytes: Buffer[] = [];
+	for (const f of o.files) {
+		const b = unbytes(f);
+		fileBytes.push(b);
+		files.push(proof.decodeFile(b));
+	}
+	return { id: o.attempt, version: o.version, files, fileBytes };
 }
 export const descriptorHash = (o: lightning.DualFundingOutput): Buffer => {
 	if (o.role === 'withdrawal')
