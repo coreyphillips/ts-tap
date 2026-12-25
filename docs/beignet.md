@@ -593,9 +593,12 @@ A send that the other anchors cannot cover checks the marked ones again and
 clears the mark on any that are live. Neither clears the mark on a record
 whose stored proof names a block that is not in the active chain at its
 height, as a host's quarantine after a reorganisation leaves one: it stays
-out of the balance, a send skips it and `reconcile()` reads nothing of it,
-until its proof is moved to the block that holds its anchor transaction now
-(`freighter.repairProofs()` at each block moves it).
+out of the balance, a send skips it (one that names it as an input fails
+with `ERR_TAPFREIGHTER_INPUT_UNAVAILABLE`), and `reconcile()` does not read
+its anchor, until its proof is moved to the block that holds its anchor
+transaction now (`freighter.repairProofs()` at each block moves it). A
+header the chain cannot return counts as off the chain: the mark stays
+until a later check reads it.
 
 A mint batch whose `finalize` fails stays frozen, and the next `queue` starts
 a new batch. `resume` still mints the frozen one, so queuing the same
@@ -1815,11 +1818,19 @@ records stay quarantined, and the taker, which imports no output of its
 own, writes nothing. A `reanchor/` row keeps the block. If that block
 leaves the chain too, the outputs are quarantined again and the row
 removed, and they come back at the candidate's next block. The pass runs
-from `resume()` after the restored import, on regtest, never on a restored
-store. A crash between its write and its row repeats the same write at the
-next pass. Outputs that the confirm never wrote, because its process ended
-before the transition, are not brought back, and a candidate that is never
-mined again is read at each block.
+from `resume()` after the restored import, on regtest, never for a channel
+restored from a backup. A crash between its write and its row repeats the
+same write at the next pass. Each later pass reads the row's block header,
+for good, since nothing prunes the row; a header read that fails counts as
+moved, so the outputs leave the balance until the next pass brings them
+back. A host that runs `freighter.repairProofs()` at each block moves their
+files once the candidate has the freighter's `minConfirmations`, and a
+`reconcile()` then lifts their marks before this pass does; the funding's
+watch-only records keep theirs. Outputs that the confirm never wrote,
+because its process ended before the transition, are not brought back, and
+to an asset the giver's selected inputs then stay reserved under the
+conversion and in its balance, though the candidate spent them. A candidate
+that is never mined again is read at each block.
 
 Over the signed attempt this version also implements the conversion's
 cancel, `signConversionCancel`, still not for apps, and the wallet member it

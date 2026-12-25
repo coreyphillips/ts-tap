@@ -1167,6 +1167,47 @@ describe('tapfreighter flows', () => {
 			}
 			expect(code).equal(TapfreighterErrorCode.InsufficientBalance);
 			expect((await record(stale))!.spentExternally).equal(true);
+			// One that names its anchor is refused for that reason, not as spent.
+			let named: unknown;
+			try {
+				await receiver.send({
+					addresses: [await to(e.freighter, 50n)],
+					feeRate: 1,
+					selection: { inputs: [stale.anchorOutPoint] }
+				});
+			} catch (error) {
+				named = error;
+			}
+			expect((named as { code: string }).code).equal(
+				TapfreighterErrorCode.InputUnavailable
+			);
+			expect((named as Error).message).include(
+				'its proof names a block the chain does not confirm'
+			);
+			expect((await record(stale))!.spentExternally).equal(true);
+			// A named anchor that is spent outside the wallet keeps its own reason.
+			await spendExternally(e, evicted.anchorOutPoint);
+			let spent: unknown;
+			try {
+				await receiver.send({
+					addresses: [await to(e.freighter, 50n)],
+					feeRate: 1,
+					selection: { inputs: [evicted.anchorOutPoint] }
+				});
+			} catch (error) {
+				spent = error;
+			}
+			expect((spent as { code: string }).code).equal(
+				TapfreighterErrorCode.InputUnavailable
+			);
+			expect((spent as Error).message).include('anchor spent on chain');
+			e.wallet.broadcasts.pop();
+			expect(
+				(await receiver.reconcile()).map((r) => [
+					r.anchorOutPoint,
+					r.spentExternally
+				])
+			).deep.equal([[evicted.anchorOutPoint, undefined]]);
 			// Once the reorg watcher moves its proof to the active block, the
 			// record's mark comes off as any other's.
 			expect(

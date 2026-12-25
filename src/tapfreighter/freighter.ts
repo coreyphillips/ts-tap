@@ -1172,10 +1172,15 @@ export class Freighter {
 		// outside this wallet is skipped and marked instead of failing the send.
 		const live = new Map<string, boolean>();
 		const proofs = new Map<string, Proof>();
+		// Marked records held out over a proof of a block off the chain (#240).
+		const stale = new Set<string>();
 		const usable = async (a: OwnedAssetRecord): Promise<boolean> => {
 			const op = a.anchorOutPoint;
 			if (live.get(op) === false) return false;
-			if (a.spentExternally && (await this.offChain(a))) return false;
+			if (a.spentExternally && (await this.offChain(a))) {
+				stale.add(recordKey(a));
+				return false;
+			}
 			const proof = fileLastProof(await load(a));
 			if (!live.has(op)) {
 				const unspent = await this.anchorUnspent(proof);
@@ -1208,7 +1213,9 @@ export class Freighter {
 						unspendable(a) ??
 						(heldBy(a) || has(a) || (await usable(a))
 							? undefined
-							: 'anchor spent on chain');
+							: stale.has(recordKey(a))
+								? 'its proof names a block the chain does not confirm'
+								: 'anchor spent on chain');
 					if (why) fail(E.InputUnavailable, `${recordKey(a)}: ${why}`);
 					const holder = heldBy(a);
 					if (holder) fail(E.ReservationConflict, `${recordKey(a)}: ${holder}`);
