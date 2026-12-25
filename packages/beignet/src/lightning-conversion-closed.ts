@@ -20,6 +20,7 @@ import {
 	conversionJson,
 	conversionReservation,
 	conversionReverted,
+	readConversionAttempt,
 	readConversionJson,
 	requireLiveConversion
 } from './lightning-dual-conversion-store';
@@ -100,9 +101,11 @@ export const closedConversionCue = (
 	});
 
 /**
- * The pass over the signed records `cued` names and every `closed/` row,
- * one at a time: a detach stops it between records. A record's failure is
- * said once per process and it waits for the next pass. Never rejects.
+ * The pass over every `closed/` row and the signed records `cued` names,
+ * one at a time: a detach stops it between records. A settled row needs
+ * only its header; the signed records are read only for an owed row or a
+ * cued attempt with no settled row. A record's failure is said once per
+ * process and it waits for the next pass. Never rejects.
  */
 export async function settleClosedConversions(
 	io: RevertPass,
@@ -110,23 +113,44 @@ export async function settleClosedConversions(
 	live: () => boolean
 ): Promise<void> {
 	const attempts = new Set(cued);
-	let rows: Set<string>;
-	let contexts: Map<string, ConversionAttemptContext>;
+	const todo: [string, ConversionAttemptContext | undefined][] = [];
 	try {
-		rows = new Set(
-			io.store.transaction((tx) =>
-				tx.keys(CLOSED).map((k) => k.slice(CLOSED.length))
-			)
-		);
-		if (!attempts.size && !rows.size) return;
-		contexts = signedContexts(io);
+		const rows = io.store.transaction((tx) => {
+			const settled = new Set<string>();
+			const owed = new Set<string>();
+			for (const k of tx.keys(CLOSED)) {
+				let block = false;
+				try {
+					block = !!readClosed(tx.get(k)!).block;
+				} catch {
+					// Read strictly, and said, by its record's turn below.
+				}
+				(block ? settled : owed).add(k.slice(CLOSED.length));
+			}
+			const pending = [...attempts].some((a) => {
+				try {
+					const d = readConversionAttempt(tx, a)?.finalDigest;
+					return d !== undefined && !settled.has(d);
+				} catch {
+					return true;
+				}
+			});
+			return { settled, owed, pending };
+		});
+		for (const digest of rows.settled) todo.push([digest, undefined]);
+		if (rows.owed.size || rows.pending)
+			for (const [digest, c] of signedContexts(io))
+				if (
+					!rows.settled.has(digest) &&
+					(rows.owed.has(digest) || attempts.has(hex(c.attempt)))
+				)
+					todo.push([digest, c]);
 	} catch (error) {
 		io.once('closed', error);
 		return;
 	}
-	for (const [digest, c] of contexts) {
+	for (const [digest, c] of todo) {
 		if (!live()) return;
-		if (!rows.has(digest) && !attempts.has(hex(c.attempt))) continue;
 		try {
 			await closedRecord(io, digest, c);
 		} catch (error) {
@@ -135,11 +159,11 @@ export async function settleClosedConversions(
 	}
 }
 
-/** One signed record: every chain read outside the wallet lock, the writes under it. */
+/** One record, with its context unless its row is settled: every chain read outside the wallet lock, the writes under it. */
 const closedRecord = async (
 	io: RevertPass,
 	digest: string,
-	c: ConversionAttemptContext
+	c: ConversionAttemptContext | undefined
 ): Promise<void> => {
 	const { wallet, store } = io;
 	const key = conversionClosedKey(digest);
@@ -153,6 +177,7 @@ const closedRecord = async (
 	if (first.owned) return;
 	const row = first.raw === undefined ? undefined : readClosed(first.raw);
 	if (row?.block) return closedAgain(io, key, first.raw!, row);
+	if (!c) return;
 	// Confirm's scope rules: it refuses both, so this pass does.
 	if (
 		wallet.network !== 'regtest' ||
@@ -215,6 +240,13 @@ const closedWrites = async (
 	const { wallet, store } = io;
 	const attempt = s.attempt;
 	const digest = s.record.finalDigest!;
+	// What the transition writes with, before the row ends the record, as
+	// confirm checks it before its stage.
+	if (
+		(s.local.selected.length || spends.length) &&
+		!wallet.stores.commitAssetTransition
+	)
+		no(L.storage);
 	const staged = store.transaction((tx): ConversionClosedRow | undefined => {
 		if (requireLiveConversion(tx, attempt)?.state !== 'signed') no(L.differs);
 		if (

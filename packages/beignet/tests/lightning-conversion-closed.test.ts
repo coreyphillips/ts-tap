@@ -7,6 +7,7 @@ import type { ConversionLocalPlan } from '../src/lightning-conversion-propose';
 import { dualRecoveryPrefix } from '../src/lightning-dual-backup';
 import { DualConversionHost } from '../src/lightning-dual-conversion';
 import {
+	conversionAttemptKey,
 	conversionLocalKey,
 	conversionNamespace
 } from '../src/lightning-dual-conversion-store';
@@ -51,6 +52,7 @@ const R = 'ERR_BEIGNET_LN_CONVERSION_REFUSED';
 const T = {
 	closed: 'Asset conversion attempt ended by a close of its candidate',
 	conflicts: 'Asset conversion funding receipt conflicts with wallet inventory',
+	storage: 'Wallet needs atomic conversion receipt storage',
 	ended: 'the process ended',
 	wallet:
 		"Asset conversion cancel needs the wallet's coins, reservations and sparse signing"
@@ -204,6 +206,65 @@ const nextProcess = async (
 	host.link({ quotes: p.s.book, node: () => node, now: () => p.s.clock.now });
 	await host.attach(p.s.wallet);
 	return { host, errors };
+};
+
+/**
+ * A second signed record in `p`'s store, of no attempt any cue names: the
+ * record and its `final` part copied under another id and final digest,
+ * with no other part, so a pass that took it would say so.
+ */
+const plantOther = (x: Staged, p: Party): void => {
+	const rows = p.s.conversionRows();
+	const at = conversionAttemptKey(hex(x.w.attempt));
+	const other = conversionAttemptKey('cd'.repeat(32));
+	const record = JSON.parse(rows[at]) as Record<string, unknown>;
+	p.s.store.transaction((tx) => {
+		tx.put(
+			other,
+			JSON.stringify({
+				...record,
+				attempt: 'cd'.repeat(32),
+				finalDigest: 'ce'.repeat(32)
+			})
+		);
+		tx.put(other + '/final', rows[at + '/final']);
+	});
+};
+
+/** How many times `run` lists the signed records' keys at `p`. */
+const recordScans = async (
+	p: Party,
+	run: () => Promise<void>
+): Promise<number> => {
+	interface Tx {
+		get(k: string): string | undefined;
+		put(k: string, value: string): void;
+		remove(k: string): void;
+		keys(prefix: string): string[];
+	}
+	const store = p.s.store as unknown as {
+		transaction<V>(f: (tx: Tx) => V): V;
+	};
+	const original = store.transaction;
+	let scans = 0;
+	store.transaction = <V>(f: (tx: Tx) => V): V =>
+		original.call(store, (tx: Tx) =>
+			f({
+				get: (k) => tx.get(k),
+				put: (k, value) => tx.put(k, value),
+				remove: (k) => tx.remove(k),
+				keys: (prefix) => {
+					if (prefix === conversionNamespace + 'attempt/') scans++;
+					return tx.keys(prefix);
+				}
+			})
+		) as V;
+	try {
+		await run();
+	} finally {
+		store.transaction = original;
+	}
+	return scans;
 };
 
 /** A pass at `p` that changes nothing: no transition, no row, no record, no frozen coin. */
@@ -370,6 +431,8 @@ describe("a released conversion whose channel closes on its candidate before the
 			await changesNothing(x, p, () => close(x, p, []));
 			await changesNothing(x, p, () => close(x, p, ['ab'.repeat(32)]));
 			expect(p.reads, 'no chain read').to.equal(reads);
+			// Another signed record in the store, never cued: never taken.
+			plantOther(x, p);
 			// Cued at the depth: settled.
 			const at = await blockOf(x);
 			const before = await snapshot(p);
@@ -527,11 +590,17 @@ describe("a released conversion whose channel closes on its candidate before the
 			expect(g.transitions).to.have.length(base + 2);
 			expect(g.transitions[base + 1]).to.deep.equal(g.transitions[base]);
 			expect(await g.s.reserved()).to.deep.equal({ coins: [], units: [] });
-			// A repeat, in this process and the next: one header read each, nothing else.
+			// A repeat, in this process and the next, still cued: one header read
+			// each, nothing else, and no signed record read.
 			for (const host of [g.s.host, next.host, (await nextProcess(g)).host]) {
 				const log = g.log.length;
 				const errors = g.s.errors.length;
-				await changesNothing(x, g, () => close(x, g, undefined, host));
+				expect(
+					await recordScans(g, () =>
+						changesNothing(x, g, () => close(x, g, undefined, host))
+					),
+					'no record scan'
+				).to.equal(0);
 				expect(g.log.slice(log)).to.deep.equal(['header']);
 				expect(g.s.errors).to.have.length(errors);
 			}
@@ -734,6 +803,31 @@ describe("a released conversion whose channel closes on its candidate before the
 			const said = g.s.errors.length;
 			await close(x, g);
 			await endedAt(x, g, at, said);
+		});
+
+		it('a wallet without atomic receipt storage: said once and nothing staged, so the record does not end; with it, the settle', async function () {
+			if (!revocable()) return this.skip();
+			const x = await staged({ toAsset: true, change: true, attempt: 0x51 });
+			const g = x.giver;
+			closeOnCandidate(x);
+			await bury(x);
+			const stores = g.s.wallet.stores;
+			const commit = stores.commitAssetTransition;
+			stores.commitAssetTransition = undefined;
+			const before = await snapshot(g);
+			const said = g.s.errors.length;
+			try {
+				for (let i = 0; i < 2; i++) await close(x, g);
+			} finally {
+				stores.commitAssetTransition = commit;
+			}
+			expect(await snapshot(g)).to.deep.equal(before);
+			expect(closedOf(x, g), 'nothing staged').to.equal(undefined);
+			expect(g.s.errors.slice(said).map(textOf)).to.deep.equal([T.storage]);
+			const at = await blockOf(x);
+			const next = g.s.errors.length;
+			await close(x, g);
+			await endedAt(x, g, at, next);
 		});
 	});
 
