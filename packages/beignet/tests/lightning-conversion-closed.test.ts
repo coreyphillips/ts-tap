@@ -176,11 +176,7 @@ const close = async (
 ): Promise<void> => {
 	let late = false;
 	await Promise.race([
-		(
-			host as unknown as {
-				closedPass?(cued: readonly string[]): Promise<void>;
-			}
-		).closedPass?.(cued),
+		host.closedPass(cued),
 		sleep(10_000).then(() => {
 			late = true;
 		})
@@ -662,9 +658,7 @@ describe("a released conversion whose channel closes on its candidate before the
 	});
 
 	describe('CL9: the cue in resume()', () => {
-		const proto = DualConversionHost.prototype as DualConversionHost & {
-			closedPass(cued: readonly string[]): Promise<void>;
-		};
+		const proto = DualConversionHost.prototype;
 		it('each attempt the listing names funded or released on a channel listed CLOSED or FORCE_CLOSED, chained after the re-anchor and not awaited; nothing without the opt-in', async function () {
 			if (!revocable()) return this.skip();
 			const x = await staged({ toAsset: true, change: true, attempt: 0x4b });

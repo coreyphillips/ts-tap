@@ -23,6 +23,8 @@ import {
 import {
 	conversionCancelReleaseKey,
 	conversionCancelReservation,
+	conversionClosed,
+	CONVERSION_CLOSED_TEXTS,
 	conversionDigestKey,
 	conversionEraKey,
 	conversionJson,
@@ -683,7 +685,9 @@ export async function verifyConversionLock(
  * verify and confirm refuse after their scope and before any chain read or
  * write. The engine never asks them after a revert: a defence, since a
  * confirm after a stuck revert would import what the revert's pass
- * quarantines.
+ * quarantines. A `closed/` row (#240) refuses the same way: the engine
+ * never adopts once it observed the close, and a confirm then would import
+ * what the closed pass settled.
  */
 const afterRevert = (
 	store: lightning.LightningStore,
@@ -691,6 +695,8 @@ const afterRevert = (
 ): void => {
 	if (store.transaction((tx) => conversionReverted(tx, c.finalDigest)))
 		no(CONVERSION_REVERT_TEXTS.reverted);
+	if (store.transaction((tx) => conversionClosed(tx, c.finalDigest)))
+		no(CONVERSION_CLOSED_TEXTS.closed);
 };
 
 /** A row names the context's block: its hash and its height. */

@@ -664,6 +664,24 @@ export const conversionReverted = (
 ): boolean => tx.get(conversionRevertKey(finalDigest)) !== undefined;
 
 /**
+ * A released conversion ended by a close of its candidate before the lock
+ * (#240), keyed by the final digest: this side's part as the closed pass
+ * settled it. Never deleted: confirm, verify and the cancel refuse it.
+ */
+export const conversionClosedKey = (finalDigest: string): string =>
+	conversionNamespace + 'closed/' + finalDigest;
+/** What the closed pass (#240) refuses with and says, all `ConversionRefused`. */
+export const CONVERSION_CLOSED_TEXTS = {
+	closed: 'Asset conversion attempt ended by a close of its candidate',
+	unreadable: 'Unreadable asset conversion close'
+} as const;
+/** Whether a `closed/` row is on disk for `finalDigest` (#240), readable or not. */
+export const conversionClosed = (
+	tx: lightning.LightningStoreTransaction,
+	finalDigest: string
+): boolean => tx.get(conversionClosedKey(finalDigest)) !== undefined;
+
+/**
  * The tombstone rule: every member that writes a part calls this inside
  * the transaction that writes it, so no part lands after an abandon.
  */

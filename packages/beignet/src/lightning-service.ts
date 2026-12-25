@@ -81,6 +81,7 @@ import {
 	type AssetConversionStatusView,
 	type ConversionStartContext
 } from './lightning-conversion-start';
+import { closedConversionCue } from './lightning-conversion-closed';
 import type { DualConversionHost } from './lightning-dual-conversion';
 import { openerNeverPays } from './lightning-close-layout';
 import { importedChannels } from './lightning-close-store';
@@ -2834,17 +2835,21 @@ export class AssetLightningService {
 		// settle is after the reverts: a restored primary's engine never asks
 		// confirm again for a conversion it recorded, so this pass, at node-up
 		// and at each block, is what brings its owned outputs home. The
-		// re-anchor (#240) is chained last: the engine never confirms a
+		// re-anchor (#240) is chained after it: the engine never confirms a
 		// retracted adoption again, so it brings that conversion's own outputs
-		// back at the candidate's new block.
+		// back at the candidate's new block. The closed pass (#240) is last:
+		// the engine neither confirms nor reverts a release whose candidate's
+		// branch closed.
 		const conversions = this.options.conversions;
 		if (conversions) {
 			const reverting = conversions.revertPass();
 			const held = this.conversionHolds();
+			const closed = this.conversionCloses();
 			void reverting
 				.then(() => conversions.settlePass(held))
 				.then(() => conversions.importPass())
-				.then(() => conversions.reanchorPass());
+				.then(() => conversions.reanchorPass())
+				.then(() => conversions.closedPass(closed));
 		}
 		this.seedRecovery();
 		try {
@@ -5268,6 +5273,22 @@ export class AssetLightningService {
 						row.conversion?.held === true || String(row.state) === ERRORED
 				)
 				.map((row) => hex(row.channelId));
+		} catch (error) {
+			try {
+				this.options.onError?.(error);
+			} catch {
+				// A reporter that fails changes no answer.
+			}
+			return [];
+		}
+	}
+
+	/** The closed pass's cue (#240): a listing that throws is said and cues none. */
+	private conversionCloses(): string[] {
+		try {
+			return closedConversionCue(
+				this.node.listChannels() as ConversionChannelInfo[]
+			);
 		} catch (error) {
 			try {
 				this.options.onError?.(error);

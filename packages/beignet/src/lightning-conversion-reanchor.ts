@@ -114,9 +114,10 @@ export async function reanchorConversions(
 /**
  * The confirmation's ids of each signed record, by final digest, from the
  * record and its `final` part; a record or part that does not read is
- * passed over.
+ * passed over. The closed pass (`lightning-conversion-closed.ts`) reads
+ * them too.
  */
-const signedContexts = (
+export const signedContexts = (
 	io: RevertPass
 ): Map<string, ConversionAttemptContext> =>
 	io.store.transaction((tx) => {

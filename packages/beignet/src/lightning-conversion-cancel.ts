@@ -7,6 +7,8 @@ import {
 import { bip86Script, conversionFeeAt } from './lightning-conversion-propose';
 import {
 	conversionCancelReservation,
+	conversionClosed,
+	CONVERSION_CLOSED_TEXTS,
 	conversionJson,
 	conversionPartKey,
 	conversionReverted,
@@ -330,6 +332,9 @@ export function cancelScope(
 	// this refusal makes the store's answer NotReady too.
 	if (store.transaction((tx) => conversionReverted(tx, c.finalDigest)))
 		no(CONVERSION_REVERT_TEXTS.reverted);
+	// And after a close of the candidate settled its part (#240).
+	if (store.transaction((tx) => conversionClosed(tx, c.finalDigest)))
+		no(CONVERSION_CLOSED_TEXTS.closed);
 	// Step 5: the frozen funding.
 	return within(X.differs, (): CancelScope => {
 		const bytes = unbytes(parts.final.transaction);
