@@ -307,7 +307,7 @@ async function verified(
 			if (!match.mine && match.kind !== 'funding') expected.delete(key);
 	const files = [
 		...bundle.files.map((file, i) => ({ file, bytes: bundle.fileBytes[i] })),
-		...own.map(({ file, bytes }) => ({ file, bytes }))
+		...own
 	];
 	// Each file was made before the candidate was mined, so each tip names
 	// the placeholder block: it moves to the block just proved, as a refresh
