@@ -959,9 +959,10 @@ export class Freighter {
 		);
 	}
 	/**
-	 * Sets or clears spentExternally on the anchor's unspent records. Returns
-	 * the records it changed. Callers must hold the wallet lock and have
-	 * checked the anchor is not held.
+	 * Sets or clears spentExternally on the anchor's unspent records, never
+	 * clearing it on one whose proof is off the chain. Returns the records it
+	 * changed. Callers must hold the wallet lock and have checked the anchor
+	 * is not held.
 	 */
 	private async markSpentExternally(
 		anchorOutPoint: string,
@@ -974,6 +975,7 @@ export class Freighter {
 		});
 		for (const a of at) {
 			if (!!a.spentExternally === spent) continue;
+			if (!spent && (await this.offChain(a))) continue;
 			const next = { ...a, spentExternally: spent || undefined };
 			await this.stores.assets.putAsset(next);
 			changed.push(next);
@@ -981,13 +983,35 @@ export class Freighter {
 		return changed;
 	}
 	/**
+	 * Whether a record's stored proof names a block that is not in the
+	 * active chain at its height, or one the chain cannot confirm, as a
+	 * host's quarantine after a reorganisation leaves it (#240). A record
+	 * with no stored file is not.
+	 */
+	private async offChain(a: OwnedAssetRecord): Promise<boolean> {
+		const bytes = await this.stores.proofs.getProofFile(
+			a.assetId,
+			a.scriptKey,
+			a.anchorOutPoint
+		);
+		if (!bytes) return false;
+		const last = fileLastProof(decodeFile(bytes));
+		return this.cfg.chain.verifyHeader(last.blockHeader, last.blockHeight).then(
+			() => false,
+			() => true
+		);
+	}
+	/**
 	 * Checks the anchor of every unspent owned record against the chain. Marks
 	 * the records on a spent anchor spentExternally, and clears the mark when
-	 * the anchor is unspent again, as after its spend leaves the mempool.
-	 * Anchors held by a parcel short of Complete are left alone, and so are
-	 * anchors with a reserved record: whoever reserved it, a parcel or a
-	 * channel funding, is spending that anchor and will record it. Hosts can
-	 * run this at startup. Returns the records it changed.
+	 * the anchor is unspent again, as after its spend leaves the mempool. A
+	 * marked record whose proof names a block outside the active chain keeps
+	 * its mark, here and in a send's selection, until its proof is moved
+	 * (repairProofs() moves it). Anchors held by a parcel short of Complete
+	 * are left alone, and so are anchors with a reserved record: whoever
+	 * reserved it, a parcel or a channel funding, is spending that anchor and
+	 * will record it. Hosts can run this at startup. Returns the records it
+	 * changed.
 	 */
 	reconcile(): Promise<OwnedAssetRecord[]> {
 		return this.locked(async () => {
@@ -998,6 +1022,8 @@ export class Freighter {
 			const changed: OwnedAssetRecord[] = [];
 			for (const a of all) {
 				if (a.watchOnly || skip.has(a.anchorOutPoint)) continue;
+				// Not read for its anchor: its file would not verify.
+				if (a.spentExternally && (await this.offChain(a))) continue;
 				skip.add(a.anchorOutPoint);
 				const unspent = await this.anchorUnspent(
 					fileLastProof(await this.proofFile(a))
@@ -1149,6 +1175,7 @@ export class Freighter {
 		const usable = async (a: OwnedAssetRecord): Promise<boolean> => {
 			const op = a.anchorOutPoint;
 			if (live.get(op) === false) return false;
+			if (a.spentExternally && (await this.offChain(a))) return false;
 			const proof = fileLastProof(await load(a));
 			if (!live.has(op)) {
 				const unspent = await this.anchorUnspent(proof);
