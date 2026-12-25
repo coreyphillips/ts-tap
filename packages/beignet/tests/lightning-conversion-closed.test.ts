@@ -49,6 +49,7 @@ import {
 const R = 'ERR_BEIGNET_LN_CONVERSION_REFUSED';
 const T = {
 	closed: 'Asset conversion attempt ended by a close of its candidate',
+	conflicts: 'Asset conversion funding receipt conflicts with wallet inventory',
 	ended: 'the process ended',
 	wallet:
 		"Asset conversion cancel needs the wallet's coins, reservations and sparse signing"
@@ -362,9 +363,11 @@ describe("a released conversion whose channel closes on its candidate before the
 			closing.on = false;
 			await changesNothing(x, p);
 			closing.on = true;
-			// Not cued and no row: nothing, and no chain read.
+			// Not cued and no row, with nothing cued or with another attempt
+			// cued: nothing, and no chain read.
 			const reads = p.reads;
 			await changesNothing(x, p, () => close(x, p, []));
+			await changesNothing(x, p, () => close(x, p, ['ab'.repeat(32)]));
 			expect(p.reads, 'no chain read').to.equal(reads);
 			// Cued at the depth: settled.
 			const at = await blockOf(x);
@@ -599,6 +602,41 @@ describe("a released conversion whose channel closes on its candidate before the
 				await endedAt(x, g, second, said);
 				expect(g.transitions).to.have.length(base + 2);
 			});
+	});
+
+	describe('CL6b: a row that differs', () => {
+		it("an owned row whose records differ from what confirm's checks make at the candidate's next block is said once and nothing is written", async function () {
+			if (!revocable()) return this.skip();
+			const x = await staged({ toAsset: true, change: true, attempt: 0x4f });
+			const g = x.giver;
+			closeOnCandidate(x);
+			await bury(x);
+			await close(x, g);
+			x.env.chain.reorgOut(x.tx);
+			await close(x, g);
+			const moved = closedOf(x, g)!;
+			expect(moved.block).to.equal(undefined);
+			// The row as the store holds it, with the change's amount changed.
+			const changed = {
+				...moved,
+				imports: moved.imports.map((r) => ({
+					...r,
+					amount: String(BigInt(r.amount) + 1n)
+				}))
+			};
+			g.s.store.transaction((tx) =>
+				tx.put(closedKey(x), JSON.stringify(changed))
+			);
+			await blockOf(x);
+			await bury(x);
+			const before = await snapshot(g);
+			const transitions = g.transitions.length;
+			const said = g.s.errors.length;
+			for (let i = 0; i < 2; i++) await close(x, g);
+			expect(g.transitions).to.have.length(transitions);
+			expect(await snapshot(g)).to.deep.equal(before);
+			expect(g.s.errors.slice(said).map(textOf)).to.deep.equal([T.conflicts]);
+		});
 	});
 
 	describe('CL7: what it leaves alone', () => {
