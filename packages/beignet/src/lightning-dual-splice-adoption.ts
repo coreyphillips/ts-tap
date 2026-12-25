@@ -34,6 +34,7 @@ import {
 	type ActiveSplice,
 	type SpliceInventory
 } from './lightning-dual-splice-store';
+import { VerifiedFundingFiles } from './lightning-verified-files';
 
 interface Identity {
 	channelId: string;
@@ -149,12 +150,15 @@ const walkedEra = (
  * which refusing would strand. The receipt is loaded first, and the era
  * the candidate's receipts walk back to must be that current era (its
  * kind, and a conversion era's final digest), so a splice of another era
- * never adopts into this one's head.
+ * never adopts into this one's head. The candidate's files are verified
+ * through `cache`, the host's verified-file cache (#245): a file verified
+ * before in this process is checked again only where the chain can change.
  */
 async function verified(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
-	c: WalletSpliceObservation
+	c: WalletSpliceObservation,
+	cache: VerifiedFundingFiles
 ) {
 	lock(c, 'verify');
 	if (wallet.network !== 'regtest')
@@ -186,7 +190,7 @@ async function verified(
 	)
 		throw Error('Missing original generation four wallet admission');
 	const tx = proof.decodeTx(unhex(branch.funding.fundingTxHex));
-	const checkBlock = async (): Promise<void> => {
+	const checkBlock = async (): Promise<proof.AnchorBlock> => {
 		const b = await tapgarden.buriedBlock(
 			wallet.chain,
 			tx,
@@ -204,8 +208,9 @@ async function verified(
 			throw Error(
 				'Candidate proof is not included in the accepted funding block'
 			);
+		return b;
 	};
-	await checkBlock();
+	const block = await checkBlock();
 	const inventory = readSpliceRecord<SpliceInventory>(
 			store,
 			prefix + 'inventory'
@@ -300,18 +305,23 @@ async function verified(
 	if (bundle.version === 2)
 		for (const [key, match] of expected)
 			if (!match.mine && match.kind !== 'funding') expected.delete(key);
-	const files = [...bundle.files, ...own.map((o) => o.file)];
-	await tapgarden.refreshChainInclusion(
+	const files = [
+		...bundle.files.map((file, i) => ({ file, bytes: bundle.fileBytes[i] })),
+		...own.map(({ file, bytes }) => ({ file, bytes }))
+	];
+	// Each file was made before the candidate was mined, so each tip names
+	// the placeholder block: it moves to the block just proved, as a refresh
+	// moves it, and a file verified before is then found by its bytes.
+	const checked = await cache.check(
 		wallet.chain,
-		{ files },
-		receipt.minimumDepth
+		wallet.freighter.verifierContext(),
+		files,
+		receipt.minimumDepth,
+		{ tx, block }
 	);
 	const records: { record: tapgarden.OwnedAssetRecord; file: Buffer }[] = [];
-	for (const [n, file] of files.entries()) {
-		const snap = await proof.verifyFile(
-			file,
-			wallet.freighter.verifierContext()
-		);
+	for (const [n, file] of checked.files.entries()) {
+		const snap = await checked.snapshot(n);
 		const tip = proof.fileLastProof(file),
 			a = snap.asset,
 			id = hex(asset.assetId(a)),
@@ -424,10 +434,11 @@ function admittedGeneration(
 export async function verifyWalletSpliceFunding(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
-	source: WalletSpliceObservation
+	source: WalletSpliceObservation,
+	cache = new VerifiedFundingFiles()
 ): Promise<void> {
 	const c = context(source),
-		checked = await verified(wallet, store, c);
+		checked = await verified(wallet, store, c, cache);
 	if (
 		checked.records.some((o) => o.record.watchOnly && o.record.spentExternally)
 	) {
@@ -459,7 +470,8 @@ function put(
 export async function confirmWalletSpliceFunding(
 	wallet: AssetLightningWallet,
 	store: lightning.LightningStore,
-	source: WalletSpliceObservation
+	source: WalletSpliceObservation,
+	cache = new VerifiedFundingFiles()
 ): Promise<void> {
 	const c = context(source);
 	await wallet.lock('wallet', async () => {
@@ -469,7 +481,7 @@ export async function confirmWalletSpliceFunding(
 			!wallet.stores.suspendAssetOutputs
 		)
 			throw Error('Wallet needs atomic splice receipt storage');
-		const verifiedFunding = await verified(wallet, store, c);
+		const verifiedFunding = await verified(wallet, store, c, cache);
 		const { records, local, prefix, receipt, attempt } = verifiedFunding;
 		const parentOutpoint =
 			receipt.parent.fundingTxid + ':' + receipt.parent.outputIndex;
