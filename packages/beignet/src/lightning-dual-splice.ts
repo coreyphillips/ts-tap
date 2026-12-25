@@ -20,6 +20,7 @@ import type {
 import {
 	bytes,
 	encodeFundingEvidence,
+	encodeSpliceFundingEvidence,
 	hex,
 	normalized,
 	ownedScript,
@@ -28,9 +29,11 @@ import {
 	unbytes,
 	unhex,
 	unpack,
+	type FundingEvidence,
 	type Side
 } from './lightning-dual-funding-data';
 import { loadWalletSpliceParent } from './lightning-dual-splice-generation';
+import { spliceOwnKey } from './lightning-dual-splice-store';
 import {
 	retainSplice,
 	spliceEvidence,
@@ -676,11 +679,42 @@ export async function prepareWalletSplice(
 				throw Error('Unexpected splice input authorizations');
 			const complete = lightning.completeDualFunding(plan, ack, witnesses);
 			const transaction = proof.encodeTx(complete.transaction);
-			const fundingProofs = encodeFundingEvidence(
-				id,
-				complete.prove().map((r) => r.provenance),
-				'splice'
-			);
+			const receipts = complete.prove();
+			// The form follows the attempt (#245): a kept final row's, version 1
+			// included, else the plan's. Version 2 keeps the funding output's
+			// files alone, and this side's own change and withdrawal files by
+			// its proposal's output serials, each its own row; the peer keeps
+			// its own. The final digest, equal at both sides, binds every file.
+			const kept = spliceEvidence(store, prefix + 'final');
+			const version = kept
+				? unpack<FundingEvidence>(
+						unbytes(unpack<{ proofs: string }>(unbytes(kept)).proofs)
+					).version
+				: local.bundleVersion === 2
+					? 2
+					: 1;
+			const serials = local.proposal.outputs
+				.filter((o) => o.role !== 'bitcoin')
+				.map((o) => BigInt(o.serial));
+			const own =
+				version === 2
+					? receipts.filter((r) =>
+							serials.includes(req.outputs[r.outputIndex].serialId)
+						)
+					: [];
+			const fundingProofs =
+				version === 2
+					? encodeSpliceFundingEvidence(
+							id,
+							receipts
+								.filter((r) => r.outputIndex === fundingIndex)
+								.map((r) => r.provenance)
+						)
+					: encodeFundingEvidence(
+							id,
+							receipts.map((r) => r.provenance),
+							'splice'
+						);
 			const result = pack({
 				transaction: bytes(transaction),
 				root: hex(complete.fundingRoot),
@@ -691,6 +725,12 @@ export async function prepareWalletSplice(
 				layoutDigest: hex(req.termsDigest)
 			});
 			await signable();
+			for (const r of own)
+				retainSplice(
+					store,
+					spliceOwnKey(prefix, r.outputIndex, hex(r.assetId)),
+					proof.encodeFile(r.provenance)
+				);
 			retainSplice(store, prefix + 'final', result);
 			return {
 				transaction,
