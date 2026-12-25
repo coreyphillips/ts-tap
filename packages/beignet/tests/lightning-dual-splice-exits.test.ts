@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import * as native from 'beignet/lightning';
 import {
+	initEccLib,
 	Transaction,
 	Psbt,
 	payments as bitcoinPayments,
@@ -11,7 +12,12 @@ import { proof, tapchannelmsg } from '../../../src';
 import { pub, secret } from '../../../tests/unit/dual_funding_fixtures';
 import { DualFundingWallet } from '../src/lightning-dual-funding';
 import { isSpliceParentObservationPending } from '../src/lightning-dual-splice-proposal';
-import { hex, normalized, unhex } from '../src/lightning-dual-funding-data';
+import {
+	hex,
+	normalized,
+	unbytes,
+	unhex
+} from '../src/lightning-dual-funding-data';
 import {
 	openingScripts,
 	type AssetOpenPair,
@@ -35,20 +41,29 @@ import {
 import { base, bp, point, view } from './lightning-dual-update-fixture';
 import type { UpdateRound } from '../src/lightning-dual-update-types';
 import { loadWalletUpdateReceipt } from '../src/lightning-dual-update';
-import { openingFixture } from './lightning-dual-splice-fixture';
+import {
+	openingFixture,
+	padRetainedReceipt
+} from './lightning-dual-splice-fixture';
 import { assetLightningBackup } from '../src/lightning-backup';
 import { recoverFromSpliceBackups } from './lightning-dual-backup-fixture';
 import type { FinalOpeningFunding } from '../src/lightning-dual-funding';
 import {
 	readSpliceRecord,
+	spliceEvidence,
 	spliceKey,
-	spliceNamespace
+	spliceNamespace,
+	spliceReceiptBytes
 } from '../src/lightning-dual-splice-store';
 import {
 	engineChannel,
 	spliceRecoveryEngine,
 	type SpliceRecoveryEngine
 } from './lightning-splice-recovery-engine';
+
+// The restored wallets' backups build taproot outputs: this bitcoinjs-lib
+// needs its curve when the file runs alone.
+initEccLib(ecc);
 
 const tuple = <T>(v: T[]): AssetOpenPair<T> => [v[0], v[1]];
 const payments: AssetOpenPair<Buffer> = [pub(35), pub(36)];
@@ -689,6 +704,21 @@ describe('splice commitment proof retention', function () {
 							members: rounds[0].members.slice(0, 1)
 						})
 					);
+					// Each receipt padded past the one-object bound in a field no
+					// inventory reader decodes (#245): the round's inventory reads
+					// it, and the round secures. The rows go back after it.
+					const exitsKey = (i: number): string =>
+						spliceNamespace + spliceKey(ctx[i].attempt) + 'exits';
+					const kept = devices.map((d, i) =>
+						d.store.transaction((tx) => tx.get(exitsKey(i)))
+					);
+					const padded = devices.map((d, i) =>
+						padRetainedReceipt(
+							d.store,
+							ctx[i].attempt,
+							loadWalletSpliceExits(d.store, ctx[i].channelId, hex(finalDigest))
+						)
+					);
 					const joint = tuple(
 						await Promise.all(
 							wallet.map((w, i) => w.signAssetUpdateViews(rounds[i]))
@@ -761,6 +791,13 @@ describe('splice commitment proof retention', function () {
 								).localCommitment,
 								a.local.toHex()
 							);
+					}
+					for (const [i, d] of devices.entries()) {
+						assert.equal(
+							d.store.transaction((tx) => tx.get(exitsKey(i))),
+							padded[i]
+						);
+						d.store.transaction((tx) => tx.put(exitsKey(i), kept[i]!));
 					}
 				}
 				await opened.env.wallet.broadcast(proof.decodeTx(candidate.toBuffer()));
@@ -1242,6 +1279,12 @@ describe('a splice receipt names the balance output of a holder without units (#
 				for (let i = 0; i < 2; i++) {
 					const receipt = w.receipts[i],
 						v = w.views[i].candidate;
+					// The stored row is the codec's bytes of the receipt (#245).
+					const row = spliceEvidence(
+						w.devices[i].store,
+						spliceKey(w.ctx[i].attempt) + 'exits'
+					);
+					assert.ok(row && unbytes(row).equals(spliceReceiptBytes(receipt)));
 					const recovery = (
 						h: 'local' | 'remote'
 					): 'localRecovery' | 'remoteRecovery' =>

@@ -30,17 +30,52 @@ export function readSpliceRecord<T>(
 	if (!raw) throw Error('Missing durable splice record');
 	return unpack<T>(unbytes(raw));
 }
+/**
+ * A splice receipt's row bytes (#245): its JSON, the bytes `pack` gives up
+ * to 4 MiB, without the one-object bound. A receipt keeps both branches'
+ * funding proofs in hex, each bounded where it is made (the bundle by its
+ * encoder, the exits by their verified rows), so the two together can pass
+ * 4 MiB. Both retain paths write the receipt through it.
+ */
+export const spliceReceiptBytes = (receipt: WalletSpliceExitReceipt): Buffer =>
+	Buffer.from(JSON.stringify(receipt));
+/**
+ * A splice receipt row read back, without the one-object bound: a row that
+ * is not the codec's own bytes of what it holds is refused with `unpack`'s
+ * text. Every receipt reader reads through it.
+ */
+export function readSpliceReceipt(raw: Buffer): WalletSpliceExitReceipt {
+	const receipt = JSON.parse(raw.toString('utf8')) as WalletSpliceExitReceipt;
+	if (!spliceReceiptBytes(receipt).equals(raw))
+		throw Error('Noncanonical asset opening object');
+	return receipt;
+}
+/**
+ * The receipt the splice at `prefix` (its `spliceKey`) retained, through
+ * the codec, as the rounds' inventories and the generation read it: a
+ * missing row is refused with `readSpliceRecord`'s text.
+ */
+export function retainedSpliceReceipt(
+	store: lightning.LightningStore,
+	prefix: string
+): WalletSpliceExitReceipt {
+	const raw = spliceEvidence(store, prefix + 'exits');
+	if (!raw) throw Error('Missing durable splice record');
+	return readSpliceReceipt(unbytes(raw));
+}
 
 /**
  * The splice receipt `finalDigest` names on `channelId`, read through
  * `rows` (#2151 T5b2): its pointer `exits/<channelId>/<digest>`, the
  * attempt the pointer names, and that attempt's retained `exits`, with the
- * receipt's identity checked. It is the one parse of a splice receipt:
+ * receipt's identity checked. It is the one parse of a splice receipt
+ * by its final digest, through the receipt codec (#245):
  * `loadWalletSpliceExits` runs it over a store, a row a transaction, and
  * the claim era over the rows of the transaction it already runs in, the
  * recovery locator's or the backup's, where a store reader would open a
  * second transaction, which the store does not nest. Each refusal is the
- * text the splice loader always gave.
+ * text the splice loader always gave, but the codec's canonical check,
+ * which refuses with `unpack`'s "Noncanonical asset opening object".
  */
 export function spliceExitsAt(
 	rows: EraRows,
@@ -57,9 +92,7 @@ export function spliceExitsAt(
 	if (!pointer) throw Error('No retained splice commitments');
 	const source = evidence(spliceKey(unbytes(pointer)) + 'exits');
 	if (!source) throw Error('Missing retained splice commitments');
-	const result = JSON.parse(
-		unbytes(source).toString('utf8')
-	) as WalletSpliceExitReceipt;
+	const result = readSpliceReceipt(unbytes(source));
 	if (
 		result.channelId !== channelId ||
 		result.finalDigest !== finalDigest ||

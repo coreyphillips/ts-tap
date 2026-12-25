@@ -5,6 +5,19 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: a splice receipt larger than 4 MiB is now kept and read
+  (#245). A splice's retained receipt holds the parent's and the
+  candidate's funding proofs, and a splice that spends the channel's
+  funding together with asset change from the transaction that made it
+  carries that history twice, so a channel's proofs can pass 4 MiB within a
+  few splices. Before, the host refused such a receipt: `retainSpliceExits`
+  threw "Asset opening object exceeds limit" for a splice above state 0,
+  and one kept at state 0 made every later round of the channel refuse: its
+  members with that text, and `checkAssetUpdate` with "Asset update check
+  could not read this channel". Now both are kept and read; each part of a
+  receipt is still bounded where it is made. No stored byte changes: a
+  receipt up to 4 MiB is written as before, and a row up to 4 MiB already
+  kept reads as before.
 - Asset Lightning, conversion splice (beignet#2151): a released
   conversion whose candidate confirms and whose channel is then closed on
   the candidate's own branch before the lock now settles at both sides
