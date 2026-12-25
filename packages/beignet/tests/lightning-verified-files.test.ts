@@ -2,8 +2,10 @@ import { expect } from 'chai';
 import * as ecc from '@bitcoinerlab/secp256k1';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Wallet } from 'beignet';
 import { proof, tapgarden } from 'ts-tap';
 import * as lib from '../../../src';
+import { createBeignetAdapter } from '../src';
 import { newEnv, type Env } from '../../../tests/unit/tapgarden_fixtures';
 import {
 	fundingTip,
@@ -39,7 +41,18 @@ interface Chain {
 	steps: Step[];
 }
 
-async function build(grouped: boolean, count: number): Promise<Chain> {
+/**
+ * A minted coin over a fresh env, and `send`: one transition spending
+ * `inputs` (files as the wallet holds them, the first extended, the others
+ * carried) to `parts` outputs (three: a funding, a change and a withdrawal
+ * split from it; one: the whole amount sent to itself), its proofs built at
+ * the placeholder block, then mined and refreshed to the block.
+ */
+async function minted(grouped: boolean): Promise<{
+	env: Env;
+	coin: proof.File;
+	send: (inputs: proof.File[], parts: 1 | 3) => Promise<Step>;
+}> {
 	const env = newEnv({ activationHeight: 1 });
 	const keyAt = (index: number): Buffer =>
 		Buffer.from(
@@ -67,19 +80,16 @@ async function build(grouped: boolean, count: number): Promise<Chain> {
 		amount: 1_000_000n,
 		...(grouped && { newGroup: true })
 	});
-	const minted = await env.minter.finalize({ feeRate: 1 });
-	await env.minter.waitForConfirmation(minted.batchId);
-	const [coin] = await env.minter.listAssets();
-	let inputs = [
-		lib.proof.decodeFile(
-			await env.minter.exportProof(
-				Buffer.from(coin.assetId, 'hex'),
-				Buffer.from(coin.scriptKey, 'hex')
-			)
+	const batch = await env.minter.finalize({ feeRate: 1 });
+	await env.minter.waitForConfirmation(batch.batchId);
+	const [record] = await env.minter.listAssets();
+	const coin = lib.proof.decodeFile(
+		await env.minter.exportProof(
+			Buffer.from(record.assetId, 'hex'),
+			Buffer.from(record.scriptKey, 'hex')
 		)
-	];
-	const steps: Step[] = [];
-	for (let k = 0; k < count; k++) {
+	);
+	const send = async (inputs: proof.File[], parts: 1 | 3): Promise<Step> => {
 		const tips = inputs.map((f) => lib.proof.fileLastProof(f));
 		const total = tips.reduce((s, p) => s + p.asset.amount, 0n);
 		const pkt = lib.tappsbt.fromProofs(
@@ -96,8 +106,9 @@ async function build(grouped: boolean, count: number): Promise<Chain> {
 			input.bip32Derivation = [d];
 			input.taprootBip32Derivation = [tr];
 		}
-		const amounts = [(total * 6n) / 10n, (total * 3n) / 10n];
-		amounts.push(total - amounts[0] - amounts[1]);
+		const amounts =
+			parts === 1 ? [total] : [(total * 6n) / 10n, (total * 3n) / 10n];
+		if (parts === 3) amounts.push(total - amounts[0] - amounts[1]);
 		amounts.forEach((amount, anchor) => {
 			const r = fresh();
 			const scriptKey = lib.tapgarden.bip86ScriptKey(r.pubKey);
@@ -111,7 +122,7 @@ async function build(grouped: boolean, count: number): Promise<Chain> {
 				0
 			);
 		});
-		pkt.outputs[0].type = lib.tappsbt.VOutputType.SplitRoot;
+		if (parts === 3) pkt.outputs[0].type = lib.tappsbt.VOutputType.SplitRoot;
 		lib.tapsend.prepareOutputAssets(pkt);
 		await lib.tapsend.signVirtualTransaction(pkt, env.keys);
 		const commitments = lib.tapsend.createOutputCommitments([pkt], {
@@ -150,15 +161,41 @@ async function build(grouped: boolean, count: number): Promise<Chain> {
 		const block = await env.chain.waitForConfirmation(tx);
 		const held = bundle.map((b) => lib.proof.decodeFile(b));
 		await lib.tapgarden.refreshChainInclusion(env.chain, { files: held }, 1);
-		steps.push({
+		return {
 			tx,
 			block,
 			bundle,
 			held: held.map((f) => lib.proof.encodeFile(f))
-		});
-		inputs = [held[0], held[1]];
+		};
+	};
+	return { env, coin, send };
+}
+
+/** A mint and `count` steps, each spending the funding and the change of the step before. */
+async function build(grouped: boolean, count: number): Promise<Chain> {
+	const { env, coin, send } = await minted(grouped);
+	let inputs = [coin];
+	const steps: Step[] = [];
+	for (let k = 0; k < count; k++) {
+		const s = await send(inputs, 3);
+		steps.push(s);
+		inputs = [s.held[0], s.held[1]].map((b) => lib.proof.decodeFile(b));
 	}
 	return { env, steps };
+}
+
+/**
+ * A mint, step 0, then step 0's change sent to itself in its own block Y
+ * (step 1, one file), then step 2 spending step 0's funding with that coin
+ * carried: Y is named only by the file step 2's last proof carries.
+ */
+async function carriedChain(): Promise<Chain> {
+	const { env, coin, send } = await minted(false);
+	const decoded = (b: Buffer): proof.File => lib.proof.decodeFile(b);
+	const a = await send([coin], 3);
+	const y = await send([decoded(a.held[1])], 1);
+	const b = await send([decoded(a.held[0]), decoded(y.held[0])], 3);
+	return { env, steps: [a, y, b] };
 }
 
 /** The proofs a file's verification checks (carried files' counted) and the distinct blocks they sit in. */
@@ -560,6 +597,54 @@ describe("a splice funding's verified proof files (#245)", function () {
 		expect(await rejection(run(cache, c, 1, counted(c).ctx))).to.match(
 			/a proof names a block that left the best chain/
 		);
+	});
+
+	it('a block named only by a file the last proof carries, replaced at its height, fails the cached anchor check: the files are refreshed and verified in full, also after the last-proof path', async () => {
+		for (const route of ['full', 'last proof'] as const) {
+			const c = await carriedChain();
+			const cache = new VerifiedFundingFiles();
+			if (route === 'last proof') {
+				// Step 0's files and the coin step 2 carries, verified first.
+				await run(cache, c, 0, counted(c).ctx);
+				await run(cache, c, 1, counted(c).ctx);
+			}
+			const first = counted(c);
+			await run(cache, c, 2, first.ctx);
+			expect(first.n.proofs, route).to.equal(
+				route === 'full' ? shapeOf(c.steps[2].held).proofs : 3
+			);
+			const hit = counted(c),
+				before = watched(c);
+			await run(cache, c, 2, hit.ctx, { chain: before.chain });
+			expect([hit.n.proofs, before.n.waits], route + ': a hit').to.deep.equal([
+				0, 0
+			]);
+			// Y, the coin's own block, which no proof of the funding's history names.
+			c.env.chain.replace(c.steps[1].tx);
+			const moved = await refreshed(c, c.steps[2].bundle);
+			expect(moved).to.not.deep.equal(c.steps[2].held);
+			const w = watched(c),
+				v = counted(c);
+			const got = await run(cache, c, 2, v.ctx, { chain: w.chain });
+			expect(w.n.waits, route + ': refreshed').to.be.above(0);
+			expect(v.n.proofs, route + ': in full').to.equal(shapeOf(moved).proofs);
+			expect(got.files).to.deep.equal(moved);
+		}
+	});
+
+	it("an adapter createBeignetAdapter builds has one chain: its freighter's verifier reads headers through the adapter's own chain, which the cache reads", async () => {
+		const tap = createBeignetAdapter({
+			network: 'regtest'
+		} as unknown as Wallet);
+		const ctx = tap.freighter.verifierContext();
+		expect(ctx.chainLookup).to.equal(tap.chain);
+		const read: [proof.BlockHeader, number][] = [];
+		tap.chain.verifyHeader = async (header, height): Promise<void> => {
+			read.push([header, height]);
+		};
+		const header = plain.steps[0].block.header;
+		await ctx.headerVerifier(header, 7);
+		expect(read).to.deep.equal([[header, 7]]);
 	});
 
 	it('the adoption verifies proof files only through the cache', () => {
