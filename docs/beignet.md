@@ -2104,6 +2104,13 @@ the engine, and the channel stays open:
 `closeChannel({ channelId, force: true })` makes none of these checks. It is
 the way out when a cooperative close cannot finish.
 
+`LIGHTNING_REGTEST_ASSET_CLOSE=1 npm run regtest:lightning` runs
+`examples/lightning-asset-close-regtest.ts`: two wallets open a channel of
+the profile, close it cooperatively with both wallets' bitcoin paid to
+taproot addresses of their own, bring their units home 6 blocks above the
+close, have tapd verify and read each holder's proof at the close, and spend
+the units.
+
 Keep the option on until every close is imported. See
 [what a close of this profile does not cover](./lightning-limits.md#a-close-of-the-private-splice-profile).
 
