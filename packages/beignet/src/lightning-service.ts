@@ -2833,14 +2833,18 @@ export class AssetLightningService {
 		// The restored import (T7b) is chained after the settle, as the
 		// settle is after the reverts: a restored primary's engine never asks
 		// confirm again for a conversion it recorded, so this pass, at node-up
-		// and at each block, is what brings its owned outputs home.
+		// and at each block, is what brings its owned outputs home. The
+		// re-anchor (#240) is chained last: the engine never confirms a
+		// retracted adoption again, so it brings that conversion's own outputs
+		// back at the candidate's new block.
 		const conversions = this.options.conversions;
 		if (conversions) {
 			const reverting = conversions.revertPass();
 			const held = this.conversionHolds();
 			void reverting
 				.then(() => conversions.settlePass(held))
-				.then(() => conversions.importPass());
+				.then(() => conversions.importPass())
+				.then(() => conversions.reanchorPass());
 		}
 		this.seedRecovery();
 		try {

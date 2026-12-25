@@ -54,6 +54,7 @@ import {
 	type ConversionRevertContext,
 	type RevertPass
 } from './lightning-conversion-revert';
+import { reanchorConversions } from './lightning-conversion-reanchor';
 import { settleConversions } from './lightning-conversion-settle';
 import { restoredStore } from './lightning-dual-backup';
 import {
@@ -390,6 +391,10 @@ export class DualConversionHost {
 	private importing: Promise<void> | undefined;
 	/** What the restored import said in this process, by row and kind. */
 	private readonly importSaid = new Set<string>();
+	/** The re-anchor running (#240): one at a time in the process. */
+	private reanchoring: Promise<void> | undefined;
+	/** What the re-anchor said in this process, by row. */
+	private readonly reanchorSaid = new Set<string>();
 	/**
 	 * The registry (#2151 T7c, section 3): by attempt, and by the use key a
 	 * verify's quote has, the calls in flight of the eight members that run
@@ -1553,6 +1558,30 @@ export class DualConversionHost {
 				this.importing = undefined;
 			});
 		this.importing = run;
+		return run;
+	}
+
+	/**
+	 * The re-anchor (#240) of a retracted conversion's own outputs, as
+	 * `resume()` asks it after the restored import: the giver's change or
+	 * withdrawals that the retraction quarantined, brought back at the
+	 * candidate's new block once it is buried there, by this host's own chain
+	 * reads, and quarantined again if that block leaves the chain. One pass
+	 * at a time in the process. Never rejects, and does nothing with no
+	 * wallet attached, or off regtest. A detach stops it between rows.
+	 */
+	reanchorPass(): Promise<void> {
+		if (this.reanchoring) return this.reanchoring;
+		const wallet = this.wallet;
+		if (!wallet || wallet.network !== 'regtest') return Promise.resolve();
+		const session = this.session;
+		const io = this.passIo(wallet, this.reanchorSaid);
+		const run = reanchorConversions(io, () => this.session === session)
+			.catch((error: unknown) => io.once('reanchor', error))
+			.finally(() => {
+				this.reanchoring = undefined;
+			});
+		this.reanchoring = run;
 		return run;
 	}
 

@@ -143,7 +143,7 @@ const retracted = async (o: {
 const reanchor = async (p: Party, host = p.s.host): Promise<void> => {
 	let late = false;
 	await Promise.race([
-		(host as unknown as { reanchorPass?(): Promise<void> }).reanchorPass?.(),
+		host.reanchorPass(),
 		sleep(10_000).then(() => {
 			late = true;
 		})
