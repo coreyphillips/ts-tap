@@ -5,6 +5,7 @@ import { proof, tapgarden } from 'ts-tap';
 import { fundingFiles, unhex } from '../src/lightning-dual-funding-data';
 import type { WalletSpliceObservation } from '../src/lightning-dual-splice-adoption';
 import { loadWalletSpliceExits } from '../src/lightning-dual-splice-exits';
+import { ownSpliceRows } from './lightning-dual-splice-fixture';
 import {
 	copyOf,
 	display,
@@ -94,9 +95,10 @@ const counterOf = (s: Seat): Counter => {
 	return counter;
 };
 /**
- * The candidate bundle seat `s` keeps for observation `o`, refreshed on the
- * party's chain as the adoption refreshed it: each file's bytes, the proofs
- * a full verify checks (carried files' counted) and their distinct blocks.
+ * The candidate files seat `s` keeps for observation `o`, refreshed on the
+ * party's chain as the adoption refreshed them: the bundle's, and on a
+ * version 2 bundle this side's own rows; each file's bytes, the proofs a
+ * full verify checks (carried files' counted) and their distinct blocks.
  */
 const bundleOf = async (
 	s: Seat,
@@ -108,7 +110,15 @@ const bundleOf = async (
 	blocks: number;
 }> => {
 	const r = loadWalletSpliceExits(s.store, s.channelId, o.finalDigest);
-	const { files } = fundingFiles(unhex(r.candidate.fundingProofs));
+	const bundle = fundingFiles(unhex(r.candidate.fundingProofs));
+	const files = [
+		...bundle.files,
+		...(bundle.version === 2
+			? [...ownSpliceRows(s.store, Buffer.from(bundle.id, 'hex')).values()].map(
+					(b) => proof.decodeFile(b)
+				)
+			: [])
+	];
 	await tapgarden.refreshChainInclusion(
 		s.p.s.wallet.chain,
 		{ files },
