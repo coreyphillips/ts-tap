@@ -10,7 +10,8 @@ published yet; both packages are at 0.0.1 and marked private.
   proof file carries the whole file of every input, so each output's file
   of a splice repeats the funding's history, and the bundle the host hands
   the engine and keeps in every receipt and update round held one such file
-  per asset output: three for a splice with a change and a withdrawal. A
+  per asset output: three for a splice of one issuance with a change and a
+  withdrawal. A
   new splice now finalizes a version 2 bundle of the funding output's
   files, each side keeps its own change and withdrawal files in rows beside
   the attempt (`dual-splice/v1/splice/<attempt>/own/<outputIndex>/<assetId>`),
@@ -24,8 +25,12 @@ published yet; both packages are at 0.0.1 and marked private.
   its version 1 bundle and confirms, pays out and splices again as before;
   a replayed finalize answers the final row it kept, version 1 included,
   and an attempt planned by an earlier build finalizes version 1.
-  Conversions are unchanged. The final digest is unchanged, so a peer on an
-  earlier build still splices with this one.
+  Conversions are unchanged. The final digest is unchanged and the bundle
+  stays local to each side, so a peer on an earlier build still splices
+  with this one. An earlier build cannot read a version 2 bundle: it
+  refuses it with "Invalid funding proof bundle" wherever it reads one, so
+  a host that has finalized a splice on this build must not go back to an
+  earlier build.
 - Asset Lightning: a splice receipt larger than 4 MiB is now kept and read
   (#245). A splice's retained receipt holds the parent's and the
   candidate's funding proofs, and a splice that spends the channel's

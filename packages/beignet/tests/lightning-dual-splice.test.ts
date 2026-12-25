@@ -421,9 +421,11 @@ describe('two original wallets preparing asset splice proofs', function () {
 			async () => {
 				// Two openings of the same bytes, each spliced alike: once as this
 				// build plans an attempt, and once with each plan rewritten as a
-				// build before wrote it, which finalizes the version 1 bundle.
+				// build before wrote it, which finalizes the version 1 bundle. A
+				// third has one device's plan rewritten alone: a peer on an earlier
+				// build.
 				const run = async (
-					version1: boolean
+					earlier: readonly number[]
 				): Promise<{
 					f: Awaited<ReturnType<typeof fixture>>;
 					results: Funded[];
@@ -431,8 +433,8 @@ describe('two original wallets preparing asset splice proofs', function () {
 				}> => {
 					const f = await fixture(await openingFixture(), mode);
 					const raw = await f.propose();
-					if (version1)
-						for (const d of f.devices) planAsVersion1(d.store, f.attempt);
+					for (const i of earlier)
+						planAsVersion1(f.devices[i].store, f.attempt);
 					const p = await f.prepare(raw);
 					const consents = paired(await Promise.all(p.map((x) => x.consent())));
 					const authorizations = paired(
@@ -449,8 +451,9 @@ describe('two original wallets preparing asset splice proofs', function () {
 					};
 					return { f, results, replay };
 				};
-				const two = await run(false),
-					one = await run(true);
+				const two = await run([]),
+					one = await run([0, 1]),
+					mixed = await run([0]);
 				const [a, b] = two.results,
 					v1 = one.results[0];
 				// Both devices answer one bundle and one final digest, and the
@@ -463,6 +466,11 @@ describe('two original wallets preparing asset splice proofs', function () {
 				assert.deepEqual(a.fundingRoot, v1.fundingRoot);
 				assert.equal(fundingFiles(v1.fundingProofs).version, 1);
 				assert.equal(fundingFiles(a.fundingProofs).version, 2);
+				// Mixed builds: each device finalizes its own plan's form, and both
+				// answer the one transaction, funding root and final digest, so the
+				// engines' final_acks agree whatever each host keeps.
+				assert.deepEqual(mixed.results[0], v1);
+				assert.deepEqual(mixed.results[1], a);
 				const attempt = two.f.attempt;
 				const fundingIndex = readSpliceRecord<{ fundingIndex: number }>(
 					two.f.devices[0].store,

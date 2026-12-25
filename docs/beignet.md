@@ -1480,8 +1480,8 @@ A splice's funding proof bundle, which the host hands the engine and keeps in
 each receipt and update round, holds the funding output's proof files alone,
 one per issuance. A Taproot Assets proof file carries the whole file of every
 input, so each output's file of a splice repeats the funding's history: a
-splice with an asset change and a withdrawal kept three such files before, and
-keeps one now. Each side keeps its own change and withdrawal files beside the
+splice of one issuance with an asset change and a withdrawal kept three such
+files before, and keeps one now. Each side keeps its own change and withdrawal files beside the
 attempt, and the confirm imports the funding watch-only and those outputs as
 its own, as before. The confirm no longer checks the peer's change and
 withdrawal files: the final digest both hosts agree when the splice is
