@@ -1138,39 +1138,102 @@ describe('verifyConversionFunding, confirmConversionFunding and retractConversio
 				}
 			});
 
-		it('a confirm whose block or lock check fails after the asset store quarantines what it wrote, and its repeat leaves the records live', async function () {
-			if (!revocable()) return this.skip();
-			for (const [n, toAsset] of [true, false].entries()) {
-				const x = await staged({ toAsset, change: true, attempt: 0x61 + n });
-				for (const [i, p] of [x.giver, x.taker].entries()) {
-					const before = await snapshot(p);
-					let stale = false;
-					const lock: Lock = (c) => (stale ? undefined : lockIn('adopt')(c));
-					const write =
-						toAsset && p === x.taker ? 'putAsset' : 'commitAssetTransition';
-					// The giver's lock goes stale, the taker's block is no longer at depth.
-					endOnceQuiet(p, write, () => {
-						if (i === 0) stale = true;
-						else p.tip = x.block.height + x.depth - 2;
-					});
-					expect(await outcome(() => confirm(x, p, {}, lock))).to.equal(
-						refused(T.lock)
-					);
-					const row = digestOf(x, p)!;
-					expect(row.status).to.equal('staged');
-					expect(eraOf(x, p)).to.equal(undefined);
-					expect(p.suspended).to.deep.equal(
-						row.imports.length ? [row.imports] : []
-					);
-					const now = byKey(await p.s.wallet.stores.assets.listAssets());
-					for (const r of row.imports)
-						expect(now.get(key(r))!.spentExternally).to.equal(true);
-					stale = false;
-					p.tip = undefined;
-					await confirm(x, p, {}, lock);
-					await confirmedAt(x, p, before);
+		/*
+		 * What fails at confirm's last block and lock check, right after the
+		 * asset store's write, and the text confirm refuses with: the lock's
+		 * own text when the lock went stale, and the block read's own, the
+		 * depth text, when the block is no longer at the binding's depth, the
+		 * chain source fails its wait, or the block's header left the chain.
+		 * Each returns a heal, run before the repeat.
+		 */
+		const FAILURES: {
+			name: string;
+			text: string;
+			fail: (x: Staged, p: Party, stale: { on: boolean }) => () => void;
+		}[] = [
+			{
+				name: 'the lock goes stale',
+				text: T.lock,
+				fail: (_x, _p, stale) => {
+					stale.on = true;
+					return (): void => {
+						stale.on = false;
+					};
 				}
+			},
+			{
+				name: 'the block is no longer at depth',
+				text: T.depth,
+				fail: (x, p) => {
+					p.tip = x.block.height + x.depth - 2;
+					return (): void => {
+						p.tip = undefined;
+					};
+				}
+			},
+			{
+				name: 'the chain source fails',
+				text: T.depth,
+				fail: (_x, p) =>
+					failingRead(p, 'waitForConfirmation', 'the chain source failed')
+			},
+			{
+				name: 'the block left the chain',
+				text: T.depth,
+				fail: (_x, p) =>
+					failingRead(p, 'verifyHeader', 'header not on the best chain')
 			}
+		];
+
+		it("a confirm whose block or lock check fails after the asset store quarantines what it wrote and refuses with that check's own text, and its repeat leaves the records live", async function () {
+			if (!revocable()) return this.skip();
+			for (const [d, toAsset] of [true, false].entries())
+				for (const [n, failure] of FAILURES.entries()) {
+					const name = `${toAsset ? 'to an asset' : 'to bitcoin'}, ${failure.name}`;
+					const x = await staged({
+						toAsset,
+						change: true,
+						attempt: 0xa0 + 4 * d + n
+					});
+					for (const p of [x.giver, x.taker]) {
+						const before = await snapshot(p);
+						const stale = { on: false };
+						const lock: Lock = (c) =>
+							stale.on ? undefined : lockIn('adopt')(c);
+						const write =
+							toAsset && p === x.taker ? 'putAsset' : 'commitAssetTransition';
+						let heal: (() => void) | undefined;
+						endOnceQuiet(p, write, () => {
+							heal = failure.fail(x, p, stale);
+						});
+						const said = p.s.errors.length;
+						expect(await outcome(() => confirm(x, p, {}, lock)), name).to.equal(
+							refused(failure.text)
+						);
+						expect(heal, name + ': failed after the write').to.not.equal(
+							undefined
+						);
+						expect(p.s.errors.length, name).to.equal(said + 1);
+						expect((p.s.errors[said] as Error).message, name).to.equal(
+							`${R}: ${failure.text}`
+						);
+						const row = digestOf(x, p)!;
+						expect(row.status, name).to.equal('staged');
+						expect(eraOf(x, p), name).to.equal(undefined);
+						expect(p.suspended, name).to.deep.equal(
+							row.imports.length ? [row.imports] : []
+						);
+						const now = byKey(await p.s.wallet.stores.assets.listAssets());
+						for (const r of row.imports)
+							expect(now.get(key(r))!.spentExternally, name).to.equal(true);
+						heal!();
+						await confirm(x, p, {}, lock);
+						await confirmedAt(x, p, before);
+						const live = byKey(await p.s.wallet.stores.assets.listAssets());
+						for (const r of row.imports)
+							expect(live.get(key(r))!.spentExternally, name).to.equal(false);
+					}
+				}
 		});
 
 		it("the to-asset taker's import stopped between a file and its record is repaired by the repeat", async function () {
@@ -2082,6 +2145,22 @@ function endOnceQuiet(p: Party, call: string, then: () => void): void {
 		if (name !== call || at !== 'after') return;
 		p.hook = undefined;
 		then();
+	};
+}
+
+/** `p`'s chain rejects every `read` with `text` until the returned heal runs. */
+function failingRead(
+	p: Party,
+	read: 'waitForConfirmation' | 'verifyHeader',
+	text: string
+): () => void {
+	const chain = p.s.wallet.chain as unknown as Record<string, unknown>;
+	const was = chain[read];
+	chain[read] = async (): Promise<never> => {
+		throw Error(text);
+	};
+	return (): void => {
+		chain[read] = was;
 	};
 }
 
