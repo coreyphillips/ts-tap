@@ -5,6 +5,29 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning, conversion splice (beignet#2151): a released
+  conversion whose candidate confirms and whose channel is then closed on
+  the candidate's own branch before the lock now settles at both sides
+  (#240). The engine keeps such a release and never confirms or reverts it,
+  so before, the quote giver's selected asset records stayed in its
+  balance, reserved, though the candidate spent them; its asset change on
+  the candidate, or to bitcoin its withdrawals, were in no record; its
+  coins stayed frozen; and neither side's record ended. Now `resume()`,
+  once the node lists the channel `CLOSED` or `FORCE_CLOSED` with that
+  conversion `funded` or `released`, and the candidate is buried at the
+  larger of its lock depth and six blocks with its funding output spent,
+  imports the giver's change or withdrawals with their proof files at the
+  candidate's block, takes its selected records out of the balance as
+  spent (to bitcoin, marks the parent's joint records spent at both
+  sides), releases the attempt's units and coins, and writes a new
+  `dual-conversion/v1/closed/` row that ends the record at either side. It
+  says so once to `onError` ("Asset conversion attempt ended by a close of
+  its candidate"), and from then on `confirmConversionFunding`,
+  `verifyConversionFunding` and `signConversionCancel` refuse with that
+  text. If the candidate's block leaves the chain, the giver's outputs are
+  quarantined again until the candidate is buried in its next block; each
+  later pass reads the row's block header, and a read that fails counts as
+  moved. The channel's funding records stay with the force close's claims.
 - Asset Lightning, conversion splice (beignet#2151): a failed block read
   at a conversion's confirm now refuses with the block check's text, not
   the lock's. When `confirmConversionFunding` reads the block again after

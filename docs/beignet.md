@@ -1950,6 +1950,35 @@ a commitment spends six deep with no input conflict writes neither of the
 engine's end rows (beignet#2278), so its reservations stay held: the giver's
 coins and, without a confirm, its units and the cancel's coins.
 
+Another end is never told: a released conversion whose candidate confirms
+and whose channel is then closed on the candidate's own branch before the
+lock. The engine keeps that release, never confirms or reverts it, and once
+it has seen the close it never adopts, so each host settles its own part
+itself. The pass runs from `resume()` after the re-anchor: the listing is
+its cue (each attempt it names `funded` or `released` on a channel it lists
+`CLOSED` or `FORCE_CLOSED`), and the host's own chain reads are its proof:
+the candidate buried at the larger of its lock depth and six blocks, and
+its funding output spent. Confirm's transition is then repeated over this
+side's own part, with each file rebuilt at the candidate's block: to an
+asset the quote giver's selected records leave the balance as spent and
+its asset change comes in; to bitcoin the parent's joint records are marked
+spent at both sides and the giver's withdrawals come in. The attempt's
+units and the coins of both its tags are released, and a `closed/` row ends
+the record at either side; the taker to an asset writes nothing else. The
+row is staged before the asset store's write, and from then on confirm,
+verify and the cancel refuse ("Asset conversion attempt ended by a close of
+its candidate"); the end is said once to `onError` with the same text. The
+funding's records are the close's, claimed by the era as above. A
+conversion with a `digest/` row is never taken: a confirm ran, and a
+retraction's outputs are the re-anchor's. If the candidate's block leaves
+the chain, the giver's imports are quarantined again and the row keeps the
+end without a block; they come back once the candidate is buried in its
+next block. As with the re-anchor, each later pass reads the row's block
+header, and a header read that fails counts as moved. The pass runs on
+regtest only and never for a channel restored from a backup, and a process
+that ends at any step is finished by the next pass from the row. A channel the engine lists `ERRORED`, as a hold or a data loss does,
+is not cued.
+
 With the option on, the host hands the engine all fifteen of its conversion
 members, and the engine converts channels for it. A node whose wallet is of
 generation 6, which the engine allows on regtest only, advertises bit 463,
