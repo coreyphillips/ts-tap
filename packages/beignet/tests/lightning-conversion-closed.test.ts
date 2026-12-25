@@ -875,4 +875,88 @@ describe("a released conversion whose channel closes on its candidate before the
 			}
 		});
 	});
+
+	describe('CL9b: one listing read for both cues', () => {
+		it('the late settle and the closed pass are cued from one read, and a listing that throws is said once and cues neither', async function () {
+			if (!revocable()) return this.skip();
+			const restore = withAssetEngine();
+			const services: { close(): void }[] = [];
+			try {
+				const surfaces = (
+					native.channel as {
+						AUXILIARY_CHANNELS_API?: { surfaces: readonly string[] };
+					}
+				).AUXILIARY_CHANNELS_API?.surfaces;
+				if (
+					!engineStatesItsOwnContract() ||
+					!surfaces?.includes('assetConversion:v1')
+				)
+					return this.skip();
+				const id = (n: number): string => (0xa0 + n).toString(16).repeat(32);
+				let listing: unknown[] | Error = [];
+				let reads = 0;
+				const errors: unknown[] = [];
+				const host = createAssetLightningHost({
+					store: lightningStore(fakeBackend(), 'tap/ln/'),
+					hrp: 'taprt',
+					dualFunding: {
+						contribution: (): bigint => 50_000n,
+						selectContribution: async (): Promise<{
+							assets: [];
+							maximumFeeSats: bigint;
+						}> => ({ assets: [], maximumFeeSats: 700n }),
+						selectSplice: async (): Promise<never> => {
+							throw Error('No fixture spend');
+						},
+						assetSpliceRecovery: true,
+						assetConversion: {}
+					}
+				});
+				const node = fakeNode();
+				(node as unknown as { listChannels(): unknown[] }).listChannels =
+					(): unknown[] => {
+						reads++;
+						if (listing instanceof Error) throw listing;
+						return listing;
+					};
+				host.attachment.bind(node);
+				const service = host.start(fakeWallet(), {
+					fetchProvenance: async (): Promise<never> => {
+						throw Error('no proof server in this test');
+					},
+					onError: (error: unknown): void => {
+						errors.push(error);
+					}
+				});
+				services.push(service);
+				const cues = (): { held: string[]; closed: string[] } =>
+					(
+						service as unknown as {
+							conversionCues(): { held: string[]; closed: string[] };
+						}
+					).conversionCues();
+				listing = [
+					{
+						channelId: Buffer.from(id(1), 'hex'),
+						state: 'FORCE_CLOSED',
+						conversion: { state: 'released', attempt: id(2) }
+					},
+					{ channelId: Buffer.from(id(3), 'hex'), state: 'ERRORED' }
+				];
+				let before = reads;
+				expect(cues()).to.deep.equal({ held: [id(3)], closed: [id(2)] });
+				expect(reads - before, 'one read').to.equal(1);
+				const failed = Error('the listing failed');
+				listing = failed;
+				before = reads;
+				const said = errors.length;
+				expect(cues()).to.deep.equal({ held: [], closed: [] });
+				expect(reads - before, 'one read').to.equal(1);
+				expect(errors.slice(said), 'said once').to.deep.equal([failed]);
+			} finally {
+				for (const service of services) service.close();
+				restore();
+			}
+		});
+	});
 });

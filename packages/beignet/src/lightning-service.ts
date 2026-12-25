@@ -2843,8 +2843,7 @@ export class AssetLightningService {
 		const conversions = this.options.conversions;
 		if (conversions) {
 			const reverting = conversions.revertPass();
-			const held = this.conversionHolds();
-			const closed = this.conversionCloses();
+			const { held, closed } = this.conversionCues();
 			void reverting
 				.then(() => conversions.settlePass(held))
 				.then(() => conversions.importPass())
@@ -5254,48 +5253,39 @@ export class AssetLightningService {
 	}
 
 	/**
-	 * The late settle's cue (#2151 T4b3, S1): each channel the engine lists
-	 * with its conversion `held`, or as `ERRORED`. The `ERRORED` arm is not
-	 * a duplicate: the row's `conversion` is the newest attempt's, and a
-	 * live attempt or this side's start that withdrew before its record (a
-	 * memory end, kept for the rest of the process) is listed before the
-	 * store's fold, with no `held`, while the row's `state` comes from the
-	 * manager's own hold, set at the candidate's first sighting. A channel
-	 * listed `ERRORED` for another reason costs one read of its revert rows,
-	 * none of which passes the depth read unless its candidate confirmed.
-	 * The listing is a cue only: the settle proves each row on the chain.
+	 * The cues of `resume()`'s passes, from one listing read. The late
+	 * settle's (#2151 T4b3, S1): each channel the engine lists with its
+	 * conversion `held`, or as `ERRORED`. The `ERRORED` arm is not a
+	 * duplicate: the row's `conversion` is the newest attempt's, and a live
+	 * attempt or this side's start that withdrew before its record (a memory
+	 * end, kept for the rest of the process) is listed before the store's
+	 * fold, with no `held`, while the row's `state` comes from the manager's
+	 * own hold, set at the candidate's first sighting. A channel listed
+	 * `ERRORED` for another reason costs one read of its revert rows, none of
+	 * which passes the depth read unless its candidate confirmed. The closed
+	 * pass's (#240): `closedConversionCue`. The listing is a cue only: each
+	 * pass proves its rows on the chain. A listing that throws is said once
+	 * and cues neither.
 	 */
-	private conversionHolds(): string[] {
+	private conversionCues(): { held: string[]; closed: string[] } {
 		try {
-			return (this.node.listChannels() as ConversionChannelInfo[])
-				.filter(
-					(row) =>
-						row.conversion?.held === true || String(row.state) === ERRORED
-				)
-				.map((row) => hex(row.channelId));
+			const rows = this.node.listChannels() as ConversionChannelInfo[];
+			return {
+				held: rows
+					.filter(
+						(row) =>
+							row.conversion?.held === true || String(row.state) === ERRORED
+					)
+					.map((row) => hex(row.channelId)),
+				closed: closedConversionCue(rows)
+			};
 		} catch (error) {
 			try {
 				this.options.onError?.(error);
 			} catch {
 				// A reporter that fails changes no answer.
 			}
-			return [];
-		}
-	}
-
-	/** The closed pass's cue (#240): a listing that throws is said and cues none. */
-	private conversionCloses(): string[] {
-		try {
-			return closedConversionCue(
-				this.node.listChannels() as ConversionChannelInfo[]
-			);
-		} catch (error) {
-			try {
-				this.options.onError?.(error);
-			} catch {
-				// A reporter that fails changes no answer.
-			}
-			return [];
+			return { held: [], closed: [] };
 		}
 	}
 
