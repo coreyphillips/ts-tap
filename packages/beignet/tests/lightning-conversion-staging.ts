@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { Transaction } from 'bitcoinjs-lib';
-import { proof, tapgarden } from 'ts-tap';
+import { proof, tapfreighter, tapgarden } from 'ts-tap';
 import type { ConversionProposal } from '../src/lightning-conversion-propose';
 import { conversionAttemptKey } from '../src/lightning-dual-conversion-store';
 import {
@@ -285,6 +285,27 @@ export const party = (s: WorldSide, env: Chain, tx: proof.MsgTx): Party => {
 		await releaseAssets?.(tag);
 	};
 	return p;
+};
+
+/**
+ * A freighter over `p`'s wallet (#240): its asset and proof stores, keys
+ * and chain, with empty parcel and receive stores where the wallet has none.
+ */
+export const freighterOf = (p: Party): tapfreighter.Freighter => {
+	const stores = p.s.wallet.stores;
+	const empty = tapfreighter.memoryFreighterStores();
+	return new tapfreighter.Freighter({
+		keyRing: p.s.wallet.keys,
+		signer: p.s.wallet.keys,
+		wallet: p.s.wallet.anchor,
+		chain: p.s.wallet.chain,
+		stores: {
+			...stores,
+			parcels: stores.parcels ?? empty.parcels,
+			receives: stores.receives ?? empty.receives
+		},
+		network: 'regtest'
+	} as tapfreighter.FreighterConfig);
 };
 
 /**

@@ -28,6 +28,7 @@ import { VmErrorCode } from '../../src/vm';
 import { assetId } from '../../src/asset/commitment';
 import { ScriptKeyType } from '../../src/asset/script-key';
 import { queryAssets } from '../../src/tapgarden/query';
+import { refreshChainInclusion } from '../../src/tapgarden/reorg';
 import { toPsbtKeyDescriptor, type AssetSigner } from '../../src/keychain';
 import { ownershipProofPacket } from '../../src/tappsbt';
 import {
@@ -101,6 +102,7 @@ import {
 	hostLock,
 	TestKeys
 } from './tapgarden_fixtures';
+import { keyValueStores, memoryKeyValueBackend } from '../../src/store';
 
 // A host failure outside the code tables, which the flows must pass through.
 const SIGNER_OFFLINE = 'ERR_TEST_SIGNER_OFFLINE' as TapErrorCode;
@@ -1085,6 +1087,199 @@ describe('tapfreighter flows', () => {
 		expect(marked[0].spentExternally).equal(true);
 		expect(await e.freighter.listBalances()).deep.equal([]);
 		expect(await e.freighter.reconcile()).deep.equal([]);
+	});
+	for (const kind of ['memory', 'key-value'] as const)
+		it(`keeps a record a host quarantined over a proof of a block that left the chain out of reconcile and of a send's selection until its proof is moved, and still unmarks an anchor whose external spend left the mempool (${kind} stores, #240)`, async function () {
+			this.timeout(30_000);
+			const e = await env();
+			const chain = e.cfg.chain as Chain;
+			const stores =
+				kind === 'memory'
+					? memoryFreighterStores()
+					: keyValueStores(memoryKeyValueBackend()).stores;
+			const receiver = new Freighter({ ...e.receiverCfg, stores });
+			const [mine] = await e.minter.listAssets();
+			const genesis = decodeAsset(Buffer.from(mine.asset, 'hex')).genesis;
+			const to = (f: Freighter, amount: bigint): Promise<TapAddress> =>
+				f.createAddress({
+					genesis,
+					amount,
+					proofCourierAddr: 'universerpc://localhost:10029'
+				});
+			const sent: MsgTx[] = [];
+			for (const amount of [100n, 200n, 300n]) {
+				const addr = await to(receiver, amount);
+				const p = await e.freighter.send({ addresses: [addr], feeRate: 1 });
+				const done = await e.freighter.waitForConfirmation(p.id);
+				sent.push(decodeTx(Buffer.from(done.signedTx!, 'hex')));
+				await receiver.receive(addr);
+			}
+			const held = (await receiver.listAssets()).filter((r) => !r.spent);
+			expect(held.map((r) => r.amount)).deep.equal(['100', '200', '300']);
+			const [stale, evicted] = held;
+			const balance = async (): Promise<bigint> =>
+				(await receiver.listBalances())[0]?.balance ?? 0n;
+			const record = async (
+				r: OwnedAssetRecord
+			): Promise<OwnedAssetRecord | undefined> =>
+				(await receiver.listAssets()).find(
+					(x) => x.anchorOutPoint === r.anchorOutPoint
+				);
+			// Buried past the safe depth and read once, so the wallet's own
+			// verified copy of each file is no longer checked against headers.
+			chain.mine(6);
+			expect(await receiver.reconcile()).deep.equal([]);
+			// The first payment's block is replaced by another holding the same
+			// transaction, and a host quarantines the record its proof names.
+			chain.replace(sent[0]);
+			expect(await stores.suspendAssetOutputs!([stale])).equal(true);
+			expect(await balance()).equal(500n);
+			// An external spend of the second payment's anchor is marked.
+			await spendExternally(e, evicted.anchorOutPoint);
+			expect(
+				(await receiver.reconcile()).map((r) => [
+					r.anchorOutPoint,
+					r.spentExternally
+				])
+			).deep.equal([[evicted.anchorOutPoint, true]]);
+			expect(await balance()).equal(300n);
+			// The spend leaves the mempool: that mark comes off, the quarantine
+			// over the moved block stays.
+			e.wallet.broadcasts.pop();
+			expect(
+				(await receiver.reconcile()).map((r) => [
+					r.anchorOutPoint,
+					r.spentExternally
+				])
+			).deep.equal([[evicted.anchorOutPoint, undefined]]);
+			expect((await record(stale))!.spentExternally).equal(true);
+			expect(await balance()).equal(500n);
+			expect(await receiver.reconcile()).deep.equal([]);
+			// A send that needs the quarantined units does not select them.
+			let code = '';
+			try {
+				await receiver.send({
+					addresses: [await to(e.freighter, 550n)],
+					feeRate: 1
+				});
+			} catch (error) {
+				code = (error as { code: string }).code;
+			}
+			expect(code).equal(TapfreighterErrorCode.InsufficientBalance);
+			expect((await record(stale))!.spentExternally).equal(true);
+			// One that names its anchor is refused for that reason, not as spent.
+			let named: unknown;
+			try {
+				await receiver.send({
+					addresses: [await to(e.freighter, 50n)],
+					feeRate: 1,
+					selection: { inputs: [stale.anchorOutPoint] }
+				});
+			} catch (error) {
+				named = error;
+			}
+			expect((named as { code: string }).code).equal(
+				TapfreighterErrorCode.InputUnavailable
+			);
+			expect((named as Error).message).include(
+				'its proof names a block the chain does not confirm'
+			);
+			expect((await record(stale))!.spentExternally).equal(true);
+			// A named anchor that is spent outside the wallet keeps its own reason.
+			await spendExternally(e, evicted.anchorOutPoint);
+			let spent: unknown;
+			try {
+				await receiver.send({
+					addresses: [await to(e.freighter, 50n)],
+					feeRate: 1,
+					selection: { inputs: [evicted.anchorOutPoint] }
+				});
+			} catch (error) {
+				spent = error;
+			}
+			expect((spent as { code: string }).code).equal(
+				TapfreighterErrorCode.InputUnavailable
+			);
+			expect((spent as Error).message).include('anchor spent on chain');
+			e.wallet.broadcasts.pop();
+			expect(
+				(await receiver.reconcile()).map((r) => [
+					r.anchorOutPoint,
+					r.spentExternally
+				])
+			).deep.equal([[evicted.anchorOutPoint, undefined]]);
+			// Once the reorg watcher moves its proof to the active block, the
+			// record's mark comes off as any other's.
+			expect(
+				(await receiver.repairProof(stale)).map((r) => r.error)
+			).deep.equal([undefined]);
+			expect(
+				(await receiver.reconcile()).map((r) => [
+					r.anchorOutPoint,
+					r.spentExternally
+				])
+			).deep.equal([[stale.anchorOutPoint, undefined]]);
+			expect(await balance()).equal(600n);
+		});
+	it("keeps the mark of a quarantined record whose proof names a block that left the chain when another record at its anchor comes back, and a restarted wallet's reconcile does not fail on it (#240)", async function () {
+		this.timeout(30_000);
+		const e = await env(undefined, true);
+		const chain = e.cfg.chain as Chain;
+		const p = await e.freighter.waitForConfirmation(
+			(
+				await e.freighter.send({
+					addresses: [await address(e, 400n)],
+					feeRate: 1
+				})
+			).id
+		);
+		// The change anchor holds the sent asset's change and the passive asset.
+		const at = (await e.freighter.listAssets()).filter(
+			(r) => !r.spent && !r.watchOnly
+		);
+		expect(at.map((r) => r.amount).sort()).deep.equal(['123', '600']);
+		expect(new Set(at.map((r) => r.anchorOutPoint)).size).equal(1);
+		chain.mine(6);
+		expect(await e.freighter.reconcile()).deep.equal([]);
+		// The block is replaced and a host quarantines both records; then
+		// only the first one's proof is moved to the block that holds it now.
+		chain.replace(decodeTx(Buffer.from(p.signedTx!, 'hex')));
+		expect(await e.cfg.stores.suspendAssetOutputs!(at)).equal(true);
+		// A restarted wallet, which holds no verified copy of either file,
+		// reads neither.
+		expect(await new Freighter(e.cfg).reconcile()).deep.equal([]);
+		const [moved, left] = at;
+		const file = decodeFile(
+			(await e.cfg.stores.proofs.getProofFile(
+				moved.assetId,
+				moved.scriptKey,
+				moved.anchorOutPoint
+			))!
+		);
+		expect(await refreshChainInclusion(chain, { files: [file] })).equal(true);
+		await e.cfg.stores.proofs.putProofFile(
+			moved.assetId,
+			moved.scriptKey,
+			encodeFile(file),
+			moved.anchorOutPoint
+		);
+		const marks = async (f: Freighter): Promise<unknown[]> =>
+			(await f.listAssets())
+				.filter((r) => r.anchorOutPoint === moved.anchorOutPoint)
+				.map((r) => [r.amount, r.spentExternally])
+				.sort();
+		const restarted = new Freighter(e.cfg);
+		expect(
+			(await restarted.reconcile()).map((r) => [r.amount, r.spentExternally])
+		).deep.equal([[moved.amount, undefined]]);
+		expect(await marks(restarted)).deep.equal(
+			[
+				[moved.amount, undefined],
+				[left.amount, true]
+			].sort()
+		);
+		expect(await e.freighter.reconcile()).deep.equal([]);
+		expect(await restarted.reconcile()).deep.equal([]);
 	});
 	it('imports unknown ownership as watch-only and preserves distinct outpoint proofs', async () => {
 		const e = await env();
