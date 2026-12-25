@@ -4,7 +4,7 @@ import * as native from 'beignet/lightning';
 import { Transaction } from 'bitcoinjs-lib';
 import { tapchannelmsg } from '../../../src';
 import { pub } from '../../../tests/unit/dual_funding_fixtures';
-import { hex, unhex } from '../src/lightning-dual-funding-data';
+import { hex, unbytes, unhex } from '../src/lightning-dual-funding-data';
 import type { AssetOpenPair } from '../src/lightning-engine';
 import type { FinalOpeningFunding } from '../src/lightning-dual-funding';
 import {
@@ -18,12 +18,15 @@ import type { WalletSpliceContext } from '../src/lightning-dual-splice';
 import type { SelectWalletSplice } from '../src/lightning-dual-splice-proposal';
 import {
 	readSpliceRecord,
+	spliceEvidence,
 	spliceKey,
-	spliceNamespace
+	spliceNamespace,
+	spliceReceiptBytes
 } from '../src/lightning-dual-splice-store';
 import { loadWalletUpdateReceipt } from '../src/lightning-dual-update';
 import type { UpdateHolder } from '../src/lightning-dual-update-types';
 import { fundingPrivateKey } from './lightning-dual-splice-test-keys';
+import { padRetainedReceipt } from './lightning-dual-splice-fixture';
 import { bp, point } from './lightning-dual-update-fixture';
 import {
 	htlcSigner,
@@ -284,6 +287,12 @@ describe('a live splice receipt names the balance output of a holder without uni
 					for (let i = 0; i < 2; i++) {
 						const receipt = w.receipts[i],
 							v = w.views[i].candidate;
+						// The stored row is the codec's bytes of the receipt (#245).
+						const row = spliceEvidence(
+							w.world.devices[i].store,
+							spliceKey(w.ctx[i].attempt) + 'exits'
+						);
+						assert.ok(row && unbytes(row).equals(spliceReceiptBytes(receipt)));
 						const recovery = (
 							h: 'local' | 'remote'
 						): 'localRecovery' | 'remoteRecovery' =>
@@ -395,6 +404,52 @@ describe('a live splice receipt names the balance output of a holder without uni
 				),
 				w.receipts[i]
 			);
+		} finally {
+			for (const wallet of w.world.wallets) wallet.close();
+		}
+	});
+});
+
+describe('a live splice receipt past the one-object bound (#245)', function () {
+	this.timeout(120000);
+	it("the next round's inventory reads a retained receipt padded past 4 MiB in a field no inventory reader decodes, and the round secures", async function () {
+		if (!('buildTaprootToLocalOutput' in native.script)) return this.skip();
+		const engine = spliceRecoveryEngine();
+		assert.ok(engine, "The engine's splice recovery check did not load");
+		const w = await liveEmptySide(engine, 1, 0xd1);
+		try {
+			const { devices: ds, outpoint } = w.world;
+			const rows = ds.map((d, i) =>
+				padRetainedReceipt(d.store, w.ctx[i].attempt, w.receipts[i])
+			);
+			// State 2 over the opening: the splice keeps no Bitcoin witnesses
+			// yet, so the round covers the root alone, its inventory reading
+			// every receipt of the channel.
+			const digest = Buffer.alloc(32, 0xd5);
+			await runRound(w.world, {
+				state: 2,
+				digest,
+				priorDigest: Buffer.alloc(32, 0xd1),
+				changes: () => [{ kind: 'fee', feeratePerKw: 250 }],
+				htlcs: () => [],
+				payoutValue: 25000
+			});
+			for (const [i, d] of ds.entries()) {
+				const secured = loadWalletUpdateReceipt(
+					d.store,
+					w.ctx[i].channelId,
+					hex(digest),
+					'2',
+					outpoint
+				);
+				assert.equal(typeof secured.localCommitment, 'string');
+				assert.equal(
+					d.store.transaction((tx) =>
+						tx.get(spliceNamespace + spliceKey(w.ctx[i].attempt) + 'exits')
+					),
+					rows[i]
+				);
+			}
 		} finally {
 			for (const wallet of w.world.wallets) wallet.close();
 		}

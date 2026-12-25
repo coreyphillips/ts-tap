@@ -24,6 +24,7 @@ import {
 	type Proposal
 } from '../src/lightning-dual-funding-data';
 import type { AssetLightningWallet } from '../src/lightning-service';
+import { spliceKey, spliceNamespace } from '../src/lightning-dual-splice-store';
 
 /**
  * A confirmed dual-funded opening of two devices: GFX's two issuances of
@@ -366,4 +367,22 @@ export async function openingFixture(
 		verification,
 		env
 	};
+}
+
+/**
+ * Rewrites attempt `attempt`'s retained splice receipt row raw (#245): the
+ * receipt `receipt` padded past the 4 MiB one-object bound in a field no
+ * reader decodes, in the row's own encoding. Answers the row it wrote.
+ */
+export function padRetainedReceipt(
+	store: lightning.LightningStore,
+	attempt: Buffer,
+	receipt: object
+): string {
+	const key = spliceNamespace + spliceKey(attempt) + 'exits';
+	assert.ok(store.transaction((tx) => tx.get(key)));
+	const padded = { ...receipt, padding: '0'.repeat(5 * 1024 * 1024) };
+	const row = JSON.stringify(bytes(Buffer.from(JSON.stringify(padded))));
+	store.transaction((tx) => tx.put(key, row));
+	return row;
 }
