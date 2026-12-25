@@ -37,6 +37,7 @@ import {
 } from '../src/lightning-engine';
 import { readProfileChannel } from '../src/lightning-profile-view';
 import { openedChannel } from './lightning-conversion-world';
+import { freighterOf } from './lightning-conversion-staging';
 import { htlcSigner } from './lightning-dual-update-world';
 import { internals } from './lightning-engine-internals';
 import {
@@ -461,6 +462,63 @@ describe('SP2: splices at a seed of 0 (#2151 T5b4b)', function () {
 			// liveFunding() still names the child: the funding the head holds.
 			expect(conversionOf(s).liveFunding(), s.name).to.equal(child);
 		}
+	});
+
+	it('after the retract, with the splice mined again in another block, a reconcile at each seat answers and leaves what the retract quarantined out, its files at the block that left (#240)', async () => {
+		const era = await world(1, '0');
+		const done = await spliceOf(era, {
+			tag: nextTag(),
+			initiator: 0,
+			select: spliceOut(era),
+			stateNumber: 0n,
+			parents: seedParents(era),
+			until: 'adopted'
+		});
+		const msg = proof.decodeTx(done.candidate.toBuffer());
+		era.x.env.chain.reorgOut(msg);
+		for (const [i, s] of era.seats.entries())
+			await s.wallet.retractSpliceFunding(
+				observed(done.observations[i], 'reconcile')
+			);
+		const again = await era.x.env.chain.waitForConfirmation(msg, 1);
+		expect(again.height, 'mined again later').to.be.above(done.block!.height);
+		let owned = 0;
+		for (const s of era.seats) {
+			const suspended = s.p.suspended.at(-1)!;
+			expect(suspended, s.name).to.have.length.above(0);
+			owned += suspended.filter((r) => !r.watchOnly).length;
+			const before = await s.p.s.wallet.stores.assets.listAssets();
+			expect(
+				await outcome(() => freighterOf(s.p).reconcile()),
+				s.name
+			).to.deep.equal({ value: [] });
+			expect(
+				await s.p.s.wallet.stores.assets.listAssets(),
+				s.name
+			).to.deep.equal(before);
+			for (const r of suspended) {
+				const now = before.find(
+					(x) =>
+						x.assetId === r.assetId &&
+						x.scriptKey === r.scriptKey &&
+						x.anchorOutPoint === r.anchorOutPoint
+				)!;
+				expect(now.spentExternally, s.name).to.equal(true);
+				const tip = proof.fileLastProof(
+					proof.decodeFile(
+						(await s.p.s.wallet.stores.proofs.getProofFile(
+							r.assetId,
+							r.scriptKey,
+							r.anchorOutPoint
+						))!
+					)
+				);
+				expect(display(proof.blockHash(tip.blockHeader)), s.name).to.equal(
+					done.block!.hash
+				);
+			}
+		}
+		expect(owned, "the taker's own output among them").to.be.above(0);
 	});
 
 	it("loadConversionSpliceParent's nine checks, each with a store or wallet that fails it, and its answer in the channel opener's frame", async () => {

@@ -1987,11 +1987,15 @@ describe('a restored primary brings home the outputs a conversion gave it (#2151
 	describe('RO7: the pass', () => {
 		// Spied here and put back after (never root hooks): the pass's order in
 		// resume(), each call handed on.
-		const proto = DualConversionHost.prototype;
+		const proto = DualConversionHost.prototype as DualConversionHost & {
+			reanchorPass(): Promise<void>;
+		};
 		const originals = {
 			revertPass: proto.revertPass,
 			settlePass: proto.settlePass,
-			importPass: proto.importPass
+			importPass: proto.importPass,
+			// The re-anchor (#240), chained after the import.
+			reanchorPass: proto.reanchorPass
 		};
 		let order: string[] = [];
 		let target: DualConversionHost | undefined;
@@ -2015,6 +2019,10 @@ describe('a restored primary brings home the outputs a conversion gave it (#2151
 			proto.importPass = function (this: DualConversionHost): Promise<void> {
 				order.push('import');
 				return (last = originals.importPass.call(target ?? this));
+			};
+			proto.reanchorPass = function (this: DualConversionHost): Promise<void> {
+				order.push('reanchor');
+				return originals.reanchorPass.call(target ?? this);
 			};
 		});
 		after(() => {
@@ -2073,7 +2081,13 @@ describe('a restored primary brings home the outputs a conversion gave it (#2151
 					expect(late, 'resume() awaited a pass').to.equal(false);
 					for (let i = 0; i < 500 && last === undefined; i++) await sleep(10);
 					await last;
-					expect(order).to.deep.equal(['revert', 'settle', 'import']);
+					for (let i = 0; i < 500 && order.length < 4; i++) await sleep(10);
+					expect(order).to.deep.equal([
+						'revert',
+						'settle',
+						'import',
+						'reanchor'
+					]);
 					expect(importsOf(r)[importKey(s)]).to.deep.include({
 						outcome: 'imported'
 					});
