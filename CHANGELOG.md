@@ -5,6 +5,17 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: a primary no longer refuses a peer a new quote,
+  conversion or payment, because of conversion quotes the peer already
+  started (#251). A conversion quote a start used is now spent in the
+  quote book, in the same write that records the start, so it no longer
+  counts among the 8 live quotes one peer may hold; before, it counted
+  until it expired, and a wallet that converted again within a quote's
+  lifetime was refused its ninth quote with
+  `ERR_LIGHTNING_TOO_MANY_REQUESTS`. A used conversion quote still counts
+  against `maxUnitsOut` and `maxUnitsIn` and stays in the book until it
+  expires, so every other answer about it is as before. The quote book
+  gains `spendIn` and a `keepSpent` option. No stored byte format changes.
 - Asset Lightning: a splice funding's proofs are now verified once per
   process (#245). The engine asks the host to check a splice funding at
   every chain observation, and each check verified every proof file of
