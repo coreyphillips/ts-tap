@@ -5,6 +5,10 @@ published yet; both packages are at 0.0.1 and marked private.
 
 ## Unreleased
 
+- Asset Lightning: the conversion opt-in (`dualFunding.assetConversion`,
+  beignet#2151) is fit for apps on regtest, and so is the cooperative close
+  (`dualFunding.assetClose`), which needs `assetSplicePayments` too. Their
+  limits are named in `docs/lightning-limits.md`. Docs only.
 - Asset Lightning: a primary no longer refuses a peer a new quote,
   conversion or payment, because of conversion quotes the peer already
   started (#251). A conversion quote a start used is now spent in the

@@ -404,6 +404,239 @@ failed. A chain source without `transactionStatus()`, or one that does not
 answer, ends nothing: the open stays listed, with `engine: 'absent'`,
 until it answers.
 
+## Converting a channel on regtest
+
+A conversion turns a channel between bitcoin and an asset in place: one
+splice moves the wallet's whole balance in the channel to the other kind,
+at a rate its primary quoted. With `dualFunding.assetConversion` on, an app
+may offer it on regtest
+([how it works, and how it ran](./beignet.md#converting-a-channel-on-regtest)).
+
+### What holds
+
+- **Regtest only.** Both ends need a fresh regtest wallet of generation 6,
+  which Beignet makes on regtest only. Nothing converts on testnet or
+  mainnet, and how an app's existing wallet reaches a channel it can
+  convert is not covered yet.
+- **A wallet converts with its primary.** The wallet asks its primary, the
+  channel's peer, for a quote and starts the conversion under it. The
+  primary prices the trade and pays the transaction's fee from its own
+  coins. The wallet brings no coin and pays the flat fee the quote names.
+- **The whole balance converts.** To an asset, the wallet's bitcoin in the
+  channel buys units at the quote's rate, less what it keeps to carry ten
+  asset payments in a row. To bitcoin, the wallet sells all its units. Part
+  of a balance cannot be converted.
+- **Which channels convert.**
+  - To bitcoin: an asset channel of the private splice profile that holds
+    units of one issuance. A channel holding units of more than one
+    issuance of a group does not convert ("Asset conversion of several
+    issuances needs a later version").
+  - To an asset: a plain final channel that both sides opened at the asset
+    type's parameters, a dust limit of 354 sats and at most 83 HTLCs; the
+    engine refuses any other ("Asset conversion requires channel parameters
+    that fit the asset type"). A Beignet node opens plain final channels
+    at 483 HTLCs and has no option for fewer, so today the channel that
+    converts to an asset is one opened as an asset and converted to bitcoin
+    before.
+  - A converted channel converts back, and again.
+- **The quote.** Its rate and its fee hold until it expires, two minutes
+  after it is given unless the wallet asks for another time, from half a
+  minute to ten. The units shown with it are an estimate: the conversion
+  moves the whole balance as it stands at the start. The estimate can be a
+  few units high, above all for a wallet that opened the channel. A
+  primary gives one live quote for a channel at a time, and 24 a day.
+- **While it runs.** From the start until the conversion's transaction is 3
+  blocks deep and both sides have taken it, the channel takes no payment,
+  splice or cooperative close. The wallet cannot cancel a conversion or
+  raise its fee. The primary can cancel one whose transaction has not
+  confirmed, and does so by itself when the wallet's signatures do not come
+  within two minutes and the transaction is not on chain. A cancelled
+  conversion leaves the channel as it was, once the cancel is 6 blocks
+  deep.
+- **After it.** A channel converted to an asset pays, is paid, splices,
+  converts and closes as any asset channel of the profile. A channel
+  converted to bitcoin is a plain channel again. A force close of a
+  converted channel brings each side's units home, as one of an opened
+  channel does.
+- **The primary's coins.** A primary funds each conversion from its own
+  confirmed native SegWit coins and holds them until the conversion ends.
+  It should keep a confirmed coin apart from its conversions and its claim
+  fee coins: without one, a cancel its held coins cannot pay is refused,
+  and the channel waits for the conversion to confirm or for a force close.
+- **What it ran on.** It has run on regtest on Beignet 0.47.8, between two
+  hosts of this library and a payer: both directions, the wallet as the
+  channel's opener and as its acceptor, conversions back and again, splices
+  over converted channels, the primary's cancel, reverts, reorganisations,
+  restarts at each step, force closes, a breach, restores and the
+  cooperative close. Use 0.47.8: the run needed fixes that earlier releases
+  lack.
+- **Going back.** Once a converted channel has taken a payment or a splice,
+  do not go back to an earlier build of this library or of Beignet: close
+  the channel first.
+
+### What blocks
+
+- **A held channel pays nothing.** The engine holds a converted channel
+  when a reorganisation takes back the block the conversion was taken in,
+  when a conversion ends stuck (below), and when a conversion that had
+  ended confirms after all. A held channel lists `held: true`, shows
+  nothing to pay or be paid, and takes no payment, splice, conversion or
+  cooperative close. It stays held: its units come home by its force close.
+- **A seed mismatch stops payments for good.** Once both sides have paid
+  over a converted channel, the wallet checks the engine's record of the
+  channel's first state against its own. If they differ, it refuses that
+  payment and every later one over the channel ("Asset conversion seed
+  differs from the engine's first round", said once to `onError`), and its
+  view reads `unreadable`. Payments taken before stay taken. Force close
+  the channel to bring its units home.
+- **A deep reorganisation after payments can leave the funds waiting.** If
+  a reorganisation deeper than 3 blocks undoes a conversion after payments
+  over the converted channel, and one of the conversion's inputs is then
+  spent elsewhere, the conversion ends stuck with no way out: the channel
+  is held, and its funds wait for a cooperative path that does not exist
+  yet. Before any payment over it, the force close takes the channel's
+  state from before the conversion. If the conversion's transaction never
+  comes back and nothing spends its inputs, the channel stays held until
+  the primary spends one of the inputs it put in.
+
+### A restore
+
+- **What comes back.** With the original enrolled wallet and signer, the
+  channel repaired in the node (`beignet restore asset-channel`), and the
+  host backup restored with `assetConversion: true` into a host made with
+  the conversion option on, a restored wallet claims a force close of a
+  converted channel: each of its asset eras' outputs and HTLCs, by the
+  era's own row in the backup. A restored primary also brings home what a
+  conversion gave it, its bitcoin or its asset change, once the
+  conversion's transaction is 6 blocks deep. A restored wallet only
+  recovers: it cannot pay, convert, open or close cooperatively, so force
+  close each channel to bring its units home.
+- **Version 2 backups.** A backup that holds a converted channel, or a
+  primary's conversion outputs, is version 2. Restore it with
+  `assetConversion: true`; without it the restore refuses the whole
+  backup, and so does an earlier build of this library. A backup with
+  neither is version 1, as before.
+- **A backup from before a conversion.** A backup taken before a
+  conversion's release, a version 1 backup among them, brings nothing of
+  that conversion home: the converted channel's outputs are not claimed.
+  Export the host backup after each opening and after each conversion's
+  release, and the asset wallet's records after each adoption.
+- **A restore inside a conversion.** A wallet restored after a conversion's
+  release, and before it took the conversion, never takes it: the engine
+  keeps asking and the restored wallet refuses. Force close the channel:
+  the converted channel's outputs are claimed from a version 2 backup
+  taken after the release.
+
+See also [what a backup restores](#what-a-backup-restores).
+
+### Limits still open
+
+For any wallet:
+
+- **A moment unavailable at each chain check** (beignet#2304). While the
+  node checks again the splice that an asset channel's funding came from,
+  at each block and each minute, the channel is unavailable for under a
+  second to a few seconds. A quote, a conversion or a payment that lands
+  then is refused, and can be asked again a moment later. A splice started
+  then can report an error and still complete.
+- **A confirm asked again.** At the block a conversion or a splice is taken
+  in, a newer chain check can overtake the wallet's confirm. The wallet
+  then refuses it with "Original device lock disagrees with the candidate
+  or chain", and for a conversion says so to the host's `onError`. From
+  Beignet 0.47.8 the engine asks again at once, a bounded number of times,
+  and reports it to the node's `onError` only when it does not ask again at
+  once; its next check then asks. It is benign: nothing is lost, and the
+  conversion or splice is taken at a later ask. An app need not show this
+  text to its user.
+- **A channel listed usable that cannot pay** (beignet#2317).
+  Rarely, after a reorganisation of the block a conversion was being taken
+  in, one side holds the channel and the other keeps listing it usable on
+  its old funding, though it can take no payment. Payments over it fail. A
+  force close is the way out.
+- **Coins of an opening or splice that ended** (beignet#2311).
+  The coins and units that a dual-funded opening or a splice put in, when
+  it ended before this side signed it, can no longer fund another channel,
+  splice or conversion ("Opening signer transcript changed"). Ordinary sends
+  still spend them.
+- **A cooperative close can wait a block after a reconnect** (beignet#2314).
+  A close of a channel with an adopted splice, asked for while the peer
+  reconnects, can move on only at the next block.
+- **Checks after a close** (beignet#2319).
+  Once a channel with a splice has closed, the node still checks that
+  splice at each block. A restored node reports each such check of a
+  restored channel as refused ("A restored payout locator cannot confirm or
+  adopt channel funding"), once a block, before the close and after it.
+  Nothing is lost, and these reports can be left out of what a user sees.
+- **A stuck conversion's broadcast** (beignet#2321).
+  After a conversion ends stuck, the node reports its transaction's
+  broadcast as failed, 12 blocks later. That is expected. If a cancelled or
+  reverted conversion's transaction confirms after all, after a
+  reorganisation deeper than 6 blocks, restart the node so that it sends
+  what spends that transaction.
+- **Proofs that grow with splices**
+  ([#245](https://github.com/coreyphillips/ts-tap/issues/245)). A Taproot
+  Assets proof carries the whole history of every input. So each splice
+  that spends asset change of an earlier transaction beside the channel's
+  funding, as a splice after a conversion to an asset can, about doubles
+  the funding's proofs; a splice that spends no asset input adds little.
+  The proofs are checked in full once per process, so the first check
+  after a restart takes longer as they grow, a few seconds for a funding
+  of a few megabytes. Past 4 MiB a splice is refused, and the channel
+  stays as it was; close it and open a new one to start again from small
+  proofs.
+- **The wallet's store grows with payments**
+  ([#247](https://github.com/coreyphillips/ts-tap/issues/247)). Each
+  payment over a channel of the profile keeps copies of each live
+  funding's proofs in the wallet's own store, so a channel whose proofs
+  have grown adds that much again to the store at each payment.
+- **A splice that adds units after a force close**
+  ([#246](https://github.com/coreyphillips/ts-tap/issues/246)). A splice
+  that needs units can pick units whose output holds much bitcoin, as a
+  force close's payout can, and is then refused for its fee ("Splice
+  exceeds the approved participant fee budget"). Nothing is lost: spend
+  those units in an ordinary send first.
+- **Coins kept for claims.** With payments on, the node keeps confirmed
+  P2WPKH coins of at least the sponsor coin size (`host.sponsorStatus()`)
+  for its asset HTLC claims: the smallest such coins first, as many as its
+  channels' claims need. A wallet whose coins are all of that kind finds no
+  coin for its next opening (`ERR_BEIGNET_LN_FUNDING_INPUTS`). Keep a few
+  confirmed coins a little above the sponsor coin size for the node to
+  keep, so that the larger ones stay free to fund openings.
+
+For a primary:
+
+- **Reservations after a restore**
+  ([#229](https://github.com/coreyphillips/ts-tap/issues/229)). A restored
+  primary's coins and units that a conversion held at the loss stay
+  reserved.
+- **Outputs after a deep reorganisation, restored**
+  ([#232](https://github.com/coreyphillips/ts-tap/issues/232)). A primary
+  restored with asset records exported after a conversion was taken keeps
+  that conversion's outputs in its balance if a reorganisation deeper than
+  3 blocks then ends the conversion, though the chain no longer holds
+  them.
+- **Inputs after a deep reorganisation**
+  ([#218](https://github.com/coreyphillips/ts-tap/issues/218)). If a
+  reorganisation deeper than 3 blocks undoes a conversion to an asset and
+  the conversion then ends stuck, the units the primary put in stay
+  on chain under its keys, with their proofs, but out of its balance. This
+  is said once to `onError`.
+- **A conversion never ended** (beignet#2278).
+  If a reorganisation deeper than 3 blocks undoes a conversion and the
+  channel's old funding is then spent by a commitment, 6 blocks deep, with
+  none of the conversion's inputs spent elsewhere, the conversion is never
+  ended: the primary's coins it held stay frozen, and its units too if
+  the conversion was never taken.
+- **Work that grows with every conversion**
+  ([#234](https://github.com/coreyphillips/ts-tap/issues/234)). A primary
+  keeps every conversion it ever made, so its work at each payment, splice
+  and listing grows with each one, across its channels.
+- **Quotes left in the book**
+  ([#252](https://github.com/coreyphillips/ts-tap/issues/252)). Quotes a
+  peer asked for and never used can stay in the primary's quote book after
+  they expire. Enough such peers would fill the book, and every next quote
+  would then be refused ("quote store is full").
+
 ## What a backup restores
 
 A backup (`assetLightningBackup`) carries which channels there were, the

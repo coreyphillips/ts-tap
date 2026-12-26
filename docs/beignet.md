@@ -1409,6 +1409,8 @@ remain:
   Back up the key counters with the asset store (above).
 - **Restored confirm:** a restored wallet does not answer a conversion's
   confirm, so an adoption the original device had locked parks there.
+  Force close the channel: the restored host claims the converted era's
+  outputs by the era's row in a version 2 backup taken after the release.
 - **Inputs after a deep reorganisation:** inputs the import took out stay
   out of the balance if the candidate then never confirms after all, as on
   the original device
@@ -1467,6 +1469,72 @@ and the original signing wallet are required for this flow.
 The two-wallet example runs each holder's unilateral close and spends the
 resulting wallet assets. Set `LIGHTNING_REGTEST_DUAL_FUNDING=1` when running
 the private Lightning regtest suite with the matching engine tarball.
+
+### Converting a channel on regtest
+
+A conversion (beignet#2151) turns a channel between bitcoin and an asset in
+one splice. Its option, `dualFunding.assetConversion`, and the host's members
+for it are described in the next section. A conversion has run on
+regtest between three Beignet 0.47.8 nodes and Bitcoin Core: a primary and a
+wallet, each with this library's host as its extension, and a payer with no
+host. This library has no example of it yet. Such a run takes these steps:
+
+- **The nodes.** The primary and the wallet are fresh regtest wallets of
+  generation 6: `beignet init --network regtest --asset-conversion`, or
+  `finalTaprootWallet` and `assetConversion` in `BeignetNode`'s options.
+  Each host is made with `fixedOutputFees` and a `dualFunding` policy that
+  sets `assetSpliceRecovery`, `assetSplicePayments`, `assetConversion` and
+  `assetClose`, with a `selectSplice` for its splices, and is handed to the
+  node in `extensions`. The primary's host is also made with `forwards`, and
+  its service started with `forwarding` and a `primary` price for the asset
+  (see "A primary"): it gives the conversion quotes. Both nodes then
+  advertise bit 463.
+- **The coins.** The primary funds each conversion from its own confirmed
+  native witness coins, so it holds some beyond its fee coins. With payments
+  on, each node's engine also keeps confirmed P2WPKH coins of at least the
+  sponsor coin size (`host.sponsorStatus()`) for its asset HTLC claims, the
+  smallest first and as many as its channels' claims need. The run sent
+  each node a few coins of about three times that size, so that its larger
+  coins stayed free: a node whose coins are all kept so finds no input for
+  its next opening (`ERR_BEIGNET_LN_FUNDING_INPUTS`).
+- **The channel.** To bitcoin, a channel of the private splice profile that
+  holds units of one issuance: one opened as an asset (above), or one
+  converted to an asset. To an asset, a plain final channel that both sides
+  opened at the asset type's parameters: a dust limit of 354 sats and at
+  most 83 accepted HTLCs. The engine refuses to convert any other plain
+  channel ("Asset conversion requires channel parameters that fit the asset
+  type"). A Beignet node opens plain final channels (`openChannelV2` with
+  `finalTaproot: true`) at 483 HTLCs and has no option for fewer, so the run
+  set both nodes' parameters for new channels before each such open. An app
+  cannot do that yet, so its way to an asset today is a channel opened as an
+  asset, converted to bitcoin and back.
+- **The conversion.** The wallet asks its primary for a quote
+  (`quoteConversion`) and starts the conversion under it
+  (`startConversion`). Mine the candidate to its lock depth, 3 blocks: both
+  hosts confirm it at the adoption, and
+  `conversionStatus(channelId).engine.state` reads `adopted`. A channel
+  converted to an asset then lists with `kind: 'profile'` and
+  `converted: true`; one converted to bitcoin is a plain channel again, with
+  no asset view.
+- **Payments.** Over a channel converted to an asset the wallet pays and is
+  paid through the primary as over any channel of the profile: the run paid
+  the payer's invoice with the wallet's units, and the payer paid the
+  wallet's asset invoice.
+- **Backups.** After each conversion's release, export the host backup
+  (`assetLightningBackup`, version 2 once a channel has converted, above)
+  and the engine's backup; after each adoption, the asset wallet's
+  records.
+- **The way out.** With `assetClose` on, `closeChannel({ channelId })`
+  closes a converted channel cooperatively, and
+  `closeChannel({ channelId, force: true })` closes it by force.
+
+The run also took the wallet as the channel's opener and as its acceptor, a
+channel opened as an asset to bitcoin and back, splices over converted
+channels, a second conversion (asset, plain, asset), the primary's cancel,
+reverts, reorganisations past an adoption, restarts at each step, force
+closes, a breach, restores from version 2 backups and the cooperative close.
+[lightning-limits.md](./lightning-limits.md#converting-a-channel-on-regtest)
+lists what a conversion does and does not do, for an app to pass on.
 
 ### Recovering an unlocked splice on regtest
 
@@ -1556,8 +1624,9 @@ over it. Payments run over a converted channel as over any channel of the
 profile: its update rounds are checked over the conversion's funding, the
 first above the conversion's state binding the engine's digest of that
 state, and every payment reader takes it. The engine carries the channel's
-next HTLC ids across the conversion, but names them to no host
-(beignet#2279), so each side's id is learned from its first add in the era,
+next HTLC ids across the conversion. Beignet 0.47.8 names them in the
+confirm's context (beignet#2279), but this version reads them from no
+context, so each side's id is learned from its first add in the era,
 whose id the engine has already checked: the view's `next` reads 0 for a
 side that has not added in the era. Once both sides have added, every round
 checks the engine's digest of the conversion's state against the one the
@@ -1579,7 +1648,11 @@ confirmation is only in the mempool, only the engine's own hold refuses
 this side's updates, splices and the cooperative close over such a
 channel. Splices over a converted channel work: at its seed, after rounds
 above it, and after an earlier splice of the same era, each over the era's
-own funding, its seed or its adopted child. A held channel refuses them
+own funding, its seed or its adopted child. A splice that spends asset
+change of an earlier transaction beside the channel's funding about doubles
+the funding's proof files, so a channel can splice that way only a few
+times ([the limits](./lightning-limits.md#converting-a-channel-on-regtest)).
+A held channel refuses splices
 with "Funding reorganization is awaiting reconciliation", whether the hold
 is on an opening or on a converted era, with or without a head, and a
 channel whose seed was found to differ refuses them with "Asset conversion
@@ -1722,9 +1795,11 @@ authorizations and unsigned transaction once each, the same again if asked
 again. The engine converts a channel only for a host with every conversion
 member, and with the option on this version hands it all fifteen, so the
 engine converts for it (what that turns on is below). The option is regtest
-only, and not for apps yet: a restored wallet's conversion reservations
-stay reserved ([#229](https://github.com/coreyphillips/ts-tap/issues/229)),
-and the regtest gate has not run.
+only, and apps may turn it on there:
+[the limits page](./lightning-limits.md#converting-a-channel-on-regtest)
+says what a conversion does and does not do, and
+[Converting a channel on regtest](#converting-a-channel-on-regtest) how it
+ran.
 
 Over that frozen funding this version also implements the conversion's
 exits: `signConversionExits`, `verifyConversionExits` and
@@ -1742,7 +1817,8 @@ the engine retains them; to bitcoin the buyer also keeps a receipt for each
 movement of units into its withdrawal, from the frozen funding's proofs and
 at the withdrawal keys of its own proposal, and the seller keeps none. On an
 engine that does not name the plain parent's minimum depth in its views
-(Beignet 0.47 does not), the host assumes 3, the depth every released
+(Beignet 0.47.7 and earlier; 0.47.8 names it, beignet#2270, and the host
+keeps the depth it names), the host assumes 3, the depth every released
 Beignet accepted with; another depth makes the engine refuse the receipt
 before any funding signature, and the attempt ends. The shares, the
 evidence, the exits and the receipts stay under the attempt until it ends,
@@ -1762,7 +1838,7 @@ a channel with a larger one it shows a few more units than the start
 takes.
 
 Over the retained exits this version also implements the conversion's
-funding signature, `signConversionFunding`, still not for apps. It checks
+funding signature, `signConversionFunding`. It checks
 the engine's candidate against the attempt's own parts first: the frozen
 transaction byte for byte, this side's inputs in their order, every input's
 previous output (the shared input's from the parent funding the exits
@@ -1781,7 +1857,7 @@ its answer.
 
 Over the signed attempt this version also implements the conversion's three
 lock members, `verifyConversionFunding`, `confirmConversionFunding` and
-`retractConversionFunding`, still not for apps. Verify is asked at each
+`retractConversionFunding`. Verify is asked at each
 observation of the released candidate at its lock depth, before this side
 locks it. It checks that the lock is before the adoption, the wallet is on
 regtest and not restored from a backup, and the attempt is `signed` with
@@ -1810,6 +1886,21 @@ the same rows. Confirm keeps the giver's coin freeze, since a reorganised
 candidate is broadcast again and needs its inputs; only the coins a cancel
 added (below) are released, after its commit, since the candidate at its
 lock depth spends every reserved coin a cancel would.
+
+A newer chain observation, at the same block or a later one, can end a
+confirm's context while the confirm runs. Confirm, and a splice's
+`confirmSpliceFunding` as well, then refuse at the lock check with a message
+that ends "Original device lock disagrees with the candidate or chain".
+What the refused call wrote to the asset store is quarantined, and the next
+ask at the same block writes it again live. A conversion's confirm says the
+refusal to `onError` too, as it says every refusal
+(`ERR_BEIGNET_LN_CONVERSION_REFUSED`); a splice's says nothing there. From
+Beignet 0.47.8 the engine asks again at once with a new context, at most
+five times for one observation, and reports the refusal to the node's own
+`onError` only when it does not ask again at once; its next observation then
+asks, as for any refusal. Before 0.47.8 it asked again at its next chain
+check, up to a minute later. The refusal is benign: nothing is lost, and the
+confirm lands at a later ask.
 
 Retract comes when the adopted candidate leaves the chain, and again at
 every start. It quarantines what confirm imported at that block, marks the
@@ -1848,7 +1939,7 @@ conversion and in its balance, though the candidate spent them. A candidate
 that is never mined again is read at each block.
 
 Over the signed attempt this version also implements the conversion's
-cancel, `signConversionCancel`, still not for apps, and the wallet member it
+cancel, `signConversionCancel`, and the wallet member it
 chooses coins through, `walletCoins` on `BeignetWallet`: every coin of the
 wallet's last scan with its script, value and height, and the reservation
 that freezes it (`'other'` for any other freeze). Only the quote giver is
@@ -2031,12 +2122,13 @@ channel follow its new type, and payments run over it (see the private
 splice profile above), and so do splices. The restore also
 takes a store
 holding only the conversion rows an abandon or a revert wrote before the
-service started (above). The option is regtest only, and not for apps yet:
-a restored wallet's conversion reservations stay reserved
-([#229](https://github.com/coreyphillips/ts-tap/issues/229)), and the
-regtest gate has not run. Not covered yet either is how an app's Bitcoin wallet reaches a convertible
-channel: a plain final channel opened just in time, a migration of existing
-wallets, and final wallets on mainnet.
+service started (above). The option is regtest only, and apps may turn it
+on there, within
+[its limits](./lightning-limits.md#converting-a-channel-on-regtest). Not
+covered yet is how an app's Bitcoin wallet reaches a convertible channel: a
+plain final channel opened just in time at the asset type's parameters (see
+[Converting a channel on regtest](#converting-a-channel-on-regtest)), a
+migration of existing wallets, and final wallets on mainnet.
 
 A conversion's quote giver funds it from its own wallet: always at least one
 native witness coin (P2WPKH or P2TR), chosen as a channel's funding chooses
@@ -2098,7 +2190,10 @@ an open takes it, and prices the fee at `ceil(250 * feeRate)` sat/kw, from
 to 600. It gives the quote's ID, its rate, the flat fee `feeSats` (the
 taker pays it whatever the funding weighs), `expiresAt` and an `estimate`
 of the units and the msat the trade moves at the balances the node lists
-now: the rate and the fee are firm, the amount is not. Each quote the
+now: the rate and the fee are firm, the amount is not. For a taker that
+opened the channel the estimate can be a few units high: the node lists no
+commitment feerate, so it prices that side's share of the commitment fee at
+253 sat/kw, where the start takes the channel's own. Each quote the
 primary gives counts toward its 24 a day for the channel and holds the
 channel's one live quote until a start uses it or `expiresAt` passes, so
 an ask before then is refused (`ERR_BEIGNET_LN_NO_QUOTE`). While it lives
@@ -2143,18 +2238,20 @@ text, and its "Asset conversion host declined the terms" says this
 wallet's reason instead when the decline was this start's. A node whose
 wallet is not of generation 6 converts nothing, and the engine refuses every
 start there ("Asset conversion is not offered by this node"). It is regtest
-only, and not for apps yet: a restored wallet's conversion reservations
-stay reserved ([#229](https://github.com/coreyphillips/ts-tap/issues/229)),
-and the regtest gate has not run.
+only, as generation 6 is, and apps may call it there, within
+[its limits](./lightning-limits.md#converting-a-channel-on-regtest).
 
 ### A cooperative close on regtest
 
-Set `dualFunding.assetClose` to true with `assetSpliceRecovery` to close
-channels of the private splice profile cooperatively. It needs an engine that
-names `assetClose:v1`, among its surfaces or as declared, as Beignet 0.47.1
-and later do; the host refuses it on any other engine. It is regtest only, and
-not for apps yet. Left out or `false`, nothing changes. The option needs these
-from the engine:
+Set `dualFunding.assetClose` to true with `assetSpliceRecovery` and
+`assetSplicePayments` to close channels of the private splice profile
+cooperatively. It needs an engine that names `assetClose:v1`, among its
+surfaces or as declared, as Beignet 0.47.1 and later do; the host refuses it
+on any other engine, and without `assetSpliceRecovery`. It needs
+`assetSplicePayments` too: the host takes the option without it, but the
+service then neither lists these channels nor closes them, by force either.
+It is regtest only, and apps may turn it on there. Left out or `false`,
+nothing changes. The option needs these from the engine:
 
 | Option | Needs | The engine names |
 | --- | --- | --- |
@@ -2162,7 +2259,7 @@ from the engine:
 | `assetSpliceRecovery` | `selectSplice` | `assetSpliceRecovery:v1` |
 | `assetSplicePayments` | `assetSpliceRecovery` | `assetSplicePayments:v1` |
 | `assetConversion` | `assetSpliceRecovery` | `assetConversion:v1` |
-| `assetClose` | `assetSpliceRecovery` | `assetClose:v1`, as a surface or as declared |
+| `assetClose` | `assetSpliceRecovery`, and `assetSplicePayments` for the service's close | `assetClose:v1`, as a surface or as declared |
 
 With the option on, `closeChannel({ channelId })` closes such a channel, and
 the peer can start a close too. Each side's units go to its own taproot output
@@ -2696,10 +2793,9 @@ if (selectedId) {
   505 sat: two parts at most, and every part from 20,955 sat (206 units)
   pays its own way, a smaller one only where it pays nearly a unit more
   than its units are worth.
-- With `dualFunding.assetConversion` on (regtest only, and not for apps
-  yet: a restored wallet's conversion reservations stay reserved
-  ([#229](https://github.com/coreyphillips/ts-tap/issues/229)), and the
-  regtest gate has not run), a started primary also gives conversion quotes (beignet#2151):
+- With `dualFunding.assetConversion` on (regtest only, within
+  [its limits](./lightning-limits.md#converting-a-channel-on-regtest)), a
+  started primary also gives conversion quotes (beignet#2151):
   an RFQ quote whose request carries the odd TLV 65,537 with the channel
   and the funding's
   feerate, for an asset ID of a policy entry by its ID or its group. To an
