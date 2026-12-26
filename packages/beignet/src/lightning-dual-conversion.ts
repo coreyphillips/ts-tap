@@ -551,9 +551,12 @@ export class DualConversionHost {
 	/**
 	 * Gives the members the quote book and the node, once the host's
 	 * payments exist. Until then, and until a wallet is attached, a terms
-	 * member declines `NotReady`.
+	 * member declines `NotReady`. The book keeps its quotes in this host's
+	 * store: a verify spends its quote in the transaction of its use row.
 	 */
 	link(link: ConversionLink): void {
+		if (link.quotes.store !== this.store)
+			throw Error("A conversion host's quote book must use the host's store");
 		this.linked = link;
 	}
 
@@ -594,7 +597,9 @@ export class DualConversionHost {
 	/**
 	 * Confirms terms at either side: true only when every check passes, in
 	 * order, and the attempt is then recorded `verified` with its terms
-	 * and its quote marked used, in one transaction. The first check that
+	 * and its quote marked used, and spent in the book (#251), in one
+	 * transaction: a used quote no longer counts toward its peer's live
+	 * quotes, and the book keeps it until it expires. The first check that
 	 * fails declines: its text goes to `onError` (`ConversionRefused`) and
 	 * is kept for the channel, nothing is written, and, but for a record of
 	 * the attempt, the attempt's tell will write nothing either. A store
@@ -739,6 +744,13 @@ export class DualConversionHost {
 					tx.put(
 						conversionQuoteUseKey(ctx.peer, named.stored.id),
 						JSON.stringify({ version: 1, attempt })
+					);
+					// Over with its use, at either side (#251). A quote the book
+					// let go since check 4 has nothing to spend.
+					quotes.spendIn(
+						tx,
+						Buffer.from(ctx.peer, 'hex'),
+						Buffer.from(named.stored.id, 'hex')
 					);
 					return undefined;
 				}

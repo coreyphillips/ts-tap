@@ -46,8 +46,9 @@ export interface StoredQuote {
 	createdAt: string;
 	reservations: QuoteReservation[];
 	/**
-	 * Set once the payment the quote priced is over. A spent quote takes no
-	 * further HTLC, and is no longer one its peer holds.
+	 * Set once the payment the quote priced is over, or once its host ends
+	 * it (`spend`, `spendIn`). A spent quote takes no further HTLC, and is
+	 * no longer one its peer holds.
 	 */
 	spent?: true;
 }
@@ -65,6 +66,14 @@ export interface QuoteBookOptions {
 	 * request. `MAX_ISSUED_QUOTES_PER_PEER` by default.
 	 */
 	maxIssuedQuotesPerPeer?: number;
+	/**
+	 * Names the spent quotes the room rule leaves: a full book drops its
+	 * spent quotes with nothing reserved, but never one this names, which
+	 * stays until its time is over as an unspent quote does. Its spend then
+	 * frees only its peer's place. For a host that reads its quotes after
+	 * their use while they last. None by default.
+	 */
+	keepSpent?: (quote: StoredQuote) => boolean;
 }
 
 /**
@@ -220,14 +229,16 @@ export const quotePartUnits = (
  *
  * A quote prices one payment. It is spent once an HTLC under it settled,
  * once one failed if it is a quote to pay an invoice, or when the host says
- * its invoice was cancelled. HTLCs already reserved under a spent quote are
- * still resolved; no further one is reserved.
+ * it is over (its invoice was cancelled, or the host used it). HTLCs
+ * already reserved under a spent quote are still resolved; no further one
+ * is reserved.
  */
 export class QuoteBook {
 	private readonly now: () => bigint;
 	private readonly maxQuotes: number;
 	private readonly maxReservations: number;
 	private readonly maxIssuedPerPeer: number;
+	private readonly keepSpent: (quote: StoredQuote) => boolean;
 	constructor(
 		readonly store: LightningStore,
 		options: QuoteBookOptions = {}
@@ -238,6 +249,7 @@ export class QuoteBook {
 		this.maxReservations = options.maxReservationsPerQuote ?? 1024;
 		this.maxIssuedPerPeer =
 			options.maxIssuedQuotesPerPeer ?? MAX_ISSUED_QUOTES_PER_PEER;
+		this.keepSpent = options.keepSpent ?? ((): boolean => false);
 		if (
 			![this.maxQuotes, this.maxReservations, this.maxIssuedPerPeer].every(
 				(n) => Number.isSafeInteger(n) && n > 0 && n <= 65536
@@ -317,11 +329,13 @@ export class QuoteBook {
 				if (mine.length >= this.maxQuotes) {
 					// A spent quote is kept only while there is room for it:
 					// with nothing in flight under it, it goes before a new
-					// quote is refused. Its ID is then one never agreed.
+					// quote is refused. Its ID is then one never agreed. One
+					// the host keeps (`keepSpent`) stays as an unspent one does.
 					const done = mine.filter(
 						({ stored }) =>
 							stored.spent &&
-							!stored.reservations.some((r) => r.state === 'reserved')
+							!stored.reservations.some((r) => r.state === 'reserved') &&
+							!this.keepSpent(stored)
 					);
 					if (!done.length) fail(E.TooManyRequests, 'quote store is full');
 					for (const { other } of done) tx.remove(other);
@@ -494,20 +508,26 @@ export class QuoteBook {
 		});
 	}
 	/**
-	 * Ends a quote no HTLC ended: its invoice was cancelled. False when the
-	 * book holds no such quote.
+	 * Ends a quote no HTLC ended: its invoice was cancelled, or its host
+	 * used it otherwise. False when the book holds no such quote.
 	 */
 	spend(peer: Buffer, id: Buffer): boolean {
-		return this.store.transaction((tx) => {
-			const raw = tx.get(key(peer, id));
-			if (raw === undefined) return false;
-			const record = parse(raw);
-			if (!record.spent) {
-				record.spent = true;
-				tx.put(key(peer, id), JSON.stringify(record));
-			}
-			return true;
-		});
+		return this.store.transaction((tx) => this.spendIn(tx, peer, id));
+	}
+	/**
+	 * `spend` inside the caller's transaction, which must be one of this
+	 * book's store: the caller's own writes there and the spend are kept
+	 * together or not at all. A quote spent already is left as it is.
+	 */
+	spendIn(tx: LightningStoreTransaction, peer: Buffer, id: Buffer): boolean {
+		const raw = tx.get(key(peer, id));
+		if (raw === undefined) return false;
+		const record = parse(raw);
+		if (!record.spent) {
+			record.spent = true;
+			tx.put(key(peer, id), JSON.stringify(record));
+		}
+		return true;
 	}
 	/** Only after the native host proves this exact circuit was never admitted. */
 	releaseUnadmitted(

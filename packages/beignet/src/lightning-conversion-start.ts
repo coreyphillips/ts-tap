@@ -545,6 +545,39 @@ export async function quoteConversion(
 		feeratePerKw,
 		lifetimeSeconds: params.lifetimeSeconds
 	});
+	try {
+		return quoteView(
+			{ channelId, row, peer, toAsset, assetId, bitcoin, feeratePerKw },
+			stored
+		);
+	} catch (error) {
+		// A quote refused after the ask is never given, so no start can use
+		// it: it is over, and spent in this side's book (#251). A fault there
+		// is said, and the refusal stands.
+		try {
+			c.payments.quotes.spend(peer, Buffer.from(stored.id, 'hex'));
+		} catch (fault) {
+			report(c, fault);
+		}
+		throw error;
+	}
+}
+
+/** The view of a conversion quote `quoteConversion` took, with its estimate; a throw refuses it. */
+const quoteView = (
+	asked: {
+		channelId: Buffer;
+		row: ConversionChannelInfo;
+		peer: Buffer;
+		toAsset: boolean;
+		assetId: Buffer;
+		bitcoin: ReturnType<typeof preconditions>;
+		feeratePerKw: number;
+	},
+	stored: lightning.StoredQuote
+): AssetConversionQuoteView => {
+	const { channelId, row, peer, toAsset, assetId, bitcoin, feeratePerKw } =
+		asked;
 	const rate = rateOf(stored);
 	// The builder over the listing: the parent's state is the ledger's own,
 	// so the estimate reads the ledger the start would.
@@ -588,7 +621,7 @@ export async function quoteConversion(
 		expiresAt: rfq.decodeAccept(Buffer.from(stored.accept, 'hex')).expiry,
 		estimate: { units: trade.units, bitcoinMsat: trade.bitcoinMsat }
 	};
-}
+};
 
 /**
  * Starts a conversion under a quote this side took, after the early
