@@ -1218,6 +1218,137 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			]);
 		});
 	});
+
+	describe("the taker's quote once it is over (#251)", () => {
+		const spentOf = (c: Converting, quoteId: Buffer): boolean | undefined =>
+			c.payments.quotes.get(KEY, quoteId)?.spent;
+
+		it("T9.5: a start's verify spends the quote it records, and a start the engine refused before its verify leaves the quote unspent and startable", async () => {
+			const c = track(await converting());
+			const quoteId = keptQuote(c);
+			const start = (): Promise<string> =>
+				outcome(() =>
+					c.made.service.startConversion({ channelId: CHANNEL_ID, quoteId })
+				);
+			// The engine refuses before it asks this side's terms members.
+			c.engine = async (): Promise<never> => {
+				throw Error('Asset conversion requires a quiescent channel');
+			};
+			expect(await start()).to.equal(
+				`${R} Asset conversion requires a quiescent channel`
+			);
+			expect(spentOf(c, quoteId)).to.equal(undefined);
+			// The terms member's own decline spends nothing either.
+			c.engine = engineStarts(c, true, {
+				facts: { balanceMsat: { opener: '13000000', acceptor: '987000000' } }
+			});
+			expect(await start()).to.equal(
+				`${R} Asset conversion has nothing to trade`
+			);
+			expect(spentOf(c, quoteId)).to.equal(undefined);
+			c.engine = engineStarts(c, true);
+			const started = await c.made.service.startConversion({
+				channelId: CHANNEL_ID,
+				quoteId
+			});
+			expect(started.trade?.units).to.equal(582_502n);
+			expect(spentOf(c, quoteId)).to.equal(true);
+			// A second start is refused as before: the quote was used.
+			expect(await start()).to.equal(NO_QUOTE);
+			expect(c.made.errors).to.deep.equal([]);
+		});
+
+		it('T9.5: a quote the rate makes worth nothing is refused after the ask with that quote spent; one refused before the ask was never asked for', async () => {
+			const c = track(await converting());
+			const NOTHING = `${R} Asset conversion has nothing to trade`;
+			const quote = (): Promise<string> =>
+				outcome(() =>
+					c.made.service.quoteConversion({
+						channelId: CHANNEL_ID,
+						asset: ASSET,
+						feeRate: 4
+					})
+				);
+			// Short of the keep and the fee: refused before the ask.
+			Object.assign(c.rows[0], {
+				localBalanceMsat: 17_497_999n,
+				remoteBalanceMsat: 982_502_001n
+			});
+			expect(await quote()).to.equal(NOTHING);
+			expect(c.asked).to.deep.equal([]);
+			expect(c.payments.quotes.list()).to.deep.equal([]);
+			// At the keep and the fee the rate decides, after the ask.
+			Object.assign(c.rows[0], {
+				localBalanceMsat: 17_498_000n,
+				remoteBalanceMsat: 982_502_000n
+			});
+			expect(await quote()).to.equal(NOTHING);
+			expect(c.asked).to.have.length(1);
+			expect(spentOf(c, c.asked[0].id)).to.equal(true);
+			expect(c.made.errors).to.deep.equal([]);
+			// A store fault on the spend is said, and the refusal is the same.
+			const set = c.made.backend.set;
+			c.made.backend.set = (key, value): void => {
+				if (key.startsWith('tap/ln/tap/quotes/') && value.includes('"spent"'))
+					throw Error('disk');
+				set(key, value);
+			};
+			try {
+				expect(await quote()).to.equal(NOTHING);
+			} finally {
+				c.made.backend.set = set;
+			}
+			expect(c.asked).to.have.length(2);
+			expect(spentOf(c, c.asked[1].id)).to.equal(undefined);
+			expect(c.made.errors.map((e) => (e as Error).message)).to.deep.equal([
+				"ERR_LIGHTNING_STORAGE: the node's storage refused a write"
+			]);
+		});
+
+		it("T9.4: after a start the status's trade reads as before with the quote spent, and so does an earlier version's record while the book holds the quote", async () => {
+			const c = track(await converting());
+			const quoteId = keptQuote(c);
+			c.engine = engineStarts(c, true);
+			const started = await c.made.service.startConversion({
+				channelId: CHANNEL_ID,
+				quoteId
+			});
+			expect(spentOf(c, quoteId)).to.equal(true);
+			c.rows[0].conversion = {
+				state: 'pending',
+				attempt: ATTEMPT_HEX,
+				direction: 'to-asset'
+			};
+			const host = (): unknown =>
+				c.made.service.conversionStatus(CHANNEL_ID)?.host;
+			const shown = {
+				state: 'verified',
+				role: 'taker',
+				quoteId,
+				trade: started.trade
+			};
+			expect(host()).to.deep.equal(shown);
+			// A record an earlier version wrote, without the rate, reads the
+			// spent quote's while the book holds it, and nothing once it went.
+			const kept = c.made.store.transaction((tx) =>
+				tx.get(conversionAttemptKey(ATTEMPT_HEX))
+			)!;
+			const { rate: _rate, ...earlier } = JSON.parse(kept);
+			c.made.store.transaction((tx) =>
+				tx.put(conversionAttemptKey(ATTEMPT_HEX), JSON.stringify(earlier))
+			);
+			expect(host()).to.deep.equal(shown);
+			c.made.clock.now += 200n;
+			expect(c.payments.quotes.prune()).to.equal(1);
+			const { trade: _trade, ...gone } = shown;
+			expect(host()).to.deep.equal(gone);
+			c.made.store.transaction((tx) =>
+				tx.put(conversionAttemptKey(ATTEMPT_HEX), kept)
+			);
+			expect(host()).to.deep.equal(shown);
+			expect(c.made.errors).to.deep.equal([]);
+		});
+	});
 });
 
 /** Ledgers the builder cannot read at a parent: one that does not read, one of two fundings. */

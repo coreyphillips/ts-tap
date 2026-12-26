@@ -1010,6 +1010,131 @@ describe('a quote whose payment is over', () => {
 	});
 });
 
+describe('a quote its host ends (#251)', () => {
+	const first = Buffer.alloc(32, 0x20);
+	const ninth = Buffer.alloc(32, 0x40);
+	/** A book holding eight quotes it issued to `peer`, the first `first`. */
+	const eight = (
+		options: lightning.QuoteBookOptions = {}
+	): { store: lightning.MemoryLightningStore; book: lightning.QuoteBook } => {
+		const store = new lightning.MemoryLightningStore();
+		const book = new lightning.QuoteBook(store, {
+			now: (): bigint => 100n,
+			...options
+		});
+		for (let i = 0; i < 8; i++)
+			book.put(quoted({ id: Buffer.alloc(32, 0x20 + i) }), 'local');
+		return { store, book };
+	};
+	const stored = (
+		store: lightning.MemoryLightningStore,
+		quoteId: Buffer
+	): string | undefined =>
+		store.transaction((tx) => tx.get(storageKey(peer, quoteId)));
+
+	it("ends a quote in the caller's transaction: the caller's write and the spend are kept together or not at all, and the spent quote no longer counts among its peer's eight", () => {
+		const { store, book } = eight();
+		const again = (): lightning.StoredQuote =>
+			book.put(quoted({ id: ninth }), 'local');
+		expect(again).to.throw('as many quotes of this node as one peer may');
+		const before = stored(store, first);
+		// A throw after both writes keeps neither.
+		expect(() =>
+			store.transaction((tx) => {
+				tx.put('host/use', '1');
+				expect(book.spendIn(tx, peer, first)).to.equal(true);
+				throw Error('disk');
+			})
+		).to.throw('disk');
+		expect(stored(store, first)).to.equal(before);
+		expect(store.transaction((tx) => tx.get('host/use'))).to.equal(undefined);
+		expect(again).to.throw('as many quotes of this node as one peer may');
+		// Kept together, the quote is spent and its place is free.
+		expect(
+			store.transaction((tx) => {
+				tx.put('host/use', '1');
+				return book.spendIn(tx, peer, first);
+			})
+		).to.equal(true);
+		expect(store.transaction((tx) => tx.get('host/use'))).to.equal('1');
+		expect(book.get(peer, first)!.spent).to.equal(true);
+		expect(again().id).to.equal(ninth.toString('hex'));
+		expect(() =>
+			book.put(quoted({ id: Buffer.alloc(32, 0x41) }), 'local')
+		).to.throw('as many quotes of this node as one peer may');
+		// A second spend is true and writes nothing; a quote the book does
+		// not hold is false.
+		const spent = stored(store, first);
+		expect(store.transaction((tx) => book.spendIn(tx, peer, first))).to.equal(
+			true
+		);
+		expect(stored(store, first)).to.equal(spent);
+		expect(
+			store.transaction((tx) => book.spendIn(tx, peer, Buffer.alloc(32, 0x99)))
+		).to.equal(false);
+		// It takes no HTLC, as any spent quote.
+		expect(() =>
+			book.reserve(peer, first, reservation('channel:1', 1n))
+		).to.throw('quote is spent');
+	});
+
+	it('keeps a spent quote the host names as long as one not spent: the room rule never drops it, and its time over it goes as any quote does', () => {
+		let now = 100n;
+		const store = new lightning.MemoryLightningStore();
+		const book = new lightning.QuoteBook(store, {
+			now: (): bigint => now,
+			maxQuotes: 3,
+			keepSpent: (quote): boolean => quote.id === first.toString('hex')
+		});
+		const other = Buffer.alloc(32, 0x21);
+		book.put(quoted({ id: first }), 'local');
+		book.put(quoted({ id: other }), 'local');
+		book.put(quoted({ id: Buffer.alloc(32, 0x22) }), 'local');
+		const fourth = (): lightning.StoredQuote =>
+			book.put(quoted({ id: Buffer.alloc(32, 0x23) }), 'local');
+		expect(fourth).to.throw('quote store is full');
+		// The named quote spent: the book keeps it and has no room.
+		expect(book.spend(peer, first)).to.equal(true);
+		expect(fourth).to.throw('quote store is full');
+		expect(book.get(peer, first)!.spent).to.equal(true);
+		// Another spent quote makes the room, as before.
+		expect(book.spend(peer, other)).to.equal(true);
+		expect(fourth().id).to.equal(Buffer.alloc(32, 0x23).toString('hex'));
+		expect(book.get(peer, other)).to.equal(undefined);
+		expect(book.get(peer, first)!.spent).to.equal(true);
+		// The quotes this node asked for are kept the same way.
+		const asked = new lightning.QuoteBook(
+			new lightning.MemoryLightningStore(),
+			{
+				now: (): bigint => now,
+				maxQuotes: 1,
+				keepSpent: (): boolean => true
+			}
+		);
+		asked.put(quoted({ id: first }), 'peer');
+		asked.spend(peer, first);
+		expect(() => asked.put(quoted({ id: other }), 'peer')).to.throw(
+			'quote store is full'
+		);
+		// Its time over, the prune takes it.
+		now = 200n;
+		expect(book.prune()).to.equal(3);
+		expect(book.get(peer, first)).to.equal(undefined);
+	});
+
+	it("frees the place of a named spent quote among its peer's eight", () => {
+		const { book } = eight({ keepSpent: (): boolean => true });
+		expect(() => book.put(quoted({ id: ninth }), 'local')).to.throw(
+			'as many quotes of this node as one peer may'
+		);
+		book.spend(peer, first);
+		expect(book.put(quoted({ id: ninth }), 'local').id).to.equal(
+			ninth.toString('hex')
+		);
+		expect(book.get(peer, first)!.spent).to.equal(true);
+	});
+});
+
 describe('reservations taken together', () => {
 	const sellId = Buffer.alloc(32, 7);
 	let store: lightning.MemoryLightningStore;
