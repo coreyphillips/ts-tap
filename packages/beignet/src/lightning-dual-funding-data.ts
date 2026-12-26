@@ -70,11 +70,14 @@ export interface DualFundingPolicy {
 	assetSplicePayments?: boolean;
 	/**
 	 * Declares the conversion surface to an engine whose surfaces list
-	 * `assetConversion:v1`, and answers `abandonConversion` from the store,
-	 * before a start too. Needs `assetSpliceRecovery`. Off when left out or
-	 * `false`; any other value but an object is refused. The engine converts
-	 * no channel until the host carries every member, so the node runs as
-	 * without it: not for apps yet.
+	 * `assetConversion:v1`, answers `abandonConversion` from the store,
+	 * before a start too, and hands the engine all fifteen conversion
+	 * members, so a node whose wallet is of generation 6 (regtest only)
+	 * converts channels for this host. Needs `assetSpliceRecovery`; payments
+	 * over a converted channel need `assetSplicePayments` too. Off when left
+	 * out or `false`; any other value but an object is refused. Apps may
+	 * turn it on, on regtest: docs/lightning-limits.md says what it does not
+	 * cover.
 	 */
 	assetConversion?: AssetConversionPolicy | false;
 	/**
@@ -82,8 +85,10 @@ export interface DualFundingPolicy {
 	 * engine that names `assetClose:v1`: each side's units go to its own
 	 * taproot output. The service's `closeChannel` then closes these
 	 * channels, and the peer can start a close too. Needs
-	 * `assetSpliceRecovery`, on regtest only, and must stay on until every
-	 * close is imported. Off when left out. Not for apps yet.
+	 * `assetSpliceRecovery`, refused without it, and `assetSplicePayments`,
+	 * without which the service neither lists nor closes these channels.
+	 * Regtest only, and must stay on until every close is imported. Off when
+	 * left out.
 	 */
 	assetClose?: boolean;
 	selectSplice?: import('./lightning-dual-splice').SelectWalletSplice;

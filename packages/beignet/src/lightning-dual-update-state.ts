@@ -65,7 +65,8 @@ export interface StoredHtlc {
  * A conversion era's seed as its rounds learn it (#2151 T5b3, contract
  * v1.2 section 3): the digest its first round bound as its prior, and each
  * side's first HTLC id in the era. The seed continues the old ledger's
- * HTLC ids, which no host context carries (beignet#2279), and the engine
+ * HTLC ids, which this host reads from no context (Beignet 0.47.8's
+ * confirm context names them, beignet#2279), and the engine
  * checks every add's id against the seed's before any host call sees the
  * round, so each side's first add the engine passed names that side's
  * seed id. Once both are known the digest is checked against them.

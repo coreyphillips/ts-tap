@@ -1053,8 +1053,9 @@ export const spliceEra = (
  * its root, the balances, the feerate, the next ids and the commitment
  * txids, each pair in the channel opener's order, and no HTLC, from the
  * head's era and its `exits` receipt. Undefined when the receipt does not
- * read. No host context carries the ids (beignet#2279): the rounds learn
- * them from each side's first add the engine passed.
+ * read. This host reads the ids from no context (Beignet 0.47.8's confirm
+ * context names them, beignet#2279): the rounds learn them from each
+ * side's first add the engine passed.
  */
 export const conversionSeedDigest = (
 	era: ConversionEra,

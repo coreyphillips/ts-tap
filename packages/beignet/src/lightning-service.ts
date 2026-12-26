@@ -5203,19 +5203,20 @@ export class AssetLightningService {
 
 	/**
 	 * Asks the peer of `channelId`, a primary, for a conversion quote this
-	 * wallet takes (#2151, with `dualFunding.assetConversion`; not for apps
-	 * yet): to an asset over a plain channel, `asset` naming the asset ID
-	 * to buy, or to bitcoin over a channel of the private splice profile,
-	 * the asset its ledger holds. `feeRate` in sat/vB, as an open takes it,
-	 * prices the flat fee at `ceil(250 * feeRate)` sat/kw, from 253 to
-	 * 100,000; the quote lives `lifetimeSeconds`, 120 by default, 30 to
-	 * 600. The rate and the fee are firm until `expiresAt`, the amount only
-	 * an estimate: a start converts the whole balance at the engine's facts
-	 * then. Refused before the peer is asked, in this order: a closed
-	 * service, a host without the option, a channel the node does not list,
-	 * a peer not connected, a conversion in progress, an HTLC, a pending
-	 * asset payment change, an undelivered update, a round in progress,
-	 * and to bitcoin a ledger the host cannot convert.
+	 * wallet takes (#2151, with `dualFunding.assetConversion`, on regtest):
+	 * to an asset over a plain channel, `asset` naming the asset ID to buy,
+	 * or to bitcoin over a channel of the private splice profile, the asset
+	 * its ledger holds. `feeRate` in sat/vB, as an open takes it, prices the
+	 * flat fee at `ceil(250 * feeRate)` sat/kw, from 253 to 100,000; the
+	 * quote lives `lifetimeSeconds`, 120 by default, 30 to 600. The rate and
+	 * the fee are firm until `expiresAt`, the amount only an estimate, a few
+	 * units high for a taker that opened the channel: a start converts the
+	 * whole balance at the engine's facts then. Refused before the peer is
+	 * asked, in this order: a closed service, a host without the option, a
+	 * channel the node does not list, a peer not connected, a conversion in
+	 * progress, an HTLC, a pending asset payment change, an undelivered
+	 * update, a round in progress, and to bitcoin a ledger the host cannot
+	 * convert.
 	 */
 	async quoteConversion(params: {
 		channelId: Buffer;
