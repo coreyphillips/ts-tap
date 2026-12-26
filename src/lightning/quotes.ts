@@ -68,10 +68,10 @@ export interface QuoteBookOptions {
 	maxIssuedQuotesPerPeer?: number;
 	/**
 	 * Names the spent quotes the room rule leaves: a full book drops its
-	 * spent quotes with nothing reserved, but never one this names, which
-	 * stays until its time is over as an unspent quote does. Its spend then
-	 * frees only its peer's place. For a host that reads its quotes after
-	 * their use while they last. None by default.
+	 * spent quotes with nothing reserved, but never one this names while
+	 * its accepted time lasts. Its spend then frees only its peer's place.
+	 * Once that time is over it goes as any spent quote. For a host that
+	 * reads its quotes after their use while they last. None by default.
 	 */
 	keepSpent?: (quote: StoredQuote) => boolean;
 }
@@ -330,12 +330,15 @@ export class QuoteBook {
 					// A spent quote is kept only while there is room for it:
 					// with nothing in flight under it, it goes before a new
 					// quote is refused. Its ID is then one never agreed. One
-					// the host keeps (`keepSpent`) stays as an unspent one does.
+					// the host keeps (`keepSpent`) stays while its accepted
+					// time lasts, and goes as any spent quote once that is
+					// over: the peer picks its request's expiry, which the
+					// prune waits for.
 					const done = mine.filter(
 						({ stored }) =>
 							stored.spent &&
 							!stored.reservations.some((r) => r.state === 'reserved') &&
-							!this.keepSpent(stored)
+							(!this.keepSpent(stored) || over(stored))
 					);
 					if (!done.length) fail(E.TooManyRequests, 'quote store is full');
 					for (const { other } of done) tx.remove(other);

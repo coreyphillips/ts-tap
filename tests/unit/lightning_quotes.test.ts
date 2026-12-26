@@ -1078,7 +1078,7 @@ describe('a quote its host ends (#251)', () => {
 		).to.throw('quote is spent');
 	});
 
-	it('keeps a spent quote the host names as long as one not spent: the room rule never drops it, and its time over it goes as any quote does', () => {
+	it('keeps a spent quote the host names as long as one not spent while it lasts: the room rule does not drop it, and its time over it goes as any quote does', () => {
 		let now = 100n;
 		const store = new lightning.MemoryLightningStore();
 		const book = new lightning.QuoteBook(store, {
@@ -1119,6 +1119,54 @@ describe('a quote its host ends (#251)', () => {
 		// Its time over, the prune takes it.
 		now = 200n;
 		expect(book.prune()).to.equal(3);
+		expect(book.get(peer, first)).to.equal(undefined);
+	});
+
+	it('drops a named spent quote from a full book once its accepted time is over, though its request lives on', () => {
+		let now = 100n;
+		const book = new lightning.QuoteBook(new lightning.MemoryLightningStore(), {
+			now: (): bigint => now,
+			maxQuotes: 2,
+			keepSpent: (quote): boolean => quote.id === first.toString('hex')
+		});
+		book.put(quoted({ id: first }), 'peer');
+		book.put(quoted({ id: Buffer.alloc(32, 0x21) }), 'peer');
+		book.spend(peer, first);
+		/** A third quote, asked and accepted at `now`, for a minute. */
+		const third = (): lightning.StoredQuote => {
+			const quoteId = Buffer.alloc(32, 0x22);
+			const request: rfq.QuoteRequest = {
+				version: 1,
+				id: quoteId,
+				transferType: rfq.TransferType.ReceivePayment,
+				expiry: now + 60n,
+				inAsset: { assetId },
+				outAsset: { assetId: Buffer.alloc(32) },
+				maxInAsset: 10n
+			};
+			return book.put(
+				new rfq.QuoteSession(peer, request, now).receive(
+					peer,
+					rfq.RFQ_ACCEPT_TYPE,
+					rfq.encodeAccept({
+						version: 1,
+						id: quoteId,
+						expiry: now + 60n,
+						signature: Buffer.alloc(64),
+						inAssetRate: { coefficient: 100_000_000_000n, scale: 0 },
+						outAssetRate: rfq.BTC_RATE
+					}),
+					now
+				) as rfq.AcceptedQuote,
+				'peer'
+			);
+		};
+		// Accepted until 190, asked until 200.
+		now = 189n;
+		expect(third).to.throw('quote store is full');
+		now = 195n;
+		expect(book.prune()).to.equal(0);
+		expect(third().id).to.equal(Buffer.alloc(32, 0x22).toString('hex'));
 		expect(book.get(peer, first)).to.equal(undefined);
 	});
 

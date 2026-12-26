@@ -242,7 +242,9 @@ const channelOf = (
 /**
  * The asset ID of a quote this side may start for the channel: of the
  * conversion kind, of the channel's peer, for this channel and direction,
- * taken here (`'peer'`), unused and unexpired; else one refusal for all.
+ * taken here (`'peer'`), unused, unspent and unexpired; else one refusal
+ * for all. A quote is spent here by its start's verify, which also writes
+ * its use row, or by a refusal after its ask (#251).
  */
 const startableQuote = (
 	c: ConversionStartContext,
@@ -260,6 +262,7 @@ const startableQuote = (
 			// A request without the conversion marker throws here: a payment
 			// quote starts nothing.
 			if (
+				!stored.spent &&
 				conversionMarkerOf(request).channelId === channelId &&
 				buys === toAsset &&
 				!c.conversions.quoteUsed(hex(peer), stored.id) &&
@@ -551,9 +554,9 @@ export async function quoteConversion(
 			stored
 		);
 	} catch (error) {
-		// A quote refused after the ask is never given, so no start can use
-		// it: it is over, and spent in this side's book (#251). A fault there
-		// is said, and the refusal stands.
+		// A quote refused after the ask is never given: it is over, and
+		// spent in this side's book, so no start takes it (#251). A fault
+		// there is said, and the refusal stands.
 		try {
 			c.payments.quotes.spend(peer, Buffer.from(stored.id, 'hex'));
 		} catch (fault) {

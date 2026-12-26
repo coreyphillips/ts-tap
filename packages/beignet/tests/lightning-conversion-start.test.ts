@@ -1258,7 +1258,7 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			expect(c.made.errors).to.deep.equal([]);
 		});
 
-		it('T9.5: a quote the rate makes worth nothing is refused after the ask with that quote spent; one refused before the ask was never asked for', async () => {
+		it('T9.5: a quote the rate makes worth nothing is refused after the ask with that quote spent, which no start can use; one refused before the ask was never asked for', async () => {
 			const c = track(await converting());
 			const NOTHING = `${R} Asset conversion has nothing to trade`;
 			const quote = (): Promise<string> =>
@@ -1285,6 +1285,16 @@ describe('the conversion start API (#2151 T1b-app)', () => {
 			expect(await quote()).to.equal(NOTHING);
 			expect(c.asked).to.have.length(1);
 			expect(spentOf(c, c.asked[0].id)).to.equal(true);
+			// Spent, it starts nothing: refused before the node is asked.
+			expect(
+				await outcome(() =>
+					c.made.service.startConversion({
+						channelId: CHANNEL_ID,
+						quoteId: c.asked[0].id
+					})
+				)
+			).to.equal(NO_QUOTE);
+			expect(c.starts).to.deep.equal([]);
 			expect(c.made.errors).to.deep.equal([]);
 			// A store fault on the spend is said, and the refusal is the same.
 			const set = c.made.backend.set;

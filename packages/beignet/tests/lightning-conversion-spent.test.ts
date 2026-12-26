@@ -667,4 +667,62 @@ describe('a conversion quote a start used (#251)', () => {
 			node: () => node
 		});
 	});
+
+	it("T9.4: a used conversion quote whose accepted time is over makes room in a full book, whatever expiry the peer's request named", async () => {
+		const g = await giver();
+		// A peer that names a far request expiry: the giver caps its accept
+		// at the entry's lifetime (600 s), the book's prune waits for the
+		// request's.
+		const far = (seed: number): rfq.QuoteRequest =>
+			conversionRequest({
+				seed,
+				channelId: CHANNEL,
+				expiry: g.side.clock.now + 1_000_000n
+			});
+		// One channel's day of quotes, each started: 24 of one peer, past its 8.
+		for (let n = 1; n <= 24; n++) {
+			expect(await g.serve(far(n)), `quote ${n}`).to.equal('kept');
+			expect(await g.verify(id(n), n), `start ${n}`).to.equal(true);
+		}
+		// Their accepted time over, the book's prune keeps them.
+		g.side.clock.now += 700n;
+		expect(g.book.prune()).to.equal(0);
+		expect(spentOf(g, 1)).to.equal(true);
+		// The book full: a quote of a third peer finds the room the 24 used,
+		// expired quotes hold.
+		fill(g);
+		const third = Buffer.from(
+			'02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5',
+			'hex'
+		);
+		const request: rfq.QuoteRequest = {
+			...paymentRequest(0x71, g.side.clock.now),
+			inAsset: { assetId: OTHER_ASSET }
+		};
+		const put = (): string => {
+			try {
+				g.book.put(
+					new rfq.QuoteSession(third, request, g.side.clock.now).receive(
+						third,
+						rfq.RFQ_ACCEPT_TYPE,
+						rfq.encodeAccept({
+							version: 1,
+							id: request.id,
+							expiry: g.side.clock.now + 60n,
+							signature: Buffer.alloc(64),
+							inAssetRate: NOMINAL,
+							outAssetRate: rfq.BTC_RATE
+						}),
+						g.side.clock.now
+					) as rfq.AcceptedQuote,
+					'local'
+				);
+				return 'kept';
+			} catch (error) {
+				return spoken(error);
+			}
+		};
+		expect(put()).to.equal('kept');
+		expect(g.book.get(TAKER, id(1))).to.equal(undefined);
+	});
 });

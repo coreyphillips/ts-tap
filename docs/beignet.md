@@ -2101,12 +2101,12 @@ of the units and the msat the trade moves at the balances the node lists
 now: the rate and the fee are firm, the amount is not. Each quote the
 primary gives counts toward its 24 a day for the channel and holds the
 channel's one live quote until a start uses it or `expiresAt` passes, so
-an ask before then is refused (`ERR_BEIGNET_LN_NO_QUOTE`). Until a start
-uses it, it is also one of the 8 live quotes the primary gives this
-wallet, conversion and payment quotes together; once used, it is not. A
-balance that no rate makes worth trading is refused before the ask ("Asset
-conversion has nothing to trade"), and one the quote's rate makes worth
-nothing is refused after it, with that quote spent.
+an ask before then is refused (`ERR_BEIGNET_LN_NO_QUOTE`). While it lives
+it is also one of the 8 live quotes the primary gives this wallet,
+conversion and payment quotes together; once the primary has recorded its
+start, it is not. A balance that no rate makes worth trading is refused before the
+ask ("Asset conversion has nothing to trade"), and one the quote's rate
+makes worth nothing is refused after it, with that quote spent.
 `startConversion({ channelId, quoteId })` starts the conversion under a
 quote this wallet took, unused and unexpired, and converts the whole
 balance at its rate and fee. It resolves once the engine has sent the
