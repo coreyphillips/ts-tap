@@ -1784,7 +1784,10 @@ describe('verifyConversionFunding, confirmConversionFunding and retractConversio
 					state.confirmed = true;
 				},
 				conversionOfFunding: (): undefined => undefined,
-				reconciledConversion: (): undefined => undefined
+				reconciledConversion: (): undefined => undefined,
+				// Read by the confirm context since 0.47.8 (beignet#2279):
+				// undefined before the record that adopts the conversion.
+				conversionSeedHtlcIds: (): undefined => undefined
 			};
 			const storage = {
 				appendFinalChannelType: (): void => {
