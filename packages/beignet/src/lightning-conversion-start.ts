@@ -242,7 +242,9 @@ const channelOf = (
 /**
  * The asset ID of a quote this side may start for the channel: of the
  * conversion kind, of the channel's peer, for this channel and direction,
- * taken here (`'peer'`), unused and unexpired; else one refusal for all.
+ * taken here (`'peer'`), unused, unspent and unexpired; else one refusal
+ * for all. A quote is spent here by its start's verify, which also writes
+ * its use row, or by a refusal after its ask (#251).
  */
 const startableQuote = (
 	c: ConversionStartContext,
@@ -260,6 +262,7 @@ const startableQuote = (
 			// A request without the conversion marker throws here: a payment
 			// quote starts nothing.
 			if (
+				!stored.spent &&
 				conversionMarkerOf(request).channelId === channelId &&
 				buys === toAsset &&
 				!c.conversions.quoteUsed(hex(peer), stored.id) &&
@@ -545,6 +548,39 @@ export async function quoteConversion(
 		feeratePerKw,
 		lifetimeSeconds: params.lifetimeSeconds
 	});
+	try {
+		return quoteView(
+			{ channelId, row, peer, toAsset, assetId, bitcoin, feeratePerKw },
+			stored
+		);
+	} catch (error) {
+		// A quote refused after the ask is never given: it is over, and
+		// spent in this side's book, so no start takes it (#251). A fault
+		// there is said, and the refusal stands.
+		try {
+			c.payments.quotes.spend(peer, Buffer.from(stored.id, 'hex'));
+		} catch (fault) {
+			report(c, fault);
+		}
+		throw error;
+	}
+}
+
+/** The view of a conversion quote `quoteConversion` took, with its estimate; a throw refuses it. */
+const quoteView = (
+	asked: {
+		channelId: Buffer;
+		row: ConversionChannelInfo;
+		peer: Buffer;
+		toAsset: boolean;
+		assetId: Buffer;
+		bitcoin: ReturnType<typeof preconditions>;
+		feeratePerKw: number;
+	},
+	stored: lightning.StoredQuote
+): AssetConversionQuoteView => {
+	const { channelId, row, peer, toAsset, assetId, bitcoin, feeratePerKw } =
+		asked;
 	const rate = rateOf(stored);
 	// The builder over the listing: the parent's state is the ledger's own,
 	// so the estimate reads the ledger the start would.
@@ -588,7 +624,7 @@ export async function quoteConversion(
 		expiresAt: rfq.decodeAccept(Buffer.from(stored.accept, 'hex')).expiry,
 		estimate: { units: trade.units, bitcoinMsat: trade.bitcoinMsat }
 	};
-}
+};
 
 /**
  * Starts a conversion under a quote this side took, after the early

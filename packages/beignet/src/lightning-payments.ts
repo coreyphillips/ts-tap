@@ -1051,7 +1051,11 @@ export class AssetPayments {
 		this.sent = new SentPayments(options.store);
 		this.quotes = new lightning.QuoteBook(options.store, {
 			now: this.now,
-			...(perPeer === undefined ? {} : { maxIssuedQuotesPerPeer: perPeer })
+			...(perPeer === undefined ? {} : { maxIssuedQuotesPerPeer: perPeer }),
+			// A conversion quote is spent once a start used it (#251), and is
+			// read after that while it lasts: the book keeps it until it
+			// expires, as one not spent.
+			keepSpent: isConversionQuote
 		});
 		this.invoices = new lightning.AssetInvoiceBook(options.store);
 		this.provider = new AssetChannelProvider(options.chainParamsHrp, {
@@ -6272,8 +6276,11 @@ export const primaryNodePrice = (
 				!countsFor(entry, terms)
 			)
 				continue;
+			// A conversion quote a start used is spent, and still commits the
+			// node until it expires, as before its spend (#251).
 			if (
-				(accept.expiry <= now || quote.spent) &&
+				(accept.expiry <= now ||
+					(quote.spent && !isConversionRequest(terms))) &&
 				!quote.reservations.some((r) => r.state === 'reserved')
 			)
 				continue;

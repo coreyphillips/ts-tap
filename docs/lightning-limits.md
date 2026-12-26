@@ -231,6 +231,10 @@ Quotes this wallet gives a peer:
   quote of an invoice is spent when the invoice is paid under it. A quote
   to pay an invoice is spent when its HTLC settled or failed. A spent
   quote no longer counts among the eight.
+- A conversion quote is spent when a start uses it, and no longer counts
+  among the eight. While its time lasts it is kept, whatever room the book
+  needs: the conversion reads it then. Once its time is over, a full book
+  drops it as any spent quote, whatever expiry its request named.
 - No second HTLC is taken under a spent quote, on the side that gave it or
   on the side that asked for it: `ERR_LIGHTNING_INVALID_STATE`, "quote is
   spent: the payment it priced is over". An HTLC that was in flight under
