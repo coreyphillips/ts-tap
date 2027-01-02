@@ -1337,6 +1337,10 @@ asks a peer for, in `quoteInvoice` and `quotePayment`, are counted apart and
 are never refused because of quotes a peer asked for. Paying is two steps:
 `quotePayment` shows what an invoice takes, and `payInvoice({ quoteId,
 maxAssetAmount })` refuses before anything is sent when it would take more.
+Pass the `quoteId` from `quotePayment` to `payInvoice`. For a direct
+payment this ID belongs to one attempt. If the HTLC leaves and then fails,
+ask for a fresh `quoteId` before retrying. Both attempts can use the same
+negotiated quote in `quoteIds[0]`.
 
 A payment has a record of the wallet's own, read with `payment(hash)`. It
 reads `pending`, `complete` or `failed`, and an end does not change again.
@@ -3050,9 +3054,12 @@ channel's refusal at the add now rejects with
 any channel: none holds the units it takes at the rate of its peer's
 quote, no route carries it whole within the fee limit, or the peer
 refuses to price it whole for its size (below). And only when the invoice
-offers basic_mpp and carries a payment secret, and is not an invoice of
-the peer's own that names a quote this wallet gave it; otherwise one HTLC
-is refused as before.
+offers basic_mpp and carries a payment secret.
+
+Direct invoices always take one HTLC. If every route query for the whole
+amount fails to find a route within the fee limit, `quotePayment` rejects
+with `ERR_BEIGNET_LN_PAYMENT` and `details.noRoute` set to `true`. It keeps
+the quote named in the peer's route hint and asks for no replacement.
 
 - **One peer.** First one HTLC, over every channel in the order the wallet
   tries them, whatever its peer, as before: the payee's channels first,
@@ -3140,13 +3147,13 @@ is refused as before.
   quote's fill carries what one HTLC of the quote does, rounded down: a
   primary of this library takes it as the whole of its quote, and a tapd
   peer within its allowance of one unit.
-- **What the quote says.** `parts`, 1 for one HTLC; `channelIds`, each
-  part's channel in the order they are sent; `quoteIds`, each part's
-  quote in that order, `quoteId` for every part of a payment in one
-  quote; `carrierMsat`, their carriers together, which leave with the
-  payment beside the fee and outside `maxFeeMsat`; `assetAmount`, the
-  units of every part; `milliSatoshi`, what the routes carry together;
-  and `feeMsat`, what they charge. Under a quote a channel, `quoteId` is
+- **What the quote says.** `parts` counts the HTLCs. `channelIds` and
+  `quoteIds` give each HTLC's channel and negotiated quote in send order.
+  When a split uses one quote, every entry in `quoteIds` equals `quoteId`.
+  `carrierMsat` counts all carriers, which leave with the payment beside
+  the fee and outside `maxFeeMsat`. `assetAmount` counts all units,
+  `milliSatoshi` is what the routes carry together and `feeMsat` is what
+  they charge. Under a quote a channel, `quoteId` is
   the first part's quote, which names the payment, `assetRate` its rate,
   `expiresAt` the end of the first of the quotes to end, and `priced`
   false when any of their rates is the nominal one.

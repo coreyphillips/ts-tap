@@ -5479,6 +5479,9 @@ export class AssetPayments {
 			offersBasicMpp(invoice) &&
 			!!invoice.paymentSecret?.length;
 		if (direct || !inParts || !short) throw failure;
+		// With no route for the whole, plan can fail before reading the
+		// peer's hint. A split would replace the quote the invoice names.
+		if (this.directPeerForInvoice(invoice, params.asset)) throw failure;
 		const usable = ids
 			.map((id) => this.paymentInfo(id))
 			.filter(

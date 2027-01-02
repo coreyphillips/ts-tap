@@ -5261,9 +5261,13 @@ export class AssetLightningService {
 	 * the amount and a satoshi by default: the payment of the quote keeps to
 	 * it too.
 	 *
-	 * A payment one HTLC cannot carry, because no channel holds its units
-	 * or no route carries it whole, goes in parts over the asset channels of
-	 * one peer when its invoice offers basic_mpp with a payment secret: the
+	 * A direct invoice names the peer's quote. If one HTLC cannot carry
+	 * the payment, the route fails and the wallet keeps that quote.
+	 *
+	 * For other invoices, a payment one HTLC cannot carry because no
+	 * channel holds its units or no route carries it whole goes in parts
+	 * over the asset channels of one peer when its invoice offers
+	 * basic_mpp with a payment secret: the
 	 * first peer, in the order of the units its channels hold together,
 	 * whose channels carry it at its own quotes' rates; the fewest parts, at
 	 * most `MAX_ASSET_PAYMENT_PARTS`, as evenly as the channels allow, under

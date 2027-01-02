@@ -2241,7 +2241,8 @@ export const peerInvoice = (
 	started: Started,
 	quoteId: Buffer,
 	units: bigint,
-	seed: number
+	seed: number,
+	featureBits?: native.invoice.IInvoice['featureBits']
 ): { invoice: string; preimage: Buffer; paymentHash: Buffer } => {
 	const preimage = Buffer.alloc(32, seed);
 	const paymentHash = createHash('sha256').update(preimage).digest();
@@ -2260,6 +2261,7 @@ export const peerInvoice = (
 			description: 'a test',
 			expiry: 2_592_000,
 			minFinalCltvExpiry: 18,
+			featureBits,
 			routingHints: [
 				[
 					{

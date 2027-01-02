@@ -12,10 +12,12 @@ import {
 	peerInvoice,
 	quotingPeer,
 	rejection,
+	routesThrough,
 	startedService,
 	tick,
 	withAssetEngine,
 	type FakeChannel,
+	type FakeHtlc,
 	type Started
 } from './lightning-fakes';
 
@@ -273,6 +275,83 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 			expect(issued(made).length).to.be.lessThan(9);
 		});
 
+		const sentQuote = (made: Made, id: bigint): Buffer | undefined => {
+			const htlcs = made.channel.state.htlcs as Map<string, FakeHtlc>;
+			const sent = htlcs.get(`offered-${id}`)!;
+			return lightning.htlcFromCustomRecords(sent.customRecords).rfqId;
+		};
+
+		it('keeps the negotiated quote on the wire and never revives a used payment attempt', async () => {
+			const made = ready();
+			const peer = peerAsks(made);
+			const id = Buffer.alloc(32, 0x31);
+			expect((await peer.ask(0x31)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			const { invoice, preimage } = peerInvoice(made, id, 10n, 0x31);
+			const quote = (): Promise<entry.AssetPaymentQuoteView> =>
+				made.service.quotePayment({
+					invoice,
+					asset: { assetId: FUNDED_ASSET }
+				});
+			const pay = (quoteId: Buffer): Promise<entry.AssetPaymentView> =>
+				made.service.payInvoice({ quoteId, maxAssetAmount: 10n });
+			const first = await quote();
+			expect(first.quoteIds).to.deep.equal([id]);
+			expect(first.quoteId).not.to.deep.equal(id);
+			expect(await rejection(pay(id))).to.equal('ERR_BEIGNET_LN_QUOTE_EXPIRED');
+			expect(made.node.sends).to.have.length(0);
+			await pay(first.quoteId);
+			expect(sentQuote(made, 0n)).to.deep.equal(id);
+			made.node.endHtlc(made.channel, 0n, 'failed');
+			await settle();
+			const next = await quote();
+			expect(next.quoteIds).to.deep.equal([id]);
+			expect(next.quoteId).not.to.deep.equal(first.quoteId);
+			expect(await rejection(pay(first.quoteId))).to.equal(
+				'ERR_BEIGNET_LN_QUOTE_EXPIRED'
+			);
+			expect(made.node.sends).to.have.length(1);
+			await pay(next.quoteId);
+			expect(sentQuote(made, 1n)).to.deep.equal(id);
+			made.node.endHtlc(made.channel, 1n, 'fulfilled', { preimage });
+			await settle();
+			expect(issued(made)[0].spent).to.equal(true);
+			expect(made.channel.info.localAssetBalance).to.equal(40n);
+			expect(made.asked).to.deep.equal([]);
+		});
+
+		it('refuses a peer invoice when only parts can route, without asking for a replacement quote', async () => {
+			const made = ready();
+			const peer = peerAsks(made);
+			const id = Buffer.alloc(32, 0x31);
+			expect((await peer.ask(0x31)).type).to.equal(rfq.RFQ_ACCEPT_TYPE);
+			const bits = native.features.FeatureFlags.empty();
+			bits.setCompulsory(Feature.TLV_ONION);
+			bits.setCompulsory(Feature.PAYMENT_SECRET);
+			bits.setOptional(Feature.BASIC_MPP);
+			const { invoice } = peerInvoice(made, id, 10n, 0x31, bits);
+			// The channel has room for both parts and their bitcoin carriers.
+			Object.assign(made.channel, { spendableMsat: 90_000_000n });
+			const routes = routesThrough(made, { limitMsat: 5_000n });
+			const params = { invoice, asset: { assetId: FUNDED_ASSET } };
+			const refused = await made.service
+				.quotePayment(params)
+				.catch((error: unknown) => error);
+			expect(refused).to.have.property('code', 'ERR_BEIGNET_LN_PAYMENT');
+			expect(refused).to.have.nested.property('details.noRoute', true);
+			expect(routes.map((route) => route.amountMsat)).to.deep.equal([10_000n]);
+			expect(made.asked).to.deep.equal([]);
+			expect(made.node.sends).to.deep.equal([]);
+			expect(
+				[...made.backend.rows.keys()].some((key) =>
+					key.startsWith(ROWS + 'pay-quote/')
+				)
+			).to.equal(false);
+			routesThrough(made, { limitMsat: 10_000n });
+			const quote = await made.service.quotePayment(params);
+			expect(quote.quoteIds).to.deep.equal([id]);
+			expect(quote.parts).to.equal(1);
+		});
+
 		/**
 		 * The peer makes an invoice under the quote of `seed`, and this wallet
 		 * pays it to the end. Returns the invoice.
@@ -290,11 +369,13 @@ describe('an invoice of the Lightning entry, and what the wallet says was receiv
 				asset: { assetId: FUNDED_ASSET }
 			});
 			// Paid under the quote the invoice names, and no other.
-			expect(quote.quoteId.equals(quoteId)).to.equal(true);
+			expect(quote.quoteIds).to.deep.equal([quoteId]);
+			expect(quote.quoteId).not.to.deep.equal(quoteId);
 			await made.service.payInvoice({
 				quoteId: quote.quoteId,
 				maxAssetAmount: units
 			});
+			expect(sentQuote(made, htlcId)).to.deep.equal(quoteId);
 			made.node.endHtlc(made.channel, htlcId, 'fulfilled', {
 				preimage: theirs.preimage
 			});
